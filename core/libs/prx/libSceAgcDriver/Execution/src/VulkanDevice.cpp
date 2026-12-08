@@ -38,6 +38,7 @@
 #include "prx/libSceAgcDriver/Execution/include/DrawInputsInPlace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ReadTrapsOverHostPointerImports.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubgroupBarrier.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PipelineCacheSnapshotLock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TessellationPipelineCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/IndexedIndirectPatches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubgroupClock.hpp"
@@ -273,6 +274,71 @@ void DumpDeviceFaultVendorBinary(VkDevice device, PFN_vkGetDeviceFaultInfoEXT fa
 APS5_RUN_REPORT_COMPONENT("libSceAgcDriver")
 
 namespace {
+
+class LostDeviceCheckedDispatchArguments {
+public:
+    static LostDeviceCheckedDispatchArguments& Instance() noexcept {
+        static LostDeviceCheckedDispatchArguments instance;
+        return instance;
+    }
+    void Note(AgcDriver::FaultToken token, std::weak_ptr<Graphics::Buffer> buffer) noexcept {
+        try {
+            const std::scoped_lock lock(mutex);
+            auto& slot = slots[static_cast<std::size_t>(token) % slots.size()];
+            slot.token = token;
+            slot.buffer = std::move(buffer);
+            slot.checked = true;
+        } catch (...) {
+        }
+    }
+    void Clear(AgcDriver::FaultToken token) noexcept {
+        try {
+            const std::scoped_lock lock(mutex);
+            auto& slot = slots[static_cast<std::size_t>(token) % slots.size()];
+            if (!slot.checked) return;
+            slot = {};
+        } catch (...) {
+        }
+    }
+    AgcDriver::DeviceFaultCheckedWords Read(AgcDriver::FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept {
+        try {
+            const std::scoped_lock lock(mutex);
+            const auto& slot = slots[static_cast<std::size_t>(token) % slots.size()];
+            if (!slot.checked || slot.token != token) return AgcDriver::DeviceFaultCheckedWords::none;
+            auto buffer = slot.buffer.lock();
+            if (buffer == nullptr) return AgcDriver::DeviceFaultCheckedWords::released;
+            static auto* keptPastDeviceLoss = new std::vector<std::shared_ptr<Graphics::Buffer>>();
+            keptPastDeviceLoss->push_back(buffer);
+            const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+            if (!buffer->Mapped() || buffer->Size() < bytes) return AgcDriver::DeviceFaultCheckedWords::deviceLocal;
+            std::memcpy(words, buffer->Bytes().data(), bytes);
+            return AgcDriver::DeviceFaultCheckedWords::read;
+        } catch (...) {
+            return AgcDriver::DeviceFaultCheckedWords::none;
+        }
+    }
+
+private:
+    struct Slot {
+        AgcDriver::FaultToken token = 0;
+        std::weak_ptr<Graphics::Buffer> buffer;
+        bool checked = false;
+    };
+    std::mutex mutex;
+    std::array<Slot, 256> slots;
+};
+
+bool DeviceFaultGuestWordsNow(std::uint64_t address, std::uint32_t* words, std::uint32_t count) noexcept {
+    try {
+        return GuestMemory::CopyMapped(address, std::as_writable_bytes(std::span(words, count))) == GuestMemory::Compare::Equal;
+    } catch (...) {
+        return false;
+    }
+}
+
+AgcDriver::DeviceFaultCheckedWords DeviceFaultCheckedWordsNow(AgcDriver::FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept {
+    return LostDeviceCheckedDispatchArguments::Instance().Read(token, words, count);
+}
 
 class RdnaProbeShaders {
 public:
@@ -2153,7 +2219,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         if (state->depthClipControl) deviceExtensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     }
     VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT nonSeamlessCubeFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT};
-    if (hasExtension(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME)) {
+    if (hasExtension(VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME) && std::getenv("APS5_NO_NON_SEAMLESS_CUBE_MAP") == nullptr) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &nonSeamlessCubeFeatures};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
         state->nonSeamlessCubeMap = nonSeamlessCubeFeatures.nonSeamlessCubeMap == VK_TRUE;
@@ -2662,6 +2728,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &faultFeatures};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
     }
+    AgcDriver::deviceFaultGuestWords.store(&DeviceFaultGuestWordsNow, std::memory_order_release);
+    AgcDriver::deviceFaultCheckedWords.store(&DeviceFaultCheckedWordsNow, std::memory_order_release);
     const char* vendorDumpPath = DeviceFaultVendorDumpPath();
     const bool vendorDumpRequested = vendorDumpPath != nullptr;
     const bool vendorBinarySupported = faultFeatures.deviceFaultVendorBinary == VK_TRUE;
@@ -3343,6 +3411,17 @@ void VulkanDevice::PrepareForReplacement() {
     state->computePipelines.clear();
 }
 
+void VulkanDevice::DropGraphicsPipelines() {
+    GuestMemory::AssertGpuLockHeld("VulkanDevice::DropGraphicsPipelines");
+    if (state->journalReplay != nullptr) {
+        state->journalReplay->Cancel();
+        state->journalReplay->Wait();
+        state->journalReplay.reset();
+    }
+    WaitIdle();
+    Graphics::ClearCachedPipelines(state->device);
+}
+
 void VulkanDevice::WaitIdle() {
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle begin");
     static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("wait idle"));
@@ -3641,8 +3720,6 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     // The table entry and the label's own pending-write note (Recorder::NoteLabel).
     recorder.NoteLabel(address, bytes, stamp, queue);
     GuestMemory::MarkWritten(address, bytes.size());
-    // No submit per label: the batch goes out at the queue worker's next non-label packet, at a
-    // wait on its range, after APS5_LABEL_FLUSH_US, or at the submission's end (Driver.cpp).
     // Debug aid: APS5_LABEL_SUBMIT_NOW=1 submits every label at once, as before.
     static const bool submitNow = std::getenv("APS5_LABEL_SUBMIT_NOW") != nullptr;
     if (submitNow) recorder.Submit();
@@ -5322,6 +5399,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedShuffleThroughMemory = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_SPANNED_SHUFFLE_EXCHANGE") == nullptr;
     target.spannedUnreachableStays = std::getenv("APS5_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.spannedUnreachableVerify = std::getenv("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS") != nullptr;
+    target.twoLaneSpanReadInline = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_TWO_LANE_SPAN_READ_INLINE") == nullptr;
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
@@ -5424,7 +5502,7 @@ Graphics::Context VulkanDevice::buildContext() const {
         state->depthClamp,
         state->hostImportAlignment
     };
-    context.pipelineCacheSynchronization = state->pipelineCache ? &state->pipelineCache->Synchronization() : nullptr;
+    context.pipelineCacheSynchronization = state->pipelineCache && PipelineCacheSnapshotsExcludeCreation(state->driverId) ? &state->pipelineCache->Synchronization() : nullptr;
     context.individuallyFreeDescriptorSets = state->individuallyFreeDescriptorSets;
     context.detileWordGroupsFaulty = state->detileWordGroupsFaulty;
     context.hostImportsInHeapUsage = Graphics::HostImportsInHeapUsage(state->driverId);
@@ -6728,15 +6806,18 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     VkBuffer indirectBuffer = argumentImport != nullptr ? argumentImport->buffer : VK_NULL_HANDLE;
     VkDeviceSize indirectOffset = argumentImport != nullptr ? Graphics::HostImportOffset(*argumentImport, arguments) : 0;
+    std::weak_ptr<Graphics::Buffer> checkedArguments;
     if (threadArguments != nullptr) {
         indirectBuffer = threadArguments->Handle();
         indirectOffset = 0;
+        checkedArguments = threadArguments;
         recorder.Keep(std::move(threadArguments));
     } else if (argumentImport != nullptr && argumentImport->address != 0) {
         auto checked = std::make_shared<Graphics::Buffer>(context, 12, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         if (recorder.RecordDispatchArguments(commands, argumentImport->address + (arguments - argumentImport->base), checked->DeviceAddress(), nullptr, &indirectSite)) {
             indirectBuffer = checked->Handle();
             indirectOffset = 0;
+            checkedArguments = checked;
             recorder.Keep(std::move(checked));
         }
     }
@@ -6791,6 +6872,8 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (state->checkpointMarker != nullptr || state->bufferMarker != nullptr) {
         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken != 0) {
+            if (checkedArguments.expired()) LostDeviceCheckedDispatchArguments::Instance().Clear(faultToken);
+            else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments));
             if (auto* entry = AgcDriver::FaultTokenRing::Instance().Mutable(faultToken)) {
                 entry->submitSerial = recorder.OpenSerial();
                 entry->programAddress = record.programAddress;
