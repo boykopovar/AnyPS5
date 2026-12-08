@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver { class VulkanDevice; }
@@ -89,6 +90,7 @@ bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words);
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding);
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv);
+void LastRecordIndicesSorted(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 
 // The cached storage image of a surface (render targets use it as their resident image); brought up
@@ -352,7 +354,7 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr);
+    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, const CompiledShader* compute = nullptr);
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
@@ -370,6 +372,9 @@ public:
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
+    bool RebaseSpace();
+    bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
+    static std::uint64_t DrawSetWrites();
     bool SpaceHeld() const { return guestMemory.SpaceHeld(); }
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const { return guestMemory.SnapshotsServedInPlace(snapshots); }
     std::shared_ptr<const void> ReleaseSpace() { return guestMemory.ReleaseSpace(); }
@@ -765,6 +770,7 @@ private:
     };
     std::vector<ImagePosition> indexImagePositions;
     bool rebound = false;
+    bool spaceRebased = false;
     // T1 (design_cpu_final M3): brings the overlapping surfaces' own objects up to date exactly as
     // the full walk's lookups would, in the walk's binding order, without the lookups: a storage
     // image's Refresh (which stores the foreign images over its surface first), a view's source's
@@ -829,6 +835,7 @@ private:
         std::uint32_t element;
     };
     std::vector<FaultDescriptor> faultDescriptors;
+    std::vector<std::size_t> tableDescriptors;
     void prepareFaultSlot() const;
     void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);

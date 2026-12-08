@@ -98,6 +98,8 @@ Run this command from a Git checkout that contains the commit recorded in the re
 
 The input is the JSON response with the generated notes in its `body` string. If you specify `--marker`, it goes
 only in the short body and counts toward its limit. Supply the same marker in `--check` to verify those outputs.
+If the body exceeds its budget, the tool removes the generated `What's Changed` section when present.
+The original notes go to `--full`. If the body still exceeds the limit, the command fails before replacing either output.
 
 ## Commands
 
@@ -203,6 +205,18 @@ GCC compiles the project's own sources, but not those under `3rdparty/`, with `-
 
 The [Sanitizers workflow](../../.github/workflows/sanitizers.yml) builds the full runtime on Ubuntu with `-DANYPS5_ENABLE_ASAN=ON` and UBSan (`-fsanitize=undefined -fno-sanitize=vptr`) nightly at 03:41 UTC, runs every test and can be started manually with `workflow_dispatch`. It builds only the `F16ToF32Unpack`, `F64FmaSubnormals` and `RegistrationPrepareShutdown` AGC execution tests, like the Windows MSYS2 workflow. A test that fails because of the sanitizers themselves, or because of a bug whose fix is still open, is listed with the reason in [sanitizer-known-failures.txt](../../.github/sanitizer-known-failures.txt), one test per line with its sanitizers and the reason. The job summary, written by `tools/sanitizer_report.py`, separates unexpected failures from known ones and names listed tests that passed or did not run, so their entries can be removed. To repeat a run locally, set `ASAN_OPTIONS=detect_leaks=0` and `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`, so that undefined behavior fails the test.
 
+Generate a UTF-8 JSON report for each run using the same sanitizer options, test selection and known-failure list. For example, use these commands in Bash with the nightly CTest XML files:
+
+```sh
+python tools/sanitizer_report.py previous.xml --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined --json > previous.json
+python tools/sanitizer_report.py current.xml --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined --json > current.json
+python tools/compare_sanitizer_runs.py previous.json current.json
+```
+
+The producer writes JSON even when it exits 1 for unexpected failures. The comparison groups results by test name and prints Markdown. Use `--json` for structured output with format version 1. Previously failing tests that pass, skip, or disappear are shown separately. A changed diagnostic for a test that remains unexpectedly failing is grouped with persistent failures.
+
+The comparison exits 1 if a test is newly unexpected, including when a failing test loses its known-failure exemption. It exits 0 when there are no newly unexpected tests and 2 for invalid or unreadable input. Use `sanitizer_report.py` to check for any unexpected failure in a single run.
+
 Build configuration parameters:
 
 | Flag                                   | Value                                                              |
@@ -244,7 +258,7 @@ A ThreadSanitizer build runs its tests with `TSAN_OPTIONS=suppressions=$PWD/tool
 
 ## Quick syntax checks
 
-After configuring a build directory, use `tools/check_compile.py` to check the given source files. The tool reads their compile commands from `compile_commands.json` or Ninja, preserving compilation options while dropping object and dependency output options. It handles `-MF`, `-MT`, `-MQ` and `-MJ` with separate or attached values so that unused output options do not cause false failures under `-Werror`.
+After configuring a build directory, use `tools/check_compile.py` to check the given source files. The tool reads their compile commands from `compile_commands.json` or Ninja, preserving compilation options while dropping object and dependency output options. It handles `-o`, `--output`, `-MF`, `-MT`, `-MQ` and `-MJ` with separate or attached values, as well as `--write-dependencies` and `--write-user-dependencies`, so that unused output options do not write files or cause false failures under `-Werror`.
 
 ```sh
 python3 tools/check_compile.py --build build-relinker core/relinker/cli/src/CliArgs.cpp
@@ -259,6 +273,11 @@ Without file arguments the tool checks the `.c`, `.cpp`, `.cc` and `.cxx` files 
 For a header change, add `--headers` and use a Ninja build that has already compiled its consumers.
 The tool uses recorded dependencies to select translation units. Rebuild first if the dependency records are stale.
 Add `--dry-run` to inspect the planned commands as JSON without running the compiler.
+The checker expands supported `@response` files before printing or running the syntax command. Relative response
+paths resolve from the compile command's working directory, including nested response files. Keep those files
+available when using a saved compilation database. Use a build configured with a GCC-style driver such as
+GCC or Clang. Expanding a response file from a CL-mode compiler does not make its arguments compatible
+with this syntax checker.
 
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
@@ -653,7 +672,9 @@ The report lists observed per-case outcomes, added and missing names, diagnostic
 In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content changes. `case_equal` compares the
 retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
 outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
-fingerprint comparisons are null when the case was observed on only one side.
+fingerprint comparisons are null when the case was observed on only one side. The text report shows up to 50
+noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps. Use
+`--json` for the full lists, including unchanged passing cases.
 
 ## Checker scripts
 
@@ -668,6 +689,8 @@ fingerprint comparisons are null when the case was observed on only one side.
 - `tools/compare_configure_checks.py <baseline> <candidate>` compares the recognized configure checks in two CMake caches without writing anything. It prints a JSON object with `added`, `removed` and `changed` lists. Exit status 0 means the recognized checks match, 1 means they differ, and 2 means the command could not read or compare the inputs.
   Each record includes the check value and its CMake help text. A help-text-only difference also appears in `changed`,
   with both the `before` and `after` records.
+  The comparison includes recognized architecture-dependent type-size and TRY_COMPILE records even when seed
+  generation omits those records from the same cache.
 - `tools/sanitizer_report.py <junit> --json` writes structured sanitizer triage to stdout. If you also pass
   `--summary FILE`, it appends Markdown to that file. Exit status 0 means there were no unexpected failures,
   1 means at least one unexpected failure, and 2 means the input or output could not be processed.
