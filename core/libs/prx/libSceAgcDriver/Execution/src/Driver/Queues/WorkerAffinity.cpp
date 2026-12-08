@@ -43,6 +43,8 @@ void NameDriverThread(const char* name) {
 #ifdef _WIN32
     const HRESULT nameResult = ThreadName::SetCurrent(name);
     if (FAILED(nameResult)) std::fprintf(stderr, "[thread-name] could not name %s (0x%08lx)\n", name, static_cast<unsigned long>(nameResult));
+#elif defined(__linux__)
+    if (const int error = ThreadName::SetCurrent(name); error != 0) std::fprintf(stderr, "[thread-name] could not name %s (errno %d)\n", name, error);
 #elif defined(__APPLE__)
     const int nameResult = pthread_setname_np(name);
     if (nameResult != 0) std::fprintf(stderr, "[thread-name] could not name %s (%s)\n", name, std::strerror(nameResult));

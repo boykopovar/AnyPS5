@@ -117,6 +117,20 @@ class AbSplitTests(unittest.TestCase):
                         self.assertRegex(run.stdout, r"GPU busy ms/frame +105\.00 +130\.00 +\+25\.00 +\+23\.8% +-")
                         self.assertNotIn("(n 1)", run.stdout)
 
+    def test_missing_phase_boundary_omits_unverified_present_rate(self):
+        lines = log()
+        missing_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase B 1 begins"))
+        next_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase A 2 begins"))
+        complete = ab_split.split(lines)["phases"]
+        incomplete = ab_split.split(lines[:missing_begin] + lines[next_begin:])["phases"]
+
+        self.assertEqual(complete[0]["end_present"], 140)
+        self.assertIsNone(incomplete[0]["end_present"])
+        self.assertNotIn("presents/10s", incomplete[0]["metrics"])
+        self.assertNotIn("frame ms", incomplete[0]["metrics"])
+        self.assertEqual(incomplete[0]["metrics"]["GPU busy ms/frame"], complete[0]["metrics"]["GPU busy ms/frame"])
+        self.assertEqual(incomplete[1], complete[2])
+
     def test_concatenated_runs_cannot_mix_phase_statistics(self):
         lines = log() + log()
         with self.assertRaisesRegex(ValueError, "multiple A/B runs"):

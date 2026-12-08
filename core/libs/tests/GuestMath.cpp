@@ -1023,6 +1023,30 @@ static void CheckExp2OverflowRounding() {
     }
 }
 
+static void CheckExpCoshOverflowRounding() {
+    const RestoreFloatingPointState saved;
+    constexpr int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    constexpr double arguments[] = {709.9, 711.0, -711.0};
+    for (const int mode : modes) {
+        Require(std::fesetround(mode) == 0);
+        for (std::size_t index = 0; index < std::size(arguments); ++index) {
+            errno = 0;
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            const double result = index == 0 ? exp_nid_postfix(arguments[index]) : cosh_nid_postfix(arguments[index]);
+            Require(errno == ERANGE);
+            Require(std::isinf(result) && result > 0);
+            Require(std::fetestexcept(FE_OVERFLOW | FE_INEXACT) == (FE_OVERFLOW | FE_INEXACT));
+        }
+        errno = 0;
+        const double underflow = exp_nid_postfix(-745.2);
+        Require(errno == ERANGE);
+        Require(std::bit_cast<std::uint64_t>(underflow) == (mode == FE_UPWARD ? 1u : 0u));
+        errno = 0;
+        const double finite = cosh_nid_postfix(710.4);
+        Require(errno == 0 && std::isfinite(finite) && finite > 0x1p1023);
+    }
+}
+
 static void CheckNearbyintEnvironment() {
     const RestoreFloatingPointState saved;
     const struct {
@@ -3007,6 +3031,38 @@ static void CheckIntegerConversions() {
     Require(atol_nid_postfix("9223372036854775808") == INT64_MIN && atoll_nid_postfix("-9223372036854775809") == INT64_MAX && *__error_nid_postfix() == 0);
     Require(atol_nid_postfix("99999999999999999999") == -1 && *__error_nid_postfix() == ERANGE);
     *__error_nid_postfix() = 0;
+}
+
+static void CheckConversionEndPointers() {
+    const auto rejects = [](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    auto** const unmapped = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    static char* const readOnly = nullptr;
+    auto** const readOnlyEnd = const_cast<char**>(&readOnly);
+    *__error_nid_postfix() = 71;
+    Require(rejects([&] { strtod_nid_postfix("1.5", unmapped); }) && *__error_nid_postfix() == 71);
+    Require(rejects([&] { strtof_nid_postfix("1.5", unmapped); }));
+    Require(rejects([&] { strtold_nid_postfix("1.5", unmapped); }));
+    Require(rejects([&] { strtod_nid_postfix("nan(5)", unmapped); }));
+    Require(rejects([&] { strtof_nid_postfix("nan(5)", unmapped); }));
+    Require(rejects([&] { strtod_nid_postfix("1.5", readOnlyEnd); }));
+    Require(rejects([&] { strtol_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoul_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoll_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoull_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoimax_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoumax_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { _Stoul_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { _Stoull_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtol_nid_postfix("12", unmapped, 1); }));
+    Require(rejects([&] { strtol_nid_postfix("0b1", unmapped, 0); }));
+    Require(rejects([&] { strtol_nid_postfix("12", readOnlyEnd, 10); }));
 }
 
 static bool Near(double value, double expected, double tolerance) { return std::abs(value - expected) <= tolerance * std::abs(expected); }
@@ -5372,6 +5428,7 @@ int main() {
     CheckMissingClassificationExports();
     CheckFloatMathExports();
     CheckIntegerConversions();
+    CheckConversionEndPointers();
     CheckCbrtfConsoleBits();
     CheckCbrtlConsoleBits();
     CheckHypotlConsoleBits();
@@ -5707,6 +5764,7 @@ int main() {
     CheckSquareRoot();
     CheckExp2Errno();
     CheckExp2OverflowRounding();
+    CheckExpCoshOverflowRounding();
     CheckFloorAndCeilWithDenormalsAreZero();
     CheckExactOperations();
     CheckIlogbReadsTheBits();
