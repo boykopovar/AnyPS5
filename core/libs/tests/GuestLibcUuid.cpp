@@ -80,6 +80,48 @@ static void ReleasePage(unsigned char* page) {
 #endif
 }
 
+static unsigned char* WritableThenReadOnlyPages() {
+    const std::size_t bytes = PageBytes();
+#ifdef _WIN32
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, bytes * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(pages != nullptr);
+    std::memset(pages, 0x5a, bytes * 2);
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + bytes, bytes, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, bytes * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* pages = static_cast<unsigned char*>(mapped);
+    std::memset(pages, 0x5a, bytes * 2);
+    Require(mprotect(pages + bytes, bytes, PROT_READ) == 0);
+#endif
+    return pages;
+}
+
+static void ReleasePages(unsigned char* pages) {
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, PageBytes() * 2);
+#endif
+}
+
+static void RequireNoPartialWrite() {
+    const std::size_t page = PageBytes();
+    unsigned char* pages = WritableThenReadOnlyPages();
+    unsigned char* edge = pages + page - 8;
+    GuestUuid sample{};
+    sample.time_low = 0x01020304u;
+    std::uint8_t encoded[16];
+    std::memset(encoded, 0xa5, sizeof(encoded));
+    Require(Throws([&] { uuid_enc_le_nid_postfix(edge, &sample); }));
+    Require(Throws([&] { uuid_enc_be_nid_postfix(edge, &sample); }));
+    Require(Throws([&] { uuid_dec_le_nid_postfix(encoded, reinterpret_cast<GuestUuid*>(edge)); }));
+    Require(Throws([&] { uuid_dec_be_nid_postfix(encoded, reinterpret_cast<GuestUuid*>(edge)); }));
+    for (std::size_t i = 0; i < 2 * page; ++i) Require(pages[i] == 0x5a);
+    ReleasePages(pages);
+}
+
 static void RequireGuestAccessGuards() {
     auto* readOnly = ProtectedPage(true);
     auto* unreadable = ProtectedPage(false);
@@ -187,5 +229,6 @@ int main() {
     Require(uuid_equal_nid_postfix(nullptr, &nil, nullptr) == 1);
     Require(uuid_equal_nid_postfix(&sample, &later, nullptr) == 0);
     RequireGuestAccessGuards();
+    RequireNoPartialWrite();
     return 0;
 }
