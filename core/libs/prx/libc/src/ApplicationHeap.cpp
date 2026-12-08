@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
@@ -30,11 +31,13 @@ using UsableSize = std::size_t (APS5_VABI *)(void*);
 
 std::mutex heapMutex;
 std::array<void*, 10> heapApi{};
+std::atomic<const std::array<void*, 10>*> publishedApi{nullptr};
 std::atomic<int> heapKind{0};
 std::once_flag heapInitialization;
 std::exception_ptr heapFailure;
 Initialize heapFinalize = nullptr;
 bool heapFinalized = false;
+bool heapFinalizing = false;
 thread_local bool heapCallbackActive = false;
 
 void* APS5_VABI defaultAllocate(std::size_t bytes) { return GuestHeap::GuestHeapAllocate_nid_postfix(bytes); }
@@ -84,7 +87,7 @@ TValue read(const void* pointer, std::size_t offset) {
 }
 
 void ensureInitialized(std::unique_lock<std::mutex>& lock) {
-    if (heapApi[0] != nullptr || heapFailure || heapFinalized) return;
+    if (heapApi[0] != nullptr || heapFailure || heapFinalized || heapFinalizing) return;
     lock.unlock();
     ApplicationHeapInitialize_nid_no_patch(ApplicationProcessParameters_nid_no_patch());
     lock.lock();
@@ -92,13 +95,17 @@ void ensureInitialized(std::unique_lock<std::mutex>& lock) {
 
 template<typename TCallback>
 TCallback callback(std::size_t index) {
+    static_assert(sizeof(TCallback) == sizeof(void*));
+    TCallback result;
+    if (const auto* api = publishedApi.load(std::memory_order_acquire); api != nullptr && (*api)[index] != nullptr) {
+        std::memcpy(&result, &(*api)[index], sizeof(result));
+        return result;
+    }
     std::unique_lock lock(heapMutex);
     ensureInitialized(lock);
     if (heapFailure) std::rethrow_exception(heapFailure);
     if (heapFinalized) throw std::runtime_error("application heap: allocator has been finalized");
     if (heapApi[index] == nullptr) throw std::runtime_error("application heap: allocator API is not registered");
-    static_assert(sizeof(TCallback) == sizeof(void*));
-    TCallback result;
     std::memcpy(&result, &heapApi[index], sizeof(result));
     return result;
 }
@@ -116,12 +123,20 @@ void finalize() {
     Initialize finalizeCallback = nullptr;
     {
         std::lock_guard lock(heapMutex);
-        if (heapFinalized || heapFailure) return;
+        if (heapFinalized || heapFinalizing || heapFailure) return;
+        heapFinalizing = true;
         finalizeCallback = heapFinalize;
+        heapFinalize = nullptr;
     }
+    struct FinalizeGuard {
+        ~FinalizeGuard() {
+            std::lock_guard lock(heapMutex);
+            heapFinalized = true;
+            heapFinalizing = false;
+            publishedApi.store(nullptr, std::memory_order_release);
+        }
+    } guard;
     if (finalizeCallback != nullptr) finalizeCallback();
-    std::lock_guard lock(heapMutex);
-    heapFinalized = true;
 }
 
 struct HeapFinalizerRegistration {
@@ -148,8 +163,9 @@ void ApplicationHeapRegister_nid_no_patch(void* const* api) {
     if (heapFailure) std::rethrow_exception(heapFailure);
     if (heapFinalized) throw std::runtime_error("application heap: allocator has been finalized");
     if (heapApi[0] != nullptr && heapApi != replacement) throw std::runtime_error("application heap: cannot replace an active allocator");
-    heapApi = replacement;
+    if (heapApi[0] == nullptr) heapApi = replacement;
     heapKind.store(replacement == defaultApi() ? 1 : 2, std::memory_order_release);
+    publishedApi.store(&heapApi, std::memory_order_release);
 }
 
 bool ApplicationHeapDefault_nid_no_patch() {
@@ -193,6 +209,9 @@ void ApplicationHeapInitialize_nid_no_patch(const void* processParameters) {
         } catch (...) {
             std::lock_guard lock(heapMutex);
             heapFailure = std::current_exception();
+            heapFinalize = nullptr;
+            heapKind.store(0, std::memory_order_release);
+            publishedApi.store(nullptr, std::memory_order_release);
         }
     });
     std::lock_guard lock(heapMutex);
@@ -259,8 +278,14 @@ extern "C" void APS5_VABI scriptingFreeMem_nid_postfix(void* pointer) {
 
 void* ApplicationHeapRealign_nid_no_patch(void* pointer, std::size_t bytes, std::size_t alignment) {
     if (bytes == 0 && !ApplicationHeapDefault_nid_no_patch()) {
-        ApplicationHeapFree_nid_no_patch(pointer);
-        return nullptr;
+        if (pointer != nullptr) {
+            ApplicationHeapFree_nid_no_patch(pointer);
+            return nullptr;
+        }
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+            *__error_nid_postfix() = 22;
+            return nullptr;
+        }
     }
     requireAlignment(alignment);
     Realign realign;

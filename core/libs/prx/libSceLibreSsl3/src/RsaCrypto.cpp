@@ -524,6 +524,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -535,10 +536,12 @@
 #include <utility>
 #include <vector>
 #include "mbedtls/bignum.h"
+#include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
 namespace {
@@ -620,15 +623,22 @@ void Wipe(void* memory, std::size_t bytes) {
 
 const LibreSsl3Bignum& RequireComponent(const void* component, const char* function, const char* name) {
     if (!component) Reject(std::string(function) + ": null " + name);
+    if (!GuestReadable_nid_no_patch(component, sizeof(LibreSsl3Bignum))) GuestFault_nid_no_patch(function);
     const auto& value = *static_cast<const LibreSsl3Bignum*>(component);
     if (value.top < 0 || value.top > std::numeric_limits<int>::max() / 64)
         Reject(std::string(function) + ": " + name + " limb count out of range");
     if (value.capacity < value.top)
         Reject(std::string(function) + ": " + name + " limb capacity is below its limb count");
     if (value.top != 0 && value.data == nullptr) Reject(std::string(function) + ": null " + name + " limbs");
+    if (value.top != 0 && !GuestReadable_nid_no_patch(value.data, static_cast<std::size_t>(value.top) * sizeof(*value.data)))
+        GuestFault_nid_no_patch(function);
     if (value.negative != 0)
         NotImplemented_nid_no_patch((std::string(function) + ": a negative " + name).c_str());
     return value;
+}
+
+void RequireReadableRsa(const LibreSsl3Rsa* rsa, const char* function) {
+    if (!GuestReadable_nid_no_patch(rsa, sizeof(*rsa))) GuestFault_nid_no_patch(function);
 }
 
 int BitCount(const LibreSsl3Bignum& value) {
@@ -776,6 +786,12 @@ int PrimalityCheck(const Number& candidate, const char* function) {
     if (status == MBEDTLS_ERR_MPI_NOT_ACCEPTABLE) return 0;
     HandleMbedtls(status, function);
     return -1;
+}
+
+bool Magnitude(Number& number, const char* function) {
+    if (mbedtls_mpi_cmp_int(&number.value, 0) >= 0) return true;
+    Number zero;
+    return Subtract(number, zero, number, function);
 }
 
 bool CheckedRemainder(Number& result, const Number& value, const Number& modulus, const char* function) {
@@ -931,6 +947,7 @@ bool PublicPower(const LibreSsl3Rsa& rsa, const Number& value, Number& result, c
 bool PublicComponents(const LibreSsl3Rsa* rsa, const char* function, const LibreSsl3Bignum*& modulus,
     const LibreSsl3Bignum*& exponent) {
     if (!rsa) Reject(std::string(function) + ": null key");
+    RequireReadableRsa(rsa, function);
     modulus = &RequireComponent(rsa->n, function, "modulus");
     if (BitCount(*modulus) > MaximumModulusBits) {
         QueueError(ReasonModulusTooLarge);
@@ -955,6 +972,7 @@ bool WriteOutput(unsigned char* to, int size, const Number& result, const char* 
 
 int ModulusByteCount(const LibreSsl3Rsa* rsa, const char* function) {
     if (!rsa) Reject(std::string(function) + ": null key");
+    RequireReadableRsa(rsa, function);
     return ByteCount(RequireComponent(rsa->n, function, "modulus"));
 }
 
@@ -1053,6 +1071,7 @@ std::span<const unsigned char> DigestIdentifier(int type) {
     static constexpr unsigned char Sha256[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
     static constexpr unsigned char Sha384[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02};
     static constexpr unsigned char Sha512[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03};
+    static constexpr unsigned char Sha512_256[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x06};
     switch (type) {
     case 4: return Md5;
     case 64: return Sha1;
@@ -1062,6 +1081,7 @@ std::span<const unsigned char> DigestIdentifier(int type) {
     case 673: return Sha384;
     case 674: return Sha512;
     case 675: return Sha224;
+    case 1030: return Sha512_256;
     default: return {};
     }
 }
@@ -1109,8 +1129,20 @@ bool EncodeDigestInfo(int type, const unsigned char* message, unsigned int messa
 
 void CheckSignatureMethod(const LibreSsl3Rsa* rsa, const char* function) {
     if (!rsa) Reject(std::string(function) + ": a null key");
+    RequireReadableRsa(rsa, function);
     if (rsa->flags & LibreSsl3RsaFlagSignVerify)
         NotImplemented_nid_no_patch((std::string(function) + ": a key flagged for method signatures").c_str());
+}
+
+LibreSslRsa* ParentRsa(const LibreSsl3Rsa* rsa, const char* function) {
+    if (!rsa) return nullptr;
+    LibreSsl3Rsa copy{};
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy));
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(function);
+    if (!copy.method) return nullptr;
+    return reinterpret_cast<LibreSslRsa*>(const_cast<LibreSsl3Rsa*>(rsa));
 }
 
 } // namespace
@@ -1123,7 +1155,36 @@ int RsaByteCount_nid_no_patch(const LibreSsl3Rsa* rsa) {
 
 int RsaBitCount_nid_no_patch(const LibreSsl3Rsa* rsa) {
     if (!rsa) Reject("RSA_bits: null key");
+    RequireReadableRsa(rsa, "RSA_bits");
     return BitCount(RequireComponent(rsa->n, "RSA_bits", "modulus"));
+}
+
+int RsaSecurityBits_nid_no_patch(const LibreSsl3Rsa* rsa) {
+    if (!rsa) Reject("RSA_security_bits: null key");
+    RequireReadableRsa(rsa, "RSA_security_bits");
+    const int bits = BitCount(RequireComponent(rsa->n, "RSA_security_bits", "modulus"));
+    if (bits >= 15360) return 256;
+    if (bits >= 7680) return 192;
+    if (bits >= 3072) return 128;
+    if (bits >= 2048) return 112;
+    if (bits >= 1024) return 80;
+    return 0;
+}
+
+int RsaPublicCompare_nid_no_patch(const LibreSsl3Rsa* first, const LibreSsl3Rsa* second) {
+    const auto component = [](const LibreSsl3Rsa* rsa, std::size_t offset) {
+        const void* value = nullptr;
+        const auto address = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(rsa) + offset);
+        if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch("EVP_PKEY_cmp");
+        return value;
+    };
+    const auto same = [&](std::size_t offset, const char* name) {
+        const void* const right = component(second, offset);
+        const void* const left = component(first, offset);
+        if (!left || !right) return left == right;
+        return CompareComponents(RequireComponent(right, "EVP_PKEY_cmp", name), RequireComponent(left, "EVP_PKEY_cmp", name)) == 0;
+    };
+    return same(offsetof(LibreSsl3Rsa, n), "modulus") && same(offsetof(LibreSsl3Rsa, e), "exponent") ? 1 : 0;
 }
 
 int RsaComponentBits_nid_no_patch(const void* component) {
@@ -1180,15 +1241,27 @@ LibreSsl3Bignum* DuplicateRsaBignum_nid_no_patch(const LibreSsl3Bignum* number) 
 
 void FreeRsa_nid_no_patch(LibreSsl3Rsa* rsa) {
     if (!rsa) return;
-    const int remaining = std::atomic_ref<std::int32_t>(rsa->references).fetch_add(-1) - 1;
-    if (remaining > 0) return;
-    if (rsa->pss || rsa->blinding || rsa->mtBlinding || rsa->extraData)
-        NotImplemented_nid_no_patch("RSA_free of a key holding PSS parameters, blinding state or extra data");
-    if (rsa->methodModN || rsa->methodModP || rsa->methodModQ || rsa->method)
-        NotImplemented_nid_no_patch("RSA_free of a key with method data");
-    for (void* component : {rsa->n, rsa->e, rsa->d, rsa->p, rsa->q, rsa->dmp1, rsa->dmq1, rsa->iqmp})
-        BN_clear_free_nid_postfix(static_cast<LibreSsl3Bignum*>(component));
-    Wipe(rsa, sizeof(*rsa));
+    struct ErrnoRestore {
+        int saved = errno;
+        ~ErrnoRestore() { errno = saved; }
+    } const restoreErrno;
+    LibreSsl3Rsa copy{};
+    if (!GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy)))
+        throw std::invalid_argument(std::string(__func__) + ": unreadable rsa");
+    {
+        const GuestArena::HostWrite writeGuard(rsa, sizeof(*rsa));
+        if (!writeGuard.Open() || !GuestWritable_nid_no_patch(rsa, sizeof(*rsa)))
+            throw std::invalid_argument(std::string(__func__) + ": unwritable rsa");
+        const int remaining = std::atomic_ref<std::int32_t>(rsa->references).fetch_add(-1) - 1;
+        if (remaining > 0) return;
+        if (copy.pss || copy.blinding || copy.mtBlinding || copy.extraData)
+            NotImplemented_nid_no_patch("RSA_free of a key holding PSS parameters, blinding state or extra data");
+        if (copy.methodModN || copy.methodModP || copy.methodModQ || copy.method)
+            NotImplemented_nid_no_patch("RSA_free of a key with method data");
+        for (void* component : {copy.n, copy.e, copy.d, copy.p, copy.q, copy.dmp1, copy.dmq1, copy.iqmp})
+            BN_clear_free_nid_postfix(static_cast<LibreSsl3Bignum*>(component));
+        Wipe(rsa, sizeof(*rsa));
+    }
     free_nid_postfix(rsa);
 }
 
@@ -1818,6 +1891,27 @@ int RsaVerifyPkcs1PssMgf1_nid_no_patch(const LibreSsl3Rsa* rsa, const unsigned c
 
 extern "C" {
 
+void APS5_VABI RSA_free_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa) {
+    if (!rsa) return;
+    LibreSsl3Rsa copy{};
+    {
+        struct ErrnoRestore {
+            int saved = errno;
+            ~ErrnoRestore() { errno = saved; }
+        } const restoreErrno;
+        if (!GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy)))
+            throw std::invalid_argument(std::string(__func__) + ": unreadable rsa");
+        if (copy.method) {
+            const GuestArena::HostWrite writeGuard(rsa, sizeof(*rsa));
+            if (!writeGuard.Open() || !GuestWritable_nid_no_patch(rsa, sizeof(*rsa)))
+                throw std::invalid_argument(std::string(__func__) + ": unwritable rsa");
+            LibreSslRsaFree_nid_no_patch(reinterpret_cast<LibreSslRsa*>(rsa));
+            return;
+        }
+    }
+    LibreSsl3::FreeRsa_nid_no_patch(rsa);
+}
+
 LibreSsl3Rsa* APS5_VABI RSA_new_nid_disambig1_nid_postfix() {
     auto* rsa = static_cast<LibreSsl3Rsa*>(calloc_nid_postfix(1, sizeof(LibreSsl3Rsa)));
     if (!rsa) {
@@ -1826,6 +1920,56 @@ LibreSsl3Rsa* APS5_VABI RSA_new_nid_disambig1_nid_postfix() {
     }
     rsa->references = 1;
     return rsa;
+}
+
+int APS5_VABI RSA_size_nid_disambig1_nid_postfix(const LibreSsl3Rsa* rsa) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaSize_nid_no_patch(parent);
+    return LibreSsl3::RsaByteCount_nid_no_patch(rsa);
+}
+
+int APS5_VABI RSA_flags_nid_disambig1_nid_postfix(const LibreSsl3Rsa* rsa) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaFlags_nid_no_patch(parent);
+    return 0;
+}
+
+int APS5_VABI RSA_public_encrypt_nid_disambig1_nid_postfix(int length, const unsigned char* from, unsigned char* to, LibreSsl3Rsa* rsa, int padding) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaPublicEncrypt_nid_no_patch(length, from, to, parent, padding);
+    return LibreSsl3::RsaPublicEncrypt_nid_no_patch(length, from, to, rsa, padding);
+}
+
+int APS5_VABI RSA_public_decrypt_nid_disambig1_nid_postfix(int length, const unsigned char* from, unsigned char* to, LibreSsl3Rsa* rsa, int padding) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaPublicDecrypt_nid_no_patch(length, from, to, parent, padding);
+    return LibreSsl3::RsaPublicDecrypt_nid_no_patch(length, from, to, rsa, padding);
+}
+
+int APS5_VABI RSA_private_encrypt_nid_disambig1_nid_postfix(int length, const unsigned char* from, unsigned char* to, LibreSsl3Rsa* rsa, int padding) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaPrivateEncrypt_nid_no_patch(length, from, to, parent, padding);
+    return LibreSsl3::RsaPrivateEncrypt_nid_no_patch(length, from, to, rsa, padding);
+}
+
+int APS5_VABI RSA_private_decrypt_nid_disambig1_nid_postfix(int length, const unsigned char* from, unsigned char* to, LibreSsl3Rsa* rsa, int padding) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaPrivateDecrypt_nid_no_patch(length, from, to, parent, padding);
+    return LibreSsl3::RsaPrivateDecrypt_nid_no_patch(length, from, to, rsa, padding);
+}
+
+int APS5_VABI RSA_sign_nid_disambig1_nid_postfix(int type, const unsigned char* message, unsigned int messageLength, unsigned char* signature, unsigned int* signatureLength, LibreSsl3Rsa* rsa) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaSign_nid_no_patch(type, message, messageLength, signature, signatureLength, parent);
+    return LibreSsl3::RsaSign_nid_no_patch(type, message, messageLength, signature, signatureLength, rsa);
+}
+
+int APS5_VABI RSA_verify_nid_disambig1_nid_postfix(int type, const unsigned char* message, unsigned int messageLength, const unsigned char* signature, unsigned int signatureLength, LibreSsl3Rsa* rsa) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaVerify_nid_no_patch(type, message, messageLength, signature, signatureLength, parent);
+    return LibreSsl3::RsaVerify_nid_no_patch(type, message, messageLength, signature, signatureLength, rsa);
+}
+
+int APS5_VABI RSA_padding_add_PKCS1_PSS_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa, unsigned char* encoded, const unsigned char* messageHash, const LibreSsl3::DigestMethod* digest, int saltLength) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaPaddingAddPkcs1Pss_nid_no_patch(parent, encoded, messageHash, reinterpret_cast<const EvpMd*>(digest), saltLength);
+    return LibreSsl3::RsaPaddingAddPkcs1PssMgf1_nid_no_patch(rsa, encoded, messageHash, digest, nullptr, saltLength);
+}
+
+int APS5_VABI RSA_verify_PKCS1_PSS_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa, const unsigned char* messageHash, const LibreSsl3::DigestMethod* digest, const unsigned char* encoded, int saltLength) {
+    if (auto* parent = ParentRsa(rsa, __func__)) return LibreSslRsaVerifyPkcs1Pss_nid_no_patch(parent, messageHash, reinterpret_cast<const EvpMd*>(digest), encoded, saltLength);
+    return LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, messageHash, digest, nullptr, encoded, saltLength);
 }
 
 int APS5_VABI RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(LibreSsl3Rsa* rsa, unsigned char* encoded,
@@ -1840,18 +1984,24 @@ int APS5_VABI RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(LibreSsl3Rsa* rsa, unsi
 
 int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa) {
     constexpr auto function = "RSA_check_key";
-    if (!rsa) NotImplemented_nid_no_patch("RSA_check_key of a null key");
-    if (!rsa->p || !rsa->q || !rsa->n || !rsa->e || !rsa->d) {
+    const auto field = [rsa](std::size_t offset) {
+        void* value = nullptr;
+        const auto address = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(rsa) + offset);
+        if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch("RSA_check_key");
+        return value;
+    };
+    LibreSsl3Rsa key{};
+    if (!(key.p = field(offsetof(LibreSsl3Rsa, p))) || !(key.q = field(offsetof(LibreSsl3Rsa, q))) ||
+        !(key.n = field(offsetof(LibreSsl3Rsa, n))) || !(key.e = field(offsetof(LibreSsl3Rsa, e))) ||
+        !(key.d = field(offsetof(LibreSsl3Rsa, d)))) {
         QueueError(ReasonValueMissing);
         return 0;
     }
-    const auto p = ComponentNumber(RequireComponent(rsa->p, function, "p"), function);
-    const auto q = ComponentNumber(RequireComponent(rsa->q, function, "q"), function);
-    const auto n = ComponentNumber(RequireComponent(rsa->n, function, "n"), function);
-    const auto e = ComponentNumber(RequireComponent(rsa->e, function, "e"), function);
-    const auto d = ComponentNumber(RequireComponent(rsa->d, function, "d"), function);
-    if (mbedtls_mpi_cmp_int(&p.value, 0) == 0 || mbedtls_mpi_cmp_int(&q.value, 0) == 0)
-        NotImplemented_nid_no_patch("RSA_check_key of a key with a zero prime factor");
+    const auto p = ComponentNumber(RequireComponent(key.p, function, "p"), function);
+    const auto q = ComponentNumber(RequireComponent(key.q, function, "q"), function);
+    const auto n = ComponentNumber(RequireComponent(key.n, function, "n"), function);
+    const auto e = ComponentNumber(RequireComponent(key.e, function, "e"), function);
+    const auto d = ComponentNumber(RequireComponent(key.d, function, "d"), function);
     auto result = 1;
     if (IsOne(e)) {
         result = 0;
@@ -1883,14 +2033,15 @@ int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa) {
     Number congruence;
     if (!HandleMbedtls(mbedtls_mpi_lset(&one.value, 1), function) || !Subtract(pMinusOne, p, one, function) ||
         !Subtract(qMinusOne, q, one, function) ||
-        !HandleMbedtls(mbedtls_mpi_mul_mpi(&product.value, &pMinusOne.value, &qMinusOne.value), function) ||
-        !HandleMbedtls(mbedtls_mpi_gcd(&divisor.value, &pMinusOne.value, &qMinusOne.value), function))
+        !HandleMbedtls(mbedtls_mpi_mul_mpi(&product.value, &pMinusOne.value, &qMinusOne.value), function))
         return -1;
-    if (mbedtls_mpi_cmp_int(&divisor.value, 0) == 0) {
+    if (mbedtls_mpi_cmp_int(&qMinusOne.value, 0) == 0) {
         QueueBigNumberError(BigNumberReasonDivisionByZero);
         return -1;
     }
-    if (!HandleMbedtls(mbedtls_mpi_div_mpi(&lcm.value, nullptr, &product.value, &divisor.value), function) ||
+    if (!HandleMbedtls(mbedtls_mpi_gcd(&divisor.value, &pMinusOne.value, &qMinusOne.value), function) ||
+        !HandleMbedtls(mbedtls_mpi_div_mpi(&lcm.value, nullptr, &product.value, &divisor.value), function) ||
+        !Magnitude(lcm, function) ||
         !HandleMbedtls(mbedtls_mpi_mul_mpi(&product.value, &d.value, &e.value), function) ||
         !CheckedRemainder(congruence, product, lcm, function))
         return -1;
@@ -1898,11 +2049,14 @@ int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa) {
         result = 0;
         QueueError(ReasonDeNotCongruentToOne);
     }
-    if (!rsa->dmp1 || !rsa->dmq1 || !rsa->iqmp) return result;
-    const auto dmp1 = ComponentNumber(RequireComponent(rsa->dmp1, function, "dmp1"), function);
-    const auto dmq1 = ComponentNumber(RequireComponent(rsa->dmq1, function, "dmq1"), function);
-    const auto iqmp = ComponentNumber(RequireComponent(rsa->iqmp, function, "iqmp"), function);
+    if (!(key.dmp1 = field(offsetof(LibreSsl3Rsa, dmp1))) || !(key.dmq1 = field(offsetof(LibreSsl3Rsa, dmq1))) ||
+        !(key.iqmp = field(offsetof(LibreSsl3Rsa, iqmp))))
+        return result;
+    const auto dmp1 = ComponentNumber(RequireComponent(key.dmp1, function, "dmp1"), function);
+    const auto dmq1 = ComponentNumber(RequireComponent(key.dmq1, function, "dmq1"), function);
+    const auto iqmp = ComponentNumber(RequireComponent(key.iqmp, function, "iqmp"), function);
     Number reduced;
+    if (!Magnitude(pMinusOne, function) || !Magnitude(qMinusOne, function)) return -1;
     if (!CheckedRemainder(reduced, d, pMinusOne, function)) return -1;
     if (mbedtls_mpi_cmp_mpi(&reduced.value, &dmp1.value) != 0) {
         result = 0;
@@ -1912,6 +2066,10 @@ int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa) {
     if (mbedtls_mpi_cmp_mpi(&reduced.value, &dmq1.value) != 0) {
         result = 0;
         QueueError(ReasonDmq1NotCongruentToD);
+    }
+    if (mbedtls_mpi_cmp_int(&p.value, 0) == 0) {
+        QueueBigNumberError(BigNumberReasonDivisionByZero);
+        return -1;
     }
     const auto inverse = mbedtls_mpi_inv_mod(&reduced.value, &q.value, &p.value);
     if (inverse == MBEDTLS_ERR_MPI_NOT_ACCEPTABLE) QueueBigNumberError(BigNumberReasonNoInverse);
