@@ -4429,28 +4429,28 @@ void sweepMirrors(std::uint64_t neededBytes, std::uint64_t protectAddress) {
         if (buildingBlocks != nullptr) {
             for (const auto& block : *buildingBlocks) queued.insert(block.mirror);
         }
-        while (state.heapBytes + neededBytes > heapMirrorBudget()) {
-            auto victim = state.entries.end();
-            for (auto it = state.entries.begin(); it != state.entries.end(); ++it) {
-                if (!it->second->heap || it->first == protectAddress || queued.count(it->second.get()) != 0) continue;
-                const bool buildingHolds = buildingBufferMemory != nullptr && buildingBufferMemory->HoldsMirror(it->second);
-                const auto allowedCount = (buildingHolds && !it->second->writable) ? 2 : 1;
-                if (it->second.use_count() == allowedCount) {
-                    if (victim == state.entries.end()) {
-                        victim = it;
-                    } else if (it->second->lastDispatch != victim->second->lastDispatch) {
-                        if (it->second->lastDispatch < victim->second->lastDispatch) victim = it;
-                    } else if (it->second->writable != victim->second->writable) {
-                        if (!it->second->writable && victim->second->writable) victim = it;
-                    } else if (it->first < victim->first) {
-                        victim = it;
-                    }
-                }
-            }
-            if (victim == state.entries.end()) break;
+        std::unordered_set<const ImageMirror*> held;
+        if (buildingBufferMemory != nullptr) {
+            const auto mirrors = buildingBufferMemory->HeldMirrors();
+            held.insert(mirrors.begin(), mirrors.end());
+        }
+        std::vector<std::map<std::uint64_t, std::shared_ptr<ImageMirror>>::iterator> candidates;
+        for (auto it = state.entries.begin(); it != state.entries.end(); ++it) {
+            if (!it->second->heap || it->first == protectAddress || queued.count(it->second.get()) != 0) continue;
+            const bool buildingHolds = held.count(it->second.get()) != 0;
+            const auto allowedCount = (buildingHolds && !it->second->writable) ? 2 : 1;
+            if (it->second.use_count() == allowedCount) candidates.push_back(it);
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
+            if (left->second->lastDispatch != right->second->lastDispatch) return left->second->lastDispatch < right->second->lastDispatch;
+            if (left->second->writable != right->second->writable) return !left->second->writable;
+            return left->first < right->first;
+        });
+        for (const auto& victim : candidates) {
+            if (state.heapBytes + neededBytes <= heapMirrorBudget()) break;
             if (buildingBufferMemory != nullptr) {
                 buildingBufferMemory->RecordEvicted(victim->first);
-                if (buildingBufferMemory->HoldsMirror(victim->second)) {
+                if (held.erase(victim->second.get()) != 0) {
                     buildingBufferMemory->EvictMirror(victim->second);
                 }
             }
@@ -5889,11 +5889,12 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     totals.snapshotsUs = 0;
 }
 
-bool GuestBufferMemory::HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const {
+std::vector<const ImageMirror*> GuestBufferMemory::HeldMirrors() const {
+    std::vector<const ImageMirror*> held;
     for (const auto& region : regions) {
-        if (region.mirror == mirror) return true;
+        if (region.mirror != nullptr) held.push_back(region.mirror.get());
     }
-    return false;
+    return held;
 }
 
 bool GuestBufferMemory::EvictMirror(const std::shared_ptr<ImageMirror>& mirror) {
