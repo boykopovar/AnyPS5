@@ -218,13 +218,15 @@ static_assert(std::is_same_v<decltype(&ures_getVersionByKey_nid_postfix),
                              void (APS5_VABI*)(const UResourceBundle*, const char*, std::uint8_t*, std::int32_t*)>);
 
 int main(int argc, char** argv) {
-    Require(argc == 2, "expected one argument: empty or data");
+    Require(argc == 2, "expected one argument: empty, bundled or data");
+    const std::string_view mode = argv[1];
+    Require(mode == "empty" || mode == "bundled" || mode == "data", "unknown data mode");
+    const bool hasData = mode != "empty";
     SetUpPages();
 
     alignas(16) static std::uint8_t storage[1024];
-    bool installed = false;
 
-    if (std::string_view(argv[1]) == "data") {
+    if (mode == "data") {
         auto image = TestIndex({ "de", "en_US" });
         std::memcpy(storage, image.data(), image.size());
 
@@ -234,7 +236,6 @@ int main(int argc, char** argv) {
         UErrorCode controlInstall = U_ZERO_ERROR;
         udata_setCommonData(storage, &controlInstall);
         Require(static_cast<int>(controlInstall) == 0, "install through bundled ICU, status " + std::to_string(static_cast<int>(controlInstall)));
-        installed = true;
     }
 
     {
@@ -246,7 +247,7 @@ int main(int argc, char** argv) {
         ures_openDirectFillIn_nid_postfix(&oursFill, GuestString(Package), GuestString(Item), &oursStatus);
         UErrorCode controlStatus = U_ZERO_ERROR;
         ures_openDirectFillIn(&controlFill, const_cast<char*>(Package), const_cast<char*>(Item), &controlStatus);
-        const std::int32_t expected = installed ? 0 : MissingResource;
+        const std::int32_t expected = hasData ? 0 : MissingResource;
         Require(oursStatus == expected, "our openDirectFillIn status " + std::to_string(oursStatus) + ", expected " + std::to_string(expected));
         Require(static_cast<int>(controlStatus) == expected, "bundled openDirectFillIn status " + std::to_string(static_cast<int>(controlStatus)));
     }
@@ -268,7 +269,7 @@ int main(int argc, char** argv) {
         ures_initStackObject(&oursBundle);
         std::int32_t oursOpen = 0;
         ures_openDirectFillIn_nid_postfix(&oursBundle, GuestString(Package), GuestString(Item), &oursOpen);
-        Require(oursOpen == (installed ? 0 : MissingResource), "our bundle for the key lookups, status " + std::to_string(oursOpen));
+        Require(oursOpen == (hasData ? 0 : MissingResource), "our bundle for the key lookups, status " + std::to_string(oursOpen));
 
         std::int32_t oursLength = -1;
         std::int32_t oursStatus = 0;
@@ -281,7 +282,7 @@ int main(int argc, char** argv) {
         int controlLength = -1;
         const char16_t* controlText = ures_getStringByKey(&controlBundle, "InstalledLocales", &controlLength, &controlStatus);
 
-        if (installed) {
+        if (hasData) {
             Require(oursStatus == TypeMismatch, "our table-key read status " + std::to_string(oursStatus));
             Require(controlStatus == TypeMismatch, "bundled table-key read status " + std::to_string(static_cast<int>(controlStatus)));
             Require(oursText == nullptr && controlText == nullptr, "a table key yields no string on either side");
@@ -304,7 +305,7 @@ int main(int argc, char** argv) {
         UErrorCode controlStatus = U_ZERO_ERROR;
         ures_openDirectFillIn(&controlBundle, const_cast<char*>(Package), const_cast<char*>(Item), &controlStatus);
 
-        if (installed) {
+        if (hasData) {
             ures_findSubResource_nid_postfix(&oursBundle, oursPath, &oursSub, &oursStatus);
             Require(oursStatus == 0, "our findSubResource status " + std::to_string(oursStatus));
             ures_findSubResource(&controlBundle, controlPath, &controlSub, &controlStatus);
