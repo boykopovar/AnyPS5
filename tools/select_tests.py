@@ -479,7 +479,14 @@ def ctest_rerun_arguments(arguments):
             if value is not None:
                 argument = f"{argument}={value}"
         normalized.append(argument)
-    return selectors.parse_known_args(normalized)[1]
+    selectors.add_argument("--preset", action="append", default=[])
+    selectors.add_argument("-C", "--build-config", action="append", default=[])
+    settings, remaining = selectors.parse_known_args(normalized)
+    preset_args = [f"--preset={name}" for name in settings.preset]
+    config_args = [arg for config in settings.build_config for arg in ("-C", config)]
+    index_only_selection = ["-U", "1", "-R", ".*", "-E", ".*"] if preset_args else []
+    registry_args = [*preset_args, *config_args, *index_only_selection]
+    return [*remaining, *registry_args], registry_args
 
 
 def main(argv=None):
@@ -524,6 +531,9 @@ def main(argv=None):
             return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
         arguments = args.arguments
         rerun_failed = "--rerun-failed" in arguments
+        registry_args = []
+        if rerun_failed:
+            arguments, registry_args = ctest_rerun_arguments(arguments)
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
         with ctest_index_file(indices) as index_file:
             if selection:
@@ -532,6 +542,11 @@ def main(argv=None):
                     names = [test["name"] for test in listing["tests"]]
                     if collections.Counter(names) != collections.Counter(selection.values()):
                         parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
+                    if registry_args:
+                        registry = ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file)
+                        expected = [selection[index] for index in sorted(selection, key=int)]
+                        if [test["name"] for test in registry["tests"]] != expected:
+                            parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
                     if rerun_failed:
                         failed_indices = ctest_failed_indices(command)
                         selection = {index: name for index, name in selection.items() if index in failed_indices}
@@ -540,7 +555,6 @@ def main(argv=None):
                 except (ValueError, RecursionError) as error:
                     parser.error(f"could not read the CTest test listing: {error}")
             if rerun_failed:
-                arguments = ctest_rerun_arguments(arguments)
                 Path(index_file).write_text(CTEST_INDEX_PREFIX + ",".join(selection) + "\n", encoding="utf-8")
             if selection:
                 command.append("--no-tests=error")

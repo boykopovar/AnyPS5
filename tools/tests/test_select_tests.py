@@ -1097,6 +1097,73 @@ class CTestIndexFileTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stdout, r"Start\s+\d+:")
 
+    def test_rerun_failed_keeps_preset_environment_and_ignores_preset_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            retry = "import os; print(os.environ.get('RERUN_PRESET_ENV')); raise SystemExit(1)"
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(retry "{runner}" -c "{retry}")\n'
+                f'add_test(passed "{runner}" --version)\n'
+                'set_tests_properties(retry PROPERTIES LABELS failing)\n'
+                'set_tests_properties(passed PROPERTIES LABELS passing)\n',
+                encoding="utf-8")
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [
+                    {"name": "filtered", "configurePreset": "config",
+                     "environment": {"RERUN_PRESET_ENV": "preset reached retry"},
+                     "output": {"outputOnFailure": True}, "filter": {"include": {"name": "^passed$"}}},
+                    {"name": "union", "inherits": "filtered",
+                     "filter": {"include": {"useUnion": True, "label": "passing"},
+                                "exclude": {"name": "^retry$", "label": "failing"}}},
+                ],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            (root / "select.tests").write_text('{"1": "retry"}\n', encoding="utf-8")
+            for preset in (["--preset", "filtered"], ["--preset=union"]):
+                with self.subTest(preset=preset):
+                    history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+                    self.assertIn("1 tests failed out of 2", history.stdout)
+                    command = [sys.executable, str(TOOL), "ctest", directory, *preset, "--rerun-failed"]
+                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+                    self.assertRegex(result.stdout, r"Start\s+1: retry")
+                    self.assertNotRegex(result.stdout, r"Start\s+\d+: passed")
+                    self.assertIn("preset reached retry", result.stdout)
+
+    def test_rerun_failed_rejects_changed_registration_under_preset_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text(
+                'if(CTEST_CONFIGURATION_TYPE STREQUAL "Release")\n'
+                f'  add_test(release_only "{runner}" --version)\n'
+                'endif()\n'
+                f'add_test(retry "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(passed "{runner}" --version)\n',
+                encoding="utf-8")
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [{"name": "release", "configurePreset": "config", "configuration": "Release"}],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            (root / "select.tests").write_text('{"1": "retry"}\n', encoding="utf-8")
+
+            history = subprocess.run(["ctest", "--test-dir", directory, "-C", "Release"],
+                                     capture_output=True, text=True)
+            self.assertRegex(history.stdout, r"Start\s+2: retry")
+            self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
+            for configuration in (["--preset", "release"], ["-C", "Release"]):
+                with self.subTest(configuration=configuration):
+                    command = [sys.executable, str(TOOL), "ctest", directory, *configuration, "--rerun-failed"]
+                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("CTest preset or configuration changes the saved test registration", result.stderr)
+                    self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
     def test_rerun_failed_distinguishes_same_named_tests_in_separate_directories(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
