@@ -1266,6 +1266,19 @@ void IdleReclaimSelectsHeap() {
     Expect(pool.ReclaimIdleDeviceOnHeap(1, 4 * MiB, next) == 2 * MiB, "the other heap was not eligible for its own reclaim");
 }
 
+void IdleReclaimRetriesLargerTarget() {
+    mock = MockDevice{};
+    auto context = reclaimContext();
+    VkBuffer oversized;
+    { DeviceBuffer buffer(context, 96 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); oversized = buffer.Handle(); }
+    auto& pool = *context.bufferPool;
+    const auto start = std::chrono::steady_clock::time_point{std::chrono::seconds(1)};
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 0, start) == 0, "observing idle slots reclaimed a device buffer");
+    const auto next = start + std::chrono::seconds(1);
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 8 * MiB, next) == 0 && mock.liveBuffers.contains(oversized), "a small request reclaimed an oversized idle buffer");
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 32 * MiB, next) == 96 * MiB && !mock.liveBuffers.contains(oversized), "the previous byte cap masked a viable larger request");
+}
+
 void SuccessfulAllocationKeepsPool() {
     mock = MockDevice{};
     {
@@ -1822,6 +1835,7 @@ int main(int argc, char** argv) {
         IdleDeviceReclaim();
         IdleReclaimPreservesWorkingSet();
         IdleReclaimSelectsHeap();
+        IdleReclaimRetriesLargerTarget();
         IdleReclaimPreservesImages();
         PartialSlabDoesNotRetry();
         CacheReclaimRecovery();
