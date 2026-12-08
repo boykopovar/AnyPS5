@@ -1229,6 +1229,16 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_po
     return self;
 }
 
+FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filename, int mode, int protection) {
+    constexpr int Out = 0x02, App = 0x08, Binary = 0x20, Nocreate = 0x40, Noreplace = 0x80;
+    constexpr int Common = Binary - 1;
+    if ((mode & ~(Common | Binary | Nocreate | Noreplace)) != 0 ||
+        ((mode & Noreplace) != 0 && (mode & (Out | App)) == 0)) return nullptr;
+    const int legacyMode = (mode & Common) | ((mode & Binary) != 0 ? 0x80 : 0) |
+        ((mode & Nocreate) != 0 ? 0x20 : 0) | ((mode & Noreplace) != 0 ? 0x40 : 0);
+    return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(filename, legacyMode, protection);
+}
+
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
