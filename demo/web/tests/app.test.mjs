@@ -805,6 +805,7 @@ for (const kind of ["batch", "single", "folder"]) {
     assert.match(get("result-info").textContent, /v1-test \(0123456789abcdef0123456789abcdef01234567\)/u);
     const href = get("download").href;
     const download = get("download").download;
+    if (kind !== "folder") assert.equal(download, kind === "batch" ? "anyps5-linux-apps.zip" : "first-linux.zip");
     const note = get("result-note");
     const tag = readFileSync(new URL("../index.html", import.meta.url), "utf8").match(/<p id="result-note"[^>]*>/u)[0];
     const i18nKey = tag.match(/\bdata-i18n="([^"]+)"/u)?.[1];
@@ -836,6 +837,18 @@ for (const kind of ["batch", "single", "folder"]) {
     assert.equal(removals, 0);
   });
 }
+
+test("long Unicode input names retain a complete stem prefix and ZIP target suffix", async t => {
+  const { get, workers } = await setup(t, "zip-name-byte-limit");
+  const stem = "倉".repeat(26) + "é";
+  const worker = await selected(get, workers, stem + "庫.zip");
+  await get("convert").onclick();
+  await worker.onmessage({ data: {
+    type: "complete", mode: "memory", blob: new Blob([new Uint8Array(5)]),
+    outputName: "main.elf", size: 5, release: "v1-test", apps: 1
+  } });
+  assert.equal(get("download").download, stem + "-linux.zip");
+});
 
 test("selected batch details follow a language switch", async t => {
   const { get, workers } = await setup(t, "locale-selected-batch");

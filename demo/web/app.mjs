@@ -46,6 +46,21 @@ function sum(values) {
   return total;
 }
 
+const MAX_ZIP_STEM_BYTES = 80;
+
+function zipFilename(inputs, target) {
+  if (inputs.length > 1) return `anyps5-${target}-apps.zip`;
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let stem = "";
+  for (const character of inputs[0].name.replace(/\.zip$/iu, "")) {
+    bytes += encoder.encode(character).byteLength;
+    if (bytes > MAX_ZIP_STEM_BYTES) break;
+    stem += character;
+  }
+  return `${stem}-${target}.zip`;
+}
+
 function updateLocaleButton() {
   $("locale").textContent = locale.toUpperCase();
 }
@@ -357,7 +372,7 @@ async function onMessage({ data }, currentWorker) {
       if (data.blob) {
         downloadUrl = URL.createObjectURL(data.blob);
         $("download").href = downloadUrl;
-        $("download").download = outputName + ".zip";
+        $("download").download = zipFilename(selectedInputs, completedResult.target);
         $("download").hidden = false;
       }
       outputDirectory = null;
@@ -504,7 +519,7 @@ $("convert").onclick = async () => {
     const target = document.querySelector('input[name="target"]:checked').value;
     if ($("save").value === "zip") {
       $("cancel").hidden = false;
-      const name = selectedInputs.length > 1 ? `anyps5-${target}-apps.zip` : `${selectedInputs[0].name.replace(/\.zip$/iu, "")}-${target}.zip`;
+      const name = zipFilename(selectedInputs, target);
       const writable = await createZipSink(name, () => currentWorker === worker);
       if (writable === null) return;
       sink = writable;
