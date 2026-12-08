@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -30,7 +31,6 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -417,63 +417,6 @@ bool replaceFile(const std::filesystem::path& temporary, const std::filesystem::
 #endif
 }
 
-class FileLock {
-public:
-    explicit FileLock(const std::filesystem::path& path, bool exclusive = true, bool nonblocking = false) {
-#ifdef _WIN32
-        handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return;
-        OVERLAPPED overlapped{};
-        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0);
-        if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
-            contended = GetLastError() == ERROR_LOCK_VIOLATION;
-            CloseHandle(handle);
-            handle = INVALID_HANDLE_VALUE;
-        }
-#else
-        descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0);
-        if (descriptor >= 0 && ::flock(descriptor, flags) != 0) {
-            contended = errno == EWOULDBLOCK;
-            ::close(descriptor);
-            descriptor = -1;
-        }
-#endif
-    }
-
-    ~FileLock() {
-#ifdef _WIN32
-        if (handle == INVALID_HANDLE_VALUE) return;
-        OVERLAPPED overlapped{};
-        UnlockFileEx(handle, 0, 1, 0, &overlapped);
-        CloseHandle(handle);
-#else
-        if (descriptor < 0) return;
-        ::flock(descriptor, LOCK_UN);
-        ::close(descriptor);
-#endif
-    }
-
-    FileLock(const FileLock&) = delete;
-    FileLock& operator=(const FileLock&) = delete;
-
-#ifdef _WIN32
-    bool Held() const { return handle != INVALID_HANDLE_VALUE; }
-#else
-    bool Held() const { return descriptor >= 0; }
-#endif
-
-    bool Contended() const { return contended; }
-
-private:
-    bool contended = false;
-#ifdef _WIN32
-    HANDLE handle = INVALID_HANDLE_VALUE;
-#else
-    int descriptor = -1;
-#endif
-};
-
 class JournalFile {
 public:
     explicit JournalFile(const std::filesystem::path& path) {
@@ -811,7 +754,7 @@ public:
         const auto started = std::chrono::steady_clock::now();
         bool read = false;
         {
-            FileLock fileLock(lockPath);
+            CacheFileLock fileLock(lockPath);
             auto file = std::make_shared<const JournalFile>(path);
             read = file->Open() && parse(*file, loaded, true);
             if (read) loaded.file = std::move(file);
@@ -1089,7 +1032,7 @@ private:
             std::lock_guard lock(mutex);
             if (indexed) return true;
         }
-        FileLock fileLock(lockPath);
+        CacheFileLock fileLock(lockPath);
         {
             std::lock_guard lock(mutex);
             if (indexed) return true;
@@ -1118,7 +1061,7 @@ private:
             try {
                 if (pending.input) {
                     std::filesystem::create_directories(path.parent_path());
-                    FileLock lock(lockPath);
+                    CacheFileLock lock(lockPath);
                     if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
                     pending.input();
                 } else {
@@ -1268,7 +1211,7 @@ private:
         for (const auto& payload : missingPayloads) batchSize += recordBytes(payload.size());
         std::error_code error;
         std::filesystem::create_directories(path.parent_path(), error);
-        FileLock fileLock(lockPath);
+        CacheFileLock fileLock(lockPath);
         if (!fileLock.Held()) {
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true)) std::fprintf(stderr, "[pipeline-journal] cannot lock %s; pipelines are not recorded while it cannot be locked\n", lockPath.string().c_str());
@@ -1946,8 +1889,8 @@ std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context&
 }
 
 struct PipelineJournalUse::Lock {
-    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", mode == Mode::Exclusive, true) {}
-    FileLock file;
+    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", false, mode == Mode::Exclusive) {}
+    CacheFileLock file;
 };
 
 PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::move(lock)) {}
@@ -1955,7 +1898,7 @@ PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::m
 std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure) {
     auto lock = std::make_unique<Lock>(directory, mode);
     if (!lock->file.Held()) {
-        if (failure != nullptr) *failure = lock->file.Contended() ? Failure::Contended : Failure::Io;
+        if (failure != nullptr) *failure = lock->file.Busy() ? Failure::Contended : Failure::Io;
         return nullptr;
     }
     return std::unique_ptr<PipelineJournalUse>(new PipelineJournalUse(std::move(lock)));
