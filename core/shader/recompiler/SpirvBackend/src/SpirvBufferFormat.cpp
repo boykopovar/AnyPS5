@@ -63,6 +63,10 @@ SpirvFormatComponentType GetFormatComponentType(IrBufferFormat format) {
         case IrBufferFormat::Format4_4_4_4UNorm:
         case IrBufferFormat::Format8_24UNorm:
         case IrBufferFormat::Format4_4UNorm:
+        case IrBufferFormat::Format8Srgb:
+        case IrBufferFormat::Format8_8Srgb:
+        case IrBufferFormat::Format8_8_8_8Srgb:
+        case IrBufferFormat::Format1_5_5_5UNorm:
             return SpirvFormatComponentType::Unorm;
         case IrBufferFormat::Format8SNorm:
         case IrBufferFormat::Format16SNorm:
@@ -103,6 +107,7 @@ SpirvFormatComponentType GetFormatComponentType(IrBufferFormat format) {
         case IrBufferFormat::Format11_11_10Float:
         case IrBufferFormat::Format10_11_11Float:
         case IrBufferFormat::Format6E4Float:
+        case IrBufferFormat::Format9_9_9_5Float:
         case IrBufferFormat::Format32_32Float:
         case IrBufferFormat::Format16_16_16_16Float:
         case IrBufferFormat::Format32_32_32Float:
@@ -135,6 +140,7 @@ SpirvBufferFormatInfo GetFormatInfo(IrBufferFormat format) {
         case IrBufferFormat::Format8SScaled:
         case IrBufferFormat::Format8UInt:
         case IrBufferFormat::Format8SInt:
+        case IrBufferFormat::Format8Srgb:
             return {format, type, 1u, 1u, {8u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, false};
         case IrBufferFormat::Format16UNorm:
         case IrBufferFormat::Format16SNorm:
@@ -150,6 +156,7 @@ SpirvBufferFormatInfo GetFormatInfo(IrBufferFormat format) {
         case IrBufferFormat::Format8_8SScaled:
         case IrBufferFormat::Format8_8UInt:
         case IrBufferFormat::Format8_8SInt:
+        case IrBufferFormat::Format8_8Srgb:
             return {format, type, 2u, 2u, {8u, 8u, 0u, 0u}, {0u, 8u, 0u, 0u}, false};
         case IrBufferFormat::Format32UInt:
         case IrBufferFormat::Format32SInt:
@@ -194,12 +201,15 @@ SpirvBufferFormatInfo GetFormatInfo(IrBufferFormat format) {
         case IrBufferFormat::Format10_10_10_2SInt:
         case IrBufferFormat::Format6E4Float:
             return {format, type, 4u, 4u, {10u, 10u, 10u, 2u}, {0u, 10u, 20u, 30u}, true};
+        case IrBufferFormat::Format9_9_9_5Float:
+            return {format, type, 3u, 4u, {9u, 9u, 9u, 5u}, {0u, 9u, 18u, 27u}, true};
         case IrBufferFormat::Format8_8_8_8UNorm:
         case IrBufferFormat::Format8_8_8_8SNorm:
         case IrBufferFormat::Format8_8_8_8UScaled:
         case IrBufferFormat::Format8_8_8_8SScaled:
         case IrBufferFormat::Format8_8_8_8UInt:
         case IrBufferFormat::Format8_8_8_8SInt:
+        case IrBufferFormat::Format8_8_8_8Srgb:
             return {format, type, 4u, 4u, {8u, 8u, 8u, 8u}, {0u, 8u, 16u, 24u}, false};
         case IrBufferFormat::Format32_32UInt:
         case IrBufferFormat::Format32_32SInt:

@@ -420,6 +420,29 @@ function(add_shader_recompiler target runtimeTarget)
         target_link_libraries(${target} PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
     endif()
     target_compile_definitions(${target} PUBLIC ANYPS5_ENABLE_SPIRV_TOOLS=$<BOOL:${ANYPS5_ENABLE_SPIRV_TOOLS}>)
+    if(BUILD_TESTING AND NOT TARGET spirv_buffer_format_tests)
+        add_test_executable(spirv_buffer_format_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpirvBufferFormatTests.cpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvBufferFormat.cpp")
+        target_include_directories(spirv_buffer_format_tests PRIVATE
+            ${PROJECT_SOURCE_DIR}/core/libs
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ControlFlow/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+        set_target_properties(spirv_buffer_format_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(spirv_buffer_format_tests)
+        add_test(NAME spirv_buffer_format COMMAND spirv_buffer_format_tests)
+        set_tests_properties(spirv_buffer_format PROPERTIES TIMEOUT 20)
+        if(MINGW)
+            target_link_libraries(spirv_buffer_format_tests PRIVATE libc)
+            set_tests_properties(spirv_buffer_format PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
     if(BUILD_TESTING AND NOT TARGET spanned_uniformity_tests)
         add_test_executable(spanned_uniformity_tests
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/SpannedUniformityTests.cpp"
