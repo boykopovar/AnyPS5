@@ -1588,6 +1588,7 @@ private:
 
     void ReadLayout(const TableColumn& column, ColumnRecords& records) {
         tableCounters().layoutOnly.fetch_add(1, std::memory_order_relaxed);
+        tables.layoutOnly = true;
         records.states.assign(records.keys, RecordState::Read);
         records.words.assign(records.keys, 0u);
         const bool memoized = TableSnapshotReuse() && records.keys != 0u;

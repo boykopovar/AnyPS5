@@ -1899,6 +1899,7 @@ void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
     const char* scan = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
     Require(BindlessHeap() && scan != nullptr && std::string_view(scan) == "0", "layout-only table: needs APS5_BINDLESS_IMAGES=1 and APS5_IMAGE_TABLE_KEY_SCAN=0");
     const bool layoutOnly = std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr;
+    Fill();
     std::fill(Root.begin(), Root.end(), 0u);
     SetEntry(0, Image(FloatTexels.data(), Format32Float));
     SetEntry(1, Image(UintTexels.data(), Format32UInt));
