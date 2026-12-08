@@ -325,32 +325,43 @@ def is_ascii_digits(value):
     return value.isascii() and value.isdigit()
 
 
-def is_hex(value):
-    return re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", value) is not None
-
-
+MODULE_HEADER_HEX = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
 MODULE_HEADER_PREFIX = re.compile(r"^[ \t]*#[ \t]+module(?=[ \t]|$)")
-MODULE_HEADER = re.compile(r"(.*\S)[ \t]+(\S+)[ \t]+(\S+)[ \t]*", re.ASCII)
+MODULE_HEADER = re.compile(
+    rf"(.*\S)[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]*", re.ASCII
+)
 SAMPLE_OFFSET = re.compile(r"0x[0-9a-fA-F]+")
 SAMPLE_ADDRESS = re.compile(rf"(.*\S)[ \t]+({SAMPLE_OFFSET.pattern})[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]*", re.ASCII)
+
+
+def is_hex(value):
+    return MODULE_HEADER_HEX.fullmatch(value) is not None
 
 
 def read_headers(lines, path=None):
     headers = {}
     for number, line in enumerate(lines, 1):
         prefix = MODULE_HEADER_PREFIX.match(line)
-        if prefix is None:
-            continue
-        if line.startswith("# module ") and "\t" not in line:
-            record = line[len("# module "):]
+        header = None
+        if prefix is not None:
+            if line.startswith("# module ") and "\t" not in line:
+                record = line[len("# module "):]
+            else:
+                record = line[prefix.end():].lstrip(" \t")
+            header = MODULE_HEADER.fullmatch(record)
+        if header is not None:
+            fields = header.groups()
         else:
-            record = line[prefix.end():].lstrip(" \t")
-        fields = MODULE_HEADER.fullmatch(record)
-        if fields is None or not (is_hex(fields[2]) and is_hex(fields[3])):
-            location = f"{path}:{number}" if path is not None else f"line {number}"
-            raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
-        name = fields[1].lower()
-        identity = (int(fields[2], 16), int(fields[3], 16))
+            parts = line.split(None, 2)
+            if parts[:2] != ["#", "module"]:
+                continue
+            fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
+            if len(fields) != 3 or not all(is_hex(value) for value in fields[1:]):
+                location = f"{path}:{number}" if path is not None else f"line {number}"
+                raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
+        name, size, timestamp = fields
+        name = name.lower()
+        identity = (int(size, 16), int(timestamp, 16))
         headers[name] = False if name in headers else identity
     return headers
 

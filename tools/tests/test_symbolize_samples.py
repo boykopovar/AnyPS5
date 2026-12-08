@@ -1878,8 +1878,15 @@ class WindowHelperTests(unittest.TestCase):
         self.assertEqual(report["modules"], [])
 class HeaderWindowTests(unittest.TestCase):
     def test_read_headers_marks_a_repeated_module_name_as_ambiguous(self):
-        lines = ["# module libA 0x10 0x20", "# module libB 0x1 0x2", "# module liba 0x9 0x9", "not a header"]
-        self.assertEqual(symbolize_samples.read_headers(lines), {"liba": False, "libb": (1, 2)})
+        for repeated in (
+            "# module liba 0x9 0x9",
+            "#\u00a0module liba 0x9 0x9",
+            "# module\u00a0liba 0x9 0x9",
+            "# module liba\u00a00x9\u00a00x9",
+        ):
+            with self.subTest(repeated=repeated):
+                lines = ["# module libA 0x10 0x20", "# module libB 0x1 0x2", repeated, "not a header"]
+                self.assertEqual(symbolize_samples.read_headers(lines), {"liba": False, "libb": (1, 2)})
 
     def test_window_subtracts_counters_and_keeps_the_later_headers(self):
         later = symbolize_samples.Samples()
