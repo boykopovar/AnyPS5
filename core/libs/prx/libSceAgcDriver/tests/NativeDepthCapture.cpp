@@ -52,7 +52,18 @@ void Run() {
     AgcDriver::WriteNativeDepthCapture(path, {});
     Require(AgcDriver::ReadNativeDepthCapture(path).empty(), "an empty depth capture changed");
     Snapshot first;
-    first.target = {0x123456780000ull, 0u, {2u, 2u}, VK_FORMAT_D16_UNORM, 0.375f, 0u, 0x123456790000ull, true, 1u, 24u, 3u, 5u, 5u, true, true, 2u, true, true};
+    first.target = {0x123456780000ull, 0u, {2u, 2u}, VK_FORMAT_D16_UNORM, 0.375f, 0u};
+    first.target.htileAddress = 0x123456790000ull;
+    first.target.htileStencil = true;
+    first.target.depthSwizzle = 24u;
+    first.target.pipeBankXor = 3u;
+    first.target.firstSlice = 5u;
+    first.target.lastSlice = 5u;
+    first.target.iterate256 = true;
+    first.target.htilePipeAligned = true;
+    first.target.htileVrsEncoding = 2u;
+    first.target.htileDepthOnly = true;
+    first.target.gcn = true;
     first.target.depthPartiallyResident = true;
     first.hostFormat = VK_FORMAT_D16_UNORM;
     first.depthOrder = 1u;
@@ -99,13 +110,35 @@ void Run() {
     Save(path, legacy);
     const auto oldTarget = AgcDriver::ReadNativeDepthCapture(path).front().target;
     Require(!oldTarget.depthPartiallyResident && !oldTarget.stencilPartiallyResident && oldTarget.gcn, "old native captures must keep their original flags");
+    Require(oldTarget.gcnDepthTileIndex == 0u && oldTarget.gcnDepthTileSplit == 0u && oldTarget.gcnStencilTileIndex == 0u && oldTarget.gcnStencilTileSplit == 0u && oldTarget.gcnSliceTiles == 0u, "old native captures must default their GCN layout");
+    Snapshot gcn;
+    gcn.target = {0x423456780000ull, 0u, {8u, 8u}, VK_FORMAT_D16_UNORM, 1.0f, 0u};
+    gcn.target.gcn = true;
+    gcn.hostFormat = VK_FORMAT_D16_UNORM;
+    gcn.depthOrder = 5u;
+    gcn.depth.resize(8u * 8u * 2u);
+    gcn.target.gcnDepthTileIndex = 7u;
+    gcn.target.gcnDepthTileSplit = 2u;
+    gcn.target.gcnStencilTileIndex = 3u;
+    gcn.target.gcnStencilTileSplit = 5u;
+    gcn.target.gcnSliceTiles = 0x400000u;
+    AgcDriver::WriteNativeDepthCapture(path, std::span(&gcn, 1));
+    Require(AgcDriver::ReadNativeDepthCapture(path).front().target == gcn.target, "single-sample GCN tile layout was lost");
+    auto malformed = Bytes(path);
+    Word(malformed, 100u, 1u << 12u);
+    Save(path, malformed);
+    Refuses([&] { static_cast<void>(AgcDriver::ReadNativeDepthCapture(path)); }, "unknown GCN tile layout bits were accepted");
+    malformed.resize(107u);
+    Word(malformed, 100u, 0u);
+    Save(path, malformed);
+    Refuses([&] { static_cast<void>(AgcDriver::ReadNativeDepthCapture(path)); }, "truncated GCN slice layout was accepted");
     for (const auto length : {0u, 19u, 23u, 24u, 143u, static_cast<unsigned>(valid.size() - 1u)}) {
         auto broken = valid;
         broken.resize(length);
         Save(path, broken);
         Refuses([&] { static_cast<void>(AgcDriver::ReadNativeDepthCapture(path)); }, "a truncated depth file was accepted");
     }
-    for (const auto [at, value] : std::array<std::array<std::uint32_t, 2>, 8>{{{20u, 0xffffffffu}, {48u, 0u}, {48u, 0xffffffffu}, {60u, 0xffffffffu}, {72u, 4u}, {96u, 128u}, {104u, 0u}, {136u, 0xffffffffu}}}) {
+    for (const auto [at, value] : std::array<std::array<std::uint32_t, 2>, 8>{{{20u, 0xffffffffu}, {48u, 0u}, {48u, 0xffffffffu}, {60u, 0xffffffffu}, {72u, 4u}, {96u, 256u}, {104u, 0u}, {136u, 0xffffffffu}}}) {
         auto broken = valid;
         Word(broken, at, value);
         Save(path, broken);
