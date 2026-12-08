@@ -22,13 +22,14 @@ void ReleaseStoredValues(JSRuntime* rt, CallbackObjectData* data) {
         JS_FreeValueRT(rt, data->propStore);
         data->propStore = JS_UNDEFINED;
     }
-    for (auto& [k, slot] : data->privateProperties) {
+    auto released = std::move(data->privateProperties);
+    data->privateProperties.clear();
+    for (auto& [k, slot] : released) {
         if (!JS_IsUndefined(slot.strongVal)) {
             JS_FreeValueRT(rt, slot.strongVal);
             slot.strongVal = JS_UNDEFINED;
         }
     }
-    data->privateProperties.clear();
 }
 
 int InterruptHandler(JSRuntime* rt, void* opaque) {

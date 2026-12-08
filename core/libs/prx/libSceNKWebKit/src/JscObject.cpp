@@ -814,13 +814,14 @@ void CallbackClassFinalizer(JSRuntime* rt, JSValueConst val) {
             JS_FreeValueRT(rt, holder->propStore);
             holder->propStore = JS_UNDEFINED;
         }
-        for (auto& [k, slot] : holder->privateProperties) {
+        auto released = std::move(holder->privateProperties);
+        holder->privateProperties.clear();
+        for (auto& [k, slot] : released) {
             if (!JS_IsUndefined(slot.strongVal)) {
                 JS_FreeValueRT(rt, slot.strongVal);
                 slot.strongVal = JS_UNDEFINED;
             }
         }
-        holder->privateProperties.clear();
     }
     group->callbackDataByPtr.erase(ptr);
     if (!data->isGlobalInterceptor) {
@@ -1929,10 +1930,11 @@ bool APS5_VABI JSObjectSetPrivateProperty(JSContextRef ctx, JSObjectRef object, 
     const std::string key = JsStringToUtf8(propertyName);
     auto existing = cbData->privateProperties.find(key);
     if (existing != cbData->privateProperties.end()) {
-        if (!JS_IsUndefined(existing->second.strongVal)) {
-            JS_FreeValueRT(ctx->group->rt, existing->second.strongVal);
-        }
+        const JSValue released = existing->second.strongVal;
         cbData->privateProperties.erase(existing);
+        if (!JS_IsUndefined(released)) {
+            JS_FreeValueRT(ctx->group->rt, released);
+        }
     }
     if (value && value->alive) {
         PrivatePropertySlot slot;
@@ -1950,10 +1952,11 @@ bool APS5_VABI JSObjectDeletePrivateProperty(JSContextRef ctx, JSObjectRef objec
     const std::string key = JsStringToUtf8(propertyName);
     auto existing = cbData->privateProperties.find(key);
     if (existing != cbData->privateProperties.end()) {
-        if (!JS_IsUndefined(existing->second.strongVal)) {
-            JS_FreeValueRT(ctx->group->rt, existing->second.strongVal);
-        }
+        const JSValue released = existing->second.strongVal;
         cbData->privateProperties.erase(existing);
+        if (!JS_IsUndefined(released)) {
+            JS_FreeValueRT(ctx->group->rt, released);
+        }
     }
     return true;
 }
