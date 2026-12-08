@@ -3669,7 +3669,7 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         if (BindlessHeap() && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
-            std::puts("image table: skipped with the bindless heap, lavapipe faults on a raw-address load in control flow that no invocation takes (issue #29543)");
+            std::puts("image table: skipped, unproven on CPU Vulkan (llvmpipe) with the bindless heap: it faults on a raw-address load that no invocation takes (issue #29543)");
             return VulkanTestSkipped;
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested") == 0) {
