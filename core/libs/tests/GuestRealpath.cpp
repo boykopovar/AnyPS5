@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cctype>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -20,6 +22,14 @@
 #endif
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+static void ThrowingHostReadHook(std::uintptr_t, std::size_t) {
+    throw std::runtime_error("host read hook failure");
+}
+
+static void ThrowingHostWriteHook(std::uintptr_t, std::size_t) {
+    throw std::runtime_error("host write hook failure");
+}
 
 static const char* UnreadablePage() {
 #ifdef _WIN32
@@ -92,6 +102,23 @@ int main() {
     free_nid_postfix(allocated);
 
     Require(Fails(nullptr, 22));
+    char guardedOutput[1024];
+    std::memset(guardedOutput, 'x', sizeof(guardedOutput));
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&ThrowingHostReadHook);
+    *__error_nid_postfix() = 0;
+    Require(realpath_nid_postfix((guest + "/file.txt").c_str(), guardedOutput) == nullptr &&
+        *__error_nid_postfix() == 14 && guardedOutput[0] == 'x');
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingHostWriteHook);
+    *__error_nid_postfix() = 0;
+    Require(realpath_nid_postfix((guest + "/file.txt").c_str(), guardedOutput) == nullptr &&
+        *__error_nid_postfix() == 14 && guardedOutput[0] == 'x');
+    *__error_nid_postfix() = 0;
+    Require(realpath_nid_postfix((guest + "/missing").c_str(), guardedOutput) == nullptr &&
+        *__error_nid_postfix() == 2 && guardedOutput[0] == 'x');
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
     for (const char* unusable : {reinterpret_cast<const char*>(0x10), UnreadablePage()}) {
         *__error_nid_postfix() = 0;
         Require(realpath_nid_postfix(unusable, nullptr) == nullptr && *__error_nid_postfix() == 14);

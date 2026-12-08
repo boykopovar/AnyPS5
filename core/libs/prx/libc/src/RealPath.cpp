@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <new>
 #include <string>
@@ -51,7 +52,10 @@ void LeaveTrouble(char* resolved, const std::string& trouble) {
     char buffer[PathMax];
     std::memcpy(buffer, trouble.data(), length);
     buffer[length] = '\0';
-    GuestCopyOut_nid_no_patch(resolved, buffer, length + 1);
+    try {
+        GuestCopyOut_nid_no_patch(resolved, buffer, length + 1);
+    } catch (const std::exception&) {
+    }
 }
 
 void DropLastComponent(std::string& result) {
@@ -229,8 +233,18 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
         return nullptr;
     }
     std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(path, 4096, copy)) {
-        errno = error;
+    int inputError = 0;
+    try {
+        inputError = CopyGuestString_nid_no_patch(path, 4096, copy);
+    } catch (const std::bad_alloc&) {
+        errno = NoMemory;
+        return nullptr;
+    } catch (const std::exception&) {
+        errno = 14;
+        return nullptr;
+    }
+    if (inputError != 0) {
+        errno = inputError;
         return nullptr;
     }
     if (copy.empty()) {
@@ -254,7 +268,13 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
             std::memcpy(resolved, result.c_str(), result.size() + 1);
             return resolved;
         }
-        if (!GuestCopyOut_nid_no_patch(resolved, result.c_str(), result.size() + 1)) {
+        bool copied = false;
+        try {
+            copied = GuestCopyOut_nid_no_patch(resolved, result.c_str(), result.size() + 1);
+        } catch (const std::exception&) {
+            copied = false;
+        }
+        if (!copied) {
             errno = 14;
             return nullptr;
         }
