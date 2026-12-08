@@ -1,17 +1,127 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/src/Object.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace NKWebKit {
+
+template <class K, class V>
+class FlatSortedMap {
+public:
+    using Entry = std::pair<K, V>;
+    using iterator = typename std::vector<Entry>::iterator;
+    using const_iterator = typename std::vector<Entry>::const_iterator;
+
+    FlatSortedMap() = default;
+
+    explicit FlatSortedMap(std::map<K, V>&& src) {
+        items_.reserve(src.size());
+        for (auto& [k, v] : src) {
+            items_.emplace_back(k, std::move(v));
+        }
+    }
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void reserve(std::size_t cap) { items_.reserve(cap); }
+    void clear() noexcept { items_.clear(); }
+    iterator begin() noexcept { return items_.begin(); }
+    iterator end() noexcept { return items_.end(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    iterator find(const K& key) {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (key < it->first) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    const_iterator find(const K& key) const {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (key < it->first) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    std::size_t count(const K& key) const { return find(key) != items_.end() ? 1u : 0u; }
+    bool contains(const K& key) const { return find(key) != items_.end(); }
+
+    V& at(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) throw std::out_of_range("FlatSortedMap::at");
+        return it->second;
+    }
+
+    const V& at(const K& key) const {
+        auto it = find(key);
+        if (it == items_.end()) throw std::out_of_range("FlatSortedMap::at");
+        return it->second;
+    }
+
+    V& operator[](const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, key, V{});
+        return it->second;
+    }
+
+    V& operator[](K&& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, std::move(key), V{});
+        return it->second;
+    }
+
+    template <class M>
+    std::pair<iterator, bool> insert_or_assign(const K& key, M&& obj) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it != items_.end() && it->first == key) {
+            it->second = std::forward<M>(obj);
+            return {it, false};
+        }
+        it = items_.emplace(it, key, std::forward<M>(obj));
+        return {it, true};
+    }
+
+    template <class... Args>
+    std::pair<iterator, bool> emplace(const K& key, Args&&... args) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it != items_.end() && it->first == key) return {it, false};
+        it = items_.emplace(it, key, V(std::forward<Args>(args)...));
+        return {it, true};
+    }
+
+    iterator erase(const_iterator it) { return items_.erase(it); }
+
+    std::size_t erase(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<Entry> items_;
+};
 
 class BundleBackForwardList;
 class BundleBackForwardListItem;
@@ -54,9 +164,10 @@ public:
 class Dictionary final : public ObjectOf<ObjectType::Dictionary> {
 public:
     Dictionary() = default;
+    explicit Dictionary(FlatSortedMap<std::u16string, Retained<Object>> entries) : entries(std::move(entries)) {}
     explicit Dictionary(std::map<std::u16string, Retained<Object>> entries) : entries(std::move(entries)) {}
 
-    std::map<std::u16string, Retained<Object>> entries;
+    FlatSortedMap<std::u16string, Retained<Object>> entries;
     bool mutableDictionary = false;
 };
 
@@ -455,9 +566,9 @@ public:
 
 class IconDatabase final : public ObjectOf<ObjectType::IconDatabase> {
 public:
-    std::map<std::string, std::string> pageURLToIconURL;
-    std::map<std::string, std::vector<std::uint8_t>> iconURLToData;
-    std::map<std::string, std::uint32_t> iconRetainCounts;
+    FlatSortedMap<std::string, std::string> pageURLToIconURL;
+    FlatSortedMap<std::string, std::vector<std::uint8_t>> iconURLToData;
+    FlatSortedMap<std::string, std::uint32_t> iconRetainCounts;
     bool checkIntegrityBeforeOpening = false;
     bool closed = false;
     bool cleanupEnabled = false;
@@ -623,7 +734,7 @@ public:
 class ContentRuleListStore final : public ObjectOf<ObjectType::ContentRuleListStore> {
 public:
     std::u16string path;
-    std::map<std::u16string, Retained<Object>> filters;
+    FlatSortedMap<std::u16string, Retained<Object>> filters;
 };
 
 class FramePolicyListener final : public ObjectOf<ObjectType::FramePolicyListener> {
