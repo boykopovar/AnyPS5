@@ -200,6 +200,34 @@ MEMORY_BASIC_INFORMATION RegionAt(const void* address) {
     return info;
 }
 
+void CheckZeroMapCarvesPlaceholders() {
+    auto& mappings = Mappings::Get();
+    constexpr std::size_t Page = 16384;
+    constexpr std::size_t Pages = 256;
+    auto* holder = static_cast<unsigned char*>(mappings.Reserve(nullptr, (Pages + 4) * Page));
+    Require(holder != nullptr, "cannot reserve zero map test pages");
+    auto* start = holder + Page;
+    const auto before = Mappings::MemoryQueries();
+    mappings.MapZero(start, Pages * Page);
+    Require(Mappings::MemoryQueries() - before < Pages, "mapping a fresh zero range queried each guest page");
+    Require(RegionAt(holder).State == MEM_RESERVE && RegionAt(start + Pages * Page).State == MEM_RESERVE, "zero mapping replaced a neighboring reservation");
+    for (std::size_t i = 0; i < Pages; ++i) {
+        const auto* at = start + i * Page;
+        const auto info = RegionAt(at);
+        Require(info.AllocationBase == at && info.RegionSize == Page && info.Type == MEM_MAPPED && info.Protect == PAGE_READONLY && at[Page - 1] == 0, "a zero page is not independently mapped and read-only");
+    }
+    auto* middle = start + (Pages / 2) * Page;
+    mappings.Reset(middle, Page);
+    mappings.Commit(middle, Page, PAGE_READWRITE, Page, false);
+    middle[0] = 73;
+    Require(middle[-1] == 0 && middle[Page] == 0, "backing a middle page changed neighboring zero pages");
+    mappings.MapZero(middle, Page);
+    Require(middle[0] == 0 && RegionAt(middle).Protect == PAGE_READONLY, "returning one page to the zero mapping retained its old data or protection");
+    mappings.Reset(start, Pages * Page);
+    Require(RegionAt(start).State == MEM_RESERVE, "resetting the zero range retained a view");
+    Require(VirtualFree(start, 0, MEM_RELEASE) && VirtualFree(holder, 0, MEM_RELEASE) && VirtualFree(start + Pages * Page, 0, MEM_RELEASE), "cannot release zero map test placeholders");
+}
+
 void CheckPrivateCommitCarvesPlaceholders() {
     auto& mappings = Mappings::Get();
     constexpr std::size_t Page = 16384;
@@ -1196,6 +1224,7 @@ int main(int argc, char** argv) {
         CheckResidentOnlyComparedWhenShared();
         CheckComparedWhenSharedRemapped();
         CheckComparedPagesReportedOnce();
+        CheckZeroMapCarvesPlaceholders();
         CheckPrivateCommitCarvesPlaceholders();
         CheckPrivateCommitEdgeLayouts();
         CheckPrivateCommitTails();

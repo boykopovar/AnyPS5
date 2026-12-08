@@ -2,7 +2,7 @@
 
 ## change [EVP_PKEY_CTX_new_id]
 
-- [EVP_PKEY_CTX_new_id](../../../core/libs/prx/libSceLibreSsl3/src/PkeyContext.cpp) (libSceLibreSsl3) - not verified on the console. It follows `evp_pkey_ctx_new` in LibreSSL 4.0.0 [pmeth_lib.c](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/evp/pmeth_lib.c#L86-L166) and shares the context allocation and initialisation with `EVP_PKEY_CTX_new`: RSA, RSA-PSS, EC and HKDF create a keyless native context, -1 returns null without an error, and a type outside LibreSSL's method table returns null with `EVP_R_UNSUPPORTED_ALGORITHM`. The engine is ignored, as in LibreSSL. The seven other types in that table (CMAC, DH, DSA, Ed25519, HMAC, TLS1-PRF and X25519) throw because no native method exists for them.
+- [EVP_PKEY_CTX_new_id](../../../core/libs/prx/libSceLibreSsl3/src/PkeyContext.cpp) (libSceLibreSsl3) - not verified on the console. It follows `evp_pkey_ctx_new` in LibreSSL 4.0.0 [pmeth_lib.c](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/evp/pmeth_lib.c#L86-L166) and shares the context allocation and initialisation with `EVP_PKEY_CTX_new`: RSA, RSA-PSS, EC, HKDF and HMAC create a keyless native context, -1 returns null without an error, and a type outside LibreSSL's method table returns null with `EVP_R_UNSUPPORTED_ALGORITHM`. The engine is ignored, as in LibreSSL. The six other types in that table (CMAC, DH, DSA, Ed25519, TLS1-PRF and X25519) throw because no native method exists for them.
 
 ## add Functional
 
