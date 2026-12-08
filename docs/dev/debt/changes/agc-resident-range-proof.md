@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Guest memory read lifetime
+
+- [Resident range proof](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`singleGuestView`, `residentCurrent`) - a range may be promoted to a resident copy only while it is its own single guest view: the alias listing succeeded and names only the range, or the range is not write-watched at all (alias links live in the watch, so an unwatched range has no second view). `residentCurrent` proves "unchanged" from that one view — its write-watch generation or host shadow, and the pending writer at its own address — so a CPU or GPU write through a second mapping of the same memory is invisible to the resident copy, and only the alias stamp, which moves on every link, unlink and watch registration, catches a second view that appears after the promotion. A refused or capped listing is unknown and is refused. Promotion heat saturates at `ResidentPromoteAfter` and is cleared with every 10 s report, so a refused range is looked up again at each build while hot.
