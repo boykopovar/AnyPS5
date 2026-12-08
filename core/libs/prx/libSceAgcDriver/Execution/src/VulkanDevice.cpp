@@ -3840,7 +3840,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     // the pending-write tests up to the record), record (barriers and the fill or its doubling
     // chain), notes (the pending-write note and the write stamp); fills by uniform dword vs
     // 16-byte pattern, with the pattern fills' doubling steps.
-    static double decideMs = 0, recordMs = 0, deferMs = 0, notesMs = 0;
+    static double decideMs = 0, recordMs = 0, deferMs = 0, notesMs = 0, deferredRecordMs = 0;
     static std::uint64_t deferredFills = 0, uniformFills = 0, patternFills = 0, doublingSteps = 0, patternBuffersReused = 0, patternBuffersMade = 0, elidedFills = 0, elidedBytes = 0;
     static auto lastReport = std::chrono::steady_clock::now();
     // A 16-byte pattern is copied from a device-local buffer holding it repeated (filled once by a
@@ -3850,6 +3850,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     static constexpr std::size_t PatternBufferBytes = 16u << 20u;
     constexpr std::size_t PatternBuffersKept = 8;
     const auto fillStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto fillDeferredRecordMs = deferredRecordMs;
     ++fills;
     if (recorder.PendingWriteOverlaps(address, bytes)) {
         // Recorded draws with copied writes keep their own registry (Graphics::DrawCopiedWriters):
@@ -3884,11 +3885,13 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
         }
     }
     auto phaseStart = fillStart;
+    auto phaseDeferredRecordMs = fillDeferredRecordMs;
     const auto phase = [&](double& total) {
         if (!profile) return;
         const auto now = std::chrono::steady_clock::now();
-        total += std::chrono::duration<double, std::milli>(now - phaseStart).count();
+        total += std::chrono::duration<double, std::milli>(now - phaseStart).count() - (deferredRecordMs - phaseDeferredRecordMs);
         phaseStart = now;
+        phaseDeferredRecordMs = deferredRecordMs;
     };
     phase(decideMs);
     using CommandClass = Graphics::Recorder::CommandClass;
@@ -4002,7 +4005,10 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     const bool deferred = deferFills && (uniform || patternBuffer != nullptr) && recorder.RenderPassOpen() && !Graphics::Recorder::BarrierValidate() && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes) && !Graphics::StorageTexture::AnyLiveOverlaps(std::span(&filled, 1)) && recorder.DeferPastPass(filled, [context, record](Graphics::Recorder& after) {
         const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         record(context, after);
-        if (profile) recordMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (!profile) return;
+        const auto spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        recordMs += spent;
+        deferredRecordMs += spent;
     });
     if (!deferred) record(context, recorder);
     if (deferred) ++deferredFills;
