@@ -2433,7 +2433,9 @@ class ReleaseMainTests(unittest.TestCase):
             (root / "core").mkdir()
             (root / "README.md").write_text("# Project", encoding="utf-8")
             (root / ".gitmodules").write_text(
-                '[submodule "vendor-example"]\npath = 3rdparty/example\nurl = https://github.com/vendor/example.git\n',
+                '[submodule "vendor.example"]\n'
+                'path = "3rdparty/example" # release submodule path\n'
+                'url = "https://github.com/vendor/example.git" ; upstream repository\n',
                 encoding="utf-8",
             )
             pinned = "a" * 40

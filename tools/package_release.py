@@ -1,5 +1,4 @@
 import argparse
-import configparser
 import gzip
 import json
 import os
@@ -278,13 +277,14 @@ def release_link_targets(revision):
             commits[path] = metadata.rsplit(" ", 1)[1]
     if not commits:
         return directories, {}
-    modules = configparser.ConfigParser(interpolation=None)
-    modules.read_string(subprocess.check_output([*git, "show", f"{revision}:.gitmodules"], encoding="utf-8"))
+    config = subprocess.check_output(
+        [*git, "config", "--blob", f"{revision}:.gitmodules", "--no-includes", "--null", "--list"]
+    ).decode("utf-8")
+    values = dict(entry.split("\n", 1) for entry in config.split("\0") if "\n" in entry)
     links = {}
-    for section in modules.sections():
-        path = modules[section]["path"]
-        if path in commits:
-            url = modules[section]["url"].removesuffix(".git")
+    for name, path in values.items():
+        if name.startswith("submodule.") and name.endswith(".path") and path in commits:
+            url = values[name.removesuffix(".path") + ".url"].removesuffix(".git")
             links[path] = f"{url}/tree/{commits[path]}" if url.startswith("https://github.com/") else url
     return directories, links
 
@@ -366,7 +366,7 @@ def collect_docs(source, output, revision=None):
             raise ValueError("Documentation release revision must match the checkout's HEAD")
         try:
             directories, submodule_links = release_link_targets(revision)
-        except (configparser.Error, subprocess.CalledProcessError) as error:
+        except subprocess.CalledProcessError as error:
             raise ValueError(f"Cannot read release link targets at {revision}: {error}") from error
     if not source.is_dir():
         raise RuntimeError(f"Documentation source is not a directory: {source}")
