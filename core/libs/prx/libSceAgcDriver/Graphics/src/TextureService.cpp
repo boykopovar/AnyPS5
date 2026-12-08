@@ -4,6 +4,7 @@
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace AgcDriver::Graphics {
@@ -511,12 +513,29 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& record
 }
 
 void TextureService::holdBackings(const BindlessResolution& resolution) {
-    for (const auto& backing : resolution.backings) {
-        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
-        auto& held = backings[backing.allocation];
-        if (held.references++ == 0u) {
-            held.bytes = backing.bytes;
-            pinnedBytes += backing.bytes;
+    if (resolution.owner == nullptr) return;
+    constexpr auto count = std::tuple_size_v<decltype(BindlessResolution::backings)>;
+    std::array<BackingRef*, count> held{};
+    std::array<bool, count> inserted{};
+    try {
+        for (std::size_t index = 0; index < held.size(); ++index) {
+            const auto& backing = resolution.backings[index];
+            if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+            const auto [found, added] = backings.try_emplace(backing.allocation);
+            held[index] = &found->second;
+            inserted[index] = added;
+        }
+    } catch (...) {
+        for (std::size_t index = 0; index < held.size(); ++index) {
+            if (inserted[index]) backings.erase(resolution.backings[index].allocation);
+        }
+        throw;
+    }
+    for (std::size_t index = 0; index < held.size(); ++index) {
+        if (held[index] == nullptr) continue;
+        if (held[index]->references++ == 0u) {
+            held[index]->bytes = resolution.backings[index].bytes;
+            pinnedBytes += resolution.backings[index].bytes;
         }
     }
 }
@@ -593,7 +612,14 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         releaseResolution(partial, recorder);
         throw;
     }
-    holdBackings(resolution);
+    try {
+        holdBackings(resolution);
+    } catch (...) {
+        auto partial = resolution;
+        partial.owner.reset();
+        releaseResolution(partial, recorder);
+        throw;
+    }
     const bool perUse = resolution.perUse;
     bool stored = false;
     bool listed = false;
@@ -698,7 +724,15 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         releaseResolution(partial, recorder);
         throw;
     }
-    holdBackings(fresh);
+    try {
+        holdBackings(fresh);
+    } catch (...) {
+        found->second.lastUsed = lastUsed;
+        auto partial = fresh;
+        partial.owner.reset();
+        releaseResolution(partial, recorder);
+        throw;
+    }
     const bool perUse = fresh.perUse;
     bool listed = false;
     try {
