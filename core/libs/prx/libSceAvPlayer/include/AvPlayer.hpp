@@ -41,6 +41,7 @@ constexpr std::uint32_t StreamTypeTimedText = 2;
 
 constexpr std::uint32_t SourceTypeUnknown = 0;
 constexpr std::uint32_t SourceTypeFileMp4 = 1;
+constexpr std::uint32_t SourceTypeWebm = 2;
 constexpr std::uint32_t SourceTypeHls = 8;
 
 constexpr std::uint32_t SyncModeDefault = 0;
@@ -78,6 +79,7 @@ public:
     virtual bool EnableStream(std::uint32_t index) = 0;
     virtual bool DisableStream(std::uint32_t index) = 0;
     virtual bool ChangeStream(std::uint32_t from, std::uint32_t to) = 0;
+    virtual bool StartAccepted(std::uint64_t startTime) const = 0;
     virtual int Start(std::uint64_t startTime) = 0;
     virtual void Stop() = 0;
     virtual void Pause() = 0;
@@ -103,9 +105,13 @@ std::unique_ptr<ISource> OpenSource(const SourceSettings& settings, const std::s
 
 std::uint32_t DetectSourceType(std::string_view path);
 
+void SetBufferWaitObserverForTest(void (*observer)(std::uint64_t, std::uint64_t));
+
 extern "C" {
 
+void SetAvPlayerBufferWaitObserverForTest_nid_no_patch(void (*observer)(std::uint64_t, std::uint64_t));
 void SetAvPlayerClockForTest_nid_no_patch(AvPlayerInternal* h, double milliseconds);
+std::int32_t GetAvPlayerTrickSpeedForTest_nid_no_patch(AvPlayerInternal* h);
 void HoldAvPlayerAudioEofForTest_nid_no_patch(AvPlayerInternal* h, bool hold);
 bool AvPlayerAudioEofHeldForTest_nid_no_patch(AvPlayerInternal* h);
 bool AvPlayerAudioEndedForTest_nid_no_patch(AvPlayerInternal* h);
@@ -143,6 +149,7 @@ public:
     bool GetAudioData(AvPlayerFrameInfo& info);
     bool IsActive();
     std::uint64_t CurrentTime();
+    std::int32_t TrickSpeedForTest();
     void SetClockTimeForTest(double milliseconds);
     void SetHoldAudioEofForTest(bool hold);
     bool AudioEofHeldForTest();
@@ -188,6 +195,7 @@ private:
     State previous = State::Initial;
     bool looping = false;
     std::int32_t speed = NormalSpeed;
+    std::uint32_t activeSourceType = SourceTypeUnknown;
     std::uint32_t syncMode = SyncModeDefault;
     std::uint32_t demuxVideoBytes = 0;
 

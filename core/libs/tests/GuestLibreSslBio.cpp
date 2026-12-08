@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -207,6 +208,11 @@ void RequireData(Bio* bio, const std::string& expected) {
     Require(expected.empty() || (bytes && std::memcmp(bytes, expected.data(), expected.size()) == 0), "buffer data bytes");
     Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == static_cast<std::int64_t>(expected.size()), "pending bytes");
     Require(BIO_ctrl_nid_postfix(bio, 2, 0, nullptr) == expected.empty(), "EOF flag");
+}
+
+std::filesystem::path UniqueTempPath(const char* name) {
+    static const std::string prefix = std::to_string(std::random_device{}()) + "-";
+    return std::filesystem::temp_directory_path() / (prefix + name);
 }
 
 void TestWritable() {
@@ -600,6 +606,45 @@ void TestSslMethod() {
         "unattached get-SSL returns zero without writing its output");
     Require(BIO_ctrl_nid_postfix(bio, 119, 1, nullptr) == 0, "unattached SSL mode returns zero");
     Require(BIO_ctrl_nid_postfix(bio, 126, 0, nullptr) == 0, "unattached renegotiate count returns zero");
+    Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 13, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 11, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 101, 0, nullptr) == 0,
+        "unattached pending, wpending, flush and handshake return zero");
+    RequireError(0);
+    Require(BIO_write_nid_postfix(bio, "abc", 3) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_write_nid_postfix(bio, nullptr, 1) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write with null buffer fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, nullptr) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts with null string fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->puts(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "direct SSL puts on unattached BIO fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->read(bio, nullptr, 1) == 0 && method->write(bio, nullptr, 1) == 0,
+        "direct SSL read and write with null buffer on unattached BIO return zero");
+    char sslOutput[4]{};
+    bio->flags = 0xf;
+    bio->retryReason = 3;
+    bool directReadThrew = false;
+    try { method->read(bio, sslOutput, sizeof(sslOutput)); }
+    catch (const std::invalid_argument& error) { directReadThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directReadThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL read on unattached BIO throws before clearing flags");
+    bool directWriteThrew = false;
+    try { method->write(bio, "abc", 3); }
+    catch (const std::invalid_argument& error) { directWriteThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directWriteThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL write on unattached BIO throws before clearing flags");
+    RequireError(0);
+    bio->flags = 0;
+    bio->retryReason = 0;
     bool nullSetThrew = false;
     try { BIO_ctrl_nid_postfix(bio, 109, 0, nullptr); }
     catch (const std::invalid_argument&) { nullSetThrew = true; }
@@ -855,6 +900,16 @@ void TestFileAndSocket() {
     Require(ERR_get_error_nid_postfix() == 0, "clean EOF does not queue LibreSSL errors");
     Require(BIO_ctrl_nid_postfix(file, 1, 0, nullptr) == 0, "file reset returns fseek success status");
     Require(file->method->read(file, buffer, 3) == 3 && std::memcmp(buffer, "abc", 3) == 0, "read after file BIO reset");
+    Require(BIO_ctrl_nid_postfix(file, 1, 1, nullptr) == 0, "file reset seeks to its offset argument");
+    Require(file->method->read(file, buffer, 3) == 2 && std::memcmp(buffer, "bc", 2) == 0, "read after file BIO reset to an offset");
+    Require(BIO_ctrl_nid_postfix(file, 1, -1, nullptr) == -1, "file reset to a negative offset reports the fseek failure");
+    Require(BIO_ctrl_nid_postfix(file, 1, 2, nullptr) == 0, "file reset after a failed one");
+    Require(file->method->read(file, buffer, 3) == 1 && buffer[0] == 'c', "read after the second offset reset");
+    Require(BIO_ctrl_nid_postfix(file, 128, 1, nullptr) == 0, "file seek control");
+    Require(BIO_ctrl_nid_postfix(file, 133, 0, nullptr) == 1 && BIO_ctrl_nid_postfix(file, 3, 0, nullptr) == 1, "file tell and info controls after a seek");
+    Require(file->method->read(file, buffer, 3) == 2 && std::memcmp(buffer, "bc", 2) == 0, "read after the file seek control");
+    Require(BIO_ctrl_nid_postfix(file, 133, 0, nullptr) == 3, "file tell control after a read");
+    Require(BIO_ctrl_nid_postfix(file, 128, -1, nullptr) == -1 && BIO_ctrl_nid_postfix(file, 133, 0, nullptr) == 3, "failed file seek keeps the position");
     FileStream* queried = nullptr;
     Require(BIO_ctrl_nid_postfix(file, 107, 0, &queried) == 1 && queried == &stream, "get guest file pointer");
     Require(BIO_free_nid_postfix(file) == 1, "free BIO without closing file");
@@ -867,6 +922,34 @@ void TestFileAndSocket() {
     Bio* ownedBio = BIO_new_fp_nid_postfix(&owned, 1);
     Require(ownedBio && BIO_ctrl_nid_postfix(ownedBio, 8, 0, nullptr) == 1, "owned guest file BIO");
     Require(BIO_free_nid_postfix(ownedBio) == 1 && !owned.IsOpen(), "owned BIO closes guest file");
+
+    Bio* unopened = BIO_new_nid_postfix(fileMethod);
+    Require(unopened && unopened->data == nullptr, "file BIO without a stream");
+    Require(BIO_ctrl_nid_postfix(unopened, 11, 0, nullptr) == 1, "flush without a stream returns one");
+    Require(BIO_ctrl_nid_postfix(unopened, 128, 0, nullptr) == -1 && BIO_ctrl_nid_postfix(unopened, 133, 0, nullptr) == -1,
+            "seek and tell without a stream");
+    std::FILE* firstNative = std::tmpfile();
+    std::FILE* secondNative = std::tmpfile();
+    Require(firstNative != nullptr && secondNative != nullptr, "open temporary files for the file pointer control");
+    FileStream firstStream(firstNative);
+    FileStream secondStream(secondNative);
+    Require(BIO_ctrl_nid_postfix(unopened, 106, 0x11, &firstStream) == 1, "set file pointer control");
+    Require(unopened->data == &firstStream && unopened->initialized == 1 && unopened->shutdown == 1, "set file pointer keeps only the close bit");
+    Require(BIO_write_nid_postfix(unopened, "xy", 2) == 2 && BIO_ctrl_nid_postfix(unopened, 133, 0, nullptr) == 2, "write through the adopted stream");
+    Require(BIO_ctrl_nid_postfix(unopened, 106, 0, &secondStream) == 1, "replace the file pointer");
+    Require(!firstStream.IsOpen(), "replacing an owned stream closes it");
+    Require(unopened->data == &secondStream && unopened->initialized == 1 && unopened->shutdown == 0, "replacement stream is borrowed");
+    Require(BIO_ctrl_nid_postfix(unopened, 106, 0, nullptr) == 1 && unopened->data == nullptr && unopened->initialized == 1, "set a null file pointer");
+    Require(secondStream.IsOpen() && fclose_nid_postfix(&secondStream) == 0, "replacing a borrowed stream leaves it open");
+    Require(BIO_free_nid_postfix(unopened) == 1, "free file BIO without a stream");
+    std::FILE* closedNative = std::tmpfile();
+    Require(closedNative != nullptr, "open temporary file to close under a BIO");
+    FileStream closedStream(closedNative);
+    Bio* closedBio = BIO_new_fp_nid_postfix(&closedStream, 0);
+    Require(closedBio != nullptr, "file BIO around a stream that will be closed");
+    Require(fclose_nid_postfix(&closedStream) == 0 && fflush_nid_postfix(&closedStream) == -1, "flushing the closed stream fails");
+    Require(BIO_ctrl_nid_postfix(closedBio, 11, 0, nullptr) == 1, "flush returns one when fflush fails");
+    Require(BIO_free_nid_postfix(closedBio) == 1, "free file BIO around the closed stream");
 
     int descriptors[2]{-1, -1};
 #ifdef _WIN32
@@ -896,11 +979,37 @@ void TestFileAndSocket() {
     Require(::close(descriptors[0]) == 0, "close pipe reader");
 #endif
 
-    Require(BIO_new_socket_nid_postfix(-1, 0) == nullptr, "reject negative guest socket");
+    for (const int closeFlag : {0, 1}) {
+        Bio* negative = BIO_new_socket_nid_postfix(-1, closeFlag);
+        Require(negative && negative->initialized && negative->number == -1, "socket BIO around a negative descriptor");
+        Require(negative->method && negative->method->type == 0x405, "negative descriptor BIO uses the socket method");
+        Require(BIO_ctrl_nid_postfix(negative, 8, 0, nullptr) == closeFlag, "negative descriptor BIO keeps its close flag");
+        char byte = 0;
+        Require(negative->method->read(negative, &byte, 1) == -1, "read on a negative descriptor fails");
+        Require(negative->method->write(negative, "x", 1) == -1, "write on a negative descriptor fails");
+        Require(BIO_free_nid_postfix(negative) == 1, "free socket BIO around a negative descriptor");
+    }
+    Bio* lowest = BIO_new_socket_nid_postfix(std::numeric_limits<int>::min(), 0);
+    Require(lowest && lowest->number == std::numeric_limits<int>::min(), "socket BIO keeps any descriptor value");
+    Require(BIO_free_nid_postfix(lowest) == 1, "free socket BIO around the lowest descriptor");
     Bio* socket = BIO_new_socket_nid_postfix(42, 0);
     Require(socket && socket->initialized && socket->number == 42, "guest socket BIO descriptor");
     Require(socket->method && socket->method->type == 0x405, "socket BIO method descriptor");
     Require(BIO_ctrl_nid_postfix(socket, 8, 0, nullptr) == 0, "socket BIO no-close flag");
+    int descriptor = 0;
+    Require(BIO_ctrl_nid_postfix(socket, 105, 0, &descriptor) == 42 && descriptor == 42, "get descriptor control");
+    Require(BIO_ctrl_nid_postfix(socket, 105, 0, nullptr) == 42, "get descriptor control without an output");
+    descriptor = 77;
+    Require(BIO_ctrl_nid_postfix(socket, 104, 1, &descriptor) == 1, "set descriptor control");
+    Require(socket->number == 77 && socket->shutdown == 1 && socket->initialized == 1, "set descriptor stores the descriptor and close flag");
+    Require(BIO_ctrl_nid_postfix(socket, 9, 0, nullptr) == 1, "clear the close flag before replacing the descriptor");
+    descriptor = -5;
+    Require(BIO_ctrl_nid_postfix(socket, 104, 0, &descriptor) == 1 && socket->number == -5 && socket->initialized == 1, "set a negative descriptor");
+    Require(BIO_ctrl_nid_postfix(socket, 105, 0, &descriptor) == -5 && descriptor == -5, "get a negative descriptor");
+    Bio* idle = BIO_new_nid_postfix(socket->method);
+    descriptor = 9;
+    Require(idle && !idle->initialized && BIO_ctrl_nid_postfix(idle, 105, 0, &descriptor) == -1 && descriptor == 9, "get descriptor before one is set");
+    Require(BIO_free_nid_postfix(idle) == 1, "free socket BIO without a descriptor");
     Require(BIO_free_nid_postfix(socket) == 1, "free unowned guest socket BIO");
 }
 
@@ -1040,8 +1149,8 @@ void TestPrivateKeyFilenameControl(const std::filesystem::path& path, const std:
 
 void TestPrivateKeyFileErrorPaths() {
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-private-key-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-private-key-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-privatekey-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1109,8 +1218,8 @@ void AddChainFilePriorErrors() {
 }
 
 void TestCertificateChainFileErrorPaths() {
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-chain-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-certificate-chain-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-chainfile-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1223,7 +1332,7 @@ void TestCertificateFileLoadPaths() {
     constexpr int BioControlSetFilename = 108;
     constexpr int BioClose = 0x01;
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-test.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-test.pem");
     const auto directory = path.parent_path().string();
     AddPathAlias_nid_no_patch("/anyps5-cert-test", directory.c_str());
     const std::string filename = "/anyps5-cert-test/" + path.filename().string();
@@ -1299,6 +1408,46 @@ void TestCertificateFileLoadPaths() {
 }
 #endif
 
+#ifndef ANYPS5_BIO_DYNAMIC
+int APS5_VABI ShortWrite(LibreSsl::Bio*, const char*, int size) {
+    return size > 0 ? 1 : 0;
+}
+
+int APS5_VABI InitShort(LibreSsl::Bio* bio) {
+    bio->initialized = 1;
+    return 1;
+}
+
+void TestPrintfShortWrite() {
+    LibreSsl::BioMethod method{};
+    method.name = "short";
+    method.write = ShortWrite;
+    method.create = InitShort;
+    Bio* bio = BIO_new_nid_postfix(&method);
+    Require(bio != nullptr, "new short-write BIO");
+    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 1, "BIO_printf returns what BIO_write returns on a short write");
+    Require(bio->bytesWritten == 1, "a short write counts the bytes it wrote");
+    Require(BIO_free_nid_postfix(bio) == 1, "free short-write BIO");
+}
+
+void TestPrintf() {
+    Bio* bio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Require(bio != nullptr, "new memory BIO for BIO_printf");
+    Require(BIO_printf_nid_postfix(bio, "%s-%d", "ab", 42) == 5, "BIO_printf returns the formatted length");
+    RequireData(bio, "ab-42");
+    Require(BIO_printf_nid_postfix(bio, "%0600d", 7) == 600, "BIO_printf output longer than the stack buffer");
+    RequireData(bio, "ab-42" + std::string(599, '0') + "7");
+    Require(BIO_printf_nid_postfix(bio, "") == 0, "BIO_printf empty format writes nothing");
+    Require(BIO_free_nid_postfix(bio) == 1, "free BIO_printf BIO");
+
+    Bio* readOnly = BIO_new_mem_buf_nid_postfix("x", 1);
+    Require(readOnly != nullptr, "read-only memory BIO for BIO_printf");
+    Require(BIO_printf_nid_postfix(readOnly, "y") == -1, "BIO_printf on a read-only BIO fails");
+    RequireError(0x20fff07e);
+    Require(BIO_free_nid_postfix(readOnly) == 1, "free read-only BIO_printf BIO");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1328,6 +1477,8 @@ int main(int argc, char** argv) {
     TestCertificateChainFileErrorPaths();
     TestPemReadX509FileWrapper();
     TestCertificateFileLoadPaths();
+    TestPrintf();
+    TestPrintfShortWrite();
 #endif
     Require(allocations == 0, "BIO tests leaked guest heap storage");
     Require(ERR_get_error_nid_postfix() == 0, "BIO tests left an unexpected error");
