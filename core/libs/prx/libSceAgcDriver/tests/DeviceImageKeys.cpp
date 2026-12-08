@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <set>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace AgcDriver::Graphics;
@@ -11,6 +13,7 @@ namespace Abi = ShaderRecompiler::DeviceImageTableAbi;
 namespace {
 
 int failures = 0;
+constexpr std::uint32_t FixtureSeedLimit = 65536u;
 
 void Expect(bool condition, const char* what) {
     if (condition) return;
@@ -31,10 +34,11 @@ std::uint32_t Home(const DeviceImageKeys::Key& key, std::uint32_t buckets) {
 std::vector<DeviceImageKeys::Key> SameHome(std::uint32_t buckets, std::size_t count) {
     std::vector<DeviceImageKeys::Key> keys;
     const auto home = Home(MakeKey(1u), buckets);
-    for (std::uint32_t seed = 1u; keys.size() < count; ++seed) {
+    for (std::uint32_t seed = 1u; seed <= FixtureSeedLimit && keys.size() < count; ++seed) {
         const auto key = MakeKey(seed);
         if (Home(key, buckets) == home) keys.push_back(key);
     }
+    if (keys.size() != count) throw std::runtime_error("no collision fixture for bucket " + std::to_string(home) + " and key count " + std::to_string(count));
     return keys;
 }
 
@@ -157,7 +161,7 @@ void testRing() {
     ring[Abi::RingCountWord] = 3u;
     const auto decoded = DecodeDeviceImageRing(ring, capacity);
     Expect(decoded.written == 3u && decoded.dropped == 0u && decoded.misses.size() == 3u, "a ring within its capacity decodes every record");
-    Expect(decoded.misses[1].key == MakeKey(2u) && decoded.misses[1].pc == 0x44u, "a record carries its key and program counter");
+    Expect(decoded.misses.size() >= 2u && decoded.misses[1].key == MakeKey(2u) && decoded.misses[1].pc == 0x44u, "a record carries its key and program counter");
     const auto distinct = DistinctDeviceImageMisses(decoded.misses);
     Expect(distinct.size() == 2u && distinct[0].key == MakeKey(1u) && distinct[0].pc == 0x40u && distinct[1].key == MakeKey(2u), "the drain keeps the first record of every key in ring order");
     write(3, MakeKey(3u), 0x4cu);
@@ -192,10 +196,11 @@ void testConstruction() {
 
 std::vector<DeviceImageKeys::Key> HomedAt(std::uint32_t buckets, std::uint32_t home, std::size_t count, std::uint32_t& seed) {
     std::vector<DeviceImageKeys::Key> keys;
-    for (; keys.size() < count; ++seed) {
+    for (; seed <= FixtureSeedLimit && keys.size() < count; ++seed) {
         const auto key = MakeKey(seed);
         if (Home(key, buckets) == home) keys.push_back(key);
     }
+    if (keys.size() != count) throw std::runtime_error("no fixture keys for home bucket " + std::to_string(home) + " of " + std::to_string(buckets) + " and key count " + std::to_string(count));
     return keys;
 }
 
@@ -269,12 +274,13 @@ void testDisplacement() {
     const auto loadPushed = HomedAt(64u, 11u, Abi::ProbeSteps - 1u, loadSeed);
     static_cast<void>(loaded.Insert(loadFirst[0], {1u, 0u, 0u}));
     for (const auto& key : loadPushed) static_cast<void>(loaded.Insert(key, {2u, 0u, 0u}));
-    for (std::uint32_t spread = 1; loaded.Entries() < 32u; ++spread) {
+    for (std::uint32_t spread = 1; spread <= FixtureSeedLimit && loaded.Entries() < 32u; ++spread) {
         const auto key = Spread(spread);
         const auto home = Home(key, 64u);
         if (home >= 6u && home <= 30u) continue;
         static_cast<void>(loaded.Insert(key, {3u, 0u, 0u}));
     }
+    if (loaded.Entries() != 32u) throw std::runtime_error("the half-load fixture reached " + std::to_string(loaded.Entries()) + " entries, expected 32");
     static_cast<void>(loaded.TakeChanged());
     const std::vector<std::uint32_t> half(loaded.Words().begin(), loaded.Words().end());
     const auto loadLate = HomedAt(64u, 10u, 1u, loadSeed);
@@ -295,7 +301,8 @@ void testDisplacement() {
         bool kept = true;
         for (std::uint32_t spread = 1; spread <= inserted; ++spread) {
             const auto key = Spread(spread);
-            kept = kept && full.Find(key).has_value() == ((key[0] & 1u) == 0u);
+            const auto value = full.Find(key);
+            kept = kept && ((key[0] & 1u) == 0u ? value == DeviceImageValue{spread, 0u, 0u} : !value.has_value());
         }
         Expect(dropped != 0u && kept && Reachable(full), "a rebuild of a displaced table keeps exactly the kept keys reachable");
     }
@@ -330,7 +337,7 @@ void testRetain() {
     DeviceImageKeys::Key droppedKey{};
     bool haveHead = false;
     bool haveDropped = false;
-    for (std::uint32_t seed = 1u; tailCluster.size() < Abi::ProbeSteps || !haveHead || !haveDropped; ++seed) {
+    for (std::uint32_t seed = 1u; seed <= FixtureSeedLimit && (tailCluster.size() < Abi::ProbeSteps || !haveHead || !haveDropped); ++seed) {
         const auto candidate = MakeKey(seed);
         const auto home = Home(candidate, 64u);
         if (home == 63u && tailCluster.size() < Abi::ProbeSteps) tailCluster.push_back(candidate);
@@ -342,6 +349,8 @@ void testRetain() {
             haveDropped = true;
         }
     }
+    Expect(tailCluster.size() == Abi::ProbeSteps && haveHead && haveDropped, "the wrapped search found all keys for buckets 63, 0, and 32");
+    if (!(tailCluster.size() == Abi::ProbeSteps && haveHead && haveDropped)) return;
     for (std::uint32_t index = 0; index < tailCluster.size(); ++index) Expect(wrapped.Insert(tailCluster[index], {index + 1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "wrapped tail cluster key is inserted");
     Expect(wrapped.Insert(headKey, {99u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "wrapped head key is inserted after tail cluster");
     Expect(wrapped.Insert(droppedKey, {100u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "unrelated key is inserted");
@@ -354,7 +363,7 @@ void testRetain() {
     DeviceImageKeys::Key growHead{};
     std::vector<DeviceImageKeys::Key> growFill;
     bool haveGrowHead = false;
-    for (std::uint32_t seed = 1u; growTail.size() < Abi::ProbeSteps || !haveGrowHead || growFill.size() < 16u; ++seed) {
+    for (std::uint32_t seed = 1u; seed <= FixtureSeedLimit && (growTail.size() < Abi::ProbeSteps || !haveGrowHead || growFill.size() < 16u); ++seed) {
         const auto candidate = MakeKey(seed);
         const auto home128 = Home(candidate, 128u);
         if (home128 == 127u && growTail.size() < Abi::ProbeSteps) growTail.push_back(candidate);
@@ -365,6 +374,8 @@ void testRetain() {
             growFill.push_back(candidate);
         }
     }
+    Expect(growTail.size() == Abi::ProbeSteps && haveGrowHead && growFill.size() == 16u, "the growth search found all keys for buckets 127, 0, and 20 through 49");
+    if (!(growTail.size() == Abi::ProbeSteps && haveGrowHead && growFill.size() == 16u)) return;
     for (std::uint32_t index = 0; index < growTail.size(); ++index) Expect(wrappedGrow.Insert(growTail[index], {index + 1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "grow tail key is inserted");
     Expect(wrappedGrow.Insert(growHead, {77u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "grow head key is inserted");
     for (std::uint32_t index = 0; index < growFill.size(); ++index) Expect(wrappedGrow.Insert(growFill[index], {200u + index, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "grow filler key triggers clean wrapped growth to 128 buckets");

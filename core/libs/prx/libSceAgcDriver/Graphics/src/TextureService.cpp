@@ -4,7 +4,6 @@
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -14,7 +13,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
-#include <tuple>
 #include <utility>
 
 namespace AgcDriver::Graphics {
@@ -81,7 +79,7 @@ std::string NormalizedReason(std::string_view reason) {
 bool KeyMatchesUse(const DeviceImageKeys::Key& key, const BindlessUse& use) {
     const auto interfaceId = static_cast<std::uint64_t>(key[Abi::InterfaceWord]) | (static_cast<std::uint64_t>(key[Abi::InterfaceWord + 1u]) << 32u);
     if (interfaceId != use.interfaceId || key[Abi::SamplerClassWord] != use.samplerClass) return false;
-    return std::equal(use.sampler.begin(), use.sampler.end(), key.begin() + Abi::SamplerWord);
+    return use.samplerClass == Heap::TableSamplerClass || std::equal(use.sampler.begin(), use.sampler.end(), key.begin() + Abi::SamplerWord);
 }
 
 }
@@ -114,7 +112,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(cons
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     if (!program.bindlessHeap) return ranges;
     for (const auto& [base, bytes] : program.imageTableRanges) {
-        if (bytes != 0u) ranges.emplace_back(base, bytes);
+        if (base != 0u && bytes != 0u) ranges.emplace_back(base, bytes);
     }
     for (const auto& table : program.bindlessTables) {
         if (table.records != 0u) ranges.emplace_back(table.base, static_cast<std::uint64_t>(table.records - 1u) * table.stride + table.dwords * 4u);
@@ -160,11 +158,16 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
 TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options) : table(table), resolver(std::move(resolver)), memory(std::move(memory)), options(options) {
     Require(this->resolver != nullptr && this->memory != nullptr, "the texture service needs a resolver and a guest memory view");
     mappingSerial = this->memory->MappingSerial();
+    refusalMappingSerial = mappingSerial;
     budgetBytes = this->options.budgetBytes;
     if (options.worker) worker = std::thread([this] { workerLoop(); });
 }
 
 TextureService::~TextureService() {
+    StopAndJoinWorker();
+}
+
+void TextureService::StopAndJoinWorker() {
     StopWorker();
     if (worker.joinable()) worker.join();
 }
@@ -198,6 +201,7 @@ std::uint64_t TextureService::Register(const BindlessTableRegistration& registra
     ++totals.registered;
     if (options.lazy) {
         tracked.state = TableState::Done;
+        tracked.primedSerial = std::max<std::uint64_t>(seenSerial, 1u);
         return id;
     }
     queue.push_back(id);
@@ -230,6 +234,7 @@ bool TextureService::WaitPrimed(std::uint64_t id, std::uint32_t milliseconds) {
 std::vector<DeviceImageKeys::Key> TextureService::recordKeys(const Tracked& tracked, std::uint32_t record) const {
     if (tracked.words.size() < (static_cast<std::size_t>(record) + 1u) * Abi::DescriptorWords) return {};
     const auto words = std::span<const std::uint32_t>(tracked.words).subspan(static_cast<std::size_t>(record) * Abi::DescriptorWords, Abi::DescriptorWords);
+    if (std::ranges::all_of(words, [](std::uint32_t word) { return word == 0xffffffffu; })) return {};
     std::vector<DeviceImageKeys::Key> keys;
     keys.reserve(tracked.registration.uses.size());
     const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);
@@ -244,6 +249,7 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
         null.settled = DeviceImageValue{};
         return null;
     }
+    const auto serial = memory->MappingSerial();
     try {
         auto prepared = resolver->Prepare(key);
         prepared.key = key;
@@ -258,16 +264,34 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
         BindlessPrepared refused;
         refused.key = key;
         refused.refusal = error.what();
+        refused.mappingSerial = serial;
         return refused;
     }
 }
 
-void TextureService::readTable(Tracked& tracked) {
+TextureService::TableReadJob TextureService::beginRead(Tracked& tracked) {
+    TableReadJob job{tracked.id, tracked.readTicket + 1u, tracked.span, tracked.firstPage, tracked.registration};
+    tracked.readTicket = job.ticket;
+    tracked.state = TableState::Reading;
+    return job;
+}
+
+void TextureService::failRead(const TableReadJob& job) {
+    const auto found = tables.find(job.id);
+    if (found != tables.end() && found->second.state == TableState::Reading && found->second.readTicket == job.ticket) {
+        found->second.state = TableState::Queued;
+        changed.notify_all();
+    }
+}
+
+bool TextureService::readTable(TableReadJob& job) {
     const auto started = std::chrono::steady_clock::now();
-    const auto& registration = tracked.registration;
-    const auto pages = static_cast<std::size_t>((registration.base + tracked.span - tracked.firstPage + PageBytes - 1u) / PageBytes);
+    Tracked shape;
+    shape.registration = std::move(job.registration);
+    const auto& registration = shape.registration;
+    const auto pages = static_cast<std::size_t>((registration.base + job.span - job.firstPage + PageBytes - 1u) / PageBytes);
     std::vector<std::uint32_t> words(static_cast<std::size_t>(registration.records) * Abi::DescriptorWords, 0u);
-    const auto generation = memory->Collect(registration.base, static_cast<std::size_t>(tracked.span));
+    const auto generation = memory->Collect(registration.base, static_cast<std::size_t>(job.span));
     bool mapped = registration.dwords == Abi::DescriptorWords && registration.stride == Abi::DescriptorWords * 4u && memory->Read(registration.base, words);
     if (!mapped) {
         std::fill(words.begin(), words.end(), 0u);
@@ -277,8 +301,6 @@ void TextureService::readTable(Tracked& tracked) {
             else std::fill(slot.begin(), slot.end(), 0u);
         }
     }
-    Tracked shape;
-    shape.registration = registration;
     shape.words = std::move(words);
     std::vector<DeviceImageKeys::Key> wanted;
     {
@@ -297,7 +319,11 @@ void TextureService::readTable(Tracked& tracked) {
     prepared.reserve(wanted.size());
     for (const auto& key : wanted) prepared.push_back(prepare(key));
     std::lock_guard lock(mutex);
+    const auto found = tables.find(job.id);
+    if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
+    auto& tracked = found->second;
     tracked.words = std::move(shape.words);
+    tracked.surfaceEpoch = ~std::uint64_t{0};
     tracked.pageGenerations.assign(pages, generation);
     tracked.oldest = generation;
     tracked.pending = std::move(prepared);
@@ -309,9 +335,11 @@ void TextureService::readTable(Tracked& tracked) {
     totals.primedRecords += registration.records;
     totals.primedKeys += tracked.pending.size();
     changed.notify_all();
+    return true;
 }
 
 void TextureService::workerLoop() {
+    std::uint64_t lastAttempted = 0;
     while (true) {
         Lock lock(mutex);
         changed.wait_for(lock, std::chrono::milliseconds(4), [&] { return stopping || !queue.empty(); });
@@ -319,29 +347,32 @@ void TextureService::workerLoop() {
         if (!queue.empty()) {
             const auto id = queue.front();
             queue.pop_front();
-            auto found = tables.find(id);
-            if (found == tables.end() || found->second.state != TableState::Queued) continue;
-            found->second.state = TableState::Reading;
-            lock.unlock();
-            readTable(found->second);
-            lock.lock();
-            ++totals.workerPrepared;
+            for (std::uint32_t attempt = 0; attempt < 2u; ++attempt) {
+                auto found = tables.find(id);
+                if (found == tables.end() || found->second.state != TableState::Queued) break;
+                std::optional<TableReadJob> job;
+                try {
+                    job.emplace(beginRead(found->second));
+                    lock.unlock();
+                    const bool published = readTable(*job);
+                    lock.lock();
+                    if (published) ++totals.workerPrepared;
+                    break;
+                } catch (const std::exception&) {
+                    if (!lock.owns_lock()) lock.lock();
+                    if (job.has_value()) failRead(*job);
+                    if (attempt == 0u && changed.wait_for(lock, std::chrono::milliseconds(4), [&] { return stopping; })) return;
+                }
+            }
             continue;
         }
-        takingMisses = true;
-        lock.unlock();
-        auto misses = table.TakeMisses();
-        lock.lock();
-        const auto fresh = unresolved(misses);
-        lock.unlock();
-        std::vector<BindlessPrepared> prepared;
-        for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
-        lock.lock();
-        totals.misses += misses.size();
-        missPending.insert(missPending.end(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
-        takingMisses = false;
-        changed.notify_all();
-        const bool work = !missPending.empty() || preparedTables != 0;
+        try {
+            stageMisses(lock);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[bindless] texture service miss preparation: %s\n", error.what());
+            continue;
+        }
+        const bool work = !missBatches.empty() || preparedTables != 0;
         lock.unlock();
         if (!work) continue;
         auto& gpu = GuestMemory::GpuMutex();
@@ -356,29 +387,21 @@ void TextureService::workerLoop() {
             }
             if (auto* recorder = Recorder::Active(); recorder != nullptr) {
                 lock.lock();
-                bool committed = false;
-                for (auto& [id, tracked] : tables) {
-                    if (tracked.state != TableState::Prepared) continue;
+                const auto prepared = [](const auto& item) { return item.second.state == TableState::Prepared; };
+                const auto split = tables.upper_bound(lastAttempted);
+                auto candidate = std::find_if(split, tables.end(), prepared);
+                if (candidate == tables.end()) {
+                    candidate = std::find_if(tables.begin(), split, prepared);
+                    if (candidate == split) candidate = tables.end();
+                }
+                if (candidate != tables.end()) {
+                    lastAttempted = candidate->first;
+                    auto& tracked = candidate->second;
                     const auto before = tracked.pending.size();
                     commitTable(tracked, *recorder, lock, options.commitChunk);
                     totals.workerCommitted += before - tracked.pending.size();
-                    committed = true;
-                    break;
-                }
-                if (!committed && !missPending.empty()) {
-                    auto prepared = std::exchange(missPending, {});
-                    const auto before = prepared.size();
-                    try {
-                        commitPrepared(prepared, *recorder, lock);
-                    } catch (...) {
-                        const auto done = before - prepared.size();
-                        totals.missesResolved += done;
-                        totals.workerCommitted += done;
-                        missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
-                        throw;
-                    }
-                    totals.missesResolved += before;
-                    totals.workerCommitted += before;
+                } else {
+                    commitMisses(*recorder, lock, true);
                 }
                 lock.unlock();
             }
@@ -434,11 +457,12 @@ std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std:
     return cappedRejection;
 }
 
-std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout) {
+std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder) {
     if (view == VK_NULL_HANDLE) return 0u;
     auto& ref = imageSlots[view];
     if (ref.references++ == 0u) {
         try {
+            table.Heap().Collect(recorder.CompletedThrough());
             ref.slot = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, view, layout);
         } catch (...) {
             imageSlots.erase(view);
@@ -448,11 +472,12 @@ std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layou
     return ref.slot;
 }
 
-std::uint32_t TextureService::acquireSampler(VkSampler sampler) {
+std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& recorder) {
     if (sampler == VK_NULL_HANDLE) return 0u;
     auto& ref = samplerSlots[sampler];
     if (ref.references++ == 0u) {
         try {
+            table.Heap().Collect(recorder.CompletedThrough());
             ref.slot = table.Heap().AllocateSampler(sampler);
         } catch (...) {
             samplerSlots.erase(sampler);
@@ -463,29 +488,12 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler) {
 }
 
 void TextureService::holdBackings(const BindlessResolution& resolution) {
-    if (resolution.owner == nullptr) return;
-    constexpr auto count = std::tuple_size_v<decltype(BindlessResolution::backings)>;
-    std::array<BackingRef*, count> held{};
-    std::array<bool, count> inserted{};
-    try {
-        for (std::size_t index = 0; index < held.size(); ++index) {
-            const auto& backing = resolution.backings[index];
-            if (backing.allocation == nullptr || backing.bytes == 0u) continue;
-            const auto [found, added] = backings.try_emplace(backing.allocation);
-            held[index] = &found->second;
-            inserted[index] = added;
-        }
-    } catch (...) {
-        for (std::size_t index = 0; index < held.size(); ++index) {
-            if (inserted[index]) backings.erase(resolution.backings[index].allocation);
-        }
-        throw;
-    }
-    for (std::size_t index = 0; index < held.size(); ++index) {
-        if (held[index] == nullptr) continue;
-        if (held[index]->references++ == 0u) {
-            held[index]->bytes = resolution.backings[index].bytes;
-            pinnedBytes += resolution.backings[index].bytes;
+    for (const auto& backing : resolution.backings) {
+        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+        auto& held = backings[backing.allocation];
+        if (held.references++ == 0u) {
+            held.bytes = backing.bytes;
+            pinnedBytes += backing.bytes;
         }
     }
 }
@@ -532,6 +540,15 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
     discard(resolution, recorder);
 }
 
+namespace {
+
+class BindlessKeyTableFull : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+}
+
 void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder) {
     if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     ++totals.fullEvictions;
@@ -544,14 +561,21 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
         if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     }
     const auto counts = table.Totals();
-    throw std::runtime_error("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and " + (serving.empty() ? std::string("every entry is used by the batch being recorded") : std::string("no entry outside the tables being served and the keys found through misses can be retired")));
+    throw BindlessKeyTableFull("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and " + (serving.empty() ? std::string("every entry is used by the batch being recorded") : std::string("no entry outside the tables being served and the keys found through misses can be retired")));
 }
 
 void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) {
+    auto entry = entries.extract(entries.try_emplace(key).first);
+    decltype(backings) stagedBackings;
+    for (const auto& backing : resolution.backings) {
+        if (backing.allocation != nullptr && backing.bytes != 0u) stagedBackings.try_emplace(backing.allocation);
+    }
+    decltype(perUseKeys) stagedPerUse;
+    if (resolution.perUse) stagedPerUse.insert(key);
     auto value = resolution.value;
-    value.slot = acquireImage(resolution.view, resolution.layout);
+    value.slot = acquireImage(resolution.view, resolution.layout, recorder);
     try {
-        value.samplerSlot = acquireSampler(resolution.sampler);
+        value.samplerSlot = acquireSampler(resolution.sampler, recorder);
     } catch (...) {
         auto partial = resolution;
         partial.sampler = VK_NULL_HANDLE;
@@ -560,23 +584,27 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         throw;
     }
     try {
-        holdBackings(resolution);
+        insertValue(key, value, recorder);
     } catch (...) {
         auto partial = resolution;
         partial.owner.reset();
         releaseResolution(partial, recorder);
         throw;
     }
-    try {
-        insertValue(key, value, recorder);
-    } catch (...) {
-        releaseResolution(resolution, recorder);
-        throw;
+    for (const auto& backing : resolution.backings) {
+        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+        auto found = backings.find(backing.allocation);
+        if (found == backings.end()) found = backings.insert(stagedBackings.extract(backing.allocation)).position;
+        auto& held = found->second;
+        if (held.references++ == 0u) {
+            held.bytes = backing.bytes;
+            pinnedBytes += backing.bytes;
+        }
     }
-    const bool perUse = resolution.perUse;
-    entries[key] = Entry{value, std::move(resolution), lastUsed};
+    entry.mapped() = Entry{value, std::move(resolution), lastUsed};
+    entries.insert(std::move(entry));
     ++surfaceEpoch;
-    if (perUse && perUseKeys.insert(key).second) ++perUseEpoch;
+    if (!stagedPerUse.empty() && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
 }
 
 BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
@@ -616,6 +644,12 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (refusal.empty()) {
         try {
             fresh = settle(prepared);
+        } catch (const VulkanCallError& error) {
+            if (error.AllocationFailed()) {
+                lock.lock();
+                throw;
+            }
+            refusal = error.what();
         } catch (const std::runtime_error& error) {
             refusal = error.what();
             fresh = {};
@@ -640,6 +674,16 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         return;
     }
+    decltype(backings) stagedBackings;
+    for (const auto& backing : fresh.backings) {
+        if (backing.allocation != nullptr && backing.bytes != 0u) stagedBackings.try_emplace(backing.allocation);
+    }
+    decltype(perUseKeys) stagedPerUse;
+    if (fresh.perUse) stagedPerUse.insert(key);
+    if (found->second.resolution.owner != nullptr)
+        Require(recorder.KeepWithOutstanding(found->second.resolution.owner), "could not retain an outstanding bindless image");
+    if (found->second.resolution.samplerOwner != nullptr)
+        Require(recorder.KeepWithOutstanding(found->second.resolution.samplerOwner), "could not retain an outstanding bindless sampler");
     const auto lastUsed = found->second.lastUsed;
     found->second.lastUsed = recorder.OpenSerial();
     if (!refusal.empty()) {
@@ -648,14 +692,14 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     auto value = fresh.value;
     try {
-        value.slot = acquireImage(fresh.view, fresh.layout);
+        value.slot = acquireImage(fresh.view, fresh.layout, recorder);
     } catch (...) {
         found->second.lastUsed = lastUsed;
         discard(fresh, recorder);
         throw;
     }
     try {
-        value.samplerSlot = acquireSampler(fresh.sampler);
+        value.samplerSlot = acquireSampler(fresh.sampler, recorder);
     } catch (...) {
         found->second.lastUsed = lastUsed;
         auto partial = fresh;
@@ -665,48 +709,60 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         throw;
     }
     try {
-        holdBackings(fresh);
+        insertValue(key, value, recorder);
     } catch (...) {
-        found->second.lastUsed = lastUsed;
+        if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
         auto partial = fresh;
         partial.owner.reset();
         releaseResolution(partial, recorder);
         throw;
     }
-    try {
-        insertValue(key, value, recorder);
-    } catch (...) {
-        if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
-        releaseResolution(fresh, recorder);
-        throw;
-    }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
+    for (const auto& backing : fresh.backings) {
+        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+        if (!backings.contains(backing.allocation)) backings.insert(stagedBackings.extract(backing.allocation));
+    }
+    holdBackings(fresh);
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
     found->second = Entry{value, std::move(fresh), lastUsed};
     ++surfaceEpoch;
     if (perUse) {
-        if (perUseKeys.insert(key).second) ++perUseEpoch;
+        if (perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
     } else if (perUseKeys.erase(key) != 0u) {
         ++perUseEpoch;
     }
     releaseResolution(old, recorder);
 }
 
-void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock) {
+void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool deferFull) {
     std::size_t index = 0;
+    std::size_t deferred = 0;
     try {
         for (; index < prepared.size(); ++index) {
             auto& item = prepared[index];
-            if (entries.contains(item.key)) continue;
+            if (entries.contains(item.key)) {
+                if (deferFull) missPendingKeys.erase(item.key);
+                continue;
+            }
             lock.unlock();
+            const auto serial = memory->MappingSerial();
+            if (!item.refusal.empty() && !item.permanent && item.mappingSerial != serial) {
+                item = prepare(item.key);
+            }
             BindlessResolution resolution;
             std::string refusal = item.refusal;
             if (refusal.empty()) {
                 try {
                     resolution = settle(item);
+                } catch (const VulkanCallError& error) {
+                    if (error.AllocationFailed()) {
+                        lock.lock();
+                        throw;
+                    }
+                    refusal = error.what();
                 } catch (const std::runtime_error& error) {
                     refusal = error.what();
                     resolution = {};
@@ -715,15 +771,31 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             lock.lock();
             if (!refusal.empty()) {
                 resolution = {};
-                resolution.value.fault = refuse(item.key, refusal, item.permanent && refusal == item.refusal);
+                const bool permanent = item.permanent && refusal == item.refusal;
+                const auto refusalSerial = item.refusal.empty() ? serial : item.mappingSerial;
+                Require(permanent || refusalSerial == memory->MappingSerial(), "the texture mapping changed during bindless key resolution");
+                resolution.value.fault = refuse(item.key, refusal, permanent);
             }
-            install(item.key, std::move(resolution), recorder);
+            const auto retry = [&] {
+                if (!deferFull) throw;
+                if (deferred != index) prepared[deferred] = std::move(item);
+                ++deferred;
+            };
+            try {
+                install(item.key, std::move(resolution), recorder);
+                if (deferFull) missPendingKeys.erase(item.key);
+            } catch (const BindlessKeyTableFull&) {
+                retry();
+            } catch (const DescriptorHeapExhausted&) {
+                retry();
+            }
         }
     } catch (...) {
-        prepared.erase(prepared.begin(), prepared.begin() + static_cast<std::ptrdiff_t>(index));
+        if (!lock.owns_lock()) lock.lock();
+        prepared.erase(prepared.begin() + static_cast<std::ptrdiff_t>(deferred), prepared.begin() + static_cast<std::ptrdiff_t>(index));
         throw;
     }
-    prepared.clear();
+    prepared.resize(deferred);
 }
 
 void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& lock, std::size_t limit) {
@@ -744,25 +816,48 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
     tracked.primerNanoseconds += Elapsed(started);
     if (!tracked.pending.empty() || tracked.state != TableState::Prepared) return;
     --preparedTables;
+    tracked.primedSerial = recorder.OpenSerial();
     tracked.state = TableState::Done;
     ++totals.primed;
     totals.primerNanoseconds += tracked.primerNanoseconds;
     changed.notify_all();
 }
 
-void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& lock) {
-    if (tracked.state == TableState::Queued) {
-        std::erase(queue, tracked.id);
-        tracked.state = TableState::Reading;
+void TextureService::prepareServedTable(Tracked& tracked, Lock& lock) {
+    if (tracked.state == TableState::Prepared) {
+        const auto address = tracked.registration.base;
+        const auto bytes = static_cast<std::size_t>(tracked.span);
         lock.unlock();
-        readTable(tracked);
+        try {
+            memory->Collect(address, bytes);
+            const bool stale = !memory->Unchanged(address, bytes, tracked.oldest);
+            lock.lock();
+            if (stale) {
+                tracked.pending.clear();
+                tracked.state = TableState::Queued;
+                --preparedTables;
+            }
+        } catch (...) {
+            if (!lock.owns_lock()) lock.lock();
+            throw;
+        }
+    }
+    if (tracked.state == TableState::Queued || tracked.state == TableState::Reading) {
+        auto job = beginRead(tracked);
+        std::erase(queue, tracked.id);
+        lock.unlock();
+        try {
+            static_cast<void>(readTable(job));
+        } catch (...) {
+            lock.lock();
+            failRead(job);
+            throw;
+        }
         lock.lock();
     }
-    changed.wait(lock, [&] { return tracked.state != TableState::Reading; });
-    if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
 }
 
-void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) {
+void TextureService::redecode(Tracked& tracked, Lock& lock) {
     const auto& registration = tracked.registration;
     if (tracked.unmapped || tracked.pageGenerations.empty()) return;
     lock.unlock();
@@ -810,27 +905,15 @@ void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) 
     tracked.oldest = *std::min_element(tracked.pageGenerations.begin(), tracked.pageGenerations.end());
     totals.pagesChanged += pagesChanged;
     totals.recordsRead += recordsRead;
-    std::set<DeviceImageKeys::Key> wanted;
     if (!rewritten.empty()) {
         tracked.perUseEpoch = ~std::uint64_t{0};
         tracked.surfaceEpoch = ~std::uint64_t{0};
+        tracked.evictionEpoch = ~std::uint64_t{0};
     }
-    for (auto& [record, words] : rewritten) {
+    for (const auto& [record, words] : rewritten) {
         std::copy(words.begin(), words.end(), tracked.words.begin() + static_cast<std::ptrdiff_t>(record) * Abi::DescriptorWords);
         ++totals.recordsChanged;
-        for (const auto& key : recordKeys(tracked, record)) {
-            if (!entries.contains(key)) wanted.insert(key);
-        }
     }
-    if (wanted.empty()) return;
-    const auto savedEpoch = tracked.evictionEpoch;
-    tracked.evictionEpoch = ~std::uint64_t{0};
-    std::vector<BindlessPrepared> prepared;
-    lock.unlock();
-    for (const auto& key : wanted) prepared.push_back(prepare(key));
-    lock.lock();
-    commitPrepared(prepared, recorder, lock);
-    tracked.evictionEpoch = savedEpoch;
 }
 
 void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) {
@@ -897,37 +980,66 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     }
 }
 
-std::vector<DeviceImageMiss> TextureService::unresolved(std::span<const DeviceImageMiss> misses) const {
-    std::vector<DeviceImageMiss> fresh;
-    fresh.reserve(misses.size());
-    for (const auto& miss : misses) {
-        if (!entries.contains(miss.key)) fresh.push_back(miss);
+void TextureService::stageMisses(Lock& lock) {
+    changed.wait(lock, [&] { return !takingMisses; });
+    takingMisses = true;
+    try {
+        if (unpreparedMisses.empty()) {
+            lock.unlock();
+            auto misses = table.TakeMisses();
+            lock.lock();
+            unpreparedMisses = std::move(misses);
+        }
+        decltype(missPendingKeys) keys;
+        std::vector<DeviceImageKeys::Key> fresh;
+        fresh.reserve(unpreparedMisses.size());
+        for (const auto& miss : unpreparedMisses) {
+            if (!entries.contains(miss.key) && !missPendingKeys.contains(miss.key) && keys.insert(miss.key).second) fresh.push_back(miss.key);
+        }
+        lock.unlock();
+        std::vector<BindlessPrepared> prepared;
+        prepared.reserve(fresh.size());
+        for (const auto& key : fresh) prepared.push_back(prepare(key));
+        lock.lock();
+        if (!prepared.empty()) missBatches.emplace_back(std::move(prepared));
+        missPendingKeys.merge(keys);
+        totals.misses += unpreparedMisses.size();
+        unpreparedMisses.clear();
+    } catch (...) {
+        if (!lock.owns_lock()) lock.lock();
+        takingMisses = false;
+        changed.notify_all();
+        throw;
     }
-    return fresh;
+    takingMisses = false;
+    changed.notify_all();
 }
 
 void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
-    changed.wait(lock, [&] { return !takingMisses; });
-    lock.unlock();
-    const auto misses = table.TakeMisses();
-    lock.lock();
-    const auto fresh = unresolved(misses);
-    lock.unlock();
-    std::vector<BindlessPrepared> prepared;
-    for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
-    lock.lock();
-    totals.misses += misses.size();
-    prepared.insert(prepared.end(), std::make_move_iterator(missPending.begin()), std::make_move_iterator(missPending.end()));
-    missPending.clear();
-    const auto before = prepared.size();
-    try {
-        commitPrepared(prepared, recorder, lock);
-    } catch (...) {
-        totals.missesResolved += before - prepared.size();
-        missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
-        throw;
+    stageMisses(lock);
+    commitMisses(recorder, lock, false);
+}
+
+void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool background) {
+    const auto count = missBatches.size();
+    auto batch = missBatches.begin();
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto before = batch->size();
+        const auto account = [&] {
+            const auto done = before - batch->size();
+            totals.missesResolved += done;
+            if (background) totals.workerCommitted += done;
+        };
+        try {
+            commitPrepared(*batch, recorder, lock, true);
+        } catch (...) {
+            account();
+            throw;
+        }
+        account();
+        if (batch->empty()) batch = missBatches.erase(batch);
+        else ++batch;
     }
-    totals.missesResolved += before;
 }
 
 void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock) {
@@ -948,10 +1060,17 @@ void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Record
             }
             if (tracked.perUseEpoch != perUseEpoch) {
                 tracked.perUse.clear();
+                const auto imageUse = [](DeviceImageKeys::Key key) {
+                    if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass)
+                        std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
+                    return key;
+                };
+                std::set<DeviceImageKeys::Key> selected;
                 for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-                    for (const auto& key : recordKeys(tracked, record)) {
-                        if (perUseKeys.contains(key)) tracked.perUse.push_back(key);
-                    }
+                    for (const auto& key : recordKeys(tracked, record)) selected.insert(imageUse(key));
+                }
+                for (const auto& key : perUseKeys) {
+                    if (selected.contains(imageUse(key))) tracked.perUse.push_back(key);
                 }
                 tracked.perUseEpoch = perUseEpoch;
             }
@@ -990,19 +1109,17 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     std::sort(idle.begin(), idle.end());
     std::uint64_t projected = pinnedBytes;
     std::map<const void*, std::uint32_t> dropping;
-    std::size_t taken = 0;
+    std::set<DeviceImageKeys::Key> staged;
     for (const auto& [used, key] : idle) {
-        if (targetBytes != 0 ? projected <= targetBytes : taken >= wanted) break;
-        retiring.insert(key);
-        ++taken;
-        ++totals.evicted;
+        if (targetBytes != 0 ? projected <= targetBytes : staged.size() >= wanted) break;
+        staged.insert(key);
         for (const auto& backing : entries.at(key).resolution.backings) {
             const auto found = backings.find(backing.allocation);
             if (found != backings.end() && ++dropping[backing.allocation] == found->second.references) projected -= found->second.bytes;
         }
     }
-    if (taken == 0) return false;
-    retireNow(recorder);
+    if (staged.empty()) return false;
+    commitEviction(staged, recorder);
     return true;
 }
 
@@ -1024,16 +1141,37 @@ bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted) {
     if (order.empty()) return false;
     std::sort(order.begin(), order.end());
     if (order.size() > wanted) order.resize(wanted);
-    for (const auto& [used, key] : order) {
-        retiring.insert(key);
-        ++totals.evicted;
-    }
-    retireNow(recorder);
+    std::set<DeviceImageKeys::Key> staged;
+    for (const auto& [used, key] : order) staged.insert(key);
+    commitEviction(staged, recorder);
     return true;
+}
+
+void TextureService::commitEviction(std::set<DeviceImageKeys::Key>& staged, Recorder& recorder) {
+    const std::vector selected(staged.begin(), staged.end());
+    retiring.merge(staged);
+    try {
+        retireNow(recorder);
+    } catch (...) {
+        for (const auto& key : selected) {
+            if (table.Find(key).has_value()) retiring.erase(key);
+        }
+        throw;
+    }
+    totals.evicted += selected.size();
 }
 
 void TextureService::retireNow(Recorder& recorder) {
     if (retiring.empty()) return;
+    for (const auto& key : retiring) {
+        const auto found = entries.find(key);
+        if (found == entries.end()) continue;
+        const auto& resolution = found->second.resolution;
+        if (resolution.owner != nullptr)
+            Require(recorder.KeepWithOutstanding(resolution.owner), "could not retain an outstanding bindless image");
+        if (resolution.samplerOwner != nullptr)
+            Require(recorder.KeepWithOutstanding(resolution.samplerOwner), "could not retain an outstanding bindless sampler");
+    }
     const auto dropped = table.Retire([&](const DeviceImageKeys::Key& key, const DeviceImageValue&) { return retiring.contains(key); });
     static_cast<void>(dropped);
     for (const auto& key : retiring) {
@@ -1045,10 +1183,26 @@ void TextureService::retireNow(Recorder& recorder) {
     ++evictionEpoch;
 }
 
+void TextureService::checkRefusalMapping(Recorder& recorder) {
+    const auto serial = memory->MappingSerial();
+    if (serial == refusalMappingSerial) return;
+    decltype(retiring) invalidated;
+    std::uint64_t keptRefusals = 0;
+    for (const auto& [key, entry] : entries) {
+        if (entry.value.fault == 0u) continue;
+        if (permanentRefusals.contains(key)) ++keptRefusals;
+        else invalidated.insert(key);
+    }
+    retiring.merge(invalidated);
+    retireNow(recorder);
+    totals.keptRefusals += keptRefusals;
+    refusalMappingSerial = serial;
+}
+
 void TextureService::checkMapping(Recorder& recorder) {
+    checkRefusalMapping(recorder);
     const auto serial = memory->MappingSerial();
     if (serial == mappingSerial) return;
-    mappingSerial = serial;
     bool woke = false;
     for (auto it = tables.begin(); it != tables.end();) {
         auto& tracked = it->second;
@@ -1061,9 +1215,9 @@ void TextureService::checkMapping(Recorder& recorder) {
                 continue;
             }
             if (tracked.unmapped && !options.lazy) {
+                queue.push_back(it->first);
                 tracked.unmapped = false;
                 tracked.state = TableState::Queued;
-                queue.push_back(it->first);
                 woke = true;
             }
         }
@@ -1071,16 +1225,12 @@ void TextureService::checkMapping(Recorder& recorder) {
     }
     if (woke) changed.notify_all();
     for (const auto& [key, entry] : entries) {
-        if (entry.value.fault != 0u) {
-            if (permanentRefusals.contains(key)) ++totals.keptRefusals;
-            else retiring.insert(key);
-            continue;
-        }
-        if (entry.resolution.bytes == 0 || memory->Mapped(entry.resolution.address, 1u)) continue;
+        if (entry.value.fault != 0u || entry.resolution.bytes == 0 || memory->Mapped(entry.resolution.address, 1u)) continue;
         retiring.insert(key);
         ++totals.unmapped;
     }
     retireNow(recorder);
+    mappingSerial = serial;
 }
 
 void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
@@ -1088,7 +1238,9 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     const auto started = std::chrono::steady_clock::now();
     {
         Lock lock(mutex);
+        checkRefusalMapping(recorder);
         const auto serial = recorder.OpenSerial();
+        seenSerial = std::max(seenSerial, serial);
         serving.assign(served.begin(), served.end());
         try {
             for (const auto id : served) {
@@ -1100,14 +1252,20 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                     tracked.unmapped = false;
                     tracked.state = TableState::Queued;
                 }
-                if (tracked.state != TableState::Done) completeTable(tracked, recorder, lock);
-                if (tracked.state == TableState::Done) {
-                    redecode(tracked, recorder, lock);
-                    if (tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
-                }
+                if (tracked.state == TableState::Done) redecode(tracked, lock);
+                else prepareServedTable(tracked, lock);
+            }
+            for (const auto id : served) {
+                auto& tracked = tables.at(id);
+                if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
+                if (tracked.state == TableState::Done && tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
                 revalidateServed(tracked, recorder, lock);
             }
-            resolveMisses(recorder, lock);
+            try {
+                resolveMisses(recorder, lock);
+            } catch (const BindlessKeyTableFull&) {
+                if (serving.empty()) throw;
+            }
             refreshPerUse(served, recorder, lock);
             retireNow(recorder);
         } catch (...) {
@@ -1232,6 +1390,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     }
     totals.earlyDropped += prepared.size();
     const auto open = recorder.OpenSerial();
+    seenSerial = std::max(seenSerial, open);
     const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
     const auto budget = currentBudget();
     if (budget != 0 && pinnedBytes > budget) {
@@ -1240,7 +1399,8 @@ void TextureService::Revalidate(Recorder& recorder) {
     if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
         for (const auto& [id, tracked] : tables) {
-            if (tracked.state == TableState::Done && tracked.lastUsed != 0u && tracked.lastUsed < idleBefore) reclaimable.emplace_back(tracked.lastUsed, id);
+            const auto used = std::max(tracked.lastUsed, tracked.primedSerial);
+            if (tracked.state == TableState::Done && used != 0u && used < idleBefore) reclaimable.emplace_back(used, id);
         }
         std::sort(reclaimable.begin(), reclaimable.end());
         for (const auto& [used, id] : reclaimable) {
@@ -1267,8 +1427,9 @@ void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNa
     Revalidate(recorder);
     table.ForgetReportedMisses();
     const auto started = std::chrono::steady_clock::now();
-    Publish(recorder);
-    std::lock_guard lock(mutex);
+    Lock lock(mutex);
+    resolveMisses(recorder, lock);
+    retireNow(recorder);
     totals.publishNanoseconds += Elapsed(started);
 }
 
@@ -1293,7 +1454,8 @@ std::optional<std::string> TextureService::Rejection(std::uint32_t fault) const 
 }
 
 std::size_t TextureService::queueDepth() const {
-    std::size_t depth = queue.size() + missPending.size();
+    std::size_t depth = queue.size();
+    for (const auto& batch : missBatches) depth += batch.size();
     for (const auto& [id, tracked] : tables) depth += tracked.pending.size() + (tracked.state == TableState::Reading ? 1u : 0u);
     return depth;
 }
@@ -1302,9 +1464,12 @@ void TextureService::hostBytes(Counts& counts) const {
     const auto vectorBytes = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity() * sizeof(values[0])); };
     counts.tables = tables.size();
     counts.tableHostBytes = 0;
+    std::set<const BindlessUse*> accountedUses;
     for (const auto& [id, tracked] : tables) {
         counts.tableHostBytes += sizeof(tracked) + vectorBytes(tracked.words) + vectorBytes(tracked.pageGenerations) + vectorBytes(tracked.pending) + vectorBytes(tracked.surfaceKeys);
-        counts.tableHostBytes += vectorBytes(tracked.surfaces) + vectorBytes(tracked.perUse) + 2u * vectorBytes(tracked.registration.uses);
+        counts.tableHostBytes += vectorBytes(tracked.surfaces) + vectorBytes(tracked.perUse);
+        const auto& uses = tracked.registration.uses;
+        if (accountedUses.insert(uses.data()).second) counts.tableHostBytes += uses.size() * sizeof(BindlessUse);
     }
     counts.entryHostBytes = entries.size() * (sizeof(DeviceImageKeys::Key) + sizeof(Entry) + 2u * sizeof(void*)) + entries.bucket_count() * sizeof(void*);
     counts.rejections = rejections.size();

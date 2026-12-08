@@ -107,6 +107,7 @@ private:
         appendMesh(key, request);
         appendTessellation(key, request);
         append(key, request.target);
+        if (request.target.bindlessImages) append(key, request.graphics && request.graphics->mesh);
         append(key, DebugProbeActive());
         append(key, RayTracingStrict());
         append(key, RayTracingMiss());
@@ -408,6 +409,7 @@ private:
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
+        append(key, value.bindlessFragmentSubgroups);
     }
 };
 
