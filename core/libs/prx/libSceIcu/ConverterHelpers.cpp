@@ -256,6 +256,7 @@ char* APS5_VABI u_austrcpy_nid_postfix(char* destination, const char16_t* source
     const auto input = CopyConverterInput(source, maxUnits, __func__);
     if (input.size() == maxUnits) NotImplemented_nid_no_patch(__func__);
     const auto output = EncodeDefault(input, std::nullopt, __func__);
+    RequireWritable(destination, output.size(), __func__);
     CopyOut(destination, output.data(), output.size(), __func__);
     return destination;
 }
@@ -270,6 +271,7 @@ char* APS5_VABI u_austrncpy_nid_postfix(char* destination, const char16_t* sourc
     }
     const auto units = static_cast<std::size_t>(count);
     const auto output = EncodeDefault(CopyConverterInput(source, units, __func__), units, __func__);
+    RequireWritable(destination, output.size(), __func__);
     CopyOut(destination, output.data(), output.size(), __func__);
     return destination;
 }
