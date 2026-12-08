@@ -28,19 +28,9 @@ void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFilled(const void* nodeH
     handle->htmlInputElementAutoFilled = autoFilled;
 }
 
-bool APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutoFilled(const void* nodeHandleRef) {
-    const auto* handle = NKWebKit::Cast<NKWebKit::BundleNodeHandle>(nodeHandleRef, __func__);
-    return handle->htmlInputElementAutoFilled;
-}
-
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutofilled(const void* nodeHandleRef, bool autofilled) {
     auto* handle = NKWebKit::Cast<NKWebKit::BundleNodeHandle>(nodeHandleRef, __func__);
     handle->htmlInputElementAutoFilled = autofilled;
-}
-
-bool APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutofilled(const void* nodeHandleRef) {
-    const auto* handle = NKWebKit::Cast<NKWebKit::BundleNodeHandle>(nodeHandleRef, __func__);
-    return handle->htmlInputElementAutoFilled;
 }
 
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(const void* nodeHandleRef, bool autoFilledAndViewable) {
@@ -72,6 +62,25 @@ bool APS5_VABI WKBundleNodeHandleGetHTMLInputElementLastChangeWasUserEdit(const 
 bool APS5_VABI WKBundleNodeHandleGetHTMLTextAreaElementLastChangeWasUserEdit(const void* nodeHandleRef) {
     const auto* handle = NKWebKit::Cast<NKWebKit::BundleNodeHandle>(nodeHandleRef, __func__);
     return handle->htmlTextAreaElementLastChangeWasUserEdit;
+}
+
+void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFillButtonEnabledWithButtonType(const void* nodeHandleRef, std::uint8_t autoFillButtonType) {
+    auto* handle = NKWebKit::Cast<NKWebKit::BundleNodeHandle>(nodeHandleRef, __func__);
+    if (handle->htmlInputElementAutoFillButtonType == autoFillButtonType) {
+        return;
+    }
+    handle->htmlInputElementLastAutoFillButtonType = handle->htmlInputElementAutoFillButtonType;
+    handle->htmlInputElementAutoFillButtonType = autoFillButtonType;
+}
+
+std::uint8_t APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutoFillButtonType(const void* nodeHandleRef) {
+    const auto* handle = NKWebKit::Cast<NKWebKit::BundleNodeHandle>(nodeHandleRef, __func__);
+    return handle->htmlInputElementAutoFillButtonType;
+}
+
+std::uint8_t APS5_VABI WKBundleNodeHandleGetHTMLInputElementLastAutoFillButtonType(const void* nodeHandleRef) {
+    const auto* handle = NKWebKit::Cast<NKWebKit::BundleNodeHandle>(nodeHandleRef, __func__);
+    return handle->htmlInputElementLastAutoFillButtonType;
 }
 
 }

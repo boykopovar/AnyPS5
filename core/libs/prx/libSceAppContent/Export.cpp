@@ -6,6 +6,8 @@
 #include "prx/libc/include/RemoveTree.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/KernelStatfs.hpp"
 #include "prx/libSceNpEntitlementAccess/EntitlementsIni.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -58,6 +60,18 @@ std::optional<AppContentMountPoint> CopyMountPoint(const AppContentMountPoint* m
     return copy;
 }
 
+std::string MountAliasIdentity(const std::string& mountPoint) {
+    std::size_t start = 0;
+    while (start < mountPoint.size() && (mountPoint[start] == '/' || mountPoint[start] == '\\')) ++start;
+    std::size_t end = mountPoint.size();
+    while (end > start && (mountPoint[end - 1] == '/' || mountPoint[end - 1] == '\\')) --end;
+    std::string identity = mountPoint.substr(start, end - start);
+    std::transform(identity.begin(), identity.end(), identity.begin(), [](unsigned char value) {
+        return value >= 'A' && value <= 'Z' ? static_cast<char>(value + ('a' - 'A')) : static_cast<char>(value);
+    });
+    return identity;
+}
+
 struct TemporaryData {
     std::mutex mutex;
     const std::filesystem::path directory = ResolvePath_nid_no_patch(TEMPORARY_MOUNT_POINT);
@@ -91,6 +105,7 @@ bool IsDownloadMountPoint(const AppContentMountPoint& mountPoint) {
 struct AddonEntry {
     AppContentAddcontInfo info;
     std::string mount_point;
+    std::string alias_identity;
     std::filesystem::path host_path;
     bool has_host_path = false;
     bool mounted = false;
@@ -114,15 +129,18 @@ std::vector<AddonEntry>& AddonEntries() {
                 std::snprintf(defaultMount, sizeof(defaultMount), "/addcont%zu", index);
                 entry.mount_point = defaultMount;
             }
+            entry.alias_identity = MountAliasIdentity(entry.mount_point);
             std::error_code ec;
             const auto resolved = ResolveDiskPath_nid_no_patch(entry.mount_point.c_str());
             if (std::filesystem::is_directory(resolved, ec)) {
                 entry.host_path = resolved;
                 entry.has_host_path = true;
-                BlockPathAlias_nid_no_patch(entry.mount_point.c_str());
             }
             list.push_back(entry);
             ++index;
+        }
+        for (const auto& entry : list) {
+            if (entry.has_host_path) BlockPathAlias_nid_no_patch(entry.mount_point.c_str());
         }
         return list;
     }();
@@ -146,8 +164,22 @@ int APS5_VABI sceAppContentCheckBundleLicenseOnDisc(uint32_t serviceLabel, const
 
 int APS5_VABI sceAppContentDownloadDataGetBlockSize(const AppContentMountPoint* mountPoint, size_t* blockSize) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
-    if (!mountPoint || !blockSize) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    NotImplemented_nid_no_patch(__func__);
+    if (!blockSize) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    const auto mount = CopyMountPoint(mountPoint);
+    if (!mount) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    if (!IsDownloadMountPoint(*mount)) return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
+
+    const int savedErrno = errno;
+    const auto directory = ResolvePath_nid_no_patch(mount->data);
+    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
+    KernelStatfs filesystem{};
+    const int status = PosixStatfs_nid_no_patch(mount->data, &filesystem);
+    errno = savedErrno;
+    if (status != 0 || filesystem.f_bsize == 0 || filesystem.f_bsize > std::numeric_limits<size_t>::max()) {
+        throw std::runtime_error("sceAppContentDownloadDataGetBlockSize: no usable block size for " + directory.string());
+    }
+    const auto size = static_cast<size_t>(filesystem.f_bsize);
+    return GuestCopyOut_nid_no_patch(blockSize, &size, sizeof(size)) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 
 int APS5_VABI sceAppContentGetGameTrialsFlag(uint32_t* gameTrialsFlag) {
@@ -176,10 +208,13 @@ int APS5_VABI sceAppContentAddcontMount(uint32_t service_label, const NpUnifiedE
     const auto label = CopyEntitlementLabel(entitlement_label);
     if (!label || !validEntitlementLabel(*label, 0x01500000)) return SCE_APP_CONTENT_ERROR_PARAMETER;
     std::lock_guard lock(addcontMutex);
-    for (auto& addon : AddonEntries()) {
+    auto& addons = AddonEntries();
+    for (auto& addon : addons) {
         if (std::strncmp(addon.info.entitlement_label.data, label->data, sizeof(label->data)) == 0) {
             if (!addon.has_host_path) return SCE_APP_CONTENT_ERROR_NOT_FOUND;
-            if (addon.mounted) return SCE_APP_CONTENT_ERROR_BUSY;
+            if (std::any_of(addons.begin(), addons.end(), [&](const AddonEntry& other) {
+                    return other.mounted && other.alias_identity == addon.alias_identity;
+                })) return SCE_APP_CONTENT_ERROR_BUSY;
             AppContentMountPoint output{};
             std::memcpy(output.data, addon.mount_point.data(), addon.mount_point.size());
             const bool copied = GuestCopyOut_nid_no_patch(mount_point, &output, sizeof(output));
