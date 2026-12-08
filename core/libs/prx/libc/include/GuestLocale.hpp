@@ -57,6 +57,14 @@ static_assert(sizeof(LibcxxFacet) == 0x10);
 static_assert(offsetof(LibcxxLocaleId, id) == 0x8);
 static_assert(sizeof(LibcxxLocaleId) == 0x10);
 
+struct LibcxxLocaleImp;
+
+struct LibcxxLocale {
+    LibcxxLocaleImp* imp;
+};
+
+static_assert(sizeof(LibcxxLocale) == 0x8);
+
 struct CtypeFacet {
     Facet base;
     const std::int16_t* classification;
@@ -177,6 +185,24 @@ struct WideNumpunctVtable {
     String* (APS5_VABI *grouping)(String* result, const WideNumpunctFacet* self);
     String* (APS5_VABI *falsename)(String* result, const WideNumpunctFacet* self);
     String* (APS5_VABI *truename)(String* result, const WideNumpunctFacet* self);
+};
+
+struct MoneyPattern {
+    char field[4];
+};
+
+template<typename Text> struct MpunctFacet {
+    Facet base;
+    const char* grouping;
+    Text decimalPoint;
+    Text thousandsSep;
+    const Text* currency;
+    const Text* positiveSign;
+    const Text* negativeSign;
+    std::int32_t fractionDigits;
+    MoneyPattern positivePattern;
+    MoneyPattern negativePattern;
+    bool international;
 };
 
 struct IosBase {

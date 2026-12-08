@@ -57,8 +57,9 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
             completion.error = invalid;
             return;
         }
+        const std::string resolved = Fios::ResolveOverlay(target, 0);
         SceFiosStat stat{};
-        if (const std::int32_t error = Fios::StatPath(target, stat)) {
+        if (const std::int32_t error = Fios::StatPath(resolved, stat)) {
             completion.error = error;
             return;
         }
@@ -68,7 +69,7 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
         }
         auto directory = std::make_shared<Fios::DirectoryHandle>();
         directory->path = target;
-        if (const std::int32_t error = ListNames(target, directory->names)) {
+        if (const std::int32_t error = ListNames(resolved, directory->names)) {
             completion.error = error;
             return;
         }
@@ -119,7 +120,7 @@ SceFiosOp StartRead(const SceFiosOpAttr* attr, SceFiosDH handle, SceFiosDirEntry
             return;
         }
         SceFiosStat stat{};
-        Fios::StatPath(full, stat);
+        Fios::StatPath(Fios::ResolveOverlay(full, 0), stat);
         SceFiosDirEntry entry{};
         entry.fileSize = stat.fileSize;
         entry.statFlags = stat.statFlags;

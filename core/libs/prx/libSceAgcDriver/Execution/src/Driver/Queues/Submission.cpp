@@ -2,10 +2,12 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -488,6 +490,11 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written); });
         for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
     }
+    if (QueueCensusEnabled()) {
+        noteCensusCommands(submission);
+        std::lock_guard lock(mutex);
+        workers.at(submission.queue).census = censusSegment(submission);
+    }
     clearResolvedAhead();
     return true;
 }
@@ -615,7 +622,7 @@ bool Driver::slotsHeldStill(std::span<const HeldSlot> held) const {
     return std::all_of(held.begin(), held.end(), [](const HeldSlot& slot) { return awaitedUnchanged(*slot.first, slot.second); });
 }
 
-bool Driver::parkedOnTitle() const {
+bool Driver::parkedOnTitle(std::optional<std::uint32_t> releasing) const {
     if (!queue0Uncommitted.empty() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || Graphics::Recorder::QueuedLabelsPending()) return false;
     std::array<HeldSlot, std::tuple_size_v<decltype(awaitedSlots)>> held{};
     std::size_t count = 0;
@@ -627,11 +634,30 @@ bool Driver::parkedOnTitle() const {
             continue;
         }
         if (!awaitsTitle(awaited)) return false;
-        const auto fields = blockedOn(slot, awaited);
+        const auto fields = releasing == queue ? readAwaited(slot, awaited) : blockedOn(slot, awaited);
         if (!fields) return false;
         held[count++] = {&slot, *fields};
     }
     return count != 0 && slotsHeldStill(std::span<const HeldSlot>(held.data(), count));
+}
+
+bool Driver::submissionPaced() const {
+    if (!queue0Uncommitted.empty() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || Graphics::Recorder::QueuedLabelsPending()) return false;
+    const auto q0 = workers.find(0);
+    if (q0 != workers.end()) {
+        if (!q0->second.pending.empty() || queue0Executing != 0) return false;
+    }
+    for (const auto& [queue, worker] : workers) {
+        if (queue == 0) continue;
+        const auto& slot = awaitedSlots[queue - 0x20 + 1];
+        const auto awaited = slot.address.load(std::memory_order_acquire);
+        if (awaited == 0) {
+            if (!worker.pending.empty() || worker.executingWaitFree != 0 || worker.executingWaits) return false;
+        } else {
+            if (!awaitsTitle(awaited) || !stillAwaited(slot, awaited)) return false;
+        }
+    }
+    return true;
 }
 
 void Driver::noteAwaitingTitle(std::uint32_t queue, std::uint64_t awaited) {
@@ -859,6 +885,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
             if (stalled.queue == 0 && completionsPending()) reapCompletionLabels();
             PollSleep();
         }
+        if (auto* const recorder = FrameRecorder::Active()) recorder->RewindReleased(stalled.queue);
     }
     Submission tail{};
     tail.queue = stalled.queue;
@@ -876,6 +903,9 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (APS5_ENABLE_TIMING_LOG) tail.copiedAt = std::chrono::steady_clock::now();
     validate(tail, stalled.rewindTail);
     readRegisterLists(tail);
+    noteCensusCommands(tail);
+    const auto ledgerHits = LabelLedgerEnabled() ? LedgerScan(tail.commands) : std::vector<LabelLedgerHit>{};
+    std::vector<std::size_t> ledgerFlips;
     const auto scan = ReferencedPrograms(tail.commands, tail.registerLists);
     std::shared_ptr<const ShaderRegistry> registry;
     {
@@ -899,6 +929,14 @@ void Driver::executeRewindTail(const Submission& stalled) {
         tail.shaders = shaders;
         tail.serial = stalled.serial;
         tail.received = ++eventSerial;
+        if (QueueCensusEnabled()) {
+            auto& worker = workers.at(tail.queue);
+            worker.executingPacket.store(0, std::memory_order_relaxed);
+            worker.census = censusSegment(tail);
+        }
+        if (LabelLedgerEnabled()) {
+            for (const auto& [offset, flip] : tail.flips) ledgerFlips.push_back(offset);
+        }
         const auto& waiting = workers[tail.queue].pending;
         retiredTakes = waiting.empty() ? tail.received : std::min(tail.received, waiting.front().received);
         if (capture != nullptr) capture->Take(captured, tail.serial, captureTime(), tail.heldAtSubmit);
@@ -907,6 +945,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (capture != nullptr) writeCaptured(*this, *capture, captured);
     if (APS5_ENABLE_TIMING_LOG) tail.enqueuedAt = tail.dequeuedAt = tail.orderedAt = std::chrono::steady_clock::now();
     timing.Finish();
+    if (LabelLedgerEnabled()) LedgerQueued(tail.queue, tail.serial, ledgerHits, ledgerFlips, true);
     retireLabelTakes(tail.queue, retiredTakes);
     execute(tail);
 }
@@ -915,6 +954,7 @@ void Driver::SubmitFlip(const FlipInfo& info) {
     const auto argument = static_cast<std::uint64_t>(info.argument);
     std::array<std::uint32_t, FlipPacketWords> words{FlipPacketHeader, info.handle, static_cast<std::uint32_t>(info.index), info.mode, static_cast<std::uint32_t>(argument), static_cast<std::uint32_t>(argument >> 32u)};
     const Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    if (LabelLedgerEnabled()) LedgerFlip("cpu flip submitted handle %u index %d mode %u argument 0x%llx", info.handle, info.index, info.mode, static_cast<unsigned long long>(argument));
     Submit(&packet, 0, true);
 }
 
@@ -924,6 +964,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     require(queue == 0 || (queue >= 0x20 && queue < SubmissionQueueEnd), "unsupported compute queue");
     static const bool ring = ReadSubmissionRingSettings();
     if (ring) PrepareSubmissionRing(queue);
+    if (QueueCensusEnabled() || LabelLedgerEnabled()) startQueueCensus();
     static const bool flipsInOrder = std::getenv("APS5_CPU_FLIP_IN_ORDER") != nullptr || std::getenv("APS5_SYNC_FLIP") != nullptr;
     const bool unorderedFlip = cpuFlip && !flipsInOrder && !APS5_ENABLE_TIMING_LOG && !submitsQueue0();
     if (queue == 0 && !cpuFlip) submitsQueue0() = true;
@@ -946,6 +987,10 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     if (APS5_ENABLE_TIMING_LOG) submission.copiedAt = std::chrono::steady_clock::now();
     validate(submission, descriptor.addr);
     readRegisterLists(submission);
+    noteCensusCommands(submission);
+    const auto ledgerHits = LabelLedgerEnabled() ? LedgerScan(submission.commands) : std::vector<LabelLedgerHit>{};
+    std::vector<std::size_t> ledgerFlips;
+    std::uint64_t ledgerSerial = 0;
     if (APS5_ENABLE_TIMING_LOG) submission.validatedAt = std::chrono::steady_clock::now();
     call.Enter(SubmitStage::FlipRoom);
     waitForFlipRoom(submission);
@@ -992,6 +1037,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
             submission.flips.begin()->second->GpuReady(frame);
             lock.unlock();
             Graphics::NoteHostImportFrame();
+            if (LabelLedgerEnabled()) LedgerFlip("cpu flip accepted out of order: GPU-ready at once");
             return;
         }
         submission.shaders = shaders;
@@ -1021,10 +1067,15 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         }
         if (!submission.flips.empty()) ++flipSubmissionsOfThread();
         if (submission.rewindTail != nullptr) noteTailRead(nullptr, queue, submission.rewindTail);
+        if (LabelLedgerEnabled()) {
+            ledgerSerial = submission.serial;
+            for (const auto& [offset, flip] : submission.flips) ledgerFlips.push_back(offset);
+        }
         enqueue(std::move(submission));
         ++accepted;
     }
     changed.notify_all();
+    if (LabelLedgerEnabled()) LedgerQueued(queue, ledgerSerial, ledgerHits, ledgerFlips, false);
     if (capture != nullptr) writeCaptured(*this, *capture, captured);
     if (progress) {
         PerformanceTimer timing("Driver.SubmitProgress");
