@@ -239,8 +239,14 @@ void UnreadableStrings(Mapping& mapping) {
     Require(output[0] == u'P' && output[1] == u'x' && output[2] == u'y' && output[3] == 0 && output[4] == 0xa55a);
     Require(Faults([&] { u_strcpy_nid_postfix(output.data(), tail); }));
     Require(Faults([&] { u_strncpy_nid_postfix(output.data(), tail, 3); }));
+    const std::array<char16_t, 8> prefix{u'P', 0, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
+    const std::array<char16_t, 8> appended{u'P', u'x', u'y', 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
+    output = prefix;
     Require(Faults([&] { u_strcat_nid_postfix(output.data(), tail); }));
+    Require(output == appended);
+    output = prefix;
     Require(Faults([&] { u_strncat_nid_postfix(output.data(), tail, 3); }));
+    Require(output == appended);
     Require(Faults([&] { u_strcat_nid_postfix(tail, u"z"); }));
     Require(Faults([&] { u_strncat_nid_postfix(tail, u"z", 1); }));
     Require(Faults([&] { u_strcpy_nid_postfix(nullptr, u"z"); }));
