@@ -109,6 +109,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
+    add_test_executable(guest_uncaught_exceptions_tests ${LIBS_INCLUDE_DIR}/tests/GuestUncaughtExceptions.cpp)
+    target_include_directories(guest_uncaught_exceptions_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_uncaught_exceptions_tests PRIVATE libc)
+    configure_windows_unwind(guest_uncaught_exceptions_tests)
+    add_test(NAME guest_uncaught_exceptions COMMAND guest_uncaught_exceptions_tests)
+    set_tests_properties(guest_uncaught_exceptions PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_uncaught_exceptions PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
     add_test_executable(guest_safe_error_tests ${LIBS_INCLUDE_DIR}/tests/GuestSafeErrors.cpp)
     target_include_directories(guest_safe_error_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_safe_error_tests PRIVATE libc)
@@ -237,6 +248,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtmsg.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Uuid.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Getwd.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtcheck.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Ftok.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIntegerToString.cpp
@@ -2167,6 +2179,7 @@ if(BUILD_TESTING)
         target_link_libraries(guest_call_trace_tests PRIVATE libc)
         configure_windows_unwind(guest_call_trace_tests)
         add_test(NAME guest_call_trace COMMAND guest_call_trace_tests)
+        set_tests_properties(guest_call_trace PROPERTIES TIMEOUT 30)
         add_test(NAME guest_call_trace_abort COMMAND guest_call_trace_tests abort)
         if(WIN32)
             set_tests_properties(guest_call_trace guest_call_trace_abort PROPERTIES ENVIRONMENT_MODIFICATION
@@ -2750,6 +2763,10 @@ if(BUILD_TESTING)
         add_test(NAME thread_name COMMAND thread_name_tests)
         set_tests_properties(thread_name PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test_executable(thread_name_tests ${LIBS_INCLUDE_DIR}/tests/ThreadName.cpp)
+        target_include_directories(thread_name_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        add_test(NAME thread_name COMMAND thread_name_tests)
     endif()
 
     add_test_executable(guest_strcmp_boundary_tests ${LIBS_INCLUDE_DIR}/tests/GuestStrcmpBoundary.cpp)

@@ -10,8 +10,6 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "SceTypes.hpp"
@@ -117,6 +115,118 @@ constexpr std::array<uint32_t, 21> DefaultContextOptions() {
 
 std::mutex g_mutex;
 bool g_inited = false;
+template <typename K, typename V>
+class FlatSortedMap {
+public:
+    using Entry = std::pair<K, V>;
+    using iterator = typename std::vector<Entry>::iterator;
+    using const_iterator = typename std::vector<Entry>::const_iterator;
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void clear() noexcept { items_.clear(); }
+    iterator begin() noexcept { return items_.begin(); }
+    iterator end() noexcept { return items_.end(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    iterator find(const K& key) noexcept {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (it->first > key) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    const_iterator find(const K& key) const noexcept {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (it->first > key) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    std::size_t count(const K& key) const noexcept { return find(key) != items_.end() ? 1u : 0u; }
+    bool contains(const K& key) const noexcept { return find(key) != items_.end(); }
+
+    template <typename... Args>
+    std::pair<iterator, bool> emplace(const K& key, Args&&... args) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it != items_.end() && it->first == key) return {it, false};
+        it = items_.emplace(it, key, V(std::forward<Args>(args)...));
+        return {it, true};
+    }
+
+    V& operator[](const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, key, V{});
+        return it->second;
+    }
+
+    iterator erase(const_iterator it) { return items_.erase(it); }
+
+    std::size_t erase(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+    void merge(FlatSortedMap& src) {
+        for (auto it = src.items_.begin(); it != src.items_.end();) {
+            if (emplace(it->first, std::move(it->second)).second) {
+                it = src.items_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+private:
+    std::vector<Entry> items_;
+};
+
+template <typename K>
+class FlatSortedSet {
+public:
+    bool empty() const noexcept { return items_.empty(); }
+    void clear() noexcept { items_.clear(); }
+
+    std::size_t count(const K& key) const noexcept {
+        if (items_.size() <= 16) {
+            for (const K& item : items_) {
+                if (item == key) return 1u;
+                if (item > key) return 0u;
+            }
+            return 0u;
+        }
+        return std::binary_search(items_.begin(), items_.end(), key) ? 1u : 0u;
+    }
+
+    void insert(const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        if (it == items_.end() || *it != key) items_.insert(it, key);
+    }
+
+    std::size_t erase(const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        if (it == items_.end() || *it != key) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<K> items_;
+};
+
 bool g_internal_io_thread_enabled = false;
 uint16_t g_max_segment_size = RUDP_MAX_SEGMENT_SIZE;
 int g_next_ctx = 0;
@@ -130,16 +240,16 @@ struct RudpContext {
     int backlog = 0;
     std::array<uint32_t, 21> options = DefaultContextOptions();
 };
-std::unordered_map<int, RudpContext> g_ctx;
+FlatSortedMap<int, RudpContext> g_ctx;
 GuestRudpEventHandler g_handler = nullptr;
 void* g_handler_arg = nullptr;
 struct RudpSocket {
     uint8_t muxMode = 0;
     int contexts = 0;
-    std::unordered_set<uint16_t> vports;
+    FlatSortedSet<uint16_t> vports;
     uint16_t lastVport = RUDP_AUTO_VPORT_BASE;
 };
-std::unordered_map<int, RudpSocket> g_sockets;
+FlatSortedMap<int, RudpSocket> g_sockets;
 std::vector<std::pair<int, uint16_t>> g_held_bindings;
 TimedWait::Condition g_accept_changed;
 int g_accept_waiters = 0;
@@ -147,7 +257,7 @@ bool g_ending = false;
 
 struct RudpPoll {
     std::size_t capacity;
-    std::unordered_map<int, uint16_t> entries;
+    FlatSortedMap<int, uint16_t> entries;
     int waiters = 0;
     int draining = 0;
     uint64_t cancels = 0;
@@ -155,8 +265,8 @@ struct RudpPoll {
 };
 
 int g_next_poll = 1;
-std::unordered_map<int, RudpPoll> g_polls;
-std::unordered_map<int, int> g_polls_leaving;
+FlatSortedMap<int, RudpPoll> g_polls;
+FlatSortedMap<int, int> g_polls_leaving;
 TimedWait::Condition g_polls_changed;
 
 struct RudpPollWaitRegistration {
@@ -285,7 +395,7 @@ int APS5_VABI sceRudpEnd(void) {
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
     }
-    std::unordered_map<int, int> leaving;
+    FlatSortedMap<int, int> leaving;
     for (const auto& [id, poll] : g_polls) {
         if (const int inside = waiters_inside(poll)) leaving.emplace(id, inside);
     }
