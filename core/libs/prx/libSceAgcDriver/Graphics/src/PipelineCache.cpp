@@ -293,6 +293,10 @@ void PipelineCache::seedFromSibling() try {
         const auto candidate = root / folder / path.filename();
         const auto nativeCandidate = hostPath(candidate, entryError);
         if (entryError) return;
+        const auto status = std::filesystem::status(nativeCandidate, entryError);
+        if (status.type() == std::filesystem::file_type::not_found) continue;
+        if (entryError) return;
+        if (status.type() != std::filesystem::file_type::regular) continue;
         const auto time = std::filesystem::last_write_time(nativeCandidate, entryError);
         if (entryError == std::errc::no_such_file_or_directory) continue;
         if (entryError) return;
@@ -545,6 +549,10 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     if ((disk.state == FileState::Valid && header == disk.header) || (fileUnchanged && header == *settledFile)) {
         settle(header);
         markPersistedSeed();
+        return;
+    }
+    if (readHeader() != (disk.state == FileState::Valid ? std::optional(disk.header) : onDisk)) {
+        std::fprintf(stderr, "[pipeline-cache] not saving to %s: another writer replaced it during this save; merging it on the next save\n", path.string().c_str());
         return;
     }
     std::memcpy(contents, &header, sizeof(header));

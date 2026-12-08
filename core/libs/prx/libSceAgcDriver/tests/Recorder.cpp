@@ -19406,6 +19406,19 @@ int pipelineCacheFileTests(const Device& device) {
             else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
 #endif
         };
+        const char* inherited = std::getenv("APS5_NO_PIPELINE_CACHE_SEED");
+        struct RestoreSeeding {
+            std::optional<std::string> value;
+            ~RestoreSeeding() {
+#ifdef _WIN32
+                _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value.has_value() ? value->c_str() : "");
+#else
+                if (value.has_value()) setenv("APS5_NO_PIPELINE_CACHE_SEED", value->c_str(), 1);
+                else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
+#endif
+            }
+        } restoreSeeding{inherited != nullptr ? std::optional<std::string>(inherited) : std::nullopt};
+        setSeeding("");
         std::filesystem::remove_all(directory);
         {
             PipelineCache writer(context, properties);

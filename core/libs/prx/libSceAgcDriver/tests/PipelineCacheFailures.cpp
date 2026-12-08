@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <latch>
@@ -26,9 +27,14 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <psapi.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 using namespace AgcDriver::Graphics;
@@ -64,6 +70,7 @@ std::atomic<unsigned> queries{0};
 std::atomic<unsigned> faults{0};
 std::atomic<unsigned> creations{0};
 std::atomic<bool> failMerge{false};
+std::function<void()> duringMerge;
 std::atomic<unsigned> merges{0};
 std::uint32_t payloadDevice = 42;
 std::atomic<unsigned> fills{0};
@@ -120,6 +127,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Merge(VkDevice, VkPipelineCache destination, std:
         ++faults;
         AgcDriver::Tests::SetAllocationFailureCountdown(0);
     }
+    if (duringMerge) std::exchange(duringMerge, nullptr)();
     return VK_SUCCESS;
 }
 
@@ -551,7 +559,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 13> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer"};
+constexpr std::array<std::string_view, 14> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -588,6 +596,43 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         Check(Read(sibling) == before, "the concurrent writers modified the sibling");
         std::puts("seed-concurrent-writer: both same-sized writes survived and the sibling was untouched");
         return 0;
+    }
+    if (mode == "seed-fifo") {
+#ifdef _WIN32
+        Check(false, "seed-fifo needs named pipes in the file system");
+        return 1;
+#else
+        const auto regular = MakeSibling(root, context, properties, older, 4096);
+        SetAge(regular, 2h);
+        std::filesystem::create_directories(root / newer);
+        const auto pipe = root / newer / FileName();
+        Check(::mkfifo(pipe.c_str(), 0600) == 0, "could not create the named pipe sibling");
+        std::atomic<bool> constructed{false};
+        std::atomic<bool> unblocked{false};
+        std::jthread watchdog([&](std::stop_token stop) {
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (!stop.stop_requested() && !constructed && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(10ms);
+            if (constructed || stop.stop_requested()) return;
+            const int writer = ::open(pipe.c_str(), O_WRONLY | O_NONBLOCK);
+            if (writer >= 0) {
+                unblocked = true;
+                ::close(writer);
+            }
+        });
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            constructed = true;
+            watchdog.request_stop();
+            watchdog.join();
+            Check(!unblocked, "seeding opened a named pipe sibling and blocked until a writer appeared");
+            Check(merges == 1 && CacheSize(cache.Handle()) == 4096, "the regular sibling was not merged when a newer sibling was a named pipe");
+            cache.SaveNow();
+        }
+        Check(Text(marker) == older + "\n", "the marker does not name the regular sibling");
+        std::puts("seed-fifo: a named pipe sibling was skipped and the regular sibling was merged");
+        return 0;
+#endif
     }
     if (mode == "own-file") {
         {
@@ -746,7 +791,7 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -894,6 +939,42 @@ int main(int argc, char** argv) {
         cache.reset();
         Check(caches.empty(), "the first-save test leaked Vulkan objects");
         std::puts("first-save: the save after a cache's first one in a new folder wrote the file without reading it back");
+        return 0;
+    }
+    if (mode == "stale-merge") {
+        {
+            PipelineCache writer(context, properties);
+            Grow(writer.Handle(), 96);
+            Mark(writer.Handle(), 40, std::byte{0xb1});
+            writer.SaveNow();
+        }
+        const auto older = Read(file);
+        {
+            PipelineCache writer(context, properties, false);
+            Grow(writer.Handle(), 96);
+            Mark(writer.Handle(), 40, std::byte{0});
+            Mark(writer.Handle(), 44, std::byte{0xc1});
+            writer.SaveNow();
+        }
+        const auto newer = Read(file);
+        Check(newer.size() == older.size() && newer[24 + 44] == static_cast<char>(0xc1) && newer != older, "the second writer did not save a same-sized newer cache");
+        const auto put = [&](const std::vector<char>& bytes) {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            Check(static_cast<bool>(out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()))), "could not write the cache file");
+        };
+        put(older);
+        Mark(cache->Handle(), 48, std::byte{0xa1});
+        duringMerge = [&] { put(newer); };
+        cache->SaveNow();
+        Check(!duringMerge, "the save did not merge the file it read");
+        Check(Read(file) == newer, "a save merged with an older file replaced the newer file another writer saved meanwhile");
+        cache->SaveNow();
+        const auto saved = Read(file);
+        Check(saved.size() == newer.size() && saved[24 + 40] == static_cast<char>(0xb1) && saved[24 + 44] == static_cast<char>(0xc1) && saved[24 + 48] == static_cast<char>(0xa1),
+              "the next save did not merge the newer file with the cache's own entry");
+        cache.reset();
+        Check(caches.empty(), "the stale-merge test leaked Vulkan objects");
+        std::puts("stale-merge: a save left alone a file replaced during its merge and merged it on the next save");
         return 0;
     }
     if (mode == "external-merge") {
