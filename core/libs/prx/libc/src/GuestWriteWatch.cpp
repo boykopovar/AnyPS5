@@ -739,7 +739,9 @@ private:
             for (auto page = run.begin; page < run.end; page += PageBytes) {
                 try {
                     const auto mapping = HostMapping::Find(static_cast<std::uint64_t>(page), "write watch publication verify");
-                    if (mapping && (!mapping->writable || (((run.protection & PROT_EXEC) != 0) && !mapping->executable))) return false;
+                    if (!mapping) continue;
+                    const int protection = (mapping->readable ? PROT_READ : 0) | (mapping->writable ? PROT_WRITE : 0) | (mapping->executable ? PROT_EXEC : 0);
+                    if (protection != run.protection) return false;
                 } catch (...) {
                     return false;
                 }
