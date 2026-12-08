@@ -4429,28 +4429,28 @@ void sweepMirrors(std::uint64_t neededBytes, std::uint64_t protectAddress) {
         if (buildingBlocks != nullptr) {
             for (const auto& block : *buildingBlocks) queued.insert(block.mirror);
         }
-        while (state.heapBytes + neededBytes > heapMirrorBudget()) {
-            auto victim = state.entries.end();
-            for (auto it = state.entries.begin(); it != state.entries.end(); ++it) {
-                if (!it->second->heap || it->first == protectAddress || queued.count(it->second.get()) != 0) continue;
-                const bool buildingHolds = buildingBufferMemory != nullptr && buildingBufferMemory->HoldsMirror(it->second);
-                const auto allowedCount = (buildingHolds && !it->second->writable) ? 2 : 1;
-                if (it->second.use_count() == allowedCount) {
-                    if (victim == state.entries.end()) {
-                        victim = it;
-                    } else if (it->second->lastDispatch != victim->second->lastDispatch) {
-                        if (it->second->lastDispatch < victim->second->lastDispatch) victim = it;
-                    } else if (it->second->writable != victim->second->writable) {
-                        if (!it->second->writable && victim->second->writable) victim = it;
-                    } else if (it->first < victim->first) {
-                        victim = it;
-                    }
-                }
-            }
-            if (victim == state.entries.end()) break;
+        std::unordered_set<const ImageMirror*> held;
+        if (buildingBufferMemory != nullptr) {
+            const auto mirrors = buildingBufferMemory->HeldMirrors();
+            held.insert(mirrors.begin(), mirrors.end());
+        }
+        std::vector<std::map<std::uint64_t, std::shared_ptr<ImageMirror>>::iterator> candidates;
+        for (auto it = state.entries.begin(); it != state.entries.end(); ++it) {
+            if (!it->second->heap || it->first == protectAddress || queued.count(it->second.get()) != 0) continue;
+            const bool buildingHolds = held.count(it->second.get()) != 0;
+            const auto allowedCount = (buildingHolds && !it->second->writable) ? 2 : 1;
+            if (it->second.use_count() == allowedCount) candidates.push_back(it);
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
+            if (left->second->lastDispatch != right->second->lastDispatch) return left->second->lastDispatch < right->second->lastDispatch;
+            if (left->second->writable != right->second->writable) return !left->second->writable;
+            return left->first < right->first;
+        });
+        for (const auto& victim : candidates) {
+            if (state.heapBytes + neededBytes <= heapMirrorBudget()) break;
             if (buildingBufferMemory != nullptr) {
                 buildingBufferMemory->RecordEvicted(victim->first);
-                if (buildingBufferMemory->HoldsMirror(victim->second)) {
+                if (held.erase(victim->second.get()) != 0) {
                     buildingBufferMemory->EvictMirror(victim->second);
                 }
             }
@@ -5889,11 +5889,12 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     totals.snapshotsUs = 0;
 }
 
-bool GuestBufferMemory::HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const {
+std::vector<const ImageMirror*> GuestBufferMemory::HeldMirrors() const {
+    std::vector<const ImageMirror*> held;
     for (const auto& region : regions) {
-        if (region.mirror == mirror) return true;
+        if (region.mirror != nullptr) held.push_back(region.mirror.get());
     }
-    return false;
+    return held;
 }
 
 bool GuestBufferMemory::EvictMirror(const std::shared_ptr<ImageMirror>& mirror) {
@@ -6505,21 +6506,53 @@ bool GuestBufferMemory::sparseHeapCandidate(const Region& region) {
     return region.sparseHeap && region.sparse && region.mirror == nullptr && region.direct == nullptr && (region.hostBacked || region.writable) && mirrorsEnabled() && sparseMirrorsEnabled();
 }
 
+ImportRun wholeReleasableRun(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
+    auto run = crossedRun(lease, begin, end);
+    if (run.ranges.empty()) return run;
+    auto first = leasedIndexContaining(lease, begin);
+    auto last = first + run.ranges.size() - 1;
+    while (first > 0 && lease[first - 1]->releasable && continuesRun(*lease[first - 1], *lease[first])) --first;
+    while (last + 1 < lease.size() && lease[last + 1]->releasable && continuesRun(*lease[last], *lease[last + 1])) ++last;
+    run.base = lease[first]->address;
+    run.bytes = lease[last]->address + lease[last]->bytes - run.base;
+    run.ranges.assign(lease.begin() + static_cast<std::ptrdiff_t>(first), lease.begin() + static_cast<std::ptrdiff_t>(last) + 1);
+    return run;
+}
+
 std::shared_ptr<const GuestAllocations::Range> joinedHeapRange(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
-    const auto run = crossedRun(lease, begin, end);
+    const auto run = wholeReleasableRun(lease, begin, end);
     if (run.ranges.size() < 2 || std::any_of(run.ranges.begin(), run.ranges.end(), [](const auto& range) { return !range->releasable; })) return nullptr;
     releaseExpiredJoinedHeaps();
-    auto& joined = JoinedHeaps();
-    std::lock_guard lock(joined.mutex);
-    auto& entry = joined.entries[run.base];
-    bool same = entry.range != nullptr && entry.members.size() == run.ranges.size();
-    for (std::size_t index = 0; same && index < run.ranges.size(); ++index) same = sameRange(entry.members[index], run.ranges[index]);
-    if (!same) {
-        const auto& first = *run.ranges.front();
-        entry.members.assign(run.ranges.begin(), run.ranges.end());
-        entry.range = std::make_shared<const GuestAllocations::Range>(GuestAllocations::Range{run.base, static_cast<std::size_t>(run.bytes), first.readable, first.writable, first.allocationAddress, first.allocationBytes, true, first.gpu, first.backingSerial, first.gpuWritable});
+    std::vector<std::shared_ptr<const GuestAllocations::Range>> superseded;
+    std::shared_ptr<const GuestAllocations::Range> owner;
+    {
+        auto& joined = JoinedHeaps();
+        std::lock_guard lock(joined.mutex);
+        auto& entry = joined.entries[run.base];
+        bool same = entry.range != nullptr && entry.members.size() == run.ranges.size();
+        for (std::size_t index = 0; same && index < run.ranges.size(); ++index) same = sameRange(entry.members[index], run.ranges[index]);
+        if (!same) {
+            const auto& first = *run.ranges.front();
+            entry.members.assign(run.ranges.begin(), run.ranges.end());
+            entry.range = std::make_shared<const GuestAllocations::Range>(GuestAllocations::Range{run.base, static_cast<std::size_t>(run.bytes), first.readable, first.writable, first.allocationAddress, first.allocationBytes, true, first.gpu, first.backingSerial, first.gpuWritable});
+            for (auto it = joined.entries.begin(); it != joined.entries.end();) {
+                const auto& other = it->second.range;
+                if (it->first == run.base || other == nullptr || other->address >= run.base + run.bytes || other->address + other->bytes <= run.base) {
+                    ++it;
+                    continue;
+                }
+                superseded.push_back(std::move(it->second.range));
+                it = joined.entries.erase(it);
+            }
+        }
+        owner = entry.range;
     }
-    return entry.range;
+    if (!superseded.empty()) {
+        auto& state = Mirrors();
+        std::lock_guard lock(state.mutex);
+        ++state.version;
+    }
+    return owner;
 }
 
 bool GuestBufferMemory::bindSparseMirror(Region& region, const GuestAllocations::Lease& lease) {
@@ -6604,10 +6637,43 @@ bool GuestBufferMemory::ReleaseCompletedSpace(std::uint64_t recorder, std::uint6
     return true;
 }
 
+static std::uint64_t NextHostImportSerial();
+
+namespace {
+
+std::uint64_t importSerialLocked(const HostImport& import) {
+    if (import.serial == 0) import.serial = NextHostImportSerial();
+    return import.serial;
+}
+
+}
+
+void GuestBufferMemory::noteSpaceOwners() {
+    spaceOwnersNoted = true;
+    spaceOwnersUsable = false;
+    spaceOwners.clear();
+    if (space == nullptr || !lease.empty() || !regions.empty() || !writes.empty()) return;
+    const auto& base = space->base;
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    if (space->importsEpoch != state.epoch) return;
+    for (const auto& [begin, end] : reads) {
+        const auto found = std::upper_bound(base.begin(), base.end(), begin, [](std::uint64_t value, const Region& region) { return value < region.begin; });
+        if (found == base.begin()) return;
+        const auto& region = *std::prev(found);
+        if (end > region.end) return;
+        if (std::any_of(spaceOwners.begin(), spaceOwners.end(), [&](const SpaceOwner& owner) { return owner.begin == region.begin; })) continue;
+        if (region.direct == nullptr && region.mirror == nullptr) return;
+        spaceOwners.push_back({region.begin, region.end, region.bufferEnd, region.direct != nullptr ? importSerialLocked(*region.direct) : 0, region.mirror, region.buffer, region.writable, region.runCut, region.sparse, region.hostBacked});
+    }
+    spaceOwnersUsable = true;
+}
+
 std::shared_ptr<const void> GuestBufferMemory::ReleaseSpace() {
     GuestMemory::AssertGpuLockHeld("GuestBufferMemory::ReleaseSpace");
     mirrorPublishes.clear();
     if (space == nullptr) return {};
+    if (!spaceOwnersNoted) noteSpaceOwners();
     spaceHeldThrough = 0;
     spaceHeldBy = 0;
     releasedSpace = space;
@@ -6685,9 +6751,48 @@ bool GuestBufferMemory::RetakeSpace() {
     ensureRetention();
     auto kept = releasedSpace.lock();
     if (kept == nullptr) return false;
-    auto& spaces = Spaces();
-    auto current = spaces.current.load();
+    auto current = Spaces().current.load();
     if (current != kept) return false;
+    return takeSpace(std::move(current));
+}
+
+bool GuestBufferMemory::RebaseSpace() {
+    GuestMemory::AssertGpuLockHeld("GuestBufferMemory::RebaseSpace");
+    if (space != nullptr || !spaceOwnersUsable || !lease.empty() || !regions.empty() || !writes.empty()) return false;
+    ensureRetention();
+    auto current = Spaces().current.load();
+    if (current == nullptr || current == releasedSpace.lock() || !current->sparseMirrors.empty() || !current->copied.empty()) return false;
+    const auto& base = current->base;
+    {
+        auto& state = Imports();
+        std::lock_guard lock(state.mutex);
+        if (current->importsEpoch != state.epoch) return false;
+        for (const auto& owner : spaceOwners) {
+            const auto found = std::upper_bound(base.begin(), base.end(), owner.begin, [](std::uint64_t value, const Region& region) { return value < region.begin; });
+            if (found == base.begin()) return false;
+            const auto& region = *std::prev(found);
+            if (region.begin != owner.begin || region.end != owner.end || region.bufferEnd != owner.bufferEnd || region.writable != owner.writable || region.runCut != owner.runCut || region.sparse != owner.sparse || region.hostBacked != owner.hostBacked) return false;
+            if ((region.direct != nullptr ? importSerialLocked(*region.direct) : 0) != owner.directSerial) return false;
+            if (region.mirror != owner.mirror.lock() || region.buffer != owner.buffer.lock()) return false;
+        }
+    }
+    if (!takeSpace(std::move(current))) return false;
+    tableSerial = 0;
+    tableRanges.reset();
+    return true;
+}
+
+void GuestBufferMemory::AbandonSpace() {
+    GuestMemory::AssertGpuLockHeld("GuestBufferMemory::AbandonSpace");
+    static_cast<void>(ReleaseSpace());
+    releasedSpace.reset();
+    spaceOwnersNoted = true;
+    spaceOwnersUsable = false;
+    spaceOwners.clear();
+}
+
+bool GuestBufferMemory::takeSpace(std::shared_ptr<const AddressSpace> current) {
+    auto& spaces = Spaces();
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     {
         auto& state = Imports();
@@ -7717,7 +7822,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
     if (traceBig) {
         for (const auto& region : regions) {
-            if (region.buffer != nullptr && region.end - region.begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] upload 0x%llx+0x%llx writable=%d hostBacked=%d sparse=%d addressable=%d\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(region.end - region.begin), region.writable ? 1 : 0, region.hostBacked ? 1 : 0, region.sparse ? 1 : 0, addressable ? 1 : 0);
+            if (region.buffer != nullptr && region.end - region.begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] upload 0x%llx+0x%llx writable=%d hostBacked=%d sparse=%d addressable=%d original=%zu\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(region.end - region.begin), region.writable ? 1 : 0, region.hostBacked ? 1 : 0, region.sparse ? 1 : 0, addressable ? 1 : 0, region.uploaded.size());
         }
     }
 }
@@ -7743,7 +7848,16 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         region.bufferEnd = end < region.end ? end : 0;
     }
     const auto allocated = region.bufferEnd != 0 ? region.bufferEnd - region.begin : bytes;
-    const bool written = region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(bytes));
+    auto writtenBegin = region.end;
+    auto writtenEnd = region.begin;
+    if (region.writable) {
+        for (const auto& [begin, end] : writes) {
+            if (begin >= region.end || end <= region.begin) continue;
+            writtenBegin = std::min(writtenBegin, std::max(begin, region.begin));
+            writtenEnd = std::max(writtenEnd, std::min(end, region.end));
+        }
+    }
+    const bool written = writtenBegin < writtenEnd;
     const bool cacheable = region.buffer == nullptr && (region.hostBacked || region.writable) && !written;
     std::uint64_t uploadGeneration = 0;
     if (cacheable) {
@@ -7805,7 +7919,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         if (!region.sparse) {
             GuestMemory::Read(region.begin, region.buffer->Bytes());
             readBytes += region.buffer->Bytes().size();
-            if (written) region.uploaded.assign(region.buffer->Bytes().begin(), region.buffer->Bytes().end());
+            if (written) {
+                const auto original = region.buffer->Bytes().subspan(static_cast<std::size_t>(writtenBegin - region.begin), static_cast<std::size_t>(writtenEnd - writtenBegin));
+                region.uploaded.assign(original.begin(), original.end());
+                region.uploadedBegin = writtenBegin;
+            }
         } else {
             // `uploaded` holds the backed pieces back to back.
             const auto target = region.buffer->Bytes().first(static_cast<std::size_t>(allocated));
@@ -9499,7 +9617,7 @@ void GuestBufferMemory::WriteBack() {
         if (!region.sparse) {
             const auto first = static_cast<std::size_t>(begin - region.begin);
             const auto length = static_cast<std::size_t>(end - begin);
-            storeChanged(begin, region.buffer->Bytes().subspan(first, length), std::span<const std::byte>(region.uploaded).subspan(first, length), GuestMemory::WriteChangedKeepingGuest);
+            storeChanged(begin, region.buffer->Bytes().subspan(first, length), std::span<const std::byte>(region.uploaded).subspan(static_cast<std::size_t>(begin - region.uploadedBegin), length), GuestMemory::WriteChangedKeepingGuest);
             continue;
         }
         std::size_t packed = 0;
