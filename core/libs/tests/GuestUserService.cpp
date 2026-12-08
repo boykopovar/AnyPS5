@@ -112,6 +112,7 @@ void VerifyLoggedInUser(int userId) {
 }
 
 int main() {
+    SetLanguage("1");
     std::uint64_t uninitialisedAccountId = 0xdeadbeefu;
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, &uninitialisedAccountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(uninitialisedAccountId == 0xdeadbeefu);
@@ -345,7 +346,7 @@ int main() {
     Require(globalListError == sceUserServiceGetCurrentUserGroupIndex(&currentGroup));
     Require(static_cast<unsigned>(globalListError) >> 16 == 0x8002u);
 
-    SetLanguage(nullptr);
+    SetLanguage("1");
     using KeyboardSetting = decltype(&sceUserServiceGetKeyboardType);
     const std::pair<KeyboardSetting, std::int32_t> keyboardSettings[] = {
         {sceUserServiceGetKeyboardType, 20},
