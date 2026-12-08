@@ -1458,7 +1458,7 @@ std::array<std::uint64_t, PassBreakCount> DrawPassBreaks() {
 }
 
 DirectCensusReason ClassifyDirectDraw(const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool primitiveListRestart) {
-    using ShaderRecompiler::DescriptorBinding;
+    using DescriptorBinding = ShaderRecompiler::DescriptorBinding;
     using ShaderRecompiler::RecompileResult;
     using Role = ShaderRecompiler::DescriptorRole;
     using Shape = ShaderRecompiler::DescriptorImageShape;
