@@ -40,6 +40,14 @@ alignas(256) constexpr std::array<std::uint32_t, 36> Code{
     0x80001201, 0xe070103c, 0x80001301, 0xbf810000,
 };
 
+constexpr std::array<std::uint32_t, 36> WithLoadWord(std::uint32_t word) {
+    auto code = Code;
+    code[16] = word;
+    return code;
+}
+
+alignas(256) constexpr auto LayerLoadCode = WithLoadWord(0xf0001f20u);
+
 alignas(256) constexpr std::array<std::uint32_t, 26> ImplicitLodCode{
     0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301008, 0x80000401, 0xe030100c,
     0x80000501, 0xe0301010, 0x80000601, 0xe0301014, 0x80000701, 0xbf8c3f70, 0xf0800f10, 0x00610c02,
@@ -47,9 +55,10 @@ alignas(256) constexpr std::array<std::uint32_t, 26> ImplicitLodCode{
     0x80000f01, 0xbf810000,
 };
 
-alignas(256) constexpr std::array<std::uint32_t, 16> ExplicitLodCode{
+alignas(256) constexpr std::array<std::uint32_t, 22> ExplicitLodCode{
     0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301008, 0x80000401, 0xe030100c,
-    0x80000501, 0xbf8c3f70, 0xf0900f10, 0x00610c02, 0xbf8c3f70, 0xe0701020, 0x80000c01, 0xbf810000,
+    0x80000501, 0xbf8c3f70, 0xf0900f10, 0x00610c02, 0xbf8c3f70, 0xe0701020, 0x80000c01, 0xe0701024,
+    0x80000d01, 0xe0701028, 0x80000e01, 0xe070102c, 0x80000f01, 0xbf810000,
 };
 
 constexpr std::array<float, 8> LineV{0.0f, 0.5f, 1.0f, 1.5f, -0.25f, 3.0f, 0.25f, 0.75f};
@@ -186,6 +195,14 @@ void CheckLineLoad() {
     }
 }
 
+void CheckLineLayerLoad() {
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto layer = LineY[tid % LineY.size()];
+        const std::array<std::uint32_t, 4> texel = layer == 0u ? std::array<std::uint32_t, 4>{SliceMarker(0), LaneOf(tid).x, 0u, 255u} : std::array<std::uint32_t, 4>{};
+        Expect(tid, LoadResult, texel, "image_load 1d array on a 1D texture with layer " + std::to_string(static_cast<std::int32_t>(layer)));
+    }
+}
+
 void CheckVolume() {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto lane = LaneOf(tid);
@@ -195,14 +212,33 @@ void CheckVolume() {
     }
 }
 
-void RequireRefused(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::string& name) {
-    std::string refusal;
-    try {
-        Run(device, code, LineDescriptor());
-    } catch (const std::exception& error) {
-        refusal = error.what();
+void CheckExplicitLod(AgcDriver::VulkanDevice& device) {
+    auto texture = LineDescriptor();
+    texture[3] |= 2u << 16u;
+    texture[5] = 2u << 4u;
+    const auto geometry = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(texture));
+    Require(geometry.guestBytes <= Line.size(), "explicit LOD mip chain exceeds line storage");
+    constexpr std::array<std::array<std::uint32_t, 4>, 3> colors{{
+        {0u, 0u, 255u, 255u}, {0u, 255u, 0u, 255u}, {255u, 0u, 0u, 255u},
+    }};
+    for (std::uint32_t level = 0; level < colors.size(); ++level) {
+        const auto& mip = geometry.mips.at(level);
+        for (std::uint32_t x = 0; x < (Size >> level); ++x) {
+            std::copy(colors[level].begin(), colors[level].end(), &Line[mip.tiledOffset + x * 4u]);
+        }
     }
-    Require(refusal.find("incompatible with the static runtime image interface") != std::string::npos, name + " on a 1D texture was not refused: " + refusal);
+    constexpr std::array<float, 5> coords{-0.25f, 0.0f, 0.5f, 1.0f, 1.5f};
+    for (std::uint32_t level = 0; level < colors.size(); ++level) {
+        Buffer.fill(0xdeadbeefu);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const std::array words{Bits(0.375f), Bits(coords[tid % coords.size()]), Bits(coords[(tid / coords.size()) % coords.size()]), Bits(static_cast<float>(level))};
+            std::copy(words.begin(), words.end(), &Buffer[tid * Words]);
+        }
+        Run(device, ExplicitLodCode, texture);
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            Expect(tid, SampleResult, colors[level], "image_sample_l 3d on a 1D texture at mip " + std::to_string(level));
+        }
+    }
 }
 
 }
@@ -216,6 +252,9 @@ int main() {
         Run(*device, Code, LineDescriptor());
         CheckLine("image_sample_lz");
         CheckLineLoad();
+        Run(*device, LayerLoadCode, LineDescriptor());
+        CheckLine("image_sample_lz");
+        CheckLineLayerLoad();
         FillInput(false);
         Run(*device, ImplicitLodCode, LineDescriptor());
         CheckLine("image_sample");
@@ -223,7 +262,7 @@ int main() {
         FillInput(true);
         Run(*device, Code, VolumeDescriptor());
         CheckVolume();
-        RequireRefused(*device, ExplicitLodCode, "image_sample_l 3d");
+        CheckExplicitLod(*device);
         std::puts("image volume address on line tests passed");
         return 0;
     } catch (const std::exception& error) {

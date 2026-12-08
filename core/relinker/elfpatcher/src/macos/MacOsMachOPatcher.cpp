@@ -66,7 +66,7 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
     Windows::WindowsLoadImage image(sourceElf, originalHeaders, true, fixedBase ? *fixedBase - Windows::LoadRva : Windows::ImageBase);
     if (originalPltGotVaddr != 0)
         image.GetRva(originalPltGotVaddr, 8);
-    const auto relocations = Windows::WindowsRelocationBuilder().Apply(image, dynamicSection, originalHeaders);
+    const auto relocations = Windows::WindowsRelocationBuilder().Apply(image, dynamicSection, originalHeaders, true);
     const auto needed = ReadNeededLibraries(dynamicSection);
     if (traceImports && std::find(needed.begin(), needed.end(), "libc.prx") == needed.end())
         throw Domain::RelinkerException("--trace-imports requires libc.prx among the libraries");
@@ -96,9 +96,11 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
         }
     }
     input.Rebases = relocations.BaseRelocations;
+    input.TlsModuleSlots = relocations.TlsModuleRelocations;
     for (const auto& import : relocations.Imports) {
-        input.Binds.push_back({"_" + import.Name, import.TargetRva, static_cast<std::int64_t>(import.Addend), import.Weak});
-        if (traceImports && import.Function && !import.Weak && import.Addend == 0 && !import.Name.empty())
+        const auto name = import.Name == "vNe1w4diLCs" ? std::string("Aps5GuestTlsGetAddr_nid_no_patch") : import.Name;
+        input.Binds.push_back({"_" + name, import.TargetRva, static_cast<std::int64_t>(import.Addend), import.Weak});
+        if (traceImports && import.Function && import.Addend == 0 && !import.Name.empty())
             input.Traced.push_back({import.TargetRva, import.Name, import.Library});
     }
     input.TraceImports = traceImports;
@@ -112,6 +114,9 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
             input.Dylibs.push_back(library);
     if (kernel && std::find(input.Dylibs.begin(), input.Dylibs.end(), "@rpath/libkernel_sys.prx") == input.Dylibs.end())
         input.Dylibs.push_back("@rpath/libkernel_sys.prx");
+    for (const auto& name : dynamicSection.ModulesOnExecutable)
+        if (const auto library = Domain::NeededLibraryName(name); std::find(input.Dylibs.begin(), input.Dylibs.end(), "@rpath/" + library) != input.Dylibs.end())
+            throw Domain::RelinkerException("Needed module " + name + " resolved on the executable (--executable-module) is also a host library: " + library);
     input.RunPaths = MachORunPaths(runPath, "@executable_path");
     input.EntryRva = image.GetEntryRva();
     input.Trampolines = &trampolines;
