@@ -155,14 +155,20 @@ int main() {
             std::abort();
         }
     }
-    bool threw = false;
-    try {
-        fnmatch_nid_postfix(nullptr, "x", 0);
-
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    if (!threw) std::abort();
+    const auto faults = [](const char* pattern, const char* string) {
+        errno = 71;
+        try {
+            fnmatch_nid_postfix(pattern, string, 0);
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            return message.starts_with("fnmatch_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+        }
+        return false;
+    };
+    Require(faults(nullptr, "x"));
+    Require(faults("x", nullptr));
+    Require(faults(nullptr, nullptr));
+    Require(faults("", nullptr));
     const char text[] = "Hello World";
     Require(strcasestr_nid_postfix(text, "world") == text + 6);
     Require(strcasestr_nid_postfix(text, "") == text);
@@ -323,8 +329,6 @@ int main() {
             Require(rejected && errno == EBUSY);
         };
 
-        expectFnmatchInvalid(nullptr, "x", 0);
-        expectFnmatchInvalid("x", nullptr, 0);
         expectFnmatchInvalid(badText, "notes.txt", 0);
         expectFnmatchInvalid("*.txt", badText, 0);
         expectFnmatchInvalid(badNeedle, "notes.txt", 0);

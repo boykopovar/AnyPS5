@@ -335,7 +335,7 @@ constexpr std::array<unsigned char, 256> kFoldLowerTable = [] {
 extern "C" {
 
 int APS5_VABI fnmatch_nid_postfix(const char* pattern, const char* string, int flags) {
-    if (pattern == nullptr || string == nullptr) throw std::invalid_argument("fnmatch: null pattern or string");
+    if (pattern == nullptr || string == nullptr) GuestFault_nid_no_patch(__func__);
     std::array<char, 256> patStack;
     std::array<char, 256> strStack;
     std::string patHeap;
