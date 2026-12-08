@@ -19,9 +19,10 @@ def summarize(lines, start=0.0, end=None):
     for line_number, line in enumerate(lines, 1):
         if not line.startswith('[FrameTiming]'):
             continue
-        if not line.endswith('\n'):
-            raise ValueError(f'line {line_number}: unterminated frame timing record')
+        terminated = line.endswith('\n')
         flip = FLIP.search(line)
+        if not terminated and (flip is None or not line.startswith(' ', flip.end())):
+            raise ValueError(f'line {line_number}: unterminated frame timing record without a complete flip timestamp')
         if flip is None:
             continue
         at = Decimal(flip.group(1))
@@ -30,6 +31,8 @@ def summarize(lines, start=0.0, end=None):
         offset = (at - first) / 1000
         if offset < start or (end is not None and offset > end):
             continue
+        if not terminated:
+            raise ValueError(f'line {line_number}: unterminated frame timing record')
         metrics = METRIC.findall(line)
         if len(metrics) != line.count('=('):
             raise ValueError(f'line {line_number}: malformed frame timing metric')

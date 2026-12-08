@@ -115,6 +115,39 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertIn(f'line 3: {message}', error.getvalue())
                     self.assertEqual(output.getvalue(), '')
 
+    def test_cli_ignores_truncated_frame_outside_window(self):
+        broken = frame(1016.0, [('Driver.Draw.total', '(10,7.')]).rstrip('\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG[:2]) + broken, encoding='utf-8')
+            for options, frames in ((['--to', '0.010'], 1), (['--from', '0.017'], 0)):
+                with self.subTest(options=options):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        status = frame_timing_report.main([str(path), '--json', *options])
+                    self.assertEqual(status, 0 if frames else 1)
+                    self.assertEqual(json.loads(output.getvalue())['frames'], frames)
+
+            with contextlib.redirect_stderr(io.StringIO()) as error, \
+                    contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                frame_timing_report.main([str(path), '--to', '0.016', '--json'])
+            self.assertEqual(status.exception.code, 2)
+            self.assertIn('line 3: unterminated frame timing record', error.getvalue())
+            self.assertEqual(output.getvalue(), '')
+
+    def test_cli_rejects_truncated_frame_without_complete_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            for tail in ('[FrameTiming] frame=2 submissions=3:', '[FrameTiming] flip_complete_at_ms=1016.'):
+                with self.subTest(tail=tail):
+                    path.write_text(''.join(LOG[:2]) + tail, encoding='utf-8')
+                    with contextlib.redirect_stderr(io.StringIO()) as error, \
+                            contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                        frame_timing_report.main([str(path), '--to', '0.010', '--json'])
+                    self.assertEqual(status.exception.code, 2)
+                    self.assertIn('line 3: unterminated frame timing record without a complete flip timestamp',
+                                  error.getvalue())
+                    self.assertEqual(output.getvalue(), '')
+
 
 if __name__ == '__main__':
     unittest.main()
