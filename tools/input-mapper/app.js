@@ -310,6 +310,7 @@ function renderControllerRemaps() {
 }
 
 function renderInputSettings() {
+    const decimalSeparator = new Intl.NumberFormat(locale).formatToParts(1.5).find(part => part.type === 'decimal').value;
     settingControls.clear();
     byId('input-setting-values').replaceChildren(...settingDefinitions.map(({name, kind, minimum, minimumExclusive, maximum, builtin}) => {
         const choices = kind === 'stickTarget' ? mouseStickTargets : undefined;
@@ -343,7 +344,8 @@ function renderInputSettings() {
             control.value = value;
         }
         control.addEventListener(choices ? 'change' : 'input', () => {
-            const next = asciiTrim(control.value);
+            const text = asciiTrim(control.value);
+            const next = kind === undefined ? text.replaceAll(decimalSeparator, '.') : text;
             const current = settings.findIndex(setting => setting.name === name);
             if (current === -1) {
                 if (next) settings.push({name, value: next});
