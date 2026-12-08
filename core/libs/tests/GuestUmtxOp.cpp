@@ -489,6 +489,15 @@ static void Sem2WakeReleasesOneWaiterAndClearsTheBitAfterTheLast() {
     Require(Umtx(&sem, UMTX_OP_SEM2_WAKE, 0) == 0 && sem.count == USEM_HAS_WAITERS);
 }
 
+static void SemRejectsABadPointer() {
+    Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM_WAIT, 0), GUEST_EFAULT));
+    Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM_WAKE, 0), GUEST_EFAULT));
+    auto* unmapped = reinterpret_cast<GuestSemaphore*>(std::uintptr_t{0x10});
+    KernelTimespec failsafe = FailsafeTimeout();
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe), GUEST_EFAULT));
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_SEM_WAKE, 0), GUEST_EFAULT));
+}
+
 static void Sem2RejectsABadPointer() {
     Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM2_WAIT, 0), GUEST_EFAULT));
     Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM2_WAKE, 0), GUEST_EFAULT));
@@ -1122,6 +1131,7 @@ int main() {
     Sem2WaitReturnsAtOnceWhileTheCountIsNonzero();
     Sem2WaitSetsTheWaitersBitAndTimesOut();
     Sem2WakeReleasesOneWaiterAndClearsTheBitAfterTheLast();
+    SemRejectsABadPointer();
     Sem2RejectsABadPointer();
     RejectsBadObjectsAndOperations();
     MutexOwnershipFollowsTheConsole();
