@@ -36,8 +36,11 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_image_table_runtime_address COMMAND agc_driver_image_table_tests --runtime-address)
     set_tests_properties(agc_driver_image_table_runtime_address PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    add_test(NAME agc_driver_image_table_pointer_record_byte_reads COMMAND agc_driver_image_table_tests --pointer-record-back)
+    set_tests_properties(agc_driver_image_table_pointer_record_byte_reads PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_BINDLESS_IMAGES=1;APS5_BDA_BYTE_READS=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     if(WIN32)
-        set_tests_properties(agc_driver_image_table_bindless agc_driver_image_table_runtime_address PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_driver_image_table_bindless agc_driver_image_table_runtime_address agc_driver_image_table_pointer_record_byte_reads PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(agc_driver_image_table_bindless PROPERTIES TIMEOUT 120)
     endif()
