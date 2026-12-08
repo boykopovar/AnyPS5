@@ -452,6 +452,23 @@ class TraceDigestTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_cli_reports_a_summary_line_without_a_field_of_the_markdown_header(self):
+        summary = self.trace.with_name("aps5-summary.jsonl")
+        records = [({key: value for key, value in SUMMARY.items() if key != name}, name)
+                   for name in ("frame_ms", "presents", "gpu_busy_ms_per_present", "gpu", "driver", "os", "resolution", "commit", "trace_dropped")]
+        records += [(dict(SUMMARY, window={"first_present": 600, "ms": 40.0}), "spec"),
+                    (dict(SUMMARY, window={"spec": "frames 600:3", "ms": 40.0}), "first_present"),
+                    (dict(SUMMARY, frame_ms={"p50": 10.0, "p90": 20.0, "max": 20.0}), "p99")]
+        for record, name in records:
+            with self.subTest(name=name):
+                summary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace)],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertTrue(result.stderr.startswith(f"FAIL: the summary line has no '{name}' field"), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_cli_rejects_invalid_summary_windows(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         invalid = [(None, "window must be an object"), ([], "window must be an object")]
@@ -463,6 +480,21 @@ class TraceDigestTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), "--json"],
                                         capture_output=True, text=True, encoding="utf-8", timeout=20)
                 self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_cli_rejects_invalid_submits_and_gpu_write_waits_of_a_window(self):
+        summary = self.trace.with_name("aps5-summary.jsonl")
+        cases = (({"submits_per_present": {"other": -1.0, "total": 0.0}}, "submits_per_present.other"),
+                 ({"submits_per_present": {"other": 1.0}}, "submits_per_present must be an object with total"),
+                 ({"gpu_write_waits_per_present": {"count": 1.0, "ms": -1.0}}, "gpu_write_waits_per_present.ms"))
+        for index, (changes, message) in enumerate(cases):
+            summary.write_text(json.dumps(dict(SUMMARY, **changes)) + "\n", encoding="utf-8")
+            with self.subTest(case=index):
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace)],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
@@ -576,6 +608,51 @@ class TraceDigestTests(unittest.TestCase):
         first["graphics_track"] = {"bad": -1}
         with self.assertRaises(ValueError):
             trace_digest.validate_interval(first)
+
+    def test_submits_and_gpu_write_waits_are_digested_per_present(self):
+        rates = {"label_deadline": 60.0, "batch_cap": 15.0, "guest_wait": 3.0, "end_of_submission": 1.0, "open_work": 0.5, "other": 0.5, "total": 80.0}
+        first = interval_line(0.0, 30.0, 20.0, 5.0, submits={"other": 50}, submits_per_present=rates,
+                              gpu_write_waits={"count": 250, "ms": 125.0}, gpu_write_waits_per_present={"count": 2.5, "ms": 1.25})
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        row = result["intervals"][0]
+        self.assertEqual(row["submits"], first["submits"])
+        self.assertEqual(row["gpu_write_waits"], first["gpu_write_waits"])
+        self.assertEqual(row["submits_per_present"], rates)
+        self.assertEqual(row["gpu_write_waits_per_present"], {"count": 2.5, "ms": 1.25})
+        self.assertIsNone(result["intervals"][1]["submits_per_present"])
+        self.assertIsNone(result["intervals"][1]["gpu_write_waits_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | submits per present | label_deadline | batch_cap | guest_wait | end_of_submission | open_work | other "
+                      "| GPU-write waits per present | GPU-write wait ms per present |", text)
+        self.assertIn("|---|---|---|---|---|---|---|---|---|---|", text)
+        self.assertIn("| 1 | 80.0 | 60.0 | 15.0 | 3.0 | 1.0 | 0.5 | 0.5 | 2.5 | 1.25 |", text)
+        self.assertIn("| 2 | - | - | - | - | - | - | - | - | - |", text)
+
+    def test_submit_causes_without_counts_are_left_out_of_the_table(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, submits_per_present={"label_deadline": 2.0, "batch_cap": 0.0, "other": 1.0, "total": 3.0})
+        trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([line])
+        self.assertIsNone(result["intervals"][0]["gpu_write_waits_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | submits per present | label_deadline | other | GPU-write waits per present | GPU-write wait ms per present |", text)
+        self.assertIn("| 1 | 3.0 | 2.0 | 1.0 | - | - |", text)
+
+    def test_window_digest_prints_submits_and_gpu_write_waits(self):
+        events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "worker"}},
+                  {"name": "present", "ph": "i", "ts": 0, "args": {"present": 1}},
+                  {"name": "present", "ph": "i", "ts": 15000, "args": {"present": 2}},
+                  complete(1, "Driver.Packet", 1000, 4000)]
+        summary = dict(SUMMARY, submits_per_present={"label_deadline": 10.0, "batch_cap": 0.0, "guest_wait": 1.0, "other": 2.0, "total": 13.0},
+                       gpu_write_waits_per_present={"count": 2.0, "ms": 1.5})
+        lines = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=summary)).splitlines()
+        self.assertIn("Submits 13.0 per present (label_deadline 10.0, other 2.0, guest_wait 1.0); "
+                      "waits for GPU writes 2.0 per present, 1.50 ms per present", lines)
+        plain = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=dict(SUMMARY)))
+        self.assertNotIn("Submits", plain)
+        self.assertNotIn("waits for GPU writes", plain)
 
     def test_empty_summary_jsonl_files_remain_valid(self):
         path = self.trace.with_name("aps5-summary.jsonl")
@@ -768,6 +845,23 @@ class TraceDigestTests(unittest.TestCase):
         empty_events = trace_digest.Trace({"traceEvents": []})
         self.assertEqual(empty_events.presents, [])
 
+    def test_trace_tools_reject_a_run_report_as_an_event_trace(self):
+        fixture = Path(__file__).resolve().parents[2] / "docs/run-report-fixtures/stop-none.json"
+        data = fixture.read_bytes()
+        timeline = Path(trace_digest.__file__).with_name("trace_timeline.py")
+        output = Path(self.directory.name) / "timeline.html"
+        for compressed in (False, True):
+            path = output.with_name("anyps5-report.json.gz" if compressed else "anyps5-report.json")
+            path.write_bytes(gzip.compress(data) if compressed else data)
+            for tool, options in ((trace_digest.__file__, ["--json"]), (timeline, ["--output", str(output)])):
+                with self.subTest(tool=tool, compressed=compressed):
+                    result = subprocess.run([sys.executable, str(tool), str(path), *options],
+                                            capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("trace object must contain a traceEvents array", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse(output.exists())
+
     def result(self):
         return trace_digest.digest(trace_digest.load_trace(self.trace), trace_digest.load_summary(None, self.trace),
                                    trace_digest.load_stacks(self.stacks), worst=2, top=3)
@@ -807,8 +901,17 @@ class TraceDigestTests(unittest.TestCase):
                 self.assertEqual(self.json_output(self.trace, "--stacks", str(self.stacks)), expected)
                 self.assertEqual(trace_digest.load_stacks(self.stacks), expected_stacks)
 
+    def test_unicode_line_separator_is_part_of_a_stack_frame_name(self):
+        self.stacks.write_text("root;module\u2028name+0x1 2\r\n", encoding="utf-8")
+        self.assertEqual(trace_digest.load_stacks(self.stacks), [(["root", "module\u2028name+0x1"], 2)])
+
     def test_summary_is_the_line_of_this_trace(self):
         self.assertEqual(self.result()["summary"]["trace"], "aps5-trace-abc-7.json.gz")
+
+    def test_uppercase_gzip_suffix_still_loads_a_trace(self):
+        uppercase = self.trace.with_suffix(".GZ")
+        self.trace.rename(uppercase)
+        self.assertTrue(trace_digest.load_trace(uppercase).presents)
 
     def test_decompressing_trace_preserves_the_complete_command_line_digest(self):
         uncompressed = self.trace.with_suffix("")
@@ -863,6 +966,14 @@ class TraceDigestTests(unittest.TestCase):
         self.assertEqual(result["frames"], 3)
         self.assertAlmostEqual(result["window_ms"], 40.0)
 
+    def test_frames_clip_at_a_window_end_before_the_last_present(self):
+        trace = trace_digest.Trace([])
+        trace.presents = [(0, 10), (5000, 11), (10000, 12), (15000, 13)]
+        result = trace_digest.digest(trace, {"window": {"ms": 7.5}})
+        self.assertEqual(result["frames"], 2)
+        self.assertEqual(result["window_ms"], 7.5)
+        self.assertEqual(trace.frames(5000), [(0, 0, 5000, 10)])
+
     def test_command_line_prints_non_ascii_names_on_a_legacy_console(self):
         events = [dict(event, args={"name": "メイン"}) if event["name"] == "thread_name" and event["tid"] == 1 else event for event in EVENTS]
         with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
@@ -881,6 +992,24 @@ class TraceDigestTests(unittest.TestCase):
         self.assertAlmostEqual(largest[("Driver.Packet", "queue worker 0x0")], 16.0)
         self.assertAlmostEqual(largest[("Driver.Present", "presenter")], 16.0)
         self.assertAlmostEqual(largest[("Driver.Present.inflight_wait", "presenter")], 14.5)
+
+    def test_slowest_frames_clip_a_slice_across_nonadjacent_frames(self):
+        events = [
+            complete(1, "outside", 0, 1000),
+            complete(1, "crosses", 8000, 8000),
+            complete(1, "gap", 9000, 2000),
+            complete(1, "inside", 11000, 5000),
+            complete(1, "outside", 23000, 1000),
+        ]
+        events.extend({"name": "present", "ph": "i", "ts": ts, "args": {"present": number}}
+                      for number, ts in enumerate((1000, 9000, 11000, 23000)))
+        slowest = trace_digest.digest(trace_digest.Trace(events), worst=2)["slowest_frames"]
+        self.assertEqual([entry["present"] for entry in slowest], [2, 0])
+        self.assertEqual(slowest[0]["slices"], [
+            {"name": "crosses", "thread": "tid 1", "ms": 5.0},
+            {"name": "inside", "thread": "tid 1", "ms": 5.0},
+        ])
+        self.assertEqual(slowest[1]["slices"], [{"name": "crosses", "thread": "tid 1", "ms": 1.0}])
 
     def test_persistent_peaks_merge_a_plateau_into_one_stall(self):
         peaks = trace_digest.persistent_peaks([10, 10, 40, 41, 40, 10, 30, 10, 10, 25, 10])
@@ -1151,6 +1280,14 @@ class TraceDigestTests(unittest.TestCase):
         self.assertNotIn("a.prx+0x10", total)
         self.assertEqual(total, {"a.prx+0x20": 60.0, "a.prx+0x30": 40.0, "a.prx+0x40": 20.0})
 
+    def test_tied_stack_leaders_are_stable_when_sample_rows_are_reordered(self):
+        stacks = [(["root", "leaf-z"], 2), (["root", "leaf-a"], 2)]
+        for entries in (stacks, list(reversed(stacks))):
+            result = trace_digest.digest(trace_digest.Trace([]), stacks=entries, top=1)["stacks"]
+            for field in ("self", "total"):
+                with self.subTest(field=field, entries=entries):
+                    self.assertEqual(result[field], [{"frame": "leaf-a", "pct": 50.0}])
+
     def test_largest_gpu_batches_with_their_recording(self):
         def tagged(tid, name, ts, dur, batch):
             return dict(complete(tid, name, ts, dur), args={"batch": batch})
@@ -1270,7 +1407,7 @@ class TraceDigestTests(unittest.TestCase):
 
     def test_interval_input_rejects_capture_summary(self):
         path = Path(self.directory.name) / "intervals.jsonl"
-        path.write_text("", encoding="utf-8")
+        path.write_text("invalid interval input", encoding="utf-8")
         summary = Path(self.directory.name) / "capture.jsonl"
         summary.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8")
         for output in ([], ["--json"]):
@@ -1331,6 +1468,14 @@ class IntervalDigestTests(unittest.TestCase):
 
     def tearDown(self):
         self.directory.cleanup()
+
+    def test_cli_accepts_an_uppercase_summary_extension(self):
+        uppercase = self.path.with_name("upper.JSONL")
+        uppercase.write_bytes(self.path.read_bytes())
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(uppercase), "--json"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["intervals"]), 4)
 
     def test_window_lines_are_skipped(self):
         self.assertEqual(len(trace_digest.load_intervals(self.path)), 4)
@@ -1465,6 +1610,24 @@ class IntervalDigestTests(unittest.TestCase):
                     with contextlib.redirect_stdout(output):
                         self.assertEqual(trace_digest.main([str(self.path)]), 0)
                     self.assertIn("| Driver.Packet 7.0 |", output.getvalue())
+
+    def test_tied_interval_leaders_are_stable_when_json_keys_are_reordered(self):
+        fields = {
+            "worker_busy_pct": [("worker-z", 20), ("worker-a", 20)],
+            "top_phases_ms_per_frame": [("phase-z", 10), ("phase-a", 10)],
+            "graphics_track": [("Graphics.RenderPass.Close.z", 5), ("Graphics.RenderPass.Close.a", 5)],
+        }
+        for reverse in (False, True):
+            record = interval_line(0, 1, 20, 1, **{
+                key: dict(values[::-1] if reverse else values) for key, values in fields.items()
+            })
+            report = trace_digest.digest_intervals([record])
+            with self.subTest(field="busiest_worker", reverse=reverse):
+                self.assertEqual(report["intervals"][0]["busiest_worker"]["thread"], "worker-a")
+            with self.subTest(field="top_phase", reverse=reverse):
+                self.assertEqual(report["intervals"][0]["top_phase"]["name"], "phase-a")
+            with self.subTest(field="top_close", reverse=reverse):
+                self.assertIn("| 1 | 0 | 0 | 10 | a |", trace_digest.markdown_intervals(report))
 
     def test_command_line_table_and_json(self):
         output = io.StringIO()
@@ -1608,6 +1771,17 @@ class IntervalSchemaTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
 
+    def test_invalid_submits_and_gpu_write_waits_are_rejected(self):
+        baseline = interval_line(0, 1, 20, 1)
+        changes = [("submits_per_present", value) for value in ([], {}, {"other": 1.0}, {"total": -1.0}, {"total": True}, {"total": "2"})]
+        changes += [("gpu_write_waits_per_present", value) for value in ([], {"count": 1.0}, {"ms": 1.0}, {"count": -1.0, "ms": 1.0},
+                                                                         {"count": 1.0, "ms": float("nan")}, {"count": 1.0, "ms": float("inf")})]
+        for field, value in changes:
+            with self.subTest(field=field, value=value):
+                self.write({**baseline, field: value})
+                with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
+                    trace_digest.load_intervals(self.path)
+
     def test_invalid_percentile_values_are_rejected(self):
         for field in ("p50", "p90", "p99", "max"):
             for value in (True, -1, "bad", float("nan")):
@@ -1617,6 +1791,47 @@ class IntervalSchemaTests(unittest.TestCase):
                     self.write(record)
                     with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                         trace_digest.load_intervals(self.path)
+
+    def test_invalid_identity_fields_are_rejected_before_interval_export(self):
+        baseline = interval_line(0, 1, 20, 1)
+        invalid = {
+            "commit": 123,
+            "gpu": ["GPU"],
+            "driver": {},
+            "os": False,
+            "resolution": [1920, 1080],
+            "cpu": 3,
+            "title_id": [],
+            "title": True,
+            "content_version": 1.0,
+            "cpu_threads": True,
+            "memory_mib": -1,
+            "dirty": 1,
+            "env": {"APS5_TRACE_SUMMARY_EVERY": 30},
+        }
+        for field, value in invalid.items():
+            with self.subTest(field=field):
+                self.write(dict(baseline, **{field: value}))
+                with self.assertRaisesRegex(ValueError, rf"summary\.jsonl:4: {field}\b"):
+                    trace_digest.load_intervals(self.path)
+
+    def test_null_dirty_and_omitted_identity_are_valid(self):
+        record = interval_line(0, 1, 20, 1, dirty=None)
+        for field in ("commit", "gpu", "driver", "os", "resolution", "env"):
+            del record[field]
+        self.write(record)
+        self.assertEqual(trace_digest.load_intervals(self.path), [record])
+
+    def test_complete_csv_rejects_boolean_core_counts_that_compare_equal_to_one(self):
+        first = interval_line(0, 1, 20, 1, cpu_threads=1)
+        second = interval_line(1, 2, 20, 1, cpu_threads=True)
+        self.path.write_text("\n".join(json.dumps(row) for row in (first, second)) + "\n", encoding="utf-8")
+        script = Path(trace_digest.__file__).with_name("trace_intervals_csv.py")
+        result = subprocess.run([sys.executable, str(script), str(self.path), "--require-complete"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("summary.jsonl:2: cpu_threads", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_missing_interval_bound_is_rejected_by_both_cli_reports(self):
         for field in ("interval_start_s", "interval_end_s"):
@@ -1722,6 +1937,132 @@ class SummaryFileTests(unittest.TestCase):
         os.symlink(loop, loop)
         with self.assertRaisesRegex(ValueError, "symbolic link loop"):
             trace_digest.resolve_summary_path(loop)
+
+
+class TableCellTests(unittest.TestCase):
+    def test_table_cell_escapes_pipes_and_html_so_rows_keep_their_columns(self):
+        self.assertEqual(trace_digest.table_cell('a|b'), 'a&#124;b')
+        self.assertEqual(trace_digest.table_cell('<x>'), '&lt;x&gt;')
+        self.assertEqual(trace_digest.table_cell('plain'), 'plain')
+
+
+def allocation_counts(allocations, allocated_bytes, frees, freed_bytes):
+    return {"allocations": allocations, "allocated_bytes": allocated_bytes, "frees": frees, "freed_bytes": freed_bytes}
+
+
+DEVICE_ALLOCATIONS = {
+    "buffer_pool": allocation_counts(3, 3 * 1024 * 1024, 1, 1024 * 1024),
+    "reference_storage": allocation_counts(0, 0, 0, 0),
+    "staging_shadow": allocation_counts(8, 2048, 4, 1024),
+    "host_import": allocation_counts(1, 512 * 1024, 2, 1536 * 1024),
+}
+
+
+class DeviceAllocationDigestTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "aps5-summary.jsonl"
+
+    def test_interval_table_lists_each_owner_with_counts_and_mebibytes(self):
+        rates = {name: {field: value / 1800 for field, value in counts.items()} for name, counts in DEVICE_ALLOCATIONS.items()}
+        first = interval_line(0.0, 30.0, 20.0, 5.0, device_allocations=DEVICE_ALLOCATIONS, device_allocations_per_present=rates)
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        self.assertEqual(result["intervals"][0]["device_allocations"], DEVICE_ALLOCATIONS)
+        self.assertIsNone(result["intervals"][1]["device_allocations"])
+        self.assertEqual(result["intervals"][0]["device_allocations_per_present"], rates)
+        self.assertIsNone(result["intervals"][1]["device_allocations_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("Allocations / frees per interval (MiB allocated / freed)", text)
+        self.assertIn("| # | buffer_pool | reference_storage | staging_shadow | host_import |", text)
+        self.assertIn("| 1 | 3 / 1 (3.0 / 1.0 MiB) | 0 / 0 (0.0 / 0.0 MiB) | 8 / 4 (0.0 / 0.0 MiB) | 1 / 2 (0.5 / 1.5 MiB) |", text)
+        self.assertIn("| 2 | - | - | - | - |", text)
+
+    def test_interval_table_is_absent_when_no_line_has_the_field(self):
+        result = trace_digest.digest_intervals([interval_line(0.0, 30.0, 20.0, 5.0), interval_line(30.0, 60.0, 20.0, 5.0)])
+        self.assertNotIn("Allocations / frees", trace_digest.markdown_intervals(result))
+
+    def test_unknown_owners_follow_the_known_ones_and_missing_owners_show_a_dash(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0, device_allocations={"zeta": allocation_counts(1, 1024 * 1024, 0, 0), "host_import": allocation_counts(2, 0, 0, 0)})
+        second = interval_line(30.0, 60.0, 20.0, 5.0, device_allocations={"buffer_pool": allocation_counts(1, 0, 1, 0)})
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([first, second]))
+        self.assertIn("| # | buffer_pool | host_import | zeta |", text)
+        self.assertIn("| 1 | - | 2 / 0 (0.0 / 0.0 MiB) | 1 / 0 (1.0 / 0.0 MiB) |", text)
+        self.assertIn("| 2 | 1 / 1 (0.0 / 0.0 MiB) | - | - |", text)
+
+    def test_window_digest_reports_the_allocations_line(self):
+        trace = self.root / "aps5-trace-abc-7.json.gz"
+        with gzip.open(trace, "wt", encoding="utf-8") as handle:
+            json.dump({"traceEvents": EVENTS}, handle)
+        self.path.write_text(json.dumps(dict(SUMMARY, device_allocations=DEVICE_ALLOCATIONS)) + "\n", encoding="utf-8")
+        text = trace_digest.markdown(trace_digest.digest(trace_digest.load_trace(trace), trace_digest.load_summary(None, trace)))
+        self.assertIn("Allocations / frees: buffer_pool 3 / 1 (3.0 / 1.0 MiB), reference_storage 0 / 0 (0.0 / 0.0 MiB), "
+                      "staging_shadow 8 / 4 (0.0 / 0.0 MiB), host_import 1 / 2 (0.5 / 1.5 MiB)", text)
+        self.path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8")
+        text = trace_digest.markdown(trace_digest.digest(trace_digest.load_trace(trace), trace_digest.load_summary(None, trace)))
+        self.assertNotIn("Allocations / frees", text)
+
+    def test_invalid_device_allocations_are_rejected_with_the_owner(self):
+        valid = allocation_counts(1, 2, 3, 4)
+        cases = [
+            ({"buffer_pool": dict(valid, allocations=-1)}, r"device_allocations\.buffer_pool"),
+            ({"host_import": dict(valid, freed_bytes=1.5)}, r"device_allocations\.host_import"),
+            ({"staging_shadow": dict(valid, frees=True)}, r"device_allocations\.staging_shadow"),
+            ({"reference_storage": {key: value for key, value in valid.items() if key != "allocated_bytes"}}, r"device_allocations\.reference_storage"),
+            ({"buffer_pool": dict(valid, allocations="1")}, r"device_allocations\.buffer_pool"),
+            ({"buffer_pool": 3}, r"device_allocations must map pool names to objects"),
+            ([], r"device_allocations must map pool names to objects"),
+        ]
+        for value, message in cases:
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, message):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, device_allocations=value))
+
+    def test_window_json_digest_rejects_bad_device_allocations_without_a_traceback(self):
+        trace = self.root / "aps5-trace-abc-7.json.gz"
+        with gzip.open(trace, "wt", encoding="utf-8") as handle:
+            json.dump({"traceEvents": EVENTS}, handle)
+        bad = dict(SUMMARY, device_allocations={"host_import": allocation_counts(1, 2, -3, 4)})
+        self.path.write_text(json.dumps(bad) + chr(10), encoding="utf-8")
+        for arguments in ([str(trace), "--json"], [str(trace)]):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([sys.executable, trace_digest.__file__, *arguments], capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("device_allocations.host_import", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_null_out_of_range_and_bad_rate_allocations_are_rejected(self):
+        rate = allocation_counts(0.5, 1024.0, 0.25, 0.0)
+        cases = [
+            ({"device_allocations": None}, r"device_allocations must map pool names to objects"),
+            ({"device_allocations": {"buffer_pool": allocation_counts(0, 2 ** 64, 0, 0)}}, r"device_allocations\.buffer_pool .*18446744073709551615"),
+            ({"device_allocations": {"buffer_pool": allocation_counts(0, 10 ** 400, 0, 0)}}, r"device_allocations\.buffer_pool"),
+            ({"device_allocations_per_present": None}, r"device_allocations_per_present must map pool names to objects"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees="bad")}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees=-0.5)}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees=float("inf"))}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": {key: value for key, value in rate.items() if key != "freed_bytes"}}}, r"device_allocations_per_present\.host_import has no freed_bytes"),
+        ]
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, **changes))
+        largest = allocation_counts(0, 2 ** 64 - 1, 0, 0)
+        trace_digest.validate_interval(interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": largest}, device_allocations_per_present={"buffer_pool": rate}))
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": largest})]))
+        self.assertIn("| 1 | 0 / 0 (17592186044416.0 / 0.0 MiB) |", text)
+
+    def test_command_line_rejects_bad_device_allocations_without_a_traceback(self):
+        self.path.write_text(json.dumps(interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": allocation_counts(-1, 0, 0, 0)})) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.path)], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("device_allocations.buffer_pool", result.stderr + result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

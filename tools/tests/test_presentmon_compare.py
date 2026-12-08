@@ -1,6 +1,8 @@
 import csv
 import hashlib
 import json
+import os
+from unittest.mock import patch
 import subprocess
 import sys
 import tempfile
@@ -77,6 +79,55 @@ class PresentMonCompareTests(unittest.TestCase):
     def compare(self, data):
         return presentmon_compare.compare_presentmon_series(*self.write_series(data))
 
+    def test_pinned_capture_rejects_changes_during_a_read(self):
+        path = self.root / "capture.csv"
+        path.write_bytes(b"snapshot")
+        digest = sha256(path)
+        initial = path.stat()
+        os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns - 2_000_000_000))
+        updated = path.stat()
+        with patch.object(presentmon_compare.os, "fstat", side_effect=[initial, updated]):
+            with self.assertRaisesRegex(ValueError, "changed while reading"):
+                presentmon_compare.read_pinned(path, digest, 100)
+
+    def test_plan_rejects_a_capture_path_with_an_embedded_nul(self):
+        plan = self.series(self.captured_pair())
+        plan["runs"][0]["capture"] = "A\0.csv"
+        with self.assertRaisesRegex(ValueError, r"runs\[0\]\.capture contains a NUL"):
+            presentmon_compare.read_presentmon_plan(json.dumps(plan).encode("utf-8"))
+
+    def test_plan_rejects_another_format_bad_status_and_duplicate_run_ids(self):
+        for label, change, message in (
+            ("format", lambda plan: plan.update(format="aps5-presentmon-series/2"),
+             r"^expected PresentMon manifest format aps5-presentmon-series/1$"),
+            ("status", lambda plan: plan["runs"][1].update(status="skipped"),
+             r"^runs\[1\]\.status must be captured, failed or excluded$"),
+            ("duplicate id", lambda plan: plan["runs"][1].update(id="A1"),
+             r"^runs\[1\]: duplicate run id 'A1'$"),
+        ):
+            with self.subTest(case=label):
+                plan = self.series(self.captured_pair())
+                change(plan)
+                with self.assertRaisesRegex(ValueError, message):
+                    presentmon_compare.read_presentmon_plan(json.dumps(plan).encode("utf-8"))
+
+    def test_selected_stream_must_keep_one_runtime(self):
+        runs = self.captured_pair()
+        rows = present_rows(BASELINE_TICKS, 100, "0x0", "Game.exe")
+        rows[3][3] = "DXGI"
+        capture = self.csv(runs[0]["capture"], rows)
+        runs[0]["sha256"] = sha256(capture)
+        with self.assertRaisesRegex(ValueError, "selected PID and swapchain have multiple Runtime values"):
+            self.compare(self.series(runs))
+
+    def test_csv_accepts_blank_lines_before_the_header(self):
+        run = self.captured_pair()[0]
+        raw = (self.root / run["capture"]).read_bytes()
+        bom, csv_data = raw[:3], raw[3:]
+        baseline = list(presentmon_compare.presentmon_stream(raw, run))
+        self.assertTrue(baseline)
+        self.assertEqual(list(presentmon_compare.presentmon_stream(bom + b"\r\n" + csv_data, run)), baseline)
+
     def test_exact_window_and_intervals_from_selected_process_and_swapchain(self):
         runs = self.captured_pair()
         data = self.series(runs)
@@ -99,6 +150,12 @@ class PresentMonCompareTests(unittest.TestCase):
                                                           "change_pct": 150})
         self.assertEqual(pair["metrics"]["present_ms_p50"]["change_pct"], -50)
         self.assertAlmostEqual(pair["metrics"]["present_ms_p99"]["change_pct"], -200 / 3)
+
+    def test_markdown_preserves_exact_present_counts(self):
+        report = self.compare(self.series(self.captured_pair()))
+        report["runs"][0]["metrics"].update(presents=1000002, dropped=1000001)
+        output = presentmon_compare.render_presentmon_comparison(report)
+        self.assertIn("| A1 | baseline | captured | 1000002 | 1000001 |", output)
 
     def test_aggregates_complete_pairs_with_equal_weight(self):
         runs = self.captured_pair()

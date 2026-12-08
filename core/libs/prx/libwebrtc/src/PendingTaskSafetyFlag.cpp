@@ -42,6 +42,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
@@ -74,7 +75,8 @@ WebRtcPendingTaskSafetyFlag** APS5_VABI _ZN6webrtc21PendingTaskSafetyFlag6Create
         throw std::invalid_argument("PendingTaskSafetyFlag::Create requires a result");
     {
         ErrnoGuard guard;
-        if (!GuestWritable_nid_no_patch(result, sizeof(*result)))
+        const GuestArena::HostWrite hostWrite(result, sizeof(*result));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(result, sizeof(*result)))
             throw std::invalid_argument("PendingTaskSafetyFlag::Create requires a result");
     }
     auto* flag = static_cast<WebRtcPendingTaskSafetyFlag*>(_Znwm_nid_postfix(sizeof(WebRtcPendingTaskSafetyFlag)));

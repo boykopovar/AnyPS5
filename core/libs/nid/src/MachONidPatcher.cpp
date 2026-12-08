@@ -192,6 +192,7 @@ Image ParseImage(const std::vector<std::uint8_t>& binary) {
         image.Commands.push_back(cursor);
         cursor += command.Size;
     }
+    if (cursor != end) throw std::runtime_error("load command count does not match command bytes");
     return image;
 }
 
@@ -386,7 +387,11 @@ std::vector<bool> DylibOrdinalsArePrx(const std::vector<std::uint8_t>& binary, c
         if (command.Cmd != kLcLoadDylib && command.Cmd != kLcLoadWeakDylib && command.Cmd != kLcReexportDylib && command.Cmd != kLcLazyLoadDylib && command.Cmd != kLcLoadUpwardDylib) continue;
         const auto nameOffset = Read<std::uint32_t>(binary, offset + 8);
         if (nameOffset >= command.Size) throw std::runtime_error("dylib name out of bounds");
-        const auto name = Internal::ReadCStr(binary, offset + nameOffset);
+        const auto begin = binary.begin() + static_cast<std::ptrdiff_t>(offset + nameOffset);
+        const auto end = binary.begin() + static_cast<std::ptrdiff_t>(offset + command.Size);
+        const auto terminator = std::find(begin, end, std::uint8_t{0});
+        if (terminator == end) throw std::runtime_error("dylib name is not terminated within load command");
+        const std::string name(begin, terminator);
         result.push_back(name.size() >= 4 && name.compare(name.size() - 4, 4, ".prx") == 0);
     }
     return result;
@@ -411,7 +416,7 @@ void WriteLinkeditData(std::vector<std::uint8_t>& binary, const Image& image, co
     }
     if (!linkedit) throw std::runtime_error("Mach-O image has no __LINKEDIT segment");
     auto segment = Read<SegmentCommand64>(binary, *linkedit);
-    if (segment.FileOffset + segment.FileSize != binary.size()) throw std::runtime_error("__LINKEDIT does not end the file");
+    if (segment.FileOffset > binary.size() || segment.FileSize != binary.size() - segment.FileOffset) throw std::runtime_error("__LINKEDIT does not end the file");
     const auto newOffset = (binary.size() + 7) & ~std::size_t{7};
     if (newOffset + trie.size() > 0xffffffffu) throw std::runtime_error("linkedit data offset overflow");
     binary.resize(newOffset, 0);
