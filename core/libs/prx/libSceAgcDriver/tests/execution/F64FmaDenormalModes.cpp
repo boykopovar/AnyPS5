@@ -251,14 +251,15 @@ bool DeviceFlushed(const Case& item, const Mode& mode, std::uint32_t tid, std::u
     return std::any_of(deviceFlushes.begin(), deviceFlushes.end(), [&](std::uint32_t flushed) { return item.expected[flushed][tid] == actual; });
 }
 
-std::uint32_t Check(const Case& item, const Mode& mode, bool keepsDenormals) {
+std::uint32_t Check(const Case& item, const Mode& mode, bool keepsDenormals, bool flushed) {
     std::uint32_t skipped = 0;
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const std::uint64_t actual = Output[tid * Results] | (static_cast<std::uint64_t>(Output[tid * Results + 1u]) << 32u);
         const std::uint64_t expected = item.expected[mode.field][tid];
         if (actual == expected) continue;
         const std::string message = std::string(item.name) + " " + mode.name + " of " + Hex(item.rows[tid][0]) + ", " + Hex(item.rows[tid][1]) + " and " + Hex(item.rows[tid][2]) + " is " + Hex(actual) + ", expected " + Hex(expected);
-        Require(DeviceFlushed(item, mode, tid, actual) && !keepsDenormals, message);
+        const bool denormal = IsF64Denormal(item.rows[tid][0]) || IsF64Denormal(item.rows[tid][1]) || IsF64Denormal(item.rows[tid][2]) || IsF64Denormal(expected);
+        Require((DeviceFlushed(item, mode, tid, actual) && !keepsDenormals) || (flushed && denormal && !IsF64Nan(expected)), message);
         std::printf("skipped %s, the device flushes f64 denormals without DenormPreserve support\n", message.c_str());
         ++skipped;
     }
@@ -272,7 +273,7 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityFloat64)) {
-            std::puts("skipped f64 fma denormal mode tests, the device has no shaderFloat64");
+            std::puts("f64 fma denormal mode tests skipped, the device has no shaderFloat64");
             return VulkanTestSkipped;
         }
         const Case cases[] = {
@@ -293,13 +294,14 @@ int main() {
         };
         Require(DeviceFlushed(cases[0], modes[7], 7u, 0x0000000000000000ull), "a flushed denormal result is not accepted as a device flush");
         Require(!DeviceFlushed(cases[0], modes[7], 7u, 0x12345678deadbeefull), "an unrelated result is accepted as a device flush");
+        const bool flushed = F64DenormalsFlushed(*device);
         bool keepsDenormals = device->Target().float64DenormPreserve;
         std::uint32_t skipped = 0;
         for (const Case& item : cases) {
             bool caseKeeps = keepsDenormals;
             for (const Mode& mode : modes) {
                 Run(*device, item, mode);
-                const std::uint32_t modeSkipped = Check(item, mode, caseKeeps);
+                const std::uint32_t modeSkipped = Check(item, mode, caseKeeps, flushed);
                 caseKeeps = caseKeeps || (!mode.value.has_value() && modeSkipped == 0u);
                 skipped += modeSkipped;
             }

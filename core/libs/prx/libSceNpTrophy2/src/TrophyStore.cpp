@@ -64,14 +64,27 @@ void writeRecord(const std::filesystem::path& directory, const std::filesystem::
     if (error) throw std::filesystem::filesystem_error("cannot create the trophy directory", directory, error);
     auto temporary = path;
     temporary += ".tmp";
+    struct StagedRecord {
+        const std::filesystem::path& path;
+        bool pending = false;
+        ~StagedRecord() {
+            if (!pending) return;
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } staged{temporary};
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-        file.imbue(std::locale::classic());
-        for (const auto& [key, value] : values) file << key << ' ' << value << '\n';
-        file.flush();
+        if (file.is_open()) {
+            staged.pending = true;
+            file.imbue(std::locale::classic());
+            for (const auto& [key, value] : values) file << key << ' ' << value << '\n';
+            file.close();
+        }
         if (!file) throw std::runtime_error("cannot write the " + what + " " + temporary.string());
     }
     std::filesystem::rename(temporary, path);
+    staged.pending = false;
     RecordWrittenPath_nid_no_patch(path);
 }
 

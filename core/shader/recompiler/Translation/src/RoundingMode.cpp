@@ -101,14 +101,29 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
         return {round32 | denorm32In, RoundingUseKind::Directed32};
     case RdnaOpcode::VLdexpF32:
     case RdnaOpcode::VDivFixupF32:
+    case RdnaOpcode::VFractF32:
         return {round32 | denorm32, RoundingUseKind::Directed32};
+    case RdnaOpcode::VFractF16:
+    case RdnaOpcode::VFractF64:
+        return {round1664 | denorm1664, RoundingUseKind::Directed16};
     case RdnaOpcode::VCvtF16F32:
         return {round1664 | denorm1664Out | denorm32In, RoundingUseKind::Directed16};
     case RdnaOpcode::VCvtF16U16:
     case RdnaOpcode::VCvtF16I16:
         return {round1664 | denorm1664Out, RoundingUseKind::Directed16};
+    case RdnaOpcode::VLdexpF64:
     case RdnaOpcode::VDivFixupF64:
     case RdnaOpcode::VLdexpF16:
+    case RdnaOpcode::VAddF64:
+    case RdnaOpcode::VMulF64:
+    case RdnaOpcode::VAddF16:
+    case RdnaOpcode::VSubF16:
+    case RdnaOpcode::VSubrevF16:
+    case RdnaOpcode::VMulF16:
+    case RdnaOpcode::VFmacF16:
+    case RdnaOpcode::VFmamkF16:
+    case RdnaOpcode::VFmaakF16:
+    case RdnaOpcode::VFmaF16:
         return {round1664 | denorm1664, RoundingUseKind::Directed16};
     case RdnaOpcode::VDivFixupF16:
         return {round1664 | denorm1664In, RoundingUseKind::Directed16};
@@ -136,7 +151,6 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::VFmaF32:
     case RdnaOpcode::VMadmkF32:
     case RdnaOpcode::VMadakF32:
-    case RdnaOpcode::VFractF32:
     case RdnaOpcode::VDivScaleF32:
         return {round32 | denorm32, RoundingUseKind::Unmodelled};
     case RdnaOpcode::VMadF32:
@@ -150,21 +164,8 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::VInterpP2F32:
         return {round32, RoundingUseKind::Unmodelled};
     case RdnaOpcode::VCvtF32F64:
-        return {round32 | denorm32Out, RoundingUseKind::Unmodelled};
-    case RdnaOpcode::VAddF16:
-    case RdnaOpcode::VSubF16:
-    case RdnaOpcode::VSubrevF16:
-    case RdnaOpcode::VMulF16:
-    case RdnaOpcode::VFmacF16:
-    case RdnaOpcode::VFmamkF16:
-    case RdnaOpcode::VFmaakF16:
-    case RdnaOpcode::VFmaF16:
-    case RdnaOpcode::VFractF16:
+        return {round32 | denorm32Out | denorm1664In, RoundingUseKind::Directed32};
     case RdnaOpcode::VFmaF64:
-    case RdnaOpcode::VAddF64:
-    case RdnaOpcode::VMulF64:
-    case RdnaOpcode::VLdexpF64:
-    case RdnaOpcode::VFractF64:
         return {round1664 | denorm1664, RoundingUseKind::Unmodelled};
     case RdnaOpcode::VDivFmasF64:
         return {round1664 | denorm1664Out, RoundingUseKind::Unmodelled};
@@ -253,6 +254,9 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::FlatAtomicFminX2:
         return {denorm1664In, RoundingUseKind::Denormal};
     case RdnaOpcode::VDivScaleF64:
+    case RdnaOpcode::VRcpF64:
+    case RdnaOpcode::VRsqF64:
+    case RdnaOpcode::VSqrtF64:
     case RdnaOpcode::VRcpF16:
     case RdnaOpcode::VSqrtF16:
     case RdnaOpcode::VRsqF16:
@@ -389,7 +393,22 @@ void TranslationContext::writeRounding(const RdnaInstruction& inst) {
 }
 
 void TranslationContext::checkRoundingUse(const RdnaInstruction& inst) const {
-    const RoundingUse use = RoundingUseOf(inst.op);
+    RoundingUse use = RoundingUseOf(inst.op);
+    switch (inst.op) {
+    case RdnaOpcode::VMinF16:
+    case RdnaOpcode::VMaxF16:
+    case RdnaOpcode::VMin3F16:
+    case RdnaOpcode::VMax3F16:
+    case RdnaOpcode::VMed3F16:
+    case RdnaOpcode::VFloorF16:
+    case RdnaOpcode::VCeilF16:
+    case RdnaOpcode::VTruncF16:
+    case RdnaOpcode::VRndneF16:
+        if (inst.destination.omod != 0u && outputModifierApplies(6u)) use.fields |= ModeRound1664Bits;
+        break;
+    default:
+        break;
+    }
     if (use.fields == 0u) return;
     const std::string where = "instruction (opcode " + std::to_string(inst.opcodeId) + ") at pc " + std::to_string(inst.programCounter);
     if ((rounding.unknown & use.fields) != 0u) {

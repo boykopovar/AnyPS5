@@ -1,7 +1,9 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -62,6 +64,51 @@ void TestNearbyintf() {
     Require(std::isnan(nearbyintf_nid_postfix(nan)));
 }
 
+using DefaultErrorCondition = decltype(&_ZNKSt3__114error_category23default_error_conditionEi_nid_postfix);
+
+struct TestErrorCategory {
+    const DefaultErrorCondition* vtable;
+    const void* target;
+};
+
+LibcxxErrorCondition APS5_VABI ConvertErrorCondition(const void* category, std::int32_t value) {
+    return {value + 1, 0, static_cast<const TestErrorCategory*>(category)->target};
+}
+
+void TestLibcxxErrorCategory() {
+    constexpr auto Default = _ZNKSt3__114error_category23default_error_conditionEi_nid_postfix;
+    constexpr auto CompareCode = _ZNKSt3__114error_category10equivalentERKNS_10error_codeEi_nid_postfix;
+    constexpr auto CompareCondition = _ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE_nid_postfix;
+    const DefaultErrorCondition baseTable[]{nullptr, nullptr, nullptr, Default, nullptr};
+    const DefaultErrorCondition overrideTable[]{nullptr, nullptr, nullptr, ConvertErrorCondition, nullptr};
+    const TestErrorCategory base{baseTable, nullptr};
+    const TestErrorCategory overridden{overrideTable, &base};
+
+    const auto minimum = std::numeric_limits<std::int32_t>::min();
+    const auto result = Default(&base, minimum);
+    Require(result.value == minimum && result.reserved == 0 && result.category == &base);
+
+    const LibcxxErrorCondition matchingCode{minimum, 17, &base};
+    const LibcxxErrorCondition wrongCategory{minimum, 0, &overridden};
+    Require(CompareCode(&base, &matchingCode, minimum));
+    Require(!CompareCode(&base, &wrongCategory, minimum));
+    Require(!CompareCode(&base, &matchingCode, 0));
+    Require(CompareCondition(&base, minimum, &matchingCode));
+
+    const LibcxxErrorCondition mapped{-6, 27, &base};
+    const LibcxxErrorCondition mappedWrongCategory{-6, 0, &overridden};
+    Require(CompareCondition(&overridden, -7, &mapped));
+    Require(!CompareCondition(&overridden, -7, &mappedWrongCategory));
+    Require(!CompareCondition(&overridden, -8, &mapped));
+
+    const TestErrorCategory missing{};
+    RequireThrows<std::invalid_argument>([&] { CompareCondition(&missing, 0, &mapped); });
+    const DefaultErrorCondition missingDefaultTable[]{nullptr, nullptr, nullptr, nullptr, nullptr};
+    const TestErrorCategory missingDefault{missingDefaultTable, nullptr};
+    RequireThrows<std::invalid_argument>([&] { CompareCondition(&missingDefault, 0, &mapped); });
+    RequireThrows<std::invalid_argument>([&] { CompareCode(&base, nullptr, 0); });
+}
+
 void TestMtxTrylock() {
     void* mutex = nullptr;
     Require(_Mtx_init_nid_postfix(&mutex, mutexTryable) == threadSuccess && mutex != nullptr);
@@ -120,6 +167,50 @@ void TestMtxTrylock() {
     }).join();
 
     _Mtx_destroy_nid_postfix(&recMutex);
+
+    alignas(8) unsigned char destroyed[128] = {};
+    void* staleHandle = destroyed;
+    Require(_Mtx_trylock_nid_postfix(&staleHandle) == 4);
+
+    void* lazyHandle = nullptr;
+    Require(_Mtx_trylock_nid_postfix(&lazyHandle) == threadSuccess && lazyHandle != nullptr);
+    Require(_Mtx_trylock_nid_postfix(&lazyHandle) == threadBusy);
+    Require(_Mtx_unlock_nid_postfix(&lazyHandle) == threadSuccess);
+    _Mtx_destroy_nid_postfix(&lazyHandle);
+
+    void* destroyedHandle = nullptr;
+    Require(_Mtx_init_nid_postfix(&destroyedHandle, mutexTryable) == threadSuccess && destroyedHandle != nullptr);
+    _Mtx_destroy_nid_postfix(&destroyedHandle);
+    Require(_Mtx_trylock_nid_postfix(&destroyedHandle) == 4);
+    _Mtx_destroy_nid_postfix(&destroyedHandle);
+    Require(_Mtx_trylock_nid_postfix(&destroyedHandle) == 4);
+}
+
+void TestLibcxxStreambufDefaults() {
+    constexpr auto Sync = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE4syncEv_nid_postfix;
+    constexpr auto SetBuffer = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix;
+    constexpr auto Overflow = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix;
+    constexpr auto PutbackFailure = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix;
+    constexpr auto Available = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv_nid_postfix;
+    constexpr auto Underflow = _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix;
+
+    std::array<std::uintptr_t, 8> stream{0x12, 0x34, 0x56, 0x78};
+    std::array<char, 4> buffer{'k', 'e', 'e', 'p'};
+    const auto originalStream = stream;
+    const auto originalBuffer = buffer;
+
+    Require(Sync(stream.data()) == 0);
+    Require(Available(stream.data()) == 0);
+    Require(SetBuffer(stream.data(), buffer.data(), buffer.size()) == stream.data());
+    Require(SetBuffer(stream.data(), nullptr, std::numeric_limits<std::int64_t>::max()) == stream.data());
+    Require(Underflow(stream.data()) == -1);
+    for (const int character : {-1, 0, 0x41, 0xff}) {
+        Require(Overflow(stream.data(), character) == -1);
+        Require(PutbackFailure(stream.data(), character) == -1);
+    }
+
+    Require(stream == originalStream);
+    Require(buffer == originalBuffer);
 }
 
 void TestThrdSleep() {
@@ -148,9 +239,47 @@ void TestThrdSleep() {
 
 }
 
+static void TestLibcxxRegexDot() {
+    struct Node {
+        const void* vtable;
+        const void* successor;
+    };
+    struct State {
+        std::int32_t action;
+        std::uint32_t padding;
+        const char* first;
+        const char* current;
+        const char* end;
+        std::array<std::byte, 48> submatchesAndLoops;
+        const void* node;
+        std::uint64_t flags;
+    };
+    static_assert(offsetof(State, current) == 0x10 && offsetof(State, end) == 0x18);
+    static_assert(offsetof(State, node) == 0x50 && offsetof(State, flags) == 0x58);
+
+    const Node successor{};
+    const Node matcher{nullptr, &successor};
+    std::array<std::byte, 48> preserved;
+    preserved.fill(std::byte{0x5a});
+    for (int byte = 0; byte <= 256; ++byte) {
+        const char input = static_cast<char>(byte);
+        const char* const end = &input + (byte < 256);
+        const bool consumes = byte < 256 && byte != '\r' && byte != '\n';
+        State state{0, 0x4321, &input, &input, end, preserved, &matcher, 0x12345678};
+        _ZNKSt3__123__match_any_but_newlineIcE6__execERNS_7__stateIcEE_nid_postfix(&matcher, &state);
+        Require(state.action == (consumes ? -995 : -993));
+        Require(state.current == &input + consumes && state.node == (consumes ? &successor : nullptr));
+        Require(state.padding == 0x4321 && state.first == &input && state.end == end);
+        Require(state.submatchesAndLoops == preserved && state.flags == 0x12345678);
+    }
+}
+
 int main() {
+    TestLibcxxRegexDot();
     TestNearbyintf();
+    TestLibcxxErrorCategory();
     TestMtxTrylock();
     TestThrdSleep();
+    TestLibcxxStreambufDefaults();
     return 0;
 }
