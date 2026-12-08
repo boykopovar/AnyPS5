@@ -13,6 +13,7 @@
 #include <type_traits>
 
 static_assert(std::is_same_v<decltype(cairo_in_stroke(nullptr, 0, 0)), int>);
+static_assert(std::is_same_v<decltype(cairo_in_fill(nullptr, 0, 0)), int>);
 
 namespace {
 
@@ -60,6 +61,11 @@ void CheckFill() {
     Canvas canvas = Make(8, 8);
     cairo_set_source_rgb(canvas.context, 1, 0, 0);
     cairo_rectangle(canvas.context, 2, 2, 4, 4);
+    assert(cairo_in_fill(canvas.context, 3, 3) == 1);
+    assert(cairo_in_fill(canvas.context, 2, 4) == 1);
+    assert(cairo_in_fill(canvas.context, 1, 3) == 0);
+    assert(cairo_in_fill(canvas.context, 7, 3) == 0);
+    assert(cairo_in_fill(canvas.context, 6.5, 6.5) == 0);
 
     double box[4] = {-1, -1, -1, -1};
     cairo_fill_extents(canvas.context, &box[0], &box[1], &box[2], &box[3]);
@@ -77,6 +83,7 @@ void CheckFill() {
     cairo_fill(canvas.context);
     assert(Pixel(canvas.surface, 3, 3) == kBlue);
     assert(!cairo_has_current_point(canvas.context));
+    assert(cairo_in_fill(canvas.context, 3, 3) == 0);
     cairo_fill_extents(canvas.context, &box[0], &box[1], &box[2], &box[3]);
     Bounds(box, 0, 0, 0, 0);
     assert(Status(canvas.context) == 0);
@@ -218,6 +225,7 @@ void CheckErrorAndNullContexts() {
     Bounds(box, 0, 0, 0, 0);
     cairo_fill_extents(nullptr, nullptr, nullptr, nullptr, nullptr);
     assert(cairo_in_stroke(nullptr, 0, 0) == 0);
+    assert(cairo_in_fill(nullptr, 0, 0) == 0);
 
     Canvas canvas = Make(4, 4);
     cairo_set_line_width(canvas.context, 4);
@@ -234,6 +242,7 @@ void CheckErrorAndNullContexts() {
     cairo_clip_extents(canvas.context, &box[0], &box[1], &box[2], &box[3]);
     Bounds(box, 0, 0, 0, 0);
     assert(cairo_in_stroke(canvas.context, 0, 0) == 0);
+    assert(cairo_in_fill(canvas.context, 0, 0) == 0);
     cairo_set_source_rgb(canvas.context, 1, 0, 0);
     cairo_paint(canvas.context);
     cairo_fill(canvas.context);
