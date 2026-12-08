@@ -124,16 +124,6 @@ struct GuestTopology {
 
 GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end);
 
-// A range is its own single guest view when the alias listing succeeded and names only the range
-// itself, or when the range is not write-watched at all: alias links live in the watch, so an
-// unwatched range has no other view (the carried-shadow and flush paths below read Unwatched the
-// same way). Only such a range may become resident: residentCurrent proves "unchanged" through the
-// range's own view (its write-watch generation or host shadow, and the pending writer at its own
-// address), so a CPU or GPU write through a second mapping of the same memory would be invisible
-// to it. A refused or capped listing is unknown and is refused. The stamp is the alias link version
-// at the time of the listing; it moves whenever a mapping is linked or unlinked (the serial also
-// moves at every watch registration), so a resident range that remembers the stamp sees a second
-// view appear later without being dropped by every registration elsewhere.
 bool singleGuestView(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end) {
     if (topology.listing == ViewListing::Unwatched) return true;
     return topology.listing == ViewListing::Listed && topology.views.size() == 1 && topology.views.front() == std::pair{begin, end};
@@ -7188,9 +7178,6 @@ std::shared_ptr<Buffer> residentBuffer(const Context& context, std::uint64_t beg
         }
         residents.ranges.erase(found);
     }
-    // Heat saturates at the promotion threshold and is cleared with every 10 s report, so a range
-    // refused below (aliased, or over the limit or budget) is looked up again at each build while
-    // hot, through the cached topology, and is promoted once it qualifies.
     auto& heat = residents.heat[key];
     if (heat < ResidentPromoteAfter) ++heat;
     if (heat < ResidentPromoteAfter || residents.ranges.size() >= ResidentLimit || residentBytes(residents) + (end - begin) > ResidentBudgetBytes) return nullptr;
@@ -7218,11 +7205,6 @@ bool residentCurrent(std::uint64_t begin, std::uint64_t end, const std::shared_p
     auto& range = found->second;
     if (range.forgetStamp != GuestMemory::ForgetStamp(begin, bytes)) return false;
     if (const auto topology = guestTopology(begin, end); topology.stamp != range.aliasStamp || !singleGuestView(topology, begin, end)) {
-        // The alias topology moved since the promotion: a second guest view of this memory may have
-        // been mapped (and perhaps written through and unmapped again), and a write through it is
-        // not seen below. Drop the resident copy; the range is copied in again, and residentBuffer
-        // promotes it anew only while it is still its own single view. The lookup is cached by the
-        // alias serial, so an unchanged topology costs a map lookup here.
         ++residents.invalidated;
         residents.ranges.erase(found);
         return false;
