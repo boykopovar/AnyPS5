@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <ClzeroEmulation.hpp>
 #include <Sse4aEmulation.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
@@ -614,6 +615,46 @@ void clzeroExecution(const Harness& harness, const Codegen::IAmd64OnlyInstructio
     VirtualFree(low, 0, MEM_RELEASE);
 }
 
+void clzeroEmulation() {
+    const std::array<std::uint8_t, 3> plain = {0x0F, 0x01, 0xFC};
+    const std::array<std::uint8_t, 4> addressSize32 = {0x67, 0x0F, 0x01, 0xFC};
+    constexpr std::size_t size = 3 * 4096;
+    constexpr std::uint64_t rip = 0x140001000ull;
+    std::mt19937_64 random(0xC1E0);
+    auto* high = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    std::uint8_t* low = nullptr;
+    for (std::uintptr_t hint = 0x10000000; low == nullptr && hint < 0x80000000; hint += 0x10000000)
+        low = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    require(high != nullptr && low != nullptr, "Cannot allocate the libc CLZERO buffers");
+    struct EmulationCase {
+        std::span<const std::uint8_t> Code;
+        std::uint8_t* Buffer;
+        std::uint64_t Junk;
+        std::string Name;
+    };
+    const std::vector<EmulationCase> cases = {{plain, high, 0, "libc clzero"}, {addressSize32, low, 0x5A5A5A5A00000000ull, "libc 67h clzero"}};
+    for (const auto& item : cases) {
+        require(clzero::Decode(item.Code.data(), item.Code.size()) == item.Code.size(), "The libc CLZERO decoder did not take the whole instruction: " + item.Name);
+        for (int image = 0; image < 64; ++image) {
+            const auto address = reinterpret_cast<std::uint64_t>(item.Buffer) + 64 + random() % (size - 128);
+            const auto line = address & ~std::uint64_t{63};
+            CONTEXT context{};
+            context.Rax = address | item.Junk;
+            context.Rip = rip;
+            require(clzero::Line(item.Code.data(), item.Code.size(), context) == line, "The libc CLZERO emulation did not address the line rax names: " + item.Name);
+            std::memset(item.Buffer, 0xA5, size);
+            require(clzero::Emulate(item.Code.data(), item.Code.size(), context), "The libc CLZERO emulation did not clear a writable line: " + item.Name);
+            require(context.Rip == rip + item.Code.size() && context.Rax == (address | item.Junk), "The libc CLZERO emulation did not step over the instruction alone: " + item.Name);
+            for (std::size_t index = 0; index < size; ++index) {
+                const auto at = reinterpret_cast<std::uint64_t>(item.Buffer + index);
+                require(item.Buffer[index] == (at >= line && at < line + 64 ? 0x00 : 0xA5), "The libc CLZERO emulation did not clear exactly the addressed line: " + item.Name);
+            }
+        }
+    }
+    VirtualFree(high, 0, MEM_RELEASE);
+    VirtualFree(low, 0, MEM_RELEASE);
+}
+
 void cpuExecution() {
     const Harness harness;
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher();
@@ -720,6 +761,7 @@ void peBuilder() {
 int main() {
     try {
         cpuExecution();
+        clzeroEmulation();
         reciprocalExecution();
         peBuilder();
         std::cout << "AMD64-only Windows tests passed (" << g_executions << " lowered sequences executed)\n";

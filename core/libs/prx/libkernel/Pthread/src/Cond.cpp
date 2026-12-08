@@ -110,7 +110,7 @@ struct WakingLock {
     TNative& native;
     void lock() {
         if (MutexOperations::SpinAcquire(mutex, native)) return;
-#ifdef __linux__
+#if defined(_WIN32) || defined(__linux__)
         TimedWait::ParkAcquire(mutex, [&] { return native.try_lock(); }, nullptr);
 #else
         native.lock();

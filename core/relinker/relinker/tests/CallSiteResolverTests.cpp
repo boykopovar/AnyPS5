@@ -44,6 +44,66 @@ void checkAddressSize() {
     auto resolver = Relinker::MakeCallSiteResolver();
     require(resolver->ResolveCallSites(rip, 0x100001000ULL, 0x100002800ULL, 8) == std::vector<Relinker::FileByteOffset>{0x100001000ULL}, "RIP-relative access was truncated");
     require(resolver->ResolveCallSites(rip, 0x100001000ULL, 0x2800, 8).empty(), "RIP-relative access matched a wrapped slot");
+
+    for (const auto opcode : {std::vector<std::uint8_t>{0xff, 0x15}, {0xff, 0x25}, {0xff, 0x35}, {0x48, 0x8b, 0x05}}) {
+        {
+            auto wrapUnder = std::vector<std::uint8_t>{0x67};
+            wrapUnder.insert(wrapUnder.end(), opcode.begin(), opcode.end());
+            wrapUnder.resize(wrapUnder.size() + 4);
+            constexpr std::uint64_t address = 0x1000ULL;
+            constexpr std::uint64_t slot = 0xfffff000ULL;
+            const auto displacement = static_cast<std::uint32_t>(slot - address - wrapUnder.size());
+            std::memcpy(wrapUnder.data() + wrapUnder.size() - 4, &displacement, 4);
+            auto wrapResolver = Relinker::MakeCallSiteResolver();
+            require(wrapResolver->ResolveCallSites(wrapUnder, address, slot, 8) == std::vector<Relinker::FileByteOffset>{address}, "EIP-relative backward wrap below 0 missing");
+            require(wrapResolver->ResolveCallSites(wrapUnder, address, 0xfffffffffffff000ULL, 8).empty(), "EIP-relative backward wrap sign-extended target");
+        }
+        {
+            auto wrapMinDisp = std::vector<std::uint8_t>{0x67};
+            wrapMinDisp.insert(wrapMinDisp.end(), opcode.begin(), opcode.end());
+            wrapMinDisp.resize(wrapMinDisp.size() + 4);
+            constexpr std::uint64_t address = 0x1000ULL;
+            constexpr std::uint32_t displacement = 0x80000000u;
+            std::memcpy(wrapMinDisp.data() + wrapMinDisp.size() - 4, &displacement, 4);
+            const std::uint64_t slot = 0x80001000ULL + wrapMinDisp.size();
+            auto wrapResolver = Relinker::MakeCallSiteResolver();
+            require(wrapResolver->ResolveCallSites(wrapMinDisp, address, slot, 8) == std::vector<Relinker::FileByteOffset>{address}, "EIP-relative INT32_MIN wrap missing");
+        }
+        {
+            auto wrapOver = std::vector<std::uint8_t>{0x67};
+            wrapOver.insert(wrapOver.end(), opcode.begin(), opcode.end());
+            wrapOver.resize(wrapOver.size() + 4);
+            constexpr std::uint64_t address = 0xffffffffffffff00ULL;
+            constexpr std::uint64_t slot = 0x100ULL;
+            const auto displacement = static_cast<std::uint32_t>(slot - static_cast<std::uint32_t>(address + wrapOver.size()));
+            std::memcpy(wrapOver.data() + wrapOver.size() - 4, &displacement, 4);
+            auto wrapResolver = Relinker::MakeCallSiteResolver();
+            require(wrapResolver->ResolveCallSites(wrapOver, address, slot, 8) == std::vector<Relinker::FileByteOffset>{address}, "EIP-relative forward wrap past 64-bit limit missing");
+        }
+    }
+
+    {
+        auto ripUnder = std::vector<std::uint8_t>{0xff, 0x15, 0, 0, 0, 0};
+        const auto displacement = static_cast<std::uint32_t>(0xfffff000u - 0x1006u);
+        std::memcpy(ripUnder.data() + 2, &displacement, 4);
+        auto ripResolver = Relinker::MakeCallSiteResolver();
+        require(ripResolver->ResolveCallSites(ripUnder, 0x1000ULL, 0xfffff000ULL, 8).empty(), "64-bit RIP-relative underflow matched wrapped 32-bit slot");
+        require(ripResolver->ResolveCallSites(ripUnder, 0x1000ULL, 0xfffffffffffff000ULL, 8).empty(), "64-bit RIP-relative underflow matched wrapped 64-bit slot");
+    }
+    {
+        auto ripOver = std::vector<std::uint8_t>{0xff, 0x15, 0, 0, 0, 0};
+        constexpr std::uint32_t displacement = 0x200u;
+        std::memcpy(ripOver.data() + 2, &displacement, 4);
+        auto ripResolver = Relinker::MakeCallSiteResolver();
+        require(ripResolver->ResolveCallSites(ripOver, 0xffffffffffffff00ULL, 0x106ULL, 8).empty(), "64-bit RIP-relative overflow matched wrapped slot");
+    }
+    {
+        auto ripMinDisp = std::vector<std::uint8_t>{0x48, 0x8b, 0x05, 0, 0, 0, 0};
+        constexpr std::uint32_t displacement = 0x80000000u;
+        std::memcpy(ripMinDisp.data() + 3, &displacement, 4);
+        auto ripResolver = Relinker::MakeCallSiteResolver();
+        require(ripResolver->ResolveCallSites(ripMinDisp, 0x1000ULL, 0x80001007ULL, 8).empty(), "64-bit RIP-relative INT32_MIN underflow matched wrapped slot");
+    }
 }
 
 std::vector<std::uint8_t> ripInstruction(std::vector<std::uint8_t> prefixes, std::uint8_t opcode, std::uint8_t modrm) {
@@ -83,6 +143,19 @@ int main() {
         check("final REX.W after DS widens a load", {0x48, 0x3e, 0x48, 0x8b, 0x05, 0xf7, 0, 0, 0}, true);
         check("final REX.W after REPNE widens a load", {0x48, 0xf2, 0x48, 0x8b, 0x05, 0xf7, 0, 0, 0}, true);
         check("NOTRACK preserves final narrow REX", {0x3e, 0x48, 0x40, 0x8b, 0x05, 0xf7, 0, 0, 0}, false);
+        check("REP-prefixed indirect call", {0xf3, 0xff, 0x15, 0xf9, 0, 0, 0}, true);
+        check("REP-prefixed indirect tail jump", {0xf3, 0xff, 0x25, 0xf9, 0, 0, 0}, true);
+        check("operand-size indirect call", {0x66, 0xff, 0x15, 0xf9, 0, 0, 0}, false);
+        check("operand-size indirect jump", {0x66, 0xff, 0x25, 0xf9, 0, 0, 0}, false);
+        check("REX.W overrides operand size on an indirect call", {0x66, 0x48, 0xff, 0x15, 0xf8, 0, 0, 0}, true);
+        check("operand-size push memory", {0x66, 0xff, 0x35, 0xf9, 0, 0, 0}, false);
+        check("REX.W overrides operand size on a pointer load", {0x66, 0x48, 0x8b, 0x05, 0xf8, 0, 0, 0}, true);
+        check("operand-size load without REX.W", {0x66, 0x8b, 0x05, 0xf9, 0, 0, 0}, false);
+        check("operand-size after REX.W leaves a narrow load", {0x48, 0x66, 0x8b, 0x05, 0xf8, 0, 0, 0}, false);
+        check("REP after REX.W leaves a narrow load", {0x48, 0xf3, 0x8b, 0x05, 0xf8, 0, 0, 0}, false);
+        check("operand-size increment is not an import access", {0x66, 0xff, 0x05, 0xf9, 0, 0, 0}, false);
+        check("LOCK-prefixed call is not an import access", {0xf0, 0xff, 0x15, 0xf9, 0, 0, 0}, false);
+        check("FS after operand size is not a flat GOT reference", {0x66, 0x64, 0xff, 0x15, 0xf8, 0, 0, 0}, false);
         check("FS call is not a flat GOT reference", {0x64, 0xf2, 0xff, 0x15, 0xf8, 0, 0, 0}, false);
         check("GS jump is not a flat GOT reference", {0x3e, 0x65, 0xff, 0x25, 0xf8, 0, 0, 0}, false);
         check("address-size override is an EIP-relative reference", {0x3e, 0x67, 0xff, 0x15, 0xf8, 0, 0, 0}, true);
@@ -113,7 +186,9 @@ int main() {
             check(name + " increment", ripInstruction({segment}, 0xff, 0x05), false);
             check(name + " decrement", ripInstruction({segment}, 0xff, 0x0d), false);
             check(name + " narrow load", ripInstruction({segment}, 0x8b, 0x05), false);
-            for (const std::uint8_t unsupported : {0x64, 0x65, 0x66, 0xf0, 0xf3}) {
+            check(name + " before REP", ripInstruction({segment, 0xf3}, 0xff, 0x15), true);
+            check(name + " after REP", ripInstruction({0xf3, segment}, 0xff, 0x15), true);
+            for (const std::uint8_t unsupported : {0x64, 0x65, 0x66, 0xf0}) {
                 const auto suffix = " unsupported prefix " + std::to_string(unsupported);
                 check(name + " before" + suffix, ripInstruction({segment, unsupported}, 0xff, 0x15), false);
                 check(name + " after" + suffix, ripInstruction({unsupported, segment}, 0xff, 0x15), false);
