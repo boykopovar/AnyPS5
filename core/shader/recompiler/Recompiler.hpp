@@ -410,6 +410,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool bindlessFragmentSubgroups = true;
+    bool twoLaneSpanReadInline = false;
 };
 
 struct BindingLayout {
