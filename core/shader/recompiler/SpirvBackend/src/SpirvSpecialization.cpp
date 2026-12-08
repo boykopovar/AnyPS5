@@ -723,7 +723,9 @@ private:
         IdSet loopMerges;
         loopMerges.Reset(bound);
         std::map<std::uint32_t, std::uint32_t> continueHeaders;
+        std::size_t selectionProofBudget = instructions.size();
         for (const auto& [label, indices] : blocks) {
+            selectionProofBudget += instructions[indices.back()].size();
             for (const auto index : indices) {
                 const auto op = Opcode(instructions[index]);
                 if (op == spv::OpSelectionMerge) {
@@ -735,12 +737,18 @@ private:
                 }
             }
         }
+        const auto chargeSelectionProof = [&](std::size_t cost) {
+            if (cost > selectionProofBudget) return false;
+            selectionProofBudget -= cost;
+            return true;
+        };
         const auto closedSelection = [&](std::uint32_t headerLabel, std::uint32_t innerMerge, std::uint32_t outerMerge) {
             if (innerMerge == outerMerge || innerMerge == headerLabel || !blocks.contains(innerMerge)) return false;
             const auto& headerIndices = blocks.at(headerLabel);
             const auto& headerTerminal = instructions[headerIndices.back()];
             const auto headerOp = Opcode(headerTerminal);
             if (headerOp != spv::OpBranchConditional && headerOp != spv::OpSwitch) return false;
+            if (!chargeSelectionProof(headerTerminal.size())) return false;
             std::set<std::uint32_t> visited{headerLabel};
             std::set<std::uint32_t> localMerges{innerMerge};
             std::vector<std::uint32_t> queue;
@@ -754,6 +762,7 @@ private:
                 if (selectionMerges.contains(node) && !localMerges.contains(node)) return false;
                 if (!visited.insert(node).second) continue;
                 const auto& indices = blocks.at(node);
+                if (!chargeSelectionProof(indices.size() + instructions[indices.back()].size())) return false;
                 for (const auto index : indices) {
                     const auto op = Opcode(instructions[index]);
                     if (op == spv::OpLoopMerge) return false;
@@ -775,6 +784,7 @@ private:
             while (target != merge) {
                 if (!visited.insert(target).second || !blocks.contains(target)) return false;
                 const auto& indices = blocks.at(target);
+                if (!chargeSelectionProof(indices.size())) return false;
                 std::uint32_t innerMerge = 0;
                 for (const auto index : indices) {
                     const auto op = Opcode(instructions[index]);
