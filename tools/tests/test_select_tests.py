@@ -786,6 +786,13 @@ class BuildErrorTests(unittest.TestCase):
                 self.assertEqual((original / name).read_bytes(), contents)
                 self.assertFalse((copied / name).exists())
 
+    def test_cache_keeps_unicode_separators_in_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            source = "C:/work/source\u2028part"
+            cache.write_bytes(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\r\n".encode("utf-8"))
+            self.assertEqual(select_tests.read_cmake_cache(directory)["CMAKE_HOME_DIRECTORY"], source)
+
     def test_cache_with_utf8_bom_is_read(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "CMakeCache.txt"

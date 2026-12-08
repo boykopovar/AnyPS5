@@ -25,7 +25,7 @@ CTEST_INDEX_PREFIX = "0,0,0,"
 
 def read_cmake_cache(path):
     cache = {}
-    for line in (Path(path) / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
+    for line in (Path(path) / "CMakeCache.txt").read_text(encoding="utf-8-sig").split("\n"):
         name, _, value = line.partition("=")
         cache[name.partition(":")[0]] = value
     return cache
