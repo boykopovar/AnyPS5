@@ -8,6 +8,9 @@ function(add_shader_recompiler target runtimeTarget)
         set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
         set(SPIRV_SKIP_EXECUTABLES ON)
         set(SPIRV_SKIP_TESTS ON)
+    if(MINGW)   
+        set(SKIP_SPIRV_TOOLS_INSTALL ON)
+    endif()
         set(SPIRV_TOOLS_BUILD_STATIC ON)
         set(SPIRV_WERROR OFF)
         set(BUILD_SHARED_LIBS OFF)
@@ -38,6 +41,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StencilReplay.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderDiskCache.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCachePack.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HostMemory.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/RectListShaders.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/BarycentricGeometryShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/TessellationCaptureShader.cpp
@@ -109,6 +113,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/MaskedSelectEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/TessellationLowering.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/QuadHelperProof.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/ImageOverwriteProof.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/ResourceTracker.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/ResourceMaterializer.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/BindingAllocator.cpp
@@ -118,6 +123,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/DenormalFlushEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/VectorWindowIndexNarrower.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/NanPayloadEliminator.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/NanFlagPruner.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/VectorWindowStoreEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/RedundantValueEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/SrtWalker/SrtAddressArithmetic.cpp
@@ -268,12 +274,23 @@ function(add_shader_recompiler target runtimeTarget)
             DepthBitsTextureWidth
             ExactF32Arithmetic
             HashBytes
+            ImageOverwriteCovers
             LayoutBarycentricEmulation
             MeshBarycentricLayoutOf
+            NanSpeculation
+            NanSpeculationFallbacks
+            NanSpeculationRetryScope
+            NoteNanSpeculationFallback
+            RestoreNanSpeculation
+            InjectNanSpeculationFailures
+            NanSpeculationRetry
+            NanSpeculationStageCount
+            NanSpeculationStats
             NativeCachePath_nid_no_patch
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
             ImageTableAbi::TableHeader
+            FindVertexLayerOutput
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
@@ -281,15 +298,19 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
+            PointFilteredSamplerWord
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
+            RelocateVertexLayerOutput
+            RetargetTableCallPointer
             SetDiagnosticSink
             Recompile
             RecompileCacheKey::ContextHash
             RecompileCacheKey::SealFeatureDigest
             RecompileResult
+            MetadataBytes
             PrepareShader
             GetPreparedCode
             PreparedShaderInvocation::TryCreate
@@ -299,6 +320,7 @@ function(add_shader_recompiler target runtimeTarget)
             RegistrationResult
             ResolveSource
             ResourceMaterializer::EvaluateNanoseconds
+            ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
             ReleaseUndrawnResourcePlan
             ResourceMaterializer::SpecializationNanoseconds
@@ -335,6 +357,15 @@ function(add_shader_recompiler target runtimeTarget)
             LinkUserDataCalls
             FindTableCalls
             LinkCalls
+            SplitTableCall
+            BuildSplitTableCallPrograms
+            ContinueTableCall
+            BuildTableCallContinuation
+            PrepareTableCallContinuation
+            BuildTableCallContinuationCallee
+            SplitStateAbi::TotalSlots
+            SplitStateAbi::TargetSlot
+            SplitStateAbi::SlotCount
             LoadStamp
             StoreStamp
             WriteFileAtomically
@@ -439,6 +470,25 @@ function(add_shader_recompiler target runtimeTarget)
         if(MINGW)
             target_link_libraries(shader_memory_decoder_tolerance_tests PRIVATE libc)
             set_tests_properties(shader_memory_decoder_tolerance PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+    if(BUILD_TESTING AND NOT TARGET shader_special_registers_tests)
+        add_test_executable(shader_special_registers_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/ShaderSpecialRegistersTests.cpp")
+        target_link_libraries(shader_special_registers_tests PRIVATE ${target} ${runtimeTarget})
+        target_include_directories(shader_special_registers_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Translation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/include")
+        set_target_properties(shader_special_registers_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(shader_special_registers_tests)
+        add_test(NAME shader_special_registers COMMAND shader_special_registers_tests)
+        set_tests_properties(shader_special_registers PROPERTIES TIMEOUT 20)
+        if(MINGW)
+            target_link_libraries(shader_special_registers_tests PRIVATE libc)
+            set_tests_properties(shader_special_registers PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()

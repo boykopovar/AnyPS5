@@ -1,4 +1,8 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
@@ -10,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
@@ -21,9 +26,18 @@
 
 extern "C" char* suboptarg_nid_postfix;
 
-static void Require(bool condition) {
+static std::uintptr_t g_hostWriteAddr = 0;
+static std::size_t g_hostWriteBytes = 0;
+static std::size_t g_hostWriteHits = 0;
+
+static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
+static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
-        std::fputs("Guest string check failed\n", stderr);
+        std::fprintf(stderr, "%s:%u: guest string check failed in %s\n", location.file_name(), static_cast<unsigned>(location.line()), location.function_name());
         std::abort();
     }
 }
@@ -465,6 +479,8 @@ int main() {
     Require(std::strcmp(dirname_nid_postfix(absolute), "/one") == 0);
     char rootChild[] = "/file";
     Require(std::strcmp(dirname_nid_postfix(rootChild), "/") == 0);
+    const char* parent = dirname_nid_postfix("a/long/parent/child");
+    Require(std::strcmp(dirname_nid_postfix(parent + 2), "long") == 0);
     char onlySlashes[] = "////";
     Require(std::strcmp(dirname_nid_postfix(onlySlashes), "/") == 0);
     Require(std::strcmp(basename_nid_postfix(nullptr), ".") == 0);
@@ -962,9 +978,75 @@ int main() {
         char* roOptCur = roCursor;
         rejects([&] { getsubopt_nid_postfix(&roOptCur, roTokens, &val); });
         Require(roOptCur == roCursor && val == opts);
+
 #ifdef _WIN32
+        void* rwPage = VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(rwPage != nullptr);
+#else
+        void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(rwPage != MAP_FAILED);
+#endif
+        struct SubOptState {
+            char* cursor;
+            char* value;
+            char text[32];
+        };
+        char* const rwTokens[] = {const_cast<char*>("size"), const_cast<char*>("ro"), nullptr};
+        auto* state = static_cast<SubOptState*>(rwPage);
+        std::strcpy(state->text, "ro,rw");
+        state->cursor = state->text;
+        state->value = state->text;
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roPtrSlot);
+        g_hostWriteBytes = sizeof(*roPtrSlot);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        rejects([&] { getsubopt_nid_postfix(&state->cursor, roTokens, roPtrSlot); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == 71 && g_hostWriteHits == 1);
+
+        state->cursor = roCursor;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roCursor + 2);
+        g_hostWriteBytes = 1;
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        rejects([&] { getsubopt_nid_postfix(&state->cursor, roTokens, &state->value); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == 71 && g_hostWriteHits == 1);
+
+        std::strcpy(state->text, "size=1024,ro");
+        state->cursor = state->text;
+        state->value = nullptr;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&state->value);
+        g_hostWriteBytes = sizeof(state->value);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        Require(getsubopt_nid_postfix(&state->cursor, rwTokens, &state->value) == 0);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        Require(state->value != nullptr && std::strcmp(state->value, "1024") == 0 && std::strcmp(state->cursor, "ro") == 0);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            std::strcpy(state->text, "size=2048,ro");
+            state->cursor = state->text;
+            state->value = nullptr;
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+                Require(getsubopt_nid_postfix(&state->cursor, rwTokens, &state->value) == 0);
+                Require(state->value != nullptr && std::strcmp(state->value, "2048") == 0 && std::strcmp(state->cursor, "ro") == 0);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+        }
+#endif
+#ifdef _WIN32
+        VirtualFree(rwPage, 0, MEM_RELEASE);
         VirtualFree(roPage, 0, MEM_RELEASE);
 #else
+        munmap(rwPage, pageSize);
         munmap(roPage, pageSize);
 #endif
     }

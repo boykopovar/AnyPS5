@@ -14,16 +14,20 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cerrno>
+#include <condition_variable>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -166,14 +170,72 @@ Driver::~Driver() {
 
 void Driver::Shutdown() {
     stop();
+    raiseIndirectFault();
     std::lock_guard lock(mutex);
     rethrowFailure();
 }
+
+#ifdef APS5_PROFILE_GENERATE
+extern "C" void __gcov_dump(void);
+extern "C" void __gcov_reset(void);
+
+namespace {
+
+struct ProfileDumps {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread thread;
+    bool stopping = false;
+};
+
+ProfileDumps& profileDumps() {
+    static auto* const dumps = new ProfileDumps();
+    return *dumps;
+}
+
+void dumpProfile() {
+    __gcov_dump();
+    __gcov_reset();
+}
+
+void startProfileDumps() {
+    auto& dumps = profileDumps();
+    std::lock_guard lock(dumps.mutex);
+    if (dumps.stopping || dumps.thread.joinable()) return;
+    dumps.thread = std::thread([&dumps] {
+        std::unique_lock wait(dumps.mutex);
+        while (!dumps.wake.wait_for(wait, std::chrono::seconds(20), [&] { return dumps.stopping; })) dumpProfile();
+    });
+}
+
+void stopProfileDumps() {
+    auto& dumps = profileDumps();
+    {
+        std::lock_guard lock(dumps.mutex);
+        if (dumps.stopping) return;
+        dumps.stopping = true;
+    }
+    dumps.wake.notify_one();
+    if (dumps.thread.joinable()) dumps.thread.join();
+    dumpProfile();
+}
+
+}
+#else
+namespace {
+
+void startProfileDumps() {}
+
+void stopProfileDumps() {}
+
+}
+#endif
 
 void Driver::stop() {
     require(!onWorkerThread(), "worker cannot stop itself");
     std::lock_guard shutdownLock(shutdownMutex);
     if (stopped) return;
+    stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     if (!GuestMemory::StopHostWrites(1000)) std::fprintf(stderr, "[driver] a host write was still inside the driver's hook 1 s into the shutdown; stopping without waiting for it\n");
     LibcRequestShutdown_nid_postfix();
@@ -213,10 +275,12 @@ void Driver::stop() {
     FlushAsyncLogAtEnd_nid_no_patch();
     StopProfileOutput_nid_no_patch();
     CaptureTrace::Stop();
+    stopProfileDumps();
     stopped = true;
 }
 
 Driver::Driver() {
+    startProfileDumps();
     InstallAsyncLog_nid_no_patch();
     static const bool driverMemory = (MapDriverMemory(), true);
     static_cast<void>(driverMemory);
@@ -273,7 +337,27 @@ void Driver::WaitIdle() {
         rethrowFailure();
         checkStopping();
     }
-    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    std::exception_ptr waitFailure;
+    {
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (const auto localDevice = device.Load()) {
+            try {
+                localDevice->WaitIdle();
+            } catch (...) {
+                waitFailure = std::current_exception();
+            }
+        }
+    }
+    if (waitFailure != nullptr) {
+        ReportFailure(waitFailure);
+        std::rethrow_exception(waitFailure);
+    }
+    raiseIndirectFault();
+    std::lock_guard lock(mutex);
+    rethrowFailure();
+}
+
+void Driver::WaitDeviceIdle() {
     if (const auto localDevice = device.Load()) localDevice->WaitIdle();
 }
 
@@ -309,6 +393,23 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
     return idle();
 }
 
+bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout) {
+    require(!onWorkerThread(), "worker cannot wait for itself");
+    std::unique_lock lock(mutex);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto paced = [&] {
+        if (failure != nullptr || stopping) return true;
+        return submissionPaced();
+    };
+    ++idleWaiters;
+    bool done = paced();
+    while (!done && std::chrono::steady_clock::now() < deadline) done = changed.wait_for(lock, std::chrono::milliseconds(1), paced);
+    --idleWaiters;
+    rethrowFailure();
+    checkStopping();
+    return done;
+}
+
 bool Driver::WaitSettledFor(std::chrono::milliseconds timeout) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     std::unique_lock lock(mutex);
@@ -328,6 +429,24 @@ bool Driver::WaitSettledFor(std::chrono::milliseconds timeout) {
     rethrowFailure();
     checkStopping();
     return done;
+}
+
+bool Driver::WaitSettledAtReleasedRewindFor(std::uint32_t queue, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        {
+            std::lock_guard lock(mutex);
+            rethrowFailure();
+            checkStopping();
+            captureHold.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (parkedOnTitle(queue)) return true;
+            captureHold.store(false, std::memory_order_relaxed);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (queue == 0 && completionsPending()) reapCompletionLabels();
+        PollSleep();
+    }
 }
 
 bool Driver::SettledHeld() {
@@ -352,16 +471,15 @@ void Driver::ReleaseSettled() {
 std::vector<AwaitedWait> Driver::AwaitedWaits() {
     std::vector<AwaitedWait> result;
     for (const auto& slot : awaitedSlots) {
-        const auto address = slot.address.load(std::memory_order_acquire);
-        if (address == 0) continue;
+        const auto fields = readAwaited(slot, 0);
+        if (!fields) continue;
         AwaitedWait wait;
-        wait.address = address;
-        wait.reference = slot.reference.load(std::memory_order_relaxed);
-        wait.mask = slot.mask.load(std::memory_order_relaxed);
-        const auto shape = slot.shape.load(std::memory_order_relaxed);
-        wait.function = static_cast<std::uint32_t>(shape);
-        wait.bytes = static_cast<std::uint32_t>(shape >> 32u);
-        if (slot.address.load(std::memory_order_acquire) == address) result.push_back(wait);
+        wait.address = fields->address;
+        wait.reference = fields->reference;
+        wait.mask = fields->mask;
+        wait.function = static_cast<std::uint32_t>(fields->shape);
+        wait.bytes = static_cast<std::uint32_t>(fields->shape >> 32u);
+        if (awaitedUnchanged(slot, *fields)) result.push_back(wait);
     }
     return result;
 }
@@ -376,12 +494,32 @@ void Driver::WaitForPipelineJournal() {
     localDevice->WaitForPipelineJournalReplay();
 }
 
+void Driver::ResetReplayQueueState() {
+    std::lock_guard lock(mutex);
+    require(completed == accepted, "cannot reset replay queue state with submissions in flight");
+    queues.clear();
+    resetGraphics = false;
+}
+
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
     return {accepted, completed};
 }
 
+void Driver::raiseIndirectFault() {
+    const auto fault = Graphics::Recorder::IndirectFault();
+    if (fault.empty()) return;
+    ReportFailure(std::make_exception_ptr(std::runtime_error(fault)));
+    static_cast<void>(Graphics::Recorder::TakeIndirectFault());
+}
+
+std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
+    std::lock_guard lock(mutex);
+    return {completed + completedOutOfOrder.size(), packetsDone.load(std::memory_order_relaxed)};
+}
+
 void Driver::CheckFailure() {
+    raiseIndirectFault();
     if (failed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
         rethrowFailure();

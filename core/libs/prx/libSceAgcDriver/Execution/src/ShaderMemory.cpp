@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
@@ -8,10 +9,12 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "ImageTableAbi.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ThreadOwned.hpp"
 #include <algorithm>
 #include <atomic>
@@ -21,14 +24,402 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace AgcDriver {
 namespace {
+
+namespace TableAbi = ShaderRecompiler::ImageTableAbi;
+using DescriptorValue = ShaderRecompiler::DescriptorValue;
+using ImageTableColumnSnapshot = ShaderRecompiler::ImageTableColumnSnapshot;
+using TableColumn = ShaderRecompiler::TableColumn;
+
+constexpr std::size_t TableRepeatMinSlots = 1024;
+constexpr std::size_t TableRepeatBudget = 64u * 1024u * 1024u;
+constexpr std::size_t TableRepeatMaxEntries = 256;
+constexpr std::size_t TableRepeatMaxSources = 65536;
+constexpr std::uint64_t TableRepeatPageBytes = 4096;
+
+bool TableRepeatsEnabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("APS5_TRACE_TABLE_REPEATS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+struct TableRepeatShape {
+    std::uint64_t base;
+    std::uint64_t size;
+    std::uint64_t domainShader;
+    std::uint32_t records;
+    std::uint32_t keys;
+    TableColumn column;
+
+    bool operator==(const TableRepeatShape& other) const {
+        return base == other.base && size == other.size && domainShader == other.domainShader &&
+            records == other.records && keys == other.keys &&
+            column == other.column && column.maxKey == other.column.maxKey &&
+            column.unkeyed == other.column.unkeyed && column.keyDomains == other.column.keyDomains;
+    }
+};
+
+struct TableRepeatFallbacks {
+    bool repeated = false;
+    bool full = false;
+    bool descriptor = false;
+};
+
+struct PreviousTableUse {
+    TableRepeatShape shape;
+    std::vector<std::uint32_t> codes;
+    std::vector<DescriptorValue> words;
+    std::vector<std::uint64_t> pointers;
+    std::uint64_t forget = 0;
+    std::uint64_t tracker = 0;
+
+    std::size_t Bytes() const {
+        return sizeof(*this) + codes.capacity() * sizeof(codes.front()) + words.capacity() * sizeof(words.front()) +
+            pointers.capacity() * sizeof(pointers.front()) + shape.column.keyDomains.capacity() * sizeof(ShaderRecompiler::KeyDomain) +
+            shape.column.pointerHops.capacity() * sizeof(ShaderRecompiler::PointerHop);
+    }
+
+    bool SameSlot(const ImageTableColumnSnapshot& current, std::size_t index) const {
+        const auto pointer = index < pointers.size() ? pointers[index] : TableAbi::UncapturedPointer;
+        const auto currentPointer = index < current.pointers.size() ? current.pointers[index] : TableAbi::UncapturedPointer;
+        if (pointer != currentPointer) return false;
+        const auto before = codes[index];
+        const auto after = current.codes[index];
+        if ((before & TableAbi::PoisonFlag) || (after & TableAbi::PoisonFlag)) return before == after;
+        return words[before] == current.words[after];
+    }
+};
+
+struct TableRepeatRange {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+};
+
+TableRepeatRange TableRepeatSource(const TableRepeatShape& shape) {
+    const auto& column = shape.column;
+    constexpr auto maxOffset = std::numeric_limits<std::uint32_t>::max();
+    const auto width = column.indirect ? 8u : column.dwordCount * 4u;
+    if (width == 0u) return {};
+    const auto lastOffset = column.addend + static_cast<std::uint64_t>(shape.keys - 1u) * column.stride;
+    const auto lastImmediate = column.offset + static_cast<std::uint64_t>(width - 4u);
+    if (lastOffset > maxOffset || lastImmediate > maxOffset ||
+        (lastOffset >= column.foldedAddend && lastOffset > maxOffset - column.foldedCarry)) return {};
+    const auto tailOffset = static_cast<std::uint32_t>(lastOffset);
+    const auto tailImmediate = static_cast<std::uint32_t>(lastImmediate);
+    std::optional<std::uint64_t> first;
+    std::optional<std::uint64_t> last;
+    if (column.address) {
+        if ((column.offset ^ tailImmediate) >> 31u) return {};
+        first = TableAbi::ScalarAddressDword(shape.base, column.addend, column.offset);
+        last = TableAbi::ScalarAddressDword(shape.base, tailOffset, tailImmediate);
+    } else {
+        const auto head = TableAbi::ScalarBufferDword(column.addend, column.offset, shape.size);
+        const auto tail = TableAbi::ScalarBufferDword(tailOffset, tailImmediate, shape.size);
+        if (!head || !tail || *tail > std::numeric_limits<std::uint64_t>::max() - shape.base) return {};
+        first = shape.base + *head;
+        last = shape.base + *tail;
+    }
+    if (!first || !last || *last < *first || *last > std::numeric_limits<std::uint64_t>::max() - 4u) return {};
+    return {*first, *last - *first + 4u};
+}
+
+bool TableRepeatRangeAccessible(TableRepeatRange range) {
+    return range.address != 0u && range.bytes != 0u && range.bytes <= std::numeric_limits<std::uintptr_t>::max() - range.address &&
+        GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), static_cast<std::size_t>(range.bytes));
+}
+
+struct TableRepeatImage {
+    TableRepeatRange range;
+    bool fallback = false;
+};
+
+TableRepeatImage DecodeTableRepeatImage(const std::array<std::uint32_t, 8>& words) {
+    if (Graphics::IsNullTextureResource(words)) return {};
+    try {
+        const auto resource = Graphics::DecodeTextureResource(words);
+        if (resource.dccAddress != 0u || resource.samples > 1u || resource.dimension == Graphics::TextureDimension::k2DMsaa ||
+            resource.tileMode == Graphics::TextureTileMode::kZ64KBX || Graphics::IsGcnDepthTiled(resource.tileMode)) return {{}, true};
+        switch (Graphics::ResolveTextureFormat(resource.format)) {
+            case VK_FORMAT_D16_UNORM:
+            case VK_FORMAT_D32_SFLOAT:
+            case VK_FORMAT_D16_UNORM_S8_UINT:
+            case VK_FORMAT_D24_UNORM_S8_UINT:
+            case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            case VK_FORMAT_X8_D24_UNORM_PACK32:
+            case VK_FORMAT_S8_UINT:
+                return {{}, true};
+            default:
+                return {{resource.baseAddress, Graphics::SurfaceGuestBytes(resource)}, false};
+        }
+    } catch (const std::runtime_error&) {
+        return {{}, true};
+    }
+}
+
+void TableRepeatCandidatePages(const TableRepeatShape& shape, std::uint32_t slot, std::unordered_set<std::uint64_t>& pages) {
+    const auto& column = shape.column;
+    if (column.indirect) return;
+    const auto offset = column.addend + slot * column.stride;
+    if (offset >= column.foldedAddend && offset > 0xffffffffu - column.foldedCarry) return;
+    const auto addDword = [&](std::uint64_t address) {
+        pages.insert(address / TableRepeatPageBytes);
+        if (address <= std::numeric_limits<std::uint64_t>::max() - 3u)
+            pages.insert((address + 3u) / TableRepeatPageBytes);
+    };
+    for (std::uint32_t word = 0; word < column.dwordCount; ++word) {
+        const auto immediate = column.offset + word * 4u;
+        if (column.address) {
+            if (const auto address = TableAbi::ScalarAddressDword(shape.base, offset, immediate)) addDword(*address);
+        } else if (const auto position = TableAbi::ScalarBufferDword(offset, immediate, shape.size);
+                   position && *position <= std::numeric_limits<std::uint64_t>::max() - shape.base) {
+            addDword(shape.base + *position);
+        }
+    }
+}
+
+class TableRepeatCounter {
+    struct CapturedUse {
+        TableRepeatShape shape;
+        TableRepeatFallbacks counted;
+    };
+    using CapturedUses = std::unordered_multimap<std::uint64_t, CapturedUse>;
+
+public:
+    void Capture(const ShaderRecompiler::ResourceCapture& capture) {
+        const auto& snapshot = capture.snapshot.tables;
+        std::lock_guard lock(mutex);
+        if (interval && !started) started = TraceInterval::Clock::now();
+        if (!snapshot.tables.empty()) {
+            CapturedUses captured;
+            const auto tracker = GuestMemory::TrackerGeneration();
+            const auto& plan = *capture.plan;
+            struct TableUse {
+                const TableColumn* column = nullptr;
+                bool depth = false;
+            };
+            std::vector<TableUse> usesByTable(snapshot.tables.size());
+            for (const auto& image : plan.info.images) {
+                if (image.table == ShaderRecompiler::NoTable) continue;
+                auto& use = usesByTable[image.table];
+                use.column = &*plan.descriptorSources[image.source].tableColumn;
+                use.depth |= image.depthCompare;
+            }
+            for (const auto& sampler : plan.info.samplers) {
+                if (sampler.table == ShaderRecompiler::NoTable) continue;
+                usesByTable[sampler.table].column = &*plan.descriptorSources[sampler.source].tableColumn;
+            }
+            for (std::size_t index = 0; index < usesByTable.size(); ++index) {
+                const auto& use = usesByTable[index];
+                if (use.column == nullptr) continue;
+                const auto& table = snapshot.tables[index];
+                if (!table.nested) {
+                    observe(table, *use.column, tracker, snapshot.shader, use.depth, captured);
+                    continue;
+                }
+                if (table.keys >= TableRepeatMinSlots) ++nestedParentsUncompared;
+                std::unordered_set<std::uint32_t> children;
+                for (const auto child : table.codes) {
+                    if (child >= snapshot.nested.size() || snapshot.nested[child].keys < TableRepeatMinSlots || !children.insert(child).second) continue;
+                    observe(snapshot.nested[child], *use.column, tracker, snapshot.shader, use.depth, captured);
+                }
+            }
+        }
+        report();
+    }
+
+private:
+    void observe(const ImageTableColumnSnapshot& table, const TableColumn& column, std::uint64_t tracker, std::uint64_t shader, bool depth, CapturedUses& captured) {
+        if (table.keys < TableRepeatMinSlots) return;
+        TableRepeatShape shape{table.base, table.size, column.keyDomains.empty() ? 0u : shader,
+            table.records, table.keys, column};
+        shape.column.heapSource = 0u;
+        const auto source = TableRepeatSource(shape);
+        const auto [first, end] = captured.equal_range(table.base);
+        const auto duplicate = std::find_if(first, end, [&](const auto& entry) { return entry.second.shape == shape; });
+        if (duplicate != end) {
+            auto& counted = duplicate->second.counted;
+            if (counted.repeated) countFallbacks(counted, column, table, source, depth, false);
+            return;
+        }
+        auto& counted = captured.emplace(table.base, CapturedUse{shape, {}})->second.counted;
+        const auto last = std::ranges::find_if(history, [&](const PreviousTableUse& entry) { return entry.shape == shape; });
+        ++uses;
+        slots += table.keys;
+        if (!sourcesCapped) {
+            if (sources.size() < TableRepeatMaxSources) sources.insert(table.base);
+            else sourcesCapped = !sources.contains(table.base);
+        }
+        const auto forget = source.bytes != 0u ? GuestMemory::ForgetStamp(source.address, source.bytes) : GuestMemory::ForgetSerial();
+        if (last != history.end()) {
+            const bool remapped = last->forget != forget;
+            if (remapped) ++mappingChanged;
+            traceDirtySource(source, last->tracker, remapped || column.indirect);
+            last->forget = forget;
+            last->tracker = tracker;
+            ++repeats;
+            comparedSlots += table.keys;
+            std::size_t changed = 0;
+            if (!std::ranges::equal(last->codes, table.codes.Span()) || !std::ranges::equal(last->words, table.words.Span()) ||
+                !std::ranges::equal(last->pointers, table.pointers.Span())) {
+                std::unordered_set<std::uint64_t> pages;
+                for (std::uint32_t slot = 0; slot < table.keys; ++slot) {
+                    if (last->SameSlot(table, slot)) continue;
+                    ++changed;
+                    TableRepeatCandidatePages(shape, slot, pages);
+                }
+                dirtyPageCandidates += pages.size();
+            }
+            counted.repeated = true;
+            countFallbacks(counted, column, table, source, depth, remapped);
+            changedSlots += changed;
+            if (changed <= table.keys / 100u) ++atMostOnePercent;
+            if (changed == 0) {
+                ++zero;
+                history.splice(history.begin(), history, last);
+                return;
+            }
+            bytes -= last->Bytes();
+            history.erase(last);
+        }
+        PreviousTableUse saved{std::move(shape), table.codes.Copy(), table.words.Copy(), table.pointers.Copy(), forget, tracker};
+        const auto used = saved.Bytes();
+        if (used > TableRepeatBudget) {
+            ++evictions;
+            return;
+        }
+        while (history.size() >= TableRepeatMaxEntries || bytes > TableRepeatBudget - used) {
+            bytes -= history.back().Bytes();
+            history.pop_back();
+            ++evictions;
+        }
+        history.push_front(std::move(saved));
+        bytes += used;
+    }
+
+    bool needsDescriptorFallback(const TableColumn& column, const ImageTableColumnSnapshot& table, TableRepeatRange source) {
+        const auto outsideDomain = TableAbi::PoisonCode(static_cast<std::uint32_t>(TableAbi::PoisonReason::OutsideDomain));
+        if (column.indirect || table.outside || table.fault != 0u || !TableRepeatRangeAccessible(source) ||
+            std::ranges::any_of(table.codes, [&](auto code) { return (code & TableAbi::PoisonFlag) && code != outsideDomain; }))
+            return true;
+        const auto fullMask = (1u << column.dwordCount) - 1u;
+        if (std::ranges::any_of(table.words, [&](const auto& words) { return words.availableDwordMask != fullMask; }))
+            return true;
+        if (column.sampler) return false;
+        const bool gcn = ShaderRecompiler::GcnGuestShaders();
+        if (gcn && table.resourceViews.empty()) return true;
+        const auto unsupportedWords = [&](std::span<const DescriptorValue> values) {
+            for (const auto& words : values) {
+                if (words.availableDwordMask != fullMask) return true;
+                const auto key = std::pair{gcn, words.dwords};
+                auto found = images.find(key);
+                if (found == images.end()) {
+                    ++decodeMisses;
+                    if (images.size() == TableRepeatMaxSources) images.clear();
+                    found = images.emplace(key, DecodeTableRepeatImage(words.dwords)).first;
+                } else {
+                    ++decodeHits;
+                }
+                const auto& image = found->second;
+                if (image.fallback || (image.range.bytes != 0u && !TableRepeatRangeAccessible(image.range))) return true;
+            }
+            return false;
+        };
+        bool unsupported = false;
+        if (table.resourceViews.empty()) {
+            unsupported = unsupportedWords(table.words.Span());
+        } else {
+            for (const auto& view : table.resourceViews) {
+                if (unsupportedWords(view.words.Span())) {
+                    unsupported = true;
+                    break;
+                }
+            }
+        }
+        return unsupported;
+    }
+
+    void countFallbacks(TableRepeatFallbacks& counted, const TableColumn& column, const ImageTableColumnSnapshot& table,
+                        TableRepeatRange source, bool depth, bool remapped) {
+        if (counted.full && counted.descriptor) return;
+        const bool descriptor = depth || needsDescriptorFallback(column, table, source);
+        const bool full = remapped || descriptor;
+        descriptorFallback += descriptor && !counted.descriptor;
+        fallback += full && !counted.full;
+        counted.descriptor |= descriptor;
+        counted.full |= full;
+    }
+
+    void traceDirtySource(TableRepeatRange source, std::uint64_t since, bool untracked) {
+        constexpr std::size_t blockBytes = 65536;
+        constexpr std::size_t maxBlocks = 4096;
+        if (since == 0u || source.bytes == 0u || untracked) {
+            ++dirtySourceUntracked;
+            return;
+        }
+        const auto blocks = (source.address + source.bytes - 1u) / blockBytes - source.address / blockBytes + 1u;
+        if (blocks > maxBlocks || !TableRepeatRangeAccessible(source)) {
+            ++dirtySourceUntracked;
+            return;
+        }
+        dirtyGenerations.assign(blocks, since);
+        dirtyBlocks.resize(blocks);
+        if (!GuestMemory::ChangedBlocks(source.address, source.bytes, dirtyGenerations, dirtyBlocks)) {
+            ++dirtySourceUntracked;
+            return;
+        }
+        observedDirtySourceBlocks += std::ranges::count(dirtyBlocks, GuestMemory::BlockWritten);
+    }
+
+    void report() {
+        if (!started || !interval) return;
+        const auto elapsed = TraceInterval::Clock::now() - *started;
+        if (!interval->Due(elapsed)) return;
+        interval->Restart(elapsed);
+        ProfilePrint_nid_no_patch("[table-repeats] uses=%llu sources=%zu repeats=%llu zero=%llu le_1pct=%llu slots=%llu compared_slots=%llu changed_slots=%llu fallback=%llu dirty_page_candidates=%llu evictions=%llu sources_capped=%u mapping_changed=%llu descriptor_fallback=%llu observed_dirty_source_blocks=%llu dirty_source_untracked=%llu nested_parents_uncompared=%llu decode_hits=%llu decode_misses=%llu\n",
+            uses, sources.size(), repeats, zero, atMostOnePercent, slots, comparedSlots, changedSlots, fallback, dirtyPageCandidates, evictions, static_cast<unsigned>(sourcesCapped),
+            mappingChanged, descriptorFallback, observedDirtySourceBlocks, dirtySourceUntracked, nestedParentsUncompared, decodeHits, decodeMisses);
+    }
+
+    std::mutex mutex;
+    std::optional<TraceInterval> interval = TraceInterval::Parse(std::getenv("APS5_TRACE_SUMMARY_EVERY"));
+    std::optional<TraceInterval::Clock::time_point> started;
+    std::list<PreviousTableUse> history;
+    std::unordered_set<std::uint64_t> sources;
+    std::map<std::pair<bool, std::array<std::uint32_t, 8>>, TableRepeatImage> images;
+    std::vector<std::uint64_t> dirtyGenerations;
+    std::vector<std::uint8_t> dirtyBlocks;
+    bool sourcesCapped = false;
+    std::size_t bytes = 0;
+    unsigned long long uses = 0;
+    unsigned long long repeats = 0;
+    unsigned long long zero = 0;
+    unsigned long long atMostOnePercent = 0;
+    unsigned long long slots = 0;
+    unsigned long long comparedSlots = 0;
+    unsigned long long changedSlots = 0;
+    unsigned long long fallback = 0;
+    unsigned long long dirtyPageCandidates = 0;
+    unsigned long long evictions = 0;
+    unsigned long long mappingChanged = 0;
+    unsigned long long descriptorFallback = 0;
+    unsigned long long observedDirtySourceBlocks = 0;
+    unsigned long long dirtySourceUntracked = 0;
+    unsigned long long nestedParentsUncompared = 0;
+    unsigned long long decodeHits = 0;
+    unsigned long long decodeMisses = 0;
+};
 
 struct CaptureProfile {
     std::atomic<std::uint64_t> captures{0};
@@ -123,7 +514,7 @@ bool normalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uin
         const auto* equation = Graphics::FindTextureSwizzleEquation(xorMode, Graphics::BytesPerElement(resource.format));
         if (equation == nullptr || std::any_of(equation->bits.begin(), equation->bits.end(), [](std::uint32_t bit) { return (bit & 0xff000000u) != 0u; })) return false;
     }
-    if (!range->readable || !range->gpu || range->bytes == 0u || range->address > std::numeric_limits<std::uint64_t>::max() - range->bytes || range->allocationAddress > std::numeric_limits<std::uint64_t>::max() - range->allocationBytes) return false;
+    if (!range->HostReadable() || !range->gpu || range->bytes == 0u || range->address > std::numeric_limits<std::uint64_t>::max() - range->bytes || range->allocationAddress > std::numeric_limits<std::uint64_t>::max() - range->allocationBytes) return false;
     const auto rangeEnd = range->address + range->bytes;
     const auto allocationEnd = range->allocationAddress + range->allocationBytes;
     if (resource.baseAddress < range->address || resource.baseAddress > rangeEnd || range->address < range->allocationAddress || rangeEnd > allocationEnd) return false;
@@ -234,7 +625,7 @@ void ShaderMemory::SetWaitedMsProvider(WaitedMsProvider provider) {
     waitedMsProvider.store(provider, std::memory_order_release);
 }
 
-ShaderMemory::ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> regions, PendingWriteQuery pendingWrite, PendingWriteObserver observe, HookWaitCounter hookWaits, PendingWriteQuery pendingSpan) : pendingWrite(pendingWrite), observe(observe), hookWaits(hookWaits), pendingSpan(pendingSpan != nullptr ? pendingSpan : pendingWrite), spanQuery(pendingSpan != nullptr) {
+ShaderMemory::ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> regions, PendingWriteQuery pendingWrite, PendingWriteObserver observe, HookWaitCounter hookWaits, PendingWriteQuery pendingSpan) : pendingWrite(pendingWrite), observe(observe), hookWaits(hookWaits), pendingSpan(pendingSpan != nullptr ? pendingSpan : pendingWrite), spanQuery(pendingSpan != nullptr), traceTableRepeats(TableRepeatsEnabled() && GuestMemory::CurrentPacket().queue == 0u) {
     const ShaderRecompiler::RequestMemoryView validated(regions);
     initial.reserve(regions.size());
     for (const auto& region : regions) initial.emplace_back(region.guestAddress, region.bytes);
@@ -411,8 +802,15 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
             if (self.descriptorSpanBytes > sizeof(word) &&
                 (self.forceSync != 0u ? self.pendingSpan(address, self.descriptorSpanBytes, {}) != PendingWrite::None
                                       : spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {})))) {
-                policy = PendingWrite::Sync;
-                forcedRaw = self.forceSync != 0u && !spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {}));
+                std::vector<std::byte> span(self.descriptorSpanBytes);
+                const auto spanPolicy = self.forceSync == 0u && self.pendingWrite != nullptr ? self.pendingWrite(address, span.size(), span) : PendingWrite::Sync;
+                if ((spanPolicy == PendingWrite::KnownValue || spanPolicy == PendingWrite::VerifyKnownValue) && GuestMemory::Accessible(reinterpret_cast<const void*>(address), sizeof(word))) {
+                    policy = spanPolicy;
+                    std::memcpy(&word, span.data(), sizeof(word));
+                } else {
+                    policy = PendingWrite::Sync;
+                    forcedRaw = self.forceSync != 0u && !spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {}));
+                }
             } else {
                 policy = self.pendingWrite(address, sizeof(word), std::as_writable_bytes(std::span(&word, 1)));
                 if (self.forceSync != 0u && policy != PendingWrite::None) {
@@ -646,7 +1044,7 @@ bool ShaderMemory::readWords(void* context, std::uint64_t address, std::uint32_t
                 std::memcpy(values, page->words.data() + index, bytes);
                 page->read.SetRun(index, words);
                 page->recent.SetRun(index, words);
-                CaptureTotals().reads += words;
+                if (CaptureProfiled()) CaptureTotals().reads += words;
             } else {
                 const auto offsetWords = static_cast<std::uint64_t>(values - startValues);
                 for (std::size_t word = 0; word < words; ++word) {
@@ -978,6 +1376,10 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
             const auto walkNs = captureNs > resolveNs + pageNs + wordNs + specializationNs ? captureNs - resolveNs - pageNs - wordNs - specializationNs : 0;
             AgcDriver::ProfilePrint_nid_no_patch( "[capture] %llu captures: %llu word reads, %llu pages fetched (%llu read word by word over pending GPU writes: %llu words waited %.2f s, %llu read raw on evidence, %llu verified with %llu mismatches, %llu served from known values (%llu verified, %llu mismatches), %llu hook reads not observed: no GPU wait, %llu branch condition reads over pending GPU writes left the branch unpruned instead of waiting, %llu captures redone waiting after one failed), capture (plan lookup + materialize) %.1f s, %llu KiB registered code this capture; sub-phases (s, us per capture): source resolve %.2f/%.1f, walk %.2f/%.1f, specialization (every materialize) %.2f/%.1f, page reads %.2f/%.1f, word reads %.2f/%.1f, hook GPU waits inside %.2f/%.1f, materialize %.2f/%.1f (SRT evaluate %.2f/%.1f); source handle memo %llu hits, %llu resolves\n", static_cast<unsigned long long>(totals.captures.load()), static_cast<unsigned long long>(totals.reads.load()), static_cast<unsigned long long>(totals.pages.load()), static_cast<unsigned long long>(totals.pagesWordwise.load()), static_cast<unsigned long long>(totals.wordWaits.load()), totals.wordWaitNanoseconds.load() / 1e9, static_cast<unsigned long long>(totals.wordsRaw.load()), static_cast<unsigned long long>(totals.wordsVerified.load()), static_cast<unsigned long long>(totals.wordMismatches.load()), static_cast<unsigned long long>(totals.wordsKnown.load()), static_cast<unsigned long long>(totals.wordsKnownVerified.load()), static_cast<unsigned long long>(totals.wordsKnownMismatches.load()), static_cast<unsigned long long>(totals.observationsSkipped.load()), static_cast<unsigned long long>(totals.branchReadsRefused.load()), static_cast<unsigned long long>(totals.branchCapturesRedone.load()), captureNs / 1e9, static_cast<unsigned long long>(initialBytes / 1024), resolveNs / 1e9, resolveNs / captures / 1e3, walkNs / 1e9, walkNs / captures / 1e3, specializationNs / 1e9, specializationNs / captures / 1e3, pageNs / 1e9, pageNs / captures / 1e3, wordNs / 1e9, wordNs / captures / 1e3, hookNs / 1e9, hookNs / captures / 1e3, materializeNs / 1e9, materializeNs / captures / 1e3, evaluateNs / 1e9, evaluateNs / captures / 1e3, static_cast<unsigned long long>(totals.handleHits.load()), static_cast<unsigned long long>(totals.handleMisses.load()));
         }
+    }
+    if (traceTableRepeats) {
+        static TableRepeatCounter repeats;
+        repeats.Capture(*capture);
     }
     return capture;
 }

@@ -1,10 +1,15 @@
+#include <atomic>
 #include <bit>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <exception>
+#include <memory>
 #include <thread>
 #include <limits>
 #include <optional>
@@ -21,6 +26,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameLimit.hpp"
 #include "prx/libSceVideoOut/include/KeyboardInput.hpp"
 #include "prx/libSceVideoOut/include/ImeTextInput.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
@@ -28,6 +34,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
 #if APS5_ENABLE_TIMING_LOG
 #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
@@ -104,6 +111,59 @@ bool readHostClipboard(std::string& text) {
     text.assign(raw);
     SDL_free(raw);
     return true;
+}
+
+void copyHostClipboard(const char* text, std::size_t size) {
+    const std::string utf8(text, size);
+    OnMainThread([&] {
+        if (SDL_SetClipboardText(utf8.c_str()) < 0) std::fprintf(stderr, "[videoout] IME clipboard copy failed: %s\n", SDL_GetError());
+    });
+}
+
+bool HeadlessMode() {
+#ifdef __linux__
+    static const bool headless = std::getenv("ANYPS5_HEADLESS") != nullptr;
+    return headless;
+#else
+    return false;
+#endif
+}
+
+struct HeadlessContext {
+    std::atomic<std::uint32_t> width;
+    std::atomic<std::uint32_t> height;
+};
+
+HeadlessContext headlessContext{VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT};
+
+const char* const headlessExtensionNames[] = {"VK_KHR_surface", "VK_EXT_headless_surface"};
+
+std::vector<const char*> headlessExtensions() {
+    return {std::begin(headlessExtensionNames), std::end(headlessExtensionNames)};
+}
+
+VkSurfaceKHR createHeadlessSurface(void*, VkInstance instance) {
+#ifdef __linux__
+    static void* loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (loader == nullptr) throw std::runtime_error("libvulkan.so.1 not available");
+    auto getProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(loader, "vkGetInstanceProcAddr"));
+    if (!getProc) throw std::runtime_error("vkGetInstanceProcAddr not available");
+    auto fn = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(getProc(instance, "vkCreateHeadlessSurfaceEXT"));
+    if (!fn) throw std::runtime_error("vkCreateHeadlessSurfaceEXT not available");
+    VkHeadlessSurfaceCreateInfoEXT info{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    const auto result = fn(instance, &info, nullptr, &surface);
+    if (result != VK_SUCCESS) throw std::runtime_error("vkCreateHeadlessSurfaceEXT failed: " + std::to_string(static_cast<int>(result)));
+    return surface;
+#else
+    static_cast<void>(instance);
+    throw std::runtime_error("ANYPS5_HEADLESS is supported on Linux only");
+#endif
+}
+void headlessDrawableSize(void* context, std::uint32_t* width, std::uint32_t* height) {
+    const auto* ctx = static_cast<const HeadlessContext*>(context);
+    *width = ctx->width.load();
+    *height = ctx->height.load();
 }
 
 std::vector<const char*> windowExtensions(SDL_Window* window) {
@@ -342,15 +402,18 @@ VideoOutDriver& VideoOutDriver::Get() {
 VideoOutDriver::VideoOutDriver() {
     OnMainThread([] {
         SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+        SDL_SetHint(SDL_HINT_IME_SUPPORT_EXTENDED_TEXT, "1");
 #ifdef _WIN32
         SDL_SetHintWithPriority(SDL_HINT_DIRECTINPUT_ENABLED, "0", SDL_HINT_DEFAULT);
         if (std::getenv("APS5_NO_WGI") != nullptr) SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_WGI, "0", SDL_HINT_DEFAULT);
 #endif
 #ifdef __linux__
-        SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+        if (HeadlessMode()) SDL_setenv("SDL_VIDEODRIVER", "offscreen", 1);
+        else SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
 #endif
-        if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) < 0) {
-            throw std::runtime_error(std::string("SDL_InitSubSystem(VIDEO | GAMECONTROLLER) failed: ") + SDL_GetError());
+        if (const char* keepAwake = std::getenv("ANYPS5_KEEP_AWAKE"); keepAwake != nullptr && std::strcmp(keepAwake, "0") == 0) SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) {
+            throw std::runtime_error(std::string("SDL_InitSubSystem(VIDEO) failed: ") + SDL_GetError());
         }
     });
     try {
@@ -380,7 +443,7 @@ VideoOutDriver::VideoOutDriver() {
             flipQueue->changed.NotifyAll();
             presentThread.join();
         }
-        OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER); });
+        OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO); });
         throw;
     }
 }
@@ -409,7 +472,7 @@ void VideoOutDriver::Shutdown() {
             if (outputs[handle]) close(handle);
         }
     }
-    OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER); });
+    OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO); });
     stopped = true;
     std::lock_guard lock(flipQueue->mutex);
     if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
@@ -447,6 +510,7 @@ int VideoOutDriver::Open(int busType) {
     cfg->generation = generation;
     cfg->busType = busType;
     cfg->opened = true;
+    cfg->flipRate = ConfiguredFlipRate(0);
     cfg->flipStatus.flipArg = -1;
     cfg->flipStatus.currentBuffer = -1;
     auto output = std::make_shared<VideoOutput>(cfg, flipQueue);
@@ -595,13 +659,28 @@ std::uint32_t VideoOutDriver::GetDisplayResolution() {
     return displayResolution.load();
 }
 
+HostDisplayMode KeepHostDisplayMode(const std::optional<HostDisplayMode>& known, const std::optional<HostDisplayMode>& measured, const std::string& failure) {
+    if (measured) return *measured;
+    if (known) return *known;
+    throw std::runtime_error(failure);
+}
+
 void VideoOutDriver::updateDisplayRefreshRate() {
+    std::optional<HostDisplayMode> measured;
+    std::string failure;
     const int display = SDL_GetWindowDisplayIndex(window.Handle());
-    if (display < 0) throw std::runtime_error(std::string("SDL_GetWindowDisplayIndex failed: ") + SDL_GetError());
     SDL_DisplayMode mode{};
-    if (SDL_GetCurrentDisplayMode(display, &mode) != 0) throw std::runtime_error(std::string("SDL_GetCurrentDisplayMode failed: ") + SDL_GetError());
-    displayRefreshRate.store(mode.refresh_rate);
-    displayResolution.store(resolutionIndex(mode.w, mode.h));
+    if (display < 0) {
+        failure = std::string("SDL_GetWindowDisplayIndex failed: ") + SDL_GetError();
+    } else if (SDL_GetCurrentDisplayMode(display, &mode) != 0) {
+        failure = std::string("SDL_GetCurrentDisplayMode failed: ") + SDL_GetError();
+    } else {
+        measured = HostDisplayMode{mode.refresh_rate, resolutionIndex(mode.w, mode.h)};
+    }
+    const auto kept = KeepHostDisplayMode(knownDisplayMode, measured, failure);
+    knownDisplayMode = kept;
+    displayRefreshRate.store(kept.refreshRate);
+    displayResolution.store(kept.resolution);
 }
 
 void VideoOutDriver::pollHostHdr() {
@@ -688,8 +767,12 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         }
         timing.Mark("frame_limit");
         OnMainThread([&] { window.Ensure(req.width, req.height); });
-        const auto extensions = windowExtensions(window.Handle());
-        const AgcDriver::PresentationWindow target{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing};
+        headlessContext.width.store(req.width);
+        headlessContext.height.store(req.height);
+        const auto extensions = HeadlessMode() ? headlessExtensions() : windowExtensions(window.Handle());
+        const AgcDriver::PresentationWindow target = HeadlessMode()
+            ? AgcDriver::PresentationWindow{&headlessContext, extensions, &createHeadlessSurface, &headlessDrawableSize, req.width, req.height, req.timing}
+            : AgcDriver::PresentationWindow{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing};
         timing.Mark("window_prepare");
         const auto gpuReady = [](void* context) {
             auto& request = *static_cast<FlipRequest*>(context);
@@ -701,14 +784,24 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             request.cfg->vblankCond.notify_all();
         };
         const auto plane = overlayPlane();
+        VideoOutTelemetry::PresentExtent scanout;
         if (req.index >= 0 && !req.unregistered) {
             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
+            scanout = {display.width, display.height};
             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
         } else {
             AgcDriverPresentClear_nid_postfix(target, req.unregistered || req.index == VIDEO_OUT_BUFFER_INDEX_BLACK, plane ? &*plane : nullptr, gpuReady, &req);
         }
         timing.Mark("present");
-        OnMainThread([&] { window.UpdateTitle(); });
+        OnMainThread([&] {
+            window.UpdateTitle();
+            const auto frame = window.FrameNumber();
+            if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frame)) {
+                VideoOutTelemetry::PresentExtent output;
+                windowDrawableSize(window.Handle(), &output.width, &output.height);
+                telemetry->EmitDisplayExtents(frame, scanout, output);
+            }
+        });
         timing.Mark("window_title");
     }
     std::unique_lock lock(req.cfg->mutex);
@@ -734,6 +827,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         AgcDriverStoreGuestLabel_nid_postfix(&label, 0);
     }
     req.cfg->flipStatus.currentBuffer = req.index;
+    req.cfg->shownBufferUnregistered = false;
     req.cfg->width = req.width;
     req.cfg->height = req.height;
     --req.cfg->flipStatus.flipPendingNum;
@@ -764,7 +858,7 @@ std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::overlayPlane() {
     if (!overlay) return std::nullopt;
     std::lock_guard lock(overlay->mutex);
     const auto index = overlay->flipStatus.currentBuffer;
-    if (overlay->Closed() || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !overlay->buffers[index].Occupied()) return std::nullopt;
+    if (overlay->Closed() || overlay->shownBufferUnregistered || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !overlay->buffers[index].Occupied()) return std::nullopt;
     const auto& buffer = overlay->buffers[index];
     return DescribeVideoOutBuffer(buffer, overlay->groups[buffer.groupIndex]);
 }
@@ -776,8 +870,9 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             updateDisplayRefreshRate();
         });
         hdrProbe.Poll(window.Handle());
-        const auto extensions = windowExtensions(window.Handle());
-        AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr});
+        const auto extensions = HeadlessMode() ? headlessExtensions() : windowExtensions(window.Handle());
+        if (HeadlessMode()) AgcDriverAttachWindow_nid_postfix({&headlessContext, extensions, &createHeadlessSurface, &headlessDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr});
+        else AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr});
         hdrGeneration = AgcDriver::CurrentHostHdr().generation;
     } catch (...) {
         hdrProbe.Release();
@@ -789,6 +884,9 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     struct DialogPresenter {
         ~DialogPresenter() { ModalDialogSetPresenter_nid_postfix(false); }
     } dialogPresenter;
+    struct ClipboardSink {
+        ~ClipboardSink() { ImeSetHostClipboardSink_nid_no_patch(nullptr); }
+    } clipboardSink;
     std::shared_ptr<FlipRequest> current;
     std::optional<PadInput> padInput;
     std::optional<MouseInput> mouseInput;
@@ -809,6 +907,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             imeTextInput.emplace();
             dialogInput.emplace();
             imeTextInput->SetClipboardProvider(&readHostClipboard);
+            ImeSetHostClipboardSink_nid_no_patch(&copyHostClipboard);
         });
         bool windowCloseSeen = false;
         while (!token.stop_requested()) {
@@ -826,6 +925,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             const bool quit = OnMainThread([&] {
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
+                    const std::unique_ptr<char, decltype(&SDL_free)> extendedText(event.type == SDL_TEXTEDITING_EXT ? event.editExt.text : nullptr, SDL_free);
                     if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) windowCloseSeen = true;
                     if (event.type == SDL_QUIT) return true;
                     const bool padOwnedMouse = padInput->MouseModeEnabled();
@@ -866,7 +966,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 int windowHeight = 0;
                 if (window.Handle() != nullptr) OnMainThread([&] { SDL_GetWindowSize(window.Handle(), &windowWidth, &windowHeight); });
                 if (windowWidth > 0 && windowHeight > 0) {
-                    const auto presented = AgcDriver::ComputeContainSize_nid_postfix(current->width, current->height, static_cast<std::uint32_t>(windowWidth), static_cast<std::uint32_t>(windowHeight), true);
+                    const auto presented = AgcDriver::ComputePresentationSize_nid_postfix(current->width, current->height, static_cast<std::uint32_t>(windowWidth), static_cast<std::uint32_t>(windowHeight));
                     mouseInput->SetPresentation(current->width, current->height, presented.width, presented.height);
                 }
                 const auto finished = AgcDriver::FrameTiming::Clock::now();

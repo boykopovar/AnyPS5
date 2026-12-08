@@ -29,7 +29,7 @@ struct BuilderState {
     XmlMemAllocator* allocator = nullptr;
     void* userData = nullptr;
     std::array<void*, 15> blocks{};
-    ParseOptions options;
+    ParseOptions options{false, true, false};
     ParseOptions documentOptions;
     bool initializeFailed = false;
     bool failed = false;
@@ -122,6 +122,8 @@ int BuilderParse(XmlHandle* self, const XmlString* text, bool last) {
         state->stalledInsideTag = false;
         if (state->generation) state->generation->alive = false;
         state->generation = std::make_shared<Generation>();
+        state->generation->allocator = state->allocator;
+        state->generation->userData = state->userData;
     } else {
         if (state->stalledInsideTag) {
             state->failed = true;

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -38,6 +39,7 @@ constexpr int NP_ERROR_IPC_ALREADY_INITIALIZED = static_cast<int>(0x80559D00);
 constexpr int NP_ERROR_IPC_NOT_INITIALIZED = static_cast<int>(0x80559D01);
 constexpr int NP_ERROR_ONLINE_ID_MISMATCH = static_cast<int>(0x80550609);
 constexpr int NP_ERROR_INVALID_NP_ID = static_cast<int>(0x80550605);
+constexpr int RTC_ERROR_INVALID_POINTER = static_cast<int>(0x80B50002);
 constexpr std::size_t NP_ID_OPT_OFFSET = 0x14;
 constexpr std::size_t NP_ID_PLATFORM_OFFSET = 0x18;
 constexpr std::size_t NP_ID_TERMINATOR_FLAG_OFFSET = 0x1C;
@@ -47,9 +49,7 @@ bool GuestTextLength(const char* text, std::size_t maximum, std::size_t& length)
     for (std::size_t offset = 0; offset < maximum;) {
         const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
         const std::size_t count = std::min(sizeof(chunk) - address % sizeof(chunk), maximum - offset);
-        const int savedErrno = errno;
         const bool copied = GuestCopyIn_nid_no_patch(chunk, text + offset, count);
-        errno = savedErrno;
         if (!copied) return false;
         if (const void* end = std::memchr(chunk, 0, count)) {
             length = offset + static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
@@ -64,9 +64,7 @@ bool GuestTextLength(const char* text, std::size_t maximum, std::size_t& length)
 char* DuplicateGuestText(NpAllocatorEx* allocator, const char* text, std::size_t length) {
     auto* copy = static_cast<char*>(_sceNpAllocatorExMalloc(allocator, length + 1));
     if (copy == nullptr) return nullptr;
-    const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(copy, text, length);
-    errno = savedErrno;
     if (!copied) {
         _sceNpAllocatorExFree(allocator, copy);
         return nullptr;
@@ -142,6 +140,15 @@ void RequireTimeAdd(int result, const char* function) {
     if (result < 0) throw std::invalid_argument(std::string(function) + ": the tick is out of range");
 }
 
+std::uint64_t LoadTick(const RtcTick* value, const char* function) {
+    RtcTick local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, value, sizeof(local));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return local.tick;
+}
+
 constexpr int NP_ERROR_TITLE_ID_INVALID = static_cast<int>(0x80559E11);
 constexpr int NP_ERROR_TITLE_ID_BUFFER_TOO_SMALL = static_cast<int>(0x80559E0D);
 constexpr std::size_t NP_TITLE_ID_CODE_LENGTH = 9;
@@ -161,6 +168,22 @@ bool SameTitleId(const char* lhs, const char* rhs) {
     return std::strncmp(lhs, rhs, NP_TITLE_ID_LENGTH) == 0;
 }
 
+void StoreObjectBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+NpTitleId LoadTitleId(const NpTitleId* value, const char* function) {
+    NpTitleId local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, value, sizeof(local));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return local;
+}
+
 bool IsTitleIdLetter(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
@@ -178,6 +201,15 @@ void* const NpTitleSecretVtable[] = {
 
 bool SameTitleSecret(const NpTitleSecret* lhs, const void* rhs) {
     return std::memcmp(lhs->data, rhs, NP_TITLE_SECRET_SIZE) == 0;
+}
+
+NpTitleSecret LoadSecret(const void* value, const char* function) {
+    NpTitleSecret local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, value, sizeof(local));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return local;
 }
 
 int OnlyFailure(int result) {
@@ -209,6 +241,15 @@ bool IsCommIdText(const char* text) {
 bool SameCommId(const NpCommunicationId& lhs, const NpCommunicationId& rhs) {
     return std::strncmp(lhs.data, rhs.data, sizeof(lhs.data)) == 0 && lhs.num == rhs.num;
 }
+
+NpCommunicationId LoadCommId(const NpCommunicationId* value, const char* function) {
+    NpCommunicationId local{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, value, sizeof(local));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return local;
+}
 constexpr std::size_t NP_SDK_VERSION_SIZE = 8;
 constexpr std::size_t NP_RFC3339_BUFFER_MIN = 0x80;
 constexpr std::size_t NP_USER_ID_LIST_SIZE = 20;
@@ -220,9 +261,7 @@ static_assert(sizeof(SceKernelSystemSwVersion) == 0x28);
 template <typename T>
 void WriteOptionalGuest(T* output, T value) {
     if (output == nullptr) return;
-    const int savedErrno = errno;
     GuestCopyOut_nid_no_patch(output, &value, sizeof(value));
-    errno = savedErrno;
 }
 
 std::uint32_t SystemVersion() {
@@ -333,8 +372,8 @@ void* const NpSemaphoreVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD0Ev),
 };
 
-void RequireSemaphoreInit(const NpSemaphoreObject* self, const char* message) {
-    if (self->state == 0) throw std::invalid_argument(message);
+void RequireSemaphoreInit(const NpSemaphoreObject* self) {
+    if (self->state == 0) sceNpPanic();
 }
 
 void ReleaseSemaphore(NpSemaphoreObject* self) {
@@ -377,20 +416,82 @@ void* const NpMemoryStreamWriterVtable[] = {
 };
 constexpr int NP_ERROR_STREAM_SHORT = static_cast<int>(0x80559E10);
 constexpr std::size_t NP_STREAM_CHUNK = 0x100;
+constexpr int NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80558009);
+
+bool CopyIn(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return copied;
+}
+
+bool Writable(void* destination, std::size_t size) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(destination, size);
+    errno = savedErrno;
+    return writable;
+}
+
+bool Readable(const void* source, std::size_t size) {
+    if (size == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(source);
+    if (size - 1 > UINTPTR_MAX - start) return false;
+    const auto last = start + size - 1;
+    for (auto address = start;; address = (address | 0xFFF) + 1) {
+        std::uint8_t probe = 0;
+        if (!CopyIn(&probe, reinterpret_cast<const void*>(address), 1)) return false;
+        if ((address | 0xFFF) >= last) return true;
+    }
+}
+
+bool CopyGuestToGuest(void* destination, const void* source, std::size_t size) {
+    if (!Readable(source, size) || !Writable(destination, size)) return false;
+    std::array<std::uint8_t, 4096> chunk;
+    for (std::size_t offset = 0; offset < size; offset += chunk.size()) {
+        const std::size_t count = std::min(chunk.size(), size - offset);
+        if (!CopyIn(chunk.data(), static_cast<const std::uint8_t*>(source) + offset, count) ||
+            !CopyOut(static_cast<std::uint8_t*>(destination) + offset, chunk.data(), count)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VirtualFunction(const void* self, void*& function) {
+    constexpr std::uintptr_t entryOffset = 2 * sizeof(void*);
+    std::uintptr_t vtable = 0;
+    if (!CopyIn(&vtable, self, sizeof(vtable)) || vtable > UINTPTR_MAX - entryOffset) return false;
+    const auto* entry = reinterpret_cast<const void*>(vtable + entryOffset);
+    return Readable(entry, sizeof(function)) && CopyIn(&function, entry, sizeof(function));
+}
 
 int StreamRead(NpStreamReader* self, void* handle, void* out, std::size_t size, std::size_t* read) {
     using Read = int(APS5_VABI*)(NpStreamReader*, void*, void*, std::size_t, std::size_t*);
-    return reinterpret_cast<Read>(const_cast<void*>(self->vtable[2]))(self, handle, out, size, read);
+    void* function = nullptr;
+    if (!VirtualFunction(self, function)) return NP_ERROR_INVALID_ARGUMENT;
+    return reinterpret_cast<Read>(function)(self, handle, out, size, read);
 }
 
 int StreamWrite(NpStreamWriter* self, void* handle, const void* data, std::size_t size, std::size_t* written) {
     using Write = int(APS5_VABI*)(NpStreamWriter*, void*, const void*, std::size_t, std::size_t*);
-    return reinterpret_cast<Write>(const_cast<void*>(self->vtable[2]))(self, handle, data, size, written);
+    void* function = nullptr;
+    if (!VirtualFunction(self, function)) return NP_ERROR_INVALID_ARGUMENT;
+    return reinterpret_cast<Write>(function)(self, handle, data, size, written);
 }
 
 int StreamNotify(NpStreamCtx* ctx, const void* data, std::size_t size) {
     using Notify = int(APS5_VABI*)(NpStreamCtx*, const void*, std::size_t);
-    return ctx == nullptr ? 0 : reinterpret_cast<Notify>(const_cast<void*>(ctx->vtable[2]))(ctx, data, size);
+    if (ctx == nullptr) return 0;
+    void* function = nullptr;
+    if (!VirtualFunction(ctx, function)) return NP_ERROR_INVALID_ARGUMENT;
+    return reinterpret_cast<Notify>(function)(ctx, data, size);
 }
 
 int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std::size_t size, std::size_t* read) {
@@ -508,19 +609,41 @@ void RequireEventFlagInit(const NpEventFlagObject* self, const char* message) {
     if (self->state == 0) throw std::invalid_argument(message);
 }
 
+NpAllocator GuestAllocator(const void* allocator, const char* function) {
+    NpAllocator callbacks {};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&callbacks, allocator, sizeof(callbacks));
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return callbacks;
+}
+
 void* AllocateObject(std::size_t size, NpAllocator* allocator) {
-    auto* header = static_cast<std::uint8_t*>(allocator->allocate(size + NP_OBJECT_HEADER_SIZE, allocator->context));
+    constexpr const char* Function = "sce::np::Object::operator new";
+    const NpAllocator callbacks = GuestAllocator(allocator, Function);
+    auto* header = static_cast<std::uint8_t*>(callbacks.allocate(size + NP_OBJECT_HEADER_SIZE, callbacks.context));
     if (header == nullptr) return nullptr;
-    std::memcpy(header, &allocator, sizeof(allocator));
+    const int savedErrno = errno;
+    const bool stored = GuestCopyOut_nid_no_patch(header, &allocator, sizeof(allocator));
+    errno = savedErrno;
+    if (!stored) {
+        callbacks.release(header, callbacks.context);
+        NotImplementedAt_nid_no_patch(Function, __FILE__, __LINE__);
+    }
     return header + NP_OBJECT_HEADER_SIZE;
 }
 
 void ReleaseObject(void* object) {
+    constexpr const char* Function = "sce::np::Object::operator delete";
     if (object == nullptr) return;
     auto* header = static_cast<std::uint8_t*>(object) - NP_OBJECT_HEADER_SIZE;
     NpAllocator* allocator = nullptr;
-    std::memcpy(&allocator, header, sizeof(allocator));
-    allocator->release(header, allocator->context);
+    const int savedErrno = errno;
+    const bool loaded = GuestCopyIn_nid_no_patch(&allocator, header, sizeof(allocator));
+    errno = savedErrno;
+    if (!loaded) NotImplementedAt_nid_no_patch(Function, __FILE__, __LINE__);
+    const NpAllocator callbacks = GuestAllocator(allocator, Function);
+    callbacks.release(header, callbacks.context);
 }
 
 constexpr int NP_ERROR_NOT_INITIALIZED = static_cast<int>(0x80558001);
@@ -543,7 +666,6 @@ NpMemoryHeap g_ipcClientHeap {};
 constexpr int KERNEL_ERROR_EBUSY = static_cast<int>(0x80020010);
 constexpr int KERNEL_ERROR_ETIMEDOUT = static_cast<int>(0x8002003C);
 constexpr int KERNEL_ERROR_ECANCELED = static_cast<int>(0x80020055);
-constexpr int NP_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80558009);
 constexpr int NP_ERROR_TIMEOUT = static_cast<int>(0x8055800B);
 constexpr int NP_ERROR_EVENT_FLAG_BUSY = static_cast<int>(0x8055800C);
 constexpr int NP_ERROR_CANCELED = static_cast<int>(0x80558010);
@@ -740,9 +862,7 @@ int APS5_VABI sceNpCreateThread(Pthread* thread, PthreadEntry entry, void* arg, 
 int APS5_VABI sceNpThreadGetId(Pthread* thread) {
     if (thread == nullptr) return NP_ERROR_INVALID_ARGUMENT;
     const Pthread self = scePthreadSelf();
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(thread, &self, sizeof(self));
-    errno = savedErrno;
     if (!copied) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -756,7 +876,24 @@ int APS5_VABI sceNpGetProcessId(void) {
 }
 
 int APS5_VABI sceNpDbgDumpText(const char* text, int length) {
-    return std::printf("%.*s", length, text);
+    if (text == nullptr) return 0;
+    const std::size_t maximum = length < 0 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(length);
+    char chunk[4096];
+    std::size_t printed = 0;
+    while (printed < maximum) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + printed;
+        const std::size_t count = std::min(sizeof(chunk) - address % sizeof(chunk), maximum - printed);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, text + printed, count);
+        errno = savedErrno;
+        if (!copied) break;
+        const void* end = std::memchr(chunk, 0, count);
+        const std::size_t used = end != nullptr ? static_cast<std::size_t>(static_cast<const char*>(end) - chunk) : count;
+        if (std::fwrite(chunk, 1, used, stdout) != used) return -1;
+        printed += used;
+        if (end != nullptr) break;
+    }
+    return static_cast<int>(printed);
 }
 
 int APS5_VABI sceNpIpc2ClientInit(void) {
@@ -803,7 +940,8 @@ void APS5_VABI sceNpHeapDestroy(NpHeap* heap) {
 }
 
 void APS5_VABI sceNpHeapGetAllocator(NpHeap* heap, NpAllocator* allocator) {
-    *allocator = {HeapAllocate, HeapReallocate, HeapRelease, heap};
+    const NpAllocator value{HeapAllocate, HeapReallocate, HeapRelease, heap};
+    GuestCopyOut_nid_no_patch(allocator, &value, sizeof(value));
 }
 
 int APS5_VABI sceNpHeapGetStat(const NpHeap* heap, NpHeapStat* stat) {
@@ -845,19 +983,27 @@ void APS5_VABI sceNpMemoryHeapDestroy(NpMemoryHeap* heap) {
 }
 
 void APS5_VABI sceNpMemoryHeapGetAllocator(NpMemoryHeap* heap, NpAllocator* allocator) {
-    *allocator = MemoryHeapAllocator(heap);
+    const NpAllocator value = MemoryHeapAllocator(heap);
+    GuestCopyOut_nid_no_patch(allocator, &value, sizeof(value));
 }
 
 void APS5_VABI sceNpMemoryHeapGetAllocatorEx(NpMemoryHeap* heap, int outOfMemoryError, NpAllocatorEx* allocator) {
-    *allocator = {MemoryHeapAllocator(heap), outOfMemoryError};
+    NpAllocatorEx value{};
+    value.allocator = MemoryHeapAllocator(heap);
+    value.outOfMemoryError = outOfMemoryError;
+    GuestCopyOut_nid_no_patch(allocator, &value, sizeof(value));
 }
 
 void APS5_VABI sceNpGlobalHeapGetAllocator(NpAllocator* allocator) {
-    *allocator = MemoryHeapAllocator(&g_globalHeap);
+    const NpAllocator value = MemoryHeapAllocator(&g_globalHeap);
+    GuestCopyOut_nid_no_patch(allocator, &value, sizeof(value));
 }
 
 void APS5_VABI sceNpGlobalHeapGetAllocatorEx(NpAllocatorEx* allocator) {
-    *allocator = {MemoryHeapAllocator(&g_globalHeap), NP_ERROR_OUT_OF_MEMORY};
+    NpAllocatorEx value{};
+    value.allocator = MemoryHeapAllocator(&g_globalHeap);
+    value.outOfMemoryError = NP_ERROR_OUT_OF_MEMORY;
+    GuestCopyOut_nid_no_patch(allocator, &value, sizeof(value));
 }
 
 NpAllocator* APS5_VABI sceNpGlobalHeapGetAllocatorPtr(void) {
@@ -875,15 +1021,18 @@ NpAllocator* APS5_VABI _sceNpAllocatorExConvertAllocator(NpAllocatorEx* allocato
 }
 
 void* APS5_VABI _sceNpAllocatorExMalloc(NpAllocatorEx* allocator, std::size_t size) {
-    return allocator->allocator.allocate(size, allocator->allocator.context);
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
+    return callbacks.allocate(size, callbacks.context);
 }
 
 void* APS5_VABI _sceNpAllocatorExRealloc(NpAllocatorEx* allocator, void* pointer, std::size_t size) {
-    return allocator->allocator.reallocate(pointer, size, allocator->allocator.context);
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
+    return callbacks.reallocate(pointer, size, callbacks.context);
 }
 
 void APS5_VABI _sceNpAllocatorExFree(NpAllocatorEx* allocator, void* pointer) {
-    allocator->allocator.release(pointer, allocator->allocator.context);
+    const NpAllocator callbacks = GuestAllocator(allocator, __func__);
+    callbacks.release(pointer, callbacks.context);
 }
 
 char* APS5_VABI _sceNpAllocatorExStrdup(NpAllocatorEx* allocator, const char* text) {
@@ -896,6 +1045,88 @@ char* APS5_VABI _sceNpAllocatorExStrndup(NpAllocatorEx* allocator, const char* t
     std::size_t length = 0;
     if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
     return DuplicateGuestText(allocator, text, length);
+}
+
+void* APS5_VABI _sceNpHeapMalloc(NpHeap* heap, std::size_t size) {
+    return heap->mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(heap->mspace, size) : nullptr;
+}
+
+void* APS5_VABI _sceNpHeapRealloc(NpHeap* heap, void* pointer, std::size_t size) {
+    return heap->mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(heap->mspace, pointer, size) : nullptr;
+}
+
+void APS5_VABI _sceNpHeapFree(NpHeap* heap, void* pointer) {
+    if (pointer != nullptr && heap->mspace != nullptr) sceLibcMspaceFree_nid_postfix(heap->mspace, pointer);
+}
+
+void* APS5_VABI _sceNpHeapMalloc_nid_postfix(NpHeap* heap, std::size_t size) {
+    return _sceNpHeapMalloc(heap, size);
+}
+
+void* APS5_VABI _sceNpHeapRealloc_nid_postfix(NpHeap* heap, void* pointer, std::size_t size) {
+    return _sceNpHeapRealloc(heap, pointer, size);
+}
+
+void APS5_VABI _sceNpHeapFree_nid_postfix(NpHeap* heap, void* pointer) {
+    _sceNpHeapFree(heap, pointer);
+}
+
+char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
+    if (heap->mspace == nullptr) return nullptr;
+    const std::size_t size = std::strlen(text) + 1;
+    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(heap->mspace, size));
+    if (copy != nullptr) std::memcpy(copy, text, size);
+    return copy;
+}
+
+char* APS5_VABI _sceNpHeapStrndup(NpHeap* heap, const char* text, std::size_t maxLength) {
+    if (heap->mspace == nullptr) return nullptr;
+    const std::size_t length = strnlen(text, maxLength);
+    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(heap->mspace, length + 1));
+    if (copy == nullptr) return nullptr;
+    std::memcpy(copy, text, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+void* APS5_VABI _sceNpAllocatorMalloc(NpAllocator* allocator, std::size_t size) {
+    return allocator->allocate(size, allocator->context);
+}
+
+void* APS5_VABI _sceNpAllocatorRealloc(NpAllocator* allocator, void* pointer, std::size_t size) {
+    return allocator->reallocate(pointer, size, allocator->context);
+}
+
+void APS5_VABI _sceNpAllocatorFree(NpAllocator* allocator, void* pointer) {
+    allocator->release(pointer, allocator->context);
+}
+
+char* APS5_VABI _sceNpAllocatorStrdup(NpAllocator* allocator, const char* text) {
+    const std::size_t size = std::strlen(text) + 1;
+    auto* copy = static_cast<char*>(allocator->allocate(size, allocator->context));
+    if (copy != nullptr) std::memcpy(copy, text, size);
+    return copy;
+}
+
+char* APS5_VABI _sceNpAllocatorStrndup(NpAllocator* allocator, const char* text, std::size_t maxLength) {
+    const std::size_t length = strnlen(text, maxLength);
+    auto* copy = static_cast<char*>(allocator->allocate(length + 1, allocator->context));
+    if (copy == nullptr) return nullptr;
+    std::memcpy(copy, text, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+void* APS5_VABI _sceNpMalloc(std::size_t size) {
+    return _sceNpHeapMalloc(&g_globalHeap.heap, size);
+}
+
+void* APS5_VABI _sceNpRealloc(void* pointer, std::size_t size) {
+    return _sceNpHeapRealloc(&g_globalHeap.heap, pointer, size);
+}
+
+void APS5_VABI _sceNpFree(void* pointer) {
+    _sceNpHeapFree(&g_globalHeap.heap, pointer);
 }
 
 void* APS5_VABI _ZN3sce2np6ObjectnwEmR14SceNpAllocator(std::size_t size, NpAllocator* allocator) {
@@ -941,7 +1172,15 @@ void APS5_VABI _ZN3sce2np6ObjectdaEPv(void* object) {
 int APS5_VABI sceNpAllocateKernelMemoryNoAlignment(std::uint64_t size, const char* name, void** address, NpKernelMemory* memory) {
     if (memory == nullptr) return NP_ERROR_NULL_OBJECT;
     const int result = MapKernelMemory(memory, size, name);
-    if (result >= 0 && address != nullptr) *address = memory->address;
+    if (result >= 0 && address != nullptr) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(address, &memory->address, sizeof(memory->address));
+        errno = savedErrno;
+        if (!copied) {
+            sceNpFreeKernelMemory(memory);
+            return NP_ERROR_INVALID_ARGUMENT;
+        }
+    }
     return result;
 }
 
@@ -958,17 +1197,13 @@ int APS5_VABI sceNpFreeKernelMemory(NpKernelMemory* memory) {
 void APS5_VABI sceNpGetSdkVersionUInt(std::uint32_t* version) {
     const std::uint32_t value = SystemVersion();
     if (version == nullptr) return;
-    const int savedErrno = errno;
     GuestCopyOut_nid_no_patch(version, &value, sizeof(value));
-    errno = savedErrno;
 }
 
 int APS5_VABI sceNpRtcConvertToPosixTime(const RtcTick* tick, std::int64_t* seconds) {
     if (tick == nullptr || seconds == nullptr) return NP_ERROR_INVALID_ARGUMENT;
     RtcTick localTick{};
-    const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&localTick, tick, sizeof(localTick));
-    errno = savedErrno;
     if (!copied || localTick.tick == 0) return NP_ERROR_INVALID_ARGUMENT;
     RtcDateTime time {};
     const int result = sceRtcSetTick(&time, &localTick);
@@ -989,7 +1224,11 @@ int APS5_VABI _ZN3sce2np4Time20GetDebugNetworkClockEPS1_(NpTime* time) {
 }
 
 int APS5_VABI _ZN3sce2np4Time11SetDateTimeERKNS0_8DateTimeE(NpTime* self, const RtcDateTime* dateTime) {
-    const RtcDateTime copy = *dateTime;
+    RtcDateTime copy {};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&copy, dateTime, sizeof(copy));
+    errno = savedErrno;
+    if (!copied) return NP_ERROR_INVALID_ARGUMENT;
     const int result = sceRtcGetTick(&copy, self);
     return result < 0 ? result : 0;
 }
@@ -998,9 +1237,7 @@ int APS5_VABI _ZN3sce2np4Time11GetDateTimeEPNS0_8DateTimeE(const NpTime* self, R
     RtcDateTime converted {};
     const int result = sceRtcSetTick(&converted, self);
     if (result < 0) return result;
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(dateTime, &converted, sizeof(converted));
-    errno = savedErrno;
     if (!copied) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -1071,93 +1308,94 @@ int APS5_VABI _ZNK3sce2np4Time13FormatRFC3339EPcmi(const NpTime* self, char* tex
 }
 
 NpTime* APS5_VABI _ZN3sce2np4TimeplERKS1_(NpTime* self, const NpTime* other) {
-    RequireTimeAdd(sceRtcTickAddTicks(self, self, static_cast<std::int64_t>(other->tick)), "sce::np::Time::operator+");
+    RequireTimeAdd(sceRtcTickAddTicks(self, self, static_cast<std::int64_t>(LoadTick(other, __func__))), "sce::np::Time::operator+");
     return self;
 }
 
 NpTime* APS5_VABI _ZN3sce2np4TimeplERK10SceRtcTick(NpTime* self, const RtcTick* tick) {
-    RequireTimeAdd(sceRtcTickAddTicks(self, self, static_cast<std::int64_t>(tick->tick)), "sce::np::Time::operator+");
+    RequireTimeAdd(sceRtcTickAddTicks(self, self, static_cast<std::int64_t>(LoadTick(tick, __func__))), "sce::np::Time::operator+");
     return self;
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_4TimeES3_(const NpTime* lhs, const NpTime* rhs) {
-    return lhs->tick == rhs->tick;
+    return LoadTick(lhs, __func__) == LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npeqERK10SceRtcTickRKNS0_4TimeE(const RtcTick* lhs, const NpTime* rhs) {
-    return lhs->tick == rhs->tick;
+    return LoadTick(lhs, __func__) == LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_4TimeERK10SceRtcTick(const NpTime* lhs, const RtcTick* rhs) {
-    return lhs->tick == rhs->tick;
+    return LoadTick(lhs, __func__) == LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_4TimeES3_(const NpTime* lhs, const NpTime* rhs) {
-    return lhs->tick != rhs->tick;
+    return LoadTick(lhs, __func__) != LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npneERK10SceRtcTickRKNS0_4TimeE(const RtcTick* lhs, const NpTime* rhs) {
-    return lhs->tick != rhs->tick;
+    return LoadTick(lhs, __func__) != LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_4TimeERK10SceRtcTick(const NpTime* lhs, const RtcTick* rhs) {
-    return lhs->tick != rhs->tick;
+    return LoadTick(lhs, __func__) != LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npleERKNS0_4TimeES3_(const NpTime* lhs, const NpTime* rhs) {
-    return lhs->tick <= rhs->tick;
+    return LoadTick(lhs, __func__) <= LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npleERK10SceRtcTickRKNS0_4TimeE(const RtcTick* lhs, const NpTime* rhs) {
-    return lhs->tick <= rhs->tick;
+    return LoadTick(lhs, __func__) <= LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npleERKNS0_4TimeERK10SceRtcTick(const NpTime* lhs, const RtcTick* rhs) {
-    return lhs->tick <= rhs->tick;
+    return LoadTick(lhs, __func__) <= LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npgeERKNS0_4TimeES3_(const NpTime* lhs, const NpTime* rhs) {
-    return lhs->tick >= rhs->tick;
+    return LoadTick(lhs, __func__) >= LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npgeERK10SceRtcTickRKNS0_4TimeE(const RtcTick* lhs, const NpTime* rhs) {
-    return lhs->tick >= rhs->tick;
+    return LoadTick(lhs, __func__) >= LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npgeERKNS0_4TimeERK10SceRtcTick(const NpTime* lhs, const RtcTick* rhs) {
-    return lhs->tick >= rhs->tick;
+    return LoadTick(lhs, __func__) >= LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npltERKNS0_4TimeES3_(const NpTime* lhs, const NpTime* rhs) {
-    return lhs->tick < rhs->tick;
+    return LoadTick(lhs, __func__) < LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npltERK10SceRtcTickRKNS0_4TimeE(const RtcTick* lhs, const NpTime* rhs) {
-    return lhs->tick < rhs->tick;
+    return LoadTick(lhs, __func__) < LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npltERKNS0_4TimeERK10SceRtcTick(const NpTime* lhs, const RtcTick* rhs) {
-    return lhs->tick < rhs->tick;
+    return LoadTick(lhs, __func__) < LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npgtERKNS0_4TimeES3_(const NpTime* lhs, const NpTime* rhs) {
-    return lhs->tick > rhs->tick;
+    return LoadTick(lhs, __func__) > LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npgtERK10SceRtcTickRKNS0_4TimeE(const RtcTick* lhs, const NpTime* rhs) {
-    return lhs->tick > rhs->tick;
+    return LoadTick(lhs, __func__) > LoadTick(rhs, __func__);
 }
 
 bool APS5_VABI _ZN3sce2npgtERKNS0_4TimeERK10SceRtcTick(const NpTime* lhs, const RtcTick* rhs) {
-    return lhs->tick > rhs->tick;
+    return LoadTick(lhs, __func__) > LoadTick(rhs, __func__);
 }
 
 int APS5_VABI sceNpRtcFormatRFC3339(char* text, std::size_t size, const RtcTick* utc, int timeZoneMinutes) {
     if (size < NP_RFC3339_BUFFER_MIN) return NP_ERROR_BUFFER_TOO_SMALL;
     const int result = sceRtcFormatRFC3339(text, utc, timeZoneMinutes);
     if (result < 0) return result;
-    text[size - 1] = 0;
-    return 0;
+    const char terminator = 0;
+    const bool written = GuestCopyOut_nid_no_patch(text + size - 1, &terminator, sizeof(terminator));
+    return written ? 0 : RTC_ERROR_INVALID_POINTER;
 }
 
 int APS5_VABI sceNpUserGetUserIdList(int* users, std::size_t capacity, int* count) {
@@ -1170,10 +1408,8 @@ int APS5_VABI sceNpUserGetUserIdList(int* users, std::size_t capacity, int* coun
     int found = 0;
     for (const int user : registered.user_id)
         if (user != USER_ID_INVALID) ids[found++] = user;
-    const int savedErrno = errno;
     const bool copied = (found == 0 || GuestCopyOut_nid_no_patch(users, ids.data(), found * sizeof(int))) &&
         GuestCopyOut_nid_no_patch(count, &found, sizeof(found));
-    errno = savedErrno;
     if (!copied) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -1268,7 +1504,8 @@ void APS5_VABI sceNpCalloutTermCtx(NpCalloutContext* context) {
 int APS5_VABI sceNpCalloutStartOnCtx64(NpCalloutContext* context, NpCallout* callout, std::uint64_t usec,
     void (APS5_VABI *handler)(void* arg), void* arg) {
     if (context->initialized == 0) return NP_ERROR_NOT_INITIALIZED;
-    const std::uint64_t deadline = ClockUsec() + usec;
+    const std::uint64_t now = ClockUsec();
+    const std::uint64_t deadline = usec > UINT64_MAX - now ? UINT64_MAX : now + usec;
     sceNpMutexLock(&context->mutex);
 
     for (NpCallout* entry = context->pending; entry != nullptr; entry = entry->next) {
@@ -1299,6 +1536,12 @@ int APS5_VABI sceNpCalloutStartOnCtx(NpCalloutContext* context, NpCallout* callo
 
 int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callout, int* wasPending) {
     if (context->initialized == 0) return NP_ERROR_NOT_INITIALIZED;
+    if (wasPending != nullptr) {
+        const int savedErrno = errno;
+        const bool writable = GuestWritable_nid_no_patch(wasPending, sizeof(*wasPending));
+        errno = savedErrno;
+        if (!writable) return NP_ERROR_INVALID_ARGUMENT;
+    }
     sceNpMutexLock(&context->mutex);
 
     int removed = 0;
@@ -1308,8 +1551,13 @@ int APS5_VABI sceNpCalloutStopOnCtx(NpCalloutContext* context, NpCallout* callou
         removed = 1;
         break;
     }
-    if (wasPending != nullptr) *wasPending = removed;
     sceNpMutexUnlock(&context->mutex);
+    if (wasPending != nullptr) {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(wasPending, &removed, sizeof(removed));
+        errno = savedErrno;
+        if (!copied) return NP_ERROR_INVALID_ARGUMENT;
+    }
 
     return 0;
 }
@@ -1325,10 +1573,14 @@ int APS5_VABI sceNpUtilCmpAccountId(std::uint64_t left, std::uint64_t right) {
 
 int APS5_VABI sceNpCmpNpId(const void* npId1, const void* npId2) {
     if (!npId1 || !npId2) return NP_ERROR_NULL_ARGUMENT;
-    const auto* left = static_cast<const std::uint8_t*>(npId1);
-    const auto* right = static_cast<const std::uint8_t*>(npId2);
+    NpIdFull leftId {};
+    NpIdFull rightId {};
+    const bool copied = GuestCopyIn_nid_no_patch(&leftId, npId1, sizeof(leftId)) && GuestCopyIn_nid_no_patch(&rightId, npId2, sizeof(rightId));
+    if (!copied) return NP_ERROR_NULL_ARGUMENT;
+    const auto* left = reinterpret_cast<const std::uint8_t*>(&leftId);
+    const auto* right = reinterpret_cast<const std::uint8_t*>(&rightId);
     if (left[NP_ID_TERMINATOR_FLAG_OFFSET] != 1 || right[NP_ID_TERMINATOR_FLAG_OFFSET] != 1) return NP_ERROR_INVALID_NP_ID;
-    if (std::strncmp(static_cast<const char*>(npId1), static_cast<const char*>(npId2), NP_ONLINE_ID_MAX) != 0) return NP_ERROR_ONLINE_ID_MISMATCH;
+    if (std::strncmp(leftId.handle.data, rightId.handle.data, NP_ONLINE_ID_MAX) != 0) return NP_ERROR_ONLINE_ID_MISMATCH;
     if (NpIdWord(left, NP_ID_OPT_OFFSET) != NpIdWord(right, NP_ID_OPT_OFFSET)) return NP_ERROR_ONLINE_ID_MISMATCH;
     if (NpIdWord(left, NP_ID_PLATFORM_OFFSET) == NpIdWord(right, NP_ID_PLATFORM_OFFSET)) return 0;
     if (left[NP_ID_PLATFORM_OFFSET] == 0 || right[NP_ID_PLATFORM_OFFSET] == 0) return 0;
@@ -1344,9 +1596,7 @@ int APS5_VABI sceNpUtilGetNpLanguageCode(int language, char* code) {
     if (codes == nullptr || code == nullptr) return NP_ERROR_INVALID_ARGUMENT_UTIL;
     char localCode[NP_LANGUAGE_CODE_SIZE]{};
     CopyText(localCode, codes->code, NP_LANGUAGE_CODE_SIZE);
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(code, localCode, NP_LANGUAGE_CODE_SIZE);
-    errno = savedErrno;
     if (!copied) return NP_ERROR_INVALID_ARGUMENT_UTIL;
     return 0;
 }
@@ -1356,9 +1606,7 @@ int APS5_VABI sceNpUtilGetNpLanguageCode2(int language, char* tag) {
     if (codes == nullptr || tag == nullptr) return NP_ERROR_INVALID_ARGUMENT_UTIL;
     char localTag[NP_LANGUAGE_CODE2_SIZE]{};
     CopyText(localTag, codes->tag, NP_LANGUAGE_CODE2_SIZE);
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(tag, localTag, NP_LANGUAGE_CODE2_SIZE);
-    errno = savedErrno;
     if (!copied) return NP_ERROR_INVALID_ARGUMENT_UTIL;
     return 0;
 }
@@ -1404,9 +1652,14 @@ void APS5_VABI sceNpDbgDumpBinary(const void* data, std::size_t size) {
     const auto* bytes = static_cast<const std::uint8_t*>(data);
     for (std::size_t line = 0; line < size; line += NP_DUMP_LINE_BYTES) {
         const std::size_t count = std::min(NP_DUMP_LINE_BYTES, size - line);
+        std::uint8_t copied[NP_DUMP_LINE_BYTES];
+        const int savedErrno = errno;
+        const bool readable = GuestCopyIn_nid_no_patch(copied, bytes + line, count);
+        errno = savedErrno;
+        if (!readable) break;
         for (std::size_t i = 0; i < NP_DUMP_LINE_BYTES; ++i) {
             if (i < count) {
-                std::printf("%02x", bytes[line + i]);
+                std::printf("%02x", copied[i]);
             } else {
                 std::printf("  ");
             }
@@ -1414,7 +1667,7 @@ void APS5_VABI sceNpDbgDumpBinary(const void* data, std::size_t size) {
         }
         std::putchar(' ');
         for (std::size_t i = 0; i < count; ++i) {
-            const std::uint8_t c = bytes[line + i];
+            const std::uint8_t c = copied[i];
             std::putchar(c >= 0x20 && c <= 0x7E ? c : '.');
         }
         std::putchar('\n');
@@ -1471,13 +1724,13 @@ void APS5_VABI _ZN3sce2np9Semaphore7DestroyEv(NpSemaphoreObject* self) {
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore4WaitEj(NpSemaphoreObject* self, std::uint32_t usec) {
-    RequireSemaphoreInit(self, "sce::np::Semaphore::Wait: the semaphore is not initialized");
+    RequireSemaphoreInit(self);
     KernelUseconds timeout = usec;
     return NpResult(sceNpWaitSema(self->sema, usec != 0 ? &timeout : nullptr));
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore6SignalEv(NpSemaphoreObject* self) {
-    RequireSemaphoreInit(self, "sce::np::Semaphore::Signal: the semaphore is not initialized");
+    RequireSemaphoreInit(self);
     return NpResult(sceNpSignalSema(self->sema));
 }
 void APS5_VABI _ZN3sce2np5MutexC1Ev(NpMutexObject* self) {
@@ -1612,10 +1865,8 @@ int APS5_VABI _ZN3sce2np4Cond8SignalToEP7pthread(NpCondObject* self, Pthread thr
     return std::min(sceNpCondSignalTo(&self->cond, thread), 0);
 }
 void APS5_VABI _ZN3sce2np18MemoryStreamReaderC1EPKvm(NpMemoryStreamReader* self, const void* data, std::size_t size) {
-    self->vtable = &NpMemoryStreamReaderVtable[2];
-    self->data = data;
-    self->size = size;
-    self->position = 0;
+    const NpMemoryStreamReader reader {&NpMemoryStreamReaderVtable[2], data, size, 0};
+    if (!CopyOut(self, &reader, sizeof(reader))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN3sce2np18MemoryStreamReaderC2EPKvm(NpMemoryStreamReader* self, const void* data, std::size_t size) {
@@ -1631,21 +1882,22 @@ void APS5_VABI _ZN3sce2np18MemoryStreamReaderD0Ev(NpMemoryStreamReader* self) {
 }
 
 int APS5_VABI _ZN3sce2np18MemoryStreamReader4ReadEPNS0_6HandleEPvmPm(NpMemoryStreamReader* self, void*, void* out, std::size_t size, std::size_t* read) {
+    NpMemoryStreamReader reader {};
+    if (!CopyIn(&reader, self, sizeof(reader)) || !Writable(read, sizeof(*read))) return NP_ERROR_INVALID_ARGUMENT;
     std::size_t count = 0;
-    if (self->position < self->size) {
-        count = std::min(size, self->size - self->position);
-        std::memcpy(out, static_cast<const std::uint8_t*>(self->data) + self->position, count);
-        self->position += count;
+    if (reader.position < reader.size) {
+        count = std::min(size, reader.size - reader.position);
+        if (!Writable(self, sizeof(*self)) || !CopyGuestToGuest(out, static_cast<const std::uint8_t*>(reader.data) + reader.position, count)) return NP_ERROR_INVALID_ARGUMENT;
+        reader.position += count;
+        if (!CopyOut(self, &reader, sizeof(reader))) return NP_ERROR_INVALID_ARGUMENT;
     }
-    *read = count;
+    if (!CopyOut(read, &count, sizeof(count))) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
 void APS5_VABI _ZN3sce2np18MemoryStreamWriterC1EPvm(NpMemoryStreamWriter* self, void* data, std::size_t size) {
-    self->vtable = &NpMemoryStreamWriterVtable[2];
-    self->data = data;
-    self->size = size;
-    self->position = 0;
+    const NpMemoryStreamWriter writer {&NpMemoryStreamWriterVtable[2], data, size, 0};
+    if (!CopyOut(self, &writer, sizeof(writer))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN3sce2np18MemoryStreamWriterC2EPvm(NpMemoryStreamWriter* self, void* data, std::size_t size) {
@@ -1661,19 +1913,24 @@ void APS5_VABI _ZN3sce2np18MemoryStreamWriterD0Ev(NpMemoryStreamWriter* self) {
 }
 
 int APS5_VABI _ZN3sce2np18MemoryStreamWriter5WriteEPNS0_6HandleEPKvmPm(NpMemoryStreamWriter* self, void*, const void* data, std::size_t size, std::size_t* written) {
-    if (self->data != nullptr) {
-        const std::size_t room = self->size == 0 ? 0 : self->size - self->position;
-        if (room < size) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
-        std::memcpy(static_cast<std::uint8_t*>(self->data) + self->position, data, size);
+    NpMemoryStreamWriter writer {};
+    if (!CopyIn(&writer, self, sizeof(writer)) || !Writable(self, sizeof(*self)) || (written != nullptr && !Writable(written, sizeof(*written)))) {
+        return NP_ERROR_INVALID_ARGUMENT;
     }
-    self->position += size;
-    if (written != nullptr) *written = size;
+    if (writer.data != nullptr) {
+        const std::size_t room = writer.size == 0 ? 0 : writer.size - writer.position;
+        if (room < size) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
+        if (!CopyGuestToGuest(static_cast<std::uint8_t*>(writer.data) + writer.position, data, size)) return NP_ERROR_INVALID_ARGUMENT;
+    }
+    writer.position += size;
+    if (!CopyOut(self, &writer, sizeof(writer))) return NP_ERROR_INVALID_ARGUMENT;
+    if (written != nullptr && !CopyOut(written, &size, sizeof(size))) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
 void APS5_VABI _ZN3sce2np9NpTitleIdC1Ev(NpTitleIdObject* self) {
-    self->vtable = &NpTitleIdVtable[2];
-    self->titleId = {};
+    const NpTitleIdObject object{&NpTitleIdVtable[2], {}};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np9NpTitleIdC2Ev(NpTitleIdObject* self) {
@@ -1681,8 +1938,8 @@ void APS5_VABI _ZN3sce2np9NpTitleIdC2Ev(NpTitleIdObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np9NpTitleIdC1ERKS1_(NpTitleIdObject* self, const NpTitleIdObject* other) {
-    self->vtable = &NpTitleIdVtable[2];
-    self->titleId = other->titleId;
+    const NpTitleIdObject object{&NpTitleIdVtable[2], LoadTitleId(&other->titleId, __func__)};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np9NpTitleIdC2ERKS1_(NpTitleIdObject* self, const NpTitleIdObject* other) {
@@ -1690,8 +1947,8 @@ void APS5_VABI _ZN3sce2np9NpTitleIdC2ERKS1_(NpTitleIdObject* self, const NpTitle
 }
 
 void APS5_VABI _ZN3sce2np9NpTitleIdC1ERK12SceNpTitleId(NpTitleIdObject* self, const NpTitleId* titleId) {
-    self->vtable = &NpTitleIdVtable[2];
-    self->titleId = *titleId;
+    const NpTitleIdObject object{&NpTitleIdVtable[2], LoadTitleId(titleId, __func__)};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np9NpTitleIdC2ERK12SceNpTitleId(NpTitleIdObject* self, const NpTitleId* titleId) {
@@ -1707,28 +1964,37 @@ void APS5_VABI _ZN3sce2np9NpTitleIdD0Ev(NpTitleIdObject* self) {
 }
 
 NpTitleIdObject* APS5_VABI _ZN3sce2np9NpTitleIdaSERKS1_(NpTitleIdObject* self, const NpTitleIdObject* other) {
-    self->titleId = other->titleId;
+    const auto titleId = LoadTitleId(&other->titleId, __func__);
+    StoreObjectBytes(&self->titleId, &titleId, sizeof(titleId), __func__);
     return self;
 }
 
 void APS5_VABI _ZN3sce2np9NpTitleId5ClearEv(NpTitleIdObject* self) {
-    self->titleId = {};
+    const NpTitleId titleId{};
+    StoreObjectBytes(&self->titleId, &titleId, sizeof(titleId), __func__);
 }
 
 bool APS5_VABI _ZNK3sce2np9NpTitleId7IsEmptyEv(const NpTitleIdObject* self) {
-    return self->titleId.data[0] == '\0';
+    return LoadTitleId(&self->titleId, __func__).data[0] == '\0';
 }
 
 bool APS5_VABI _ZNK3sce2np9NpTitleId6EqualsEPKc(const NpTitleIdObject* self, const char* titleId) {
-    return SameTitleId(self->titleId.data, titleId);
+    const auto own = LoadTitleId(&self->titleId, __func__);
+    char text[NP_TITLE_ID_LENGTH + 1] = {};
+    std::size_t length = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestTextLength(titleId, NP_TITLE_ID_LENGTH, length) && GuestCopyIn_nid_no_patch(text, titleId, length);
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return SameTitleId(own.data, text);
 }
 
 bool APS5_VABI _ZNK3sce2np9NpTitleId6EqualsERKS1_(const NpTitleIdObject* self, const NpTitleIdObject* other) {
-    return SameTitleId(self->titleId.data, other->titleId.data);
+    return SameTitleId(LoadTitleId(&self->titleId, __func__).data, LoadTitleId(&other->titleId, __func__).data);
 }
 
 bool APS5_VABI _ZNK3sce2np9NpTitleId6EqualsERK12SceNpTitleId(const NpTitleIdObject* self, const NpTitleId* titleId) {
-    return SameTitleId(self->titleId.data, titleId->data);
+    return SameTitleId(LoadTitleId(&self->titleId, __func__).data, LoadTitleId(titleId, __func__).data);
 }
 
 int APS5_VABI _ZN3sce2np9NpTitleId20ConstructFromTitleIdEPS1_PKc(NpTitleIdObject* out, const char* text) {
@@ -1758,36 +2024,34 @@ int APS5_VABI _ZN3sce2np9NpTitleId5ParseEPS1_PKcm(NpTitleIdObject* out, const ch
 int APS5_VABI _ZN3sce2np9NpTitleId5BuildERKS1_Pcm(const NpTitleIdObject* titleId, char* text, std::size_t size) {
     if (size <= NP_TITLE_ID_LENGTH) return NP_ERROR_TITLE_ID_BUFFER_TOO_SMALL;
     if (!ClearGuestBytes(text, size)) return NP_ERROR_INVALID_ARGUMENT_UTIL;
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(text, titleId->titleId.data, NP_TITLE_ID_LENGTH + 1);
-    errno = savedErrno;
     if (!copied) return NP_ERROR_INVALID_ARGUMENT_UTIL;
     return 0;
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_9NpTitleIdES3_(const NpTitleIdObject* lhs, const NpTitleIdObject* rhs) {
-    return SameTitleId(lhs->titleId.data, rhs->titleId.data);
+    return SameTitleId(LoadTitleId(&lhs->titleId, __func__).data, LoadTitleId(&rhs->titleId, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_9NpTitleIdERK12SceNpTitleId(const NpTitleIdObject* lhs, const NpTitleId* rhs) {
-    return SameTitleId(lhs->titleId.data, rhs->data);
+    return SameTitleId(LoadTitleId(&lhs->titleId, __func__).data, LoadTitleId(rhs, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_9NpTitleIdES3_(const NpTitleIdObject* lhs, const NpTitleIdObject* rhs) {
-    return !SameTitleId(lhs->titleId.data, rhs->titleId.data);
+    return !SameTitleId(LoadTitleId(&lhs->titleId, __func__).data, LoadTitleId(&rhs->titleId, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npneERK12SceNpTitleIdRKNS0_9NpTitleIdE(const NpTitleId* lhs, const NpTitleIdObject* rhs) {
-    return !SameTitleId(lhs->data, rhs->titleId.data);
+    return !SameTitleId(LoadTitleId(lhs, __func__).data, LoadTitleId(&rhs->titleId, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_9NpTitleIdERK12SceNpTitleId(const NpTitleIdObject* lhs, const NpTitleId* rhs) {
-    return !SameTitleId(lhs->titleId.data, rhs->data);
+    return !SameTitleId(LoadTitleId(&lhs->titleId, __func__).data, LoadTitleId(rhs, __func__).data);
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC1Ev(NpTitleSecretObject* self) {
-    self->vtable = &NpTitleSecretVtable[2];
-    self->secret = {};
+    const NpTitleSecretObject object{&NpTitleSecretVtable[2], {}};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC2Ev(NpTitleSecretObject* self) {
@@ -1795,8 +2059,8 @@ void APS5_VABI _ZN3sce2np13NpTitleSecretC2Ev(NpTitleSecretObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC1ERKS1_(NpTitleSecretObject* self, const NpTitleSecretObject* other) {
-    self->vtable = &NpTitleSecretVtable[2];
-    self->secret = other->secret;
+    const NpTitleSecretObject object{&NpTitleSecretVtable[2], LoadSecret(&other->secret, __func__)};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC2ERKS1_(NpTitleSecretObject* self, const NpTitleSecretObject* other) {
@@ -1804,8 +2068,8 @@ void APS5_VABI _ZN3sce2np13NpTitleSecretC2ERKS1_(NpTitleSecretObject* self, cons
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC1ERK16SceNpTitleSecret(NpTitleSecretObject* self, const NpTitleSecret* secret) {
-    self->vtable = &NpTitleSecretVtable[2];
-    self->secret = *secret;
+    const NpTitleSecretObject object{&NpTitleSecretVtable[2], LoadSecret(secret, __func__)};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC2ERK16SceNpTitleSecret(NpTitleSecretObject* self, const NpTitleSecret* secret) {
@@ -1813,9 +2077,11 @@ void APS5_VABI _ZN3sce2np13NpTitleSecretC2ERK16SceNpTitleSecret(NpTitleSecretObj
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC1EPKvm(NpTitleSecretObject* self, const void* data, std::size_t size) {
-    self->vtable = &NpTitleSecretVtable[2];
+    const void* const* const vtable = &NpTitleSecretVtable[2];
+    StoreObjectBytes(&self->vtable, &vtable, sizeof(vtable), __func__);
     if (size != NP_TITLE_SECRET_SIZE) throw std::invalid_argument("sce::np::NpTitleSecret: the size is not 128");
-    std::memcpy(self->secret.data, data, NP_TITLE_SECRET_SIZE);
+    const auto secret = LoadSecret(data, __func__);
+    StoreObjectBytes(&self->secret, &secret, sizeof(secret), __func__);
 }
 
 void APS5_VABI _ZN3sce2np13NpTitleSecretC2EPKvm(NpTitleSecretObject* self, const void* data, std::size_t size) {
@@ -1831,31 +2097,38 @@ void APS5_VABI _ZN3sce2np13NpTitleSecretD0Ev(NpTitleSecretObject* self) {
 }
 
 NpTitleSecretObject* APS5_VABI _ZN3sce2np13NpTitleSecretaSERKS1_(NpTitleSecretObject* self, const NpTitleSecretObject* other) {
-    self->secret = other->secret;
+    const auto secret = LoadSecret(&other->secret, __func__);
+    StoreObjectBytes(&self->secret, &secret, sizeof(secret), __func__);
     return self;
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret13SetSecretDataEPvm(NpTitleSecretObject* self, const void* data, std::size_t size) {
     if (size != NP_TITLE_SECRET_SIZE) return NP_ERROR_TITLE_ID_INVALID;
-    std::memcpy(self->secret.data, data, NP_TITLE_SECRET_SIZE);
+    const auto secret = LoadSecret(data, __func__);
+    StoreObjectBytes(&self->secret, &secret, sizeof(secret), __func__);
     return 0;
 }
 
 bool APS5_VABI _ZNK3sce2np13NpTitleSecret7IsEmptyEv(const NpTitleSecretObject* self) {
     const NpTitleSecret empty {};
-    return SameTitleSecret(&self->secret, empty.data);
+    const auto own = LoadSecret(&self->secret, __func__);
+    return SameTitleSecret(&own, empty.data);
 }
 
 bool APS5_VABI _ZNK3sce2np13NpTitleSecret6EqualsEPvm(const NpTitleSecretObject* self, const void* data, std::size_t size) {
-    return size == NP_TITLE_SECRET_SIZE && SameTitleSecret(&self->secret, data);
+    if (size != NP_TITLE_SECRET_SIZE) return false;
+    const auto own = LoadSecret(&self->secret, __func__);
+    return SameTitleSecret(&own, LoadSecret(data, __func__).data);
 }
 
 bool APS5_VABI _ZNK3sce2np13NpTitleSecret6EqualsERKS1_(const NpTitleSecretObject* self, const NpTitleSecretObject* other) {
-    return SameTitleSecret(&self->secret, other->secret.data);
+    const auto own = LoadSecret(&self->secret, __func__);
+    return SameTitleSecret(&own, LoadSecret(&other->secret, __func__).data);
 }
 
 bool APS5_VABI _ZNK3sce2np13NpTitleSecret6EqualsERK16SceNpTitleSecret(const NpTitleSecretObject* self, const NpTitleSecret* secret) {
-    return SameTitleSecret(&self->secret, secret->data);
+    const auto own = LoadSecret(&self->secret, __func__);
+    return SameTitleSecret(&own, LoadSecret(secret, __func__).data);
 }
 
 int APS5_VABI _ZN3sce2np13NpTitleSecret8ParseHexEPS1_PKcm(NpTitleSecretObject* out, const char* hex, std::size_t length) {
@@ -1867,29 +2140,36 @@ int APS5_VABI _ZN3sce2np13NpTitleSecret8BuildHexERKS1_Pcmb(const NpTitleSecretOb
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(const NpTitleSecretObject* lhs, const NpTitleSecretObject* rhs) {
-    return SameTitleSecret(&lhs->secret, rhs->secret.data);
+    const auto left = LoadSecret(&lhs->secret, __func__);
+    return SameTitleSecret(&left, LoadSecret(&rhs->secret, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npeqERK16SceNpTitleSecretRKNS0_13NpTitleSecretE(const NpTitleSecret* lhs, const NpTitleSecretObject* rhs) {
-    return SameTitleSecret(lhs, rhs->secret.data);
+    const auto left = LoadSecret(lhs, __func__);
+    return SameTitleSecret(&left, LoadSecret(&rhs->secret, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_13NpTitleSecretERK16SceNpTitleSecret(const NpTitleSecretObject* lhs, const NpTitleSecret* rhs) {
-    return SameTitleSecret(&lhs->secret, rhs->data);
+    const auto left = LoadSecret(&lhs->secret, __func__);
+    return SameTitleSecret(&left, LoadSecret(rhs, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_13NpTitleSecretES3_(const NpTitleSecretObject* lhs, const NpTitleSecretObject* rhs) {
-    return !SameTitleSecret(&lhs->secret, rhs->secret.data);
+    const auto left = LoadSecret(&lhs->secret, __func__);
+    return !SameTitleSecret(&left, LoadSecret(&rhs->secret, __func__).data);
 }
 
 bool APS5_VABI _ZN3sce2npneERK16SceNpTitleSecretRKNS0_13NpTitleSecretE(const NpTitleSecret* lhs, const NpTitleSecretObject* rhs) {
-    return !SameTitleSecret(lhs, rhs->secret.data);
+    const auto left = LoadSecret(lhs, __func__);
+    return !SameTitleSecret(&left, LoadSecret(&rhs->secret, __func__).data);
 }
 
 int APS5_VABI _ZN3sce2np12StreamReader4ReadEPNS0_6HandleEPNS0_9StreamCtxEPvmPm(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std::size_t size, std::size_t* read) {
     int result = StreamRead(self, handle, out, size, read);
     if (result < 0) return result;
-    if (ctx != nullptr) result = StreamNotify(ctx, out, *read);
+    std::size_t count = 0;
+    if (ctx != nullptr && !CopyIn(&count, read, sizeof(count))) return NP_ERROR_INVALID_ARGUMENT;
+    if (ctx != nullptr) result = StreamNotify(ctx, out, count);
     return result < 0 ? result : 0;
 }
 
@@ -1936,7 +2216,9 @@ int APS5_VABI _ZN3sce2np12StreamWriter15WriteFilledDataEPNS0_6HandleEPNS0_9Strea
 int APS5_VABI _ZN3sce2np12StreamWriter5WriteEPNS0_6HandleEPNS0_9StreamCtxEPKvmPm(NpStreamWriter* self, void* handle, NpStreamCtx* ctx, const void* data, std::size_t size, std::size_t* written) {
     int result = StreamWrite(self, handle, data, size, written);
     if (result < 0) return result;
-    if (ctx != nullptr) result = StreamNotify(ctx, data, *written);
+    std::size_t count = 0;
+    if (ctx != nullptr && !CopyIn(&count, written, sizeof(count))) return NP_ERROR_INVALID_ARGUMENT;
+    if (ctx != nullptr) result = StreamNotify(ctx, data, count);
     return result < 0 ? result : 0;
 }
 
@@ -1978,12 +2260,17 @@ int APS5_VABI _ZN3sce2np9RefObject7ReleaseEv(NpRefObject* self) {
 
 int APS5_VABI sceNpUtilParseTitleId(NpCommunicationId* parts, const char* titleId) {
     if (titleId == nullptr) return NP_ERROR_INVALID_ARGUMENT_UTIL;
-    const std::size_t length = std::strlen(titleId);
-    if (length < 10 || length >= NP_TITLE_ID_SIZE || titleId[9] != '_') return NP_UTIL_ERROR_OUT_OF_RANGE;
-    NpCommunicationId value{};
-    std::memcpy(value.data, titleId, sizeof(value.data));
-    value.num = static_cast<std::uint8_t>(std::strtol(titleId + 10, nullptr, 10));
+    std::string text;
     const int savedErrno = errno;
+    const int textError = CopyGuestString_nid_no_patch(titleId, NP_TITLE_ID_SIZE, text);
+    errno = savedErrno;
+    if (textError == 63) return NP_UTIL_ERROR_OUT_OF_RANGE;
+    if (textError != 0) return NP_ERROR_INVALID_ARGUMENT_UTIL;
+    const std::size_t length = text.size();
+    if (length < 10 || length >= NP_TITLE_ID_SIZE || text[9] != '_') return NP_UTIL_ERROR_OUT_OF_RANGE;
+    NpCommunicationId value{};
+    std::memcpy(value.data, text.data(), sizeof(value.data));
+    value.num = static_cast<std::uint8_t>(std::strtol(text.c_str() + 10, nullptr, 10));
     const bool copied = GuestCopyOut_nid_no_patch(parts, &value, sizeof(value));
     errno = savedErrno;
     if (!copied) return NP_ERROR_INVALID_ARGUMENT_UTIL;
@@ -1991,8 +2278,8 @@ int APS5_VABI sceNpUtilParseTitleId(NpCommunicationId* parts, const char* titleI
 }
 
 void APS5_VABI _ZN3sce2np8NpCommIdC1Ev(NpCommIdObject* self) {
-    self->vtable = &NpCommIdVtable[2];
-    self->commId = {};
+    const NpCommIdObject object{&NpCommIdVtable[2], {}};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np8NpCommIdC2Ev(NpCommIdObject* self) {
@@ -2000,8 +2287,8 @@ void APS5_VABI _ZN3sce2np8NpCommIdC2Ev(NpCommIdObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np8NpCommIdC1ERKS1_(NpCommIdObject* self, const NpCommIdObject* other) {
-    self->vtable = &NpCommIdVtable[2];
-    self->commId = other->commId;
+    const NpCommIdObject object{&NpCommIdVtable[2], LoadCommId(&other->commId, __func__)};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np8NpCommIdC2ERKS1_(NpCommIdObject* self, const NpCommIdObject* other) {
@@ -2009,8 +2296,8 @@ void APS5_VABI _ZN3sce2np8NpCommIdC2ERKS1_(NpCommIdObject* self, const NpCommIdO
 }
 
 void APS5_VABI _ZN3sce2np8NpCommIdC1ERK20SceNpCommunicationId(NpCommIdObject* self, const NpCommunicationId* commId) {
-    self->vtable = &NpCommIdVtable[2];
-    self->commId = *commId;
+    const NpCommIdObject object{&NpCommIdVtable[2], LoadCommId(commId, __func__)};
+    StoreObjectBytes(self, &object, sizeof(object), __func__);
 }
 
 void APS5_VABI _ZN3sce2np8NpCommIdC2ERK20SceNpCommunicationId(NpCommIdObject* self, const NpCommunicationId* commId) {
@@ -2026,11 +2313,13 @@ void APS5_VABI _ZN3sce2np8NpCommIdD0Ev(NpCommIdObject* self) {
 }
 
 void APS5_VABI _ZN3sce2np8NpCommId5ClearEv(NpCommIdObject* self) {
-    self->commId = {};
+    const NpCommunicationId commId{};
+    StoreObjectBytes(&self->commId, &commId, sizeof(commId), __func__);
 }
 
 bool APS5_VABI _ZNK3sce2np8NpCommId7IsEmptyEv(const NpCommIdObject* self) {
-    return self->commId.data[0] == '\0' && self->commId.num == 0;
+    const auto commId = LoadCommId(&self->commId, __func__);
+    return commId.data[0] == '\0' && commId.num == 0;
 }
 
 bool APS5_VABI _ZNK3sce2np8NpCommId6EqualsEPKc(const NpCommIdObject* self, const char* guestCommId) {
@@ -2039,15 +2328,16 @@ bool APS5_VABI _ZNK3sce2np8NpCommId6EqualsEPKc(const NpCommIdObject* self, const
     const char* const commId = copy.c_str();
     if (copy.size() != NP_TITLE_ID_LENGTH || !IsCommIdText(commId)) return false;
     const auto num = static_cast<std::uint32_t>(std::strtol(commId + 10, nullptr, 10));
-    return self->commId.num == num && std::strncmp(self->commId.data, commId, sizeof(self->commId.data)) == 0;
+    const auto own = LoadCommId(&self->commId, __func__);
+    return own.num == num && std::strncmp(own.data, commId, sizeof(own.data)) == 0;
 }
 
 bool APS5_VABI _ZNK3sce2np8NpCommId6EqualsERKS1_(const NpCommIdObject* self, const NpCommIdObject* other) {
-    return SameCommId(self->commId, other->commId);
+    return SameCommId(LoadCommId(&self->commId, __func__), LoadCommId(&other->commId, __func__));
 }
 
 bool APS5_VABI _ZNK3sce2np8NpCommId6EqualsERK20SceNpCommunicationId(const NpCommIdObject* self, const NpCommunicationId* commId) {
-    return SameCommId(self->commId, *commId);
+    return SameCommId(LoadCommId(&self->commId, __func__), LoadCommId(commId, __func__));
 }
 
 int APS5_VABI _ZN3sce2np8NpCommId5ParseEPS1_PKc(NpCommIdObject* out, const char* text) {
@@ -2060,9 +2350,11 @@ int APS5_VABI _ZN3sce2np8NpCommId5ParseEPS1_PKc(NpCommIdObject* out, const char*
 }
 
 int APS5_VABI _ZN3sce2np8NpCommId5ParseEPS1_PKcm(NpCommIdObject* out, const char* text, std::size_t length) {
-    if (length != NP_TITLE_ID_LENGTH || !IsCommIdText(text)) return NP_ERROR_TITLE_ID_INVALID;
+    if (length != NP_TITLE_ID_LENGTH) return NP_ERROR_TITLE_ID_INVALID;
     char copy[NP_TITLE_ID_LENGTH + 1] = {};
-    std::memcpy(copy, text, NP_TITLE_ID_LENGTH);
+    const bool copied = GuestCopyIn_nid_no_patch(copy, text, NP_TITLE_ID_LENGTH);
+    if (!copied) return NP_ERROR_INVALID_ARGUMENT;
+    if (!IsCommIdText(copy)) return NP_ERROR_TITLE_ID_INVALID;
     return NpResult(sceNpUtilParseTitleId(&out->commId, copy));
 }
 
@@ -2072,27 +2364,27 @@ int APS5_VABI _ZN3sce2np8NpCommId5BuildERKS1_Pcm(const NpCommIdObject* commId, c
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_8NpCommIdES3_(const NpCommIdObject* lhs, const NpCommIdObject* rhs) {
-    return SameCommId(lhs->commId, rhs->commId);
+    return SameCommId(LoadCommId(&lhs->commId, __func__), LoadCommId(&rhs->commId, __func__));
 }
 
 bool APS5_VABI _ZN3sce2npeqERK20SceNpCommunicationIdRKNS0_8NpCommIdE(const NpCommunicationId* lhs, const NpCommIdObject* rhs) {
-    return SameCommId(*lhs, rhs->commId);
+    return SameCommId(LoadCommId(lhs, __func__), LoadCommId(&rhs->commId, __func__));
 }
 
 bool APS5_VABI _ZN3sce2npeqERKNS0_8NpCommIdERK20SceNpCommunicationId(const NpCommIdObject* lhs, const NpCommunicationId* rhs) {
-    return SameCommId(lhs->commId, *rhs);
+    return SameCommId(LoadCommId(&lhs->commId, __func__), LoadCommId(rhs, __func__));
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_8NpCommIdES3_(const NpCommIdObject* lhs, const NpCommIdObject* rhs) {
-    return !SameCommId(lhs->commId, rhs->commId);
+    return !SameCommId(LoadCommId(&lhs->commId, __func__), LoadCommId(&rhs->commId, __func__));
 }
 
 bool APS5_VABI _ZN3sce2npneERK20SceNpCommunicationIdRKNS0_8NpCommIdE(const NpCommunicationId* lhs, const NpCommIdObject* rhs) {
-    return !SameCommId(*lhs, rhs->commId);
+    return !SameCommId(LoadCommId(lhs, __func__), LoadCommId(&rhs->commId, __func__));
 }
 
 bool APS5_VABI _ZN3sce2npneERKNS0_8NpCommIdERK20SceNpCommunicationId(const NpCommIdObject* lhs, const NpCommunicationId* rhs) {
-    return !SameCommId(lhs->commId, *rhs);
+    return !SameCommId(LoadCommId(&lhs->commId, __func__), LoadCommId(rhs, __func__));
 }
 
 void APS5_VABI _ZN3sce2np9EventFlagC1Ev(NpEventFlagObject* self) {

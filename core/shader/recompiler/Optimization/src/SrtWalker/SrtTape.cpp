@@ -105,7 +105,7 @@ private:
         }
         if (value->Opcode() == IrOpcode::Void) return fail();
         const auto mask = contexts[context].mask;
-        if (mask != nullptr && IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3 && ActiveMaskImplies(mask, value->Argument(0))) return compile(value->Argument(1), context, depth + 1);
+        if (mask != nullptr && IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3 && ActiveMaskImplies(plan, mask, value->Argument(0))) return compile(value->Argument(1), context, depth + 1);
         const auto key = std::make_pair(static_cast<const IrValue*>(value), context);
         if (const auto found = built.find(key); found != built.end()) return found->second == Building ? fail() : found->second;
         built.emplace(key, Building);
@@ -241,6 +241,7 @@ private:
             case IrOpcode::UMin32: return operation(Op::UMin32, value, context, depth, 2);
             case IrOpcode::ConvertF32U32: return operation(Op::ConvertF32U32, value, context, depth, 1);
             case IrOpcode::ConvertU32F32: return operation(Op::ConvertU32F32, value, context, depth, 1);
+            case IrOpcode::ConvertS32F32: return operation(Op::ConvertS32F32, value, context, depth, 1);
             case IrOpcode::FPMul32: return operation(Op::FPMul32, value, context, depth, 2);
             case IrOpcode::FPTrunc32: return operation(Op::FPTrunc32, value, context, depth, 1);
             case IrOpcode::FPIsNan32: return operation(Op::FPIsNan32, value, context, depth, 1);
@@ -417,7 +418,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::ShaderBase: result = frame.runtime.shaderBase; return true;
         case Op::Read:
         case Op::ReadConstBuffer: {
-            const auto base = ((b << 32u) | static_cast<std::uint32_t>(a)) & AddressMask;
+            const auto base = node.op == Op::ReadConstBuffer ? ConstBufferBase(a, b) : ((b << 32u) | static_cast<std::uint32_t>(a)) & AddressMask;
             const auto immediate = static_cast<std::int64_t>(node.immediate);
             std::uint64_t address = 0;
             if (node.op == Op::ReadConstBuffer) {
@@ -471,6 +472,12 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             const auto value = float32(a);
             if (!std::isfinite(value) || value < 0.0f || static_cast<double>(value) > 4294967295.0) return false;
             result = static_cast<std::uint32_t>(value);
+            return true;
+        }
+        case Op::ConvertS32F32: {
+            const auto value = float32(a);
+            if (!std::isfinite(value) || value < -2147483648.0f || value > 2147483520.0f) return false;
+            result = static_cast<std::uint32_t>(static_cast<std::int32_t>(value));
             return true;
         }
         case Op::FPMul32: result = float32Bits(float32(a) * float32(b)); return true;
