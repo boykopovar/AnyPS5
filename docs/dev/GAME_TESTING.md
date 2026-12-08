@@ -187,7 +187,9 @@ When reporting a capture, distinguish the [summary's measurements](BUILD.md#perf
 
 If a performance summary file holds several captures, pass `--baseline-trace` and `--candidate-trace` to
 `tools/performance_compare.py` where needed. Use the exact `trace` value from each selected JSONL row.
-Each selector must match exactly one row.
+Each trace selector must match exactly one row. For periodic summaries with an empty `trace`, select the
+row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
+selector per input.
 
 ## External PresentMon comparisons
 
