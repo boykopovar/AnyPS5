@@ -21,6 +21,10 @@ struct GuestOption {
     int value;
 };
 
+struct GuestEui64 {
+    std::uint8_t octet[8];
+};
+
 struct EtherAddress {
     std::uint8_t octet[6];
 };
@@ -94,6 +98,8 @@ std::uint32_t APS5_VABI __inet_lnaof_nid_postfix(std::uint32_t address);
 std::uint32_t APS5_VABI inet_makeaddr_nid_postfix(std::uint32_t net, std::uint32_t host);
 std::uint32_t APS5_VABI __inet_makeaddr_nid_postfix(std::uint32_t net, std::uint32_t host);
 std::uint32_t APS5_VABI inet_network_nid_postfix(const char* text);
+int APS5_VABI eui64_aton_nid_postfix(const char* text, GuestEui64* id);
+int APS5_VABI eui64_ntoa_nid_postfix(const GuestEui64* id, char* text, std::size_t length);
 EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text);
 char* APS5_VABI ether_ntoa_nid_postfix(const EtherAddress* address);
 std::uint32_t APS5_VABI __inet_network_nid_postfix(const char* text);
