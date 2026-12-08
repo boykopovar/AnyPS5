@@ -855,10 +855,10 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
 
 constexpr std::size_t StorageCapEvictionsPerSurface = 4;
 
-std::size_t storageEntries() {
-    static const std::size_t entries = [] {
+std::optional<std::size_t> storageEntries() {
+    static const auto entries = []() -> std::optional<std::size_t> {
         const char* text = std::getenv("APS5_STORAGE_CACHE_ENTRIES");
-        if (text == nullptr || *text == '\0') return std::size_t{2048};
+        if (text == nullptr || *text == '\0') return std::nullopt;
         const auto parsed = std::strtoull(text, nullptr, 10);
         return parsed != 0 ? static_cast<std::size_t>(parsed) : std::numeric_limits<std::size_t>::max();
     }();
@@ -1624,6 +1624,7 @@ struct CachedStorageTexture {
     std::uint64_t accounted = 0;
     std::uint64_t lastPresent = 0;
     std::uint64_t lastSubmission = 0;
+    std::uint64_t lastHold = 0;
 };
 
 struct StalledRelease {
@@ -1666,8 +1667,44 @@ struct StorageTextureCache {
     std::atomic<std::uint64_t> bytes{0};
     std::atomic<std::uint64_t> allRecentAtPresent{0};
     std::atomic<std::uint64_t> reclaimScans{0};
+    std::uint64_t hold = 0;
+    std::optional<StorageKey> firstHoldKey;
+    std::unordered_set<StorageKey, StorageKeyHash> otherHoldKeys;
+    std::size_t peak = 0;
+    std::uint64_t peakPresent = 0;
     StalledStretch stalled;
 };
+
+constexpr std::size_t StorageEntriesFloor = 2048;
+constexpr std::uint64_t StoragePeakDecayPresents = 64;
+
+void decayStoragePeak(StorageTextureCache& cache, std::uint64_t present) {
+    for (auto elapsed = std::min(present - cache.peakPresent, StoragePeakDecayPresents); elapsed != 0; --elapsed) cache.peak -= cache.peak / 16u;
+    cache.peakPresent = present;
+}
+
+void touchStorageHold(StorageTextureCache& cache, CachedStorageTexture& entry) {
+    if (storageEntries() || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    const auto hold = GuestMemory::GpuHoldSerial();
+    if (hold != cache.hold) {
+        cache.hold = hold;
+        cache.firstHoldKey.reset();
+        cache.otherHoldKeys.clear();
+    }
+    if (entry.lastHold == hold) return;
+    entry.lastHold = hold;
+    if (!cache.firstHoldKey) {
+        cache.firstHoldKey = entry.key;
+    } else if (*cache.firstHoldKey == entry.key || !cache.otherHoldKeys.insert(entry.key).second) {
+        return;
+    }
+    decayStoragePeak(cache, Recorder::Presents());
+    cache.peak = std::max(cache.peak, cache.otherHoldKeys.size() + 1u);
+}
+
+std::size_t storageAllocationLimit(const Context& context) {
+    return context.limits.maxMemoryAllocationCount != 0 ? std::max<std::size_t>(1, context.limits.maxMemoryAllocationCount / 2u) : StorageEntriesFloor;
+}
 
 void noteStalledStretch(StorageTextureCache& cache, std::uint64_t present) {
     auto& stretch = cache.stalled;
@@ -1923,6 +1960,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             cache.entries.splice(cache.entries.begin(), cache.entries, it);
             it->lastPresent = Recorder::Presents();
             it->lastSubmission = Recorder::SubmittedBatches();
+            touchStorageHold(cache, *it);
             texture = it->texture;
             if (TextureCountersReported()) counters.storageHits.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageHit, start);
@@ -1954,12 +1992,19 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             entry.accounted = heldBytes(*entry.texture);
             const auto budget = storageBudget(context, cache.bytes + entry.accounted);
             const auto present = Recorder::Presents();
+            const auto configuredCap = storageEntries();
+            const auto allocations = storageAllocationLimit(context);
+            touchStorageHold(cache, entry);
+            if (!configuredCap) decayStoragePeak(cache, present);
+            const auto cap = configuredCap.value_or(std::min(allocations, std::max(StorageEntriesFloor, cache.peak + cache.peak / 4u)));
             std::size_t capped = 0;
             while (!cache.entries.empty()) {
                 const bool overBudget = cache.bytes + entry.accounted > budget;
-                if (!overBudget && (cache.entries.size() < storageEntries() || capped == StorageCapEvictionsPerSurface)) break;
+                const bool atAllocationLimit = !configuredCap && cache.entries.size() >= allocations;
+                if (!overBudget && (cache.entries.size() < cap || (!atAllocationLimit && capped == StorageCapEvictionsPerSurface))) break;
                 const auto back = std::prev(cache.entries.end());
-                if (!overBudget && present != 0u) {
+                if (!overBudget && !atAllocationLimit && !configuredCap && GuestMemory::GpuMutex().HeldByThisThread() && back->lastHold == cache.hold) break;
+                if (!overBudget && !atAllocationLimit && present != 0u) {
                     if (back->lastPresent + StorageTexture::CapIdlePresents >= present) break;
                     if (back->texture->ProvedPresent() + StorageTexture::CapIdlePresents >= present) {
                         back->lastPresent = present;
@@ -2340,6 +2385,7 @@ bool StorageImageCached(const Context& context, const StorageTexture* image) {
     const auto it = findStorageByImage(cache, context.device, image);
     if (it == cache.entries.end()) return false;
     cache.entries.splice(cache.entries.begin(), cache.entries, it);
+    touchStorageHold(cache, *it);
     return true;
 }
 
@@ -2354,6 +2400,7 @@ bool StorageImagesCached(const Context& context, std::span<const StorageTexture*
         const auto it = findStorageByImage(cache, context.device, image);
         if (it == cache.entries.end()) return false;
         cache.entries.splice(cache.entries.begin(), cache.entries, it);
+        touchStorageHold(cache, *it);
     }
     return true;
 }
@@ -2400,6 +2447,7 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     if (it == cache.entries.end() || MetadataMoved(*it->texture, resource)) return nullptr;
     it->texture->Refresh();
     cache.entries.splice(cache.entries.begin(), cache.entries, it);
+    touchStorageHold(cache, *it);
     TextureCounts().storageHits.fetch_add(1, std::memory_order_relaxed);
     if (profile) LookupOutcomes::Add(LookupOutcomes::StorageHit, start);
     return it->texture;
