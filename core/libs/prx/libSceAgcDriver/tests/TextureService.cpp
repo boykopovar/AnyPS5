@@ -113,7 +113,12 @@ public:
             info.ppEnabledExtensionNames = &portability;
 #endif
             const auto instanceResult = function<PFN_vkCreateInstance>("vkCreateInstance")(&info, nullptr, &instance);
-            if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
+#ifdef __APPLE__
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER || instanceResult == VK_ERROR_EXTENSION_NOT_PRESENT;
+#else
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER;
+#endif
+            if (unavailable) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
             Check(instanceResult, "vkCreateInstance");
             std::uint32_t count = 0;
             const auto enumerate = function<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
