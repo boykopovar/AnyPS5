@@ -1082,6 +1082,17 @@ class ScriptClassSelectionTests(unittest.TestCase):
                     "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
                     "tools/tests/test_a.py": script}), {"tools/tests/test_a.py": ["ATests"]})
 
+    def test_a_conditional_method_also_needs_selection(self):
+        script = self.CASES.replace("class BTests", "    if True:\n        def test_platform(self):\n            pass\n\nclass BTests")
+        for selectors, expected in (
+            ("ATests.test_a BTests", {"tools/tests/test_a.py": ["ATests"]}),
+            ("ATests.test_a ATests.test_platform BTests", {}),
+        ):
+            with self.subTest(selectors=selectors):
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
+                    "tools/tests/test_a.py": script}), expected)
+
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests)\n"

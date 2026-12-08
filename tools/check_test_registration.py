@@ -670,13 +670,22 @@ def unittest_classes(path):
         return (isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name)
                 and base.value.id == "unittest" and base.attr in {"TestCase", "IsolatedAsyncioTestCase"})
 
+    def test_methods(body):
+        pending = list(body)
+        while pending:
+            item = pending.pop()
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if item.name.startswith("test"):
+                    yield item.name
+            elif not isinstance(item, ast.ClassDef):
+                pending.extend(ast.iter_child_nodes(item))
+
     suites = {}
     for name in classes:
         bases = lineage(name, {name})
         if not any(base.endswith("TestCase") for base in bases):
             continue
-        methods = {item.name for base in bases & classes.keys() for item in classes[base].body
-                   if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")}
+        methods = {method for base in bases & classes.keys() for method in test_methods(classes[base].body)}
         if methods:
             unresolved = any(not known_base(parent) for base in bases & classes.keys() for parent in classes[base].bases)
             suites[name] = None if unresolved else methods
