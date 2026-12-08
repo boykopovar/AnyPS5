@@ -1424,7 +1424,7 @@ public:
     // The context keeps the device's buffer pool: a store entry is alive for a draw only while its
     // pool is the draw's (the pool tells device instances apart), so the entries built here must
     // name it. The pool is released with the replay, before the device's teardown resets it.
-    Replay(Context context, PipelineJournalHooks hooks, bool nonConstantImageOffsets, unsigned threads) : context(std::move(context)), hooks(std::move(hooks)), nonConstantImageOffsets(nonConstantImageOffsets), active(threads) {
+    Replay(Context context, PipelineJournalHooks hooks, unsigned threads) : context(std::move(context)), hooks(std::move(hooks)), active(threads) {
         started = std::chrono::steady_clock::now();
         replayCounters().threads.store(threads, std::memory_order_relaxed);
         replayCounters().heldPeak.store(0, std::memory_order_relaxed);
@@ -1511,7 +1511,6 @@ private:
         if (!expandModule(payload, *bytes)) return nullptr;
         auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
         if (!ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) || !((module.stage == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(*result) : result->Identity()) == identity)) return nullptr;
-        if (!ShaderRecompiler::ShaderDiskCache::ValidateCachedSpirv(result->spirv.Words(), nonConstantImageOffsets)) return nullptr;
         return result;
     }
 
@@ -1597,7 +1596,6 @@ private:
 
     Context context;
     PipelineJournalHooks hooks;
-    const bool nonConstantImageOffsets;
     std::vector<std::thread> workers;
     std::once_flag loadOnce;
     LoadedJournal loaded;
@@ -1775,11 +1773,11 @@ std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties&
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 
-std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks, bool nonConstantImageOffsets) {
+std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks) {
     if (!Journal::Instance().Enabled() || !Journal::Instance().Bind(deviceFingerprint)) return nullptr;
     const auto threads = static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
     if (threads == 0) return nullptr;
-    return std::make_shared<Replay>(context, std::move(hooks), nonConstantImageOffsets, threads);
+    return std::make_shared<Replay>(context, std::move(hooks), threads);
 }
 
 }
