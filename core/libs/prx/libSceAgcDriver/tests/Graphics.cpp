@@ -16766,6 +16766,10 @@ int main(int argc, char** argv) {
             pushConstantTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-descriptor-message-free") {
+            RunGuestTextureResourceMessageTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
             recordedDrawRetentionTests();
             return 0;
