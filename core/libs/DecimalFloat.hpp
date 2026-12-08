@@ -12,10 +12,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <locale.h>
-#include <memory>
 #include <string>
 #ifdef __APPLE__
 #include <xlocale.h>
+#else
+#include <memory>
 #endif
 #endif
 
@@ -35,6 +36,7 @@ struct NumericEnvironment {
     }
 };
 
+#ifndef __APPLE__
 struct LocaleSetupFailure {};
 
 inline locale_t CLocale() {
@@ -49,13 +51,19 @@ inline locale_t CLocale() {
         return nullptr;
     }
 }
+#endif
 
 template <typename T>
 std::errc ParseFallback(std::string_view text, T& value) {
     const NumericEnvironment environment;
     if (!environment.valid) return std::errc::not_supported;
+#ifdef __APPLE__
+    const auto locale = LC_C_LOCALE;
+#else
     const auto locale = CLocale();
-    if (!locale || std::fesetenv(FE_DFL_ENV) != 0) return std::errc::not_supported;
+    if (!locale) return std::errc::not_supported;
+#endif
+    if (std::fesetenv(FE_DFL_ENV) != 0) return std::errc::not_supported;
 
     const std::string terminated(text);
     char* end = nullptr;

@@ -12,6 +12,7 @@
 #include <istream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -548,6 +549,9 @@ void Pad::InputMappingStore::Publish(InputConfiguration configuration) {
 bool Pad::TryLoadInputMapping(std::string_view titleId, InputConfiguration& configuration, std::string& error) {
     try {
         configuration = LoadInputMapping(titleId);
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return false;
     } catch (const std::runtime_error& failure) {
         error = failure.what();
         return false;
