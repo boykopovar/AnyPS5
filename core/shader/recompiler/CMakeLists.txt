@@ -8,6 +8,9 @@ function(add_shader_recompiler target runtimeTarget)
         set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
         set(SPIRV_SKIP_EXECUTABLES ON)
         set(SPIRV_SKIP_TESTS ON)
+    if(MINGW)   
+        set(SKIP_SPIRV_TOOLS_INSTALL ON)
+    endif()
         set(SPIRV_TOOLS_BUILD_STATIC ON)
         set(SPIRV_WERROR OFF)
         set(BUILD_SHARED_LIBS OFF)
@@ -38,6 +41,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StencilReplay.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderDiskCache.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCachePack.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HostMemory.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/RectListShaders.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/BarycentricGeometryShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/TessellationCaptureShader.cpp
@@ -286,6 +290,7 @@ function(add_shader_recompiler target runtimeTarget)
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
             ImageTableAbi::TableHeader
+            FindVertexLayerOutput
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
@@ -293,10 +298,12 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
+            PointFilteredSamplerWord
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
+            RelocateVertexLayerOutput
             RetargetTableCallPointer
             SetDiagnosticSink
             Recompile
@@ -313,6 +320,7 @@ function(add_shader_recompiler target runtimeTarget)
             RegistrationResult
             ResolveSource
             ResourceMaterializer::EvaluateNanoseconds
+            ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
             ReleaseUndrawnResourcePlan
             ResourceMaterializer::SpecializationNanoseconds
