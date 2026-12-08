@@ -8,36 +8,51 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace {
 
 constexpr std::int32_t BufferOverflowError = 15;
 constexpr std::int32_t StringNotTerminatedWarning = -124;
+constexpr std::int32_t StyleCount = 17;
+constexpr std::int32_t StackBufferCapacity = 256;
+
+struct FormatSlot {
+    void* handle;
+    std::mutex mutex;
+    explicit FormatSlot(void* fmt) : handle(fmt) {}
+    ~FormatSlot() {
+        if (handle) Icu::NumberFormatBackend::Close(handle);
+    }
+};
 
 std::mutex g_formatsMutex;
-std::unordered_set<const void*> g_openFormats;
+std::unordered_map<const void*, std::shared_ptr<FormatSlot>> g_openFormats;
 
-void RegisterFormat(const void* fmt) {
-    if (!fmt) return;
-    std::lock_guard lock(g_formatsMutex);
-    g_openFormats.insert(fmt);
+bool IsSupportedStyle(std::int32_t style) {
+    return style >= 0 && style < StyleCount;
 }
 
-bool IsRegisteredFormat(const void* fmt) {
-    if (!fmt) return false;
+std::shared_ptr<FormatSlot> AcquireFormat(const void* fmt) {
+    if (!fmt) return nullptr;
     std::lock_guard lock(g_formatsMutex);
-    return g_openFormats.contains(fmt);
+    const auto it = g_openFormats.find(fmt);
+    return it == g_openFormats.end() ? nullptr : it->second;
 }
 
-bool UnregisterFormat(const void* fmt) {
-    if (!fmt) return false;
+std::shared_ptr<FormatSlot> UnregisterFormat(const void* fmt) {
+    if (!fmt) return nullptr;
     std::lock_guard lock(g_formatsMutex);
-    return g_openFormats.erase(fmt) > 0;
+    const auto it = g_openFormats.find(fmt);
+    if (it == g_openFormats.end()) return nullptr;
+    auto slot = std::move(it->second);
+    g_openFormats.erase(it);
+    return slot;
 }
 
 bool CopyIn(void* destination, const void* source, std::size_t bytes) {
@@ -113,7 +128,7 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
     }
 }
 
-void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const std::vector<char16_t>& hostBuffer,
+void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
                          std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
     if (!destination || capacity <= 0) return;
     if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
@@ -123,9 +138,54 @@ void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const std
     } else if (length >= 0) {
         toCopy = length + 1;
     }
-    if (toCopy > 0 && !CopyOut(destination, hostBuffer.data(), static_cast<std::size_t>(toCopy) * sizeof(char16_t))) {
+    if (toCopy > 0 && !CopyOut(destination, hostBuffer, static_cast<std::size_t>(toCopy) * sizeof(char16_t))) {
         throw std::invalid_argument(std::string(caller) + ": unwritable output");
     }
+}
+
+void PublishFormat(std::shared_ptr<FormatSlot> slot, std::int32_t* status, std::int32_t incoming,
+                   std::int32_t outgoing, const char* caller) {
+    const void* key = slot ? slot->handle : nullptr;
+    if (key) {
+        std::lock_guard lock(g_formatsMutex);
+        g_openFormats.emplace(key, slot);
+    }
+    try {
+        WriteStatus(status, incoming, outgoing, caller);
+    } catch (...) {
+        if (key) {
+            std::lock_guard lock(g_formatsMutex);
+            g_openFormats.erase(key);
+        }
+        throw;
+    }
+}
+
+template<typename Fn>
+std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std::int32_t incoming,
+                               std::int32_t& outgoing, const char* caller, Fn&& fn) {
+    if (capacity == 0) {
+        outgoing = incoming;
+        return fn(nullptr, 0, &outgoing);
+    }
+    char16_t stackBuffer[StackBufferCapacity];
+    const std::int32_t probeCapacity = std::min(capacity, StackBufferCapacity);
+    std::int32_t probeStatus = incoming;
+    const std::int32_t len = fn(stackBuffer, probeCapacity, &probeStatus);
+    const bool needRetry = capacity > StackBufferCapacity &&
+        (probeStatus == BufferOverflowError || probeStatus == StringNotTerminatedWarning || len >= StackBufferCapacity);
+    if (!needRetry) {
+        outgoing = probeStatus;
+        CopyFormattedOutput(destination, capacity, stackBuffer, len, outgoing, caller);
+        return len;
+    }
+    const std::size_t hostCapacity = static_cast<std::size_t>(
+        std::min<std::int64_t>(capacity, static_cast<std::int64_t>(len) + 1));
+    std::vector<char16_t> hostBuffer(hostCapacity);
+    outgoing = incoming;
+    const std::int32_t fullLen = fn(hostBuffer.data(), static_cast<std::int32_t>(hostCapacity), &outgoing);
+    CopyFormattedOutput(destination, capacity, hostBuffer.data(), fullLen, outgoing, caller);
+    return fullLen;
 }
 
 }
@@ -136,6 +196,10 @@ UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_
                                                const char* locale, UParseError* parseError, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
+    if (!IsSupportedStyle(style)) {
+        WriteStatus(status, incoming, Icu::UnsupportedError, __func__);
+        return nullptr;
+    }
     if (patternLength < -1 || (!pattern && patternLength > 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
@@ -162,35 +226,40 @@ UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_
     }
 
     std::int32_t outgoing = incoming;
-    void* fmt = Icu::NumberFormatBackend::Open(style, patternPtr, hostPatternLen, hostLocale.c_str(), parseErrorPtr,
-                                               &outgoing);
+    void* rawFmt = Icu::NumberFormatBackend::Open(style, patternPtr, hostPatternLen, hostLocale.c_str(), parseErrorPtr,
+                                                  &outgoing);
+    auto slot = rawFmt ? std::make_shared<FormatSlot>(rawFmt) : nullptr;
     if (parseError && !CopyOut(parseError, &hostParseError, sizeof(hostParseError))) {
-        if (fmt) Icu::NumberFormatBackend::Close(fmt);
         throw std::invalid_argument("unum_open: unwritable parseError");
     }
-    if (fmt) RegisterFormat(fmt);
-    WriteStatus(status, incoming, outgoing, __func__);
-    return static_cast<UNumberFormat*>(fmt);
+    PublishFormat(slot, status, incoming, outgoing, __func__);
+    return slot ? static_cast<UNumberFormat*>(slot->handle) : nullptr;
 }
 
 void APS5_VABI unum_close_nid_postfix(UNumberFormat* fmt) {
     if (!fmt) return;
-    if (!UnregisterFormat(fmt)) throw std::runtime_error("unum_close: invalid UNumberFormat handle");
-    Icu::NumberFormatBackend::Close(fmt);
+    auto slot = UnregisterFormat(fmt);
+    if (!slot) throw std::runtime_error("unum_close: invalid UNumberFormat handle");
+    std::lock_guard slotLock(slot->mutex);
 }
 
 UNumberFormat* APS5_VABI unum_clone_nid_postfix(const UNumberFormat* fmt, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
-    if (!IsRegisteredFormat(fmt)) {
+    const auto sourceSlot = AcquireFormat(fmt);
+    if (!sourceSlot) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return nullptr;
     }
     std::int32_t outgoing = incoming;
-    void* cloned = Icu::NumberFormatBackend::Clone(fmt, &outgoing);
-    if (cloned) RegisterFormat(cloned);
-    WriteStatus(status, incoming, outgoing, __func__);
-    return static_cast<UNumberFormat*>(cloned);
+    void* rawCloned = nullptr;
+    {
+        std::lock_guard slotLock(sourceSlot->mutex);
+        rawCloned = Icu::NumberFormatBackend::Clone(sourceSlot->handle, &outgoing);
+    }
+    auto clonedSlot = rawCloned ? std::make_shared<FormatSlot>(rawCloned) : nullptr;
+    PublishFormat(clonedSlot, status, incoming, outgoing, __func__);
+    return clonedSlot ? static_cast<UNumberFormat*>(clonedSlot->handle) : nullptr;
 }
 
 std::int32_t APS5_VABI unum_formatDouble_nid_postfix(const UNumberFormat* format, double number, char16_t* result,
@@ -198,25 +267,29 @@ std::int32_t APS5_VABI unum_formatDouble_nid_postfix(const UNumberFormat* format
                                                      std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return -1;
-    if (!IsRegisteredFormat(format) || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
+    const auto slot = AcquireFormat(format);
+    if (!slot || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return -1;
     }
 
-    Icu::NumberFormatBackend::FieldPositionData hostPos{};
-    Icu::NumberFormatBackend::FieldPositionData* posPtr = nullptr;
-    if (position) {
-        if (!CopyIn(&hostPos, position, sizeof(hostPos))) {
-            throw std::invalid_argument("unum_formatDouble: unreadable position");
-        }
-        posPtr = &hostPos;
+    Icu::NumberFormatBackend::FieldPositionData initialPos{};
+    if (position && !CopyIn(&initialPos, position, sizeof(initialPos))) {
+        throw std::invalid_argument("unum_formatDouble: unreadable position");
     }
+    Icu::NumberFormatBackend::FieldPositionData hostPos = initialPos;
 
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(std::max<std::int32_t>(resultLength, 0)));
     std::int32_t outgoing = incoming;
-    const std::int32_t len = Icu::NumberFormatBackend::FormatDouble(
-        format, number, resultLength > 0 ? hostBuffer.data() : nullptr, resultLength, posPtr, &outgoing);
-    CopyFormattedOutput(result, resultLength, hostBuffer, len, outgoing, __func__);
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultLength, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    hostPos = initialPos;
+                                    return Icu::NumberFormatBackend::FormatDouble(
+                                        slot->handle, number, buf, cap, position ? &hostPos : nullptr, st);
+                                });
+    }
     if (position && !CopyOut(position, &hostPos, sizeof(hostPos))) {
         throw std::invalid_argument("unum_formatDouble: unwritable position");
     }
@@ -230,16 +303,22 @@ std::int32_t APS5_VABI unum_formatDoubleForFields_nid_postfix(const UNumberForma
                                                               std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return -1;
-    if (!IsRegisteredFormat(format) || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
+    const auto slot = AcquireFormat(format);
+    if (!slot || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return -1;
     }
 
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(std::max<std::int32_t>(resultLength, 0)));
     std::int32_t outgoing = incoming;
-    const std::int32_t len = Icu::NumberFormatBackend::FormatDoubleForFields(
-        format, number, resultLength > 0 ? hostBuffer.data() : nullptr, resultLength, fpositer, &outgoing);
-    CopyFormattedOutput(result, resultLength, hostBuffer, len, outgoing, __func__);
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultLength, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    return Icu::NumberFormatBackend::FormatDoubleForFields(
+                                        slot->handle, number, buf, cap, fpositer, st);
+                                });
+    }
     WriteStatus(status, incoming, outgoing, __func__);
     return len;
 }
@@ -250,28 +329,31 @@ std::int32_t APS5_VABI unum_formatDecimal_nid_postfix(const UNumberFormat* fmt, 
                                                       std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return -1;
-    if (!IsRegisteredFormat(fmt) || !number || length < -1 ||
-        (result == nullptr ? resultLength != 0 : resultLength < 0)) {
+    const auto slot = AcquireFormat(fmt);
+    if (!slot || !number || length < -1 || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return -1;
     }
 
     const std::string hostNumber = ReadGuestCString(number, length, __func__);
-    Icu::NumberFormatBackend::FieldPositionData hostPos{};
-    Icu::NumberFormatBackend::FieldPositionData* posPtr = nullptr;
-    if (position) {
-        if (!CopyIn(&hostPos, position, sizeof(hostPos))) {
-            throw std::invalid_argument("unum_formatDecimal: unreadable position");
-        }
-        posPtr = &hostPos;
+    Icu::NumberFormatBackend::FieldPositionData initialPos{};
+    if (position && !CopyIn(&initialPos, position, sizeof(initialPos))) {
+        throw std::invalid_argument("unum_formatDecimal: unreadable position");
     }
+    Icu::NumberFormatBackend::FieldPositionData hostPos = initialPos;
 
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(std::max<std::int32_t>(resultLength, 0)));
     std::int32_t outgoing = incoming;
-    const std::int32_t len = Icu::NumberFormatBackend::FormatDecimal(
-        fmt, hostNumber.c_str(), static_cast<std::int32_t>(hostNumber.size()),
-        resultLength > 0 ? hostBuffer.data() : nullptr, resultLength, posPtr, &outgoing);
-    CopyFormattedOutput(result, resultLength, hostBuffer, len, outgoing, __func__);
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultLength, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    hostPos = initialPos;
+                                    return Icu::NumberFormatBackend::FormatDecimal(
+                                        slot->handle, hostNumber.c_str(), static_cast<std::int32_t>(hostNumber.size()),
+                                        buf, cap, position ? &hostPos : nullptr, st);
+                                });
+    }
     if (position && !CopyOut(position, &hostPos, sizeof(hostPos))) {
         throw std::invalid_argument("unum_formatDecimal: unwritable position");
     }
@@ -284,16 +366,21 @@ std::int32_t APS5_VABI unum_getSymbol_nid_postfix(const UNumberFormat* format, s
     if (!status) return 0;
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
-    if (!IsRegisteredFormat(format) || (buffer == nullptr ? size != 0 : size < 0)) {
+    const auto slot = AcquireFormat(format);
+    if (!slot || (buffer == nullptr ? size != 0 : size < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
 
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(std::max<std::int32_t>(size, 0)));
     std::int32_t outgoing = incoming;
-    const std::int32_t len = Icu::NumberFormatBackend::GetSymbol(
-        format, symbol, size > 0 ? hostBuffer.data() : nullptr, size, &outgoing);
-    CopyFormattedOutput(buffer, size, hostBuffer, len, outgoing, __func__);
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(buffer, size, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    return Icu::NumberFormatBackend::GetSymbol(slot->handle, symbol, buf, cap, st);
+                                });
+    }
     WriteStatus(status, incoming, outgoing, __func__);
     return len;
 }
@@ -302,30 +389,38 @@ std::int32_t APS5_VABI unum_getTextAttribute_nid_postfix(const UNumberFormat* fm
                                                          std::int32_t resultLength, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
-    if (!IsRegisteredFormat(fmt) || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
+    const auto slot = AcquireFormat(fmt);
+    if (!slot || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
 
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(std::max<std::int32_t>(resultLength, 0)));
     std::int32_t outgoing = incoming;
-    const std::int32_t len = Icu::NumberFormatBackend::GetTextAttribute(
-        fmt, tag, resultLength > 0 ? hostBuffer.data() : nullptr, resultLength, &outgoing);
-    CopyFormattedOutput(result, resultLength, hostBuffer, len, outgoing, __func__);
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultLength, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    return Icu::NumberFormatBackend::GetTextAttribute(slot->handle, tag, buf, cap, st);
+                                });
+    }
     WriteStatus(status, incoming, outgoing, __func__);
     return len;
 }
 
 void APS5_VABI unum_setAttribute_nid_postfix(UNumberFormat* fmt, std::int32_t attr, std::int32_t newValue) {
-    if (!IsRegisteredFormat(fmt)) return;
-    Icu::NumberFormatBackend::SetAttribute(fmt, attr, newValue);
+    const auto slot = AcquireFormat(fmt);
+    if (!slot) return;
+    std::lock_guard slotLock(slot->mutex);
+    Icu::NumberFormatBackend::SetAttribute(slot->handle, attr, newValue);
 }
 
 void APS5_VABI unum_setTextAttribute_nid_postfix(UNumberFormat* fmt, std::int32_t tag, const char16_t* newValue,
                                                  std::int32_t newValueLength, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
-    if (!IsRegisteredFormat(fmt) || newValueLength < -1 || (!newValue && newValueLength > 0)) {
+    const auto slot = AcquireFormat(fmt);
+    if (!slot || newValueLength < -1 || (!newValue && newValueLength > 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return;
     }
@@ -340,7 +435,10 @@ void APS5_VABI unum_setTextAttribute_nid_postfix(UNumberFormat* fmt, std::int32_
     }
 
     std::int32_t outgoing = incoming;
-    Icu::NumberFormatBackend::SetTextAttribute(fmt, tag, valuePtr, hostValueLen, &outgoing);
+    {
+        std::lock_guard slotLock(slot->mutex);
+        Icu::NumberFormatBackend::SetTextAttribute(slot->handle, tag, valuePtr, hostValueLen, &outgoing);
+    }
     WriteStatus(status, incoming, outgoing, __func__);
 }
 

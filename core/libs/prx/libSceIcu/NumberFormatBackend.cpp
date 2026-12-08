@@ -1,4 +1,7 @@
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
+#include "unicode/decimfmt.h"
+#include "unicode/numfmt.h"
+#include "unicode/rbnf.h"
 #include "unicode/unum.h"
 #include <cstdint>
 #include <cstring>
@@ -19,6 +22,14 @@ void* Open(std::int32_t style, const char16_t* pattern, std::int32_t patternLeng
     }
     UNumberFormat* fmt = unum_open(static_cast<UNumberFormatStyle>(style), pattern, patternLength, locale,
                                    parseErrorPtr, &local);
+    if (fmt) {
+        const auto* nf = reinterpret_cast<const icu::NumberFormat*>(fmt);
+        if (!dynamic_cast<const icu::DecimalFormat*>(nf) && !dynamic_cast<const icu::RuleBasedNumberFormat*>(nf)) {
+            unum_close(fmt);
+            fmt = nullptr;
+            local = U_UNSUPPORTED_ERROR;
+        }
+    }
     if (parseError) {
         std::memcpy(parseError, &hostParseError, sizeof(hostParseError));
     }
