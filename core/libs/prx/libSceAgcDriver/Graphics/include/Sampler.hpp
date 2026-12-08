@@ -9,13 +9,24 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 
 namespace AgcDriver::Graphics {
 
+struct BorderComponentMapping {
+    VkComponentMapping components{};
+    bool srgb = false;
+};
+
+struct OpaqueBlackPairing {
+    BorderComponentMapping view;
+    std::array<std::uint8_t, 4> dstSel{};
+};
+
 class Sampler {
 public:
-    Sampler(const Context& context, const GuestSamplerResource& descriptor);
+    Sampler(const Context& context, const GuestSamplerResource& descriptor, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt);
     ~Sampler();
     Sampler(const Sampler&) = delete;
     Sampler& operator=(const Sampler&) = delete;
@@ -25,12 +36,14 @@ public:
     VkSampler Handle() const;
     bool RequiresFilterMinmax() const;
     bool ReadsOpaqueBlackBorder() const;
-    bool RequiresNonSeamlessCube() const;
+    const std::optional<BorderComponentMapping>& BorderMapping() const { return borderMapping; }
     static void Validate(const Context& context, const GuestSamplerResource& descriptor);
     static bool ShaderAppliesLodBias(const GuestSamplerResource& descriptor);
     static bool ReadsOpaqueBlackBorder(const GuestSamplerResource& descriptor);
 
 private:
+    friend class SamplerCache;
+
     void release() noexcept;
 
     Context context;
@@ -39,7 +52,8 @@ private:
     VkSampler sampler = VK_NULL_HANDLE;
     bool requiresFilterMinmax = false;
     bool opaqueBlackBorder = false;
-    bool requiresNonSeamlessCube = false;
+    std::optional<BorderComponentMapping> borderMapping;
+    bool customBorder = false;
 };
 
 // One VkSampler per distinct S# (its 4 words plus the shader's depth-compare use and the
@@ -53,7 +67,7 @@ public:
     explicit SamplerCache(std::size_t capacity = 1024);
     SamplerCache(const SamplerCache&) = delete;
     SamplerCache& operator=(const SamplerCache&) = delete;
-    std::shared_ptr<Sampler> Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false);
+    std::shared_ptr<Sampler> Get(const Context& context, std::span<const std::uint32_t> words, bool compareEnable, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false, const std::optional<BorderComponentMapping>& borderMapping = std::nullopt, const BorderColor* tableColor = nullptr);
     // APS5_PROFILE_DRAW counters: lookups served by an existing sampler, and samplers created.
     std::uint64_t Hits() const { return hits; }
     std::uint64_t Misses() const { return misses; }
@@ -64,7 +78,7 @@ private:
         std::uint64_t lastUse;
     };
     AgcDriver::Mutex mutex;
-    std::map<std::array<std::uint32_t, 5>, Entry> entries;
+    std::map<std::array<std::uint32_t, 9>, Entry> entries;
     std::uint64_t clock = 0;
     std::size_t capacity;
     std::uint64_t hits = 0;
@@ -74,7 +88,9 @@ private:
 void RequireFilterMinmax(const Context& context, VkFormat format, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
 bool ForcesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
 void RequireBorderSwizzle(std::uint32_t bcSwizzle, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
-void RequireNonSeamlessCube(bool cube, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
+std::uint32_t BorderMappingKey(const std::optional<BorderComponentMapping>& mapping);
+std::optional<BorderComponentMapping> OpaqueBlackBorderMapping(const Context& context, std::span<const OpaqueBlackPairing> pairings);
+bool CheckOpaqueBlackPairing(const Context& context, const OpaqueBlackPairing& pairing, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
 void RequireDisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers);
 
 }

@@ -1,8 +1,13 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -11,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -370,6 +376,128 @@ void TestGuardedPointers() {
         std::uint8_t out[64]{};
         RequireInvalidArgument([&] { Slot<Create>(app, 3)(&app, out, &index, sizeof(out), nullptr, nullptr); });
     }
+    {
+        GuardedPage guardPage;
+        guardPage.SetInaccessible();
+        GuardedPage roPage;
+        roPage.SetReadOnly();
+
+        const std::vector<std::uint8_t> packet = Packet(30, 0x54455354u, 8);
+        WebRtcRtcpApp validApp = Default();
+        Require(ParsePacket(validApp, packet));
+        WebRtcBuffer built{};
+        const int allocsBefore = allocations;
+        const int freesBefore = frees;
+        errno = 57;
+
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(guardPage.As<WebRtcBuffer>(), &validApp);
+        });
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(roPage.As<WebRtcBuffer>(), &validApp);
+        });
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, guardPage.As<void>());
+        });
+
+        const void* badVtablePtr = guardPage.As<void>();
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, &badVtablePtr);
+        });
+
+        const void* nonExecVtable[4] = {nullptr, nullptr, roPage.As<void>(), roPage.As<void>()};
+        const void* nonExecObj = nonExecVtable;
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, &nonExecObj);
+        });
+
+        const void* halfNonExecVtable[4] = {
+            nullptr, nullptr,
+            const_cast<void*>(static_cast<const void* const*>(validApp.vtable)[2]),
+            roPage.As<void>()
+        };
+        const void* halfNonExecObj = halfNonExecVtable;
+        RequireInvalidArgument([&] {
+            _ZNK6webrtc4rtcp10RtcpPacket5BuildEv_nid_postfix(&built, &halfNonExecObj);
+        });
+
+        Require(errno == 57);
+        Require(allocations - frees == allocsBefore - freesBefore);
+        _ZN6webrtc4rtcp3AppD1Ev_nid_postfix(&validApp);
+    }
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    GuardedPage roPage;
+    roPage.SetReadOnly();
+    const std::vector<std::uint8_t> packet = Packet(30, 0x54455354u, 8);
+    WebRtcRtcpCommonHeader header{};
+    Require(_ZN6webrtc4rtcp12CommonHeader5ParseEPKhm_nid_postfix(&header, packet.data(), packet.size()));
+
+    {
+        const ScopedHostWriteHook hook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcRtcpApp>());
+        g_expectedHostWriteSize = sizeof(WebRtcRtcpApp);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc4rtcp3AppC1Ev_nid_postfix(roPage.As<WebRtcRtcpApp>()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(roPage.As<WebRtcRtcpApp>(), &header); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcRtcpApp appWithRoData = Default();
+        appWithRoData.data.data = roPage.As<std::uint8_t>();
+        appWithRoData.data.capacity = 8;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::uint8_t>());
+        g_expectedHostWriteSize = 8;
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(&appWithRoData, &header); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcRtcpApp validApp = Default();
+        Require(_ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(&validApp, &header));
+        std::vector<std::uint8_t> outBuf(64, 0);
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::size_t>());
+        g_expectedHostWriteSize = sizeof(std::size_t);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { Slot<Create>(validApp, 3)(&validApp, outBuf.data(), roPage.As<std::size_t>(), outBuf.size(), nullptr, nullptr); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        std::size_t index = 0;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::uint8_t>());
+        g_expectedHostWriteSize = packet.size();
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { Slot<Create>(validApp, 3)(&validApp, roPage.As<std::uint8_t>(), &index, packet.size(), nullptr, nullptr); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        _ZN6webrtc4rtcp3AppD1Ev_nid_postfix(&validApp);
+    }
 }
 
 }
@@ -395,5 +523,6 @@ int main() {
     TestNullConstructorThrows();
     TestGuardedPointers();
     TestBuild();
+    TestHostWriteGuards();
     return 0;
 }

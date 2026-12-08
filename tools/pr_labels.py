@@ -10,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import performance_compare
 
-UNBLOCKS = re.compile(r'Unblocks:[ \t]*([^\r\n]*(?:\r?\n[ \t]*[-*][ \t]+(?!\[[ xX]\])[^\r\n]*)*)')
+UNBLOCKS = re.compile(r'^ {0,3}(?:[-*+][ \t]+)?Unblocks:[ \t]*([^\r\n]*(?:\r?\n[ \t]*[-*][ \t]+(?!\[[ xX]\])[^\r\n]*)*)',
+                      re.M)
 CHECKLIST_UNBLOCKS = re.compile(r"^[ \t]*-[ \t]*\[[ xX]\][ \t]*Unblocks:[ \t]*([^\r\n]*(?:\r?\n[ \t]*[-*][ \t]+(?!\[[ xX]\])[^\r\n]*)*)", re.M)
 TITLE_ID = re.compile(r"(?<![A-Za-z0-9])[A-Z]{4}\d{5}(?!\d)")
 NONE = re.compile(r"[-*_ \t\r\n]*none\b", re.I)
@@ -39,7 +40,9 @@ def gh(*args, attempts=3, delay=0.5):
         if result.returncode == 0:
             return result.stdout
         transient = any(code in result.stderr for code in ("500", "502", "503", "504", "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
-                                                          "A connection attempt failed because the connected party did not properly respond"))
+                                                          "A connection attempt failed because the connected party did not properly respond",
+                                                          "An existing connection was forcibly closed by the remote host",
+                                                          "An established connection was aborted"))
         if attempt + 1 == attempts or not transient:
             raise subprocess.CalledProcessError(result.returncode, ["gh", *args], output=result.stdout, stderr=result.stderr)
         time.sleep(delay * (2 ** attempt))
@@ -196,6 +199,8 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="print the planned changes and write nothing")
     parser.add_argument("--json", action="store_true", help="emit a dry-run plan as JSON")
     args = parser.parse_args(argv)
+    if args.pr is not None and args.pr < 1:
+        parser.error("--pr must be positive")
     if args.json and not args.dry_run:
         parser.error("--json requires --dry-run")
     try:

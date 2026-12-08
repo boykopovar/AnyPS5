@@ -11,6 +11,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -477,6 +478,45 @@ void testToggleLatch() {
     check(!latch.Held(cross) && !latch.Held(square), "clearing releases every toggled button");
 }
 
+void testTurboBindings() {
+    const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    const auto turboKey = Pad::InputBinding{SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::Cross, 0, 0, 0, Pad::InputMode::Turbo};
+    auto turbo = defaults();
+    turbo.bindings.push_back(turboKey);
+    Pad::KeyboardMouse keyboardMouse(turbo);
+    const auto buttonsAt = [&keyboardMouse](Pad::KeyboardMouse::Clock::time_point when) {
+        keyboardMouse.Advance(when);
+        return keyboardMouse.Compose(PadInputState{}).buttons;
+    };
+
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    check((buttonsAt(start + std::chrono::milliseconds(10)) & cross) != 0, "a turbo key holds the button on in the first half of the period");
+    check((buttonsAt(start + std::chrono::milliseconds(60)) & cross) == 0, "a turbo key lets the button off in the second half");
+    check((buttonsAt(start + std::chrono::milliseconds(110)) & cross) != 0, "a turbo key pulses again at 10 Hz by default");
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, false), start + std::chrono::milliseconds(120));
+    check((buttonsAt(start + std::chrono::milliseconds(130)) & cross) == 0, "releasing a turbo key stops the pulse");
+
+    auto slow = defaults();
+    slow.settings.turboRateHz = 2;
+    slow.bindings.push_back(turboKey);
+    Pad::KeyboardMouse slowMouse(slow);
+    slowMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    slowMouse.Advance(start + std::chrono::milliseconds(200));
+    check((slowMouse.Compose(PadInputState{}).buttons & cross) != 0, "TurboRateHz 2 keeps the button on for the first 250 ms");
+    slowMouse.Advance(start + std::chrono::milliseconds(300));
+    check((slowMouse.Compose(PadInputState{}).buttons & cross) == 0, "TurboRateHz 2 lets the button off for the next 250 ms");
+
+    auto mixed = defaults();
+    mixed.toggleButtons = cross;
+    mixed.bindings.push_back(turboKey);
+    Pad::KeyboardMouse mixedMouse(mixed);
+    mixedMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    mixedMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, false), start + std::chrono::milliseconds(10));
+    mixedMouse.Advance(start + std::chrono::milliseconds(200));
+    check((mixedMouse.Compose(PadInputState{}).buttons & cross) == 0, "a turbo key does not toggle the latch of a listed action");
+}
+
 void testToggleActions() {
     const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
     const auto circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
@@ -559,6 +599,26 @@ void testToggleRequests() {
     repeated.key.repeat = 1;
     check(!keyboardMouse.HandleEvent(repeated, now).screenshot, "a repeated F12 asks for nothing");
     check(!keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F12, false), now).screenshot, "releasing F12 asks for nothing");
+}
+
+void testMouseModeShortcut() {
+    Pad::KeyboardMouse keyboardMouse(defaults());
+    check(std::string_view(keyboardMouse.MouseModeShortcut(false)) == "F7", "the default hint names F7");
+    auto custom = defaults();
+    std::erase_if(custom.bindings, [](const Pad::InputBinding& binding) { return binding.control == Pad::InputControl::ToggleMouse; });
+    custom.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::Middle, Pad::InputControl::ToggleMouse});
+    keyboardMouse.Replace(custom);
+    check(std::string_view(keyboardMouse.MouseModeShortcut(false)) == "Middle click", "a mouse-only binding names the button");
+    check(std::string_view(keyboardMouse.MouseModeShortcut(true)).empty(), "a guest mouse hides the unavailable mouse binding");
+    keyboardMouse.SetMouseMode(true);
+    check(std::string_view(keyboardMouse.MouseModeShortcut(true)) == "Middle click", "the mouse binding can turn off active capture");
+    custom.bindings.push_back({SDL_SCANCODE_F4, Pad::MouseButton::None, Pad::InputControl::ToggleMouse});
+    keyboardMouse.Replace(custom);
+    check(std::string_view(keyboardMouse.MouseModeShortcut(true)) == "F4", "a reloaded keyboard binding supplies the hint");
+    check(keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F4, true), Pad::KeyboardMouse::Clock::now()).toggleMouse, "the hint names the actual toggle key");
+    custom.bindings.back().key = SDL_SCANCODE_KP_MULTIPLY;
+    keyboardMouse.Replace(custom);
+    check(std::string_view(keyboardMouse.MouseModeShortcut(true)) == "Keypad multiply", "a key outside the overlay font uses a readable label");
 }
 
 void testShowPadStatus() {
@@ -727,7 +787,14 @@ void testTitleReadsMouse() {
     check((keyboardMouse.Compose(PadInputState{}).buttons & down) != 0, "wheel down in mouse mode did not press Down while the title reads the mouse");
     check(keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_MIDDLE, true), now).toggleMouse, "a middle click in mouse mode did not ask to leave mouse mode while the title reads the mouse");
     keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_MIDDLE, false), now);
+    keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
+    keyboardMouse.SetMouseMode(false);
+    const auto handedOff = keyboardMouse.Compose(PadInputState{});
+    check((handedOff.buttons & square) == 0, "returning mouse control to the title left a pad button held");
+    check((handedOff.buttons & wheelDirections) == 0, "returning mouse control to the title left a wheel pulse active");
+    check(handedOff.sticks[1] == 0, "returning mouse control to the title released the held keyboard stick binding");
     keyboardMouse.SetTitleReadsMouse(false);
+    keyboardMouse.SetMouseMode(true);
     keyboardMouse.HandleEvent(PadSimulation::WheelEvent(1), now);
     check((keyboardMouse.Compose(PadInputState{}).buttons & up) != 0, "wheel bindings did not resume after the title stopped reading the mouse");
     for (int step = 1; step <= 40; ++step) {
@@ -900,8 +967,10 @@ int main() {
             {"focus loss releases the mouse", testFocusLossReleasesMouse},
             {"toggle latch", testToggleLatch},
             {"toggle actions", testToggleActions},
+            {"turbo bindings", testTurboBindings},
             {"shake", testShake},
             {"toggle requests", testToggleRequests},
+            {"mouse mode shortcut", testMouseModeShortcut},
             {"show pad status", testShowPadStatus},
             {"volume up request", testVolumeUpRequest},
             {"volume down request", testVolumeDownRequest},

@@ -283,6 +283,93 @@ test('successful imports use the destination from a recognized profile filename'
     assert.equal(preview.textContent, 'anyps5-input.ini');
 });
 
+test('editing only the profile destination requires confirmation before reset', async t => {
+    const app = await setup(t, 'reset-dirty-profile-destination');
+    const binding = 'Cross = KEY:F\n';
+    await app.importFile('anyps5-input.PPSA00001.ini', binding);
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+    assert.equal(app.get('preview-name').textContent, 'anyps5-input.PPSA00002.ini');
+
+    app.get('reset').click();
+    await setImmediate();
+    assert.equal(app.dialogOpens(), 1);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, binding);
+
+    app.setDialogDecision('discard');
+    app.get('reset').click();
+    await setImmediate();
+    assert.equal(app.dialogOpens(), 2);
+    assert.equal(titleId.value, '');
+    assert.equal(app.get('preview').value, '');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('copying the mapping leaves an edited profile destination unsaved', async t => {
+    const app = await setup(t, 'copy-dirty-profile-destination');
+    const binding = 'Cross = KEY:F\n';
+    await app.importFile('anyps5-input.ini', binding);
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+    let copied;
+    navigator.clipboard.writeText = async text => { copied = text; };
+    app.get('copy').click();
+    await setImmediate();
+    assert.equal(copied, binding);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    const replacement = 'Square = KEY:J\n';
+    await app.importFile('anyps5-input.PPSA00003.ini', replacement);
+    assert.equal(app.dialogOpens(), 1);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, binding);
+
+    app.setDialogDecision('discard');
+    await app.importFile('anyps5-input.PPSA00003.ini', replacement);
+    assert.equal(app.dialogOpens(), 2);
+    assert.equal(titleId.value, 'PPSA00003');
+    assert.equal(app.get('preview').value, replacement);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('importing the destination already entered applies without a discard prompt', async t => {
+    const app = await setup(t, 'import-matches-edited-profile-destination');
+    await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:F\n');
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    const replacement = 'Square = KEY:J\n';
+    await app.importFile('anyps5-input.PPSA00002.ini', replacement);
+    assert.equal(app.dialogOpens(), 0);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, replacement);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('importing a custom filename preserves the dirty profile destination', async t => {
+    const app = await setup(t, 'import-keeps-dirty-profile-destination');
+    await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:F\n');
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+
+    const replacement = 'Square = KEY:J\n';
+    await app.importFile('custom.ini', replacement);
+    assert.equal(app.dialogOpens(), 0);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, replacement);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    titleId.value = 'PPSA00001';
+    titleId.dispatchEvent(new Event('input'));
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
 test('replacing a built-in search result keeps the new binding reachable until it has a value', async t => {
     const app = await setup(t, 'search-add');
     const search = app.get('search');
@@ -495,6 +582,31 @@ test('settings preserve imported spellings and keep edits across locale changes'
     app.get('copy').click();
     await setImmediate();
     assert.equal(copied, expected);
+});
+
+test('setting hints give the accepted range and built-in value in the interface language', async t => {
+    const app = await setup(t, 'input-setting-hints');
+    const hint = name => {
+        const row = app.get('input-setting-values').children.find(item => item.querySelector('span').textContent === name);
+        return row.children.find(child => child.className === 'hint');
+    };
+    assert.equal(hint('MouseCurve').textContent, '\u20660.2–5\u2069 · Built-in: 1');
+    assert.equal(inputSetting(app, 'MouseCurve').getAttribute('aria-describedby'), `${hint('MouseCurve').id} input-settings-help`);
+    const curveName = app.get('input-setting-values').children.find(item => item.querySelector('span').textContent === 'MouseCurve').querySelector('span');
+    assert.equal(inputSetting(app, 'MouseCurve').getAttribute('aria-labelledby'), curveName.id);
+    assert.equal(hint('MouseSensitivity').textContent, '\u20660 < x ≤ 10\u2069 · Built-in: 1');
+    for (const [value, invalid] of [['0', 'true'], ['0.001', 'false'], ['10', 'false'], ['10.001', 'true']]) {
+        editInputSetting(app, 'MouseSensitivity', value);
+        assert.equal(inputSetting(app, 'MouseSensitivity').getAttribute('aria-invalid'), invalid, value);
+    }
+    editInputSetting(app, 'MouseSensitivity', '');
+    assert.equal(hint('MouseStickTarget').textContent, 'Built-in: Right');
+    assert.equal(hint('ToggleActions'), undefined);
+    assert.equal(inputSetting(app, 'ToggleActions').getAttribute('aria-describedby'), 'input-settings-help');
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'fr';
+    select.dispatchEvent(new Event('change'));
+    assert.equal(hint('LeftStickDeadzone').textContent, '\u20660–90\u2069 · Par défaut : 0');
 });
 
 test('reset ignores restored settings order but prompts for an invalid draft', async t => {
