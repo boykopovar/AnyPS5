@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -4654,7 +4655,12 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
     constexpr std::size_t unit = 65536;
     constexpr std::size_t copied = 3 * unit;
     bool passed = true;
+    const bool compared = std::getenv("APS5_COMPARE_SPARSE_UPLOADS") != nullptr;
     for (const bool writable : {false, true}) {
+        if (writable && compared) {
+            std::cout << "sparse buffer holes: the writable cases do not take the compared upload and run without APS5_COMPARE_SPARSE_UPLOADS\n";
+            continue;
+        }
         for (const std::string shape : {"interior", "shortened", "committed", "decommitted", "hollowed"}) {
             const auto name = std::string(writable ? "writable " : "readable ") + shape;
             try {
