@@ -1,7 +1,10 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <mutex>
 
@@ -63,7 +66,9 @@ int APS5_VABI sceAppMessagingTryGetEventFlag(std::uint64_t mask, std::uint64_t* 
     if (!flags) return AppMessagingNullPointer;
     std::lock_guard lock(flagMutex);
     const std::uint64_t value = eventFlags & mask;
-    *flags = value;
+    const GuestArena::HostWrite guard(flags, sizeof(value));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(flags, sizeof(value))) return AppMessagingNullPointer;
+    std::memcpy(flags, &value, sizeof(value));
     if (clear) eventFlags &= ~value;
     return 0;
 }
