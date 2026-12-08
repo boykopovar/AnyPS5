@@ -1064,6 +1064,22 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertEqual(lines[0], "9 samples")
         self.assertIn(f"4  44.4%  {unicode_name}!short", lines[2])
 
+    def test_only_file_newlines_separate_sample_records(self):
+        name = "module\u2028separator.prx"
+        build_pe(self.libs / name)
+        header = f"# module {name} {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}"
+        capture = self.root / "capture.txt"
+        for newline in ("\n", "\r\n", "\r"):
+            for record in (f"{name}+0x1011 2", f"{name} 0x1011 2 2"):
+                with self.subTest(newline=newline, record=record):
+                    capture.write_bytes(("\ufeff" + newline.join((header, record))).encode("utf-8"))
+                    samples = symbolize_samples.load(capture)
+                    symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers, False)
+                    total, self_counts, inclusive = symbolize_samples.sample_counts(symbolizer, samples)
+                    self.assertEqual(total, 2)
+                    self.assertEqual(self_counts, {f"{name}!short": 2})
+                    self.assertEqual(inclusive, self_counts)
+
     def test_unusable_inputs_are_usage_errors(self):
         good = self.root / "good.collapsed.txt"
         good.write_text("libSceAgcDriver.prx+0x1011 1\n", encoding="utf-8")

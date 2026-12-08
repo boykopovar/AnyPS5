@@ -358,7 +358,7 @@ class Samples:
 
 
 def load(path, thread=None):
-    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    lines = Path(path).read_text(encoding="utf-8-sig").split("\n")
     samples = Samples()
     samples.headers = read_headers(lines, path)
     current = None
