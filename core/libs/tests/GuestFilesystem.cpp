@@ -332,14 +332,29 @@ static void TestOriginalGuestModulePreference() {
              std::string_view("\x7f" "ELF\x02\x01\0\0\0\0\0\0\0\0\0\0\x18\xfe", 18),
          }) {
         { std::ofstream file(original, std::ios::binary); file.write(header.data(), header.size()); }
-        Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == converted);
+        Require(ResolvePreferredModulePath_nid_no_patch(guest) == converted);
+        Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == original);
+        Require(ResolveArchivedPath_nid_no_patch(guest, true) == original);
         Require(ResolvePath_nid_no_patch(guest) == original);
+        FileStat status{};
+        Require(sceKernelStat(guest, &status) == 0 && status.st_size == static_cast<std::int64_t>(header.size()));
+        Require(lstat_nid_postfix(guest, &status) == 0 && status.st_size == static_cast<std::int64_t>(header.size()));
+        const int fd = sceKernelOpen(guest, 0, 0);
+        Require(fd >= 0);
+        std::string contents(header.size(), '\0');
+        Require(sceKernelRead(fd, contents.data(), contents.size()) == static_cast<std::int64_t>(header.size()));
+        Require(sceKernelClose(fd) == 0);
+        Require(contents == header);
     }
+    Require(std::filesystem::remove(original));
+    Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == converted);
+    Require(ResolveArchivedPath_nid_no_patch(guest, true) == converted);
+    { std::ofstream file(original, std::ios::binary); file.write("\x4f\x15\x3d\x1d", 4); }
     Require(std::filesystem::remove(converted));
-    Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == original);
+    Require(ResolvePreferredModulePath_nid_no_patch(guest) == original);
     { std::ofstream file(converted); file << "converted-module"; }
     { std::ofstream file(original); file << "native-module"; }
-    Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == original);
+    Require(ResolvePreferredModulePath_nid_no_patch(guest) == original);
     RemovePathAlias_nid_no_patch("/module-test");
     std::filesystem::remove_all(root);
 }
