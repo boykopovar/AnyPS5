@@ -1,0 +1,5 @@
+# libSceNpManager
+
+## change [sceNpPollAsync]
+
+- [sceNpPollAsync](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - a null result pointer returns `SCE_NP_ERROR_INVALID_ARGUMENT` before the id is read, an absent or deleted id returns `SCE_NP_ERROR_REQUEST_NOT_FOUND`, and a synchronous request from `sceNpCreateRequest` returns `SCE_NP_ERROR_INVALID_ID` (`0x80550015`) without writing `*result` in both `sceNpPollAsync` and `sceNpWaitAsync`, as firmware 13.42 does ([run in an emulator](https://github.com/boykopovar/AnyPS5/issues/9277#issuecomment-6932568932), not on a console). Live async requests from `sceNpCreateAsyncRequest` still report `0` with `SCE_NP_ERROR_SIGNED_OUT`, as [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/81be949167d0060b08f26dc3e055a0b640d129c8/src/core/libraries/np/np_manager.cpp) does, rather than firmware 13.42's SDK-version-dependent pending/blocking behaviour or work-in-flight state machine ([#9277](https://github.com/boykopovar/AnyPS5/issues/9277))
