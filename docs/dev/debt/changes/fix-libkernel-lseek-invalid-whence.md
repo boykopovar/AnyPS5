@@ -1,0 +1,5 @@
+# libkernel
+
+## add Functional
+
+- [sceKernelLseek and lseek with a whence other than 0, 1 or 2](../../../core/libs/prx/libkernel/File/src/Open.cpp) (libkernel) check the descriptor first, as FreeBSD 11.4's [`kern_lseek`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/vfs_syscalls.c#L1713-L1728) does before `fo_seek`: a closed descriptor returns `EBADF` and an unseekable one (pipe, socket, kqueue, ksem) `ESPIPE`. The host descriptor is checked with a `SEEK_CUR` query that does not move the offset; app-archive files and directory descriptors count as seekable. On a seekable descriptor, a value other than 3 or 4 returns `EINVAL`, as [`vn_seek`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/vfs_vnops.c#L2264-L2271) does. 3 and 4 are `SEEK_DATA` and `SEEK_HOLE`, which FreeBSD 11.4 passes to the file system's `FIOSEEKDATA`/`FIOSEEKHOLE` ioctl; they are not modelled: `sceKernelLseek` throws and `lseek` returns `EINVAL`. Console behaviour is unmeasured.
