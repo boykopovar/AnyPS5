@@ -676,6 +676,7 @@ public:
     static Recorder* Active();
     void NoteDeviceLost() const noexcept { deviceLost.store(true, std::memory_order_relaxed); }
     bool DeviceLost() const noexcept { return deviceLost.load(std::memory_order_relaxed); }
+    static bool CanReadWithoutFlush(std::uint64_t address, std::size_t bytes);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
     VkDevice Device() const { return context.device; }

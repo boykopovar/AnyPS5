@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStageTimingKeys.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -1498,6 +1499,7 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
         std::lock_guard lock(liveRecordersMutex);
         liveRecorders.push_back(id);
     }
+    if (context.bufferPool) context.bufferPool->AttachRecorder(id);
     // Idempotent: the same hook for every recorder (the deferred lists are per thread, not per recorder).
     GuestMemory::SetGpuUnlockHook(&ReleaseDeferredKeeps);
     if (ProcTable() && context.deviceProc != nullptr) {
@@ -1570,6 +1572,7 @@ Recorder::~Recorder() {
         }
     }
     setWriteOnlyHazards(false);
+    if (context.bufferPool) context.bufferPool->DetachRecorder(id);
     ForgetHtileMasks_nid_no_patch(id);
     progressWatcher.reset();
     holdKept.clear();
@@ -1884,6 +1887,13 @@ CommandState& Recorder::GraphicsState() {
 
 Recorder* Recorder::Active() {
     return activeRecorder;
+}
+
+bool Recorder::CanReadWithoutFlush(std::uint64_t address, std::size_t bytes) {
+    const auto hook = GuestMemory::CurrentFlushHook();
+    if (!hook) return true;
+    return hook == &FlushForAccess && HookSnapshotEnabled() && HookClearAccess() && !HookFlushCpuBlocks() &&
+           !(QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) && ClearAccess(address, bytes);
 }
 
 void Recorder::Activate() {
@@ -3939,7 +3949,7 @@ std::shared_ptr<DeviceBuffer> Recorder::UploadScratchBuffer(UploadScratch kind, 
     ensureOpen();
     auto& scratch = open->uploadScratch[static_cast<std::size_t>(kind)];
     if (scratch == nullptr || scratch->Size() < bytes) {
-        const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (kind == UploadScratch::Tiled ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         scratch = std::make_shared<DeviceBuffer>(context, bytes, usage);
         Keep(scratch, bytes);
     }
@@ -5392,6 +5402,7 @@ void Recorder::Submit() {
         newestSubmitted = submitted.serial;
         newestSubmittedAt = submitted.submittedAt;
     }
+    if (context.bufferPool) context.bufferPool->NoteSubmitted(id, submitted.serial);
     submissionSerial.fetch_add(1, std::memory_order_relaxed);
     if (progressWatcher) progressWatcher->Submitted(submitted.serial);
     if (activeRecorder == this) pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -5973,6 +5984,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
                 BdaResources::NoteFinished(recorder.context.device, batch->serial);
             } catch (...) {
             }
+            if (recorder.context.bufferPool) recorder.context.bufferPool->NoteFinished(recorder.id, batch->serial);
         }
     } finishingScope{*this, batch.get()};
     batch->nextFinishing = finishing;
