@@ -140,6 +140,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (discovered.contains(path)) throw Domain::RelinkerException("Duplicate module path: " + Io::Utf8Path(path));
         paths.push_back(path);
         auto image = GuestImageReader().Read(path, std::move(module.Bytes), windows, functionSymbolRoots);
+        if ((windows || macos) && image.HasTlsDescriptors)
+            throw Domain::RelinkerException("TLS descriptors in guest modules require Linux output: " + Io::Utf8Path(path));
         image.PatchedRanges = std::move(module.PatchedRanges);
         discovered.emplace(path, std::move(image));
     }
@@ -318,6 +320,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (declaresHost(executableModules[offset / 24])) continue;
         const auto shared = sharedExports.find(base);
         std::size_t needed = 0;
+        std::size_t neededProvider = images.size();
         if (shared != sharedExports.end()) {
             for (const auto provider : shared->second) {
                 const auto& file = images[provider].SourcePath.filename().string();
@@ -325,6 +328,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (std::find(neededNames.begin(), neededNames.end(), file) == neededNames.end() &&
                     (soname.empty() || std::find(neededNames.begin(), neededNames.end(), soname) == neededNames.end())) continue;
                 if (++needed > 1) break;
+                neededProvider = provider;
             }
         }
         const auto declared = windows || executableModules[offset / 24].empty() ? guestNames.end() : findGuest(executableModules[offset / 24]);
@@ -335,6 +339,21 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (candidate != found->second.end()) declaredProvider = &*candidate;
         }
         if (needed != 1 && declaredProvider == nullptr) rejectSharedImport(base, Io::Utf8Path(inputPath));
+        if (windows && (dynamic.DynSymData[offset + 4] & 15) == 6 && executableReferences[offset / 24]) {
+            const auto& library = executableModules[offset / 24];
+            const auto guest = library.empty() ? guestNames.end() : findGuest(library);
+            const GuestExport* provider = nullptr;
+            if (found != exports.end()) {
+                for (const auto& candidate : found->second) {
+                    if (!library.empty() && (guest == guestNames.end() || guest->second != candidate.Provider)) continue;
+                    if (provider != nullptr) throw Domain::RelinkerException("Ambiguous guest import after stripping #: " + name);
+                    provider = &candidate;
+                }
+            }
+            if (provider == nullptr) throw Domain::RelinkerException("Windows executable TLS import requires a guest TLS export: " + name);
+            if (provider->Type != 6) throw Domain::RelinkerException("Guest import/export type mismatch: " + name);
+            dynamic.GuestTlsImportSymbols.insert(offset / 24);
+        }
         if (!windows && found != exports.end() && (declared == guestNames.end() || declaredProvider != nullptr)) {
             if (declaredProvider != nullptr) {
                 const auto type = dynamic.DynSymData[offset + 4] & 15;
@@ -346,6 +365,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (executableReferences[offset / 24]) {
                 if (declaredProvider != nullptr) rejectHostInvisible(*declaredProvider, name, Io::Utf8Path(inputPath));
                 else if (found->second.size() == 1) rejectHostInvisible(found->second.front(), name, Io::Utf8Path(inputPath));
+                else if (needed == 1)
+                    for (const auto& candidate : found->second)
+                        if (candidate.Provider == neededProvider) rejectHostInvisible(candidate, name, Io::Utf8Path(inputPath));
                 if (declaredProvider != nullptr) executableProviders.insert(declared->second);
                 else if (found->second.size() == 1) executableProviders.insert(found->second.front().Provider);
             }
@@ -607,8 +629,11 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const bool hasEhFrame = sceImage || std::any_of(image.Headers.begin(), image.Headers.end(), [](const Domain::ProgramHeader& header) { return header.Type == 0x6474e550; });
         const auto unwindFunctions = hasEhFrame ? UnusedNidFilter::ReadExceptionFunctions(image.Bytes, image.Headers, {}, {}) : std::vector<UnusedNidFilter::StrictCodeRegion>{};
         const auto dataTables = DataTableRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size());
+        auto loweredData = dataTables;
+        if (toIntel)
+            for (const auto& range : SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size())) loweredData.push_back(range);
         const auto loweringTarget = toIntel ? target : Codegen::Amd64OnlyTarget::FlushOnly;
-        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos)->Convert(std::move(image.Bytes), image.Headers, dataTables);
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos)->Convert(std::move(image.Bytes), image.Headers, loweredData);
         image.Trampolines = std::move(converted.Trampolines);
         image.Bytes = std::move(converted.Bytes);
         if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
