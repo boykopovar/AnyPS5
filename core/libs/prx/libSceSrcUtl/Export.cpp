@@ -88,12 +88,8 @@ std::size_t RateIndex(const std::uint32_t (&rates)[N], int rate) {
     return static_cast<std::size_t>(std::find(std::begin(rates), std::end(rates), static_cast<std::uint32_t>(rate)) - std::begin(rates));
 }
 
-// One delay per rate pair, stored plus one so that zero means not measured yet.
 std::array<std::atomic<int>, std::size(SRC_UTILITY_INPUT_RATES) * std::size(SRC_UTILITY_OUTPUT_RATES)> g_delaySamples{};
 
-// The delay of the resampler a handle runs (AJM codec 19): the output samples it still holds after one second of
-// input, which is what sceSrcUtilityFlush then returns. After exactly one second the filter phase is back where it
-// started, so the count does not depend on how that second was split; after other lengths it can differ by one.
 int MeasureDelaySamples(std::uint32_t inputRate, std::uint32_t outputRate, int& delay) {
     std::vector<std::uint8_t> handle(SRC_UTILITY_HANDLE_SIZE);
     if (const int status = sceSrcUtilityInitialize(1, 0, inputRate, outputRate, handle.data())) return status;
@@ -323,8 +319,6 @@ int APS5_VABI sceSrcUtilityGetDelaySamples(int inputRate, int outputRate) {
     const std::size_t output = RateIndex(SRC_UTILITY_OUTPUT_RATES, outputRate);
     if (output == std::size(SRC_UTILITY_OUTPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_OUTPUT_RATE;
     if (sceKernelIsPs4Process() == 0) {
-        // The firmware queries the compiled SDK version here and returns its error. Its SDK 5.00 delays belong to its
-        // own filter; the resampler below is the same for every SDK, so only the error is kept.
         std::int32_t version = 0;
         if (const int status = sceKernelGetProsperoCompiledSdkVersion(&version)) return status;
     }
