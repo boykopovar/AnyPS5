@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
@@ -107,11 +109,23 @@ constexpr std::uint32_t ShadowUnit2 = 0x33333333u;
 constexpr std::uint32_t BdaWrite2 = 0xDEADBEEFu;
 constexpr std::uint64_t Unit1StoreOffset = 64;
 constexpr std::uint64_t Unit2ReadOffset = 8192;
+constexpr std::uint32_t InitialUnit4 = 0x44444444u;
+constexpr std::uint32_t ShadowUnit4 = 0x4B4B4B4Bu;
 
 alignas(256) constexpr std::array<std::uint32_t, 12> LoadTwoCode{
     0x7e020280u, 0x7e0a0284u,
     0xdc308000u, 0x03000001u,
     0xdc308000u, 0x04020001u,
+    0xbf8c3f70u,
+    0xe0701000u, 0x80010301u,
+    0xe0701000u, 0x80010405u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 12> LoadAddressAndDescriptorCode{
+    0x7e020280u, 0x7e0a0284u,
+    0xdc308000u, 0x03000001u,
+    0xe0301000u, 0x80020401u,
     0xbf8c3f70u,
     0xe0701000u, 0x80010301u,
     0xe0701000u, 0x80010405u,
@@ -415,6 +429,44 @@ int main() {
         Require(StorageTexture::PublishShadowsOnly(unit3Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay scenario 4: CPU publish did not publish fresh unit3 shadow");
         SyncRecorder();
         Require(guest.Words()[(3 * Unit) / 4u] == ShadowUnit1 && guest.Words()[(3 * Unit + Unit1StoreOffset) / 4u] == BdaWrite1, "BDA shadow overlay scenario 4: guest RAM missing slab values after faulted BDA write");
+
+        {
+            const auto unit4Begin = guest.Address() + 4 * Unit;
+            std::fill(guest.Words() + (4 * Unit) / 4u, guest.Words() + (5 * Unit) / 4u, InitialUnit4);
+            ShadowFillRange(context, *import, unit4Begin, Unit, ShadowUnit4);
+            Require(AnyShadowedOverlaps(unit4Begin, Unit), "BDA shadow overlay scenario 6: unit4 is not shadowed");
+            using AgcDriver::DriverDetail::DrawPipeline;
+            std::binary_semaphore entered{0};
+            std::binary_semaphore release{0};
+            DrawPipeline::Queue0().Enqueue([&] {
+                entered.release();
+                release.acquire();
+            }, {}, 0, {}, {{unit4Begin, unit4Begin + Unit}});
+            entered.acquire();
+            struct Release {
+                std::binary_semaphore& release;
+                bool done = false;
+                void Now() {
+                    if (done) return;
+                    done = true;
+                    release.release();
+                    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush);
+                }
+                ~Release() { Now(); }
+            } held{release};
+            Require(DrawPipeline::HeldReads(unit4Begin, Unit), "BDA shadow overlay scenario 6: the queued read of unit4 is not held");
+            output.Data()[0] = 0u;
+            output.Data()[1] = 0u;
+            auto userData = MakeUserData(unit4Begin, 0u, output);
+            const auto readable = BufferDescriptor(unit4Begin, 64u);
+            userData.insert(userData.end(), readable.begin(), readable.end());
+            const auto compiled = Compile(*device, LoadAddressAndDescriptorCode, userData);
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadAddressAndDescriptorCode.data()));
+            device->WaitIdle();
+            held.Now();
+            Require(output.Data()[0] == output.Data()[1], "BDA shadow overlay scenario 6: BDA and descriptor reads of one held unit saw different bytes");
+            Require(output.Data()[0] == ShadowUnit4, "BDA shadow overlay scenario 6: reads of a held unit missed its shadow");
+        }
 
 #ifdef _WIN32
         {

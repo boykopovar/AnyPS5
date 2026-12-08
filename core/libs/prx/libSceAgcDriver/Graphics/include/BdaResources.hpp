@@ -33,6 +33,7 @@ public:
     void CheckFault(const GuestBufferMemory* memory = nullptr) const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
     std::uint64_t TakeWrittenPagesGeneration() const { return std::exchange(writtenPagesGeneration, 0); }
+    bool TakeWrittenPagesComplete() const { return std::exchange(writtenPagesComplete, true); }
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
     bool StorePages() const { return pages != nullptr; }
     void RecordStorePageGather(Recorder& recorder) const;
@@ -116,6 +117,7 @@ private:
     std::vector<SrtGuardFaults> srtGuards;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
     mutable std::uint64_t writtenPagesGeneration = 0;
+    mutable bool writtenPagesComplete = true;
 };
 
 }

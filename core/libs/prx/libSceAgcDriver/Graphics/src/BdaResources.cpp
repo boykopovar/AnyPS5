@@ -720,9 +720,13 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeWrittenPa
 void BdaResources::markWrittenPages(const BdaResources& record, const GuestBufferMemory* memory) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
     auto* words = reinterpret_cast<std::uint32_t*>(record.faultBytes().data());
+    writtenPagesComplete = false;
     Require(words[Abi::WrittenOverflowWord] == 0, "more than " + std::to_string(Abi::WrittenPageSlots) + " chunks of " + std::to_string(Abi::WrittenChunkPages) + " pages stored to through the BDA table in one use are not implemented");
     const auto count = words[Abi::WrittenCountWord];
-    if (count == 0) return;
+    if (count == 0) {
+        writtenPagesComplete = true;
+        return;
+    }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> collected;
     const auto commitCollected = [&] {
         if (collected.empty()) return;
@@ -748,6 +752,7 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
         collected.emplace_back(begin, end);
     }), "invalid BDA written-page record");
     commitCollected();
+    writtenPagesComplete = true;
     for (std::uint32_t claim = 0; claim < count; ++claim) {
         const auto slot = words[Abi::WrittenListWord + claim];
         words[Abi::WrittenSlotsWord + 2 * slot] = 0;

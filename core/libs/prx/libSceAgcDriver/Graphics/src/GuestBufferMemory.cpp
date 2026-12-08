@@ -7878,6 +7878,13 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     if (heapsEnd > heapsBegin) {
         const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
         if (shadowOverlayAllowed && context.bufferDeviceAddress && UnitShadowEnabled()) {
+            for (const auto* descriptorRanges : {&writes, &reads}) {
+                for (const auto& [begin, end] : *descriptorRanges) {
+                    const auto from = std::max(begin, heapsBegin);
+                    const auto to = std::min(end, heapsEnd);
+                    if (to > from) StorageTexture::PublishShadowsOnly(from, static_cast<std::size_t>(to - from), PublishScope::Whole, "address-based heaps");
+                }
+            }
             shadowOverlays = CollectShadowBdaOverlays(context.device, heapsBegin, queried, addressStores);
             if (recorder != nullptr) {
                 for (const auto& ov : shadowOverlays) recorder->Keep(ov.slab);
@@ -9403,9 +9410,11 @@ void GuestBufferMemory::FilterShadowOverlayWrites(std::span<const std::pair<std:
     ::AgcDriver::Graphics::FilterShadowOverlayWrites(context.device, shadowOverlays, pages);
 }
 
-void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation) {
+void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation, bool complete) {
     storedPages = mergeWrites(std::move(pages));
-    if (!shadowOverlays.empty() && !storedPages->empty() && generation != 0) {
+    if (!complete && addressStores) {
+        for (const auto& ov : shadowOverlays) StorageTexture::PublishShadowsOnly(ov.begin, static_cast<std::size_t>(ov.end - ov.begin), PublishScope::Whole, "address-based heaps");
+    } else if (!shadowOverlays.empty() && !storedPages->empty() && generation != 0) {
         AdvanceShadowOverlayWrites(context.device, shadowOverlays, *storedPages, generation);
     }
     for (auto& ov : shadowOverlays) ov.pin.reset();
