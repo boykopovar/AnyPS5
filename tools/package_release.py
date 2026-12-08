@@ -197,7 +197,10 @@ def package(platform, build, output, version):
             ("libpsl/src/LICENSE.chromium", "libpsl/LICENSE.chromium"),
             ("libpsl/list/LICENSE", "libpsl/list/LICENSE"),
             ("libpsl/list/public_suffix_list.dat", "libpsl/list/public_suffix_list.dat"),
+            ("libxml2/Copyright", "libxml2/Copyright"),
         ))
+        notices = ROOT / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt"
+        licenses.append((notices, "libs/licenses/libxml2/NOTICES.txt"))
     if "libfontconfig.prx" in expected:
         licenses.append((ROOT / "3rdparty/fontconfig/COPYING", "libs/licenses/fontconfig.txt"))
         licenses.append((ROOT / "core/libs/prx/libfontconfig/Unicode-LICENSE.txt", "libs/licenses/fontconfig-unicode.txt"))

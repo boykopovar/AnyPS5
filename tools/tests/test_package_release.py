@@ -823,6 +823,7 @@ class ReleasePackageTests(unittest.TestCase):
             "libpsl/src/LICENSE.chromium": "libpsl/LICENSE.chromium",
             "libpsl/list/LICENSE": "libpsl/list/LICENSE",
             "libpsl/list/public_suffix_list.dat": "libpsl/list/public_suffix_list.dat",
+            "libxml2/Copyright": "libxml2/Copyright",
         }
         expected = {}
         for original, member in notices.items():
@@ -831,6 +832,9 @@ class ReleasePackageTests(unittest.TestCase):
             data = (original + "\n").encode("utf-8")
             source.write_bytes(data)
             expected["libs/licenses/" + member] = data
+        supplemental = self.source / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt"
+        supplemental.write_bytes(b"Supplemental libxml2 notices\n")
+        expected["libs/licenses/libxml2/NOTICES.txt"] = supplemental.read_bytes()
         expected["libs/licenses/libjpeg-turbo/attribution.txt"] = (
             b"This software is based in part on the work of the Independent JPEG Group.\n"
         )
