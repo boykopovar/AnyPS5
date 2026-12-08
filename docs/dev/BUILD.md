@@ -506,7 +506,7 @@ Every drain of queue 0's pipelined draws that has to wait for queued items is a 
   - `cache_miss`, `cache_unchecked` (the dispatch cache is off or stamp-validated) and `verify_data`.
   - `reads_queued`: a queued item writes what the dispatch reads.
   - `writes_unbounded` and `no_recipe`.
-  - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` would have queued.
+  - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that miss queuing (on unless `APS5_NO_PIPELINE_DISPATCH_MISSES` is set) would have queued.
 - `packet`, elsewhere: `group_ahead` (group capture ahead of the packet), `metadata_pass`, `depth_render_control`, `indirect_buffer_written` and `indirect_buffer_changed`.
 - `flush`: `record`, `capped` or `submit`. `labels`: `draw_capture`.
 - `capture`: `variant_runs`, `decode_reads`, `fill_inputs`, `known_value_verify`, `unknown_write` and `shader_code`.
