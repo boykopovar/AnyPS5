@@ -84,33 +84,19 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     };
     std::string_view name = ".";
     if (path != nullptr) {
-        std::array<char, 256> bytes;
         const auto start = reinterpret_cast<std::uintptr_t>(path);
         std::size_t offset = 0;
         bool complete = false;
         while (!complete) {
             if (start > UINTPTR_MAX - offset) { errno = 14; return nullptr; }
             const auto address = start + offset;
-            const auto count = (std::min)(bytes.size(), static_cast<std::size_t>(UINTPTR_MAX - address));
-            if (count == 0) { errno = 14; return nullptr; }
-            if (copyIn(bytes.data(), reinterpret_cast<const void*>(address), count)) {
-                for (std::size_t index = 0; index < count; ++index) {
-                    if (consume(bytes[index])) {
-                        complete = true;
-                        offset += index + 1;
-                        break;
-                    }
-                }
-                if (!complete) offset += count;
-            } else {
-                char value = 0;
-                if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
-                    errno = 14;
-                    return nullptr;
-                }
-                complete = consume(value);
-                ++offset;
+            char value = 0;
+            if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+                errno = 14;
+                return nullptr;
             }
+            complete = consume(value);
+            ++offset;
         }
         if (!sawByte) name = ".";
         else if (!sawNonSlash) name = "/";

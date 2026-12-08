@@ -29,6 +29,15 @@ extern "C" char* suboptarg_nid_postfix;
 static std::uintptr_t g_hostWriteAddr = 0;
 static std::size_t g_hostWriteBytes = 0;
 static std::size_t g_hostWriteHits = 0;
+static std::uintptr_t g_hostReadBegin = 0;
+static std::uintptr_t g_hostReadEnd = 0;
+static std::size_t g_hostReadHits = 0;
+static bool g_hostReadUnexpected = false;
+
+static void HostReadHook(std::uintptr_t address, std::size_t bytes) {
+    ++g_hostReadHits;
+    if (bytes != 1 || address < g_hostReadBegin || address >= g_hostReadEnd) g_hostReadUnexpected = true;
+}
 
 static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
     if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
@@ -350,9 +359,16 @@ static void CheckBasenameGuestPath() {
     std::memcpy(path, "a/b", 4);
     char buffer[1024];
     *__error_nid_postfix() = 71;
+    g_hostReadBegin = reinterpret_cast<std::uintptr_t>(path);
+    g_hostReadEnd = g_hostReadBegin + 4;
+    g_hostReadHits = 0;
+    g_hostReadUnexpected = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&HostReadHook);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
     const char* result = basename_r_nid_postfix(path, buffer);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(g_hostReadHits == 4 && !g_hostReadUnexpected);
     Require(result == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
     std::strcpy(buffer, "kept");
     *__error_nid_postfix() = 71;
