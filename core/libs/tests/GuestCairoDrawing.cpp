@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 
@@ -55,6 +57,15 @@ std::uint32_t Pixel(CairoSurface* surface, int x, int y) {
 
 void Bounds(const double* actual, double x1, double y1, double x2, double y2) {
     assert(actual[0] == x1 && actual[1] == y1 && actual[2] == x2 && actual[3] == y2);
+}
+
+bool FaultsOnNullContext() {
+    try {
+        (void)cairo_in_fill(nullptr, 0, 0);
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("called with an input the console module faults on") != std::string::npos;
+    }
+    return false;
 }
 
 void CheckFill() {
@@ -225,7 +236,7 @@ void CheckErrorAndNullContexts() {
     Bounds(box, 0, 0, 0, 0);
     cairo_fill_extents(nullptr, nullptr, nullptr, nullptr, nullptr);
     assert(cairo_in_stroke(nullptr, 0, 0) == 0);
-    assert(cairo_in_fill(nullptr, 0, 0) == 0);
+    assert(FaultsOnNullContext());
 
     Canvas canvas = Make(4, 4);
     cairo_set_line_width(canvas.context, 4);

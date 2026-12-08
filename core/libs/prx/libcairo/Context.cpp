@@ -416,7 +416,7 @@ int APS5_VABI cairo_in_stroke(CairoContext* context, double x, double y) {
 }
 
 int APS5_VABI cairo_in_fill(CairoContext* context, double x, double y) {
-    if (!context) return 0;
+    if (!context) GuestFault_nid_no_patch(__func__);
     return aps5_cairo_in_fill(Backend(context), x, y);
 }
 
