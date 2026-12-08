@@ -205,14 +205,14 @@ static void CancelEndsASleepTheChainHolds() {
     const bool heldPastDeadline = WaitUntilTrue([] { return HoldingGuestSleepsForTesting() == 1; }, milliseconds(5000));
     const auto later = KernelBeginHostStall_nid_no_patch();
     KernelEndHostStall_nid_no_patch(first);
-    std::this_thread::sleep_for(milliseconds(300));
+    const bool chainHolds = WaitUntilTrue([] { return ChainHoldingGuestSleepsForTesting() == 1; }, milliseconds(2000));
     const auto cancelled = Clock::now();
     Require(scePthreadCancel(thread) == 0);
     void* result = nullptr;
     Require(scePthreadJoin(thread, &result) == 0);
     const auto took = Since(cancelled);
     KernelEndHostStall_nid_no_patch(later);
-    Require(heldPastDeadline && result == CANCELED && took < milliseconds(2000));
+    Require(heldPastDeadline && chainHolds && result == CANCELED && took < milliseconds(2000));
 }
 
 static void ShortSleepIsNotHeld() {

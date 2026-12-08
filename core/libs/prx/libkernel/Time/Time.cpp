@@ -146,6 +146,7 @@ struct HostStall {
     std::uint64_t lastChainEnd = 0;
     std::uint64_t held = 0;
     std::uint64_t holding = 0;
+    std::uint64_t chaining = 0;
 };
 
 struct HoldingSleep {
@@ -491,6 +492,7 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
     const auto limit = SleepDeadline(deadline, STALL_CHAIN_HOLD_NANOS);
     for (auto now = TimedWait::NowNanos(); now < limit && StallChainContinues(stall, now); now = TimedWait::NowNanos()) {
         waited = true;
+        const HoldingSleep chaining(stall.chaining);
         const auto until = stall.open.empty() ? std::min(limit, stall.lastChainEnd + STALL_CHAIN_GAP_NANOS) : limit;
         if (!cancellable) {
             stall.ended.WaitUntil(lock, until);
@@ -741,6 +743,12 @@ std::uint64_t HoldingGuestSleepsForTesting() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
     return stall.holding;
+}
+
+std::uint64_t ChainHoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.chaining;
 }
 #endif
 
