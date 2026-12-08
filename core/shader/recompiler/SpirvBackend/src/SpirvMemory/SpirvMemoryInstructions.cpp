@@ -1703,12 +1703,21 @@ std::uint32_t AtomicFloatCompareSwap(SpirvEmitterState& state, std::uint32_t old
 bool srtGuardChecked(SpirvEmitterState& state, std::uint32_t guard) {
     if (state.bdaStopsInvocations || !state.faultCheckDedup || state.currentBlock == nullptr || state.module.InHelperFunction()) return false;
     auto& blocks = state.checkedSrtGuards[guard];
-    const IrBlock* cursor = state.currentBlock;
-    while (cursor != nullptr) {
-        if (blocks.contains(cursor)) return true;
-        const auto found = state.faultDominators.find(cursor);
-        if (found == state.faultDominators.end() || found->second == cursor) break;
-        cursor = found->second;
+    if (!blocks.empty()) {
+        constexpr std::size_t MaxDominatorDepth = 256u;
+        std::array<const IrBlock*, MaxDominatorDepth> path{};
+        std::size_t depth = 0u;
+        const IrBlock* cursor = state.currentBlock;
+        while (cursor != nullptr && depth < MaxDominatorDepth) {
+            if (blocks.contains(cursor)) {
+                blocks.insert(path.begin(), path.begin() + depth);
+                return true;
+            }
+            path[depth++] = cursor;
+            const auto found = state.faultDominators.find(cursor);
+            if (found == state.faultDominators.end() || found->second == cursor) break;
+            cursor = found->second;
+        }
     }
     blocks.insert(state.currentBlock);
     return false;
