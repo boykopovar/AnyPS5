@@ -143,7 +143,7 @@ private:
     void noteGpuStore(std::uint64_t address, std::span<const std::byte> bytes);
     void noteGpuFill(std::uint64_t address, std::uint64_t bytes, const std::array<std::uint32_t, 4>& pattern);
     void endGpuStores();
-    void keepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero);
+    void keepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero, std::span<const std::pair<std::uint64_t, std::uint32_t>> controls = {});
     void writeReferenceFrames();
     bool abandonIfDiskLow();
     void stop(const char* reason);

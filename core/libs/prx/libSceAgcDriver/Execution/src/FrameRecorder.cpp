@@ -731,7 +731,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
     std::vector<std::byte> bytes;
     std::vector<std::pair<std::size_t, std::size_t>> runs;
     const auto writeTitleWords = [&](std::uint64_t address, bool zero = false) {
-        keepTitleWords(address, bytes, runs, zero);
+        keepTitleWords(address, bytes, runs, zero, releaseControls);
         for (const auto& [offset, length] : runs) {
             writer->WriteDelta(group, completed, address + offset, std::span<const std::byte>(bytes).subspan(offset, length));
             deltaBytes += length;
@@ -804,9 +804,34 @@ void FrameRecorder::noteGpuFill(std::uint64_t address, std::uint64_t bytes, cons
     gpuStores.Fill(address, bytes, pattern);
 }
 
-void FrameRecorder::keepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero) {
+void FrameRecorder::keepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero, std::span<const std::pair<std::uint64_t, std::uint32_t>> controls) {
     std::lock_guard lock(gpuStoresMutex);
-    gpuStoreBytes += gpuStores.KeepTitleWords(address, bytes, runs, zero);
+    auto driverBytes = gpuStores.KeepTitleWords(address, bytes, runs, zero);
+    const auto end = address + bytes.size();
+    std::uint64_t kept = 0;
+    for (const auto& [offset, length] : runs) kept += length;
+    bool forced = false;
+    for (const auto& [control, value] : controls) {
+        const auto first = std::max(address, control);
+        const auto stop = std::min(end, control + sizeof(value));
+        if (first >= stop) continue;
+        runs.emplace_back(static_cast<std::size_t>(first - address), static_cast<std::size_t>(stop - first));
+        gpuStores.Forget(first, stop);
+        forced = true;
+    }
+    if (forced) {
+        std::ranges::sort(runs);
+        std::size_t merged = 0;
+        for (const auto& run : runs) {
+            if (merged != 0 && run.first <= runs[merged - 1].first + runs[merged - 1].second) runs[merged - 1].second = std::max(runs[merged - 1].first + runs[merged - 1].second, run.first + run.second) - runs[merged - 1].first;
+            else runs[merged++] = run;
+        }
+        runs.resize(merged);
+        std::uint64_t recorded = 0;
+        for (const auto& [offset, length] : runs) recorded += length;
+        driverBytes -= std::min(driverBytes, recorded - kept);
+    }
+    gpuStoreBytes += driverBytes;
 }
 
 void FrameRecorder::GpuStores::Store(std::uint64_t address, std::span<const std::byte> bytes) {
