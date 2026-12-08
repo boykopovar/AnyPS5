@@ -9,6 +9,8 @@
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -19,6 +21,17 @@
 
 static void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename TCall>
+static void RequireNotImplemented(TCall call, const std::string& function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        Require(error.what() == function + " not implemented");
+        return;
+    }
+    std::abort();
 }
 
 static void TestForwardTransformExecution() {
@@ -528,7 +541,15 @@ int main() {
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
     AcmBatchId submitted = 0;
-    Require(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
+    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted)); }, "sceAcmBatchStartBuffer");
+    Require(submitted == 0);
+    const AcmBatchInfo* const complexDescriptors[]{&commandBatch};
+    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffers(context1, 0, complexDescriptors, nullptr, &submitted)); }, "sceAcmBatchStartBuffers");
+    Require(submitted == 0);
+    alignas(128) std::byte realCommands[128]{};
+    AcmBatchInfo realBatch{realCommands, 0, sizeof(realCommands)};
+    Require(sceAcm_FFT(&realBatch, 512, 1, 0, sources, 0, outputs, 1) == 0 && realBatch.offset == 72);
+    Require(sceAcmBatchStartBuffer(context1, realBatch.buffer, realBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
     Require(sceAcmBatchWait(context1, submitted, 0) == 0);
     const AcmBatchInfo emptyDescriptor{};
     const AcmBatchInfo* const validDescriptors[]{&commandBatch, &emptyDescriptor};
