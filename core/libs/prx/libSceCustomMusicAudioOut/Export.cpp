@@ -6,6 +6,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -24,6 +25,18 @@ double VolumeFromLevel(std::int32_t level) {
         return 0.0;
     }
     return std::clamp(static_cast<double>(level) / LevelScale, 0.0, 1.0);
+}
+
+bool IsValidGuestWrite(void* pointer, std::size_t size) {
+    if (pointer == nullptr) {
+        return false;
+    }
+    const std::size_t checkedSize = size != 0 ? size : 1;
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(pointer, checkedSize);
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(pointer, checkedSize);
+    errno = savedErrno;
+    return writable;
 }
 
 }
@@ -51,7 +64,7 @@ int APS5_VABI sceCustomMusicAudioOutFinalize(void) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetVolume(double* out) {
-    if (out == nullptr) {
+    if (!IsValidGuestWrite(out, sizeof(*out))) {
         return ErrorInvalidArgument;
     }
     if (!g_initialized) {
@@ -77,7 +90,7 @@ int APS5_VABI sceCustomMusicAudioOutSetVolume(double v) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetMuted(bool* out) {
-    if (out == nullptr) {
+    if (!IsValidGuestWrite(out, sizeof(*out))) {
         return ErrorInvalidArgument;
     }
     if (!g_initialized) {
@@ -102,7 +115,7 @@ int APS5_VABI sceCustomMusicAudioOutSetMuted(bool m) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetAllMusicVolume(double* out) {
-    if (out == nullptr) {
+    if (!IsValidGuestWrite(out, sizeof(*out))) {
         return ErrorInvalidArgument;
     }
     if (!g_initialized) {
@@ -129,7 +142,7 @@ int APS5_VABI sceCustomMusicAudioOutSetAllMusicVolume(double v) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetLastOutputTime(void* out) {
-    if (out == nullptr) {
+    if (!IsValidGuestWrite(out, 1)) {
         return ErrorInvalidArgument;
     }
     if (!g_initialized) {

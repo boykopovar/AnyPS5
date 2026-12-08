@@ -1,13 +1,14 @@
 import argparse
-import importlib.util
 import json
 import os
 import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pr_overlap
+import progress
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "https://github.com"
@@ -25,29 +26,43 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def collect_open_prs(repo, root):
+def collect_open_prs(repo, root, namespace=REFS):
     pr_overlap.REPO = repo
     remote = f"{REMOTE}/{repo}.git"
-    for _ in range(2):
-        pull_requests = pr_overlap.open_prs("main")
-        refspecs = [f"+refs/heads/main:{REFS}/base"]
-        for number, pr in sorted(pull_requests.items()):
-            pr["ref"] = f"{REFS}/{number}"
-            refspecs.append(f"+refs/pull/{number}/head:{pr['ref']}")
-        for start in range(0, len(refspecs), pr_overlap.FETCH_REFS):
-            git(root, "fetch", "--no-tags", "-q", remote, *refspecs[start:start + pr_overlap.FETCH_REFS])
-        changed = [number for number, pr in pull_requests.items()
-                   if git(root, "rev-parse", pr["ref"]).stdout.strip() != pr["sha"]]
-        if not changed:
-            return pull_requests, git(root, "rev-parse", f"{REFS}/base").stdout.strip()
-    raise RuntimeError(f"pull request heads changed during fetch: {', '.join(map(str, changed[:20]))}")
+    pull_requests = pr_overlap.open_prs("main")
+    git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, f"+refs/heads/main:{namespace}/base")
+    numbers = sorted(pull_requests)
+    for number in numbers:
+        pull_requests[number]["ref"] = f"{namespace}/{number}"
+    for start in range(0, len(numbers), pr_overlap.FETCH_REFS):
+        batch = numbers[start:start + pr_overlap.FETCH_REFS]
+        refspecs = [head_refspec(pull_requests[number]) for number in batch]
+        if git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, *refspecs, check=False).returncode:
+            for number in batch:
+                fetch_head(root, remote, number, pull_requests[number])
+    return pull_requests, git(root, "rev-parse", f"{namespace}/base").stdout.strip()
+
+
+def head_refspec(pr):
+    return f"+{pr['sha']}:{pr['ref']}"
+
+
+def fetch_head(root, remote, number, pr):
+    result = git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, head_refspec(pr), check=False)
+    if result.returncode and "not our ref" not in result.stderr:
+        raise RuntimeError(result.stderr.strip() or f"could not fetch the head of pull request #{number}")
+    if result.returncode:
+        pr["unavailable"] = True
 
 
 def closed_dependency_status(repo, number):
     out = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"], capture_output=True, text=True,
                          encoding="utf-8")
     if out.returncode:
-        raise RuntimeError(f"could not inspect dependency pull request #{number}: {out.stderr.strip()}")
+        error = out.stderr.strip()
+        if error.endswith("(HTTP 404)"):
+            return None
+        raise RuntimeError(f"could not inspect dependency pull request #{number}: {error}")
     try:
         data = json.loads(out.stdout)
     except json.JSONDecodeError:
@@ -70,6 +85,13 @@ def dependency_order(pull_requests, root, base_sha, repo):
     dependencies = {number: set(pr["depends"]) for number, pr in pull_requests.items()}
     excluded = {}
     for number, required in dependencies.items():
+        pr = pull_requests[number]
+        if pr.get("unavailable"):
+            excluded[number] = "head_unavailable"
+            continue
+        if is_ancestor(root, pr["sha"], base_sha):
+            required.clear()
+            continue
         missing = required - pull_requests.keys()
         for dependency in sorted(missing):
             merge_sha = closed_dependency_status(repo, dependency)
@@ -77,18 +99,28 @@ def dependency_order(pull_requests, root, base_sha, repo):
                 excluded[number] = "unresolved_dependency"
                 break
             dependencies[number].discard(dependency)
-    for number, pr in pull_requests.items():
-        if is_ancestor(root, pr["sha"], base_sha):
-            excluded.pop(number, None)
-            dependencies[number] = set()
     pending = set(pull_requests) - excluded.keys()
     order = []
     while pending:
         ready = sorted(number for number in pending if dependencies[number] <= (set(order) | excluded.keys()))
         if not ready:
-            for number in pending:
+            cycles = set()
+            for start in pending:
+                reachable = list(dependencies[start] & pending)
+                visited = set()
+                while reachable:
+                    number = reachable.pop()
+                    if number == start:
+                        cycles.add(start)
+                        break
+                    if number in visited:
+                        continue
+                    visited.add(number)
+                    reachable.extend(dependencies[number] & pending)
+            for number in cycles:
                 excluded[number] = "dependency_cycle"
-            break
+            pending -= cycles
+            continue
         number = ready[0]
         pending.remove(number)
         order.append(number)
@@ -107,7 +139,7 @@ def integrate_pull_requests(root, pull_requests, base_sha, repo):
     included = set()
     for number in order:
         pr = pull_requests[number]
-        if dependencies_blocked(pr, excluded):
+        if dependencies_blocked(pr, excluded) and not is_ancestor(root, pr["sha"], base_sha):
             excluded[number] = "dependency_excluded"
             continue
         result = git(root, "-c", "core.quotePath=false", "merge-tree", "--write-tree", "--name-only",
@@ -128,10 +160,6 @@ def dependencies_blocked(pr, excluded):
 
 
 def measure(root, commit):
-    progress_path = ROOT / "tools" / "progress.py"
-    spec = importlib.util.spec_from_file_location("anyps5_progress", progress_path)
-    progress = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(progress)
     with tempfile.TemporaryDirectory(prefix="anyps5-open-pr-progress-") as directory:
         tree = Path(directory) / "tree"
         git(root, "worktree", "add", "--detach", str(tree), commit)
@@ -144,8 +172,9 @@ def measure(root, commit):
 
 
 def estimate(repo, root):
+    namespace = f"{REFS}/{uuid4().hex}"
     try:
-        pull_requests, base_sha = collect_open_prs(repo, root)
+        pull_requests, base_sha = collect_open_prs(repo, root, namespace)
         baseline = measure(root, base_sha)
         combined_sha, included, excluded = integrate_pull_requests(root, pull_requests, base_sha, repo)
         potential = measure(root, combined_sha)
@@ -158,7 +187,7 @@ def estimate(repo, root):
         return {"available": False, "generated_at": timestamp(), "reason": str(error)}
     finally:
         try:
-            refs = git(root, "for-each-ref", "--format=%(refname)", REFS, check=False)
+            refs = git(root, "for-each-ref", "--format=%(refname)", namespace, check=False)
         except OSError:
             refs = None
         if refs is not None and refs.returncode == 0:
