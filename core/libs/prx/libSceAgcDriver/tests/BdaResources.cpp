@@ -4658,6 +4658,7 @@ bool RunSparseBufferHoleTests(const Context& context, const BdaTestAccess& acces
         for (const std::string shape : {"interior", "shortened", "committed", "decommitted", "hollowed"}) {
             const auto name = std::string(writable ? "writable " : "readable ") + shape;
             try {
+                ClearUploadCopies(context.device);
                 const bool hollowed = shape == "hollowed";
                 const bool whole = shape == "committed" || hollowed;
                 const auto reserved = shape == "shortened" ? 4 * unit : copied;
