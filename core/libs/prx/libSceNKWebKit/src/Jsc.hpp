@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/src/JscApi.hpp"
 #include "../../../../../3rdparty/quickjs/quickjs.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -13,6 +14,309 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace JscDetail {
+
+template <class K, class V>
+class FlatSortedMap {
+public:
+    using Entry = std::pair<K, V>;
+    using iterator = typename std::vector<Entry>::iterator;
+    using const_iterator = typename std::vector<Entry>::const_iterator;
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void clear() noexcept { items_.clear(); }
+    iterator begin() noexcept { return items_.begin(); }
+    iterator end() noexcept { return items_.end(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    iterator find(const K& key) {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (key < it->first) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    const_iterator find(const K& key) const {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (key < it->first) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    V& operator[](const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, key, V{});
+        return it->second;
+    }
+
+    V& operator[](K&& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, std::move(key), V{});
+        return it->second;
+    }
+
+    iterator erase(const_iterator it) { return items_.erase(it); }
+
+    std::size_t erase(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<Entry> items_;
+};
+
+template <class T>
+class FlatSortedSet {
+public:
+    using const_iterator = typename std::vector<T>::const_iterator;
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void clear() noexcept { items_.clear(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    const_iterator find(const T& key) const {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (*it == key) return it;
+                if (key < *it) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        return (it != items_.end() && *it == key) ? it : items_.end();
+    }
+
+    std::size_t count(const T& key) const { return find(key) != items_.end() ? 1u : 0u; }
+
+    std::pair<const_iterator, bool> insert(const T& value) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), value);
+        if (it != items_.end() && *it == value) return {it, false};
+        it = items_.insert(it, value);
+        return {it, true};
+    }
+
+    std::pair<const_iterator, bool> insert(T&& value) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), value);
+        if (it != items_.end() && *it == value) return {it, false};
+        it = items_.insert(it, std::move(value));
+        return {it, true};
+    }
+
+    std::size_t erase(const T& value) {
+        auto it = find(value);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<T> items_;
+};
+
+template <class K, class V>
+class FlatPointerMap {
+    struct Slot {
+        std::pair<K, V> kv{};
+        std::uint8_t state = 0;
+    };
+
+public:
+    class iterator {
+    public:
+        iterator(FlatPointerMap* owner, std::size_t idx) : owner_(owner), idx_(idx) {}
+        std::pair<K, V>& operator*() const { return owner_->slots_[idx_].kv; }
+        std::pair<K, V>* operator->() const { return &owner_->slots_[idx_].kv; }
+        iterator& operator++() {
+            idx_ = owner_->NextOccupied(idx_ + 1);
+            return *this;
+        }
+        bool operator==(const iterator& other) const noexcept { return idx_ == other.idx_; }
+        bool operator!=(const iterator& other) const noexcept { return idx_ != other.idx_; }
+
+    private:
+        friend class FlatPointerMap;
+        FlatPointerMap* owner_;
+        std::size_t idx_;
+    };
+
+    class const_iterator {
+    public:
+        const_iterator(const FlatPointerMap* owner, std::size_t idx) : owner_(owner), idx_(idx) {}
+        const std::pair<K, V>& operator*() const { return owner_->slots_[idx_].kv; }
+        const std::pair<K, V>* operator->() const { return &owner_->slots_[idx_].kv; }
+        const_iterator& operator++() {
+            idx_ = owner_->NextOccupied(idx_ + 1);
+            return *this;
+        }
+        bool operator==(const const_iterator& other) const noexcept { return idx_ == other.idx_; }
+        bool operator!=(const const_iterator& other) const noexcept { return idx_ != other.idx_; }
+
+    private:
+        friend class FlatPointerMap;
+        const FlatPointerMap* owner_;
+        std::size_t idx_;
+    };
+
+    bool empty() const noexcept { return count_ == 0; }
+    std::size_t size() const noexcept { return count_; }
+
+    void clear() noexcept {
+        slots_.clear();
+        count_ = 0;
+        tombstones_ = 0;
+    }
+
+    iterator begin() { return iterator(this, NextOccupied(0)); }
+    iterator end() { return iterator(this, slots_.size()); }
+    const_iterator begin() const { return const_iterator(this, NextOccupied(0)); }
+    const_iterator end() const { return const_iterator(this, slots_.size()); }
+
+    iterator find(K key) {
+        const std::size_t idx = FindSlot(key);
+        return iterator(this, idx);
+    }
+
+    const_iterator find(K key) const {
+        const std::size_t idx = FindSlot(key);
+        return const_iterator(this, idx);
+    }
+
+    V& operator[](K key) {
+        EnsureCapacity();
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t pos = HashKey(key) & mask;
+        std::size_t firstTomb = slots_.size();
+        for (;;) {
+            auto& s = slots_[pos];
+            if (s.state == 0) {
+                const std::size_t target = firstTomb < slots_.size() ? firstTomb : pos;
+                auto& dst = slots_[target];
+                if (dst.state == 2) --tombstones_;
+                dst.kv.first = key;
+                dst.kv.second = V{};
+                dst.state = 1;
+                ++count_;
+                return dst.kv.second;
+            }
+            if (s.state == 1 && s.kv.first == key) return s.kv.second;
+            if (s.state == 2 && firstTomb == slots_.size()) firstTomb = pos;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    iterator erase(iterator pos) {
+        const std::size_t idx = pos.idx_;
+        if (idx < slots_.size() && slots_[idx].state == 1) {
+            slots_[idx].state = 2;
+            slots_[idx].kv = {};
+            --count_;
+            ++tombstones_;
+        }
+        return iterator(this, NextOccupied(idx + 1));
+    }
+
+    std::size_t erase(K key) {
+        const std::size_t idx = FindSlot(key);
+        if (idx >= slots_.size()) return 0u;
+        slots_[idx].state = 2;
+        slots_[idx].kv = {};
+        --count_;
+        ++tombstones_;
+        return 1u;
+    }
+
+private:
+    static std::size_t HashKey(K key) noexcept {
+        std::uintptr_t v = reinterpret_cast<std::uintptr_t>(key) >> 4;
+        v = (v ^ (v >> 30)) * 11400714819323198485ull;
+        return static_cast<std::size_t>(v ^ (v >> 27));
+    }
+
+    std::size_t NextOccupied(std::size_t idx) const noexcept {
+        while (idx < slots_.size() && slots_[idx].state != 1) ++idx;
+        return idx;
+    }
+
+    std::size_t FindSlot(K key) const noexcept {
+        if (count_ == 0) return slots_.size();
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t pos = HashKey(key) & mask;
+        for (;;) {
+            const auto& s = slots_[pos];
+            if (s.state == 0) return slots_.size();
+            if (s.state == 1 && s.kv.first == key) return pos;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    void EnsureCapacity() {
+        if (slots_.empty()) {
+            Rehash(16);
+            return;
+        }
+        if ((count_ + tombstones_ + 1) * 10 >= slots_.size() * 7) {
+            Rehash(count_ * 2 >= slots_.size() ? slots_.size() * 2 : slots_.size());
+        }
+    }
+
+    void Rehash(std::size_t newCap) {
+        std::vector<Slot> next(newCap);
+        const std::size_t mask = newCap - 1;
+        for (auto& s : slots_) {
+            if (s.state != 1) continue;
+            std::size_t pos = HashKey(s.kv.first) & mask;
+            while (next[pos].state == 1) pos = (pos + 1) & mask;
+            next[pos].kv = std::move(s.kv);
+            next[pos].state = 1;
+        }
+        slots_ = std::move(next);
+        tombstones_ = 0;
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t count_ = 0;
+    std::size_t tombstones_ = 0;
+};
+
+template <class K>
+class FlatPointerSet {
+public:
+    std::size_t size() const noexcept { return map_.size(); }
+    bool empty() const noexcept { return map_.empty(); }
+    void clear() noexcept { map_.clear(); }
+    std::size_t count(K key) const { return map_.find(key) != map_.end() ? 1u : 0u; }
+
+    std::pair<bool, bool> insert(K key) {
+        if (map_.find(key) != map_.end()) return {false, false};
+        map_[key] = 1;
+        return {true, true};
+    }
+
+    std::size_t erase(K key) { return map_.erase(key); }
+
+private:
+    FlatPointerMap<K, std::uint8_t> map_;
+};
+
+}
 
 namespace NKWebKit {
 
@@ -83,8 +387,8 @@ struct CallbackObjectData {
     OpaqueJSClass* jsClass = nullptr;
     void* privateData = nullptr;
     JSValue propStore = JS_UNDEFINED;
-    std::unordered_map<std::string, PrivatePropertySlot> privateProperties;
-    std::unordered_set<std::string> dynamicEnumeratedNames;
+    JscDetail::FlatSortedMap<std::string, PrivatePropertySlot> privateProperties;
+    JscDetail::FlatSortedSet<std::string> dynamicEnumeratedNames;
     JSObjectCallAsFunctionCallback directFunctionCallback = nullptr;
     JSObjectCallAsConstructorCallback directConstructorCallback = nullptr;
     bool isDirectFunction = false;
@@ -112,9 +416,9 @@ struct OpaqueJSContextGroup {
     std::vector<OpaqueJSContext*> contexts;
     std::vector<OpaqueJSContext*> releasedContexts;
     std::vector<OpaqueJSValue*> allHandles;
-    std::unordered_map<void*, OpaqueJSValue*> objectHandles;
-    std::unordered_map<void*, CallbackObjectData*> callbackDataByPtr;
-    std::unordered_set<OpaqueJSValue*> activeCallbackPins;
+    JscDetail::FlatPointerMap<void*, OpaqueJSValue*> objectHandles;
+    JscDetail::FlatPointerMap<void*, CallbackObjectData*> callbackDataByPtr;
+    JscDetail::FlatPointerSet<OpaqueJSValue*> activeCallbackPins;
     std::vector<OpaqueJSWeak*> weakRefs;
     std::vector<OpaqueJSWeakObjectMap*> weakMaps;
     std::vector<std::pair<JSHeapFinalizer, void*>> heapFinalizers;
@@ -173,7 +477,7 @@ struct OpaqueJSContext {
     JSValue errorConstructor = JS_UNDEFINED;
     JSValue regExpConstructor = JS_UNDEFINED;
     JSValue reflectSet = JS_UNDEFINED;
-    std::unordered_map<OpaqueJSClass*, OpaqueJSValue*> classPrototypes;
+    JscDetail::FlatPointerMap<OpaqueJSClass*, OpaqueJSValue*> classPrototypes;
     OpaqueJSValue* unhandledRejectionCallback = nullptr;
     std::vector<std::pair<JSValue, JSValue>> pendingUnhandledRejections;
     std::string name;
@@ -194,7 +498,7 @@ struct OpaqueJSPropertyNameArray {
 
 struct OpaqueJSPropertyNameAccumulator {
     std::vector<JSStringRef> names;
-    std::unordered_set<std::string> seen;
+    JscDetail::FlatSortedSet<std::string> seen;
 
     ~OpaqueJSPropertyNameAccumulator();
     void AddName(JSStringRef name);
@@ -220,7 +524,7 @@ struct OpaqueJSWeakObjectMap {
     OpaqueJSContextGroup* group = nullptr;
     void* privateData = nullptr;
     JSWeakMapDestroyedCallback destroyedCallback = nullptr;
-    std::unordered_map<void*, OpaqueJSValue*> entries;
+    JscDetail::FlatPointerMap<void*, OpaqueJSValue*> entries;
 
     ~OpaqueJSWeakObjectMap();
 };
