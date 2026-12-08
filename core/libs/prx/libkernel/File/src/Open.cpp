@@ -658,8 +658,16 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
 
 std::int64_t LseekDescriptorError_nid_no_patch(int d) {
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
-    if (File::IsArchivedFile(d) || File::DirectoryDescriptorPath(d)) return 0;
-    return NativeLseek(d, 0, 1) < 0 ? SceIoErrorFromErrno(errno) : 0;
+    if (File::IsArchivedFile(d) || File::DirectoryDescriptorPath(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return 0;
+#ifdef _WIN32
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(d);
+    if (handle == INVALID_HANDLE_VALUE) return SceIoErrorFromErrno(EBADF);
+    return GetFileType(handle) == FILE_TYPE_PIPE ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#else
+    struct stat status{};
+    if (::fstat(d, &status) != 0) return SceIoErrorFromErrno(errno);
+    return S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#endif
 }
 
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
