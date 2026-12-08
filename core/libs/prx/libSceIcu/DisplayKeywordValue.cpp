@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/uloc.h"
+#include "unicode/ulocale.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -71,6 +72,28 @@ bool IsCurrencyKeyword(const char* keyword) {
     return true;
 }
 
+bool ReadUnicodeKeywordValue(const char* locale, const char* keyword, std::string& value) {
+    if (!locale || !keyword || !*keyword) return false;
+    const char* unicodeKeyword = uloc_toUnicodeLocaleKey(keyword);
+    if (!unicodeKeyword) return false;
+
+    UErrorCode status = U_ZERO_ERROR;
+    icu::LocalULocalePointer parsed(ulocale_openForLanguageTag(locale, -1, &status));
+    if (U_FAILURE(status) || parsed.isNull()) return false;
+
+    const std::int32_t length = ulocale_getUnicodeKeywordValue(
+        parsed.getAlias(), unicodeKeyword, -1, nullptr, 0, &status);
+    if (status != U_BUFFER_OVERFLOW_ERROR || length <= 0) return false;
+
+    std::vector<char> buffer(static_cast<std::size_t>(length) + 1);
+    status = U_ZERO_ERROR;
+    const std::int32_t copied = ulocale_getUnicodeKeywordValue(
+        parsed.getAlias(), unicodeKeyword, -1, buffer.data(), static_cast<std::int32_t>(buffer.size()), &status);
+    if (U_FAILURE(status) || copied != length) return false;
+    value.assign(buffer.data(), static_cast<std::size_t>(length));
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -118,8 +141,15 @@ std::int32_t APS5_VABI uloc_getDisplayKeywordValue_nid_postfix(
     }
 
     UErrorCode preflightStatus = static_cast<UErrorCode>(incoming);
-    const std::int32_t preflightLength = uloc_getDisplayKeywordValue(
+    std::int32_t preflightLength = uloc_getDisplayKeywordValue(
         nativeLocale, nativeKeyword, nativeDisplayLocale, nullptr, 0, &preflightStatus);
+
+    std::string unicodeFallback;
+    if (preflightLength == 0 && U_SUCCESS(preflightStatus) &&
+        ReadUnicodeKeywordValue(nativeLocale, nativeKeyword, unicodeFallback)) {
+        preflightLength = static_cast<std::int32_t>(unicodeFallback.size());
+        preflightStatus = U_BUFFER_OVERFLOW_ERROR;
+    }
 
     if (destCapacity == 0 || (U_FAILURE(preflightStatus) && preflightStatus != U_BUFFER_OVERFLOW_ERROR)) {
         WriteStatus(status, incoming, static_cast<std::int32_t>(preflightStatus), __func__);
@@ -131,8 +161,24 @@ std::int32_t APS5_VABI uloc_getDisplayKeywordValue_nid_postfix(
     std::vector<char16_t> buffer(static_cast<std::size_t>(hostCapacity));
 
     UErrorCode nativeStatus = static_cast<UErrorCode>(incoming);
-    const std::int32_t length = uloc_getDisplayKeywordValue(
-        nativeLocale, nativeKeyword, nativeDisplayLocale, buffer.data(), hostCapacity, &nativeStatus);
+    std::int32_t length = preflightLength;
+    if (unicodeFallback.empty()) {
+        length = uloc_getDisplayKeywordValue(
+            nativeLocale, nativeKeyword, nativeDisplayLocale, buffer.data(), hostCapacity, &nativeStatus);
+    } else {
+        const std::int32_t copied = std::min(length, hostCapacity);
+        for (std::int32_t index = 0; index < copied; ++index)
+            buffer[static_cast<std::size_t>(index)] =
+                static_cast<unsigned char>(unicodeFallback[static_cast<std::size_t>(index)]);
+        if (hostCapacity > length) {
+            buffer[static_cast<std::size_t>(length)] = 0;
+            nativeStatus = U_USING_DEFAULT_WARNING;
+        } else if (hostCapacity == length) {
+            nativeStatus = U_STRING_NOT_TERMINATED_WARNING;
+        } else {
+            nativeStatus = U_BUFFER_OVERFLOW_ERROR;
+        }
+    }
 
     std::size_t written = 0;
     if (U_SUCCESS(nativeStatus)) {
