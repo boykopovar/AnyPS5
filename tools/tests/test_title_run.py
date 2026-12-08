@@ -1487,6 +1487,41 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(staged, ["Media/Plugins/extra.SPRX", "eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
         self.assertFalse((work / "input/sce_module/nested").exists())
 
+    def test_prepare_retries_followup_relinker_when_locked(self):
+        source = self.other_modules_package()
+        build = self.root / "build"
+        (build / "core/libs/libs").mkdir(parents=True)
+        (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
+        work = self.root / "work"
+        work.mkdir()
+        commands = []
+        attempts = 0
+
+        def convert(command, stdout, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            commands.append(command)
+            if attempts == 1:
+                stdout.write("Converted modules: 1\nNeeded module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n")
+                stdout.flush()
+                Path(command[-1]).write_bytes(b"first conversion")
+                return subprocess.CompletedProcess(command, 0)
+            if attempts == 2:
+                err = OSError("locked")
+                err.winerror = 32
+                raise err
+            stdout.write("Converted modules: 2\n")
+            stdout.flush()
+            Path(command[-1]).write_bytes(b"second conversion")
+            return subprocess.CompletedProcess(command, 0)
+
+        with unittest.mock.patch.object(title_run.subprocess, "run", side_effect=convert), \
+                unittest.mock.patch.object(title_run, "host_is_intel", return_value=False), \
+                unittest.mock.patch.object(title_run.time, "sleep"):
+            executable = title_run.prepare("PPSA00001", {"package": source}, {}, "linux", build, work)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(executable.read_bytes(), b"second conversion")
+
     def test_clean_up_keeps_the_directories_staged_before_the_scan(self):
         source = package(self.root / "pkg", "PPSA00001")
         elf = b"\x7fELF" + bytes(60)

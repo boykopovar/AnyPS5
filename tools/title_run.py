@@ -1147,8 +1147,13 @@ def prepare(title_id, found, entry, platform, build, work):
             log.write(f"Relinking with {' '.join(flags)}\n")
             log.flush()
             log_offset = os.fstat(log.fileno()).st_size
-            relinked = subprocess.run([str(relinker), *relink_args({**entry, "relink": [*flags, *entry.get("relink", [])]}, platform, host_is_intel()),
-                                       str(source / "eboot.elf"), str(executable)], stdout=log, stderr=subprocess.STDOUT)
+            second_command = [
+                str(relinker),
+                *relink_args({**entry, "relink": [*flags, *entry.get("relink", [])]}, platform, host_is_intel()),
+                str(source / "eboot.elf"),
+                str(executable),
+            ]
+            relinked = retry_while_locked(lambda: subprocess.run(second_command, stdout=log, stderr=subprocess.STDOUT), f"cannot start {relinker}")
         if relinked.returncode != 0:
             return None
     for paths in remaining.values():
