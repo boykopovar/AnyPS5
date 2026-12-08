@@ -65,8 +65,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
     bool orderedAlready = false;
     const bool releaseWriteBack = Pm4::ReleaseWritesBackL2(packet);
     if (releaseWriteBack) {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
-        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        const Graphics::FlushExclusion exclusion;
         const auto localDevice = device.Load();
         recordDeferredLabels(localDevice.get(), submission.queue);
         if (localDevice != nullptr) Graphics::StorageTexture::StoreBeforeRelease(localDevice->Device());
