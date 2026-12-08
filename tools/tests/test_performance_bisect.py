@@ -780,6 +780,16 @@ class FocusedInputEdgeTests(unittest.TestCase):
                 "titles": {"PPSA00000": {"name": "Example", "version": "01.00",
                                          "runs": [{"outcome": "rendering", "fps": 60.0}]}}}
 
+    def test_sample_rejects_duplicate_build_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.json"
+            commit = "a" * 40
+            path.write_text('{"build":{"commit":"wrong","commit":"' + commit + '","dirty":false},'
+                            '"machine":{},"titles":{"PPSA00000":{"runs":[{"outcome":"rendering","fps":60}]}}}',
+                            encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "summary.json.*duplicate field: commit"):
+                performance_bisect.sample_summary(path, "PPSA00000", commit)
+
     def test_sample_rejects_dirty_build_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = self.sample_fixture()

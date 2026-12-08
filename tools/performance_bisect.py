@@ -24,11 +24,11 @@ CHECKPOINT_FORMAT = "anyps5-performance-bisect-checkpoint"
 SAMPLE_IDENTITY_FIELDS = {"os", "gpu", "driver", "cpu", "title_id", "title", "content_version"}
 
 
-def unique_recipe_fields(pairs):
+def unique_recipe_fields(pairs, source="recipe"):
     fields = {}
     for name, value in pairs:
         if name in fields:
-            raise ValueError(f"recipe has a duplicate field: {name}")
+            raise ValueError(f"{source} has a duplicate field: {name}")
         fields[name] = value
     return fields
 
@@ -103,7 +103,11 @@ def load_recipe(path):
 
 
 def sample_summary(path, title_id, commit):
-    summary = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        summary = json.loads(Path(path).read_text(encoding="utf-8"),
+                             object_pairs_hook=lambda pairs: unique_recipe_fields(pairs, "summary"))
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: invalid title runner summary: {error}") from error
     if not isinstance(summary, dict) or not isinstance(summary.get("build"), dict):
         raise ValueError(f"{path}: title runner summary has no build identity")
     build = summary["build"]
