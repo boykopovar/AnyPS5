@@ -298,9 +298,13 @@ void countIndex(IndexCount which, std::uint64_t amount = 1) {
     IndexCounts()[which].fetch_add(amount, std::memory_order_relaxed);
 }
 
-void noteReleased(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
+void markReleased(const std::shared_ptr<Texture>& texture) {
     texture->MarkReleased();
     TexturesReleased().store(true, std::memory_order_release);
+}
+
+void noteReleased(const std::shared_ptr<Texture>& texture, std::uint64_t address) {
+    markReleased(texture);
     GuestMemory::NoteTextureReleased(address);
 }
 
@@ -1435,7 +1439,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return record;
     };
     if (!admitTexture(cache, key, entry.accounted, budget)) {
-        noteReleased(texture, resource.baseAddress);
+        markReleased(texture);
         logLookup(madeRecord());
         reportCacheCounts(cache, budget);
         reportTextureCounters();
@@ -3525,6 +3529,7 @@ void ShaderResources::buildComplete() {
                         for (std::size_t element = 0; element < binding.allocations.size(); ++element) {
                             const auto index = binding.allocations[element];
                             if (allocations[index].role == ShaderRecompiler::DescriptorRole::FaultBuffer) faultDescriptors.push_back({writes.size(), buffers.size(), static_cast<std::uint32_t>(element)});
+                            if (allocations[index].role == ShaderRecompiler::DescriptorRole::BdaPagetable) tableDescriptors.push_back(buffers.size());
                             buffers.push_back(descriptor(allocations[index]));
                         }
                         break;
@@ -4226,7 +4231,7 @@ bool ImportAuditAdmitted() {
 
 }
 
-void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices) {
+void LastRecordIndicesSorted(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices) {
     indices.assign(objects.size(), logged.size());
     thread_local std::vector<std::pair<const void*, std::size_t>>* wantedSlot = nullptr;
     auto& wanted = ShaderRecompiler::ThreadOwned(wantedSlot);
@@ -4244,6 +4249,43 @@ void LastRecordIndices(std::span<const void* const> logged, std::span<const void
     if (wanted.capacity() > LookupLogBound + LookupLogBound / 2) {
         wanted.clear();
         wanted.shrink_to_fit();
+    }
+}
+
+void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoHashedRecordIndices)) {
+        LastRecordIndicesSorted(logged, objects, indices);
+        return;
+    }
+    indices.assign(objects.size(), logged.size());
+    if (logged.empty() || objects.empty()) return;
+    constexpr std::size_t Empty = std::numeric_limits<std::size_t>::max();
+    thread_local std::vector<std::pair<const void*, std::size_t>>* tableSlot = nullptr;
+    auto& table = ShaderRecompiler::ThreadOwned(tableSlot);
+    std::size_t capacity = 64;
+    while (capacity < logged.size() * 2) capacity <<= 1;
+    table.assign(capacity, {nullptr, Empty});
+    const std::size_t mask = capacity - 1;
+    const auto slotOf = [mask](const void* object) { return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> 20) & mask; };
+    const auto find = [&](const void* object) {
+        auto slot = slotOf(object);
+        while (table[slot].second != Empty && table[slot].first != object) slot = (slot + 1) & mask;
+        return slot;
+    };
+    for (std::size_t at = 0; at < logged.size(); ++at) table[find(logged[at])] = {logged[at], at};
+    for (std::size_t i = 0; i < objects.size(); ++i) {
+        const auto& entry = table[find(objects[i])];
+        if (entry.second != Empty) indices[i] = entry.second;
+    }
+    static const bool verify = std::getenv("APS5_VERIFY_PROOFS") != nullptr;
+    if (verify) {
+        std::vector<std::size_t> expected;
+        LastRecordIndicesSorted(logged, objects, expected);
+        if (expected != indices) throw std::runtime_error("APS5_VERIFY_PROOFS: the hashed last-record indices differ from the sorted ones");
+    }
+    if (table.capacity() > 4 * LookupLogBound) {
+        table.clear();
+        table.shrink_to_fit();
     }
 }
 
@@ -8421,7 +8463,16 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     return result;
 }
 
+namespace {
+std::atomic<std::uint64_t> drawSetWrites{0};
+}
+
+std::uint64_t ShaderResources::DrawSetWrites() {
+    return drawSetWrites.load(std::memory_order_relaxed);
+}
+
 void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const {
+    drawSetWrites.fetch_add(1, std::memory_order_relaxed);
     Require(context.descriptorCache != nullptr, "draw snapshots require a descriptor cache");
     std::array<bool, 2> described{};
     for (const auto& binding : bindings) described[setOf(binding)] = true;
@@ -8706,6 +8757,22 @@ void ShaderResources::WriteBackBuffers() {
 
 std::span<const std::byte> ShaderResources::AddressTableBytes() const {
     return bda != nullptr ? bda->TableBytes() : std::span<const std::byte>{};
+}
+
+bool ShaderResources::RebaseSpace() {
+    auto* recorder = Recorder::Active();
+    if (!spaceReuse || bda == nullptr || recorder == nullptr || (_set == VK_NULL_HANDLE && fragment.set == VK_NULL_HANDLE) || tableDescriptors.empty()) return false;
+    try {
+        if (!guestMemory.RebaseSpace()) return false;
+        spaceRebased = true;
+        bda->Retable(context, guestMemory, *recorder);
+    } catch (...) {
+        guestMemory.AbandonSpace();
+        throw;
+    }
+    for (const auto position : tableDescriptors) descriptorBuffers[position] = bda->Table();
+    rebound = true;
+    return true;
 }
 
 bool ShaderResources::AddressTableGuardCurrent() {
