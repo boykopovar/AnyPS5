@@ -81,6 +81,12 @@ alignas(256) constexpr std::array<std::uint32_t, 7> StoreOneCode{
 };
 alignas(256) constexpr std::array<std::uint32_t, 7> CopyCode{0x34060082, 0xe0301000, 0x80000403, 0xbf8c3f70, 0xe0701000, 0x80010403, 0xbf810000};
 
+alignas(256) constexpr std::array<std::uint8_t, 256> FixedImageConstants = [] {
+    std::array<std::uint8_t, 256> bytes{};
+    for (std::size_t index = 0; index < bytes.size(); ++index) bytes[index] = static_cast<std::uint8_t>(index ^ 0x5cu);
+    return bytes;
+}();
+
 class OutputBlock {
 public:
     OutputBlock() {
@@ -113,24 +119,26 @@ private:
 
 class GuestHeap {
 public:
-    explicit GuestHeap(bool writable, std::uint64_t ranges = 1, std::uint64_t rangeBytes = HeapBytes, void* at = nullptr) : ranges(ranges), rangeBytes(rangeBytes) {
+    explicit GuestHeap(bool writable, std::uint64_t ranges = 1, std::uint64_t rangeBytes = HeapBytes, void* at = nullptr, std::uint64_t commitBytes = 0) : ranges(ranges), rangeBytes(rangeBytes) {
         const auto bytes = rangeBytes * ranges;
+        const auto commit = commitBytes == 0 ? bytes : commitBytes;
 #ifdef _WIN32
         raw = at == nullptr ? GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block)
                             : GuestArena::GuestArenaAllocateAtOrAbove_nid_postfix(reinterpret_cast<std::uintptr_t>(at), bytes, Block);
         Require(raw != nullptr && (at == nullptr || raw == at), "resident heap mirror: cannot allocate the guest heap");
-        GuestArena::GuestArenaCommit_nid_postfix(raw, bytes, PAGE_READWRITE, bytes);
+        GuestArena::GuestArenaCommit_nid_postfix(raw, commit, PAGE_READWRITE, commitBytes == 0 ? bytes : Block);
         base = static_cast<std::uint8_t*>(raw);
 #else
 #ifdef __APPLE__
         mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(at);
-        raw = at == nullptr ? mmap(nullptr, bytes + Block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+        raw = at == nullptr ? mmap(nullptr, bytes + Block, commitBytes == 0 ? (PROT_READ | PROT_WRITE) : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
                             : (mach_vm_allocate(mach_task_self(), &address, bytes + Block, VM_FLAGS_FIXED) == KERN_SUCCESS ? reinterpret_cast<void*>(address) : MAP_FAILED);
 #else
-        raw = mmap(at, bytes + Block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at != nullptr ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+        raw = mmap(at, bytes + Block, commitBytes == 0 ? (PROT_READ | PROT_WRITE) : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (at != nullptr ? MAP_FIXED_NOREPLACE : 0), -1, 0);
 #endif
         Require(raw != MAP_FAILED && (at == nullptr || raw == at), "resident heap mirror: cannot map the guest heap");
         base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(raw) + Block - 1) / Block * Block);
+        if (commitBytes != 0) Require(mprotect(base, commit, PROT_READ | PROT_WRITE) == 0, "resident heap mirror: cannot commit the sparse guest heap");
 #endif
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, bytes);
         GuestAllocations::Mutation mutation;
@@ -138,10 +146,7 @@ public:
     }
 
     ~GuestHeap() {
-        {
-            GuestAllocations::Mutation mutation;
-            for (std::uint64_t range = 0; range < ranges; ++range) mutation.Remove(base + range * rangeBytes);
-        }
+        Unregister();
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, rangeBytes * ranges);
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(raw, rangeBytes * ranges);
@@ -159,6 +164,23 @@ public:
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(base); }
 
     void Store(std::uint64_t offset, std::uint32_t value) const { std::memcpy(base + offset, &value, sizeof(value)); }
+
+    void Register(bool writable) {
+        if (registered) {
+            SetWritable(writable);
+            return;
+        }
+        GuestAllocations::Mutation mutation;
+        for (std::uint64_t range = 0; range < ranges; ++range) mutation.Add(base + range * rangeBytes, rangeBytes, true, writable, true);
+        registered = true;
+    }
+
+    void Unregister() {
+        if (!registered) return;
+        GuestAllocations::Mutation mutation;
+        for (std::uint64_t range = 0; range < ranges; ++range) mutation.Remove(base + range * rangeBytes);
+        registered = false;
+    }
 
     void SetWritable(bool writable) const {
         GuestAllocations::Mutation mutation;
@@ -179,6 +201,7 @@ private:
     std::uint64_t rangeBytes = HeapBytes;
     void* raw = nullptr;
     std::uint8_t* base = nullptr;
+    bool registered = true;
 };
 
 struct ImportBudget {
@@ -675,6 +698,242 @@ void BudgetEvictionTests(AgcDriver::VulkanDevice& device, bool sparse) {
         Require(AgcDriver::Graphics::HeapMirrorsWithin(freshRead.Address(), freshRead.Address() + HeapBytes).mirrors == 0, "budget eviction: build-time read-only mirror was not evicted");
         Require(AgcDriver::Graphics::HeapMirrorsWithin(freshWritten.Address(), freshWritten.Address() + HeapBytes).mirrors == 1, "budget eviction: build-time written mirror missing");
         Require(AgcDriver::Graphics::MirrorCounters().evictions >= beforeBuild.evictions + 1, "budget eviction: build-time eviction counter mismatch");
+        const auto spaceHitsBefore = AgcDriver::Graphics::AddressSpaceCounters().hits;
+        Dispatch(device, freshRead, freshWritten, output);
+        CheckReads(output, "budget eviction: build-time eviction repeat", false);
+        Require(AgcDriver::Graphics::AddressSpaceCounters().hits == spaceHitsBefore, "budget eviction: build-time eviction published a reusable address space");
+    }
+
+    {
+        const ImportBudget importBudget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+        const HeapMirrorBudget buildBudget(mirrorUnit);
+        GuestHeap heapA(false);
+        GuestHeap heapB(false);
+        const bool aIsLower = heapA.Address() < heapB.Address();
+        auto& freshRead = aIsLower ? heapA : heapB;
+        auto& freshWritten = aIsLower ? heapB : heapA;
+        freshWritten.SetWritable(true);
+        std::memset(freshRead.Data(), 0, HeapBytes);
+        for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) freshRead.Store(thread * ThreadStride, Pattern(thread));
+        std::memset(freshWritten.Data(), 0, HeapBytes);
+        freshWritten.Store(StoreBlock + 512, 0x77u);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::GuestBufferMemory building(AgcDriver::VulkanDeviceTestAccess::ContextOf(device));
+        building.AcquireRegistered();
+        Require(building.WasEvicted(freshRead.Address()), "budget eviction: build-time eviction did not record the evicted range");
+        Require(!building.WasEvicted(freshWritten.Address()), "budget eviction: build-time eviction recorded the surviving written range");
+        building.Upload(true);
+        Require(building.CopiedBytes() == HeapBytes, "budget eviction: EvictMirror did not fall back to copying the evicted read-only range (" + std::to_string(building.CopiedBytes()) + " copied bytes)");
+        building.WriteBack();
+    }
+
+    {
+        const ImportBudget importBudget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+        const HeapMirrorBudget buildBudget(mirrorUnit);
+        GuestHeap heapA(false);
+        GuestHeap heapB(false);
+        const bool aIsLower = heapA.Address() < heapB.Address();
+        auto& lowerWritten = aIsLower ? heapA : heapB;
+        auto& higherRead = aIsLower ? heapB : heapA;
+        lowerWritten.SetWritable(true);
+        std::memset(lowerWritten.Data(), 0, HeapBytes);
+        lowerWritten.Store(16, 0x77u);
+        std::memset(higherRead.Data(), 0, HeapBytes);
+        for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) higherRead.Store(thread * ThreadStride, Pattern(thread));
+        bool heldWritableThrew = false;
+        try {
+            const OutputBlock output;
+            Dispatch(device, higherRead, lowerWritten, output);
+        } catch (const std::runtime_error& error) {
+            heldWritableThrew = std::string(error.what()).find("past the budget") != std::string::npos;
+        }
+        Require(heldWritableThrew, "budget eviction: held writable mirror was evicted mid-build");
+    }
+
+    {
+        GuestHeap h0(false);
+        GuestHeap h1(false);
+        GuestHeap h2(false);
+        GuestHeap h3(false);
+        std::array<GuestHeap*, 4> ordered{&h0, &h1, &h2, &h3};
+        std::sort(ordered.begin(), ordered.end(), [](const GuestHeap* left, const GuestHeap* right) { return left->Address() < right->Address(); });
+        auto& written = *ordered[0];
+        auto& trigger = *ordered[1];
+        auto& newerRead = *ordered[2];
+        auto& olderWritable = *ordered[3];
+        for (auto* heap : ordered) std::memset(heap->Data(), 0, HeapBytes);
+        written.SetWritable(true);
+        written.Store(StoreBlock + 512, 0x77u);
+        olderWritable.SetWritable(true);
+        olderWritable.Store(16, 0x33u);
+        for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) {
+            newerRead.Store(thread * ThreadStride, Pattern(thread));
+            trigger.Store(thread * ThreadStride, ~Pattern(thread));
+        }
+        trigger.Unregister();
+        olderWritable.Unregister();
+
+        const ImportBudget importBudget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+        const OutputBlock output;
+        Dispatch(device, newerRead, written, output);
+        CheckReads(output, "budget eviction: distinct lastDispatch setup", false);
+
+        olderWritable.Register(true);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::GuestBufferMemory setup(AgcDriver::VulkanDeviceTestAccess::ContextOf(device));
+            setup.AcquireRegistered();
+        }
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(olderWritable.Address(), olderWritable.Address() + HeapBytes).mirrors == 1, "budget eviction: distinct lastDispatch setup mirror missing");
+
+        const HeapMirrorBudget budget(3 * mirrorUnit);
+        trigger.Register(false);
+        const auto before = AgcDriver::Graphics::MirrorCounters();
+        Dispatch(device, trigger, written, output);
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+            const auto expected = thread * ThreadStride < Block ? ~Pattern(thread) : 0u;
+            Require(output.Data()[thread] == expected, "budget eviction: distinct lastDispatch thread " + std::to_string(thread) + " mismatch");
+        }
+        CheckStores(written, "budget eviction: distinct lastDispatch");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(olderWritable.Address(), olderWritable.Address() + HeapBytes).mirrors == 0, "budget eviction: older dispatch mirror was not evicted first");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(newerRead.Address(), newerRead.Address() + HeapBytes).mirrors == 1, "budget eviction: newer dispatch mirror was evicted instead");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(written.Address(), written.Address() + HeapBytes).mirrors == 1, "budget eviction: distinct lastDispatch written mirror missing");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(trigger.Address(), trigger.Address() + HeapBytes).mirrors == 1, "budget eviction: distinct lastDispatch trigger mirror missing");
+        Require(AgcDriver::Graphics::MirrorCounters().evictions == before.evictions + 1, "budget eviction: distinct lastDispatch did not stop after freeing enough budget");
+    }
+
+    {
+        GuestHeap h0(false);
+        GuestHeap h1(false);
+        GuestHeap h2(false);
+        std::array<GuestHeap*, 3> ordered{&h0, &h1, &h2};
+        std::sort(ordered.begin(), ordered.end(), [](const GuestHeap* left, const GuestHeap* right) { return left->Address() < right->Address(); });
+        auto& trigger = *ordered[0];
+        auto& candWritable = *ordered[1];
+        auto& candRead = *ordered[2];
+        for (auto* heap : ordered) std::memset(heap->Data(), 0, HeapBytes);
+        candWritable.SetWritable(true);
+        candWritable.Store(StoreBlock + 512, 0x77u);
+        for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) {
+            candRead.Store(thread * ThreadStride, Pattern(thread));
+            trigger.Store(thread * ThreadStride, ~Pattern(thread));
+        }
+        trigger.Unregister();
+
+        const ImportBudget importBudget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+        const OutputBlock output;
+        Dispatch(device, candRead, candWritable, output);
+        CheckReads(output, "budget eviction: writable tie-breaker setup", false);
+        CheckStores(candWritable, "budget eviction: writable tie-breaker setup");
+
+        const HeapMirrorBudget budget(2 * mirrorUnit);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.RegisterMainImage();
+        }
+        const auto rangeMirrorsInitial = AgcDriver::Graphics::MirrorCounters().rangeMirrors;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::GuestBufferMemory fixedSetup(AgcDriver::VulkanDeviceTestAccess::ContextOf(device));
+            fixedSetup.AddReadable(reinterpret_cast<std::uintptr_t>(FixedImageConstants.data()), FixedImageConstants.size());
+            fixedSetup.Upload(false);
+            fixedSetup.WriteBack();
+        }
+        const auto rangeMirrorsBefore = AgcDriver::Graphics::MirrorCounters().rangeMirrors;
+        Require(rangeMirrorsBefore == (rangeMirrorsInitial == 0 ? 1u : rangeMirrorsInitial), "budget eviction: non-heap range mirror was not created before sweep");
+        trigger.Register(false);
+        const auto before = AgcDriver::Graphics::MirrorCounters();
+        Dispatch(device, trigger, candWritable, output);
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+            const auto expected = thread * ThreadStride < Block ? ~Pattern(thread) : 0u;
+            Require(output.Data()[thread] == expected, "budget eviction: writable tie-breaker thread " + std::to_string(thread) + " mismatch");
+        }
+        CheckStores(candWritable, "budget eviction: writable tie-breaker");
+        Require(AgcDriver::Graphics::MirrorCounters().rangeMirrors == rangeMirrorsBefore, "budget eviction: non-heap range mirror was evicted");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(candRead.Address(), candRead.Address() + HeapBytes).mirrors == 0, "budget eviction: read-only mirror was not evicted before writable mirror");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(candWritable.Address(), candWritable.Address() + HeapBytes).mirrors == 1, "budget eviction: writable mirror was evicted before read-only mirror");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(trigger.Address(), trigger.Address() + HeapBytes).mirrors == 1, "budget eviction: writable tie-breaker trigger mirror missing");
+        Require(AgcDriver::Graphics::MirrorCounters().evictions == before.evictions + 1, "budget eviction: writable tie-breaker did not stop after freeing enough budget");
+    }
+
+    if (sparse) {
+        constexpr std::uint64_t SparseReserved = 2 * Block;
+#ifdef _WIN32
+        void* const sparseAt = reinterpret_cast<void*>(GuestArena::GuestArenaHighestFree_nid_no_patch(SparseReserved, Block));
+#else
+        void* const sparseAt = nullptr;
+#endif
+        const ImportBudget importBudget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+        const HeapMirrorBudget budget(2 * Block);
+        GuestHeap read(false);
+        std::memset(read.Data(), 0, HeapBytes);
+        for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+        GuestHeap sparseWritten(true, 1, SparseReserved, sparseAt, Block);
+        std::memset(sparseWritten.Data(), 0, Block);
+        sparseWritten.Store(0, 0x11u);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+            {
+                AgcDriver::Graphics::GuestBufferMemory setup(context);
+                setup.AcquireRegistered();
+                setup.Upload(true);
+                setup.WriteBack();
+            }
+            Require(AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + HeapBytes).mirrors == 1, "budget eviction: growResident setup read-only mirror missing");
+            Require(AgcDriver::Graphics::HeapMirrorsWithin(sparseWritten.Address(), sparseWritten.Address() + SparseReserved).mirrors == 1, "budget eviction: growResident setup sparse mirror missing");
+            const auto evictionsBefore = AgcDriver::Graphics::MirrorCounters().evictions;
+            AgcDriver::Graphics::GuestBufferMemory grow(context);
+            grow.AddWritable(sparseWritten.Address(), SparseReserved);
+            grow.Upload(false);
+            grow.WriteBack();
+            Require(AgcDriver::Graphics::MirrorCounters().evictions == evictionsBefore + 1, "budget eviction: growResident eviction count mismatch");
+        }
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + HeapBytes).mirrors == 0, "budget eviction: growResident did not evict idle read-only mirror");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(sparseWritten.Address(), sparseWritten.Address() + SparseReserved).mirrors == 1, "budget eviction: growResident evicted protected mirror");
+    }
+
+    {
+        GuestHeap h0(false);
+        GuestHeap h1(false);
+        GuestHeap h2(false);
+        GuestHeap h3(false);
+        std::array<GuestHeap*, 4> ordered{&h0, &h1, &h2, &h3};
+        std::sort(ordered.begin(), ordered.end(), [](const GuestHeap* left, const GuestHeap* right) { return left->Address() < right->Address(); });
+        auto& written = *ordered[0];
+        auto& trigger = *ordered[1];
+        auto& lowRead = *ordered[2];
+        auto& highRead = *ordered[3];
+        for (auto* heap : ordered) std::memset(heap->Data(), 0, HeapBytes);
+        written.SetWritable(true);
+        written.Store(StoreBlock + 512, 0x77u);
+        for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) {
+            lowRead.Store(thread * ThreadStride, Pattern(thread));
+            highRead.Store(thread * ThreadStride, Pattern(thread));
+            trigger.Store(thread * ThreadStride, ~Pattern(thread));
+        }
+        trigger.Unregister();
+
+        const ImportBudget importBudget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+        const OutputBlock output;
+        Dispatch(device, lowRead, written, output);
+        CheckReads(output, "budget eviction: address tie-breaker setup", false);
+        CheckStores(written, "budget eviction: address tie-breaker setup");
+
+        const HeapMirrorBudget budget(3 * mirrorUnit);
+        trigger.Register(false);
+        const auto before = AgcDriver::Graphics::MirrorCounters();
+        Dispatch(device, trigger, written, output);
+        for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+            const auto expected = thread * ThreadStride < Block ? ~Pattern(thread) : 0u;
+            Require(output.Data()[thread] == expected, "budget eviction: address tie-breaker thread " + std::to_string(thread) + " mismatch");
+        }
+        CheckStores(written, "budget eviction: address tie-breaker");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(lowRead.Address(), lowRead.Address() + HeapBytes).mirrors == 0, "budget eviction: lower-address mirror was not evicted first");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(highRead.Address(), highRead.Address() + HeapBytes).mirrors == 1, "budget eviction: higher-address mirror was evicted prematurely");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(written.Address(), written.Address() + HeapBytes).mirrors == 1, "budget eviction: address tie-breaker written mirror missing");
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(trigger.Address(), trigger.Address() + HeapBytes).mirrors == 1, "budget eviction: address tie-breaker trigger mirror missing");
+        Require(AgcDriver::Graphics::MirrorCounters().evictions == before.evictions + 1, "budget eviction: address tie-breaker evicted more candidates than needed");
     }
 
     bool threw = false;
@@ -869,6 +1128,10 @@ int main() {
         }
         CopiedTests(*device);
         BudgetEvictionTests(*device, sparse);
+        if (sparse) {
+            const AddressSpaceLimit limit(1);
+            BudgetEvictionTests(*device, false);
+        }
         if (sparse) StorageImageTests(*device, AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled() || std::getenv("ANYPS5_TEST_EXPECT_MIRROR_PUBLISH") != nullptr, false);
         if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) ReusedBuildPublishTests(*device);
         {

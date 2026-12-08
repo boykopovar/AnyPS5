@@ -209,6 +209,38 @@ class CliTests(FeatureRequired):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("line 1: protect 0x1000+0x10", result.stdout)
 
+    def test_cli_counts_only_line_feeds_as_line_breaks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_bytes(b"loading 10%\rloading 100%\n"
+                             b"[memory] map anon 0x1000+0x1000 prot=0x3 flags=0x0\n"
+                             b"progress\r[memory] protect 0x1000+0x10 prot=0x1\r\n")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("line 2: map anon", result.stdout)
+            self.assertIn("line 3: protect 0x1000+0x10 prot=0x1\n", result.stdout)
+
+    def test_cli_keeps_events_before_a_carriage_return(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_bytes(b"loading\n[memory] map anon 0x1000+0x10 prot=0x3 flags=0x0\rprogress\n")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("line 2: map anon 0x1000+0x10 prot=0x3 flags=0x0\n", result.stdout)
+
+    def test_cli_counts_every_event_between_carriage_returns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_bytes(b"[memory] map anon 0x1000+0x10 prot=0x3 flags=0x0\r"
+                             b"[memory] protect 0x1000+0x10 prot=0x1\n")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000", "--limit", "1"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Showing the last 1 of 2 matching events.", result.stdout)
+            self.assertIn("line 1: protect 0x1000+0x10 prot=0x1\n", result.stdout)
+
     def test_cli_ignores_empty_ranges_when_limiting_matches(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.log"

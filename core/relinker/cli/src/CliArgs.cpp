@@ -50,6 +50,7 @@ const char* Usage() {
            "\n"
            "Imports:\n"
            "  --trace-imports                Pass each function import through the libc.prx call tracer.\n"
+           "  --executable-module <name>     Bind a needed module of this name (case-sensitive) to the executable. Repeatable.\n"
            "  unused-filter=0                Keep all imported NID references (default).\n"
            "  unused-filter=1                Filter unused non-PLT imports; preserve PLT imports.\n"
            "  unused-filter=2                Strict unused-import analysis; unsupported cases are an error.\n"
@@ -76,7 +77,7 @@ constexpr std::string_view kVerifyRejectedOptions[] = {
     "--dry-run", "--dry-run-json",
     "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--macos-fixed-base",
     "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
-    "--rpath", "--registry", "--omit-unavailable-dependencies", "--lazy-binding", "--autorun", "--patches", "--no-patches",
+    "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
 
 constexpr std::string_view kModuleDiscoveryOptions[] = {"--sce-module-path", "--module-dir", "--exclude-sce-module", "--skip-sce-module"};
@@ -162,6 +163,10 @@ Args ParseArgs(int argc, char* argv[]) {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty())
                 throw std::runtime_error("--exclude-sce-module requires a file name");
             args.excludedSceModules.insert(argv[++i]);
+        } else if (arg == "--executable-module") {
+            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).find_first_of("/\\:$\r\n") != std::string_view::npos)
+                throw std::runtime_error("--executable-module requires a module name");
+            args.executableModules.insert(argv[++i]);
         } else if (arg == "--module-dir") {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty())
                 throw std::runtime_error("--module-dir requires a directory");
@@ -252,6 +257,12 @@ Args ParseArgs(int argc, char* argv[]) {
 
     if (args.skipSceModule && !args.excludedSceModules.empty())
         throw std::runtime_error("--exclude-sce-module conflicts with --skip-sce-module");
+
+    if (args.skipSceModule && !args.executableModules.empty())
+        throw std::runtime_error("--executable-module conflicts with --skip-sce-module");
+
+    if (!args.executables.empty() && !args.executableModules.empty())
+        throw std::runtime_error("--executable-module conflicts with --executable");
 
     if (args.skipSceModule && !args.moduleDirectories.empty())
         throw std::runtime_error("--module-dir conflicts with --skip-sce-module");
