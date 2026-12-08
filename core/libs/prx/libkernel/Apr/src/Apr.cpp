@@ -273,6 +273,19 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
         entry->node = node;
         found = g_idsByPath.emplace(key, static_cast<std::uint32_t>(g_files.size())).first;
         g_files.push_back(std::move(entry));
+    } else {
+        auto& current = g_files[found->second];
+        if (current->cacheHandle != cacheHandle || current->archived != archived || current->size != bytes ||
+            (archived && (current->node.Handle != node.Handle || current->node.Size != node.Size))) {
+            auto updated = std::make_shared<AprFile>();
+            updated->path = std::move(hostPath);
+            if (!archived) updated->hostPath = _hostPath(updated->path);
+            updated->size = bytes;
+            updated->archived = archived;
+            updated->cacheHandle = cacheHandle;
+            updated->node = node;
+            current = std::move(updated);
+        }
     }
     if (id) *id = found->second;
     if (size) *size = bytes;
@@ -453,6 +466,9 @@ DWORD _injectedDirectReadError() {
 struct OpenHandle {
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
+    DWORD volumeSerial = 0;
+    DWORD fileIndexHigh = 0;
+    DWORD fileIndexLow = 0;
 #else
     int fd = -1;
     dev_t dev = 0;
@@ -478,7 +494,8 @@ int _mapWindowsOpenError(DWORD error) {
     return SCE_KERNEL_ERROR_EIO;
 }
 
-std::shared_ptr<OpenHandle> _openHandle(const AprFile& file, int& openError) {
+std::shared_ptr<OpenHandle> _openHandle(const AprFile& file, int& openError, bool* fdExhausted = nullptr) {
+    if (fdExhausted) *fdExhausted = false;
     openError = 0;
     const HANDLE opened = CreateFileW(
         file.hostPath.c_str(),
@@ -492,13 +509,39 @@ std::shared_ptr<OpenHandle> _openHandle(const AprFile& file, int& openError) {
         openError = _mapWindowsOpenError(GetLastError());
         return nullptr;
     }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(opened, &info)) {
+        const DWORD err = GetLastError();
+        CloseHandle(opened);
+        openError = _mapWindowsOpenError(err);
+        return nullptr;
+    }
     auto handle = std::make_shared<OpenHandle>();
     handle->handle = opened;
+    handle->volumeSerial = info.dwVolumeSerialNumber;
+    handle->fileIndexHigh = info.nFileIndexHigh;
+    handle->fileIndexLow = info.nFileIndexLow;
     return handle;
 }
 
-bool _isCachedHandleValid(const OpenHandle& handle, const std::filesystem::path&) {
-    return handle.handle != INVALID_HANDLE_VALUE && _isWindowsHandleLive(handle.handle);
+bool _isCachedHandleValid(const OpenHandle& handle, const std::filesystem::path& hostPath) {
+    if (handle.handle == INVALID_HANDLE_VALUE || !_isWindowsHandleLive(handle.handle)) return false;
+    const HANDLE probe = CreateFileW(
+        hostPath.c_str(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (probe == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle(probe, &info);
+    CloseHandle(probe);
+    return ok &&
+           info.dwVolumeSerialNumber == handle.volumeSerial &&
+           info.nFileIndexHigh == handle.fileIndexHigh &&
+           info.nFileIndexLow == handle.fileIndexLow;
 }
 
 class OverlappedEventPool {
@@ -539,6 +582,7 @@ struct WindowsReadSlot {
     bool direct = true;
     std::size_t orderIndex = 0;
     Apr::ReadFileCommand command{};
+    std::shared_ptr<OpenHandle> openHandle;
     HANDLE fileHandle = INVALID_HANDLE_VALUE;
     std::optional<GuestArena::HostWrite> hostWrite;
     std::uint64_t read = 0;
@@ -574,11 +618,14 @@ int _mapPosixOpenError(int err) {
     return SCE_KERNEL_ERROR_EIO;
 }
 
-std::shared_ptr<OpenHandle> _openHandle(const AprFile& file, int& openError) {
+std::shared_ptr<OpenHandle> _openHandle(const AprFile& file, int& openError, bool* fdExhausted = nullptr) {
+    if (fdExhausted) *fdExhausted = false;
     openError = 0;
     const int opened = ::open(file.hostPath.c_str(), O_RDONLY | O_CLOEXEC);
     if (opened == -1) {
-        openError = _mapPosixOpenError(errno);
+        const int err = errno;
+        if (fdExhausted && (err == EMFILE || err == ENFILE)) *fdExhausted = true;
+        openError = _mapPosixOpenError(err);
         return nullptr;
     }
     struct stat st {};
@@ -778,10 +825,11 @@ public:
         }
     }
 
-    std::shared_ptr<OpenHandle> Acquire(std::uint32_t fileId, const AprFile& file, int& openError) {
+    std::shared_ptr<OpenHandle> Acquire(std::uint32_t fileId, const AprFile& file, int& openError, bool* fdExhausted = nullptr) {
         MaybeClearForAliasChange();
         openError = 0;
-        if (!file.cacheHandle) return _openHandle(file, openError);
+        if (fdExhausted) *fdExhausted = false;
+        if (!file.cacheHandle) return _openHandle(file, openError, fdExhausted);
 
         const std::uint64_t aliasGeneration = PathAliasGeneration_nid_no_patch();
         std::shared_ptr<OpenHandle> cached;
@@ -799,14 +847,12 @@ public:
 
         if (cached && _isCachedHandleValid(*cached, file.hostPath)) return cached;
 
-        auto reopened = _openHandle(file, openError);
+        auto reopened = _openHandle(file, openError, fdExhausted);
         std::shared_ptr<OpenHandle> displaced;
         {
             std::lock_guard lock(mutex_);
             if (generation_.load(std::memory_order_relaxed) != aliasGeneration) {
-                generation_.store(aliasGeneration, std::memory_order_release);
-                entries_.clear();
-                lru_.clear();
+                return reopened;
             }
             if (const auto it = entries_.find(fileId); it != entries_.end()) {
                 if (!reopened) {
@@ -872,11 +918,12 @@ int _readArchived(const AprFile& file, const Apr::ReadFileCommand& command) {
 #else
     const bool direct = true;
 #endif
+    constexpr std::uint64_t MaxDirectArchiveChunkBytes = 16u * 1024u * 1024u;
     std::vector<char> staging;
     if (!direct) staging.resize(static_cast<std::size_t>(std::min<std::uint64_t>(command.size, 64u * 1024u)));
     std::uint64_t read = 0;
     while (read < command.size && _isShortBeforeEof(command.offset, read, file.node.Size)) {
-        const auto wanted = direct ? (command.size - read) : std::min<std::uint64_t>(command.size - read, staging.size());
+        const auto wanted = std::min<std::uint64_t>(command.size - read, direct ? MaxDirectArchiveChunkBytes : staging.size());
         char* const target = direct ? reinterpret_cast<char*>(command.destination) + read : staging.data();
         const auto obtained = AppArchiveRead_nid_no_patch(file.node.Handle, command.offset + read, target, wanted);
         if (!direct && obtained != 0) std::memcpy(reinterpret_cast<char*>(command.destination) + read, staging.data(), static_cast<std::size_t>(obtained));
@@ -896,28 +943,10 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
     _clearHandleCacheOnAliasChange();
     std::vector<std::shared_ptr<AprFile>> files;
     files.reserve(commands.size());
-    std::vector<std::pair<std::uint32_t, std::shared_ptr<AprFile>>> uniqueRegular;
     {
         std::lock_guard lock(g_filesLock);
         for (const auto& cmd : commands) {
-            std::shared_ptr<AprFile> f = cmd.fileId < g_files.size() ? g_files[cmd.fileId] : nullptr;
-            if (f && !f->archived) uniqueRegular.emplace_back(cmd.fileId, f);
-            files.push_back(std::move(f));
-        }
-    }
-    std::sort(uniqueRegular.begin(), uniqueRegular.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    uniqueRegular.erase(std::unique(uniqueRegular.begin(), uniqueRegular.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), uniqueRegular.end());
-
-    std::unordered_map<std::uint32_t, std::shared_ptr<OpenHandle>> batchHandles;
-    std::unordered_map<std::uint32_t, int> openErrors;
-    batchHandles.reserve(uniqueRegular.size());
-    for (const auto& [id, file] : uniqueRegular) {
-        int openError = 0;
-        auto handle = _handleCache().Acquire(id, *file, openError);
-        if (handle) {
-            batchHandles.emplace(id, std::move(handle));
-        } else {
-            openErrors.emplace(id, openError != 0 ? openError : SCE_KERNEL_ERROR_ENOENT);
+            files.push_back(cmd.fileId < g_files.size() ? g_files[cmd.fileId] : nullptr);
         }
     }
 
@@ -955,6 +984,8 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             }
             for (auto& slot : slots) {
                 slot.hostWrite.reset();
+                slot.fileHandle = INVALID_HANDLE_VALUE;
+                slot.openHandle.reset();
                 slot.active = false;
             }
         }
@@ -963,6 +994,8 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
     const auto finishSlot = [&](WindowsReadSlot& slot, int err) {
         if (err != 0) recordError(slot.orderIndex, err);
         slot.hostWrite.reset();
+        slot.fileHandle = INVALID_HANDLE_VALUE;
+        slot.openHandle.reset();
         slot.active = false;
         slot.pending = false;
     };
@@ -1068,13 +1101,10 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             recordError(cmdIndex, _readArchived(*filePtr, cmd));
             return;
         }
-        if (const auto openErr = openErrors.find(cmd.fileId); openErr != openErrors.end()) {
-            recordError(cmdIndex, _failedRead(cmd.fileId, openErr->second, "cannot open the file"));
-            return;
-        }
-        const auto handleIt = batchHandles.find(cmd.fileId);
-        if (handleIt == batchHandles.end() || handleIt->second->handle == INVALID_HANDLE_VALUE) {
-            recordError(cmdIndex, _failedRead(cmd.fileId, SCE_KERNEL_ERROR_ENOENT, "cannot open the file"));
+        int openError = 0;
+        auto handle = _handleCache().Acquire(cmd.fileId, *filePtr, openError);
+        if (!handle || handle->handle == INVALID_HANDLE_VALUE) {
+            recordError(cmdIndex, _failedRead(cmd.fileId, openError != 0 ? openError : SCE_KERNEL_ERROR_ENOENT, "cannot open the file"));
             return;
         }
         auto& slot = slots[slotIndex];
@@ -1097,7 +1127,8 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
         slot.pending = false;
         slot.orderIndex = cmdIndex;
         slot.command = cmd;
-        slot.fileHandle = handleIt->second->handle;
+        slot.openHandle = std::move(handle);
+        slot.fileHandle = slot.openHandle->handle;
         slot.read = 0;
         slot.direct = _canDirectRead(cmd.destination, cmd.size);
         driveSlot(slotIndex);
@@ -1147,26 +1178,32 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
         }
     }
 #else
-    const auto runOne = [&](std::size_t cmdIndex) -> int {
+    const auto runOne = [&](std::size_t cmdIndex, bool allowDefer, bool traceRead, bool& deferredFdLimit) -> int {
+        deferredFdLimit = false;
         const auto& cmd = commands[cmdIndex];
         const auto& filePtr = files[cmdIndex];
         if (!filePtr) return _failedRead(cmd.fileId, SCE_KERNEL_ERROR_ENOENT, "unknown file id");
-        _traceRead(*filePtr, cmd);
+        if (traceRead) _traceRead(*filePtr, cmd);
         if (filePtr->archived) return _readArchived(*filePtr, cmd);
-        if (const auto openErr = openErrors.find(cmd.fileId); openErr != openErrors.end()) {
-            return _failedRead(cmd.fileId, openErr->second, "cannot open the file");
+        int openError = 0;
+        bool fdExhausted = false;
+        auto handle = _handleCache().Acquire(cmd.fileId, *filePtr, openError, &fdExhausted);
+        if (!handle || handle->fd == -1) {
+            if (allowDefer && fdExhausted) {
+                deferredFdLimit = true;
+                return 0;
+            }
+            return _failedRead(cmd.fileId, openError != 0 ? openError : SCE_KERNEL_ERROR_ENOENT, "cannot open the file");
         }
-        const auto handleIt = batchHandles.find(cmd.fileId);
-        if (handleIt == batchHandles.end() || handleIt->second->fd == -1) {
-            return _failedRead(cmd.fileId, SCE_KERNEL_ERROR_ENOENT, "cannot open the file");
-        }
-        return _readPosixRegular(handleIt->second->fd, cmd);
+        return _readPosixRegular(handle->fd, cmd);
     };
 
     if (commands.size() <= 1) {
-        recordError(0, runOne(0));
+        bool unused = false;
+        recordError(0, runOne(0, false, true, unused));
     } else {
         std::vector<int> waveErrors(commands.size(), 0);
+        std::vector<char> waveDeferred(commands.size(), 0);
         std::size_t waveStart = 0;
         while (waveStart < commands.size()) {
             std::size_t waveEnd = waveStart;
@@ -1183,9 +1220,17 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             }
             _posixPool().Dispatch(waveEnd - waveStart, [&](std::size_t offset) {
                 const std::size_t idx = waveStart + offset;
-                waveErrors[idx] = runOne(idx);
+                bool deferred = false;
+                waveErrors[idx] = runOne(idx, true, true, deferred);
+                waveDeferred[idx] = deferred ? 1 : 0;
             });
-            for (std::size_t idx = waveStart; idx < waveEnd; ++idx) recordError(idx, waveErrors[idx]);
+            for (std::size_t idx = waveStart; idx < waveEnd; ++idx) {
+                if (waveDeferred[idx] != 0) {
+                    bool unused = false;
+                    waveErrors[idx] = runOne(idx, false, false, unused);
+                }
+                recordError(idx, waveErrors[idx]);
+            }
             waveStart = waveEnd;
         }
     }
@@ -1377,39 +1422,77 @@ void _ammCheckRange(AmmState& state, std::uint64_t address, std::uint64_t size) 
     if (address < base || size > AmmReservedBytes || address - base > AmmReservedBytes - size) throw std::runtime_error("AMM: range outside the AMM virtual address range");
 }
 
+struct PhysicalInterval {
+    std::uint64_t start;
+    std::uint64_t end;
+};
+
+void _pushPhysicalInterval(std::vector<PhysicalInterval>& out, std::uint64_t start, std::uint64_t end) {
+    if (start >= end) return;
+    if (!out.empty() && out.back().end == start) {
+        out.back().end = end;
+        return;
+    }
+    out.push_back({start, end});
+}
+
+bool _appendPhysicalRanges(
+    std::uint64_t begin,
+    std::uint64_t end,
+    std::uintptr_t ammBase,
+    std::uint64_t ammEnd,
+    std::vector<PhysicalInterval>& out) {
+    const auto maxU64 = (std::numeric_limits<std::uint64_t>::max)();
+    std::uint64_t cur = begin;
+    while (cur < end) {
+        if (ammBase != 0 && cur >= ammBase && cur < ammEnd) {
+            std::lock_guard lock(_amm().lock);
+            while (cur < end && cur < ammEnd) {
+                const std::uint64_t page = (cur / PS5_PAGE_SIZE) * PS5_PAGE_SIZE;
+                const auto found = _amm().pages.find(page);
+                if (found == _amm().pages.end()) return false;
+                const std::uint64_t pageEnd = page <= maxU64 - PS5_PAGE_SIZE ? page + PS5_PAGE_SIZE : maxU64;
+                const std::uint64_t sliceEnd = std::min(end, std::min(ammEnd, pageEnd));
+                _pushPhysicalInterval(out, found->second.physical + (cur - page), found->second.physical + (sliceEnd - page));
+                cur = sliceEnd;
+            }
+            continue;
+        }
+        const std::uint64_t segLimit = (ammBase != 0 && cur < ammBase) ? std::min<std::uint64_t>(end, static_cast<std::uint64_t>(ammBase)) : end;
+        while (cur < segLimit) {
+            std::uintptr_t dmStart = 0;
+            std::uintptr_t dmEnd = 0;
+            std::uint64_t dmOffset = 0;
+            if (QueryDirectMapping(static_cast<std::uintptr_t>(cur), &dmStart, &dmEnd, &dmOffset, nullptr) && dmEnd > cur) {
+                const std::uint64_t sliceEnd = std::min<std::uint64_t>(segLimit, static_cast<std::uint64_t>(dmEnd));
+                const std::uint64_t physStart = dmOffset + (cur - static_cast<std::uint64_t>(dmStart));
+                _pushPhysicalInterval(out, physStart, physStart + (sliceEnd - cur));
+                cur = sliceEnd;
+            } else {
+                const std::uint64_t step = PS5_PAGE_SIZE - (cur % PS5_PAGE_SIZE);
+                cur = step < segLimit - cur ? cur + step : segLimit;
+            }
+        }
+    }
+    return true;
+}
+
 bool _destinationsMayAlias(const Apr::ReadFileCommand& a, const Apr::ReadFileCommand& b) {
     if (a.size == 0 || b.size == 0) return false;
     if (_rangesOverlap(a.destination, a.size, b.destination, b.size)) return true;
-    const std::uintptr_t base = _amm().publishedBase.load(std::memory_order_acquire);
-    if (base == 0) return false;
     const auto maxU64 = (std::numeric_limits<std::uint64_t>::max)();
     const std::uint64_t aEnd = a.size <= maxU64 - a.destination ? a.destination + a.size : maxU64;
     const std::uint64_t bEnd = b.size <= maxU64 - b.destination ? b.destination + b.size : maxU64;
-    const std::uint64_t ammEnd = static_cast<std::uint64_t>(base) + AmmReservedBytes;
-    const bool aInAmm = a.destination < ammEnd && aEnd > base;
-    const bool bInAmm = b.destination < ammEnd && bEnd > base;
-    if (!aInAmm || !bInAmm) return false;
-
-    const auto pageStart = [](std::uint64_t addr) {
-        return (addr / PS5_PAGE_SIZE) * PS5_PAGE_SIZE;
-    };
-    std::lock_guard lock(_amm().lock);
-    std::unordered_set<std::uint64_t> aPhysical;
-    const std::uint64_t aFirstPage = pageStart(a.destination);
-    const std::uint64_t aLastPage = pageStart(aEnd - 1u);
-    for (std::uint64_t page = aFirstPage;; page += PS5_PAGE_SIZE) {
-        const auto found = _amm().pages.find(page);
-        if (found == _amm().pages.end()) return true;
-        aPhysical.insert(found->second.physical);
-        if (page == aLastPage) break;
-    }
-    const std::uint64_t bFirstPage = pageStart(b.destination);
-    const std::uint64_t bLastPage = pageStart(bEnd - 1u);
-    for (std::uint64_t page = bFirstPage;; page += PS5_PAGE_SIZE) {
-        const auto found = _amm().pages.find(page);
-        if (found == _amm().pages.end()) return true;
-        if (aPhysical.contains(found->second.physical)) return true;
-        if (page == bLastPage) break;
+    const std::uintptr_t ammBase = _amm().publishedBase.load(std::memory_order_acquire);
+    const std::uint64_t ammEnd = ammBase != 0 ? static_cast<std::uint64_t>(ammBase) + AmmReservedBytes : 0;
+    std::vector<PhysicalInterval> aPhys;
+    std::vector<PhysicalInterval> bPhys;
+    if (!_appendPhysicalRanges(a.destination, aEnd, ammBase, ammEnd, aPhys)) return true;
+    if (!_appendPhysicalRanges(b.destination, bEnd, ammBase, ammEnd, bPhys)) return true;
+    for (const auto& pa : aPhys) {
+        for (const auto& pb : bPhys) {
+            if (pa.start < pb.end && pb.start < pa.end) return true;
+        }
     }
     return false;
 }

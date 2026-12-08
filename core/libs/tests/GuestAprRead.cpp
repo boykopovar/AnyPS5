@@ -252,6 +252,10 @@ void RemoveExtendedTree(const std::filesystem::path& root) {
         Require(DeleteFileW(ext.c_str()) != 0, "cannot delete leftover long path file");
         return;
     }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        Require(RemoveDirectoryW(ext.c_str()) != 0, "cannot remove leftover directory link");
+        return;
+    }
     WIN32_FIND_DATAW findData{};
     const HANDLE find = FindFirstFileW((ext + L"\\*").c_str(), &findData);
     if (find != INVALID_HANDLE_VALUE) {
