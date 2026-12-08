@@ -28,10 +28,6 @@
 
 - [FT_Bitmap_Embolden](../../../core/libs/prx/libSceFreeType/src/Bitmap.cpp) (libSceFreeType) - console signature and errors are unverified; the adapter follows bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftbitmap.c) with LP64 strengths. A strength outside the host `FT_Pos` range throws on Windows, where the native type is 32 bits. The bitmap buffer is reallocated by the native library, so it must come from `FT_Bitmap_Copy`, `FT_Bitmap_Convert` or a glyph slot, as in the native API
 
-## change [FT_Library_SetLcdFilter]
-
-- [FT_Library_SetLcdFilter](../../../core/libs/prx/libSceFreeType/src/LcdFilter.cpp) (libSceFreeType) - the bundled FreeType 2.15.0 is built without `FT_CONFIG_OPTION_SUBPIXEL_RENDERING`, so the call returns `FT_Err_Unimplemented_Feature` as in [ftlcdfil.c](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftlcdfil.c) and no filter takes effect; whether the console library enables subpixel rendering and its signature are unverified
-
 ## change [FT_Remove_Module]
 
 - [FT_Remove_Module](../../../core/libs/prx/libSceFreeType/src/ModuleManagement.cpp) (libSceFreeType) - console signature is unverified; the adapter forwards to bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftobjs.c). The module and renderer handles are native objects owned by the library; the guest treats them as opaque and they are invalid after `FT_Remove_Module` or `FT_Done_FreeType`
