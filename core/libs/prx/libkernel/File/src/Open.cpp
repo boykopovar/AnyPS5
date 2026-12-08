@@ -724,6 +724,27 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
     });
 }
 
+bool GuestPathIdentity_nid_no_patch(const char* path, File::FileIdentity* identity) {
+    std::string copy;
+    if (CopyGuestPath_nid_no_patch(path, copy) != 0 || copy.empty()) return false;
+    std::filesystem::path native;
+    if (ResolvePathError_nid_no_patch(copy.c_str(), native, true, true) != 0) return false;
+    if (AppArchiveOnly_nid_no_patch(native)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(native, &node)) throw std::logic_error("GuestPathIdentity: " + native.string() + " left app0.zar while reading its identity");
+        *identity = File::FileIdentity{0, node.Handle, true};
+        return true;
+    }
+#ifdef _WIN32
+    std::error_code error;
+    const auto metadataPath = NativeMetadataPath(native, error);
+    if (error) return false;
+    return File::TryReadFileIdentity(metadataPath, identity);
+#else
+    return File::TryReadFileIdentity(native, identity);
+#endif
+}
+
 int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, bool follow) {
     int error = 0;
     const char* base = GetDirectoryDescriptorPath_nid_no_patch(directory, &error);

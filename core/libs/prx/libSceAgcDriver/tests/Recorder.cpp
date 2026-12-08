@@ -1157,8 +1157,9 @@ void copiedWriteBackTests(const Device& device, Recorder& recorder) {
     context.hostImportAlignment = 0;
     context.dmaBufImport = false;
     recorder.Sync();
-    alignas(4096) static std::uint32_t block[1024];
-    std::memset(block, 0, sizeof(block));
+    alignas(4096) static std::array<std::uint32_t, 1024> storage;
+    storage.fill(0);
+    auto* const block = storage.data() + 64;
     const auto address = reinterpret_cast<std::uint64_t>(block);
     ShaderRecompiler::RecompileResult program;
     ShaderRecompiler::DescriptorBinding binding;
@@ -1170,6 +1171,12 @@ void copiedWriteBackTests(const Device& device, Recorder& recorder) {
     binding.guestDescriptor = {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, 1024, 0x31000000u};
     binding.bufferWritten = {true};
     program.bindings.push_back(binding);
+    auto readable = binding;
+    const auto base = reinterpret_cast<std::uint64_t>(storage.data());
+    readable.binding = 1;
+    readable.guestDescriptor = {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u) & 0xffffu, sizeof(storage), 0x31000000u};
+    readable.bufferWritten = {false};
+    program.bindings.push_back(readable);
     const CompiledShader compute{ShaderRecompiler::ShaderStage::Compute, &program, 0};
     struct Release {
         const Context& context;
@@ -1220,7 +1227,10 @@ void copiedWriteBackTests(const Device& device, Recorder& recorder) {
     const auto first = run(1);
     block[0] = 0x70;
     block[1] = 0x25;
+    storage.front() = 0x31;
+    storage.back() = 0x42;
     first->WriteBackBuffers();
+    Require(storage.front() == 0x31 && storage.back() == 0x42, "a copied write-back changed a byte outside the writable view");
     Require(block[0] == 0x70, "a copied write-back stored the shader's dword over the one the CPU wrote after the upload");
     Require(block[1] == 0x25, "a copied write-back rolled back a dword the shader never touched");
     const auto second = run(2);

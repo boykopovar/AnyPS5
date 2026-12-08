@@ -16,7 +16,6 @@ int APS5_VABI _WPutstr_nid_postfix();
 int APS5_VABI _Skip_nid_postfix();
 int APS5_VABI _WPuttxt_nid_postfix();
 int APS5_VABI _WGetfloat_nid_postfix();
-int APS5_VABI _Wcsftime_nid_postfix();
 int APS5_VABI _WFrprep_nid_postfix();
 int APS5_VABI _WLitob_nid_postfix();
 int APS5_VABI _WGetfld_nid_postfix();

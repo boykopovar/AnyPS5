@@ -341,12 +341,26 @@ void UnmappedReadData(int tmpl) {
     Require(sceHttp2DeleteRequest(request) == 0);
 }
 
+void UnmappedReadDataAsync(int tmpl) {
+    const std::string url = ServePlainHttpOnce("HTTP/1.1 200 OK\r\nContent-Length: 32\r\nConnection: close\r\n\r\n" + std::string(32, 'B'));
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", url.c_str(), 0);
+    Require(request > 0);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    auto* const unmapped = reinterpret_cast<void*>(0x10);
+    Require(sceHttp2ReadDataAsync(request, unmapped, 16, nullptr, nullptr) == 0);
+    Http2AsyncResult result{};
+    Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == 0);
+    Require(result.req_id == request && result.event_type == 1 && result.result == invalidValue);
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
 void UnmappedSendRequest(int tmpl) {
     const std::string url = ServePlainHttpOnce("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
     const int request = sceHttp2CreateRequestWithURL(tmpl, "POST", url.c_str(), 8);
     Require(request > 0);
     auto* const unmapped = reinterpret_cast<const void*>(0x20);
     RequireErrno(sceHttp2SendRequest(request, unmapped, 8), invalidValue);
+    RequireErrno(sceHttp2SendRequestAsync(request, unmapped, 8, nullptr, nullptr), invalidValue);
     std::array<char, 8> payload{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
     Require(sceHttp2SendRequest(request, payload.data(), payload.size()) == 0);
     Require(sceHttp2DeleteRequest(request) == 0);
@@ -707,6 +721,7 @@ int main() {
     Require(WSAStartup(MAKEWORD(2, 2), &startupData) == 0);
 #endif
     UnmappedReadData(tmpl);
+    UnmappedReadDataAsync(tmpl);
     UnmappedSendRequest(tmpl);
     OversizedSendRequest(tmpl);
     UnmappedGzipReadData(context);

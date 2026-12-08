@@ -14,6 +14,10 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <cerrno>
+#include <sys/sysctl.h>
+#endif
 #define LOWERING_EXECUTION_AVAILABLE 1
 #elif defined(_WIN32) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <windows.h>
@@ -212,6 +216,21 @@ inline bool HostExecutes(const Bytes& instruction) {
     return executed;
 }
 #endif
+
+inline bool HostTranslatedByRosetta() {
+#if defined(__APPLE__)
+    static const bool translated = [] {
+        int value = 0;
+        std::size_t size = sizeof(value);
+        if (sysctlbyname("sysctl.proc_translated", &value, &size, nullptr, 0) == 0) return value == 1;
+        if (errno == ENOENT) return false;
+        throw std::runtime_error("sysctl.proc_translated cannot be read");
+    }();
+    return translated;
+#else
+    return false;
+#endif
+}
 
 class Execution {
 public:

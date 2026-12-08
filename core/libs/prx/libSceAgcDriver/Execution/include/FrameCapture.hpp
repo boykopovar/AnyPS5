@@ -81,12 +81,14 @@ public:
     static constexpr std::string_view MemoryName = "memory.bin";
     static constexpr std::string_view HeaderName = "capture.json";
     static constexpr std::string_view CallsMagic = "aps5-frame-calls 2\n";
+    static constexpr std::uint32_t CallsVersionResumed = 5;
+    static constexpr std::string_view CallsMagicResumed = "aps5-frame-calls 5\n";
     static constexpr std::string_view CallsMagicV1 = "aps5-frame-calls 1\n";
     static constexpr std::string_view MemoryMagic = "aps5-frame-memory 1\n";
     static constexpr std::size_t BlockBytes = 64u * 1024u;
     static constexpr std::size_t ChunkBytes = 4u * 1024u * 1024u;
 
-    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1);
+    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1, std::uint32_t callsFormat = 2);
     FrameCaptureWriter(const FrameCaptureWriter&) = delete;
     FrameCaptureWriter& operator=(const FrameCaptureWriter&) = delete;
 

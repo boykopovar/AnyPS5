@@ -352,6 +352,27 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         }
         attachStorePages();
     }
+    takeTable(context, memory);
+}
+
+void BdaResources::Retable(const Context& context, const GuestBufferMemory& memory, Recorder& recorder) {
+    Require(table != nullptr, "BDA page table was not requested");
+    recorder.Keep(table);
+    auto previous = std::move(table);
+    const auto previousBytes = std::exchange(tableBytes, 0);
+    const auto previousGuard = tableGuardSerial;
+    table.reset();
+    try {
+        takeTable(context, memory);
+    } catch (...) {
+        table = std::move(previous);
+        tableBytes = previousBytes;
+        tableGuardSerial = previousGuard;
+        throw;
+    }
+}
+
+void BdaResources::takeTable(const Context& context, const GuestBufferMemory& memory) {
     const auto cached = memory.CachedAddressTable();
     std::vector<ShaderRecompiler::BdaAbi::Range> built;
     if (!cached.has_value()) built = memory.AddressRanges();

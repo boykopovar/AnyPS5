@@ -34,6 +34,23 @@ namespace {
 constexpr std::uint32_t FileMagic = 0x50565041u;
 constexpr std::uint32_t FileFormat = 1;
 
+struct VulkanHeader {
+    std::uint32_t headerSize;
+    std::uint32_t headerVersion;
+    std::uint32_t vendorID;
+    std::uint32_t deviceID;
+    std::uint8_t uuid[VK_UUID_SIZE];
+};
+static_assert(sizeof(VulkanHeader) == 32);
+
+const char* payloadProblem(std::span<const std::byte> data, const VkPhysicalDeviceProperties& properties) {
+    VulkanHeader vulkan{};
+    if (data.size() < sizeof(vulkan)) return "no Vulkan header";
+    std::memcpy(&vulkan, data.data(), sizeof(vulkan));
+    if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
+    return nullptr;
+}
+
 bool profiling() {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     return profile;
@@ -194,21 +211,8 @@ PipelineCache::File PipelineCache::readFile() const {
         file.invalidReason = "checksum mismatch";
         return file;
     }
-    struct VulkanHeader {
-        std::uint32_t headerSize;
-        std::uint32_t headerVersion;
-        std::uint32_t vendorID;
-        std::uint32_t deviceID;
-        std::uint8_t uuid[VK_UUID_SIZE];
-    } vulkan{};
-    static_assert(sizeof(VulkanHeader) == 32);
-    if (data.size() < sizeof(vulkan)) {
-        file.invalidReason = "no Vulkan header";
-        return file;
-    }
-    std::memcpy(&vulkan, data.data(), sizeof(vulkan));
-    if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
-        file.invalidReason = "made for another device or driver";
+    if (const auto problem = payloadProblem(data, properties); problem != nullptr) {
+        file.invalidReason = problem;
         return file;
     }
     file.state = FileState::Valid;
@@ -395,6 +399,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
     }
     destroyMerged.Reset();
+    if (const auto problem = payloadProblem(std::span<const std::byte>(contents + sizeof(FileHeader), size), properties); problem != nullptr) {
+        std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver returned %zu bytes that a later run would ignore (%s)\n", path.string().c_str(), size, problem);
+        settle(onDisk);
+        return;
+    }
     if (size < floor) {
         std::fprintf(stderr, "[pipeline-cache] keeping %s: the merged cache has %.1f KiB, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
         settle(fileUnchanged ? *settledFile : disk.header);

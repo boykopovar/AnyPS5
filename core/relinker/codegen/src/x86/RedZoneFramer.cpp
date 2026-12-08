@@ -58,6 +58,10 @@ bool pushesOrPops(const std::uint8_t* code, const Insn& insn) {
     return (info.Opcode >= 0x50 && info.Opcode <= 0x5f) || info.Opcode == 0x68 || info.Opcode == 0x6a || info.Opcode == 0x9c || info.Opcode == 0x9d || (info.Opcode == 0x8f && info.HasModRm && reg == 0) || (info.Opcode == 0xff && info.HasModRm && reg == 6);
 }
 
+bool segmentAccess(const DecodedInstructionInfo& info) {
+    return info.HasMemoryOperand && (info.SegmentPrefix == 0x64 || info.SegmentPrefix == 0x65);
+}
+
 std::optional<std::int64_t> rspAdjustment(const std::uint8_t* code, const Insn& insn) {
     std::int32_t value = 0;
     if (insn.Length == 4 && code[0] == 0x48 && code[1] == 0x83 && (code[2] == 0xec || code[2] == 0xc4)) {
@@ -514,7 +518,7 @@ void frameSegment(
                 while (exit.End - exit.Begin < kJumpBytes && exit.First > p) {
                     const auto j = exit.First - 1;
                     const auto& prior = body[j];
-                    if (prior.Offset + prior.Length != exit.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || prior.Info.HasRipRelativeDisp || frees.contains(j) || pushesOrPops(at(j), prior)) break;
+                    if (prior.Offset + prior.Length != exit.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || prior.Info.HasRipRelativeDisp || frees.contains(j) || pushesOrPops(at(j), prior) || segmentAccess(prior.Info)) break;
                     const auto priorUse = memoryUse(at(j), prior);
                     const auto bytes = priorUse.RspBased ? withDisplacement(at(j), prior, priorUse, priorUse.RspDisp + shift) : std::vector<std::uint8_t>(at(j), at(j) + prior.Length);
                     if (!bytes) break;
@@ -539,7 +543,7 @@ void frameSegment(
         std::size_t entryOperands = 0;
         while (entryEnd - start < kJumpBytes && entryLast < body.size()) {
             const auto& covered = body[entryLast];
-            if (covered.Offset != entryEnd || covered.Info.FlowKind != ControlFlowKind::Sequential || covered.Info.HasRipRelativeDisp || frees.contains(entryLast) || pushesOrPops(at(entryLast), covered)) break;
+            if (covered.Offset != entryEnd || covered.Info.FlowKind != ControlFlowKind::Sequential || covered.Info.HasRipRelativeDisp || frees.contains(entryLast) || pushesOrPops(at(entryLast), covered) || segmentAccess(covered.Info)) break;
             if (std::any_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return covered.Offset < exit.End && exit.Begin < covered.Offset + covered.Length; })) break;
             const auto use = memoryUse(at(entryLast), covered);
             const auto bytes = use.RspBased ? withDisplacement(at(entryLast), covered, use, use.RspDisp + shift) : std::vector<std::uint8_t>(at(entryLast), at(entryLast) + covered.Length);
@@ -575,7 +579,7 @@ void frameSegment(
                 OperandStub stub{k, k, body[k].Offset, body[k].Offset, {}};
                 while (stub.Last < body.size() && stub.End - stub.Begin < kJumpBytes) {
                     const auto& covered = body[stub.Last];
-                    if (covered.Offset != stub.End || covered.Info.FlowKind != ControlFlowKind::Sequential || (covered.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(stub.Last)) break;
+                    if (covered.Offset != stub.End || covered.Info.FlowKind != ControlFlowKind::Sequential || (covered.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(stub.Last) || segmentAccess(covered.Info)) break;
                     const auto use = memoryUse(at(stub.Last), covered);
                     const auto bytes = use.RspBased ? withDisplacement(at(stub.Last), covered, use, use.RspDisp + shift) : std::vector<std::uint8_t>(at(stub.Last), at(stub.Last) + covered.Length);
                     if (!bytes) break;
@@ -587,7 +591,7 @@ void frameSegment(
                 while (stub.End - stub.Begin < kJumpBytes && stub.First > p) {
                     const auto j = stub.First - 1;
                     const auto& prior = body[j];
-                    if (prior.Offset + prior.Length != stub.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || (prior.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(j)) break;
+                    if (prior.Offset + prior.Length != stub.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || (prior.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(j) || segmentAccess(prior.Info)) break;
                     const auto use = memoryUse(at(j), prior);
                     const auto bytes = use.RspBased ? withDisplacement(at(j), prior, use, use.RspDisp + shift) : std::vector<std::uint8_t>(at(j), at(j) + prior.Length);
                     if (!bytes) break;
@@ -599,7 +603,7 @@ void frameSegment(
                 return stub;
             };
             const auto fits = [&](const OperandStub& stub) {
-                return stub.End - stub.Begin >= kJumpBytes && !targetInside(stub.Begin, stub.End) && !overlapsSite(stub.Begin, stub.End) && !overlapsExisting(stub.Begin, stub.End);
+                return stub.First <= k && stub.Last > k && stub.End - stub.Begin >= kJumpBytes && !targetInside(stub.Begin, stub.End) && !overlapsSite(stub.Begin, stub.End) && !overlapsExisting(stub.Begin, stub.End);
             };
             auto stub = grow(false);
             if (!fits(stub)) stub = grow(true);

@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "prx/libSceAudio3d/include/Audio3d.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -10,12 +11,11 @@
 #include <cstring>
 #include <deque>
 #include <iterator>
-#include <map>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include "Mixer.hpp"
 #include "SceTypes.hpp"
@@ -98,6 +98,90 @@ struct Audio3dBed {
     std::uint32_t samples = 0;
 };
 
+class ObjectIdSet {
+public:
+    std::size_t size() const { return count_; }
+
+    bool contains(std::uint32_t id) const {
+        if (slots_.empty() || id == 0 || id == AUDIO3D_OBJECT_INVALID) return false;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = Hash(id) & mask;
+        for (;;) {
+            const std::uint32_t entry = slots_[index];
+            if (entry == id) return true;
+            if (entry == 0) return false;
+            index = (index + 1) & mask;
+        }
+    }
+
+    void insert(std::uint32_t id) {
+        if (slots_.empty()) {
+            slots_.assign(64, 0);
+        } else if ((count_ + tombstones_) * 10 >= slots_.size() * 7) {
+            const std::size_t nextCapacity = count_ * 2 >= slots_.size() ? slots_.size() * 2 : slots_.size();
+            Rehash(nextCapacity);
+        }
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = Hash(id) & mask;
+        std::size_t insertSlot = slots_.size();
+        for (;;) {
+            const std::uint32_t entry = slots_[index];
+            if (entry == id) return;
+            if (entry == 0) {
+                if (insertSlot == slots_.size()) insertSlot = index;
+                else --tombstones_;
+                slots_[insertSlot] = id;
+                ++count_;
+                return;
+            }
+            if (entry == AUDIO3D_OBJECT_INVALID && insertSlot == slots_.size()) insertSlot = index;
+            index = (index + 1) & mask;
+        }
+    }
+
+    std::size_t erase(std::uint32_t id) {
+        if (slots_.empty() || id == 0 || id == AUDIO3D_OBJECT_INVALID) return 0;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = Hash(id) & mask;
+        for (;;) {
+            const std::uint32_t entry = slots_[index];
+            if (entry == id) {
+                slots_[index] = AUDIO3D_OBJECT_INVALID;
+                --count_;
+                ++tombstones_;
+                return 1;
+            }
+            if (entry == 0) return 0;
+            index = (index + 1) & mask;
+        }
+    }
+
+private:
+    static std::size_t Hash(std::uint32_t id) {
+        id ^= id >> 16;
+        id *= 0x85ebca6bu;
+        id ^= id >> 13;
+        return static_cast<std::size_t>(id);
+    }
+
+    void Rehash(std::size_t capacity) {
+        std::vector<std::uint32_t> oldSlots = std::move(slots_);
+        slots_.assign(capacity, 0);
+        tombstones_ = 0;
+        const std::size_t mask = capacity - 1;
+        for (const std::uint32_t entry : oldSlots) {
+            if (entry == 0 || entry == AUDIO3D_OBJECT_INVALID) continue;
+            std::size_t index = Hash(entry) & mask;
+            while (slots_[index] != 0) index = (index + 1) & mask;
+            slots_[index] = entry;
+        }
+    }
+
+    std::vector<std::uint32_t> slots_;
+    std::size_t count_ = 0;
+    std::size_t tombstones_ = 0;
+};
+
 struct Audio3dPort {
     bool open = false;
     std::uint32_t queue_depth = 0;
@@ -107,18 +191,47 @@ struct Audio3dPort {
     std::uint32_t max_objects = 0;
     std::uint32_t num_beds = 0;
     std::uint32_t next_object_id = 0;
-    std::set<std::uint32_t> objects;
+    ObjectIdSet objects;
     std::deque<Audio3dBed> beds;
     std::deque<std::vector<std::int16_t>> mixed;
     int audio_out_handle = 0;
-    std::map<int, Audio3dAudioOut> audio_out_ports;
+    std::vector<std::pair<int, Audio3dAudioOut>> audio_out_ports;
 };
 
 std::mutex g_mutex;
 bool g_initialized = false;
 std::atomic<bool> g_ps4_process{false};
 Audio3dPort g_port;
-std::set<int> g_closed_port_audio_outs;
+std::vector<int> g_closed_port_audio_outs;
+
+Audio3dAudioOut* FindAudioOutPort(int handle) {
+    for (auto& entry : g_port.audio_out_ports) {
+        if (entry.first == handle) return &entry.second;
+    }
+    return nullptr;
+}
+
+bool EraseAudioOutPort(int handle) {
+    for (std::size_t i = 0; i < g_port.audio_out_ports.size(); ++i) {
+        if (g_port.audio_out_ports[i].first == handle) {
+            g_port.audio_out_ports[i] = std::move(g_port.audio_out_ports.back());
+            g_port.audio_out_ports.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+
+int ValidateObjectAttribute(const Audio3dAttribute& attribute, bool& missingValue) {
+    if (attribute.attribute_id < AUDIO3D_OBJECT_ATTRIBUTE_PCM || attribute.attribute_id > AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE) return AUDIO3D_ERROR_INVALID_PARAMETER;
+    if (attribute.attribute_id != AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE && attribute.value == nullptr) missingValue = true;
+    if (attribute.attribute_id != AUDIO3D_OBJECT_ATTRIBUTE_PCM) return 0;
+    Audio3dPcm pcm{};
+    if (attribute.value == nullptr || !GuestCopyIn_nid_no_patch(&pcm, attribute.value, sizeof(pcm)) || pcm.num_samples == 0 || pcm.format > AUDIO3D_FORMAT_FLOAT) {
+        return AUDIO3D_ERROR_INVALID_PARAMETER;
+    }
+    return 0;
+}
 std::mutex g_report_mutex;
 Audio3dReportSlot g_report_slots[AUDIO3D_REPORT_TYPES][AUDIO3D_REPORT_SLOTS];
 std::atomic<std::uint32_t> g_call_report_handlers{0};
@@ -279,8 +392,7 @@ int DrainAssociatedAudioOuts() {
         const int result = sceAudioOutOutput(handle, frame.data());
         if (result < 0) {
             std::lock_guard lock(g_mutex);
-            const auto entry = g_port.audio_out_ports.find(handle);
-            if (entry != g_port.audio_out_ports.end()) entry->second.pending.push_front(std::move(frame));
+            if (auto* port = FindAudioOutPort(handle)) port->pending.push_front(std::move(frame));
             return result;
         }
     }
@@ -407,7 +519,11 @@ int APS5_VABI sceAudio3dPortClose(uint32_t port_id) {
             std::lock_guard lock(g_mutex);
             if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
             handle = g_port.audio_out_handle;
-            for (const auto& entry : g_port.audio_out_ports) g_closed_port_audio_outs.insert(entry.first);
+            for (const auto& entry : g_port.audio_out_ports) {
+                if (std::find(g_closed_port_audio_outs.begin(), g_closed_port_audio_outs.end(), entry.first) == g_closed_port_audio_outs.end()) {
+                    g_closed_port_audio_outs.push_back(entry.first);
+                }
+            }
             g_port = Audio3dPort{};
         }
         if (handle != 0) sceAudioOutClose(handle);
@@ -561,19 +677,24 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
         if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
         const auto address = reinterpret_cast<std::uintptr_t>(attribute_array);
         if (num_attributes > (UINTPTR_MAX - address) / sizeof(Audio3dAttribute)) return AUDIO3D_ERROR_INVALID_PARAMETER;
-        const auto copyIn = [](void* destination, const void* source, std::size_t size) {
-            return GuestCopyIn_nid_no_patch(destination, source, size);
-        };
+        constexpr std::uint64_t AttrChunk = 32;
         bool missingValue = false;
-        for (std::uint64_t i = 0; i < num_attributes; ++i) {
-            Audio3dAttribute attribute{};
-            const auto* source = reinterpret_cast<const void*>(address + i * sizeof(Audio3dAttribute));
-            if (!copyIn(&attribute, source, sizeof(attribute))) return AUDIO3D_ERROR_INVALID_PARAMETER;
-            if (attribute.attribute_id < AUDIO3D_OBJECT_ATTRIBUTE_PCM || attribute.attribute_id > AUDIO3D_OBJECT_ATTRIBUTE_OUTPUT_ROUTE) return AUDIO3D_ERROR_INVALID_PARAMETER;
-            if (attribute.attribute_id != AUDIO3D_OBJECT_ATTRIBUTE_RESET_STATE && attribute.value == nullptr) missingValue = true;
-            if (attribute.attribute_id != AUDIO3D_OBJECT_ATTRIBUTE_PCM) continue;
-            Audio3dPcm pcm{};
-            if (attribute.value == nullptr || !copyIn(&pcm, attribute.value, sizeof(pcm)) || pcm.num_samples == 0 || pcm.format > AUDIO3D_FORMAT_FLOAT) return AUDIO3D_ERROR_INVALID_PARAMETER;
+        for (std::uint64_t base = 0; base < num_attributes; base += AttrChunk) {
+            const std::uint64_t chunkCount = std::min<std::uint64_t>(AttrChunk, num_attributes - base);
+            std::array<Audio3dAttribute, AttrChunk> chunk;
+            const auto* sourceBase = reinterpret_cast<const void*>(address + base * sizeof(Audio3dAttribute));
+            if (GuestCopyIn_nid_no_patch(chunk.data(), sourceBase, chunkCount * sizeof(Audio3dAttribute))) {
+                for (std::uint64_t i = 0; i < chunkCount; ++i) {
+                    if (const int err = ValidateObjectAttribute(chunk[i], missingValue)) return err;
+                }
+            } else {
+                for (std::uint64_t i = 0; i < chunkCount; ++i) {
+                    Audio3dAttribute attribute{};
+                    const auto* source = reinterpret_cast<const void*>(address + (base + i) * sizeof(Audio3dAttribute));
+                    if (!GuestCopyIn_nid_no_patch(&attribute, source, sizeof(attribute))) return AUDIO3D_ERROR_INVALID_PARAMETER;
+                    if (const int err = ValidateObjectAttribute(attribute, missingValue)) return err;
+                }
+            }
         }
         if (!g_port.objects.contains(object_id & AUDIO3D_OBJECT_ID_MASK)) return AUDIO3D_ERROR_INVALID_OBJECT;
         if (missingValue) return AUDIO3D_ERROR_INVALID_PARAMETER;
@@ -673,7 +794,9 @@ int APS5_VABI sceAudio3dAudioOutOpen(uint32_t port_id, int user_id, std::int32_t
         {
             std::lock_guard lock(g_mutex);
             if (PortIsOpen(port_id)) {
-                g_port.audio_out_ports.emplace(handle, Audio3dAudioOut{AudioOutBufferBytes(len, param)});
+                if (FindAudioOutPort(handle) == nullptr) {
+                    g_port.audio_out_ports.emplace_back(handle, Audio3dAudioOut{AudioOutBufferBytes(len, param)});
+                }
                 registered = true;
             }
         }
@@ -690,8 +813,11 @@ int APS5_VABI sceAudio3dAudioOutOpen(uint32_t port_id, int user_id, std::int32_t
 int APS5_VABI sceAudio3dAudioOutClose(std::int32_t handle) {
     {
         std::lock_guard lock(g_mutex);
-        const bool opened = g_port.audio_out_ports.erase(handle) != 0;
-        if (g_closed_port_audio_outs.erase(handle) == 0 && !opened) return AUDIO3D_ERROR_INVALID_PORT;
+        const bool opened = EraseAudioOutPort(handle);
+        const auto closed = std::find(g_closed_port_audio_outs.begin(), g_closed_port_audio_outs.end(), handle);
+        const bool closedPort = closed != g_closed_port_audio_outs.end();
+        if (closedPort) g_closed_port_audio_outs.erase(closed);
+        if (!closedPort && !opened) return AUDIO3D_ERROR_INVALID_PORT;
     }
     const int result = sceAudioOutClose(handle);
     Report(AUDIO3D_PORT_INVALID, AUDIO3D_OBJECT_INVALID, result, __func__, "I", handle);
@@ -702,13 +828,13 @@ int APS5_VABI sceAudio3dAudioOutOutput(std::int32_t handle, const void* ptr) {
     const int result = [&] {
         if (ptr == nullptr) return AUDIO3D_ERROR_INVALID_PARAMETER;
         std::lock_guard lock(g_mutex);
-        const auto port = g_port.audio_out_ports.find(handle);
-        if (port == g_port.audio_out_ports.end()) return AUDIO3D_ERROR_INVALID_PORT;
-        if (port->second.pending.size() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
-        std::vector<std::uint8_t> block(port->second.buffer_bytes);
+        auto* port = FindAudioOutPort(handle);
+        if (port == nullptr) return AUDIO3D_ERROR_INVALID_PORT;
+        if (port->pending.size() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
+        std::vector<std::uint8_t> block(port->buffer_bytes);
         const bool copied = GuestCopyIn_nid_no_patch(block.data(), ptr, block.size());
         if (!copied) return AUDIO3D_ERROR_INVALID_PARAMETER;
-        port->second.pending.push_back(std::move(block));
+        port->pending.push_back(std::move(block));
         return 0;
     }();
     Report(AUDIO3D_PORT_INVALID, AUDIO3D_OBJECT_INVALID, result, __func__, "IP", handle, ptr);

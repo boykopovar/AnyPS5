@@ -977,6 +977,95 @@ class CheckCompileOutputTests(CheckCompileFixture):
                 self.assertNotIn(option, json.loads(recorded.read_text(encoding="utf-8")))
                 self.assertFalse((self.build / "unit.o").exists(), result.stdout + result.stderr)
 
+    def test_gcc_write_dependency_aliases_preserve_outputs_and_check_syntax(self):
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("needs GCC")
+        identity = subprocess.run([compiler, "--version"], capture_output=True, text=True)
+        if "clang" in (identity.stdout + identity.stderr).lower():
+            self.skipTest("GCC dependency aliases are not supported by Clang")
+        source = self.source("unit.c")
+        valid = "#ifndef REQUIRED\n#error missing definition\n#endif\nint value;\n"
+        for option in ("--write-dependencies", "--write-user-dependencies"):
+            for field in ("arguments", "command"):
+                with self.subTest(option=option, field=field):
+                    source.write_text(valid, encoding="utf-8")
+                    object_file = self.build / "unit.o"
+                    dep_file = self.build / "unit.d"
+                    default_dep = self.build / "a-unit.d"
+                    for existing in (object_file, dep_file, default_dep):
+                        existing.unlink(missing_ok=True)
+                    arguments = [compiler, "-Werror", "-DREQUIRED", option, "-c", str(source),
+                                 "-o", str(object_file)]
+                    original = subprocess.run(arguments, cwd=self.build, capture_output=True, text=True)
+                    self.assertEqual(original.returncode, 0, original.stderr)
+                    self.assertTrue(dep_file.is_file(), original.stderr)
+                    dep_file.write_bytes(b"existing dependency output")
+                    object_file.write_bytes(b"existing object output")
+                    command = (subprocess.list2cmdline(arguments) if os.name == "nt" else
+                               " ".join(shlex.quote(value) for value in arguments))
+                    self.manifest([{"directory": str(self.build), "file": str(source),
+                                    field: arguments if field == "arguments" else command}])
+                    preserved = {path: path.read_bytes() for path in self.build.iterdir()}
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("1 translation units compile", result.stdout)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
+                    for path, content in preserved.items():
+                        self.assertEqual(path.read_bytes(), content, str(path))
+                    source.write_text("#error syntax_check_must_fail\n", encoding="utf-8")
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("syntax_check_must_fail", result.stderr)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
+                    dep_file.unlink()
+                    object_file.unlink()
+                    source.write_text(valid, encoding="utf-8")
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(dep_file.exists())
+                    self.assertFalse(default_dep.exists())
+                    self.assertFalse(object_file.exists())
+
+    def test_joined_and_long_output_options_drop_outputs_and_preserve_files(self):
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if compiler is None:
+            self.skipTest("needs a C compiler")
+        source = self.source("unit.c")
+        valid = "#ifndef REQUIRED\n#error missing definition\n#endif\nint value;\n"
+        object_file = self.build / "unit.o"
+        variants = (
+            [f"-o{object_file}"],
+            ["--output", str(object_file)],
+            [f"--output={object_file}"],
+        )
+        for output_args in variants:
+            for field in ("arguments", "command"):
+                with self.subTest(output_args=output_args, field=field):
+                    source.write_text(valid, encoding="utf-8")
+                    object_file.unlink(missing_ok=True)
+                    arguments = [compiler, "-Werror", "-DREQUIRED", "-c", str(source), *output_args]
+                    original = subprocess.run(arguments, cwd=self.build, capture_output=True, text=True)
+                    self.assertEqual(original.returncode, 0, original.stderr)
+                    self.assertTrue(object_file.is_file(), original.stderr)
+                    object_file.write_bytes(b"existing object output")
+                    command = (subprocess.list2cmdline(arguments) if os.name == "nt" else
+                               " ".join(shlex.quote(value) for value in arguments))
+                    self.manifest([{"directory": str(self.build), "file": str(source),
+                                    field: arguments if field == "arguments" else command}])
+                    preserved = {path: path.read_bytes() for path in self.build.iterdir()}
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("1 translation units compile", result.stdout)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
+                    for path, content in preserved.items():
+                        self.assertEqual(path.read_bytes(), content, str(path))
+                    source.write_text("#error syntax_check_must_fail\n", encoding="utf-8")
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("syntax_check_must_fail", result.stderr)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
+
 
 class CheckCompileResponseTests(CheckCompileFixture):
     def test_response_forwarded_dependencies_preserve_outputs(self):
@@ -1626,6 +1715,77 @@ class CheckCompileEntriesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 check_compile.entries(Path(directory) / "missing-build")
+
+
+class CheckCompileCompilationOutputTests(unittest.TestCase):
+    def test_reads_joined_long_nested_launcher_and_response_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            (build / "flags.rsp").write_text("-c unit.c --output=from_rsp.o", encoding="utf-8")
+            cases = (
+                (["gcc", "-c", "unit.c", "-ounit.o"], "unit.o"),
+                (["gcc", "-c", "unit.c", "-object"], "bject"),
+                (["gcc", "-c", "unit.c", "-object-file-name"], "bject-file-name"),
+                (["gcc", "-c", "unit.c", "-object-file-name=debug.obj"], "bject-file-name=debug.obj"),
+                (["C:\\clang-tools\\bin\\gcc.exe", "-c", "unit.c", "-object"], "bject"),
+                (["gcc", "-c", "unit.c", "--output", "long.o"], "long.o"),
+                (["gcc", "-c", "unit.c", "--output=eq.o"], "eq.o"),
+                (["cmake", "-E", "env", "FOO=1", "ccache", "gcc", "-c", "unit.c", "-onested.o"], "nested.o"),
+                (["gcc", "@flags.rsp"], "from_rsp.o"),
+                (["gcc", "-I", "-onot_output", "-c", "unit.c", "--output", "-E"], "-E"),
+                (["clang", "-c", "unit.c", "-o", "unit.o", "-object"], "unit.o"),
+                (["clang", "-c", "unit.c", "-object"], None),
+                (["ccache", "clang++-18", "-c", "unit.c", "-o", "unit.o", "-object"], "unit.o"),
+                (["clang++", "-c", "unit.c", "-ounit.o"], "unit.o"),
+                (["clang", "-c", "unit.c", "-o", "unit.o", "-object-file-name", "debug.obj"], "unit.o"),
+                (["clang", "-c", "unit.c", "-o", "unit.o", "-object-file-name=debug.obj"], "unit.o"),
+                (["gcc", "-c", "unit.c", "--output="], None),
+                (["gcc", "-c", "unit.c", "--", "-onot_output"], None),
+            )
+            for arguments, expected in cases:
+                with self.subTest(arguments=arguments):
+                    entry = {"directory": str(build), "file": "unit.c", "arguments": arguments}
+                    self.assertEqual(check_compile.compilation_output(entry), expected)
+
+    def test_windows_cl_compiler_path_response_files_are_rejected(self):
+        source = Path("unit.c").resolve()
+        for compiler in ("C:\\LLVM\\bin\\clang-cl.exe", "C:\\MSVC\\cl.exe"):
+            with self.subTest(compiler=compiler):
+                with self.assertRaisesRegex(ValueError, "cl-mode compiler response files"):
+                    check_compile.syntax_arguments([compiler, "@flags.rsp", str(source)], Path.cwd(), source)
+
+    def test_syntax_arguments_drops_joined_long_output_and_preserves_include_values(self):
+        source = Path("unit.c").resolve()
+        cases = (
+            (["gcc", "-c", "-ounit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object-file-name", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object-file-name=debug.obj", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["clang++", "-c", "-ounit.o", str(source)], ["clang++", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--output", "unit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--output=unit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--output", "-E", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--write-dependencies", "--write-user-dependencies", str(source)],
+             ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-I", "-ounit.o", "-c", str(source)], ["gcc", "-fsyntax-only", "-I", "-ounit.o", str(source)]),
+            (["clang", "-c", "-o", "unit.o", "-object", str(source)],
+             ["clang", "-fsyntax-only", "-object", str(source)]),
+            (["clang", "-object", "-E", "-c", str(source)],
+             ["clang", "-fsyntax-only", "-object", str(source)]),
+            (["clang", "-c", "-o", "unit.o", "-object-file-name", "debug.obj", str(source)],
+             ["clang", "-fsyntax-only", "-object-file-name", "debug.obj", str(source)]),
+            (["clang", "-c", "-o", "unit.o", "-object-file-name=debug.obj", str(source)],
+             ["clang", "-fsyntax-only", "-object-file-name=debug.obj", str(source)]),
+            (["gcc", "-c", "--", "-ounit.o", str(source)],
+             ["gcc", "-fsyntax-only", "--", str(check_compile.real(Path.cwd() / "-ounit.o")), str(source)]),
+        )
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(check_compile.syntax_arguments(arguments, Path.cwd(), source), expected)
+        for bad in (["gcc", "--output"], ["gcc", "--output=", str(source)], ["clang", "-object-file-name"]):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "missing operand"):
+                    check_compile.syntax_arguments(bad, Path.cwd(), source)
 
 
 if __name__ == "__main__":

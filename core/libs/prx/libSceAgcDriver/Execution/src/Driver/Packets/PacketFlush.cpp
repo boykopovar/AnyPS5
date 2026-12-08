@@ -37,7 +37,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
 
             needsRecord = !queuedTable && NeedsRecordedLabels(header) && !selfLocking;
         }
-        if (now - deferred.since >= labelFlushDeadline()) record = deferredDue = true;
+        if (now - deferred.since >= labelIdleDeadline()) record = deferredDue = true;
         if (record && !deferredDue && selfLocking && !labelTryEachPacket()) {
             record = false;
             recordAtLock = true;
@@ -45,7 +45,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     }
     if (pending.has_value()) {
         if (!labelPacket && packetFlush) submit = true;
-        if (now - *pending >= labelFlushDeadline()) submit = pendingDue = true;
+        if (now - *pending >= labelIdleDeadline()) submit = pendingDue = true;
     }
     const auto work = Graphics::Recorder::RecordedWorkSinceSubmit();
     const bool capped = !submit && !record && batchCap() != 0 && work >= batchCap();
@@ -84,22 +84,27 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     }
     const auto localDevice = device.Load();
     if (record || recordAtLock) {
+        deferredDue = !deferred.labels.empty() && std::chrono::steady_clock::now() - deferred.since >= labelFlushDeadline();
         recordDeferredLabels(localDevice.get(), queue);
 
         if ((!labelPacket && packetFlush) || deferredDue) submit = true;
     }
     if (localDevice == nullptr) return;
     if (submit || capped) {
-
-        if (!Graphics::Recorder::PendingLabelSince().has_value() && (batchCap() == 0 || Graphics::Recorder::RecordedWorkSinceSubmit() < batchCap())) return;
-        const bool nextPacket = !capped && !labelPacket && packetFlush;
+        const auto currentPending = Graphics::Recorder::PendingLabelSince();
+        const bool currentCap = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
+        const bool currentDeadline = currentPending.has_value() && std::chrono::steady_clock::now() - *currentPending >= labelFlushDeadline();
+        const bool currentPacket = currentPending.has_value() && !labelPacket && packetFlush;
+        const bool labelDeadline = currentDeadline || (currentPending.has_value() && deferredDue);
+        if (!currentCap && !currentPacket && !labelDeadline) return;
+        const auto submitCause = currentPacket ? SubmitCause::Other : labelDeadline ? SubmitCause::LabelDeadline : SubmitCause::BatchCap;
         {
-            const PerformanceTrace::SubmitCauseScope cause(capped ? SubmitCause::BatchCap : nextPacket ? SubmitCause::Other : SubmitCause::LabelDeadline);
+            const PerformanceTrace::SubmitCauseScope cause(submitCause);
             localDevice->SubmitRecorded(queue == 0);
         }
-        if (capped) ++capFlushes;
-        else if (nextPacket) ++packetFlushes;
-        else ++deadlineFlushes;
+        if (currentPacket) ++packetFlushes;
+        else if (labelDeadline) ++deadlineFlushes;
+        else ++capFlushes;
     } else if (reap) {
         localDevice->ReapRecorded();
         ++boundaryReaps;
