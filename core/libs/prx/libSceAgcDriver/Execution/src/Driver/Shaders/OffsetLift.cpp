@@ -187,4 +187,34 @@ OffsetLiftRegistry::Counts OffsetLiftRegistry::Totals() const {
     return counts;
 }
 
+OffsetLiftPlanner::OffsetLiftPlanner(OffsetLiftRecord record) : registry(std::move(record)) {}
+
+OffsetLiftPlanner::Result OffsetLiftPlanner::Plan(std::uint64_t address, const std::shared_ptr<const void>& owner, std::size_t codeOffset, std::span<const std::uint32_t> code) {
+    const auto refusals = registry.Totals().refused;
+    {
+        std::lock_guard lock(mutex);
+        const auto found = known.find(address);
+        if (found != known.end() && found->second.codeOffset == codeOffset && found->second.owner.lock() == owner && (found->second.plan.empty() || found->second.refusals == refusals)) return {found->second.plan};
+    }
+    Result result;
+    try {
+        result.plan = registry.Plan(address, code);
+    } catch (const std::exception& error) {
+        result.failure = error.what();
+    }
+    std::lock_guard lock(mutex);
+    auto& entry = known[address];
+    result.announce = !result.plan.empty() && entry.plan != result.plan;
+    entry = {owner, codeOffset, refusals, result.plan};
+    return result;
+}
+
+void OffsetLiftPlanner::Refuse(std::uint64_t address, std::span<const std::uint32_t> code, bool forget) {
+    {
+        std::lock_guard lock(mutex);
+        known.erase(address);
+    }
+    registry.Refuse(code, forget);
+}
+
 }

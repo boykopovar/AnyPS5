@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@ namespace {
 using AgcDriver::DriverDetail::FormatOffsetLiftRecord;
 using AgcDriver::DriverDetail::LoadOffsetLiftRecord;
 using AgcDriver::DriverDetail::MaskImmediateOffsets;
+using AgcDriver::DriverDetail::OffsetLiftPlanner;
 using AgcDriver::DriverDetail::OffsetLiftRecord;
 using AgcDriver::DriverDetail::OffsetLiftRegistry;
 using AgcDriver::DriverDetail::ParseOffsetLiftRecord;
@@ -176,6 +178,48 @@ void VerifyRefuse() {
     Expect(next.Plan(0x1000, Program{}.Words()), {0x0}, "the next run lifts it from the kept record");
 }
 
+void VerifyPlannerFailure() {
+    const std::vector<std::uint32_t> unsupported{0xd7ff0000u, 0u, SEndpgm};
+    bool threw = false;
+    try {
+        OffsetLiftRegistry registry;
+        static_cast<void>(registry.Plan(0x1000, unsupported));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Check(threw, "the registry did not refuse to decode an unsupported instruction");
+    OffsetLiftPlanner planner;
+    const auto owner = std::make_shared<int>(0);
+    auto result = planner.Plan(0x1000, owner, 0, unsupported);
+    Check(result.plan.empty() && result.failure.has_value() && !result.announce, "a program that cannot be decoded is not planned literal with its failure");
+    result = planner.Plan(0x1000, owner, 0, unsupported);
+    Check(result.plan.empty() && !result.failure.has_value(), "a failed plan stays literal for its address");
+    Expect(planner.Plan(0x2000, owner, 0, Program{}.Words()).plan, {}, "first copy after a failed plan");
+    const auto second = planner.Plan(0x3000, owner, 0, With(0xf4, 0xe8).Words());
+    Check(second.plan == Plan{0x0} && second.announce && !second.failure.has_value(), "second copy after a failed plan");
+}
+
+void VerifyPlannerRefusal() {
+    OffsetLiftPlanner planner;
+    const auto owner = std::make_shared<int>(0);
+    Program other;
+    other.moveSource = 2;
+    auto otherCopy = other;
+    otherCopy.dwordOffset = 0xf4;
+    Expect(planner.Plan(0x1000, owner, 0, Program{}.Words()).plan, {}, "first copy");
+    Expect(planner.Plan(0x2000, owner, 0, With(0xf4, 0xe8).Words()).plan, {0x0}, "second copy");
+    Expect(planner.Plan(0x3000, owner, 0, With(0xf8, 0xe8).Words()).plan, {0x0}, "third copy");
+    Expect(planner.Plan(0x5000, owner, 0, other.Words()).plan, {}, "first copy of another family");
+    Expect(planner.Plan(0x6000, owner, 0, otherCopy.Words()).plan, {0x0}, "second copy of another family");
+    planner.Refuse(0x3000, With(0xf8, 0xe8).Words(), false);
+    Expect(planner.Plan(0x2000, owner, 0, With(0xf4, 0xe8).Words()).plan, {}, "a new build at an address planned lifted before its family was refused");
+    Expect(planner.Plan(0x3000, owner, 0, With(0xf8, 0xe8).Words()).plan, {}, "the refused address");
+    Expect(planner.Plan(0x1000, owner, 0, Program{}.Words()).plan, {}, "the literal first copy");
+    Expect(planner.Plan(0x6000, owner, 0, otherCopy.Words()).plan, {0x0}, "a copy of a family that was not refused");
+    const auto fresh = std::make_shared<int>(1);
+    Expect(planner.Plan(0x6000, fresh, 0, otherCopy.Words()).plan, {0x0}, "the copy of the family that was not refused, from a new snapshot");
+}
+
 void VerifyRecordText() {
     const OffsetLiftRecord record{{0x0123456789abcdefull, {0x1e8c, 0x1ea4, 0x1fe0}}, {0x42ull, {0x8}}};
     const auto text = FormatOffsetLiftRecord(record);
@@ -209,6 +253,8 @@ int main() {
         VerifyWrongRecords();
         VerifyCapacity();
         VerifyRefuse();
+        VerifyPlannerFailure();
+        VerifyPlannerRefusal();
         VerifyRecordText();
         std::puts("offset lift tests passed");
         return 0;
