@@ -105,6 +105,42 @@ std::uint64_t GuestAliasSerial() {
 #endif
 }
 
+namespace {
+
+using GuestViews = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+enum class ViewListing : std::uint8_t { Listed, Unwatched, Refused, Capped };
+
+struct GuestTopology {
+    ViewListing listing = ViewListing::Refused;
+    std::uint64_t stamp = 0;
+    GuestViews views;
+    std::uint64_t serial = 0;
+
+    bool operator==(const GuestTopology& other) const {
+        return listing == other.listing && stamp == other.stamp && views == other.views;
+    }
+};
+
+GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end);
+
+// A range is its own single guest view when the alias listing succeeded and names only the range
+// itself, or when the range is not write-watched at all: alias links live in the watch, so an
+// unwatched range has no other view (the carried-shadow and flush paths below read Unwatched the
+// same way). Only such a range may become resident: residentCurrent proves "unchanged" through the
+// range's own view (its write-watch generation or host shadow, and the pending writer at its own
+// address), so a CPU or GPU write through a second mapping of the same memory would be invisible
+// to it. A refused or capped listing is unknown and is refused. The stamp is the alias link version
+// at the time of the listing; it moves whenever a mapping is linked or unlinked (the serial also
+// moves at every watch registration), so a resident range that remembers the stamp sees a second
+// view appear later without being dropped by every registration elsewhere.
+bool singleGuestView(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end) {
+    if (topology.listing == ViewListing::Unwatched) return true;
+    return topology.listing == ViewListing::Listed && topology.views.size() == 1 && topology.views.front() == std::pair{begin, end};
+}
+
+}
+
 // Image mirrors. The main guest image (the PE at 0x7ff6b...) is MEM_IMAGE memory, which
 // VK_EXT_external_memory_host refuses, and address-based shaders map every registered range, so each
 // of their builds copied the whole image (~55 MiB: ~40 MiB of read-only sections snapshotted and copied
@@ -7076,6 +7112,7 @@ struct ResidentRange {
     std::uint64_t ownNote = 0;
     std::uint64_t ownRecorder = 0;
     bool boundInWindow = true;
+    std::uint64_t aliasStamp = 0;
 };
 
 struct ResidentRanges {
@@ -7083,7 +7120,7 @@ struct ResidentRanges {
     VkDevice device = VK_NULL_HANDLE;
     std::map<std::pair<std::uint64_t, std::uint64_t>, ResidentRange> ranges;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> heat;
-    std::uint64_t promoted = 0, bound = 0, skipped = 0, skippedBytes = 0, copied = 0, invalidated = 0;
+    std::uint64_t promoted = 0, bound = 0, skipped = 0, skippedBytes = 0, copied = 0, invalidated = 0, refusedAliased = 0;
     std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
 };
 
@@ -7116,8 +7153,8 @@ void reportResidents(ResidentRanges& residents) {
     const auto now = std::chrono::steady_clock::now();
     if (now - residents.reported < std::chrono::seconds(10)) return;
     residents.reported = now;
-    if (profile) std::fprintf(stderr, "[resident-ranges] (10 s) %zu resident (%.1f MiB device, %.1f MiB shadow), %llu promoted, %llu bound by builds, copy-ins %llu skipped (%.1f MiB) / %llu made, %llu invalidated by other stamps\n", residents.ranges.size(), residentBytes(residents) / 1048576.0, residentShadowBytes(residents) / 1048576.0, static_cast<unsigned long long>(residents.promoted), static_cast<unsigned long long>(residents.bound), static_cast<unsigned long long>(residents.skipped), residents.skippedBytes / 1048576.0, static_cast<unsigned long long>(residents.copied), static_cast<unsigned long long>(residents.invalidated));
-    residents.promoted = residents.bound = residents.skipped = residents.skippedBytes = residents.copied = residents.invalidated = 0;
+    if (profile) std::fprintf(stderr, "[resident-ranges] (10 s) %zu resident (%.1f MiB device, %.1f MiB shadow), %llu promoted, %llu refused as aliased, %llu bound by builds, copy-ins %llu skipped (%.1f MiB) / %llu made, %llu invalidated by other stamps\n", residents.ranges.size(), residentBytes(residents) / 1048576.0, residentShadowBytes(residents) / 1048576.0, static_cast<unsigned long long>(residents.promoted), static_cast<unsigned long long>(residents.refusedAliased), static_cast<unsigned long long>(residents.bound), static_cast<unsigned long long>(residents.skipped), residents.skippedBytes / 1048576.0, static_cast<unsigned long long>(residents.copied), static_cast<unsigned long long>(residents.invalidated));
+    residents.promoted = residents.refusedAliased = residents.bound = residents.skipped = residents.skippedBytes = residents.copied = residents.invalidated = 0;
     residents.heat.clear();
     for (auto it = residents.ranges.begin(); it != residents.ranges.end();) {
         if (it->second.boundInWindow) {
@@ -7151,10 +7188,20 @@ std::shared_ptr<Buffer> residentBuffer(const Context& context, std::uint64_t beg
         }
         residents.ranges.erase(found);
     }
-    if (++residents.heat[key] < ResidentPromoteAfter || residents.ranges.size() >= ResidentLimit || residentBytes(residents) + (end - begin) > ResidentBudgetBytes) return nullptr;
+    // Heat saturates at the promotion threshold and is cleared with every 10 s report, so a range
+    // refused below (aliased, or over the limit or budget) is looked up again at each build while
+    // hot, through the cached topology, and is promoted once it qualifies.
+    auto& heat = residents.heat[key];
+    if (heat < ResidentPromoteAfter) ++heat;
+    if (heat < ResidentPromoteAfter || residents.ranges.size() >= ResidentLimit || residentBytes(residents) + (end - begin) > ResidentBudgetBytes) return nullptr;
+    const auto topology = guestTopology(begin, end);
+    if (!singleGuestView(topology, begin, end)) {
+        ++residents.refusedAliased;
+        return nullptr;
+    }
     auto buffer = stagingBuffer(context, static_cast<std::size_t>(end - begin), gpuCopyUsage(context, true));
     if (buffer == nullptr) return nullptr;
-    residents.ranges[key] = ResidentRange{buffer, {}, 0, forget, 0, 0, true};
+    residents.ranges[key] = ResidentRange{buffer, {}, 0, forget, 0, 0, true, topology.stamp};
     ++residents.promoted;
     ++residents.bound;
     return buffer;
@@ -7170,6 +7217,16 @@ bool residentCurrent(std::uint64_t begin, std::uint64_t end, const std::shared_p
     const auto bytes = static_cast<std::size_t>(end - begin);
     auto& range = found->second;
     if (range.forgetStamp != GuestMemory::ForgetStamp(begin, bytes)) return false;
+    if (const auto topology = guestTopology(begin, end); topology.stamp != range.aliasStamp || !singleGuestView(topology, begin, end)) {
+        // The alias topology moved since the promotion: a second guest view of this memory may have
+        // been mapped (and perhaps written through and unmapped again), and a write through it is
+        // not seen below. Drop the resident copy; the range is copied in again, and residentBuffer
+        // promotes it anew only while it is still its own single view. The lookup is cached by the
+        // alias serial, so an unchanged topology costs a map lookup here.
+        ++residents.invalidated;
+        residents.ranges.erase(found);
+        return false;
+    }
     if (pendingWriter && (range.ownRecorder != recorder.Id() || recorder.NewestWriteNote(begin, bytes) != range.ownNote)) {
         ++residents.invalidated;
         range.syncGeneration = 0;
@@ -8073,21 +8130,6 @@ std::shared_ptr<Buffer> changedCopySnapshot(const Context& context, std::size_t 
         changedCopySnapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
     });
 }
-
-using GuestViews = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
-
-enum class ViewListing : std::uint8_t { Listed, Unwatched, Refused, Capped };
-
-struct GuestTopology {
-    ViewListing listing = ViewListing::Refused;
-    std::uint64_t stamp = 0;
-    GuestViews views;
-    std::uint64_t serial = 0;
-
-    bool operator==(const GuestTopology& other) const {
-        return listing == other.listing && stamp == other.stamp && views == other.views;
-    }
-};
 
 GuestTopology listGuestViews(std::uint64_t begin, std::uint64_t end) {
     constexpr std::size_t MaxViews = 32;
