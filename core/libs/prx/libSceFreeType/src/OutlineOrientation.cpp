@@ -1,6 +1,7 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <ft2build.h>
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -32,6 +34,15 @@ OutlineArrays ReadOutlineArrays(const GuestOutline& outline, const char* functio
         if (last >= outline.n_points) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     return arrays;
+}
+
+bool IsGuestWritable(void* address, std::size_t size) {
+    if (size == 0) return true;
+    const int saved = errno;
+    const GuestArena::HostWrite guard(address, size);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    errno = saved;
+    return ok;
 }
 
 }
@@ -88,9 +99,9 @@ int APS5_VABI FT_Outline_Copy_nid_postfix(const GuestOutline* source, GuestOutli
     const std::size_t tagBytes = from.n_points;
     const std::size_t contourBytes = std::size_t{from.n_contours} * sizeof(std::uint16_t);
     if (!GuestReadable_nid_no_patch(from.points, pointBytes) || !GuestReadable_nid_no_patch(from.tags, tagBytes) ||
-        !GuestReadable_nid_no_patch(from.contours, contourBytes) || !GuestWritable_nid_no_patch(to.points, pointBytes) ||
-        !GuestWritable_nid_no_patch(to.tags, tagBytes) || !GuestWritable_nid_no_patch(to.contours, contourBytes) ||
-        !GuestWritable_nid_no_patch(target, sizeof(to))) return FT_Err_Invalid_Outline;
+        !GuestReadable_nid_no_patch(from.contours, contourBytes) || !IsGuestWritable(to.points, pointBytes) ||
+        !IsGuestWritable(to.tags, tagBytes) || !IsGuestWritable(to.contours, contourBytes) ||
+        !IsGuestWritable(target, sizeof(to))) return FT_Err_Invalid_Outline;
     std::vector<GuestVector> points(from.n_points);
     std::vector<unsigned char> tags(tagBytes);
     std::vector<std::uint16_t> contours(from.n_contours);

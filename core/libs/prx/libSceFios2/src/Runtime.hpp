@@ -10,6 +10,11 @@
 
 namespace Fios {
 
+enum ExecutionPolicy {
+    Async,
+    Inline,
+};
+
 struct Completion {
     std::int32_t error = SCE_FIOS_OK;
     std::int64_t result = 0;
@@ -46,8 +51,8 @@ std::int32_t SyncStatus(SceFiosOp op);
 std::int64_t SyncCount(SceFiosOp op);
 std::uint64_t TimespecToDate(std::int64_t seconds, std::int64_t nanoseconds);
 
-SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work);
-SceFiosOp SubmitFailed(const SceFiosOpAttr* attr, OpInfo info, std::int32_t error);
+SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work, ExecutionPolicy policy = Async);
+SceFiosOp SubmitFailed(const SceFiosOpAttr* attr, OpInfo info, std::int32_t error, ExecutionPolicy policy = Async);
 std::int32_t Wait(SceFiosOp op);
 std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline);
 bool SyncWait(SceFiosOp op, Completion& completion);
@@ -94,6 +99,7 @@ bool ThreadAttr(SceFiosOpAttr& attr);
 std::int64_t ReadFully(int descriptor, void* buffer, std::uint64_t length, std::int64_t offset, bool positioned);
 std::int64_t WriteFully(int descriptor, const void* buffer, std::uint64_t length, std::int64_t offset, bool positioned);
 std::int32_t StatPath(const std::string& path, SceFiosStat& stat);
+std::string ResolveOverlay(const std::string& path, std::int32_t flag);
 std::int32_t StatDescriptor(int descriptor, SceFiosStat& stat);
 
 }
