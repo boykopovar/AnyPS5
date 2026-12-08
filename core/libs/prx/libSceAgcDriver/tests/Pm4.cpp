@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -18,11 +19,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -50,6 +53,8 @@
 #endif
 
 namespace {
+
+std::chrono::steady_clock::time_point mainStart;
 
 void check(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
@@ -90,7 +95,7 @@ void testCatalog() {
         const auto reason = AgcDriver::Pm4::UnsupportedReason(packet[0]);
         if (!reason.empty()) expectFailure([&] { AgcDriver::Pm4::Validate(packet, 0); }, std::string(reason).c_str());
     }
-    check(values.size() == 57, "reference opcode catalog is incomplete");
+    check(values.size() == 58, "reference opcode catalog is incomplete");
     check(AgcDriver::Pm4::Name(makePacket(0x3a, {0})[0]) == "DRAW_INDEX_MULTI_INST", "opcode 0x3a is not DRAW_INDEX_MULTI_INST");
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0xff, {0}), 0); }, "not known");
     check(AgcDriver::Pm4::KnownName(makePacket(0xff, {0})[0]).empty() && AgcDriver::Pm4::Name(makePacket(0xff, {0})[0]) == "UNKNOWN_0xff", "an unknown opcode is named");
@@ -102,6 +107,34 @@ void testCatalog() {
     for (const auto& [id, name] : custom) {
         const auto header = makePacket(0x10, {0}, id << 2)[0];
         check(AgcDriver::Pm4::Name(header) == name && AgcDriver::Pm4::KnownName(header) == name, "custom opcode name mismatch");
+    }
+}
+
+void testLodStatsSkipped() {
+    alignas(64) std::array<std::uint32_t, 16> stats;
+    stats.fill(0xa5a5a5a5u);
+    const auto before = stats;
+    const auto packet = makePacket(0x8e, {sizeof(stats), low(stats.data()), high(stats.data()), 0x10051004u});
+    check(packet[0] == 0xc0038e00u, "the LOD statistics header is not the one sceAgcDcbGetLodStats emits");
+    AgcDriver::QueueState state;
+    execute(state, packet);
+    check(stats == before, "the LOD statistics packet wrote its buffer");
+    check(state.markers.empty() && state.indexBase == 0 && !state.indexBufferSize && state.instanceCount == 1 && state.predication.operation == 0 && !state.savedContext && state.constantRam.empty(), "the LOD statistics packet reached queue state");
+    expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x8e, {sizeof(stats), low(stats.data()) | 0x20u, high(stats.data()), 0}), 0); }, "LOD statistics");
+    expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x8e, {sizeof(stats), low(stats.data()), high(stats.data()), 0x40000000u}), 0); }, "LOD statistics");
+    expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x8e, {sizeof(stats), low(stats.data()), high(stats.data())}), 0); }, "packet size");
+}
+
+void testPrimeUtcl2() {
+    AgcDriver::QueueState state;
+    state.context[0x318u] = 0x12345678u;
+    state.shader[0x240u] = 0xabcdef01u;
+    state.markers.emplace_back("before prime");
+    for (const auto control : {0u, 15u, 0x40000000u, 0x4000000fu}) {
+        const auto packet = makePacket(0x5d, {control, 0xffffc000u, 0x1122u, 0x3fffu});
+        AgcDriver::Pm4::Validate(packet, 0);
+        AgcDriver::Pm4::Execute(packet, state);
+        check(state.context.at(0x318u) == 0x12345678u && state.shader.at(0x240u) == 0xabcdef01u && state.markers.size() == 1, "translation prefetch changed queue state");
     }
 }
 
@@ -173,12 +206,71 @@ void testRegisters() {
     expectFailure([&] { execute(state, makePacket(0x7a, {0x20000242, 1})); }, "bank selection");
     execute(state, makePacket(0x28, {0x80000000, 0x80000000}));
     execute(state, makePacket(0x28, {0, 0}));
+    execute(state, makePacket(0x28, {0, 0x80018001u}));
+    expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0, 0x80018003u}), 0); }, "shadowing");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0x80000001, 0x80000000}), 0); }, "shadowing");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0x80000000, 0x80000002}), 0); }, "shadowing");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0x80000000, 0x80000000}), 0x20); }, "compute queue");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x28, {0x80000000}), 0); }, "packet size");
     expectFailure([&] { execute(state, makePacket(0x69, {0xffff, 1, 2})); }, "overflow");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x9f, {0, 0, 0x80000000, 0}), 0x20); }, "compute");
+}
+
+std::string validationMessage(const std::vector<std::uint32_t>& packet, std::uint32_t queue) {
+    try { AgcDriver::Pm4::Validate(packet, queue); }
+    catch (const std::runtime_error& error) { return error.what(); }
+    return {};
+}
+
+void testValidationMessages() {
+    for (std::uint32_t opcode = 0; opcode < 256; ++opcode) {
+        for (std::uint32_t flags = 0; flags < 256; ++flags) {
+            auto packet = makePacket(opcode, {0, 0, 0, 0, 0, 0, 0, 0, 0}, flags);
+            const auto reason = std::string(AgcDriver::Pm4::UnsupportedReason(packet[0]));
+            const bool predicatedNested = opcode == 0x3f && (flags & 1u) != 0;
+            if (reason.empty() || predicatedNested) continue;
+            check(validationMessage(packet, 0) == reason, "an unsupported opcode is not rejected with its reason");
+            check(validationMessage(packet, 0x20) == reason, "an unsupported opcode is not rejected with its reason on a compute queue");
+        }
+    }
+    for (const auto opcode : {0x69u, 0x76u, 0x79u, 0x7au}) {
+        check(validationMessage(makePacket(opcode, {0x10, 1}), 0).empty(), "a register write was rejected");
+        check(validationMessage(makePacket(opcode, {0x10, 1, 2}, 6), 0).empty(), "a register write with the filter and shader type flags was rejected");
+        check(validationMessage(makePacket(opcode, {0x10, 1}, 7), 0).empty(), "a predicated register write was rejected");
+        check(validationMessage(makePacket(opcode, {0x10, 1}, 8), 0) == "PM4 header flags 0x8 are not implemented", "register write header flags message changed");
+        check(validationMessage(makePacket(opcode, {0x10, 1}, 0xf6), 0) == "PM4 header flags 0xf6 are not implemented", "register write header flags message changed");
+        check(validationMessage(makePacket(opcode, {0x10}), 0) == "register packet has no values", "register write without values message changed");
+        check(validationMessage(makePacket(opcode, {0xffffffffu, 1}), 0) == (opcode == 0x7a ? "indexed register bank selection is not implemented" : ""), "register sentinel message changed");
+        check(validationMessage(makePacket(opcode, {0x1000000f, 1}), 0) == (opcode == 0x7a ? "indexed register bank selection is not implemented" : ""), "a register bank selector message changed");
+        check(validationMessage(makePacket(opcode, {0x8000, 1, 2, 3}), 0).empty(), "a register write was rejected");
+        check(validationMessage(makePacket(opcode, {0xffff, 1, 2}), 0) == "register range overflow", "register range overflow message changed");
+        check(validationMessage(makePacket(opcode, {0x20000, 1}), 0).find("extended register semantics are not implemented (offset dword 0x00020000)") == 0, "extended register message changed");
+        const auto compute = validationMessage(makePacket(opcode, {0x10, 1}), 0x20);
+        check(compute == (opcode == 0x76 ? "" : "graphics packet in compute queue"), "compute queue register write message changed");
+    }
+    for (const auto opcode : {0x69u, 0x76u, 0x79u, 0x7au}) {
+        for (std::uint32_t flags = 0; flags < 256u; ++flags) {
+            std::string expected;
+            if ((flags & ~7u) != 0) {
+                char text[64];
+                std::snprintf(text, sizeof(text), "PM4 header flags 0x%x are not implemented", flags);
+                expected = text;
+            }
+            check(validationMessage(makePacket(opcode, {0x10, 1, 2}, flags), 0) == expected, "a register write accepts header flags beyond the predicate, shader type and filter bits, or rejects one of them");
+        }
+    }
+    check(validationMessage(makePacket(0x10, {0}), 0).empty() && validationMessage(makePacket(0x10, {0x1234, 5, 6}), 0x20).empty(), "a plain NOP was rejected");
+    check(validationMessage(makePacket(0x10, {0x68750000u}), 0) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed");
+    check(validationMessage(makePacket(0x10, {0x687500ffu, 1}), 0x20) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed on a compute queue");
+    check(validationMessage(makePacket(0x10, {0x68740000u}), 0).empty(), "a NOP close to the typed user-data tag was rejected");
+    check(validationMessage(makePacket(0x10, {0}, 1), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0}, 2), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
+    check(validationMessage(makePacket(0x10, {0}, 4), 0) == "custom packet has no implemented contract in the reference dispatch table", "an unknown custom NOP message changed");
+    check(validationMessage(makePacket(0x7a, {0x10000010, 1}), 0) == "indexed register bank selection is not implemented", "indexed bank message changed");
+    check(validationMessage(makePacket(0x7a, {0x20000243, 1}), 0).empty(), "an indexed index type write was rejected");
+    check(validationMessage(makePacket(0x79, {0x342, 4}, 1), 0x20).empty(), "a tag marker was rejected on a compute queue");
+    check(validationMessage(makePacket(0x79, {0x342}, 1), 0) == "register packet has no values", "a short tag marker message changed");
+    check(validationMessage(makePacket(0x79, {0x342, 4}, 0), 0).empty(), "an unpredicated write of the tag register was rejected");
 }
 
 void testContextRegRmw() {
@@ -268,6 +360,19 @@ void testContextAndBases() {
     check(state.context.at(0x280) == 0x00080008u && state.context.at(0x281) == 0xffff0000u, "context pop did not restore saved point size and limits");
     check(state.context.at(0x10) == 17, "pop did not restore context");
     expectFailure([&] { execute(state, makePacket(0x10, {2, 0}, 0x68)); }, "not been pushed");
+    execute(state, makePacket(0x69, {0x10, 23}));
+    execute(state, makePacket(0x12, {1}));
+    check(state.savedContext.has_value() && state.context.at(0x10) == 23, "CLEAR_STATE push changed the context or did not save it");
+    expectFailure([&] { execute(state, makePacket(0x12, {1})); }, "already pushed");
+    execute(state, makePacket(0x69, {0x10, 29}));
+    execute(state, makePacket(0x12, {2}));
+    check(!state.savedContext.has_value() && state.context.at(0x10) == 23, "CLEAR_STATE pop did not restore the pushed context");
+    expectFailure([&] { execute(state, makePacket(0x12, {2})); }, "not been pushed");
+    execute(state, makePacket(0x12, {3}));
+    check(state.savedContext.has_value() && state.context == AgcDriver::ClearStateContextRegisters(), "CLEAR_STATE push-clear did not save and clear the context");
+    execute(state, makePacket(0x12, {2}));
+    check(state.context.at(0x10) == 23, "pop after CLEAR_STATE push-clear did not restore the context");
+    for (const auto command : {4u, 0xfu}) expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x12, {command}), 0); }, "commands above 3");
     alignas(8) std::array<std::uint32_t, 4> arguments{7, 8, 9, 0};
     execute(state, makePacket(0x11, {1, low(arguments.data()), high(arguments.data())}, 2));
     auto packet = makePacket(0x16, {0, 0x8041});
@@ -1388,6 +1493,74 @@ void testRegisterListsReadAtSubmission() {
     check(std::atomic_ref<std::uint32_t>(done).load() == 1, "register list rewritten after submission was read by the worker");
 }
 
+void testRegisterListReplace() {
+    AgcDriver::DriverDetail::RegisterLists lists;
+    for (std::size_t i = 0; i < 6; ++i) lists.append(i * 10, {static_cast<std::uint32_t>(i)});
+    AgcDriver::DriverDetail::RegisterLists inner;
+    inner.append(2, {100});
+    inner.append(9, {101});
+    lists.replace(20, 40, 5, std::move(inner));
+    check(lists.size() == 6, "replacing a segment's register lists kept a list inside the segment or lost one outside it");
+    check(lists.at(0)[0] == 0 && lists.at(10)[0] == 1, "replacing a segment's register lists moved a list before the segment");
+    check(lists.at(22)[0] == 100 && lists.at(29)[0] == 101, "the replacement's register lists are not at their cursors inside the segment");
+    check(lists.at(45)[0] == 4 && lists.at(55)[0] == 5, "a register list after a replaced segment did not move with its packet");
+    check(lists.find(20) == nullptr && lists.find(30) == nullptr && lists.find(40) == nullptr && lists.find(50) == nullptr, "a register list stayed at a cursor the replaced segment or the shift left");
+    AgcDriver::DriverDetail::RegisterLists none;
+    lists.replace(22, 30, -8, std::move(none));
+    check(lists.size() == 4 && lists.at(37)[0] == 4 && lists.at(47)[0] == 5, "a shrinking segment did not move the later register lists back");
+}
+
+void testRegisterListLookup() {
+    AgcDriver::DriverDetail::RegisterLists lists;
+    for (std::size_t i = 0; i < 100; ++i) lists.append(i * 5 + 3, {static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(i * 2)});
+    check(lists.size() == 100, "register lists lost entries");
+    for (std::size_t i = 0; i < 100; ++i) {
+        const auto& pairs = lists.at(i * 5 + 3);
+        check(pairs.size() == 2 && pairs[0] == i && pairs[1] == i * 2, "register list lookup returned another packet's list");
+    }
+    for (const std::size_t missing : {std::size_t{0}, std::size_t{4}, std::size_t{499}, std::size_t{503}, std::size_t{100000}}) {
+        bool thrown = false;
+        try {
+            lists.at(missing);
+        } catch (const std::out_of_range&) {
+            thrown = true;
+        }
+        check(thrown, "a register list lookup of a cursor without a list did not throw");
+    }
+    lists.clear();
+    check(lists.size() == 0, "clearing register lists kept entries");
+    bool cleared = false;
+    try {
+        lists.at(3);
+    } catch (const std::out_of_range&) {
+        cleared = true;
+    }
+    check(cleared, "cleared register lists still answered a lookup");
+}
+
+void testManyRegisterListsReadAtSubmission() {
+    alignas(8) static std::uint32_t gate = 0;
+    static std::uint32_t done = 0;
+    constexpr std::size_t count = 40;
+    static std::array<std::array<std::uint32_t, 4>, count> lists;
+    gate = 0;
+    done = 0;
+    std::vector<std::vector<std::uint32_t>> parts{makePacket(0x3c, {0x13, low(&gate), high(&gate), 1, 0xffffffffu, 0x19})};
+    for (std::size_t i = 0; i < count; ++i) {
+        lists[i] = {0x10 + static_cast<std::uint32_t>(i), 100 + static_cast<std::uint32_t>(i), 0x200 + static_cast<std::uint32_t>(i), 7};
+        parts.push_back(makePacket(i % 3 == 0 ? 0x9f : (i % 3 == 1 ? 0x63 : 0x64), {low(lists[i].data()), high(lists[i].data()), 0x80000000, 2}));
+        parts.push_back(makePacket(0x69, {0x11, 50, 51}));
+    }
+    parts.push_back(writeWord(done, 1));
+    std::vector<std::uint32_t> words;
+    for (const auto& part : parts) words.insert(words.end(), part.begin(), part.end());
+    submitWords(words);
+    for (auto& list : lists) list = {0x3a888889u, 0x3a888889u, 0x3a888889u, 0x3a888889u};
+    std::atomic_ref<std::uint32_t>(gate).store(1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(std::atomic_ref<std::uint32_t>(done).load() == 1, "register lists of a long submission were not read at submission");
+}
+
 void testInvalidRegisterListEntries() {
     std::array<std::uint32_t, 6> pairs{0x038f038fu, 0xc8e9037eu, 0x10, 41, 0x11, 42};
     const auto packet = makePacket(0x9f, {low(pairs.data()), high(pairs.data()), 0x80000000, 3});
@@ -1481,7 +1654,7 @@ void testGcnReleaseMemSystemCounter() {
     const auto label = AgcDriver::Pm4::DecodeLabelWrite(release);
     const auto stores = AgcDriver::Pm4::DecodeStores(release);
     ShaderRecompiler::SetGcnGuestShaders(false);
-    check(first < 60ull * 800000000ull, "the GCN DATA_SEL 4 counter did not start near zero");
+    check(first >= ticks(firstStart - mainStart) && first <= ticks(firstEnd - mainStart) + 60ull * 800000000ull, "the GCN DATA_SEL 4 counter did not start within 60 s before main");
     check(second - first + 1 >= ticks(secondStart - firstEnd) && second - first <= ticks(secondEnd - firstStart) + 1, "the GCN DATA_SEL 4 counter does not advance at 800 MHz");
     check(label.has_value() && label->Bytes().size() == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not resolve as an 8-byte label");
     check(stores.size() == 1 && stores[0].value == AgcDriver::Pm4::PacketStore::Value::RunTime && stores[0].bytes == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not decode as an 8-byte run-time store");
@@ -2081,10 +2254,143 @@ void testSubmissionRing() {
         lines = capture.RingLines();
     }
     check(!lines.empty() && lines.front() == "[pm4 ring] ring test: 2 queue(s), up to 4 submissions each, oldest first", "the ring dump header is wrong");
+    check(std::find(lines.begin(), lines.end(), "[pm4 ring] no submit call is waiting to be accepted") != lines.end(), "the ring dump does not say that no submit call is waiting");
+    {
+        AgcDriver::DriverDetail::SubmitCall call(0x20, 64);
+        call.Enter(AgcDriver::DriverDetail::SubmitStage::ShaderPreparation);
+        std::vector<std::string> waiting;
+        {
+            CapturedStderr capture;
+            AgcDriver::DriverDetail::DumpSubmissionRings("ring test");
+            waiting = capture.RingLines();
+        }
+        check(std::any_of(waiting.begin(), waiting.end(), [](const std::string& line) { return line.starts_with("[pm4 ring] submit call not yet accepted: queue 0x20, 64 dwords, waiting for shader preparation for ") && line.ends_with(" ms ago)"); }), "the ring dump does not name a submit call that is not accepted");
+        check(std::find(waiting.begin(), waiting.end(), "[pm4 ring] no submit call is waiting to be accepted") == waiting.end(), "the ring dump says no submit call is waiting while one is");
+        call.Accepted();
+        std::array<AgcDriver::DriverDetail::UnacceptedSubmit, AgcDriver::DriverDetail::MaximumUnacceptedSubmits> left;
+        check(AgcDriver::DriverDetail::UnacceptedSubmits(left) == 0, "an accepted submit call is still listed as waiting");
+    }
     check(std::find(lines.begin(), lines.end(), "[pm4 ring] queue 0x0: 6 submissions recorded, last 4 kept") != lines.end(), "the ring dump does not count every submission of queue 0");
     check(std::find(lines.begin(), lines.end(), "[pm4 ring] queue 0x20: 2 submissions recorded, last 2 kept") != lines.end(), "the ring dump does not count every submission of queue 0x20");
     const std::vector<std::string> expected{"0x0 #3 5a000003", "0x0 #4 5a000004", "0x0 #5 5a000005", "0x0 #6 5a000006", "0x20 #1 5b000001", "0x20 #2 5b000002"};
     check(recordedWrites(lines) == expected, "the ring dump does not hold exactly the last submissions of each queue in order");
+}
+
+class BlockedStderr {
+public:
+    BlockedStderr() {
+#ifdef _WIN32
+        check(CreatePipe(&reader, &writer, nullptr, 0) != 0, "cannot create the stderr pipe");
+        previous = GetStdHandle(STD_ERROR_HANDLE);
+        check(SetStdHandle(STD_ERROR_HANDLE, writer) != 0, "cannot redirect stderr to the pipe");
+#else
+        int ends[2]{-1, -1};
+        check(::pipe(ends) == 0, "cannot create the stderr pipe");
+        reader = ends[0];
+        std::fflush(stderr);
+        previous = ::dup(2);
+        check(previous >= 0 && ::dup2(ends[1], 2) >= 0, "cannot redirect stderr to the pipe");
+        ::close(ends[1]);
+#endif
+    }
+
+    ~BlockedStderr() {
+        Release();
+#ifdef _WIN32
+        CloseHandle(reader);
+#else
+        ::close(reader);
+#endif
+    }
+
+    BlockedStderr(const BlockedStderr&) = delete;
+    BlockedStderr& operator=(const BlockedStderr&) = delete;
+
+    std::size_t Read(char* text, std::size_t size) {
+#ifdef _WIN32
+        DWORD count = 0;
+        return ReadFile(reader, text, static_cast<DWORD>(size), &count, nullptr) != 0 ? count : 0;
+#else
+        for (;;) {
+            const auto count = ::read(reader, text, size);
+            if (count < 0 && errno == EINTR) continue;
+            return count > 0 ? static_cast<std::size_t>(count) : 0;
+        }
+#endif
+    }
+
+    void Release() {
+        if (released) return;
+        released = true;
+#ifdef _WIN32
+        SetStdHandle(STD_ERROR_HANDLE, previous);
+        CloseHandle(writer);
+#else
+        ::dup2(previous, 2);
+        ::close(previous);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE reader = nullptr;
+    HANDLE writer = nullptr;
+    HANDLE previous = nullptr;
+#else
+    int reader = -1;
+    int previous = -1;
+#endif
+    bool released = false;
+};
+
+void testSubmissionRingDumpLeavesRecordingOpen() {
+    alignas(8) static std::uint32_t target = 0;
+    constexpr std::uint32_t submissions = 64;
+    constexpr std::uint32_t writesEach = 96;
+    for (std::uint32_t submission = 0; submission < submissions; ++submission) {
+        std::vector<std::uint32_t> words;
+        for (std::uint32_t write = 0; write < writesEach; ++write) {
+            const auto packet = writeWord(target, 0x5d000000u + submission);
+            words.insert(words.end(), packet.begin(), packet.end());
+        }
+        submitWords(words);
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    std::string text;
+    bool accepted = false;
+    std::exception_ptr dumpError;
+    {
+        BlockedStderr blocked;
+        std::thread dumper([&] {
+            try {
+                AgcDriver::DriverDetail::DumpSubmissionRings("ring test");
+            } catch (...) {
+                dumpError = std::current_exception();
+            }
+        });
+        char first = 0;
+        const bool started = blocked.Read(&first, 1) == 1;
+        if (started) text.push_back(first);
+        auto later = writeWord(target, 0x5e000001u);
+        auto submitted = std::async(std::launch::async, [&] { submitWords(later); });
+        accepted = started && submitted.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        std::thread drain([&] {
+            char part[4096];
+            for (auto count = blocked.Read(part, sizeof(part)); count != 0; count = blocked.Read(part, sizeof(part))) text.append(part, count);
+        });
+        dumper.join();
+        blocked.Release();
+        drain.join();
+        submitted.get();
+    }
+    AgcDriverWaitIdle_nid_postfix();
+    if (dumpError) std::rethrow_exception(dumpError);
+    check(accepted, "a submission was not accepted while a ring dump was blocked writing to stderr");
+    check(text.find("[pm4 ring] ring test: 1 queue(s), up to 64 submissions each, oldest first") != std::string::npos, "the blocked ring dump has no header");
+    std::size_t entries = 0;
+    for (std::size_t at = text.find("[pm4 ring] queue 0x0 #"); at != std::string::npos; at = text.find("[pm4 ring] queue 0x0 #", at + 1)) ++entries;
+    check(entries == submissions, "the blocked ring dump does not hold every kept submission");
+    check(target == 0x5e000001u, "the submission accepted during the ring dump was not executed");
 }
 
 void testEmptySubmissionRing() {
@@ -2111,6 +2417,27 @@ void expectSettingRejected(const char* text) {
 
 void testInvalidSubmissionRing() {
     expectSettingRejected("APS5_PM4_RING must be a number");
+}
+
+void testSubmissionRingWords() {
+    submitWrites(0, 0x5d000001u, 1);
+    std::vector<std::string> lines;
+    {
+        CapturedStderr capture;
+        AgcDriver::DriverDetail::DumpSubmissionRings("ring test");
+        lines = capture.RingLines();
+    }
+    check(std::any_of(lines.begin(), lines.end(), [](const std::string& line) { return line.starts_with("[pm4 ring] queue 0x0 #1 ") && line.find(": 5 dwords from 0x") != std::string::npos && line.ends_with(", first 3 kept"); }),
+          "a ring entry does not keep APS5_PM4_RING_WORDS dwords");
+    check(std::any_of(lines.begin(), lines.end(), [](const std::string& line) { return line.find("+0x0000 ") != std::string::npos && line.ends_with(" (cut)"); }), "a packet cut by APS5_PM4_RING_WORDS is not marked");
+}
+
+void testInvalidSubmissionRingWords() {
+    expectSettingRejected("APS5_PM4_RING_WORDS must be a number");
+}
+
+void testOversizedSubmissionRing() {
+    expectSettingRejected("APS5_PM4_RING times APS5_PM4_RING_WORDS must not exceed");
 }
 
 void testInvalidStallWatchdog() {
@@ -2260,17 +2587,27 @@ void testStallWatchdog() {
                       "a WAIT_REG_MEM stalled past APS5_STALL_WATCHDOG_SECS did not dump the rings");
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
         check(std::atomic_ref<std::uint32_t>(done).load() == 0, "the stalled submission finished before its gate was opened");
+        check(capture.Text().find("[gpu]   no submit call is waiting to be accepted") != std::string::npos, "a WAIT_REG_MEM timeout report does not say whether a submit call is waiting");
         std::atomic_ref<std::uint32_t>(gate).store(1);
         AgcDriverWaitIdle_nid_postfix();
         lines = capture.RingLines();
     }
     checkOneStallDump(lines, done);
     check(std::any_of(lines.begin(), lines.end(), [](const std::string& line) { return line.find("+0x0000 WAIT_REG_MEM 00000013") != std::string::npos; }), "the stall dump does not decode the stalled submission");
+    check(std::any_of(lines.begin(), lines.end(), [](const std::string& line) { return line.starts_with("[pm4 ring] dumped at t=") && line.find(" ms; this wait began ") != std::string::npos && line.ends_with(" ms ago"); }),
+          "the stall dump does not say when it was taken and how long the wait has lasted");
+    check(std::any_of(lines.begin(), lines.end(), [](const std::string& line) { return line.starts_with("[pm4 ring] queue 0x0 worker: inside serial ") && line.find(" at +0x0000, ") != std::string::npos; }),
+          "the stall dump does not name the packet the queue worker is inside");
 }
 
 int stallDumpCount(const CapturedStderr& capture) {
     const auto lines = capture.RingLines();
     return static_cast<int>(std::count_if(lines.begin(), lines.end(), [](const std::string& line) { return line.find("has not progressed") != std::string::npos; }));
+}
+
+int staleDumpCount(const CapturedStderr& capture) {
+    const auto lines = capture.RingLines();
+    return static_cast<int>(std::count_if(lines.begin(), lines.end(), [](const std::string& line) { return line.find("is still waiting after") != std::string::npos; }));
 }
 
 void testStallClock() {
@@ -2288,6 +2625,39 @@ void testStallClock() {
     now += std::chrono::seconds(5);
     stall.Check("WAIT_REG_MEM at", 0x40);
     check(stallDumpCount(capture) == 1, "a wait dumped the rings more than once on the injected clock");
+    check(staleDumpCount(capture) == 0, "a wait that never progressed was reported as kept waiting by progress");
+    AgcDriver::DriverDetail::SetStallClock(nullptr);
+}
+
+void testStallStale() {
+    static auto now = std::chrono::steady_clock::time_point(std::chrono::seconds(2000));
+    submitWrites(0, 0x5e000001u, 1);
+    AgcDriver::DriverDetail::SetStallClock([] { return now; });
+    CapturedStderr capture;
+    AgcDriver::DriverDetail::StallWatch stall(0x20);
+    stall.Check("WAIT_REG_MEM at", 0x40);
+    for (int step = 0; step < 7; ++step) {
+        now += std::chrono::milliseconds(500);
+        stall.Progressed();
+        stall.Check("WAIT_REG_MEM at", 0x40);
+    }
+    check(stallDumpCount(capture) == 0 && staleDumpCount(capture) == 0, "a wait whose clock keeps resetting dumped the rings before four watchdog periods");
+    now += std::chrono::milliseconds(500);
+    stall.Progressed();
+    stall.Check("WAIT_REG_MEM at", 0x40);
+    const auto lines = capture.RingLines();
+    check(hasRingLine(lines, "[pm4 ring] queue 0x20 WAIT_REG_MEM at 0x40 is still waiting after 4 s although other packets keep resetting its watchdog (APS5_STALL_WATCHDOG_SECS)", ""),
+          "a wait four watchdog periods old whose clock keeps resetting did not dump the rings");
+    check(hasRingLine(lines, "[pm4 ring] dumped at t=", "; this wait began 4000 ms ago and last saw progress 0 ms ago"), "the dump of an old wait does not say when it began and when it last saw progress");
+    for (int step = 0; step < 16; ++step) {
+        now += std::chrono::milliseconds(500);
+        stall.Progressed();
+        stall.Check("WAIT_REG_MEM at", 0x40);
+    }
+    check(staleDumpCount(capture) == 1 && stallDumpCount(capture) == 0, "an old wait whose clock keeps resetting dumped the rings more than once");
+    now += std::chrono::seconds(1);
+    stall.Check("WAIT_REG_MEM at", 0x40);
+    check(stallDumpCount(capture) == 1, "an old wait that then stopped progressing did not dump the rings as stalled");
     AgcDriver::DriverDetail::SetStallClock(nullptr);
 }
 
@@ -3116,6 +3486,7 @@ void testPredicatedIndirectBufferKeepsBusyPipeline() {
 }
 
 int main(int argc, char** argv) {
+    mainStart = std::chrono::steady_clock::now();
     try {
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();
@@ -3139,9 +3510,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         const std::pair<const char*, void (*)()> ringModes[]{
-            {"ring", testSubmissionRing}, {"ring-empty", testEmptySubmissionRing}, {"ring-disabled", testDisabledSubmissionRing},
+            {"ring", testSubmissionRing}, {"ring-dump-record", testSubmissionRingDumpLeavesRecordingOpen}, {"ring-empty", testEmptySubmissionRing}, {"ring-disabled", testDisabledSubmissionRing},
             {"ring-invalid", testInvalidSubmissionRing}, {"ring-report", testSubmissionRingFailureReport}, {"stall-watchdog", testStallWatchdog},
-            {"stall-watchdog-invalid", testInvalidStallWatchdog}, {"stall-watchdog-rewind", testStallWatchdogRewind}, {"stall-watchdog-order", testStallWatchdogOrder}, {"order-signal", testOrderHoldWake}, {"order-hold-wait-invalid", testInvalidOrderHoldWait}, {"order-hold-wait-zero", testInvalidOrderHoldWait}, {"stall-clock", testStallClock}, {"stall-prompt-invalid", testInvalidStallPrompt}, {"stall-prompt-off", testStallPromptOff}, {"stall-prompt-zero", testStallPromptOff}, {"stall-prompt-rearm", testStallPromptRearm}, {"stall-prompt-real", testStallPromptRealPath}, {"stall-prompt-reentry", testStallPromptOneAtATime}, {"stall-prompt-quit", testStallPromptQuit}, {"stall-prompt-lock", testStallPromptLock}, {"stall-prompt-lock-unavailable", testStallPromptLockUnavailable}, {"rewind-trace", testRewindTailTrace}, {"rewind-copy", testRewindControlCopy}, {"rewind-size", testRewindSize}};
+            {"stall-watchdog-invalid", testInvalidStallWatchdog}, {"stall-watchdog-rewind", testStallWatchdogRewind}, {"stall-watchdog-order", testStallWatchdogOrder}, {"order-signal", testOrderHoldWake}, {"order-hold-wait-invalid", testInvalidOrderHoldWait}, {"order-hold-wait-zero", testInvalidOrderHoldWait}, {"stall-clock", testStallClock}, {"stall-stale", testStallStale}, {"ring-words", testSubmissionRingWords}, {"ring-words-invalid", testInvalidSubmissionRingWords}, {"ring-oversized", testOversizedSubmissionRing}, {"stall-prompt-invalid", testInvalidStallPrompt}, {"stall-prompt-off", testStallPromptOff}, {"stall-prompt-zero", testStallPromptOff}, {"stall-prompt-rearm", testStallPromptRearm}, {"stall-prompt-real", testStallPromptRealPath}, {"stall-prompt-reentry", testStallPromptOneAtATime}, {"stall-prompt-quit", testStallPromptQuit}, {"stall-prompt-lock", testStallPromptLock}, {"stall-prompt-lock-unavailable", testStallPromptLockUnavailable}, {"rewind-trace", testRewindTailTrace}, {"rewind-copy", testRewindControlCopy}, {"rewind-size", testRewindSize}};
         if (argc == 2 && std::string(argv[1]) == "ring-report-heap") {
 #ifdef _WIN32
             testSubmissionRingFailureReportHeap();
@@ -3161,6 +3532,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         testCatalog();
+        testLodStatsSkipped();
+        testPrimeUtcl2();
         testNopPad();
         testWorkloadNopPayloadsIgnored();
         testRewindPayloadBits();
@@ -3169,6 +3542,7 @@ int main(int argc, char** argv) {
         testWriteChangedStoresExactlyTheChangedRuns();
         testWriteChangedKeepingGuestKeepsCpuWrites();
         testRegisters();
+        testValidationMessages();
         testContextRegRmw();
         testRegisterFile();
         testContextAndBases();
@@ -3200,6 +3574,9 @@ int main(int argc, char** argv) {
         testUnwrittenUserData();
         testDriverSubmission();
         testRegisterListsReadAtSubmission();
+        testRegisterListLookup();
+        testRegisterListReplace();
+        testManyRegisterListsReadAtSubmission();
         testInvalidRegisterListEntries();
         testPartlyUpdatedRegisterListSkipsOnlyItsInvalidEntries();
         testRegisterListReadAgainAtExecution();
