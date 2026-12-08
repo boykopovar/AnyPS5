@@ -158,10 +158,10 @@ static void TestDoneMMVar() {
     Require(FT_Done_MM_Var_nid_postfix(&Shared().guest, nullptr) == FT_Done_MM_Var(Shared().native, nullptr));
     Require(FT_Done_MM_Var_nid_postfix(nullptr, nullptr) == FT_Done_MM_Var(nullptr, nullptr));
     auto* const unreadableLibrary = reinterpret_cast<GuestLibrary*>(std::uintptr_t{1});
-    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(unreadableLibrary, nullptr); }, "FT_Done_MM_Var_nid_postfix not implemented"));
+    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(unreadableLibrary, nullptr); }, "FT_Done_MM_Var_nid_postfix called with an input the console module faults on"));
     alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
     auto* const misaligned = reinterpret_cast<GuestLibrary*>(misalignedStorage.data() + 1);
-    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(misaligned, nullptr); }, "FT_Done_MM_Var_nid_postfix not implemented"));
+    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(misaligned, nullptr); }, "FT_Done_MM_Var_nid_postfix called with an input the console module faults on"));
 }
 
 static void TestSetDesign() {
