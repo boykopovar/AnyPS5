@@ -483,7 +483,10 @@ public:
             readState.notify_all();
             readState.wait(lock, [&] { return !stalled; });
         }
-        if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
+        if (failReads != 0u) {
+            --failReads;
+            throw std::runtime_error("injected texture table read failure");
+        }
         reads += words.size();
         if (!mappedLocked(address, words.size() * 4u)) return false;
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
@@ -544,8 +547,11 @@ public:
         readState.notify_all();
     }
     void FailNextRead() {
+        FailReads(1u);
+    }
+    void FailReads(std::uint32_t count) {
         std::lock_guard lock(mutex);
-        failRead = true;
+        failReads = count;
     }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
@@ -563,7 +569,7 @@ private:
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
-    bool failRead = false;
+    std::uint32_t failReads = 0;
     bool stallNext = false;
     bool stalled = false;
     std::condition_variable readState;
@@ -1662,6 +1668,16 @@ void stateConsistencyTests(const Device& device) {
         service.Serve(served, recorder);
         const auto resolved = service.Find(fixture.Key(0u));
         Require(resolved && resolved->fault == 0u, "Serve could not retry the failed table read");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        fixture.memory->FailReads(2u);
+        const auto id = service.Register(fixture.Registration(0u, 1u));
+        Require(service.WaitPrimed(id, 10000u), "the worker did not read a table again after both of its background reads failed");
         recorder.Sync();
     }
     {

@@ -241,7 +241,7 @@ private:
     void workerLoop();
     TableReadJob beginRead(Tracked& tracked);
     bool readTable(TableReadJob& job);
-    void failRead(const TableReadJob& job);
+    bool failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);

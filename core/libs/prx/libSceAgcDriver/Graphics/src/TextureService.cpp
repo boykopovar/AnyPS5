@@ -272,12 +272,12 @@ TextureService::TableReadJob TextureService::beginRead(Tracked& tracked) {
     return job;
 }
 
-void TextureService::failRead(const TableReadJob& job) {
+bool TextureService::failRead(const TableReadJob& job) {
     const auto found = tables.find(job.id);
-    if (found != tables.end() && found->second.state == TableState::Reading && found->second.readTicket == job.ticket) {
-        found->second.state = TableState::Queued;
-        changed.notify_all();
-    }
+    if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
+    found->second.state = TableState::Queued;
+    changed.notify_all();
+    return true;
 }
 
 bool TextureService::readTable(TableReadJob& job) {
@@ -355,8 +355,8 @@ void TextureService::workerLoop() {
                     break;
                 } catch (const std::exception&) {
                     if (!lock.owns_lock()) lock.lock();
-                    if (job.has_value()) failRead(*job);
-                    if (attempt == 0u && changed.wait_for(lock, std::chrono::milliseconds(4), [&] { return stopping; })) return;
+                    if (job.has_value() && failRead(*job) && attempt == 1u) queue.push_back(id);
+                    if (changed.wait_for(lock, std::chrono::milliseconds(4), [&] { return stopping; })) return;
                 }
             }
             continue;
