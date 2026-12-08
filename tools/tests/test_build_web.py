@@ -808,6 +808,14 @@ class WebReleaseValidationTests(unittest.TestCase):
             self.assertIsNone(urlopen.call_args[0][0].get_header("Authorization"))
 
 
+class MetadataAcceptTests(unittest.TestCase):
+    def test_valid_asset_and_release_metadata_are_returned_unchanged(self):
+        asset = {'name': 'a.zip', 'size': 5, 'browser_download_url': 'https://example.invalid/a.zip', 'digest': 'sha256:' + '0' * 64}
+        self.assertEqual(build_web.asset_metadata(asset, 10), asset)
+        release = {'tag_name': 'v1.0', 'html_url': 'https://example.invalid/r', 'assets': [asset]}
+        self.assertEqual(build_web.release_metadata(release), release)
+
+
 class MetadataRefusalTests(unittest.TestCase):
     def test_release_metadata_refuses_a_non_object(self):
         with self.assertRaisesRegex(ValueError, 'must be a JSON object'):

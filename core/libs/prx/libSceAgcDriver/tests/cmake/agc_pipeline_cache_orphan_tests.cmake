@@ -1,0 +1,11 @@
+if(WIN32)
+    add_test_executable(agc_pipeline_cache_orphan_tests tests/MappedCacheOrphans.cpp)
+    target_include_directories(agc_pipeline_cache_orphan_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_pipeline_cache_orphan_tests PRIVATE libc)
+    set_target_properties(agc_pipeline_cache_orphan_tests PROPERTIES CXX_EXTENSIONS OFF)
+    configure_windows_unwind(agc_pipeline_cache_orphan_tests)
+    add_test(NAME agc_pipeline_cache_mapped_orphan COMMAND agc_pipeline_cache_orphan_tests mapped-orphan)
+    add_test(NAME agc_pipeline_cache_mapped_sweep COMMAND agc_pipeline_cache_orphan_tests mapped-sweep)
+    set_tests_properties(agc_pipeline_cache_mapped_orphan agc_pipeline_cache_mapped_sweep PROPERTIES TIMEOUT 25 ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()

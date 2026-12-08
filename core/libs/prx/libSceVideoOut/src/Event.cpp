@@ -7,6 +7,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 
@@ -19,12 +20,13 @@ static std::vector<EventRegistration>* getEventList(VideoOutConfig& cfg, int16_t
     throw std::runtime_error("getEventList: unknown event kind");
 }
 
-static int registerVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, void* udata, bool firmwareCodes = false) {
+static int registerVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, void* udata, bool firmwareCodes = false, bool mainBusOnly = false) {
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     if (cfg == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
+    if (mainBusOnly && cfg->busType != VIDEO_OUT_BUS_TYPE_MAIN) return VIDEO_OUT_ERROR_NOT_MAIN_BUS;
     if (eq == 0 || !EqueuePin_nid_postfix(eq)) {
         if (firmwareCodes) return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE");
@@ -87,13 +89,14 @@ static int registerVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind,
     return result;
 }
 
-static int deleteVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, bool firmwareCodes = false) {
+static int deleteVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind, bool firmwareCodes = false, bool mainBusOnly = false) {
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
+    if (mainBusOnly && cfg != nullptr && cfg->busType != VIDEO_OUT_BUS_TYPE_MAIN) return VIDEO_OUT_ERROR_NOT_MAIN_BUS;
     if (eq == 0 || !EqueuePin_nid_postfix(eq)) {
         if (firmwareCodes) return VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE;
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE");
     }
-    auto cfg = VideoOutDriver::Get().GetConfig(handle);
     if (cfg != nullptr) {
         std::unique_lock lock(cfg->mutex);
         cfg->Check();
@@ -118,19 +121,19 @@ int APS5_VABI sceVideoOutAddFlipEvent(KernelEqueue eq, int handle, void* udata) 
 }
 
 int APS5_VABI sceVideoOutAddVblankEvent(KernelEqueue eq, int handle, void* udata) try {
-    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VBLANK, udata);
+    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VBLANK, udata, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutAddPreVblankStartEvent(KernelEqueue eq, int handle, void* udata) try {
-    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_PRE_VBLANK_START, udata);
+    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_PRE_VBLANK_START, udata, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutAddOutputModeEvent(KernelEqueue eq, int handle, void* udata) try {
-    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_SET_MODE, udata);
+    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_SET_MODE, udata, true, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -142,7 +145,7 @@ int APS5_VABI sceVideoOutAddSetModeEvent(KernelEqueue eq, int handle, void* udat
 }
 
 int APS5_VABI sceVideoOutAddVrrActiveStatusEvent(KernelEqueue eq, int handle, void* udata) try {
-    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VRR_STATUS, udata);
+    return registerVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VRR_STATUS, udata, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -154,7 +157,7 @@ int APS5_VABI sceVideoOutDeleteFlipEvent(KernelEqueue eq, int handle) try {
 }
 
 int APS5_VABI sceVideoOutDeleteOutputModeEvent(KernelEqueue eq, int handle) try {
-    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_SET_MODE);
+    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_SET_MODE, true, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -166,19 +169,19 @@ int APS5_VABI sceVideoOutDeleteSetModeEvent(KernelEqueue eq, int handle) try {
 }
 
 int APS5_VABI sceVideoOutDeleteVblankEvent(KernelEqueue eq, int handle) try {
-    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VBLANK);
+    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VBLANK, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutDeletePreVblankStartEvent(KernelEqueue eq, int handle) try {
-    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_PRE_VBLANK_START);
+    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_PRE_VBLANK_START, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutDeleteVrrActiveStatusEvent(KernelEqueue eq, int handle) try {
-    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VRR_STATUS);
+    return deleteVideoOutEvent(handle, eq, VIDEO_OUT_EVENT_VRR_STATUS, true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -193,9 +196,7 @@ int APS5_VABI sceVideoOutSysAddSetModeEvent2(KernelEqueue eq, int index, void* u
 int APS5_VABI sceVideoOutGetEventId(const KernelEvent* ev) {
     if (ev == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     KernelEvent localEv{};
-    const int savedErrno = errno;
     const bool evCopied = GuestCopyIn_nid_no_patch(&localEv, ev, sizeof(localEv));
-    errno = savedErrno;
     if (!evCopied) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     if (localEv.filter != EVFILT_VIDEO_OUT) return VIDEO_OUT_ERROR_INVALID_EVENT;
     const uintptr_t ident = localEv.ident;
@@ -231,7 +232,11 @@ int APS5_VABI sceVideoOutGetEventCount(const KernelEvent* ev) {
     if (ev == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
-    return static_cast<int>((static_cast<uint64_t>(ev->data) >> 12u) & 0xfu);
+    KernelEvent event{};
+    if (!GuestPtr<const KernelEvent>(ev).CopyIn(event)) {
+        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
+    }
+    return static_cast<int>((static_cast<uint64_t>(event.data) >> 12u) & 0xfu);
 }
 
 }
