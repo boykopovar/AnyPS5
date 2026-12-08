@@ -11,7 +11,7 @@
 namespace Elfpatcher::Windows {
 
 PeRelocations WindowsRelocationBuilder::Apply(WindowsLoadImage& image, const Domain::SysVDynamicSection& dynamicSection,
-                                              const std::vector<Domain::ProgramHeader>& headers) const {
+                                              const std::vector<Domain::ProgramHeader>& headers, const bool tlsModuleRelocations) const {
     if (dynamicSection.DynSymData.empty() || dynamicSection.DynSymData.size() % 24 != 0)
         throw Domain::RelinkerException("Invalid ELF dynamic symbol table size");
     PeRelocations result;
@@ -46,9 +46,22 @@ PeRelocations WindowsRelocationBuilder::Apply(WindowsLoadImage& image, const Dom
                 continue;
             }
             if (type == 16 || type == 17 || type == 18) {
-                if (symbol != 0)
-                    throw Domain::RelinkerException("Imported TLS relocation " + std::to_string(type) + " is not supported for this target", target);
-                if (type == 16)
+                if (symbol != 0) {
+                    if (type == 18 || !dynamicSection.GuestTlsImportSymbols.contains(symbol))
+                        throw Domain::RelinkerException("Imported TLS relocation " + std::to_string(type) + " is not supported for this target", target);
+                    const auto symbolOffset = static_cast<std::size_t>(symbol) * 24;
+                    if (dynamicSection.DynSymData[symbolOffset + 4] >> 4 == STB_WEAK)
+                        throw Domain::RelinkerException("Weak imported TLS relocation " + std::to_string(type) + " is not supported for this target", target);
+                    if (type == 16 && addend != 0)
+                        throw Domain::RelinkerException("DTPMOD64 relocation has a nonzero addend", target);
+                    image.RequireWritable(target, 8);
+                    image.WritePointer(target, 0);
+                    result.Imports.push_back({ReadString(dynamicSection.DynStrData, Io::ReadU32(dynamicSection.DynSymData, symbolOffset)), rva, addend, -1, type});
+                    if (const auto module = dynamicSection.ImportModules.find(target); module != dynamicSection.ImportModules.end())
+                        result.Imports.back().Library = module->second;
+                    continue;
+                }
+                if (type == 16 && !tlsModuleRelocations)
                     throw Domain::RelinkerException("Executable DTPMOD64 relocation is not supported for this target", target);
                 const auto tls = std::find_if(headers.begin(), headers.end(), [](const auto& header) { return header.Type == 7; });
                 if (tls == headers.end() || tls->MemorySize == 0)
@@ -57,6 +70,11 @@ PeRelocations WindowsRelocationBuilder::Apply(WindowsLoadImage& image, const Dom
                 if (!std::has_single_bit(alignment) || tls->MemorySize > 0x7fff0000u)
                     throw Domain::RelinkerException("Invalid or unsupported ELF TLS layout", tls->Offset);
                 image.RequireWritable(target, 8);
+                if (type == 16) {
+                    image.WritePointer(target, 0);
+                    result.TlsModuleRelocations.push_back(rva);
+                    continue;
+                }
                 image.WritePointer(target, type == 17 ? addend : addend - Io::AlignUp64(tls->MemorySize, alignment));
                 continue;
             }
@@ -78,7 +96,7 @@ PeRelocations WindowsRelocationBuilder::Apply(WindowsLoadImage& image, const Dom
             image.WritePointer(target, 0);
             result.Imports.push_back({name, rva, addend});
             result.Imports.back().Weak = (dynamicSection.DynSymData[symbolOffset + 4] >> 4) == STB_WEAK;
-            result.Imports.back().Function = type == 7 || (type == 6 && dynamicSection.FunctionImports.contains(target));
+            result.Imports.back().Function = (type == 7 && (dynamicSection.DynSymData[symbolOffset + 4] & 15) != STT_OBJECT) || ((type == 6 || type == 1) && dynamicSection.FunctionImports.contains(target));
             result.Imports.back().Lazy = type == 7 || (dynamicSection.DynSymData[symbolOffset + 4] & 15) == STT_FUNC;
             if (const auto module = dynamicSection.ImportModules.find(target); module != dynamicSection.ImportModules.end())
                 result.Imports.back().Library = module->second;

@@ -32,6 +32,7 @@ const char* Usage() {
            "  --registry                     Write <output-stem>.registry.json beside the output.\n"
            "  --autorun                      Run the output after conversion and print its exit code.\n"
            "  --dry-run                      Convert in memory and list planned outputs without writing them.\n"
+           "  --dry-run-json                 Like --dry-run, but print the plan as JSON.\n"
            "\n"
            "Layout:\n"
            "  --sce-module-path <path>       Parent of the module directories. Default: the input file's directory.\n"
@@ -39,7 +40,7 @@ const char* Usage() {
            "  --executable <path>            Also convert another executable of the title. Repeatable.\n"
            "  --windows-fixed-base <address> Map the lowest load page at a fixed Windows address instead of 0x400000.\n"
            "  --linux-fixed-base <address>   Load the Linux executable at a fixed address instead of 0x400000.\n"
-           "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address.\n"
+           "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address instead of 0x400000.\n"
            "\n"
            "Patches:\n"
            "  --patches <file>               Apply the byte patches of this file.\n"
@@ -49,6 +50,7 @@ const char* Usage() {
            "\n"
            "Imports:\n"
            "  --trace-imports                Pass each function import through the libc.prx call tracer.\n"
+           "  --executable-module <name>     Bind a needed module of this name (case-sensitive) to the executable. Repeatable.\n"
            "  unused-filter=0                Keep all imported NID references (default).\n"
            "  unused-filter=1                Filter unused non-PLT imports; preserve PLT imports.\n"
            "  unused-filter=2                Strict unused-import analysis; unsupported cases are an error.\n"
@@ -72,10 +74,10 @@ const char* Usage() {
 namespace {
 
 constexpr std::string_view kVerifyRejectedOptions[] = {
-    "--dry-run",
+    "--dry-run", "--dry-run-json",
     "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--macos-fixed-base",
     "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
-    "--rpath", "--registry", "--omit-unavailable-dependencies", "--lazy-binding", "--autorun", "--patches", "--no-patches",
+    "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
 
 constexpr std::string_view kModuleDiscoveryOptions[] = {"--sce-module-path", "--module-dir", "--exclude-sce-module", "--skip-sce-module"};
@@ -161,6 +163,10 @@ Args ParseArgs(int argc, char* argv[]) {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty())
                 throw std::runtime_error("--exclude-sce-module requires a file name");
             args.excludedSceModules.insert(argv[++i]);
+        } else if (arg == "--executable-module") {
+            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).find_first_of("/\\:$\r\n") != std::string_view::npos)
+                throw std::runtime_error("--executable-module requires a module name");
+            args.executableModules.insert(argv[++i]);
         } else if (arg == "--module-dir") {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty())
                 throw std::runtime_error("--module-dir requires a directory");
@@ -214,8 +220,9 @@ Args ParseArgs(int argc, char* argv[]) {
             args.omitUnavailableDependencies = true;
         } else if (arg == "--autorun") {
             args.autorun = true;
-        } else if (arg == "--dry-run") {
+        } else if (arg == "--dry-run" || arg == "--dry-run-json") {
             args.dryRun = true;
+            args.dryRunJson = args.dryRunJson || arg == "--dry-run-json";
         } else if (arg == "--windows-diagnostics") {
             args.windowsDiagnostics = true;
         } else if (arg == "--windows-gui") {
@@ -230,7 +237,8 @@ Args ParseArgs(int argc, char* argv[]) {
     }
 
     const bool verifying = !args.verifyPatchesPath.empty();
-    if (args.dryRun && args.autorun) throw std::runtime_error("--dry-run conflicts with --autorun");
+    if (args.dryRun && args.autorun)
+        throw std::runtime_error(args.dryRunJson ? "--dry-run-json conflicts with --autorun" : "--dry-run conflicts with --autorun");
     if (args.verifyOutput && !verifying) throw std::runtime_error("--verify-output requires --verify-patches");
     if (!args.patchesPath.empty() && args.noPatches) throw std::runtime_error("--patches conflicts with --no-patches");
     if (verifying) {
@@ -249,6 +257,12 @@ Args ParseArgs(int argc, char* argv[]) {
 
     if (args.skipSceModule && !args.excludedSceModules.empty())
         throw std::runtime_error("--exclude-sce-module conflicts with --skip-sce-module");
+
+    if (args.skipSceModule && !args.executableModules.empty())
+        throw std::runtime_error("--executable-module conflicts with --skip-sce-module");
+
+    if (!args.executables.empty() && !args.executableModules.empty())
+        throw std::runtime_error("--executable-module conflicts with --executable");
 
     if (args.skipSceModule && !args.moduleDirectories.empty())
         throw std::runtime_error("--module-dir conflicts with --skip-sce-module");
