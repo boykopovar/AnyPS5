@@ -14,6 +14,12 @@
 static constexpr std::uint32_t USER_FX2_FLAG_FIRST_PROCESS = 1;
 static constexpr std::uint32_t USER_FX2_FLAG_PARAM_CHANGED = 2;
 
+#ifdef APS5_NGS2_PS4_LIBRARY
+static constexpr bool PS4_LIBRARY = true;
+#else
+static constexpr bool PS4_LIBRARY = false;
+#endif
+
 static const char* BuiltInModuleName(std::uint32_t moduleId) {
     switch (moduleId) {
         case SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER: return "ChannelMixer";
@@ -50,6 +56,8 @@ static int CheckBuiltInModule(const Ngs2CustomRackModuleInfo& info) {
         if (info.option != nullptr && OptionWord(*info.option) != 0) {
             return SCE_NGS2_ERROR_INVALID_PITCH_SHIFT_OPTION;
         }
+    } else if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
+        if (!stateSizeIs(64)) return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
     }
     return SCE_NGS2_OK;
 }
@@ -79,10 +87,50 @@ static int CheckDelayModule(std::uint32_t rackId, const Ngs2CustomRackModuleInfo
     return SCE_NGS2_OK;
 }
 
-int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option, std::uint32_t maxInputs) {
-    if (rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && option.num_modules != 0) {
-        throw std::runtime_error("NGS2: custom mastering racks with modules are not implemented");
+static constexpr float CHANNEL_MIXER_LIMIT = 32.0f;
+
+static bool IsMasteringModule(std::uint32_t moduleId) {
+    return moduleId == SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER || moduleId == SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER || moduleId == SCE_NGS2_CUSTOM_MODULE_ID_OUTPUT;
+}
+
+static int CheckMasteringModuleState(const Ngs2CustomRackOption& option, const Ngs2CustomRackModuleInfo& info) {
+    const std::uint32_t required = info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER ? SCE_NGS2_CUSTOM_PEAK_METER_STATE_SIZE : 0;
+    if (info.state_size != 0 && info.state_size != required) return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
+    if (info.state_size == 0) {
+        if (info.state_offset != 0) throw std::runtime_error("NGS2: a custom mastering module state offset without a state is not implemented");
+        return SCE_NGS2_OK;
     }
+    const bool inside = info.state_offset >= SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE && info.state_size <= option.state_size && info.state_offset <= option.state_size - info.state_size;
+    return inside ? SCE_NGS2_OK : SCE_NGS2_ERROR_INVALID_STATE_OFFSET;
+}
+
+static int CheckMasteringModuleOption(const Ngs2CustomRackModuleInfo& info) {
+    if (info.option == nullptr) return SCE_NGS2_OK;
+    const auto size = info.option->size;
+    if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER && (size == 4 || size == 8 || size == 16 || size == 20)) return SCE_NGS2_OK;
+    if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER && size == 4) return SCE_NGS2_ERROR_INVALID_PEAK_METER_BLOCKS;
+    throw std::runtime_error("NGS2: this custom mastering module option is not implemented");
+}
+
+static int CheckMasteringModules(const Ngs2CustomRackOption& option) {
+    if (PS4_LIBRARY) throw std::runtime_error("NGS2: custom mastering racks with modules are not implemented in the PS4 library");
+    if (option.num_buffers != 1) throw std::runtime_error("NGS2: custom mastering racks with modules and several buffers are not implemented");
+    if (option.state_size < SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE) return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
+    for (std::uint32_t m = 0; m < option.num_modules; m++) {
+        const auto& info = option.module[m];
+        if (!IsMasteringModule(info.module_id)) throw std::runtime_error("NGS2: the custom mastering module " + Ngs2Hex(info.module_id) + " is not implemented");
+        if (std::any_of(option.module, option.module + m, [&info](const auto& other) { return other.module_id == info.module_id; })) {
+            throw std::runtime_error("NGS2: several custom mastering modules " + Ngs2Hex(info.module_id) + " are not implemented");
+        }
+        if (info.source_buffer_id != 0 || info.extra_buffer_id != 0 || info.dest_buffer_id != 0) throw std::runtime_error("NGS2: custom mastering module buffer ids other than 0 are not implemented");
+        int result = CheckMasteringModuleState(option, info);
+        if (result == SCE_NGS2_OK) result = CheckMasteringModuleOption(info);
+        if (result != SCE_NGS2_OK) return result;
+    }
+    return SCE_NGS2_OK;
+}
+
+int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option, std::uint32_t maxInputs) {
     if (option.num_buffers == 0 || option.num_buffers > SCE_NGS2_CUSTOM_MAX_BUFFERS || option.num_buffers < maxInputs) {
         return SCE_NGS2_ERROR_INVALID_NUM_BUFFERS;
     }
@@ -96,6 +144,7 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         if (option.state_size < SCE_NGS2_CUSTOM_SUBMIXER_MIN_STATE_SIZE) return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
     }
     if (option.num_modules > SCE_NGS2_CUSTOM_MAX_MODULES || option.rack_option.max_ports > SCE_NGS2_CUSTOM_MAX_PORTS) APS5_INVALID_ARG_EX;
+    if (rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && option.num_modules != 0) return CheckMasteringModules(option);
     for (std::uint32_t m = 0; m < option.num_modules; m++) {
         const auto& info = option.module[m];
         if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
@@ -124,7 +173,8 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) throw std::runtime_error("NGS2: multiple custom buffers outside a custom submixer are not implemented");
         for (std::uint32_t m = 0; m < option.num_modules; m++) {
             const auto moduleId = option.module[m].module_id;
-            if (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_GAIN && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_REVERB && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER) {
+            if (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_GAIN && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_REVERB &&
+                moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_FILTER) {
                 throw std::runtime_error("NGS2: custom module id " + Ngs2Hex(moduleId) + " in a submixer with multiple custom buffers is not implemented");
             }
         }
@@ -136,6 +186,18 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         if (moduleId == SCE_NGS2_CUSTOM_MODULE_ID_REVERB) continue;
         if (moduleId == SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT) continue;
         if (moduleId == SCE_NGS2_CUSTOM_MODULE_ID_GAIN) continue;
+        if (moduleId == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
+            if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
+                throw std::runtime_error("NGS2: the custom Convolution module on this rack is not implemented");
+            }
+            if (const auto* moduleOption = option.module[m].option) {
+                constexpr std::uint32_t ConvolutionOptionSize = 64;
+                if (moduleOption->size != sizeof(Ngs2CustomModuleOption) && moduleOption->size != ConvolutionOptionSize) {
+                    throw std::runtime_error("NGS2: this custom Convolution module option size is not implemented");
+                }
+            }
+            continue;
+        }
         const char* name = BuiltInModuleName(moduleId);
         if (name != nullptr) throw std::runtime_error(std::string("NGS2: the custom ") + name + " module is not implemented");
     }
@@ -168,6 +230,9 @@ int Ngs2SetupUserFx(Ngs2Rack& rack, const Ngs2CustomRackOption& option) {
         voice.customUserFx.resize(option.num_modules);
         voice.customGain.assign(option.num_modules, {});
         voice.customChannelMixer.assign(option.num_modules, {});
+        voice.customFilter.assign(option.num_modules, {});
+        voice.customDelay.assign(option.num_modules, {});
+        voice.customConvolution.assign(option.num_modules, {});
         voice.customReverb.resize(option.num_modules);
         if (hasPitchShift) voice.customPitchShift.resize(option.num_modules);
     }
@@ -178,7 +243,17 @@ int Ngs2SetupUserFx(Ngs2Rack& rack, const Ngs2CustomRackOption& option) {
             const auto* data = reinterpret_cast<const std::uint8_t*>(info.option);
             rack.customModuleOptions[m].assign(data, data + info.option->size);
         }
-        rack.customModules[m] = {info.module_id, info.source_buffer_id, info.extra_buffer_id, info.dest_buffer_id, info.state_offset, info.state_size, 0, 0};
+        rack.customModules[m] = {info.module_id, info.source_buffer_id, info.extra_buffer_id, info.dest_buffer_id, static_cast<std::uint16_t>(info.state_offset), info.state_size, 0, 0};
+        if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_DELAY && info.option != nullptr) {
+            Ngs2CustomDelayModuleOption delayOpt{};
+            std::memcpy(&delayOpt, info.option, sizeof(delayOpt));
+            for (auto& voice : rack.voices) {
+                voice.customDelay[m].type = delayOpt.type;
+                voice.customDelay[m].maxTaps = delayOpt.max_taps;
+                voice.customDelay[m].maxLengthMs = delayOpt.max_length;
+            }
+            continue;
+        }
         if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_REVERB) {
             const auto size = info.option == nullptr ? 1u : OptionWord(*info.option);
             for (auto& voice : rack.voices) voice.customReverb[m] = Ngs2CreateCustomReverb(size);
@@ -343,6 +418,255 @@ static void ProcessGain(Ngs2Voice& voice, std::size_t module, std::uint32_t grai
     gain.current = gain.target;
 }
 
+bool Ngs2IsMasteringModuleParam(const Ngs2Voice& voice, std::uint32_t id) {
+    return voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && voice.rack->numModules != 0 && (id >> 16) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 >> 16;
+}
+
+bool Ngs2HasCustomModule(const Ngs2Rack& rack, std::uint32_t moduleId) {
+    return std::find(rack.customModuleIds.begin(), rack.customModuleIds.end(), moduleId) != rack.customModuleIds.end();
+}
+
+bool Ngs2MasteringOutputUnbound(const Ngs2Voice& voice, std::uint32_t numBuffers) {
+    return voice.outputId >= numBuffers && Ngs2HasCustomModule(*voice.rack, SCE_NGS2_CUSTOM_MODULE_ID_OUTPUT);
+}
+
+int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id) {
+    if (rack.numModules == 0) return SCE_NGS2_OK;
+    if ((id & 0xffff00e0u) == 0x40000000u) {
+        const auto index = id & 0x1fu;
+        return index < rack.customModuleIds.size() && rack.customModuleIds[index] == ((id >> 8) & 0xffu) ? SCE_NGS2_OK : SCE_NGS2_ERROR_INVALID_PARAM_ID;
+    }
+    const auto control = id & 0xffffu;
+    if ((id >> 16) == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && control >= 2 && control <= 6) return SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
+    if ((id >> 16) == SCE_NGS2_RACK_ID_MASTERING && (control == 2 || control == 3 || control == 4 || control == 6)) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
+    return SCE_NGS2_OK;
+}
+
+void Ngs2CheckMasteringModuleParam(const Ngs2VoiceParamHeader& param) {
+    switch (param.id & ~0xffu) {
+        case SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER:
+            if (param.size < sizeof(Ngs2CustomVoiceChannelMixerParam)) throw std::runtime_error("NGS2: a channel mixer param shorter than its table is not implemented");
+            return;
+        case SCE_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER:
+            if (ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type > 2) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE};
+            return;
+        case SCE_NGS2_CUSTOM_VOICE_PARAM_OUTPUT: ParamAs<Ngs2MasteringVoiceOutputParam>(param); return;
+        default: throw std::runtime_error("NGS2: voice param " + Ngs2Hex(param.id) + " is not implemented");
+    }
+}
+
+static void ApplyMasteringModuleParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    Ngs2CheckMasteringModuleParam(param);
+    switch (param.id & ~0xffu) {
+        case SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER: {
+            auto& mixer = voice.customChannelMixer[param.id & 0x1fu];
+            const auto& matrix = reinterpret_cast<const Ngs2CustomVoiceChannelMixerParam&>(param);
+            std::copy(&matrix.level[0][0], &matrix.level[0][0] + mixer.level.size(), mixer.level.begin());
+            for (auto& level : mixer.level) level = std::clamp(level, -CHANNEL_MIXER_LIMIT, CHANNEL_MIXER_LIMIT);
+            mixer.configured = true;
+            return;
+        }
+        case SCE_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER: voice.peakMeterMode = ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type; return;
+        default: voice.outputId = ParamAs<Ngs2MasteringVoiceOutputParam>(param).output_id; return;
+    }
+}
+
+static void SetSubmixerFilter(Ngs2Voice& voice, const Ngs2SamplerVoiceFilterParam& param) {
+    auto& filter = voice.customFilter[param.index];
+    if (param.type == 0 || param.type >= 11 + !PS4_LIBRARY) {
+        filter = {};
+        return;
+    }
+    filter.parameter = param;
+    filter.enabled = true;
+    filter.pending = true;
+    filter.bypassMask = param.channel_mask;
+    filter.history.assign(voice.channels, {});
+}
+
+static void ProcessFilter(Ngs2Voice& voice, std::size_t module, std::uint32_t grain, std::uint32_t sampleRate) {
+    const auto& info = voice.rack->customModules[module];
+    CopyCustomBuffer(voice, info.source_buffer_id, info.dest_buffer_id);
+    auto& filter = voice.customFilter[module];
+    if (!filter.enabled) return;
+    if (filter.pending) {
+        Ngs2ConfigureFilter(filter, filter.parameter, static_cast<float>(sampleRate));
+        filter.pending = false;
+    }
+    if (filter.history.size() < voice.channels) filter.history.resize(voice.channels);
+    Ngs2FilterChannels(filter, voice.Samples(info.dest_buffer_id).data(), voice.channels, grain);
+    RefreshHasSamples(voice);
+}
+
+static void Radix2Fft(std::vector<float>& real, std::vector<float>& imag, bool inverse) {
+    const std::size_t n = real.size();
+    for (std::size_t i = 1, j = 0; i < n; ++i) {
+        std::size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(real[i], real[j]);
+            std::swap(imag[i], imag[j]);
+        }
+    }
+    constexpr double kPi = 3.14159265358979323846;
+    for (std::size_t len = 2; len <= n; len <<= 1) {
+        const double angle = (inverse ? 2.0 : -2.0) * kPi / static_cast<double>(len);
+        const float wLenReal = static_cast<float>(std::cos(angle));
+        const float wLenImag = static_cast<float>(std::sin(angle));
+        const std::size_t half = len >> 1;
+        for (std::size_t i = 0; i < n; i += len) {
+            float wReal = 1.0f;
+            float wImag = 0.0f;
+            for (std::size_t j = 0; j < half; ++j) {
+                const float uReal = real[i + j];
+                const float uImag = imag[i + j];
+                const float vReal = real[i + j + half] * wReal - imag[i + j + half] * wImag;
+                const float vImag = real[i + j + half] * wImag + imag[i + j + half] * wReal;
+                real[i + j] = uReal + vReal;
+                imag[i + j] = uImag + vImag;
+                real[i + j + half] = uReal - vReal;
+                imag[i + j + half] = uImag - vImag;
+                const float nextReal = wReal * wLenReal - wImag * wLenImag;
+                wImag = wReal * wLenImag + wImag * wLenReal;
+                wReal = nextReal;
+            }
+        }
+    }
+    if (inverse && n > 0) {
+        const float scale = 1.0f / static_cast<float>(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            real[i] *= scale;
+            imag[i] *= scale;
+        }
+    }
+}
+
+static void EnsureConvolutionPrepared(Ngs2VoiceCustomConvolution& conv, std::uint32_t channels, std::uint32_t grain) {
+    if (!conv.configured || conv.impulse.empty() || grain == 0) return;
+    const std::size_t partSize = grain;
+    std::size_t fftSize = 1;
+    while (fftSize < partSize * 2) fftSize <<= 1;
+    const std::size_t numPartitions = (conv.impulse.size() + partSize - 1) / partSize;
+    const bool rebuildImpulse = conv.partitionSize != partSize || conv.fftSize != fftSize || conv.irFreqReal.size() != numPartitions;
+    if (!rebuildImpulse && conv.fdlReal.size() == channels) return;
+
+    std::vector<std::vector<float>> irFreqReal;
+    std::vector<std::vector<float>> irFreqImag;
+    if (rebuildImpulse) {
+        irFreqReal.assign(numPartitions, std::vector<float>(fftSize, 0.0f));
+        irFreqImag.assign(numPartitions, std::vector<float>(fftSize, 0.0f));
+        for (std::size_t p = 0; p < numPartitions; ++p) {
+            const std::size_t offset = p * partSize;
+            const std::size_t count = std::min(partSize, conv.impulse.size() - offset);
+            std::copy_n(conv.impulse.data() + offset, count, irFreqReal[p].data());
+            Radix2Fft(irFreqReal[p], irFreqImag[p], false);
+        }
+    }
+    decltype(conv.fdlReal) fdlReal(channels, std::vector<std::vector<float>>(numPartitions, std::vector<float>(fftSize, 0.0f)));
+    auto fdlImag = fdlReal;
+    std::vector<std::vector<float>> overlap(channels, std::vector<float>(partSize, 0.0f));
+    std::vector<float> accumReal(fftSize);
+    std::vector<float> accumImag(fftSize);
+
+    if (rebuildImpulse) {
+        conv.irFreqReal.swap(irFreqReal);
+        conv.irFreqImag.swap(irFreqImag);
+        conv.partitionSize = partSize;
+        conv.fftSize = fftSize;
+    }
+    conv.fdlReal.swap(fdlReal);
+    conv.fdlImag.swap(fdlImag);
+    conv.overlap.swap(overlap);
+    conv.accumReal.swap(accumReal);
+    conv.accumImag.swap(accumImag);
+    conv.fdlCursor = 0;
+}
+
+static void ProcessDelay(Ngs2Voice& voice, std::size_t module, std::uint32_t grain, std::uint32_t sampleRate) {
+    if (module >= voice.customDelay.size()) return;
+    auto& delay = voice.customDelay[module];
+    if (!delay.configured || sampleRate == 0) return;
+    const std::size_t maxSamples = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(static_cast<double>(delay.maxLengthMs) * static_cast<double>(sampleRate) / 1000.0))) + 1;
+    if (delay.ring.size() != voice.channels || (!delay.ring.empty() && delay.ring[0].size() != maxSamples)) {
+        delay.ring.assign(voice.channels, std::vector<float>(maxSamples, 0.0f));
+        delay.writePos = 0;
+    }
+    std::array<std::size_t, 8> tapSamples{};
+    for (std::uint32_t t = 0; t < delay.maxTaps && t < 8; ++t) {
+        if (!delay.taps[t].active) continue;
+        const auto s = static_cast<std::size_t>(std::llround(static_cast<double>(delay.taps[t].delayMs) * static_cast<double>(sampleRate) / 1000.0));
+        tapSamples[t] = std::min(s, maxSamples - 1);
+    }
+    for (std::uint32_t i = 0; i < grain; ++i) {
+        const std::size_t wp = delay.writePos;
+        for (std::uint32_t c = 0; c < voice.channels; ++c) {
+            auto& buf = delay.ring[c];
+            const float in = voice.samples[static_cast<std::size_t>(c) * grain + i];
+            float wet = 0.0f;
+            float feedbackSum = 0.0f;
+            for (std::uint32_t t = 0; t < delay.maxTaps && t < 8; ++t) {
+                if (!delay.taps[t].active) continue;
+                const std::size_t rp = (wp + maxSamples - tapSamples[t]) % maxSamples;
+                const float delayed = tapSamples[t] == 0 ? in : buf[rp];
+                wet += delayed * delay.taps[t].wetLevel;
+                feedbackSum += delayed * delay.taps[t].feedback;
+            }
+            buf[wp] = in + feedbackSum;
+            voice.samples[static_cast<std::size_t>(c) * grain + i] = in * delay.dryLevel + wet;
+        }
+        delay.writePos = (wp + 1) % maxSamples;
+    }
+    RefreshHasSamples(voice);
+}
+
+static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32_t grain) {
+    if (module >= voice.customConvolution.size()) return;
+    auto& conv = voice.customConvolution[module];
+    if (!conv.configured || conv.impulse.empty() || grain == 0) return;
+    EnsureConvolutionPrepared(conv, voice.channels, grain);
+    const std::size_t fftSize = conv.fftSize;
+    const std::size_t partSize = conv.partitionSize;
+    const std::size_t numPartitions = conv.irFreqReal.size();
+    auto& accumReal = conv.accumReal;
+    auto& accumImag = conv.accumImag;
+    for (std::uint32_t c = 0; c < voice.channels; ++c) {
+        float* chData = voice.samples.data() + static_cast<std::size_t>(c) * grain;
+        auto& slotReal = conv.fdlReal[c][conv.fdlCursor];
+        auto& slotImag = conv.fdlImag[c][conv.fdlCursor];
+        std::fill(slotReal.begin(), slotReal.end(), 0.0f);
+        std::fill(slotImag.begin(), slotImag.end(), 0.0f);
+        for (std::uint32_t i = 0; i < grain; ++i) slotReal[i] = chData[i];
+        Radix2Fft(slotReal, slotImag, false);
+
+        std::fill(accumReal.begin(), accumReal.end(), 0.0f);
+        std::fill(accumImag.begin(), accumImag.end(), 0.0f);
+        for (std::size_t p = 0; p < numPartitions; ++p) {
+            const std::size_t fdlIdx = (conv.fdlCursor + numPartitions - p) % numPartitions;
+            const auto& xR = conv.fdlReal[c][fdlIdx];
+            const auto& xI = conv.fdlImag[c][fdlIdx];
+            const auto& hR = conv.irFreqReal[p];
+            const auto& hI = conv.irFreqImag[p];
+            for (std::size_t k = 0; k < fftSize; ++k) {
+                accumReal[k] += xR[k] * hR[k] - xI[k] * hI[k];
+                accumImag[k] += xR[k] * hI[k] + xI[k] * hR[k];
+            }
+        }
+        Radix2Fft(accumReal, accumImag, true);
+        auto& overlap = conv.overlap[c];
+        for (std::uint32_t i = 0; i < grain; ++i) {
+            const float dry = chData[i];
+            const float wet = accumReal[i] + overlap[i];
+            chData[i] = dry * conv.dryLevel + wet * conv.wetLevel;
+        }
+        for (std::size_t i = 0; i < partSize; ++i) {
+            overlap[i] = accumReal[i + partSize];
+        }
+    }
+    conv.fdlCursor = (conv.fdlCursor + 1) % numPartitions;
+    RefreshHasSamples(voice);
+}
+
 static void ProcessChannelMixer(Ngs2Voice& voice, std::size_t module, std::uint32_t grain) {
     const auto& info = voice.rack->customModules[module];
     const auto& mixer = voice.customChannelMixer[module];
@@ -366,14 +690,55 @@ static void ProcessChannelMixer(Ngs2Voice& voice, std::size_t module, std::uint3
     RefreshHasSamples(voice);
 }
 
-#ifdef APS5_NGS2_PS4_LIBRARY
-static constexpr bool PS4_LIBRARY = true;
-#else
-static constexpr bool PS4_LIBRARY = false;
-#endif
+Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    const auto index = param.id & 0xffu;
+    if ((index & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Convolution parameter position bits 5 to 7 are not implemented");
+    if (index >= voice.customConvolution.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+    }
+    if (param.size < sizeof(Ngs2CustomVoiceConvolutionParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
+    const auto& convolution = reinterpret_cast<const Ngs2CustomVoiceConvolutionParam&>(param);
+    constexpr std::uint32_t MaxImpulseSamples = 16u * 48000u;
+    if (convolution.ir_length > MaxImpulseSamples) NotImplemented_nid_no_patch(__func__);
+    if (!std::isfinite(convolution.wet_level) || !std::isfinite(convolution.dry_level)) APS5_INVALID_ARG_EX;
+    Ngs2ConvolutionControl control{index, convolution.wet_level, convolution.dry_level, {}};
+    if (convolution.impulse_response != nullptr && convolution.ir_length > 0) {
+        const std::size_t bytes = convolution.ir_length * sizeof(float);
+        if (!GuestReadable_nid_no_patch(convolution.impulse_response, bytes)) APS5_INVALID_ARG_EX;
+        control.impulse.resize(convolution.ir_length);
+        if (!GuestCopyIn_nid_no_patch(control.impulse.data(), convolution.impulse_response, bytes)) APS5_INVALID_ARG_EX;
+    }
+    return control;
+}
+
+void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl control) {
+    auto& conv = voice.customConvolution[control.index];
+    conv = {};
+    conv.wetLevel = control.wetLevel;
+    conv.dryLevel = control.dryLevel;
+    conv.impulse = std::move(control.impulse);
+    conv.configured = !conv.impulse.empty();
+}
+
+const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    const auto index = param.id & 0xffu;
+    if ((index & 0xe0u) != 0) throw std::runtime_error("NGS2: custom Delay parameter position bits 5 to 7 are not implemented");
+    if (index >= voice.customDelay.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_DELAY) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+    }
+    if (param.size < sizeof(Ngs2CustomVoiceDelayParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
+    const auto& value = reinterpret_cast<const Ngs2CustomVoiceDelayParam&>(param);
+    if (value.tap_index >= voice.customDelay[index].maxTaps || value.tap_index >= 8) APS5_INVALID_ARG_EX;
+    if (!std::isfinite(value.delay_ms) || !std::isfinite(value.feedback) || !std::isfinite(value.wet_level) || !std::isfinite(value.dry_level)) APS5_INVALID_ARG_EX;
+    return value;
+}
 
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
     const auto rackId = voice.rack->rackId;
+    if (Ngs2IsMasteringModuleParam(voice, param.id)) {
+        ApplyMasteringModuleParam(voice, param);
+        return;
+    }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_PITCH_SHIFT) {
         const auto index = param.id & 0x1fu;
         if (index >= voice.customPitchShift.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT) APS5_INVALID_ARG_EX;
@@ -385,7 +750,20 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         return;
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY) {
-        throw std::runtime_error("NGS2: the custom Delay module parameters are not implemented");
+        const auto& delayParam = Ngs2CheckDelayControl(voice, param);
+        auto& delay = voice.customDelay[param.id & 0xffu];
+        auto& tap = delay.taps[delayParam.tap_index];
+        tap.delayMs = std::clamp(delayParam.delay_ms, 0.0f, delay.maxLengthMs);
+        tap.feedback = std::clamp(delayParam.feedback, -0.99f, 0.99f);
+        tap.wetLevel = delayParam.wet_level;
+        tap.active = true;
+        delay.dryLevel = delayParam.dry_level;
+        delay.configured = true;
+        return;
+    }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION) {
+        Ngs2ApplyConvolutionControl(voice, Ngs2CaptureConvolutionControl(voice, param));
+        return;
     }
     if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER) {
         auto index = param.id & 0xff;
@@ -400,7 +778,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         std::array<float, SCE_NGS2_CUSTOM_SUBMIXER_MAX_CHANNELS * SCE_NGS2_CUSTOM_SUBMIXER_MAX_CHANNELS> level{};
         const auto payload = param.size > sizeof(Ngs2VoiceParamHeader) ? static_cast<std::size_t>(param.size) - sizeof(Ngs2VoiceParamHeader) : std::size_t{0};
         std::memcpy(level.data(), reinterpret_cast<const std::uint8_t*>(&param) + sizeof(Ngs2VoiceParamHeader), std::min(payload, level.size() * sizeof(float)));
-        for (auto& value : level) value = std::clamp(value, -32.0f, 32.0f);
+        for (auto& value : level) value = std::clamp(value, -CHANNEL_MIXER_LIMIT, CHANNEL_MIXER_LIMIT);
         mixer.level = level;
         mixer.configured = true;
         return;
@@ -440,7 +818,10 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         } else {
             throw Ngs2ReturnCode{SCE_NGS2_ERROR_PS4_INVALID_VOICE_CONTROL_SIZE};
         }
-        if (filter.type >= 1 && filter.type <= 10 && rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) throw std::runtime_error("NGS2: the custom filter module on a custom submixer rack is not implemented");
+        if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
+            SetSubmixerFilter(voice, filter);
+            return;
+        }
         if (filter.type >= 1 && filter.type <= 10 &&
             std::any_of(modules.begin(), modules.begin() + index, [](std::uint32_t id) { return id != SCE_NGS2_CUSTOM_MODULE_ID_FILTER; })) {
             throw std::runtime_error("NGS2: a custom filter module after another module is not implemented");
@@ -450,15 +831,14 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
     }
     if ((param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER) {
         if (rackId == SCE_NGS2_RACK_ID_SAMPLER) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-        if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) throw std::runtime_error("NGS2: the custom filter module on a custom submixer rack is not implemented");
-        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) throw std::invalid_argument("NGS2: voice param " + Ngs2Hex(param.id) + " belongs to another rack");
+        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) throw std::invalid_argument("NGS2: voice param " + Ngs2Hex(param.id) + " belongs to another rack");
         const auto index = param.id & 0x1f;
         const auto& modules = voice.rack->customModuleIds;
         if (index >= modules.size()) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
         if (modules[index] != SCE_NGS2_CUSTOM_MODULE_ID_FILTER) throw std::runtime_error("NGS2: a custom filter param naming a module other than a filter is not implemented");
         if (param.size < sizeof(Ngs2CustomVoiceFilterParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
         const auto& custom = reinterpret_cast<const Ngs2CustomVoiceFilterParam&>(param);
-        if (custom.type >= 1 && custom.type <= 11 &&
+        if (custom.type >= 1 && custom.type <= 11 && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER &&
             std::any_of(modules.begin(), modules.begin() + index, [](std::uint32_t id) { return id != SCE_NGS2_CUSTOM_MODULE_ID_FILTER; })) {
             throw std::runtime_error("NGS2: a custom filter module after another module is not implemented");
         }
@@ -473,6 +853,11 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         filter.level = custom.param.fcq.level;
         filter.reserved[0] = custom.param.fcq.reserved;
         filter.reserved[1] = custom.param.fcq.reserved2;
+        if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
+            if (filter.type >= 12) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_FILTER_TYPE};
+            SetSubmixerFilter(voice, filter);
+            return;
+        }
         Ngs2SetFilter(voice, filter);
         return;
     }
@@ -526,9 +911,20 @@ void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t samp
             RefreshHasSamples(voice);
             continue;
         }
-        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_DELAY) continue;
+        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_DELAY) {
+            ProcessDelay(voice, m, grain, sampleRate);
+            continue;
+        }
+        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION) {
+            ProcessConvolution(voice, m, grain);
+            continue;
+        }
         if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER) {
             ProcessChannelMixer(voice, m, grain);
+            continue;
+        }
+        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_FILTER && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
+            ProcessFilter(voice, m, grain, sampleRate);
             continue;
         }
         if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT) {

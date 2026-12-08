@@ -3,6 +3,7 @@
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -13,6 +14,12 @@
 #include <limits>
 #include <stdexcept>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -66,7 +73,7 @@ static void MutexBasics() {
     _Cnd_destroy_nid_postfix(&foreignCondition);
     _Mtx_destroy_nid_postfix(&mutex);
 
-    Require(mutex == nullptr);
+    Require(_Mtx_trylock_nid_postfix(&mutex) == 4);
     RequireThrows<std::invalid_argument>([&] { _Mtx_lock_nid_postfix(&mutex); });
     void* emptyMutex = nullptr;
     _Mtx_destroy_nid_postfix(&emptyMutex);
@@ -106,7 +113,7 @@ static void DefaultNameOverrideMutex() {
     Require(_Mtx_lock_nid_postfix(&mutex) == success && _Mtx_lock_nid_postfix(&mutex) == busy);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     _Mtx_destroy_nid_postfix(&mutex);
-    Require(mutex == nullptr);
+    Require(_Mtx_trylock_nid_postfix(&mutex) == 4);
 
     void* unnamedMutex = nullptr;
     Require(_Mtx_init_with_default_name_override_nid_postfix(&unnamedMutex, 0, nullptr) == success && unnamedMutex != nullptr);
@@ -156,6 +163,13 @@ static void TimedMutex() {
     Xtime plainDeadline = RelativeTime(100);
     Require(_Mtx_timedlock_nid_postfix(&plainOwned, &plainDeadline) == timedout);
     Require(std::chrono::steady_clock::now() - plainStart >= std::chrono::milliseconds(90));
+    const auto shortStart = std::chrono::steady_clock::now();
+    for (int round = 0; round < 20; ++round) {
+        Xtime brief = RelativeTime(2);
+        Require(_Mtx_timedlock_nid_postfix(&plainOwned, &brief) == timedout);
+    }
+    const auto shortWaits = std::chrono::steady_clock::now() - shortStart;
+    Require(shortWaits >= std::chrono::milliseconds(38) && shortWaits < std::chrono::milliseconds(200));
     Require(_Mtx_unlock_nid_postfix(&plainOwned) == success);
     _Mtx_destroy_nid_postfix(&plainOwned);
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
@@ -633,6 +647,77 @@ static void CurrentOwnsAnswersForEverySlotState() {
     Require(_Mtx_current_owns_nid_postfix(&mutex) == 1);
 }
 
+static void** ReadOnlyHandleSlot(void* value) {
+#ifdef _WIN32
+    auto* page = static_cast<void**>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    *page = value;
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    const auto size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    auto* page = static_cast<void**>(mapping);
+    *page = value;
+    Require(mprotect(page, size, PROT_READ) == 0);
+#endif
+    return page;
+}
+
+static void UnusableHandlePointers() {
+    auto** const unmapped = reinterpret_cast<void**>(std::uintptr_t{0x10});
+    auto** const readOnlyNull = ReadOnlyHandleSlot(nullptr);
+    RequireThrows<std::invalid_argument>([&] { _Mtx_init_nid_postfix(unmapped, plain); });
+    RequireThrows<std::invalid_argument>([&] { _Mtx_init_nid_postfix(readOnlyNull, plain); });
+    RequireThrows<std::invalid_argument>([&] { _Mtx_init_with_name_nid_postfix(unmapped, plain, "unmapped"); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_init_nid_postfix(unmapped); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_init_nid_postfix(readOnlyNull); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_init_with_default_name_override_nid_postfix(readOnlyNull, "read-only"); });
+    RequireThrows<std::invalid_argument>([&] { _Cnd_destroy_nid_postfix(unmapped); });
+    RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v219_Mtx_init_with_nameEPP13pthread_mutexiPKc_nid_postfix(unmapped, plain, "unmapped"); });
+    RequireThrows<std::invalid_argument>([&] { _ZNSt8__sce_v29_Mtx_initEPP13pthread_mutexi_nid_postfix(readOnlyNull, plain); });
+    RequireThrows<std::invalid_argument>([&] { _Mtx_trylock_nid_postfix(readOnlyNull); });
+    Require(*static_cast<void* volatile*>(readOnlyNull) == nullptr);
+    _Cnd_destroy_nid_postfix(readOnlyNull);
+
+    void* condition = nullptr;
+    Require(_Cnd_init_nid_postfix(&condition) == success && condition != nullptr);
+    auto** const readOnlyCondition = ReadOnlyHandleSlot(condition);
+    RequireThrows<std::invalid_argument>([&] { _Cnd_destroy_nid_postfix(readOnlyCondition); });
+    Require(*static_cast<void* volatile*>(readOnlyCondition) == condition);
+    Require(_Cnd_signal_nid_postfix(&condition) == success);
+    _Cnd_destroy_nid_postfix(&condition);
+    Require(condition == nullptr);
+}
+
+#ifdef _WIN32
+static void WriteWatchedNullHandle() {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix() || !GuestArena::GuestArenaWriteWatched_nid_postfix()) return;
+    constexpr std::size_t bytes = 0x10000;
+    auto* const watched = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+    Require(watched != nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    GuestArena::GuestArenaMap_nid_postfix(watched, bytes, section, 0, PAGE_READWRITE);
+    CloseHandle(section);
+    auto** const slot = reinterpret_cast<void**>(watched);
+    *slot = nullptr;
+    std::array<void*, 16> pages{};
+    std::size_t count = pages.size();
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(watched), bytes, pages.data(), &count, true));
+    count = pages.size();
+    Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(watched), bytes, pages.data(), &count, true));
+    Require(count == 0);
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(slot, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READONLY);
+    Require(_Mtx_trylock_nid_postfix(slot) == success);
+    Require(*slot != nullptr);
+    Require(_Mtx_unlock_nid_postfix(slot) == success);
+    _Mtx_destroy_nid_postfix(slot);
+}
+#endif
+
 int main() {
     ThreadExitLifecycle();
     KernelKeys();
@@ -650,4 +735,8 @@ int main() {
     PadLaunchWithAttributes();
     PadDetach();
     ThreadHelpers();
+    UnusableHandlePointers();
+#ifdef _WIN32
+    WriteWatchedNullHandle();
+#endif
 }
