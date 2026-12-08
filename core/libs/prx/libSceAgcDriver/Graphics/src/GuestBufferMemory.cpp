@@ -20,6 +20,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -95,6 +96,14 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 #include <string_view>
 
 namespace AgcDriver::Graphics {
+
+std::uint64_t GuestAliasSerial() {
+#ifdef _WIN32
+    return GuestArena::GuestArenaAliasSerial_nid_no_patch();
+#else
+    return GuestWriteWatch::GuestWriteWatchAliasSerial_nid_postfix();
+#endif
+}
 
 // Image mirrors. The main guest image (the PE at 0x7ff6b...) is MEM_IMAGE memory, which
 // VK_EXT_external_memory_host refuses, and address-based shaders map every registered range, so each
@@ -399,6 +408,14 @@ struct GrowthRun {
     std::uint64_t pinnedBytes = 0;
 };
 
+#ifdef _WIN32
+struct RetiredDirectImport {
+    std::uint64_t base;
+    std::uint64_t bytes;
+    std::shared_ptr<const std::atomic<bool>> released;
+};
+#endif
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -406,6 +423,9 @@ struct HostImports {
     PFN_vkFreeMemory freeMemory = nullptr;
     std::map<std::uint64_t, HostImport> imports;
     std::map<VkDevice, std::vector<std::shared_ptr<RetiredImport>>> parked;
+#ifdef _WIN32
+    std::vector<RetiredDirectImport> retiredDirect;
+#endif
     std::uint64_t liveBytes = 0;
     std::uint64_t labelBytes = 0;
     std::map<std::uint64_t, ImportFailure> failed;
@@ -620,6 +640,7 @@ struct RetiredImport {
         MemoryAccounting::Free(freeMemory, device, entry.memory);
 #ifdef _WIN32
         GuestArena::GuestArenaUnmapAlias_nid_postfix(entry.alias);
+        if (released != nullptr) released->store(true, std::memory_order_release);
 #endif
         if (!pinned) return;
         retiredPinnedBytes.fetch_sub(entry.pinnedBytes, std::memory_order_acq_rel);
@@ -637,7 +658,43 @@ struct RetiredImport {
     PFN_vkFreeMemory freeMemory;
     ImportNode node;
     bool pinned = false;
+#ifdef _WIN32
+    std::shared_ptr<std::atomic<bool>> released;
+#endif
 };
+
+#ifdef _WIN32
+void forgetReleasedDirectImports(HostImports& state) {
+    std::erase_if(state.retiredDirect, [](const auto& entry) { return entry.released->load(std::memory_order_acquire); });
+}
+
+void rememberRetiredDirectImport(HostImports& state, RetiredImport& holder) {
+    const auto& entry = holder.node.mapped();
+    if (entry.alias != nullptr) return;
+    forgetReleasedDirectImports(state);
+    holder.released = std::make_shared<std::atomic<bool>>(false);
+    state.retiredDirect.push_back({entry.memoryBase, entry.pinnedBytes, holder.released});
+}
+
+bool aliasOverlapsDirectImport(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    const auto end = base + bytes;
+    const auto overlapsResident = [&](std::uint64_t importBase, std::uint64_t importBytes) {
+        const auto first = std::max(base, importBase);
+        const auto last = std::min(end, importBase + importBytes);
+        std::uintptr_t residentBase = 0;
+        std::uintptr_t residentEnd = 0;
+        return first < last && GuestArena::GuestArenaResidentSpan_nid_postfix(first, last - first, &residentBase, &residentEnd);
+    };
+    auto it = state.imports.lower_bound(base);
+    if (it != state.imports.begin()) --it;
+    for (; it != state.imports.end() && it->first < end; ++it) {
+        const auto& entry = it->second;
+        if (entry.alias == nullptr && overlapsResident(entry.memoryBase, entry.pinnedBytes)) return true;
+    }
+    forgetReleasedDirectImports(state);
+    return std::any_of(state.retiredDirect.begin(), state.retiredDirect.end(), [&](const auto& entry) { return overlapsResident(entry.base, entry.bytes); });
+}
+#endif
 
 std::uint64_t importedTotal(const HostImports& state) {
     return state.liveBytes + retiredPinnedBytes.load(std::memory_order_acquire);
@@ -698,6 +755,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
 #ifdef _WIN32
+    rememberRetiredDirectImport(state, *holder);
     if (reading != nullptr) {
         holder->Pin();
         reading->retired.push_back(holder);
@@ -2526,6 +2584,12 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return nullptr;
     if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) return nullptr;
+#ifdef _WIN32
+    if (aliasOverlapsDirectImport(state, base, bytes)) {
+        const auto pages = importPages(base, bytes);
+        if (pages.committed && !pages.writable && !pages.readOnly) return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : nullptr;
+    }
+#endif
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return nullptr;
         failures.erase(failed);
@@ -2675,6 +2739,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             state.failedBlocks.insert_or_assign(std::pair{base, bytes}, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
             return importAllocation(context, state, address, lease, requester, end, evict);
         }
+        if (aliasOverlapsDirectImport(state, base, bytes)) return nullptr;
         std::erase_if(state.gateRefusals, [&](const auto& refusal) { return refusal.first.first < base + bytes && base < refusal.first.first + refusal.first.second; });
         bool boundsRefused = false;
         try {
@@ -2926,6 +2991,9 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
             auto node = state.imports.extract(state.imports.begin());
             if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
                 auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
+#ifdef _WIN32
+                rememberRetiredDirectImport(state, *parked);
+#endif
                 parked->Pin();
                 state.parked[state.device].push_back(std::move(parked));
                 continue;
@@ -5684,24 +5752,17 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
 }
 
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces) {
-    if (pieces != nullptr) pieces->clear();
-    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
-    const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
-    const auto end = address + bytes;
-    for (auto at = address; at < end;) {
-        const auto* range = containingRange(lease, at, at + 1);
-        if (range == nullptr) return false;
-        if (pieces != nullptr) pieces->push_back({range->address, range->bytes, range->HostWritable(), range->gpu});
-        at = range->address + range->bytes;
-    }
+    if (pieces == nullptr) return GuestAllocations::GuestAllocationsRegisteredReadableEnd_nid_postfix(address, bytes, nullptr) != 0;
+    pieces->clear();
+    std::vector<GuestAllocations::Range> ranges;
+    if (GuestAllocations::GuestAllocationsRegisteredReadableEnd_nid_postfix(address, bytes, &ranges) == 0) return false;
+    pieces->reserve(ranges.size());
+    for (const auto& range : ranges) pieces->push_back({range.address, range.bytes, range.HostWritable(), range.gpu});
     return true;
 }
 
 std::uint64_t RegisteredReadableEnd(std::uint64_t address) {
-    if (address == std::numeric_limits<std::uint64_t>::max()) return 0;
-    const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
-    const auto* range = containingRange(lease, address, address + 1);
-    return range != nullptr ? range->address + range->bytes : 0;
+    return GuestAllocations::GuestAllocationsRegisteredReadableEnd_nid_postfix(address, 1, nullptr);
 }
 
 std::uint64_t HostImportSetGeneration() {
@@ -6444,21 +6505,53 @@ bool GuestBufferMemory::sparseHeapCandidate(const Region& region) {
     return region.sparseHeap && region.sparse && region.mirror == nullptr && region.direct == nullptr && (region.hostBacked || region.writable) && mirrorsEnabled() && sparseMirrorsEnabled();
 }
 
+ImportRun wholeReleasableRun(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
+    auto run = crossedRun(lease, begin, end);
+    if (run.ranges.empty()) return run;
+    auto first = leasedIndexContaining(lease, begin);
+    auto last = first + run.ranges.size() - 1;
+    while (first > 0 && lease[first - 1]->releasable && continuesRun(*lease[first - 1], *lease[first])) --first;
+    while (last + 1 < lease.size() && lease[last + 1]->releasable && continuesRun(*lease[last], *lease[last + 1])) ++last;
+    run.base = lease[first]->address;
+    run.bytes = lease[last]->address + lease[last]->bytes - run.base;
+    run.ranges.assign(lease.begin() + static_cast<std::ptrdiff_t>(first), lease.begin() + static_cast<std::ptrdiff_t>(last) + 1);
+    return run;
+}
+
 std::shared_ptr<const GuestAllocations::Range> joinedHeapRange(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
-    const auto run = crossedRun(lease, begin, end);
+    const auto run = wholeReleasableRun(lease, begin, end);
     if (run.ranges.size() < 2 || std::any_of(run.ranges.begin(), run.ranges.end(), [](const auto& range) { return !range->releasable; })) return nullptr;
     releaseExpiredJoinedHeaps();
-    auto& joined = JoinedHeaps();
-    std::lock_guard lock(joined.mutex);
-    auto& entry = joined.entries[run.base];
-    bool same = entry.range != nullptr && entry.members.size() == run.ranges.size();
-    for (std::size_t index = 0; same && index < run.ranges.size(); ++index) same = sameRange(entry.members[index], run.ranges[index]);
-    if (!same) {
-        const auto& first = *run.ranges.front();
-        entry.members.assign(run.ranges.begin(), run.ranges.end());
-        entry.range = std::make_shared<const GuestAllocations::Range>(GuestAllocations::Range{run.base, static_cast<std::size_t>(run.bytes), first.readable, first.writable, first.allocationAddress, first.allocationBytes, true, first.gpu, first.backingSerial, first.gpuWritable});
+    std::vector<std::shared_ptr<const GuestAllocations::Range>> superseded;
+    std::shared_ptr<const GuestAllocations::Range> owner;
+    {
+        auto& joined = JoinedHeaps();
+        std::lock_guard lock(joined.mutex);
+        auto& entry = joined.entries[run.base];
+        bool same = entry.range != nullptr && entry.members.size() == run.ranges.size();
+        for (std::size_t index = 0; same && index < run.ranges.size(); ++index) same = sameRange(entry.members[index], run.ranges[index]);
+        if (!same) {
+            const auto& first = *run.ranges.front();
+            entry.members.assign(run.ranges.begin(), run.ranges.end());
+            entry.range = std::make_shared<const GuestAllocations::Range>(GuestAllocations::Range{run.base, static_cast<std::size_t>(run.bytes), first.readable, first.writable, first.allocationAddress, first.allocationBytes, true, first.gpu, first.backingSerial, first.gpuWritable});
+            for (auto it = joined.entries.begin(); it != joined.entries.end();) {
+                const auto& other = it->second.range;
+                if (it->first == run.base || other == nullptr || other->address >= run.base + run.bytes || other->address + other->bytes <= run.base) {
+                    ++it;
+                    continue;
+                }
+                superseded.push_back(std::move(it->second.range));
+                it = joined.entries.erase(it);
+            }
+        }
+        owner = entry.range;
     }
-    return entry.range;
+    if (!superseded.empty()) {
+        auto& state = Mirrors();
+        std::lock_guard lock(state.mutex);
+        ++state.version;
+    }
+    return owner;
 }
 
 bool GuestBufferMemory::bindSparseMirror(Region& region, const GuestAllocations::Lease& lease) {
@@ -7048,6 +7141,9 @@ private:
     bool stampsRequested = false;
 };
 
+
+std::atomic<std::uint64_t> carriedShadowCopies{0};
+
 void reportStaging() {
     auto& stats = Copies();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -7386,6 +7482,12 @@ void GuestBufferMemory::completeSpaceWrites() const {
     }
 }
 
+namespace {
+
+void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* reason);
+
+}
+
 void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear) {
     Require(prepared && !uploaded, "guest memory upload was not prepared");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -7593,7 +7695,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // reconcile retires is handed to it (retireImport keeps nothing while the recorder is
             // idle) and outlives the copy.
             recorder->OpenBatch();
-            StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(bytes), nullptr, "copied buffer region");
+            flushStorageOverViews(region.begin, region.end, "copied buffer region");
             region.gpuCopy = true;
             gpuCopies.push_back(&region);
             continue;
@@ -7803,12 +7905,148 @@ std::shared_ptr<Buffer> changedCopySnapshot(const Context& context, std::size_t 
     });
 }
 
+using GuestViews = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+enum class ViewListing : std::uint8_t { Listed, Unwatched, Refused, Capped };
+
+struct GuestTopology {
+    ViewListing listing = ViewListing::Refused;
+    std::uint64_t stamp = 0;
+    GuestViews views;
+    std::uint64_t serial = 0;
+
+    bool operator==(const GuestTopology& other) const {
+        return listing == other.listing && stamp == other.stamp && views == other.views;
+    }
+};
+
+GuestTopology listGuestViews(std::uint64_t begin, std::uint64_t end) {
+    constexpr std::size_t MaxViews = 32;
+    std::array<std::uintptr_t, 2 * MaxViews> ranges{};
+    std::size_t count = 0;
+    GuestTopology topology;
+    const auto bytes = static_cast<std::size_t>(end - begin);
+#ifdef _WIN32
+    const bool listed = GuestArena::GuestArenaAliasRanges_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes, ranges.data(), MaxViews, &count, &topology.stamp);
+    const bool watched = true;
+#else
+    const bool listed = GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(static_cast<std::uintptr_t>(begin), bytes, ranges.data(), MaxViews, &count, &topology.stamp);
+    const bool watched = listed || count != 0 || GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(static_cast<std::uintptr_t>(begin), bytes);
+#endif
+    if (!listed || count == 0) {
+        topology.listing = count == MaxViews ? ViewListing::Capped : watched ? ViewListing::Refused : ViewListing::Unwatched;
+        topology.stamp = 0;
+        return topology;
+    }
+    for (std::size_t index = 0; index < count; ++index) topology.views.emplace_back(ranges[2 * index], ranges[2 * index + 1]);
+    std::sort(topology.views.begin(), topology.views.end());
+    std::size_t merged = 0;
+    for (const auto& view : topology.views) {
+        if (merged != 0 && view.first <= topology.views[merged - 1].second) {
+            topology.views[merged - 1].second = std::max(topology.views[merged - 1].second, view.second);
+            continue;
+        }
+        topology.views[merged++] = view;
+    }
+    topology.views.resize(merged);
+    topology.listing = ViewListing::Listed;
+    return topology;
+}
+
+struct GuestTopologies {
+    static constexpr std::size_t MaxEntries = 4096;
+    AgcDriver::Mutex mutex;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::pair<std::uint64_t, GuestTopology>> entries;
+};
+
+GuestTopologies& Topologies() {
+    static GuestTopologies topologies;
+    return topologies;
+}
+
+GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end) {
+    const auto serial = GuestAliasSerial();
+    auto& topologies = Topologies();
+    if (serial != 0) {
+        std::lock_guard lock(topologies.mutex);
+        const auto found = topologies.entries.find({begin, end});
+        if (found != topologies.entries.end() && found->second.first == serial) {
+            return found->second.second;
+        }
+    }
+    auto topology = listGuestViews(begin, end);
+    topology.serial = serial;
+    if (serial == 0) return topology;
+    std::lock_guard lock(topologies.mutex);
+    if (topologies.entries.size() >= GuestTopologies::MaxEntries) topologies.entries.clear();
+    topologies.entries.insert_or_assign(std::pair{begin, end}, std::pair{serial, topology});
+    return topology;
+}
+
+
+void noteReadOverViews(Recorder& recorder, const GuestTopology& topology, std::uint64_t begin, std::uint64_t end) {
+    const bool unknown = topology.listing == ViewListing::Capped || topology.listing == ViewListing::Refused;
+    if (unknown || topology.serial != 0) recorder.NoteGpuCopyAliases(unknown ? 0u : topology.serial);
+    recorder.NotePendingRead(begin, static_cast<std::size_t>(end - begin), Recorder::ReadKind::GpuCopy);
+    for (const auto& [from, to] : topology.views) {
+        if (from != begin || to != end) recorder.NotePendingRead(from, static_cast<std::size_t>(to - from), Recorder::ReadKind::GpuCopy);
+    }
+}
+
+void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* reason) {
+    const auto topology = guestTopology(begin, end);
+    if (topology.listing != ViewListing::Listed) {
+        StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, reason);
+        if (topology.listing == ViewListing::Unwatched) return;
+        constexpr auto entireSpace = std::numeric_limits<std::size_t>::max();
+        auto pending = LiveShadowedRanges(0u, entireSpace, PublishScope::Whole);
+        for (auto& range : pending) range.second -= range.first;
+        StorageTexture::AppendPendingRanges(0u, entireSpace, pending);
+        std::ranges::sort(pending);
+        pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+        for (const auto& [address, bytes] : pending) {
+            if (begin <= address && address + bytes <= end) continue;
+            const auto candidates = guestTopology(address, address + bytes);
+            if (candidates.listing == ViewListing::Unwatched) continue;
+            if (candidates.listing == ViewListing::Listed && std::ranges::none_of(candidates.views, [&](const auto& view) { return view.first < end && begin < view.second; })) continue;
+            StorageTexture::FlushPending(address, static_cast<std::size_t>(bytes), nullptr, reason);
+        }
+        return;
+    }
+    for (const auto& [from, to] : topology.views) StorageTexture::FlushPending(from, static_cast<std::size_t>(to - from), nullptr, reason);
+}
+
+bool otherViewsUnchanged(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end, std::uint64_t generation) {
+    for (const auto& [from, to] : topology.views) {
+        if (from == begin && to == end) continue;
+        const auto bytes = static_cast<std::size_t>(to - from);
+        static_cast<void>(GuestMemory::CollectWrites(from, bytes));
+        if (!GuestMemory::UnchangedSince(from, bytes, generation)) return false;
+    }
+    return true;
+}
+
+std::uint64_t newestViewNote(const Recorder& recorder, const GuestViews& views) {
+    std::uint64_t newest = 0;
+    for (const auto& [from, to] : views) newest = std::max(newest, recorder.NewestWriteNote(from, static_cast<std::size_t>(to - from)));
+    return newest;
+}
+
+bool writesOtherView(const GuestViews& views, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written) {
+    for (const auto& [from, to] : views) {
+        for (const auto& [low, high] : {std::pair{from, std::min(to, begin)}, std::pair{std::max(from, end), to}}) {
+            if (low >= high) continue;
+            if (std::any_of(written.begin(), written.end(), [&](const auto& range) { return range.first < high && low < range.second; })) return true;
+        }
+    }
+    return false;
+}
+
 bool carriedShadowsEnabled() {
     static const bool enabled = std::getenv("APS5_NO_CARRIED_SHADOWS") == nullptr;
     return enabled;
 }
 
-std::atomic<std::uint64_t> carriedShadowCopies{0};
 
 struct CarriedShadow {
     std::shared_ptr<Buffer> buffer;
@@ -7817,6 +8055,8 @@ struct CarriedShadow {
     std::uint64_t importSerial = 0;
     std::uint64_t note = 0;
     std::uint64_t generation = 0;
+    std::uint64_t aliasGeneration = 0;
+    GuestTopology topology;
 };
 
 struct CarriedShadows {
@@ -7845,25 +8085,45 @@ void clearCarriedShadows(VkDevice device) {
     }
 }
 
-std::shared_ptr<Buffer> takeCarriedShadow(const Context& context, const Recorder& recorder, std::uint64_t begin, std::uint64_t end) {
-    if (!carriedShadowsEnabled()) return nullptr;
+CarriedShadow takeCarriedShadow(const Context& context, const Recorder& recorder, std::uint64_t begin, std::uint64_t end) {
+    if (!carriedShadowsEnabled()) return {};
     auto& shadows = Carried();
     CarriedShadow shadow;
     {
         std::lock_guard lock(shadows.mutex);
         const auto found = shadows.entries.find({begin, end});
-        if (found == shadows.entries.end()) return nullptr;
+        if (found == shadows.entries.end()) return {};
         shadow = std::move(found->second);
         shadows.bytes -= end - begin;
         shadows.entries.erase(found);
     }
     const auto bytes = static_cast<std::size_t>(end - begin);
-    if (shadow.device != context.device || shadow.recorderId != recorder.Id() || shadow.note == 0 || recorder.NewestWriteNote(begin, bytes) != shadow.note) return nullptr;
-    if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) return nullptr;
+    if (shadow.device != context.device || shadow.recorderId != recorder.Id() || shadow.note == 0) return {};
+    const auto topology = guestTopology(begin, end);
+    if (topology.listing != ViewListing::Listed) {
+        return {};
+    }
+    if (topology != shadow.topology) {
+        return {};
+    }
+    if (newestViewNote(recorder, topology.views) != shadow.note) {
+        return {};
+    }
+    if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) {
+        return {};
+    }
+    const auto acceptedGeneration = GuestMemory::TrackerGeneration();
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
-    if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) return nullptr;
-    return shadow.buffer;
+    if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) {
+        return {};
+    }
+    if (!otherViewsUnchanged(topology, begin, end, shadow.aliasGeneration)) {
+        return {};
+    }
+    shadow.aliasGeneration = acceptedGeneration;
+    return shadow;
 }
+
 
 struct StagedCopyBack {
     const std::shared_ptr<Buffer>& buffer;
@@ -7926,6 +8186,8 @@ struct PassShadow {
     std::uint64_t importSerial = 0;
     std::uint64_t note = 0;
     std::uint64_t generation = 0;
+    std::uint64_t aliasGeneration = 0;
+    GuestTopology topology;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     std::weak_ptr<void> owedToken;
 };
@@ -8018,10 +8280,14 @@ std::shared_ptr<PassShadow> currentPassShadow(const Context& context, const Reco
     if (shadow->device != context.device || shadow->recorderId != recorder.Id() || shadow->buffer == nullptr || shadow->snapshot == nullptr || shadow->buffer->Handle() != buffer.Handle()) return nullptr;
     if (shadow->copySource != copySource || shadow->copySourceBase != copySourceBase) return nullptr;
     if (!shadow->owed.empty() && shadow->owedToken.expired()) return nullptr;
-    if (shadow->note == 0 || recorder.NewestWriteNote(begin, bytes) != shadow->note) return nullptr;
+    if (shadow->note == 0) return nullptr;
+    const auto topology = guestTopology(begin, end);
+    if (topology.listing != ViewListing::Listed || topology != shadow->topology || newestViewNote(recorder, topology.views) != shadow->note) return nullptr;
     if (shadow->importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow->importSerial) return nullptr;
+    const auto acceptedGeneration = GuestMemory::TrackerGeneration();
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
-    if (!GuestMemory::UnchangedSince(begin, bytes, shadow->generation)) return nullptr;
+    if (!GuestMemory::UnchangedSince(begin, bytes, shadow->generation) || !otherViewsUnchanged(topology, begin, end, shadow->aliasGeneration)) return nullptr;
+    shadow->aliasGeneration = acceptedGeneration;
     return shadow;
 }
 
@@ -8130,12 +8396,13 @@ bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* co
     }
     for (std::size_t index = 0; index < copies.size(); ++index) {
         auto* region = copies[index];
+        region->carriedAliasGeneration = joined[index]->aliasGeneration;
         region->passShadow = std::move(joined[index]);
         region->copiedBack = true;
         region->shadowCopy = nullptr;
         region->snapshot.clear();
         recorder.Keep(region->buffer);
-        recorder.NotePendingRead(region->begin, static_cast<std::size_t>(region->end - region->begin), Recorder::ReadKind::GpuCopy);
+        noteReadOverViews(recorder, guestTopology(region->begin, region->end), region->begin, region->end);
     }
     passShadowsJoined.fetch_add(copies.size(), std::memory_order_relaxed);
     return true;
@@ -8177,33 +8444,56 @@ void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
     }
 }
 
-void GuestBufferMemory::NotePassShadows(const Recorder& recorder) {
+void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) {
     if (!passStaging) return;
     for (auto& region : regions) {
         const auto shadow = std::static_pointer_cast<PassShadow>(std::exchange(region.passShadow, nullptr));
         if (shadow == nullptr) continue;
         const auto bytes = static_cast<std::size_t>(region.end - region.begin);
         shadow->importSerial = HostImportSerial(context, region.begin, bytes, false);
-        shadow->note = recorder.NewestWriteNote(region.begin, bytes);
-        shadow->generation = shadow->generation == 0 ? GuestMemory::CollectWrites(region.begin, bytes) : GuestMemory::TrackerGeneration();
+        shadow->topology = guestTopology(region.begin, region.end);
+        const bool published = shadow->topology.listing == ViewListing::Listed && !writesOtherView(shadow->topology.views, region.begin, region.end, writes) && !writesOtherView(shadow->topology.views, region.begin, region.end, reach);
+        shadow->note = published ? newestViewNote(recorder, shadow->topology.views) : 0;
+        if (shadow->generation == 0) {
+            shadow->generation = GuestMemory::CollectWrites(region.begin, bytes);
+            shadow->aliasGeneration = region.carriedAliasGeneration.value_or(shadow->generation);
+        } else {
+            shadow->generation = GuestMemory::TrackerGeneration();
+        }
     }
 }
 
-void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
+void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) const {
     if (!carriedShadowsEnabled()) return;
     auto& shadows = Carried();
+    const auto forget = [&](const Region& region) {
+        std::lock_guard lock(shadows.mutex);
+        if (shadows.entries.erase({region.begin, region.end}) != 0) shadows.bytes -= region.end - region.begin;
+    };
     std::uint64_t generation = 0;
     for (const auto& region : regions) {
         if (!region.gpuCopy || !region.deviceLocal || !region.copiedBack || region.buffer == nullptr || region.sparse || region.mirror != nullptr || region.bufferEnd != 0) continue;
         const auto bytes = region.end - region.begin;
         const auto serial = HostImportSerial(context, region.begin, static_cast<std::size_t>(bytes), false);
-        if (serial == 0) continue;
+        if (serial == 0) {
+            forget(region);
+            continue;
+        }
         if (generation == 0) generation = GuestMemory::TrackerGeneration();
-        const auto note = recorder.NewestWriteNote(region.begin, static_cast<std::size_t>(bytes));
+        auto topology = guestTopology(region.begin, region.end);
+        if (topology.listing != ViewListing::Listed) {
+            forget(region);
+            continue;
+        }
+        if (writesOtherView(topology.views, region.begin, region.end, writes) || writesOtherView(topology.views, region.begin, region.end, reach)) {
+            forget(region);
+            continue;
+        }
+        const auto note = newestViewNote(recorder, topology.views);
         std::lock_guard lock(shadows.mutex);
         auto [entry, inserted] = shadows.entries.try_emplace({region.begin, region.end});
         if (inserted) shadows.bytes += bytes;
-        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation};
+        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, region.carriedAliasGeneration.value_or(generation), std::move(topology)};
         if (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes) {
             shadows.entries.clear();
             shadows.bytes = 0;
@@ -8217,10 +8507,20 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     Require(!capture || CaptureTrace::Enabled(), "GPU copy capture requires APS5_CAPTURE_TRACE");
     auto* recorder = Recorder::Active();
     Require(recorder != nullptr, "GPU buffer copies need an active recorder");
-    // A queued DCC key store or label store over a copied range lands before the copy reads it.
     for (const auto* region : copies) {
-        recorder->FlushKeyStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
-        recorder->FlushStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
+        const auto topology = guestTopology(region->begin, region->end);
+        if (topology.listing == ViewListing::Listed) {
+            for (const auto& [from, to] : topology.views) {
+                recorder->FlushKeyStoresOverlapping(from, static_cast<std::size_t>(to - from));
+                recorder->FlushStoresOverlapping(from, static_cast<std::size_t>(to - from));
+            }
+        } else if (topology.listing == ViewListing::Unwatched) {
+            recorder->FlushKeyStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
+            recorder->FlushStoresOverlapping(region->begin, static_cast<std::size_t>(region->end - region->begin));
+        } else {
+            if (recorder->HasQueuedKeyStores()) recorder->FlushKeyStores();
+            if (recorder->HasQueuedStores()) recorder->FlushStores();
+        }
     }
     if (!capture && joinPassShadows(*recorder, copies)) return;
     VkAccessFlags covered = 0;
@@ -8260,8 +8560,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         std::vector<std::byte> expected;
         const auto address = region->begin;
         const auto batch = static_cast<unsigned long long>(recorder->Submissions() + 1);
-        const bool pendingWriter = recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
         const bool writable = WritesOverlap(address, static_cast<std::size_t>(bytes));
+        const bool pendingHere = recorder->PendingWriteOverlaps(address, static_cast<std::size_t>(bytes));
+        const auto readViews = writable || pendingHere ? GuestTopology{} : guestTopology(address, address + bytes);
+        const bool pendingWriter = pendingHere || (!writable && (readViews.listing == ViewListing::Listed ? std::any_of(readViews.views.begin(), readViews.views.end(), [&](const auto& view) { return recorder->PendingWriteOverlaps(view.first, static_cast<std::size_t>(view.second - view.first)); }) : readViews.listing != ViewListing::Unwatched));
         std::shared_ptr<Buffer> inputSnapshot;
         auto copySource = region->copySource;
         auto copyOffset = region->begin - region->copySourceBase;
@@ -8281,13 +8583,14 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             }
         }
         recorder->Keep(region->buffer);
-        std::shared_ptr<Buffer> carried;
+        CarriedShadow carried;
         if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
-        if (carried != nullptr) {
+        region->carriedAliasGeneration = carried.buffer != nullptr ? std::optional{carried.aliasGeneration} : std::nullopt;
+        if (carried.buffer != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
-            if (carried->Handle() != region->buffer->Handle()) {
-                CopyBuffer(context, commands, carried->Handle(), 0, region->buffer->Handle(), 0, bytes);
-                recorder->Keep(carried);
+            if (carried.buffer->Handle() != region->buffer->Handle()) {
+                CopyBuffer(context, commands, carried.buffer->Handle(), 0, region->buffer->Handle(), 0, bytes);
+                recorder->Keep(carried.buffer);
             }
         } else {
             CopyBuffer(context, commands, copySource, copyOffset, region->buffer->Handle(), 0, bytes);
@@ -8309,7 +8612,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
                 CaptureTrace::Log("copy-input-result batch=%llu address=%llx bytes=%zu changed=%zu", batch, static_cast<unsigned long long>(address), expected.size(), changed);
             });
         }
-        if (inputSnapshot == nullptr) recorder->NotePendingRead(region->begin, static_cast<std::size_t>(bytes), Recorder::ReadKind::GpuCopy);
+        if (inputSnapshot == nullptr) noteReadOverViews(*recorder, writable || pendingHere ? guestTopology(region->begin, region->end) : readViews, region->begin, region->end);
         region->snapshot.clear();
         if (region->deviceLocal) traceStaged(region->begin, region->end, region->atomic);
         if (profile) {
@@ -8749,8 +9052,20 @@ bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t b
 
 void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const {
     if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), Recorder::RunAccessWritten});
-    for (const auto& region : regions) out.push_back({region.begin, region.end, 0});
-    for (const auto& [begin, end] : writes) out.push_back({begin, end, Recorder::RunAccessWritten});
+    const auto add = [&](std::uint64_t begin, std::uint64_t end, std::uint64_t flags) {
+        out.push_back({begin, end, flags});
+        const auto topology = guestTopology(begin, end);
+        if (topology.listing == ViewListing::Unwatched) return;
+        if (topology.listing != ViewListing::Listed) {
+            out.push_back({0, std::numeric_limits<std::uint64_t>::max(), flags});
+            return;
+        }
+        for (const auto& [from, to] : topology.views) {
+            if (from != begin || to != end) out.push_back({from, to, flags});
+        }
+    };
+    for (const auto& region : regions) add(region.begin, region.end, 0);
+    for (const auto& [begin, end] : writes) add(begin, end, Recorder::RunAccessWritten);
 }
 
 void GuestBufferMemory::MarkStagedWrites() const {
@@ -9392,6 +9707,10 @@ void GuestBufferMemory::RecordStagingCopies(Recorder& recorder) {
     }
     if (copies.empty()) return;
     Require(Recorder::Active() == &recorder, "staging copies recorded into a recorder that is not the device's");
+    for (const auto* region : copies) {
+        recorder.OpenBatch();
+        flushStorageOverViews(region->begin, region->end, "cached copied buffer region");
+    }
     if (profile) Copies().stagedReused.fetch_add(copies.size(), std::memory_order_relaxed);
     recordGpuCopies(copies, false);
 }
