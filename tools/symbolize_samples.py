@@ -329,18 +329,27 @@ def is_hex(value):
     return re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", value) is not None
 
 
+MODULE_HEADER_PREFIX = re.compile(r"^[ \t]*#[ \t]+module(?=[ \t]|$)")
+MODULE_HEADER = re.compile(r"(.*\S)[ \t]+(\S+)[ \t]+(\S+)[ \t]*", re.ASCII)
+SAMPLE_ADDRESS = re.compile(r"(.*\S)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*", re.ASCII)
+
+
 def read_headers(lines, path=None):
     headers = {}
     for number, line in enumerate(lines, 1):
-        parts = line.split(None, 2)
-        if len(parts) < 2 or parts[:2] != ["#", "module"]:
+        prefix = MODULE_HEADER_PREFIX.match(line)
+        if prefix is None:
             continue
-        fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
-        if len(fields) != 3 or not (is_hex(fields[1]) and is_hex(fields[2])):
+        if line.startswith("# module ") and "\t" not in line:
+            record = line[len("# module "):]
+        else:
+            record = line[prefix.end():].lstrip(" \t")
+        fields = MODULE_HEADER.fullmatch(record)
+        if fields is None or not (is_hex(fields[2]) and is_hex(fields[3])):
             location = f"{path}:{number}" if path is not None else f"line {number}"
             raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
-        name = fields[0].lower()
-        identity = (int(fields[1], 16), int(fields[2], 16))
+        name = fields[1].lower()
+        identity = (int(fields[2], 16), int(fields[3], 16))
         headers[name] = False if name in headers else identity
     return headers
 
@@ -386,7 +395,13 @@ def load(path, thread=None):
             if thread is None or current == thread:
                 samples.total["threads"] += int(parts[3])
             continue
-        fields = line.strip().rsplit(None, 3)
+        record = line
+        if "\t" in line or (current is not None and not line.startswith("  ")):
+            record = line.lstrip(" \t")
+        elif current is not None:
+            record = line[2:]
+        address = SAMPLE_ADDRESS.fullmatch(record)
+        fields = address.groups() if address is not None else ()
         if len(fields) == 4 and ((fields[2].isdigit() and fields[3].isdigit()) or re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is not None):
             if re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is None:
                 raise ValueError(f"{path}:{number}: expected a hexadecimal offset after the module name")

@@ -1080,6 +1080,37 @@ class SymbolizeSamplesTests(unittest.TestCase):
                     self.assertEqual(self_counts, {f"{name}!short": 2})
                     self.assertEqual(inclusive, self_counts)
 
+    def test_leading_whitespace_does_not_merge_module_identities(self):
+        ordinary = "module.prx"
+        build_pe(self.libs / ordinary)
+        capture = self.root / "capture.txt"
+        for prefix in ("\u2028", " "):
+            prefixed = prefix + ordinary
+            build_pe(self.libs / prefixed, timestamp=TIMESTAMP + 1)
+            headers = (
+                f"# module {ordinary} {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\r\n"
+                f"# module {prefixed} {SIZE_OF_IMAGE:#x} {TIMESTAMP + 1:#x}\r\n"
+            )
+            address_rows = (f"{ordinary} 0x1011 2 2\r\n", f"{prefixed} 0x1011 3 3\r\n")
+            formats = {
+                "worker": "".join(address_rows),
+                "thread": "thread 7 samples 5\r\n" + "".join("  " + row for row in address_rows),
+                "collapsed": f"{ordinary}+0x1011 2\r\n{prefixed}+0x1011 3\r\n",
+            }
+            for kind, rows in formats.items():
+                with self.subTest(prefix=prefix, kind=kind):
+                    capture.write_bytes((headers + rows).encode("utf-8"))
+                    samples = symbolize_samples.load(capture)
+                    self.assertEqual(samples.headers, {
+                        ordinary: (SIZE_OF_IMAGE, TIMESTAMP),
+                        prefixed: (SIZE_OF_IMAGE, TIMESTAMP + 1),
+                    })
+                    symbolizer = symbolize_samples.Symbolizer([self.libs], samples.headers, False)
+                    total, self_counts, inclusive = symbolize_samples.sample_counts(symbolizer, samples)
+                    self.assertEqual(total, 5)
+                    self.assertEqual(self_counts, {f"{ordinary}!short": 2, f"{prefixed}!short": 3})
+                    self.assertEqual(inclusive, self_counts)
+
     def test_unusable_inputs_are_usage_errors(self):
         good = self.root / "good.collapsed.txt"
         good.write_text("libSceAgcDriver.prx+0x1011 1\n", encoding="utf-8")
