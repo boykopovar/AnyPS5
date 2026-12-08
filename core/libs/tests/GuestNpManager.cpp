@@ -5,6 +5,7 @@
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -18,9 +19,15 @@
 
 namespace {
 
+constexpr int MemoryAlreadyInitialized = static_cast<int>(0x80550001u);
+constexpr int IpcMemoryAlreadyInitialized = static_cast<int>(0x80559D00u);
+constexpr int IpcMemoryNotInitialized = static_cast<int>(0x80559D01u);
+constexpr int IpcMemoryInvalidArgument = static_cast<int>(0x80559D04u);
+constexpr int MemoryNotInitialized = static_cast<int>(0x80550002u);
 constexpr int InvalidArgument = static_cast<int>(0x80550003u);
 constexpr int SignedOut = static_cast<int>(0x80550006u);
 constexpr int InvalidSize = static_cast<int>(0x80550011u);
+constexpr int RequestMax = static_cast<int>(0x80550013u);
 constexpr int UserNotFound = static_cast<int>(0x80550007u);
 constexpr int AlreadyRegistered = static_cast<int>(0x80550008u);
 constexpr int NotRegistered = static_cast<int>(0x80550009u);
@@ -73,9 +80,14 @@ void APS5_VABI AbortingGamePresenceCallback(const void*, const void*, void*) {
     std::abort();
 }
 
-void APS5_VABI AbortingReachabilityCallback(int, std::uint32_t, void*) {
-    std::fprintf(stderr, "NpManager: the reachability callback was called\n");
-    std::abort();
+int reachabilityCalls = 0;
+int reachabilityUserId = 0;
+std::uint32_t reachabilityState = 99;
+
+void APS5_VABI CountingReachabilityCallback(int userId, std::uint32_t state, void*) {
+    ++reachabilityCalls;
+    reachabilityUserId = userId;
+    reachabilityState = state;
 }
 
 struct SelfUnregister {
@@ -123,13 +135,14 @@ void CheckStateCallbacksA() {
     Require(ids[0] >= 1 && ids[0] <= 8, "state callback id outside 1..8");
     Require(sceNpRegisterStateCallbackA(reinterpret_cast<NpStateCallbackA>(callbacks[0]), &userdata[1]) == AlreadyRegistered, "duplicate state callback");
     Require(stateCallsA[0].calls == 0, "registering calls the state callback");
-    Require(sceNpRegisterNpReachabilityStateCallback(reinterpret_cast<void*>(&AbortingReachabilityCallback), nullptr) == 0,
+    Require(sceNpRegisterNpReachabilityStateCallback(reinterpret_cast<void*>(&CountingReachabilityCallback), nullptr) == 0,
         "registering the reachability callback");
     sceNpRegisterGamePresenceCallback(nullptr, nullptr);
     sceNpRegisterGamePresenceCallback(reinterpret_cast<void*>(&AbortingGamePresenceCallback), &userdata[0]);
 
     Require(sceNpCheckCallback() == 0, "sceNpCheckCallback failed");
     Require(SignedOutOnce(stateCallsA[0], &userdata[0]), "sceNpCheckCallback must deliver SIGNED_OUT once");
+    Require(reachabilityCalls == 1 && reachabilityUserId == InitialUserId && reachabilityState == 0, "sceNpCheckCallback must deliver UNAVAILABLE reachability once");
     Require(sceNpUnregisterNpReachabilityStateCallback() == 0, "unregistering the reachability callback");
     Require(sceNpCheckCallback() == 0, "second sceNpCheckCallback failed");
     Require(stateCallsA[0].calls == 1, "the second sceNpCheckCallback delivered the state again");
@@ -277,6 +290,32 @@ void CheckToolkitStateCallback() {
     Require(sceNpUnregisterStateCallbackForToolkit() == NotRegistered, "the toolkit callback did not unregister itself");
 }
 
+NpCreateAsyncRequestParameter AsyncRequestParameter(std::uint64_t size = 0x18) {
+    NpCreateAsyncRequestParameter param{};
+    std::memcpy(&param, &size, sizeof(size));
+    return param;
+}
+
+void CheckRequestIds() {
+    Require(sceNpCreateAsyncRequest(nullptr) == InvalidArgument, "sceNpCreateAsyncRequest must refuse a null parameter");
+    const NpCreateAsyncRequestParameter wrongSize = AsyncRequestParameter(0x40);
+    Require(sceNpCreateAsyncRequest(&wrongSize) == InvalidSize, "sceNpCreateAsyncRequest must refuse a size other than 0x18");
+    int ids[33]{};
+    int count = 0;
+    for (; count < 33; ++count) {
+        ids[count] = sceNpCreateRequest();
+        if (ids[count] < 0) break;
+        Require(ids[count] >= 0x20000001 && ids[count] <= 0x20000020, "request ids must start at 0x20000001");
+    }
+    Require(count == 32 && ids[32] == RequestMax, "a 33rd live request must be refused");
+    Require(ids[0] == 0x20000001 && ids[31] == 0x20000020, "request ids must be handed out in order");
+    Require(sceNpDeleteRequest(ids[5]) == 0, "delete one request");
+    Require(sceNpCreateRequest() == ids[5], "the lowest free request id must be reused");
+    for (int index = 0; index < 32; ++index) Require(sceNpDeleteRequest(ids[index]) == 0, "delete every request");
+    Require(sceNpCreateRequest() == 0x20000001, "ids must start over once every request is deleted");
+    Require(sceNpDeleteRequest(0x20000001) == 0, "delete the last request");
+}
+
 void CheckRequestTimeouts() {
     Require(sceNpSetTimeout(0x7fffffff, 2, 0, 0, 0, 0) == RequestNotFound, "never created request");
     Require(sceNpSetTimeout(0x7fffffff, 0, 0, 0, 0, 0) == InvalidArgument, "arguments checked before the request");
@@ -295,7 +334,7 @@ void CheckRequestTimeouts() {
     Require(sceNpSetTimeout(requestId, 0, 0, 0, 0, 1) == InvalidArgument, "receive timeout below 10 s");
     Require(sceNpDeleteRequest(requestId) == 0, "sceNpDeleteRequest failed");
     Require(sceNpSetTimeout(requestId, 2, 0, 0, 0, 0) == RequestNotFound, "deleted request");
-    NpCreateAsyncRequestParameter param{};
+    const NpCreateAsyncRequestParameter param = AsyncRequestParameter();
     const int asyncId = sceNpCreateAsyncRequest(&param);
     Require(asyncId > 0, "sceNpCreateAsyncRequest must return a positive request id");
     Require(sceNpSetTimeout(asyncId, 2, 0, 0, 0, 0) == 0, "async request");
@@ -304,14 +343,20 @@ void CheckRequestTimeouts() {
 }
 
 void CheckAsyncRequestLifecycle() {
-    NpCreateAsyncRequestParameter param{};
+    const NpCreateAsyncRequestParameter param = AsyncRequestParameter();
     const int unusedAsyncResult = sceNpCreateAsyncRequest(&param);
     Require(unusedAsyncResult > 0, "sceNpCreateAsyncRequest must return a positive request id");
     const int deletedId = sceNpCreateAsyncRequest(&param);
     Require(sceNpDeleteRequest(deletedId) == 0, "initial delete");
 
     constexpr int resultSentinel = 0x5a5a5a5a;
-    const int unknownIds[] = {0, -1, 0x7fffffff, deletedId};
+    for (const int id : {0, -1}) {
+        int result = resultSentinel;
+        Require(sceNpPollAsync(id, &result) == InvalidArgument && result == resultSentinel, "poll must refuse a request id of 0 or less");
+        Require(sceNpAbortRequest(id) == InvalidArgument, "abort must refuse a request id of 0 or less");
+        Require(sceNpDeleteRequest(id) == InvalidArgument, "delete must refuse a request id of 0 or less");
+    }
+    const int unknownIds[] = {0x20000000, 0x7fffffff, deletedId};
     for (const int id : unknownIds) {
         int result = resultSentinel;
         Require(sceNpPollAsync(id, &result) == RequestNotFound, "poll must reject an absent or deleted id");
@@ -333,7 +378,7 @@ void CheckAsyncRequestLifecycle() {
 }
 
 void CheckWaitAsync() {
-    NpCreateAsyncRequestParameter param{};
+    const NpCreateAsyncRequestParameter param = AsyncRequestParameter();
     const int liveId = sceNpCreateAsyncRequest(&param);
     Require(liveId > 0, "sceNpCreateAsyncRequest must return a positive request id");
     const int deletedId = sceNpCreateAsyncRequest(&param);
@@ -341,7 +386,12 @@ void CheckWaitAsync() {
     Require(sceNpDeleteRequest(deletedId) == 0, "initial delete");
 
     constexpr int resultSentinel = 0x5a5a5a5a;
-    for (const int id : {0, -1, 0x7fffffff, deletedId}) {
+    for (const int id : {0, -1}) {
+        int result = resultSentinel;
+        Require(sceNpWaitAsync(id, &result) == InvalidArgument && result == resultSentinel, "wait must refuse a request id of 0 or less");
+        Require(sceNpWaitAsync(id, nullptr) == InvalidArgument, "wait must refuse a null result");
+    }
+    for (const int id : {0x20000000, 0x7fffffff, deletedId}) {
         int result = resultSentinel;
         Require(sceNpWaitAsync(id, &result) == RequestNotFound, "wait must reject an absent or deleted id");
         Require(result == resultSentinel, "wait must not touch the result for an absent or deleted id");
@@ -364,6 +414,38 @@ void CheckWaitAsync() {
     int result = resultSentinel;
     Require(sceNpWaitAsync(liveId, &result) == RequestNotFound, "wait after delete");
     Require(result == resultSentinel, "wait must not touch the result after delete");
+
+    const int syncId = sceNpCreateRequest();
+    Require(syncId > 0, "sceNpCreateRequest must return a positive request id");
+    Require(sceNpPollAsync(syncId, nullptr) == InvalidArgument, "poll must reject a null result on a sync request");
+    Require(sceNpWaitAsync(syncId, nullptr) == InvalidArgument, "wait must reject a null result on a sync request");
+    result = resultSentinel;
+    Require(sceNpPollAsync(syncId, &result) == InvalidId, "poll must reject a sync request with InvalidId");
+    Require(result == resultSentinel, "poll must not touch the result for a sync request");
+    Require(sceNpWaitAsync(syncId, &result) == InvalidId, "wait must reject a sync request with InvalidId");
+    Require(result == resultSentinel, "wait must not touch the result for a sync request");
+    Require(sceNpAbortRequest(syncId) == 0, "abort on a live sync request");
+    Require(sceNpPollAsync(syncId, &result) == InvalidId && result == resultSentinel,
+        "poll after abort on a sync request must still return InvalidId without writing result");
+    Require(sceNpWaitAsync(syncId, &result) == InvalidId && result == resultSentinel,
+        "wait after abort on a sync request must still return InvalidId without writing result");
+    Require(sceNpDeleteRequest(syncId) == 0, "delete sync request");
+    Require(sceNpPollAsync(syncId, &result) == RequestNotFound && result == resultSentinel, "poll after sync delete");
+    Require(sceNpWaitAsync(syncId, &result) == RequestNotFound && result == resultSentinel, "wait after sync delete");
+
+    const int reusedAsAsync = sceNpCreateAsyncRequest(&param);
+    Require(reusedAsAsync == syncId, "reused request id must match deleted sync id");
+    Require(sceNpPollAsync(reusedAsAsync, &result) == 0 && result == SignedOut, "poll on reused id as async");
+    result = resultSentinel;
+    Require(sceNpWaitAsync(reusedAsAsync, &result) == 0 && result == SignedOut, "wait on reused id as async");
+    Require(sceNpDeleteRequest(reusedAsAsync) == 0, "delete reused async request");
+
+    const int reusedAsSync = sceNpCreateRequest();
+    Require(reusedAsSync == syncId, "reused request id must match deleted async id");
+    result = resultSentinel;
+    Require(sceNpPollAsync(reusedAsSync, &result) == InvalidId && result == resultSentinel, "poll on reused id as sync");
+    Require(sceNpWaitAsync(reusedAsSync, &result) == InvalidId && result == resultSentinel, "wait on reused id as sync");
+    Require(sceNpDeleteRequest(reusedAsSync) == 0, "delete reused sync request");
 }
 
 void CheckIdMapperRequests() {
@@ -580,6 +662,8 @@ void CheckManagerIntProfileGetters() {
     Require(sceNpManagerIntGetNpEnv(npEnv.bytes) == SignedOut, "sceNpManagerIntGetNpEnv must report NP as signed out");
     for (std::size_t i = 0; i < 0x18; ++i) Require(npEnv.bytes[i] == 0, "sceNpManagerIntGetNpEnv must zero the environment block");
     for (std::size_t i = 0x18; i < sizeof(npEnv.bytes); ++i) Require(npEnv.bytes[i] == 0x5a, "sceNpManagerIntGetNpEnv must leave the tail untouched");
+    errno = 71;
+    Require(sceNpManagerIntGetNpEnv(reinterpret_cast<void*>(0x10)) == InvalidArgument && errno == 71, "sceNpManagerIntGetNpEnv unwritable output");
     Require(sceNpManagerIntGetVshClientId(nullptr) == InvalidArgument, "sceNpManagerIntGetVshClientId must refuse a null output");
     Require(sceNpManagerIntGetVshClientId(out.bytes) == SignedOut && out.Untouched(), "sceNpManagerIntGetVshClientId must report NP as signed out and write nothing");
     std::uint64_t offlineAccountId = 0x5a5a5a5a5a5a5a5a;
@@ -764,7 +848,7 @@ void CheckUserIdQueries() {
         Require(sceNpGetAccountDateOfBirthA(userId, output) == SignedOut, "sceNpGetAccountDateOfBirthA must report the user as signed out");
         Require(sceNpSetGamePresenceOnlineA(request, userId, 0) == SignedOut, "sceNpSetGamePresenceOnlineA must report NP as signed out");
     }
-    NpCreateAsyncRequestParameter asyncParam{};
+    const NpCreateAsyncRequestParameter asyncParam = AsyncRequestParameter();
     const int asyncRequest = sceNpCreateAsyncRequest(&asyncParam);
     Require(asyncRequest > 0, "sceNpCreateAsyncRequest must return a positive request id");
     Require(sceNpSetGamePresenceOnlineA(asyncRequest, InitialUserId, 0) == SignedOut, "sceNpSetGamePresenceOnlineA must report NP as signed out");
@@ -778,6 +862,12 @@ void CheckUserIdQueries() {
     Require(sceNpCheckNpAvailabilityA(0, InitialUserId) == InvalidArgument, "sceNpCheckNpAvailabilityA must reject request id 0");
     Require(sceNpCheckNpAvailabilityA(NeverCreated, InitialUserId) == RequestNotFound, "sceNpCheckNpAvailabilityA must reject a request that was never created");
     Require(sceNpCheckNpAvailabilityA(NeverCreated, InvalidUserId) == InvalidArgument, "sceNpCheckNpAvailabilityA must check the user before the request");
+    NpOnlineId availabilityId{};
+    std::uint8_t available = 0xff;
+    Require(sceNpCheckNpAvailability(1, &availabilityId, &available) == UserNotFound && available == 0, "sceNpCheckNpAvailability must report the online id as unavailable");
+    Require(sceNpCheckNpAvailability(1, &availabilityId, nullptr) == UserNotFound, "sceNpCheckNpAvailability must allow a null availability output");
+    errno = 71;
+    Require(sceNpCheckNpAvailability(1, &availabilityId, reinterpret_cast<std::uint8_t*>(0x10)) == InvalidArgument && errno == 71, "sceNpCheckNpAvailability must refuse an unwritable availability output and keep errno");
     Require(sceNpGetAccountLanguageA(request, InitialUserId, nullptr) == InvalidArgument, "sceNpGetAccountLanguageA must reject a null output");
     Require(sceNpGetAccountLanguageA(request, InvalidUserId, output) == InvalidArgument, "sceNpGetAccountLanguageA must reject the invalid user id");
     Require(sceNpGetAccountLanguageA(0, InitialUserId, output) == InvalidArgument, "sceNpGetAccountLanguageA must reject request id 0");
@@ -901,6 +991,8 @@ void CheckValueClasses() {
     constexpr int AccountIdMissing = static_cast<int>(0x80559E2Bu);
     constexpr int GuestUser = 0x20000000;
 
+    Require(sceUserServiceInitialize(nullptr) == 0, "the value classes need an initialized user service");
+
     NpOnlineIdObject onlineId;
     _ZN3sce2np10NpOnlineIdC1Ev(&onlineId);
     Require(_ZNK3sce2np10NpOnlineId7IsEmptyEv(&onlineId), "a default online id must be empty");
@@ -915,6 +1007,11 @@ void CheckValueClasses() {
     Require(_ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(&onlineId, reinterpret_cast<const char*>(0x10)) == InvalidArgument
             && std::memcmp(onlineId.data, "0123456789abcdef", 16) == 0,
         "an unreadable online id text must be refused and leave the text untouched");
+    errno = 71;
+    Require(_ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(nullptr, "player") == InvalidArgument && errno == 71,
+        "a null online id object must be refused");
+    Require(_ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(reinterpret_cast<NpOnlineIdObject*>(0x10), "player") == InvalidArgument && errno == 71,
+        "an unwritable online id object must be refused");
 
     NpOnlineIdObject onlineIdCopy;
     _ZN3sce2np10NpOnlineIdC1ERKS1_(&onlineIdCopy, &onlineId);
@@ -972,6 +1069,11 @@ void CheckValueClasses() {
     Require(!_ZN3sce2npneERKNS0_4UserERKi(&userCopy, &guestId), "a user must not differ from its id");
     _ZN3sce2np4User5ClearEv(&userCopy);
     Require(_ZNK3sce2np4User7IsEmptyEv(&userCopy), "a cleared user must be empty");
+    errno = 71;
+    _ZN3sce2np4User5ClearEv(nullptr);
+    Require(errno == 71, "User::Clear must preserve errno for a null object");
+    _ZN3sce2np4User5ClearEv(reinterpret_cast<UserObject*>(0x10));
+    Require(errno == 71, "User::Clear must preserve errno for an unmapped object");
 
     UserObject initialUser;
     _ZN3sce2np4UserC1Ei(&initialUser, USER_SERVICE_INITIAL_USER_ID);
@@ -1010,6 +1112,10 @@ void CheckValueClasses() {
     _ZN3sce2np12NpTitleTokenC1Ev(&titleToken);
     Require(_ZNK3sce2np12NpTitleToken6GetStrEv(&titleToken) == titleToken.data, "GetStr must point at the token storage");
     Require(titleToken.data[0] == '\0' && titleToken.data[0x40f] == '\0', "a default title token must be empty");
+    errno = 71;
+    Require(_ZNK3sce2np12NpTitleToken6GetStrEv(nullptr) == nullptr && errno == 71, "GetStr must return null for a null token");
+    Require(_ZNK3sce2np12NpTitleToken6GetStrEv(reinterpret_cast<const NpTitleTokenObject*>(0x10)) == nullptr && errno == 71,
+        "GetStr must return null for an unmapped token");
     NpTitleTokenObject titleTokenCopy;
     _ZN3sce2np12NpTitleTokenC1ERKS1_(&titleTokenCopy, &titleToken);
     Require(std::memcmp(titleTokenCopy.data, titleToken.data, sizeof(titleToken.data)) == 0, "a title token must copy the full block");
@@ -1112,6 +1218,82 @@ void CheckAsmLifecycle() {
     Require(sceNpAsmClientTerminate(&client) == ClientNotInitialized, "sceNpAsmClientTerminate must reject a second termination");
 }
 
+void CheckAsmCallsBeforeInitialization() {
+    struct Entry {
+        decltype(&sceNpAsmGenerateNpTitleToken) function;
+        const char* name;
+    };
+    constexpr int AsmNotInitialized = static_cast<int>(0x8055A202u);
+    constexpr int ClientNotInitialized = static_cast<int>(0x8055A282u);
+    const Entry asmEntries[] = {
+        {sceNpAsmGenerateNpTitleToken, "sceNpAsmGenerateNpTitleToken"},
+        {sceNpAsmGenerateNpTitleToken2, "sceNpAsmGenerateNpTitleToken2"},
+        {sceNpAsmGetNpCommInfo, "sceNpAsmGetNpCommInfo"},
+        {sceNpAsmGetNpCommInfo2, "sceNpAsmGetNpCommInfo2"},
+        {sceNpAsmGetRelatedGameNpTitleIds, "sceNpAsmGetRelatedGameNpTitleIds"},
+        {sceNpAsmGetServiceBaseUrl, "sceNpAsmGetServiceBaseUrl"},
+        {sceNpAsmGetServiceIdInfo, "sceNpAsmGetServiceIdInfo"},
+    };
+    const Entry clientEntries[] = {
+        {sceNpAsmClientClearNpTitleToken, "sceNpAsmClientClearNpTitleToken"},
+        {sceNpAsmClientClearNpTitleTokenA, "sceNpAsmClientClearNpTitleTokenA"},
+        {sceNpAsmClientCreateRequest2, "sceNpAsmClientCreateRequest2"},
+        {sceNpAsmClientCreateResourceContext, "sceNpAsmClientCreateResourceContext"},
+        {sceNpAsmClientCreateResourceContext2, "sceNpAsmClientCreateResourceContext2"},
+        {sceNpAsmClientDeleteRequest, "sceNpAsmClientDeleteRequest"},
+        {sceNpAsmClientDeleteResourceContext, "sceNpAsmClientDeleteResourceContext"},
+        {sceNpAsmClientDeleteResourceContext2, "sceNpAsmClientDeleteResourceContext2"},
+        {sceNpAsmClientGetCacheControlMaxAge, "sceNpAsmClientGetCacheControlMaxAge"},
+        {sceNpAsmClientGetGameNpTitleInfo, "sceNpAsmClientGetGameNpTitleInfo"},
+        {sceNpAsmClientGetGameNpTitleToken, "sceNpAsmClientGetGameNpTitleToken"},
+        {sceNpAsmClientGetGameTitleBanInfo, "sceNpAsmClientGetGameTitleBanInfo"},
+        {sceNpAsmClientGetNpComInfo2, "sceNpAsmClientGetNpComInfo2"},
+        {sceNpAsmClientGetNpComInfo2A, "sceNpAsmClientGetNpComInfo2A"},
+        {sceNpAsmClientGetNpComInfo3, "sceNpAsmClientGetNpComInfo3"},
+        {sceNpAsmClientGetNpComInfo4, "sceNpAsmClientGetNpComInfo4"},
+        {sceNpAsmClientGetNpTitleId, "sceNpAsmClientGetNpTitleId"},
+        {sceNpAsmClientGetNpTitleToken, "sceNpAsmClientGetNpTitleToken"},
+        {sceNpAsmClientGetNpTitleToken2, "sceNpAsmClientGetNpTitleToken2"},
+        {sceNpAsmClientGetNpTitleTokenA, "sceNpAsmClientGetNpTitleTokenA"},
+        {sceNpAsmClientGetRelatedGameNpTitleIds, "sceNpAsmClientGetRelatedGameNpTitleIds"},
+        {sceNpAsmClientGetRelatedGameNpTitleIdsA, "sceNpAsmClientGetRelatedGameNpTitleIdsA"},
+        {sceNpAsmClientGetRelatedGameNpTitleIdsResult, "sceNpAsmClientGetRelatedGameNpTitleIdsResult"},
+        {sceNpAsmClientGetServiceBaseUrl, "sceNpAsmClientGetServiceBaseUrl"},
+        {sceNpAsmClientGetServiceBaseUrlA, "sceNpAsmClientGetServiceBaseUrlA"},
+        {sceNpAsmClientGetServiceBaseUrlWithNpTitleId, "sceNpAsmClientGetServiceBaseUrlWithNpTitleId"},
+        {sceNpAsmClientGetServiceBaseUrlWithNpTitleIdA, "sceNpAsmClientGetServiceBaseUrlWithNpTitleIdA"},
+        {sceNpAsmClientGetServiceIdInfo, "sceNpAsmClientGetServiceIdInfo"},
+        {sceNpAsmClientGetServiceIdInfoA, "sceNpAsmClientGetServiceIdInfoA"},
+    };
+    const auto requireAnswer = [](const Entry& entry, int expected) {
+        Require(entry.function() == expected, entry.name);
+    };
+    const auto requireThrow = [](const Entry& entry) {
+        try {
+            entry.function();
+            Require(false, entry.name);
+        } catch (const std::runtime_error& error) {
+            Require(std::string(error.what()) == std::string(entry.name) + " not implemented", entry.name);
+        }
+    };
+    for (const Entry& entry : asmEntries) requireAnswer(entry, AsmNotInitialized);
+    for (const Entry& entry : clientEntries) requireAnswer(entry, ClientNotInitialized);
+
+    Require(sceNpAsmInitialize() == 0, "sceNpAsmInitialize failed");
+    for (const Entry& entry : asmEntries) requireThrow(entry);
+    for (const Entry& entry : clientEntries) requireAnswer(entry, ClientNotInitialized);
+    Require(sceNpAsmTerminate() == 0, "sceNpAsmTerminate failed");
+    for (const Entry& entry : asmEntries) requireAnswer(entry, AsmNotInitialized);
+
+    int client = 0;
+    const char param[4] = {};
+    Require(sceNpAsmClientInitialize(&client, param) == 0, "sceNpAsmClientInitialize failed");
+    for (const Entry& entry : clientEntries) requireThrow(entry);
+    for (const Entry& entry : asmEntries) requireAnswer(entry, AsmNotInitialized);
+    Require(sceNpAsmClientTerminate(&client) == 0, "sceNpAsmClientTerminate failed");
+    for (const Entry& entry : clientEntries) requireAnswer(entry, ClientNotInitialized);
+}
+
 void CheckEmptyDestructors() {
     unsigned char object[0x40];
     unsigned char untouched[sizeof(object)];
@@ -1160,15 +1342,113 @@ void CheckUnknownFieldComparisons() {
     }
 }
 
+void CheckSilentStubs() {
+    const auto* const unreadableTitleId = reinterpret_cast<const NpTitleId*>(std::uintptr_t{0x10});
+    const auto* const unreadableTitleSecret = reinterpret_cast<const NpTitleSecret*>(std::uintptr_t{0x20});
+    const auto* const unreadablePremiumParam = reinterpret_cast<const void*>(std::uintptr_t{0x30});
+    Require(sceNpSetNpTitleId(nullptr, nullptr) == 0, "sceNpSetNpTitleId accepts null silent-stub inputs");
+    Require(sceNpSetNpTitleId(unreadableTitleId, unreadableTitleSecret) == 0, "sceNpSetNpTitleId must not read its silent-stub inputs");
+    Require(sceNpNotifyPremiumFeature(nullptr) == 0, "sceNpNotifyPremiumFeature accepts a null silent-stub parameter");
+    Require(sceNpNotifyPremiumFeature(unreadablePremiumParam) == 0, "sceNpNotifyPremiumFeature must not read its silent-stub parameter");
+}
+
+void CheckMemoryAllocator() {
+    Require(_sceNpManagerDestroyMemory() == MemoryNotInitialized, "destroy memory before create");
+    Require(_sceNpManagerGetNpMemAllocator() == nullptr, "allocator before create");
+    Require(_sceNpManagerMallocImpl(16, nullptr) == nullptr, "malloc before create");
+
+    alignas(0x1000) std::array<std::byte, 0x10000> arena;
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), nullptr, "np-manager-memory") == InvalidArgument, "pool create accepted a null base");
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), arena.data(), nullptr) == InvalidArgument, "pool create accepted a null name");
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), arena.data(), "np-manager-memory") == 0, "pool create failed");
+    Require(_sceNpManagerCreateMemoryFromPool(arena.size(), arena.data(), "np-manager-memory") == MemoryAlreadyInitialized, "second pool create");
+
+    NpAllocator* allocator = _sceNpManagerGetNpMemAllocator();
+    Require(allocator != nullptr, "allocator after pool create");
+    Require(allocator->allocate != nullptr && allocator->reallocate != nullptr && allocator->release != nullptr, "allocator functions");
+    auto* block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
+    Require(block != nullptr, "allocator allocate");
+    for (std::size_t index = 0; index < 0x40; ++index) block[index] = static_cast<std::byte>(index);
+    allocator->release(nullptr, allocator->context);
+    auto* fresh = static_cast<std::byte*>(allocator->reallocate(nullptr, 0x20, allocator->context));
+    Require(fresh != nullptr, "allocator reallocate of a null block");
+    Require(allocator->reallocate(fresh, 0, allocator->context) == nullptr, "allocator reallocate to zero releases the block");
+    auto* grown = static_cast<std::byte*>(allocator->reallocate(block, 0x100, allocator->context));
+    Require(grown != nullptr, "allocator reallocate");
+    for (std::size_t index = 0; index < 0x40; ++index) Require(grown[index] == static_cast<std::byte>(index), "allocator reallocate kept the contents");
+    allocator->release(grown, allocator->context);
+    block = static_cast<std::byte*>(allocator->allocate(0x20, allocator->context));
+    Require(block != nullptr, "allocator allocate after release");
+    allocator->release(block, allocator->context);
+
+    Require(_sceNpManagerDestroyMemory() == 0, "destroy pool memory");
+    Require(_sceNpManagerGetNpMemAllocator() == nullptr, "allocator after destroy");
+    Require(_sceNpManagerDestroyMemory() == MemoryNotInitialized, "second destroy");
+
+    Require(_sceNpManagerCreateMemoryFromKernel(0x10000, "np-manager-kernel-memory") == 0, "kernel create failed");
+    allocator = _sceNpManagerGetNpMemAllocator();
+    Require(allocator != nullptr, "allocator after kernel create");
+    block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
+    Require(block != nullptr, "kernel allocator allocate");
+    allocator->release(block, allocator->context);
+    Require(_sceNpManagerDestroyMemory() == 0, "destroy kernel memory");
+}
+
+void CheckIpcMemoryAllocator() {
+    Require(_sceNpIpcDestroyMemory() == IpcMemoryNotInitialized, "destroy IPC memory before create");
+    Require(_sceNpIpcGetNpMemAllocator() == nullptr, "IPC allocator before create");
+    Require(_sceNpIpcMallocImpl(16, nullptr) == nullptr, "IPC malloc before create");
+
+    alignas(0x1000) std::array<std::byte, 0x10000> arena;
+    Require(_sceNpIpcCreateMemoryFromPool(arena.size(), nullptr, "np-ipc-memory") == IpcMemoryInvalidArgument, "IPC pool create accepted a null base");
+    Require(_sceNpIpcCreateMemoryFromPool(arena.size(), arena.data(), nullptr) == IpcMemoryInvalidArgument, "IPC pool create accepted a null name");
+    Require(_sceNpIpcCreateMemoryFromPool(arena.size(), arena.data(), "np-ipc-memory") == 0, "IPC pool create failed");
+    Require(_sceNpIpcCreateMemoryFromPool(arena.size(), arena.data(), "np-ipc-memory") == IpcMemoryAlreadyInitialized, "second IPC pool create");
+
+    NpAllocator* allocator = _sceNpIpcGetNpMemAllocator();
+    Require(allocator != nullptr, "IPC allocator after pool create");
+    Require(allocator->allocate != nullptr && allocator->reallocate != nullptr && allocator->release != nullptr, "IPC allocator functions");
+    auto* block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
+    Require(block != nullptr, "IPC allocator allocate");
+    for (std::size_t index = 0; index < 0x40; ++index) block[index] = static_cast<std::byte>(index);
+    allocator->release(nullptr, allocator->context);
+    auto* fresh = static_cast<std::byte*>(allocator->reallocate(nullptr, 0x20, allocator->context));
+    Require(fresh != nullptr, "IPC allocator reallocate of a null block");
+    Require(allocator->reallocate(fresh, 0, allocator->context) == nullptr, "IPC allocator reallocate to zero releases the block");
+    auto* grown = static_cast<std::byte*>(allocator->reallocate(block, 0x100, allocator->context));
+    Require(grown != nullptr, "IPC allocator reallocate");
+    for (std::size_t index = 0; index < 0x40; ++index) Require(grown[index] == static_cast<std::byte>(index), "IPC allocator reallocate kept the contents");
+    allocator->release(grown, allocator->context);
+    block = static_cast<std::byte*>(allocator->allocate(0x20, allocator->context));
+    Require(block != nullptr, "IPC allocator allocate after release");
+    allocator->release(block, allocator->context);
+
+    Require(_sceNpIpcDestroyMemory() == 0, "destroy IPC pool memory");
+    Require(_sceNpIpcGetNpMemAllocator() == nullptr, "IPC allocator after destroy");
+    Require(_sceNpIpcDestroyMemory() == IpcMemoryNotInitialized, "second IPC destroy");
+
+    Require(_sceNpIpcCreateMemoryFromKernel(0x10000, "np-ipc-kernel-memory") == 0, "IPC kernel create failed");
+    allocator = _sceNpIpcGetNpMemAllocator();
+    Require(allocator != nullptr, "IPC allocator after kernel create");
+    block = static_cast<std::byte*>(allocator->allocate(0x40, allocator->context));
+    Require(block != nullptr, "IPC kernel allocator allocate");
+    allocator->release(block, allocator->context);
+    Require(_sceNpIpcDestroyMemory() == 0, "destroy IPC kernel memory");
+}
+
 int main() {
     CheckNpOfflineGetters();
+    CheckRequestIds();
     CheckAsmLifecycle();
+    CheckAsmCallsBeforeInitialization();
     CheckEmptyDestructors();
     CheckSandboxInfo();
     CheckTicketTeardown();
     CheckPushLifecycle();
     CheckValueClasses();
     CheckUnregisteredClientError();
+    CheckMemoryAllocator();
+    CheckIpcMemoryAllocator();
     CheckAccountQueriesAndPremiumCallback();
     CheckOnlineIdQueries();
     CheckUserIdQueries();
@@ -1189,6 +1469,7 @@ int main() {
     CheckManagerIntUserLookups();
     CheckManagerIntAuthorization();
     CheckPlusAndContentRestriction();
+    CheckSilentStubs();
     CheckUnknownFieldComparisons();
     NpId npId{};
     std::memset(&npId, 0x5a, sizeof(npId));

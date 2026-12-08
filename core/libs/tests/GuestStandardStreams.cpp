@@ -1,7 +1,9 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
+#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <fcntl.h>
@@ -22,6 +24,7 @@
 #include <fcntl.h>
 #include <windows.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 extern "C" {
@@ -357,8 +360,36 @@ static void CheckSupplementaryWideCharacters() {
     Require(ungetwc_nid_postfix(u'X', &stream) == u'X');
     Require(getwc_nid_postfix(&stream) == u'X' && getwc_nid_postfix(&stream) == 0xde00 && getwc_nid_postfix(&stream) == u'\n');
     rewind_nid_postfix(&stream);
+    static int fgetwsHostWrites = 0;
+    const auto fgetwsHook = [](std::uintptr_t, std::size_t) {
+        ++fgetwsHostWrites;
+        errno = 99;
+    };
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(fgetwsHook);
+    fgetwsHostWrites = 0;
     *__error_nid_postfix() = 0;
     Require(fgetws_nid_postfix(reinterpret_cast<char16_t*>(0x10), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
+    Require(fgetwsHostWrites > 0);
+    clearerr_nid_postfix(&stream);
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t roSize = sysInfo.dwPageSize;
+    void* const roPage = VirtualAlloc(nullptr, roSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, roSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t roSize = static_cast<std::size_t>(rawPageSize);
+    void* const roPage = mmap(nullptr, roSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED);
+#endif
+    fgetwsHostWrites = 0;
+    *__error_nid_postfix() = 0;
+    Require(fgetws_nid_postfix(static_cast<char16_t*>(roPage), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
+    Require(fgetwsHostWrites > 0);
     clearerr_nid_postfix(&stream);
     Require(getwc_nid_postfix(&stream) == u'A');
     stream.Close();
@@ -367,7 +398,17 @@ static void CheckSupplementaryWideCharacters() {
     Require(fputwc_nid_postfix(0xd83d, &units) == 0xd83d && fputwc_nid_postfix(0xde00, &units) == 0xde00);
     rewind_nid_postfix(&units);
     Require(getwc_nid_postfix(&units) == 0xd83d && getwc_nid_postfix(&units) == 0xde00 && getwc_nid_postfix(&units) == -1);
+    fgetwsHostWrites = 0;
+    errno = 71;
+    *__error_nid_postfix() = 71;
+    Require(fgetws_nid_postfix(line, 8, &units) == nullptr && fgetwsHostWrites > 0 && errno == 71 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
     units.Close();
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, roSize) == 0);
+#endif
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 
     for (const std::string_view malformed : {"\xC0\x80", "\xE0\x9F\xBF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80", "\xF8\x88\x80\x80\x80"}) {
         FileStream input(TemporaryFile::Open());
@@ -377,6 +418,21 @@ static void CheckSupplementaryWideCharacters() {
         Require(getwc_nid_postfix(&input) == -1 && *__error_nid_postfix() == 86 && ferror_nid_postfix(&input) != 0);
         input.Close();
     }
+}
+
+static void CheckWidePushback() {
+    FileStream stream(TemporaryFile::Open());
+    Require(std::fwrite("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\xEF\xBF\xBFz", 1, 13, stream.GetHandle()) == 13);
+    rewind_nid_postfix(&stream);
+    Require(getwc_nid_postfix(&stream) == 0xe9 && ungetwc_nid_postfix(0xe9, &stream) == 0xe9 && getwc_nid_postfix(&stream) == 0xe9);
+    Require(getwc_nid_postfix(&stream) == 0x20ac && ungetwc_nid_postfix(0x20ac, &stream) == 0x20ac && getwc_nid_postfix(&stream) == 0x20ac);
+    Require(getwc_nid_postfix(&stream) == 0xd83d && ungetwc_nid_postfix(0xd83d, &stream) == 0xd83d && ftello_nid_postfix(&stream) == 5);
+    Require(getwc_nid_postfix(&stream) == 0xd83d && getwc_nid_postfix(&stream) == 0xde00 && ungetwc_nid_postfix(0xde00, &stream) == 0xde00);
+    Require(getwc_nid_postfix(&stream) == 0xde00 && getwc_nid_postfix(&stream) == 0xffff && ungetwc_nid_postfix(0xffff, &stream) == 0xffff);
+    Require(getwc_nid_postfix(&stream) == 0xffff && getwc_nid_postfix(&stream) == u'z' && ferror_nid_postfix(&stream) == 0);
+    *__error_nid_postfix() = 0;
+    Require(ungetwc_nid_postfix(0x10000, &stream) == -1 && *__error_nid_postfix() == 86 && ferror_nid_postfix(&stream) != 0);
+    stream.Close();
 }
 
 static void CheckUngetcEndOfFile() {
@@ -390,6 +446,39 @@ static void CheckUngetcEndOfFile() {
     Require(ungetc_nid_postfix('z', &stream) == 'z' && feof_nid_postfix(&stream) == 0);
     Require(fgetc_nid_postfix(&stream) == 'z' && fgetc_nid_postfix(&stream) == EOF && feof_nid_postfix(&stream) != 0);
     stream.Close();
+}
+
+static void CheckRepeatedPushback() {
+    FileStream unbuffered(TemporaryFile::Open());
+    Require(fwrite_nid_postfix("abcdefgh", 1, 8, &unbuffered) == 8);
+    rewind_nid_postfix(&unbuffered);
+    Require(setvbuf_nid_postfix(&unbuffered, nullptr, 2, 0) == 0);
+    Require(fgetc_nid_postfix(&unbuffered) == 'a' && fgetc_nid_postfix(&unbuffered) == 'b' && fgetc_nid_postfix(&unbuffered) == 'c');
+    for (const char pushed : std::string_view("zyxwvutsrq")) Require(ungetc_nid_postfix(pushed, &unbuffered) == pushed);
+    for (const char expected : std::string_view("qrstuvwxyzdefgh")) Require(fgetc_nid_postfix(&unbuffered) == expected);
+    Require(fgetc_nid_postfix(&unbuffered) == EOF && feof_nid_postfix(&unbuffered) != 0);
+    Require(ungetc_nid_postfix('1', &unbuffered) == '1' && ungetc_nid_postfix('2', &unbuffered) == '2' && ungetc_nid_postfix('3', &unbuffered) == '3');
+    Require(feof_nid_postfix(&unbuffered) == 0 && fgetc_nid_postfix(&unbuffered) == '3');
+    rewind_nid_postfix(&unbuffered);
+    Require(fgetc_nid_postfix(&unbuffered) == 'a');
+    for (const char pushed : std::string_view("klmnop")) Require(ungetc_nid_postfix(pushed, &unbuffered) == pushed);
+    unbuffered.Close();
+
+    std::string data(5000, '\0');
+    for (std::size_t index = 0; index < data.size(); ++index) data[index] = static_cast<char>('A' + index % 26);
+    FileStream buffered(TemporaryFile::Open());
+    Require(fwrite_nid_postfix(data.data(), 1, data.size(), &buffered) == data.size());
+    rewind_nid_postfix(&buffered);
+    Require(fgetc_nid_postfix(&buffered) == 'A');
+    for (int index = 0; index < 40; ++index) Require(ungetc_nid_postfix('0' + index, &buffered) == '0' + index);
+    for (int index = 39; index >= 0; --index) Require(fgetc_nid_postfix(&buffered) == '0' + index);
+    Require(ftello_nid_postfix(&buffered) == 1);
+    std::string rest(data.size(), '\0');
+    Require(fread_nid_postfix(rest.data(), 1, rest.size(), &buffered) == data.size() - 1);
+    Require(rest.compare(0, data.size() - 1, data, 1) == 0);
+    Require(ungetc_nid_postfix('#', &buffered) == '#' && ungetc_nid_postfix('$', &buffered) == '$');
+    Require(fgetc_nid_postfix(&buffered) == '$' && fgetc_nid_postfix(&buffered) == '#' && fgetc_nid_postfix(&buffered) == EOF);
+    buffered.Close();
 }
 
 static void CheckRewind() {
@@ -653,10 +742,12 @@ static void CheckDescriptorAccessModes() {
 static void CheckClosedStreamWrites() {
     FileStream stream(TemporaryFile::Open());
     Require(freopen_nid_postfix("missing-closed-stream-dir/out.log", "w", &stream) == nullptr);
-    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 9);
-    Require(fprintf_nid_postfix(&stream, "%d", 1) == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 77);
+    Require(fprintf_nid_postfix(&stream, "%d", 1) == -1 && *__error_nid_postfix() == 22);
     Require(fwrite_nid_postfix("text", 1, 4, &stream) == 0 && *__error_nid_postfix() == 9);
-    Require(fputc_nid_postfix('t', &stream) == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(fputc_nid_postfix('t', &stream) == -1 && *__error_nid_postfix() == 77);
     Require(putc_unlocked_nid_postfix('t', &stream) == -1 && *__error_nid_postfix() == 9);
     Require(fflush_nid_postfix(&stream) == -1 && *__error_nid_postfix() == 9);
     char buffer[8] = {};
@@ -690,13 +781,16 @@ static void CheckClosedStreamReopen() {
     FileStream stream(TemporaryFile::Open());
     Require(fclose_nid_postfix(&stream) == 0);
     Require(freopen_nid_postfix("missing-closed-stream-dir/out.log", "w", &stream) == nullptr && *__error_nid_postfix() == 2);
-    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 9);
+    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 2);
     const std::string overlong(300, 'n');
     Require(freopen_nid_postfix(overlong.c_str(), "w", &stream) == nullptr && *__error_nid_postfix() == 63);
-    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 9);
+    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 63);
     Require(freopen_nid_postfix(nullptr, "w", &stream) == nullptr && *__error_nid_postfix() == 9);
+    fwide_nid_postfix(&stream, 1);
     Require(freopen_nid_postfix(filename.c_str(), "w", &stream) == &stream);
+    Require(fwide_nid_postfix(&stream, 0) == 0);
     Require(fputs_nid_postfix("reopened\n", &stream) >= 0 && fflush_nid_postfix(&stream) == 0);
+    Require(fwide_nid_postfix(&stream, 0) == -1);
     Require(fileno_nid_postfix(&stream) >= 0);
     Require(freopen_nid_postfix(filename.c_str(), "r", &stream) == &stream);
     Require(fgetc_nid_postfix(&stream) == 'r');
@@ -729,7 +823,8 @@ static int CheckClosedStandardOutput() {
     Require(printf_s_nid_postfix("%d", 1) == -1 && *__error_nid_postfix() == 9);
     *__error_nid_postfix() = 0;
     Require(printf_s_nid_postfix("%p", nullptr) == -1 && *__error_nid_postfix() == 9);
-    Require(fputs_nid_postfix("text", __stdoutp_nid_postfix) == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(fputs_nid_postfix("text", __stdoutp_nid_postfix) == -1 && *__error_nid_postfix() == 77);
     *__error_nid_postfix() = 0;
     Require(wprintf_nid_postfix(u"%d", 1) == -1 && *__error_nid_postfix() == 9);
     *__error_nid_postfix() = 0;
@@ -772,16 +867,12 @@ static int CheckUpdateStandardOutput() {
     Require(wprintf_nid_postfix(u"E") == 1);
     Require(ferror_nid_postfix(stream) == 0);
     Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
-    *__error_nid_postfix() = 0;
-    Require(puts_nid_postfix("A") == EOF && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(printf_nid_postfix("%s", "B") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(PrintStandard("%s", "C") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(printf_s_nid_postfix("%s", "D") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(wprintf_nid_postfix(u"E") == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(puts_nid_postfix("A") == EOF && *__error_nid_postfix() == 77);
+    Require(printf_nid_postfix("%s", "B") == -1 && *__error_nid_postfix() == 77);
+    Require(PrintStandard("%s", "C") == -1 && *__error_nid_postfix() == 77);
+    Require(printf_s_nid_postfix("%s", "D") == -1 && *__error_nid_postfix() == 77);
+    Require(wprintf_nid_postfix(u"E") == -1 && *__error_nid_postfix() == 77);
     Require(ferror_nid_postfix(stream) != 0 && fclose_nid_postfix(stream) == 0);
     Require(CheckFileBytes(filename, "0123456789A\nBCDE", "a+b", true));
     Require(std::filesystem::remove(filename));
@@ -801,6 +892,55 @@ static void CheckSetvbufInvalidMode() {
     Require(fgetc_nid_postfix(&stream) == 'A');
     Require(fgetc_nid_postfix(&stream) == EOF);
     stream.Close();
+}
+
+static void CheckSetvbufSizeLimits() {
+    for (const int mode : {0, 1}) {
+        for (const std::size_t size : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+            FileStream stream(TemporaryFile::Open());
+            char buffer[16];
+            Require(setvbuf_nid_postfix(&stream, buffer, mode, size) == 0);
+            Require(fputs_nid_postfix("AB\nC", &stream) >= 0);
+            Require(fflush_nid_postfix(&stream) == 0);
+            std::rewind(stream.GetHandle());
+            Require(fgetc_nid_postfix(&stream) == 'A' && fgetc_nid_postfix(&stream) == 'B');
+            Require(fgetc_nid_postfix(&stream) == '\n' && fgetc_nid_postfix(&stream) == 'C');
+            Require(fgetc_nid_postfix(&stream) == EOF);
+            stream.Close();
+        }
+        for (const std::size_t size : {std::size_t{0x80000000u}, std::size_t{0xFFFFFFFFu}, std::size_t{0x180000000u},
+                 std::numeric_limits<std::size_t>::max()}) {
+            FileStream stream(TemporaryFile::Open());
+            char buffer[16];
+            *__error_nid_postfix() = 0;
+            Require(setvbuf_nid_postfix(&stream, buffer, mode, size) == EOF);
+            Require(setvbuf_nid_postfix(&stream, nullptr, mode, size) == EOF);
+            Require(*__error_nid_postfix() == 0);
+            Require(fputc_nid_postfix('A', &stream) == 'A');
+            Require(fflush_nid_postfix(&stream) == 0);
+            std::rewind(stream.GetHandle());
+            Require(fgetc_nid_postfix(&stream) == 'A');
+            stream.Close();
+        }
+    }
+    FileStream unbuffered(TemporaryFile::Open());
+    Require(setvbuf_nid_postfix(&unbuffered, nullptr, 2, std::size_t{0x80000000u}) == 0);
+    Require(setvbuf_nid_postfix(&unbuffered, nullptr, 2, 1) == 0);
+    unbuffered.Close();
+#ifdef _WIN32
+    for (const int mode : {0, 1}) {
+        FileStream stream(TemporaryFile::Open());
+        bool threw = false;
+        try {
+            setvbuf_nid_postfix(&stream, nullptr, mode, std::size_t{0x100000000u});
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(fputc_nid_postfix('A', &stream) == 'A' && fflush_nid_postfix(&stream) == 0);
+        stream.Close();
+    }
+#endif
 }
 
 #ifdef _WIN32
@@ -831,6 +971,7 @@ int main(int argc, char** argv) {
     CheckClosedStreamWrites();
     CheckClosedStreamReopen();
     CheckSetvbufInvalidMode();
+    CheckSetvbufSizeLimits();
     CheckDescriptorAccessModes();
     Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 1);
     CheckFlushWhileReading();
@@ -1166,9 +1307,11 @@ int main(int argc, char** argv) {
     locked.Close();
     CheckRewind();
     CheckUngetcEndOfFile();
+    CheckRepeatedPushback();
     CheckFgetsSize();
     CheckFgetsSizeOne();
     CheckSupplementaryWideCharacters();
+    CheckWidePushback();
     CheckUnlockedStreams();
     CheckGetcPutc();
     CheckGetcharPutchar();

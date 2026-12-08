@@ -9,6 +9,7 @@
 #include <cerrno>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <atomic>
 #include <array>
@@ -462,10 +463,36 @@ int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
   return USER_SERVICE_ERROR_UNKNOWN_USER;
  }
  if (size < USER_SERVICE_MAX_USER_NAME_LENGTH + 1) {
-  std::memset(name, 0, size);
+  if (size > 0) {
+   std::array<char, USER_SERVICE_MAX_USER_NAME_LENGTH> zero{};
+   const int savedErrno = errno;
+   const bool copied = GuestCopyOut_nid_no_patch(name, zero.data(), size);
+   errno = savedErrno;
+   if (!copied) {
+    return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+   }
+  }
   return USER_SERVICE_ERROR_BUFFER_TOO_SHORT;
  }
- std::strncpy(name, USER_SERVICE_USER_NAMES[index], size);
+ if (size > (1ULL << 47)) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ std::array<char, 256> chunk{};
+ std::strncpy(chunk.data(), USER_SERVICE_USER_NAMES[index], std::min(size, chunk.size()));
+ const int savedErrno = errno;
+ std::size_t offset = 0;
+ while (offset < size) {
+  const std::size_t count = std::min(size - offset, chunk.size());
+  if (!GuestCopyOut_nid_no_patch(name + offset, chunk.data(), count)) {
+   errno = savedErrno;
+   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+  }
+  if (offset == 0) {
+   chunk.fill('\0');
+  }
+  offset += count;
+ }
+ errno = savedErrno;
  return USER_SERVICE_OK;
 }
 
@@ -618,6 +645,9 @@ int APS5_VABI sceUserServiceGetTraditionalChineseInputType(int user_id, int32_t*
 }
 
 int APS5_VABI sceUserServiceGetNpAccountId(int user_id, uint64_t* account_id) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (account_id == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -899,7 +929,7 @@ int APS5_VABI sceUserServiceSetGlsLfpsSortOrder(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceLogin(void) {
+int APS5_VABI sceUserServiceLogin(int userId, std::uint64_t request) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1119,19 +1149,21 @@ int APS5_VABI sceUserServiceGetUserGroupName(int groupIndex, char* name, std::si
     if (!UserGroupSlotExists(groupIndex)) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
     }
-    std::memset(name, 0, size);
+    char output[129]{};
     char path[64];
     std::snprintf(path, sizeof(path), "/system_data/priv/home/user_group_name.dat.%d", groupIndex);
     const int descriptor = sceKernelOpen(path, 0, 0);
     if (descriptor >= 0) {
-        const std::int64_t bytesRead = sceKernelRead(descriptor, name, 128);
+        const std::int64_t bytesRead = sceKernelRead(descriptor, output, 128);
         sceKernelClose(descriptor);
-        if (bytesRead > 0) {
-            return USER_SERVICE_OK;
-        }
+        if (bytesRead <= 0) std::snprintf(output, sizeof(output), "User Group %d", groupIndex + 1);
+    } else {
+        std::snprintf(output, sizeof(output), "User Group %d", groupIndex + 1);
     }
-    std::snprintf(name, size, "User Group %d", groupIndex + 1);
-    return USER_SERVICE_OK;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(name, output, sizeof(output));
+    errno = savedErrno;
+    return copied ? USER_SERVICE_OK : USER_SERVICE_ERROR_INVALID_ARGUMENT;
 }
 
 int APS5_VABI sceUserServiceSetAutoLoginEnabled(void) {
@@ -1357,11 +1389,14 @@ int APS5_VABI sceUserServiceSetIPDLeft(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceGetKratosPrimaryUser(int*) {
- NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceUserServiceGetKratosPrimaryUser(int* userId) {
+ if (userId == nullptr) {
+  NotImplemented_nid_no_patch(__func__);
+ }
+ return USER_SERVICE_ERROR_NOT_SUPPORTED;
 }
 
-int APS5_VABI sceUserServiceLogout(void) {
+int APS5_VABI sceUserServiceLogout(int userId, int request) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1817,7 +1852,7 @@ int APS5_VABI sceUserServiceGetIsQuickSignup(void) {
 }
 
 bool APS5_VABI sceUserServiceIsKratosPrimaryUser(int) {
- NotImplemented_nid_no_patch(__func__);
+ return false;
 }
 
 int APS5_VABI sceUserServiceSetVoiceAgentEnableWup(void) {
@@ -2523,7 +2558,7 @@ int APS5_VABI sceUserServiceSetGlsCameraBrightness(void) {
     return 0;
 }
 
-int APS5_VABI sceUserServiceDestroyUser(void) {
+int APS5_VABI sceUserServiceDestroyUser(int userId) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -3022,8 +3057,16 @@ int APS5_VABI sceUserServiceGetUserGroupNameList(int groupIndex, char* nameList,
     if (size != 0x110 || !groupValid) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
     }
-    const bool countWritable = GuestWritable_nid_no_patch(count, sizeof(*count));
-    const bool namesWritable = GuestWritable_nid_no_patch(nameList, size);
+    bool countWritable = false;
+    {
+        GuestArena::HostWrite guard(count, sizeof(*count));
+        countWritable = guard.Open() && GuestWritable_nid_no_patch(count, sizeof(*count));
+    }
+    bool namesWritable = false;
+    {
+        GuestArena::HostWrite guard(nameList, size);
+        namesWritable = guard.Open() && GuestWritable_nid_no_patch(nameList, size);
+    }
     errno = savedErrno;
     if (!countWritable || !namesWritable) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;

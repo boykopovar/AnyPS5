@@ -21,6 +21,8 @@ constexpr std::uint32_t ErrorMessageCapacity = 32768;
 constexpr std::uint32_t ArgumentCapacity = 32768;
 constexpr std::uint32_t ArgumentTextCapacity = ArgumentCapacity * 3;
 
+enum class StartupMilestone : std::uint32_t { Loaded = 0, Started = 1 };
+
 std::string normalizeRunPath(const std::string& runPath) {
     auto path = runPath;
     if (path.empty() || std::any_of(path.begin(), path.end(), [](const unsigned char value) { return value == 0 || value >= 128; }))
@@ -73,7 +75,7 @@ std::u16string toUtf16(const std::string& text) {
 
 }
 
-WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports) const {
+WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules) const {
     if (!imports.empty() && libraries.empty())
         throw Domain::RelinkerException("ELF imports have no DT_NEEDED libraries");
     const auto path = normalizeRunPath(runPath);
@@ -131,6 +133,9 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     const auto runtimeFreopenName = addString("_wfreopen");
     const auto runtimeAppendMode = addWideString(u"a");
     const auto enterMainStack = addString("EnterGuestMainStack_nid_no_patch");
+    const auto reportLibrary = addWideString(u"libc.prx");
+    const auto reportSymbol = addString("LibcRunReportMilestone_nid_no_patch");
+    const auto reportFunction = reserve(8);
     const auto handles = reserve(libraries.size() * 8);
     const auto guestFinished = reserve(4);
     const WindowsGuestStartup guestStartup;
@@ -150,9 +155,15 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         allocatorUnits.push_back(wideName.size());
     }
 
+    const auto onExecutable = [&](const std::size_t index) { return index >= guestModules.size() && executableModules.contains(libraries[index]); };
     std::vector<std::uint32_t> libraryPaths;
     std::vector<std::size_t> libraryUnits;
     for (std::size_t index = 0; index < libraries.size(); ++index) {
+        if (onExecutable(index)) {
+            libraryPaths.push_back(0);
+            libraryUnits.push_back(0);
+            continue;
+        }
         auto name = index < guestModules.size() ? libraries[index] : path + libraries[index];
         std::replace(name.begin(), name.end(), '/', '\\');
         const auto wideName = toUtf16(name);
@@ -179,18 +190,23 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     const bool unscopedImports = std::any_of(imports.begin(), imports.end(), [](const auto& import) { return import.Library.empty(); });
     for (const auto& import : imports) {
         const auto library = Domain::NeededLibraryName(import.Library);
+        const auto* scope = !import.LegacyQualified && import.Library.empty() && import.TargetModule >= 0 &&
+            static_cast<std::size_t>(import.TargetModule) < guestModules.size()
+            ? &guestModules[import.TargetModule].ImportScope : nullptr;
         std::vector<std::uint32_t> order;
         for (std::size_t index = 0; index < libraries.size(); ++index) {
+            if (scope != nullptr && !scope->empty() && index < guestModules.size() &&
+                std::find(scope->begin(), scope->end(), guestModules[index].Path) == scope->end()) continue;
             auto name = std::filesystem::path(libraries[index]).filename().string();
             if (name.ends_with(".guest.prx")) name.resize(name.size() - 10);
             const bool guestName = index < guestModules.size() &&
                 std::find(guestModules[index].Names.begin(), guestModules[index].Names.end(), import.Library) != guestModules[index].Names.end();
-            if (import.Library.empty() || name == library || guestName) order.push_back(CheckedRva(index));
+            if ((import.Library.empty() && !onExecutable(index)) || name == library || guestName) order.push_back(CheckedRva(index));
             if (import.TargetModule < 0 && !import.Library.empty() && index < guestModules.size() && (name == library || guestName)) executableImports[index] = true;
         }
         if (order.empty()) throw Domain::RelinkerException("Import module is not a dependency: " + import.Library);
         const bool hostModule = !import.Library.empty() &&
-            std::any_of(order.begin(), order.end(), [&](auto index) { return index >= guestModules.size(); });
+            std::any_of(order.begin(), order.end(), [&](auto index) { return index >= guestModules.size() && !onExecutable(index); });
         std::size_t familyBegin = order.size();
         std::size_t familyEnd = order.size();
         if (hostModule) {
@@ -316,6 +332,15 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     WindowsStubEmitter code(result.Code.Rva);
 
     const auto call = [&](const std::string& name) { code.Rip({0xff, 0x15}, nativeImports.Functions.at(name)); };
+    const auto noteMilestone = [&](const StartupMilestone milestone) {
+        code.Rip({0x48, 0x8b, 0x05}, reportFunction);
+        code.Emit({0x48, 0x85, 0xc0});
+        const auto unavailable = code.Branch({0x0f, 0x84});
+        code.Emit({0xb9});
+        code.U32(static_cast<std::uint32_t>(milestone));
+        code.Emit({0xff, 0xd0});
+        code.PatchBranch(unavailable, code.GetRva());
+    };
 
     const auto raise = [&](const std::uint32_t status) {
         code.Emit({0xb9});
@@ -616,6 +641,12 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     code.PatchBranch(noAllocator, code.GetRva());
 
     for (std::size_t index = 0; index < libraries.size(); ++index) {
+        if (onExecutable(index)) {
+            code.Emit({0x31, 0xc9});
+            call("GetModuleHandleW");
+            code.Rip({0x48, 0x89, 0x05}, CheckedRva(handles + index * 8));
+            continue;
+        }
         if (index >= guestModules.size() && !imported[index] && !familyFallbacks[index] && !unscopedImports) continue;
         if (absolutePath && index >= guestModules.size()) {
             code.Rip({0x48, 0x8d, 0x0d}, libraryPaths[index]);
@@ -760,6 +791,12 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             guestStartup.WriteImport(code, imports[index], handles);
             const auto weakDone = code.Branch({0xe9});
             patchResolved();
+            if (traceImports && imports[index].Function && imports[index].Addend == 0) {
+                code.Emit({0x48, 0x85, 0xc0});
+                const auto unresolvedWeak = code.Branch({0x0f, 0x84});
+                trace(imports[index], symbolNames[index]);
+                code.PatchBranch(unresolvedWeak, code.GetRva());
+            }
             code.Rip({0xe9}, writeWeak);
             code.PatchBranch(weakDone, code.GetRva());
             continue;
@@ -800,6 +837,16 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         code.Emit({0x85, 0xc0});
         unresolvedBranches.push_back(code.Branch({0x0f, 0x85}));
     }
+    code.Rip({0x48, 0x8d, 0x0d}, reportLibrary);
+    call("GetModuleHandleW");
+    code.Emit({0x48, 0x85, 0xc0});
+    const auto noReportLibrary = code.Branch({0x0f, 0x84});
+    code.Emit({0x48, 0x89, 0xc1});
+    code.Rip({0x48, 0x8d, 0x15}, reportSymbol);
+    call("GetProcAddress");
+    code.Rip({0x48, 0x89, 0x05}, reportFunction);
+    noteMilestone(StartupMilestone::Loaded);
+    code.PatchBranch(noReportLibrary, code.GetRva());
     for (const auto message : deferredImports) writeString(message);
     std::optional<std::uint32_t> guestEntryStart;
     for (std::size_t index = guestModules.size(); index < libraries.size(); ++index) {
@@ -872,6 +919,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     call("LocalFree");
     code.Rip({0x48, 0x8b, 0x0d}, shellHandle);
     call("FreeLibrary");
+    noteMilestone(StartupMilestone::Started);
     code.Rip({0x48, 0x8b, 0x3d}, argumentBlock);
     const auto exitCallback = code.Branch({0x48, 0x8d, 0x35});
     code.Emit({0x48, 0xc7, 0x44, 0x24, 0x40, 0, 0, 0, 0, 0x48, 0xc7, 0x44, 0x24, 0x48, 0, 0, 0, 0, 0x48, 0x8d, 0x6c, 0x24, 0x40});
@@ -890,7 +938,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             code.PatchBranch(branch, code.GetRva());
         writeString(searched, true);
         for (std::size_t index = 0; index < resolvedPaths.size(); ++index) {
-            if (index >= guestModules.size() && !imported[index] && !familyFallbacks[index] && !unscopedImports) continue;
+            if (onExecutable(index) || (index >= guestModules.size() && !imported[index] && !familyFallbacks[index] && !unscopedImports)) continue;
             writeString(indent, true);
             writeString(resolvedPaths[index], true);
             writeString(newline, true);
