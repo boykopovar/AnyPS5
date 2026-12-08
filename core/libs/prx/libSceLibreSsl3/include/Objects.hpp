@@ -13,4 +13,9 @@ Asn1Object_nid_no_patch* ObjectFromText(const char* text, int noName);
 int ObjectNid(const LibreSslAsn1Object* object);
 int CompareObjects(const LibreSslAsn1Object* first, const LibreSslAsn1Object* second);
 
+inline constexpr bool IsNamedCurve(int nid) {
+    return (nid >= 409 && nid <= 415) || (nid >= 704 && nid <= 716) || (nid >= 739 && nid <= 742) || nid == 745 ||
+        (nid >= 922 && nid <= 936);
+}
+
 } // namespace LibreSsl3
