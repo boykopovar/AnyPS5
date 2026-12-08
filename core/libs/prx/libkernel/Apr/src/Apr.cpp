@@ -546,6 +546,8 @@ bool _isCachedHandleValid(const OpenHandle& handle, const std::filesystem::path&
 
 class OverlappedEventPool {
 public:
+    static constexpr std::size_t MaxIdleEvents = 32;
+
     HANDLE Acquire() {
         {
             std::lock_guard lock(mutex_);
@@ -562,8 +564,14 @@ public:
 
     void Release(HANDLE event) {
         if (event == nullptr) return;
-        std::lock_guard lock(mutex_);
-        free_.push_back(event);
+        {
+            std::lock_guard lock(mutex_);
+            if (free_.size() < MaxIdleEvents) {
+                free_.push_back(event);
+                return;
+            }
+        }
+        CloseHandle(event);
     }
 
 private:
@@ -959,7 +967,9 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
         }
     };
 
+    constexpr std::size_t MaxBatchCachedHandles = 32;
 #ifdef _WIN32
+    std::unordered_map<std::uint32_t, std::shared_ptr<OpenHandle>> batchHandles;
     std::array<HANDLE, MaxConcurrentReads> events{};
     struct EventGuard {
         std::array<HANDLE, MaxConcurrentReads>& events;
@@ -1102,7 +1112,18 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             return;
         }
         int openError = 0;
-        auto handle = _handleCache().Acquire(cmd.fileId, *filePtr, openError);
+        std::shared_ptr<OpenHandle> handle;
+        if (filePtr->cacheHandle) {
+            if (const auto it = batchHandles.find(cmd.fileId); it != batchHandles.end()) {
+                handle = it->second;
+            }
+        }
+        if (!handle) {
+            handle = _handleCache().Acquire(cmd.fileId, *filePtr, openError);
+            if (filePtr->cacheHandle && handle && handle->handle != INVALID_HANDLE_VALUE && batchHandles.size() < MaxBatchCachedHandles) {
+                batchHandles.emplace(cmd.fileId, handle);
+            }
+        }
         if (!handle || handle->handle == INVALID_HANDLE_VALUE) {
             recordError(cmdIndex, _failedRead(cmd.fileId, openError != 0 ? openError : SCE_KERNEL_ERROR_ENOENT, "cannot open the file"));
             return;
@@ -1178,6 +1199,20 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
         }
     }
 #else
+    std::unordered_map<std::uint32_t, std::shared_ptr<OpenHandle>> batchHandles;
+    if (commands.size() > 1) {
+        for (std::size_t i = 0; i < commands.size() && batchHandles.size() < MaxBatchCachedHandles; ++i) {
+            const auto fileId = commands[i].fileId;
+            const auto& filePtr = files[i];
+            if (!filePtr || filePtr->archived || !filePtr->cacheHandle) continue;
+            if (batchHandles.find(fileId) != batchHandles.end()) continue;
+            int unusedError = 0;
+            bool unusedExhausted = false;
+            auto cached = _handleCache().Acquire(fileId, *filePtr, unusedError, &unusedExhausted);
+            if (cached && cached->fd != -1) batchHandles.emplace(fileId, std::move(cached));
+        }
+    }
+
     const auto runOne = [&](std::size_t cmdIndex, bool allowDefer, bool traceRead, bool& deferredFdLimit) -> int {
         deferredFdLimit = false;
         const auto& cmd = commands[cmdIndex];
@@ -1187,7 +1222,13 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
         if (filePtr->archived) return _readArchived(*filePtr, cmd);
         int openError = 0;
         bool fdExhausted = false;
-        auto handle = _handleCache().Acquire(cmd.fileId, *filePtr, openError, &fdExhausted);
+        std::shared_ptr<OpenHandle> handle;
+        if (filePtr->cacheHandle) {
+            if (const auto it = batchHandles.find(cmd.fileId); it != batchHandles.end()) {
+                handle = it->second;
+            }
+        }
+        if (!handle) handle = _handleCache().Acquire(cmd.fileId, *filePtr, openError, &fdExhausted);
         if (!handle || handle->fd == -1) {
             if (allowDefer && fdExhausted) {
                 deferredFdLimit = true;
