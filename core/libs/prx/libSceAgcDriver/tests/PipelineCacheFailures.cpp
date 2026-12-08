@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include "AllocationFailure.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -56,7 +57,10 @@ std::atomic<bool> failStartup{false};
 std::atomic<unsigned> queries{0};
 std::atomic<unsigned> faults{0};
 std::atomic<unsigned> creations{0};
+std::atomic<unsigned> fills{0};
+std::atomic<bool> truncateData{false};
 std::size_t initialBytes = 64;
+constexpr std::size_t TruncatedHeaderBytes = 20;
 
 std::vector<std::byte> Payload() {
     std::vector<std::byte> bytes(initialBytes);
@@ -101,11 +105,13 @@ VKAPI_ATTR VkResult VKAPI_CALL Merge(VkDevice, VkPipelineCache destination, std:
 VKAPI_ATTR VkResult VKAPI_CALL Data(VkDevice, VkPipelineCache cache, std::size_t* size, void* output) {
     std::lock_guard lock(mutex);
     const auto& bytes = caches.at(cache);
+    const auto returned = output != nullptr && truncateData ? std::min(bytes.size(), TruncatedHeaderBytes) : bytes.size();
     if (output != nullptr) {
         Check(*size >= bytes.size(), "cache snapshot buffer is too small");
-        std::memcpy(output, bytes.data(), bytes.size());
+        std::memcpy(output, bytes.data(), returned);
+        ++fills;
     }
-    *size = bytes.size();
+    *size = returned;
     if (output == nullptr && armed && ++queries == 2) {
         armed = false;
         ++faults;
@@ -399,9 +405,9 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected startup, now, busy, destructor, worker, interval-on, interval-off, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-sweep-retry, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
+    Check(argc == 2, "expected startup, now, busy, destructor, worker, interval-on, interval-off, read-retry, first-save, external-merge, unloadable-data, mapped, mapped-low-memory, mapped-sweep-retry, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -496,6 +502,36 @@ int main(int argc, char** argv) {
         Check(caches.empty(), "the interval test leaked Vulkan objects");
         PipelineCache reloaded(context, properties);
         Check(PipelineCacheTestAccess::HasHeader(reloaded), "device teardown did not save the cache");
+        return 0;
+    }
+    if (mode == "unloadable-data") {
+        const auto saved = [&] {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) if (entry.path().extension() == ".bin") return true;
+            return false;
+        };
+        truncateData = true;
+        {
+            PipelineCache cache(context, properties);
+            cache.SaveNow();
+            Check(!saved(), "a save wrote pipeline cache data shorter than its Vulkan header");
+            const auto filled = fills.load();
+            cache.SaveNow();
+            Check(fills == filled, "a save filled the cache data again although neither the cache nor the file changed since the driver returned too little");
+        }
+        Check(!saved(), "the teardown save wrote pipeline cache data shorter than its Vulkan header");
+        truncateData = false;
+        {
+            PipelineCache cache(context, properties);
+            Mark(cache.Handle(), 8, std::byte{14});
+            cache.SaveNow();
+            Check(!saved(), "a save wrote pipeline cache data whose Vulkan header names another device");
+            Mark(cache.Handle(), 8, std::byte{13});
+            Grow(cache.Handle(), 96);
+            cache.SaveNow();
+            Check(saved(), "a save of pipeline cache data with this device's Vulkan header wrote no file");
+        }
+        Check(caches.empty(), "the unloadable data test leaked Vulkan objects");
+        std::puts("unloadable-data: pipeline cache data a later run would ignore was not saved or filled again until the cache changed, and valid data was saved");
         return 0;
     }
     auto cache = std::make_unique<PipelineCache>(context, properties);

@@ -16,9 +16,10 @@ import base_ref
 
 CPP =(".cpp", ".cc", ".cxx", ".c")
 HEADERS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
-DROP = ("-c", "-MD", "-MMD", "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
+DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies",
+        "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
         "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
-DROP_WITH_VALUE = ("-o", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
+DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")
@@ -413,17 +414,39 @@ def launcher_prefix(arguments):
     return arguments[:1]
 
 
+def is_clang_compiler(compiler):
+    name = PureWindowsPath(compiler).name.lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        name = name.removesuffix(suffix)
+    return "clang" in name
+
+
+def is_joined_output_option(argument, clang=False):
+    if not (argument.startswith("-o") and len(argument) > 2):
+        return False
+    if clang and (argument in ("-object", "-object-file-name") or argument.startswith("-object-file-name=")):
+        return False
+    return True
+
+
+def expand_compiler_arguments(arguments, directory):
+    windows = False
+    if any(argument.startswith("@") for argument in arguments[1:]):
+        compiler = PureWindowsPath(arguments[0]).stem.lower()
+        if compiler in ("cl", "clang-cl") or "--driver-mode=cl" in arguments:
+            raise ValueError("cl-mode compiler response files are unsupported; provide expanded arguments")
+        windows = response_quoting(arguments[1:]) == "windows"
+    return [arguments[0], *expand_response_files(arguments[1:], directory, windows=windows)]
+
+
 def syntax_arguments(arguments, directory, source):
     validate_arguments(arguments)
     if prefix := launcher_prefix(arguments):
         return [*prefix, *syntax_arguments(arguments[len(prefix):], directory, source)]
-    windows = False
-    if any(argument.startswith("@") for argument in arguments[1:]):
-        compiler = Path(arguments[0]).stem.lower()
-        if compiler in ("cl", "clang-cl") or "--driver-mode=cl" in arguments:
-            raise ValueError("cl-mode compiler response files are unsupported; provide expanded arguments")
-        windows = response_quoting(arguments[1:]) == "windows"
-    arguments = [arguments[0], *expand_response_files(arguments[1:], directory, windows=windows)]
+    arguments = expand_compiler_arguments(arguments, directory)
+    clang = is_clang_compiler(arguments[0])
+    with_value = (*WITH_VALUE, "-object-file-name") if clang else WITH_VALUE
+    without_value = (*WITHOUT_VALUE, "-object") if clang else WITHOUT_VALUE
     wanted = real(source)
     trimmed = [arguments[0]]
     index = 1
@@ -456,10 +479,10 @@ def syntax_arguments(arguments, directory, source):
             trimmed.extend([argument, forwarded] if not separator else [argument])
             index += step
             continue
-        if not positional and argument in (*DROP_WITH_VALUE, *WITH_VALUE):
+        if not positional and argument in (*DROP_WITH_VALUE, *with_value):
             if index + 1 == len(arguments):
                 raise ValueError(f"missing operand for {argument}")
-            if argument in WITH_VALUE:
+            if argument in with_value:
                 trimmed.extend(arguments[index:index + 2])
             index += 2
             continue
@@ -471,7 +494,11 @@ def syntax_arguments(arguments, directory, source):
         if not positional and argument.startswith(("-save-temps=", "--save-temps=")):
             index += 1
             continue
-        if not positional and (argument in (*DROP, *PREPROCESSING) or argument.startswith(("-MT", "-MF", "-MQ", "-MJ"))):
+        if not positional and argument == "--output=":
+            raise ValueError(f"missing operand for {argument}")
+        if not positional and (argument in (*DROP, *PREPROCESSING)
+                               or is_joined_output_option(argument, clang=clang)
+                               or argument.startswith(("--output=", "-MT", "-MF", "-MQ", "-MJ"))):
             index += 1
             continue
         if not positional and argument in ("-fdiagnostics-format=json-file", "-fdiagnostics-format=sarif-file"):
@@ -499,7 +526,7 @@ def syntax_arguments(arguments, directory, source):
                 trimmed.append(str(candidate))
                 index += 1
                 continue
-        elif (argument not in WITHOUT_VALUE and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
+        elif (argument not in without_value and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
               and arguments[index + 1] in PREPROCESSING):
             raise ValueError(f"unknown operand count for {argument} before {arguments[index + 1]}")
         trimmed.append(argument)
@@ -549,18 +576,28 @@ def compilation_output(entry):
         return output if isinstance(output, str) and output and "\0" not in output else None
     try:
         arguments = entry["arguments"] if "arguments" in entry else command_arguments(entry["command"])
-        start = len(launcher_prefix(arguments)) + 1
+        validate_arguments(arguments)
+        while prefix := launcher_prefix(arguments):
+            arguments = arguments[len(prefix):]
+            validate_arguments(arguments)
+        arguments = expand_compiler_arguments(arguments, Path(entry.get("directory", ".")))
     except (OSError, ValueError):
         return None
-    operands = iter(arguments[start:])
+    clang = is_clang_compiler(arguments[0])
+    with_value = (*WITH_VALUE, "-object-file-name") if clang else WITH_VALUE
+    operands = iter(arguments[1:])
     for argument in operands:
         if argument == "--":
             break
-        if argument == "-o":
+        if argument in ("-o", "--output"):
             output = next(operands, None)
-        elif argument in (*WITH_VALUE, *DROP_WITH_VALUE):
+        elif argument.startswith("--output="):
+            output = argument.partition("=")[2]
+        elif argument in (*with_value, *DROP_WITH_VALUE):
             next(operands, None)
-    return output or None
+        elif is_joined_output_option(argument, clang=clang):
+            output = argument[2:]
+    return output if output and "\0" not in output else None
 
 
 def ninja_header_owners(build, outputs, headers, normalize):
