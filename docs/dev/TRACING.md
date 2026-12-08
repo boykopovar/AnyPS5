@@ -8,14 +8,16 @@ Set a switch before starting the emulator. Unless noted, any value enables it. M
 | --- | --- |
 | `APS5_TRACE_AFFINITY` | Thread role, host thread ID, requested CPU mask and whether pinning succeeded. |
 | `APS5_TRACE_AJM` | Submitted audio jobs, decoded output and unimplemented AJM calls. |
-| `APS5_TRACE_APR` | APR file reads, including path, offset, size and destination. |
-| `APS5_TRACE_AUDIOOUT` | Audio output port parameters when a port is opened. |
-| `APS5_TRACE_AUDIOOUT2` | AudioOut2 context and port parameters, attributes, pushes, queue polls and periodic queue summaries. |
+| `APS5_TRACE_APR` | APR file reads, including path, offset, size and destination, and the entries a for-each path resolution reports as not found. |
+| `APS5_TRACE_AUDIOOUT` | Audio output port parameters when a port is opened; queued audio discarded after a stalled drain, host devices that do not reopen, and the fixed values port state, system state, monitor info, output configuration and mastering calls return, at the first occurrence and each power of two. |
+| `APS5_TRACE_AUDIOOUT2` | AudioOut2 context and port parameters, attributes, pushes, queue polls and periodic queue summaries; the fixed values system state, speaker info, mastering and 3D latency calls return, at the first occurrence and each power of two. |
 | `APS5_TRACE_CALLS` | On Windows, Linux and macOS, records calls to the imports selected by this comma-separated library list (or `all`); crash and abort reports include the last 64 calls and most-called imports. The executable must be converted with `--trace-imports`; see [Usage](../user/USAGE.md#tracing-system-library-calls). |
 | `APS5_TRACE_CALLS_FILE` | With `APS5_TRACE_CALLS`, a file rewritten every 10 seconds with every traced import called so far, most called first: number of calls, library and import name. |
+| `APS5_TRACE_CALLS_GRAPH_FILE` | With `APS5_TRACE_CALLS`, a versioned JSON file rewritten every 10 seconds with bounded per-import callsite counts, consumer and actual provider image names and offsets. Use `tools/runtime_call_graph.py` to summarize it. |
+| `APS5_TRACE_EQUEUE` | Pending events an equeue drops past its 64-event cap, and waits whose event count is capped at 1024, at the first occurrence and each power of two. |
 | `APS5_TRACE_EXIT` | Guest `exit` and `_Exit` calls and process-exit backtraces. |
 | `APS5_TRACE_FIBER` | Fiber initialization, switches and returns. |
-| `APS5_TRACE_MEMORY` | Direct-memory allocation, mapping and protection operations. |
+| `APS5_TRACE_MEMORY` | Direct-memory allocation, mapping and protection operations, and direct-memory and virtual queries whose `info_size` truncates the result. |
 | `APS5_TRACE_PREPARATION_WAIT` | Shader preparation tasks moved to the front of the queue to satisfy a waiting caller. |
 | `APS5_TRACE_SSE4A` | Each emulated SSE4A instruction once per guest instruction address (Windows). |
 | `APS5_TRACE_SYNC` | Event-flag and semaphore operations and their wait and wake results. |
@@ -33,7 +35,23 @@ records, not confirmation that each attempted operation succeeded; no matching e
 unmapped.
 
 The address query reads UTF-8 logs and logs with a UTF-16 or UTF-32 byte-order mark. It prints source line numbers
-from the saved log.
+from the saved log. `--length` defaults to one byte. The range starts at `--address` and ends just before
+`address + length`. For example, `--address 0x1000 --length 0x20` queries through `0x101f`, so an event starting
+at `0x1020` is outside the query.
+
+## Frame timing log
+
+Enable `APS5_ENABLE_TIMING_LOG` at build time. The title writes `frame-timing.log` in its working directory.
+From the repository root, pass the path to that log:
+
+```sh
+python3 tools/frame_timing_report.py "/path/to/title working directory/frame-timing.log" --match Driver.Draw --top 10
+```
+
+
+The match is a case-sensitive substring of the stage name and limits the displayed stages. The denominator for
+`ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
+stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
 
 ## GPU and memory
 
@@ -42,7 +60,7 @@ from the saved log.
 | `APS5_TRACE_BIGBUF` | Each copied or written-back guest-memory range of at least 1 MiB. |
 | `APS5_TRACE_BDA` | Shader memory accesses that make a program use the buffer-device-address path. |
 | `APS5_TRACE_BUFFER_WRITTEN` | Guest buffer elements classified as writable or read-only after descriptor population. |
-| `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. |
+| `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. On Windows the trace summary line counts the same waits in `gpu_write_waits` without this switch. |
 | `APS5_TRACE_CONTEXT_STATE` | PM4 context-state operations and registers written while context state is pushed. |
 | `APS5_TRACE_COPY_HLE` | Pending host-side copies, their ranges, GPU batches and known writers. |
 | `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears. |
@@ -92,7 +110,7 @@ See [Build](BUILD.md#performance-trace) for the trace format, summary fields and
 | `APS5_TRACE_SUMMARY_EVERY=<seconds>` | Writes periodic summary lines without recording trace events. Can be combined with either window switch. |
 | `APS5_TRACE_EVENTS=<count>` | Sets the per-thread event-buffer capacity for a frame or seconds window (1–4,194,304; default 262,144). |
 | `APS5_TRACE_DIR=<path>` | Writes performance capture and summary files to this directory instead of the working directory. |
-| `APS5_AB=<seconds>:<switch>[+<switch>...]` | Alternates phase A (the environment's settings) and phase B (the listed switches toggled) at flip packets within one run, each phase at least `<seconds>` long. Every phase change prints `[ab] phase A\|B <k> begins at present <n> (t <s> s)` and, `APS5_AB_SETTLE` seconds (default 2) later, `[ab] phase A\|B <k> settled at present <n> (t <s> s)`; `t` counts from the first flip. `APS5_AB_START=<n>` starts at flip `<n>`, `APS5_AB_START=<n>s` `<n>` seconds after the first flip. Only runtime switches (`RuntimeSwitch` in `core/libs/prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp`; their rows in `docs/dev/ENVIRONMENT.md` say that `APS5_AB` can toggle them) can be listed; any other name fails the first flip. `APS5_AB=<seconds>:<arm>|<arm>[|...]` runs more than two arms in turn (phase `k` uses arm `k` modulo the arm count; with `APS5_AB_ROTATE` set, cycle `c` of that many phases begins with arm `c` modulo the arm count, so no arm always comes first, and the `[ab]` header says so): `A` is the environment's settings, `<name>=<switch>[+<switch>...]` defines a group that is toggled, a name defined earlier is reused, and a bare switch list is an arm too; the `[ab]` lines then carry the arm's name in place of `A` or `B`, and `tools/ab_split.py` gives every arm other than `A` its own rows. `python tools/ab_split.py <log>` prints the mean of each periodic report (`[present]`, `[gputime]`, `[draw] pipelined`, `[syncwait]`) per phase, counting only reports that lie wholly inside a settled phase, and each B phase against its neighbouring A phases (with more than two arms or a rotation, each phase of an arm against the A phases of its own cycle). |
+| `APS5_AB=<seconds>:<switch>[+<switch>...]` | Alternates phase A (the environment's settings) and phase B (the listed switches toggled) at flip packets within one run, each phase at least `<seconds>` long. Every phase change prints `[ab] phase A\|B <k> begins at present <n> (t <s> s)` and, `APS5_AB_SETTLE` seconds (default 2) later, `[ab] phase A\|B <k> settled at present <n> (t <s> s)`; `t` counts from the first flip. `APS5_AB_START=<n>` starts at flip `<n>`, `APS5_AB_START=<n>s` `<n>` seconds after the first flip. Only runtime switches (`RuntimeSwitch` in `core/libs/prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp`; their rows in `docs/dev/ENVIRONMENT.md` say that `APS5_AB` can toggle them) can be listed; any other name fails the first flip. `APS5_AB=<seconds>:<arm>\|<arm>[\|...]` runs more than two arms in turn (phase `k` uses arm `k` modulo the arm count; with `APS5_AB_ROTATE` set, cycle `c` of that many phases begins with arm `c` modulo the arm count, so no arm always comes first, and the `[ab]` header says so): `A` is the environment's settings, `<name>=<switch>[+<switch>...]` defines a group that is toggled, a name defined earlier is reused, and a bare switch list is an arm too; the `[ab]` lines then carry the arm's name in place of `A` or `B`, and `tools/ab_split.py` gives every arm other than `A` its own rows. `python tools/ab_split.py <log>` prints the mean of each periodic report (`[present]`, `[gputime]`, `[draw] pipelined`, `[syncwait]`) per phase, counting only reports that lie wholly inside a settled phase, and each B phase against its neighbouring A phases (with more than two arms or a rotation, each phase of an arm against the A phases of its own cycle). |
 | `APS5_VIDEOOUT_TELEMETRY_DIR=<path>` | Writes the presents and the pad changes of a run to `<path>/videoout.jsonl`; see [Usage](../user/USAGE.md#video-out-and-pad-telemetry). |
 
 For an event trace, repeat `--thread <name>` with exact track names to focus the digest on selected threads.
@@ -119,6 +137,8 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 - `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV. `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
   Without this option, a file with no interval rows produces only the CSV header. Use `--require-complete` in scripts
   that need a usable capture. It requires an explicit `trace_dropped: false` in each interval.
+  CSV rows follow the interval records in file order. `identity_changed` compares each row with the preceding
+  interval. In the default export, `trace_dropped` is `False` when the source did not report that field.
   Use `--spreadsheet-safe` when importing the output into a spreadsheet. It changes formula-like worker and phase
   names by prefixing a tab. Keep the default output for consumers that need the original names.
 - `tools/ab_split_csv.py <log> [--program P] [--class C]` exports the existing in-run A/B comparison of a log as CSV.

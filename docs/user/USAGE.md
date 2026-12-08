@@ -123,7 +123,7 @@ macOS output (x86-64 Mach-O, which runs under Rosetta on Apple silicon):
 relinker --macos source/input.elf eboot
 ```
 
-The executable and the module libraries carry an ad-hoc code signature that is marked linker-signed, so they run without `codesign` and `strip` re-signs them instead of invalidating them. `install_name_tool` cannot change them: the writer reserves no header padding, so it stops with `larger updated load commands do not fit` and leaves the file valid. Signing one again with `codesign -s - -f` or your own identity replaces the signature and drops the linker-signed mark.
+The executable and the module libraries carry an ad-hoc code signature that is marked linker-signed, so they run without `codesign` and `strip` re-signs them instead of invalidating them. One `install_name_tool -add_rpath` attempt on the output failed with `larger updated load commands do not fit` because the writer reserves no header padding; other edits were not measured on the output, and a binary with the same signature layout accepted both `-add_rpath` and `-delete_rpath` while staying valid. Signing one again with `codesign -s - -f` or your own identity replaces the signature and drops the linker-signed mark.
 
 Add `--to-intel` for Intel hosts, or `--to-rosetta` for Rosetta. A title that runs under Rosetta on Apple silicon is relinked with `--macos --to-rosetta`.
 
@@ -755,6 +755,13 @@ To list every import a title calls during a run that ends without a crash, also 
 ```
 245557 libc.prx gQX+4GDQjpM#guest
 3866 libSceAgc.prx 57labkp+rSQ
+```
+
+To see the runtime call graph, set `APS5_TRACE_CALLS_GRAPH_FILE` to a JSON path as well. Each edge identifies the consumer image and return-site offset, the imported library and name, the host image that contains the resolved function, and the number of calls observed at that site. The graph includes only traced imports that ran; it does not infer which uncalled static imports would resolve. It records at most 65,536 distinct sites, probes up to 256 table slots per event, and reports events it could not record. If either address cannot be mapped to a loaded image, that image's module and offset are `null` while its raw address remains in the file. The graph is rewritten every 10 seconds and can be summarized with `python tools/runtime_call_graph.py <graph.json>`.
+
+```
+APS5_TRACE_CALLS=all APS5_TRACE_CALLS_GRAPH_FILE=call-graph.json ./app
+python tools/runtime_call_graph.py call-graph.json --provider libSceAudioOut.guest.prx
 ```
 
 Limits are listed in the [libc](../dev/debt/libc.md) and [relinker](../dev/debt/relinker.md) technical debt.

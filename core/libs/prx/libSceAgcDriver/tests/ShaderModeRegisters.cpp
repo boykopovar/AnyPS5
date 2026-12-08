@@ -370,8 +370,6 @@ void verifyUnmodelledDirectedRounding() {
     for (std::uint32_t directed = 1; directed < 4; ++directed) {
         const std::array<std::uint32_t, 3> f32{roundMode(directed), vMulLegacyF32, endProgram};
         expectRejected(f32, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
-        const std::array<std::uint32_t, 3> f16{roundMode(directed << 2u), vAddF16, endProgram};
-        expectRejected(f16, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
     }
 }
 
@@ -409,13 +407,29 @@ void verifyDirectedF32Arithmetic() {
 }
 
 void verifyDirectedF16Conversion() {
-    for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
-        const std::array<std::uint32_t, 3> runtime{roundMode(rounding << 2u), vCvtF16F32, endProgram};
-        const std::array<std::uint32_t, 2> declared{vCvtF16F32, endProgram};
-        const auto converted = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
-        require(converted == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f16 rounding does not match the declared rounding");
-        const auto flushed = opcodeSequence(translate(runtime, ShaderFloatMode{0x00}));
-        require(flushed == opcodeSequence(translate(declared, ShaderFloatMode{rounding << 2u})), "runtime f16 rounding with flushed denormals does not match the declared rounding");
+    for (const auto instruction : {vCvtF16F32, vAddF16}) {
+        for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
+            const std::array<std::uint32_t, 3> runtime{roundMode(rounding << 2u), instruction, endProgram};
+            const std::array<std::uint32_t, 2> declared{instruction, endProgram};
+            const auto converted = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
+            require(converted == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f16 rounding does not match the declared rounding");
+            require(converted != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f16 rounding did not change the translation");
+            const auto flushed = opcodeSequence(translate(runtime, ShaderFloatMode{0x00}));
+            require(flushed == opcodeSequence(translate(declared, ShaderFloatMode{rounding << 2u})), "runtime f16 rounding with flushed denormals does not match the declared rounding");
+        }
+    }
+}
+
+void verifyDirectedF64Arithmetic() {
+    for (const std::uint32_t first : {0xd564000au, 0xd565000au}) {
+        requireOpcode(first, first == 0xd564000au ? RdnaOpcode::VAddF64 : RdnaOpcode::VMulF64);
+        for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
+            const std::array<std::uint32_t, 4> runtime{roundMode(rounding << 2u), first, 0x00020d04u, endProgram};
+            const std::array<std::uint32_t, 3> declared{first, 0x00020d04u, endProgram};
+            const auto rounded = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
+            require(rounded == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f64 rounding does not match the declared rounding");
+            require(rounded != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f64 rounding did not change the arithmetic");
+        }
     }
 }
 
@@ -560,7 +574,7 @@ int main() {
         {"denormalImmediateWrites", verifyDenormalImmediateWrites}, {"roundInstruction", verifyRoundInstruction},
         {"denormInstruction", verifyDenormInstruction}, {"unsupportedReads", verifyUnsupportedReads}, {"branch", verifyBranch},
         {"diamond", verifyDiamond}, {"directed32", verifyRoundingBeforeDirected32Use}, {"restored", verifyRoundingRestoredBeforeUse},
-        {"untouchedFields", verifyUntouchedFieldsStayAccepted}, {"unmodelled", verifyUnmodelledDirectedRounding},
+        {"untouchedFields", verifyUntouchedFieldsStayAccepted}, {"unmodelled", verifyUnmodelledDirectedRounding}, {"directed64", verifyDirectedF64Arithmetic},
         {"directedF16", verifyDirectedF16Conversion}, {"directedF32", verifyDirectedF32Arithmetic}, {"denormBeforeUse", verifyDenormBeforeUse}, {"denormDiamond", verifyDenormDiamond},
         {"loop", verifyRoundingInLoop}, {"propagation", verifyRecompilePropagation}, {"denormalAfterRounding", verifyDenormalReadsAfterRoundingWrites},
         {"outputModifierRounding", verifyOutputModifierRounding},
