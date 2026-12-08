@@ -350,6 +350,49 @@ void testUnusableGuestPointers() {
     freeGuardPage(readOnly);
 }
 
+void* allocateSplitPages() {
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, 2 * GuardPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD previous = 0;
+    if (pages != nullptr && !VirtualProtect(static_cast<std::uint8_t*>(pages) + GuardPageSize, GuardPageSize, PAGE_READONLY, &previous)) {
+        VirtualFree(pages, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    return pages;
+#else
+    void* pages = mmap(nullptr, 2 * GuardPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return nullptr;
+    if (mprotect(static_cast<std::uint8_t*>(pages) + GuardPageSize, GuardPageSize, PROT_READ) != 0) {
+        munmap(pages, 2 * GuardPageSize);
+        return nullptr;
+    }
+    return pages;
+#endif
+}
+
+void freeSplitPages(void* pages) {
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 2 * GuardPageSize);
+#endif
+}
+
+void testSizeOutputAcrossPageBoundary() {
+    Halves halves;
+    void* pages = allocateSplitPages();
+    check(pages != nullptr, "the split pages could not be allocated");
+    auto* bytes = static_cast<std::uint8_t*>(pages);
+    std::memset(bytes, 0xA5, GuardPageSize);
+    const auto output = reinterpret_cast<SizeAlign*>(bytes + GuardPageSize - 8);
+    std::vector<std::uint8_t> before(bytes, bytes + GuardPageSize);
+    expectFailure([&] { sceAgcGetFusedShaderSize_0080(output, &halves.front, &halves.back); });
+    check(std::memcmp(bytes, before.data(), GuardPageSize) == 0, "the versioned size query wrote part of an output that crosses into a read-only page");
+    expectFailure([&] { sceAgcGetFusedShaderSize(output, &halves.front, &halves.back); });
+    check(std::memcmp(bytes, before.data(), GuardPageSize) == 0, "the unversioned size query wrote part of an output that crosses into a read-only page");
+    freeSplitPages(pages);
+}
+
 void testFrontConstantBuffer() {
     Halves halves;
     setFrontConstants(halves, 0x11110000u);
@@ -587,6 +630,7 @@ int main() {
         testResourceMerging();
         testRejections();
         testUnusableGuestPointers();
+        testSizeOutputAcrossPageBoundary();
         testFrontConstantBuffer();
         for (const bool frontConstants : {false, true}) {
             for (const bool lastWord : {false, true}) testBackConstantBuffer(*device, frontConstants, lastWord);
