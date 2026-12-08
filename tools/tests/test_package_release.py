@@ -2442,7 +2442,11 @@ class ReleaseMainTests(unittest.TestCase):
                 "[Vendor](../../3rdparty/example)\n"
                 "[Vendor file](../../3rdparty/example/README.md?plain=1#usage)\n"
                 '[Nested](../../notes(v1(test)).md#usage "Release notes")\n'
-                "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n",
+                "[Bare]( usage.md#run ) [Angle]( \t<usage.md#run> )\n"
+                "[Wrapped](\n\tusage.md#run)\n"
+                "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n"
+                "[Literal](`code` usage.md)\n"
+                "[Blank line](\n\nusage.md)\n",
                 encoding="utf-8",
             )
             (docs / "usage.md").write_text("# Run", encoding="utf-8")
@@ -2465,12 +2469,18 @@ class ReleaseMainTests(unittest.TestCase):
                 f"[Vendor](https://github.com/vendor/example/tree/{pinned})\n",
                 f"[Vendor file](https://github.com/vendor/example/tree/{pinned}/README.md?plain=1#usage)\n",
                 f'[Nested]({github}/blob/{revision}/notes%28v1%28test%29%29.md#usage "Release notes")\n',
+                f"[Bare]( {github}/blob/{revision}/docs/user/usage.md#run ) "
+                f"[Angle]( \t<{github}/blob/{revision}/docs/user/usage.md#run> )\n",
+                "[Wrapped](\n",
+                f"\t{github}/blob/{revision}/docs/user/usage.md#run)\n",
                 "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n",
+                "[Literal](`code` usage.md)\n",
+                "[Blank line](\n",
+                "\n",
+                "usage.md)\n",
             ]
             actual = (output / "guide.md").read_text(encoding="utf-8").splitlines(keepends=True)
-            for index, (line, wanted) in enumerate(zip(actual, expected, strict=True), start=1):
-                with self.subTest(line=index):
-                    self.assertEqual(line, wanted)
+            self.assertEqual(actual, expected)
 
     def test_main_reports_packaging_error_via_parser_error(self):
         with tempfile.TemporaryDirectory() as tmp:

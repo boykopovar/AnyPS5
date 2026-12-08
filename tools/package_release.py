@@ -286,10 +286,13 @@ def release_submodule_links(revision):
     return links
 
 
-def release_link_destinations(masked):
+def release_link_destinations(text, masked):
     boundaries = re.compile(r"[()\s]")
-    for match in re.finditer(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<))", masked):
-        start, end = match.span(1)
+    pattern = re.compile(r"\[[^\]]+\]\(([ \t]*(?:(?:\r\n?|\n)[ \t]*)?)(<[^<>\r\n]*>|(?!<))")
+    for match in pattern.finditer(masked):
+        if match[1] != text[match.start(1):match.end(1)]:
+            continue
+        start, end = match.span(2)
         if start != end:
             yield start, end
             continue
@@ -312,7 +315,7 @@ def release_document(document, repository, revision, submodule_links):
     text = document.read_bytes().decode("utf-8")
     parts = []
     cursor = 0
-    for start, end in release_link_destinations(link_syntax(text)):
+    for start, end in release_link_destinations(text, link_syntax(text)):
         destination = text[start:end]
         angle = destination.startswith("<")
         url = destination[1:-1] if angle else destination
