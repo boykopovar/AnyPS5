@@ -696,6 +696,7 @@ PthreadPrivate::PthreadPrivate(const PthreadAttrPrivate* attr) : _finished(false
     priority.store(explicitSched || !parent ? attrPriority : parent->priority.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (registry.nextThread > static_cast<int>(CPU_CLOCK_ID_MASK))
         throw std::runtime_error("Guest thread CPU clock identifiers are exhausted");
+    if (attr) guardSize = attr->stackAddress ? 0 : attr->_guardsize;
     cpuClockThread = registry.nextThread++;
     registry.threads.emplace(cpuClockThread, this);
 }
@@ -1281,6 +1282,28 @@ static void ApplyJobAffinity(PthreadPrivate& thread, void* handle) {
 }
 #endif
 
+static std::uint64_t GuestThreadMask() {
+    static const std::uint64_t mask = [] {
+        const auto requested = CpuTopology::MaskFromEnvironment("APS5_GUEST_AFFINITY_MASK");
+        if (requested != 0) return requested;
+        if (std::getenv("APS5_GUEST_AFFINITY") == nullptr) return std::uint64_t{0};
+        const auto& layout = CpuTopology::Get();
+        return layout.hybrid ? layout.efficient : std::uint64_t{0};
+    }();
+    return mask;
+}
+
+static void ApplyGuestAffinity(const PthreadPrivate& thread) {
+    const auto mask = GuestThreadMask();
+    if (mask == 0) return;
+    static std::once_flag summary;
+    std::call_once(summary, [mask] {
+        const auto& layout = CpuTopology::Get();
+        std::fprintf(stderr, "[affinity] guest threads -> 0x%llx (hybrid=%d efficient=0x%llx performant=0x%llx process=0x%llx)\n", static_cast<unsigned long long>(mask), layout.hybrid ? 1 : 0, static_cast<unsigned long long>(layout.efficient), static_cast<unsigned long long>(layout.performant), static_cast<unsigned long long>(layout.process));
+    });
+    CpuTopology::PinTraced(thread.name.empty() ? "guest thread" : thread.name.c_str(), nullptr, mask);
+}
+
 struct NativeThreadArgs {
     std::unique_ptr<ThreadArgs> guest;
     std::future<bool> start;
@@ -1313,6 +1336,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
             throw std::runtime_error("Guest thread stack is not fully committed");
         self->threadId = std::this_thread::get_id();
         CurrentGuestState().current = self;
+        ApplyGuestAffinity(*self);
         if (!self->name.empty()) {
             SetThreadDescription(GetCurrentThread(), ThreadDescription(self->name).c_str());
             ApplyJobAffinity(*self, nullptr);
@@ -1351,6 +1375,7 @@ static void* StartNativeThread(void* opaque) {
         self->hostTid = static_cast<int>(gettid());
         RegisterGuestStackMapping(self);
 #endif
+        ApplyGuestAffinity(*self);
         args->initialized.set_value();
     } catch (...) {
         args->initialized.set_exception(std::current_exception());
@@ -1528,7 +1553,10 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;
     registered.unlock();
     if (const auto hook = joinWindowTestHook.exchange(nullptr, std::memory_order_relaxed)) hook(thread);
-    ThreadCancel::Check();
+    if (ThreadCancel::Requested()) {
+        reference.Reset();
+        ThreadCancel::Check();
+    }
     registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     {
@@ -1558,6 +1586,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
                 lock.unlock();
+                reference.Reset();
                 ThreadCancel::Check();
                 lock.lock();
                 thread->_joining = true;
