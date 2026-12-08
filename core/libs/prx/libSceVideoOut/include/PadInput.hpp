@@ -17,6 +17,8 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
@@ -56,6 +58,10 @@ private:
     };
 
     struct InitialInputMapping;
+    struct InputMappingMonitor {
+        std::string titleId;
+        Pad::InputMappingWatch watch;
+    };
 
     explicit PadInput(InitialInputMapping initial);
     explicit PadInput(Pad::InputConfiguration configuration);
@@ -66,7 +72,7 @@ private:
     void dispatchPadChords(DisplayWindow& window);
     void applyRequests(const Pad::InputRequests& requests, bool windowFocused, DisplayWindow& window);
     void startInputMappingWatch(std::string titleId, Pad::InputMappingWatch watch);
-    void watchInputMapping(std::string titleId, Pad::InputMappingWatch watch);
+    void watchInputMapping();
     void publish(std::uint64_t frame, int slot);
     void setMouseMode(bool enabled);
     void pauseMouseMode();
@@ -108,6 +114,8 @@ private:
     std::thread hapticsThread;
     bool hapticsRumbled = false;
     std::atomic<std::chrono::steady_clock::rep> hapticsReconfigureAt{0};
+    std::mutex mappingReloadMutex;
+    std::optional<InputMappingMonitor> mappingMonitor;
     std::thread mappingWatchThread;
     std::atomic<bool> mappingWatchStop{false};
 };

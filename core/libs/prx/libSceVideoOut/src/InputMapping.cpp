@@ -540,6 +540,10 @@ void Pad::InputMappingWatch::RetryLast() {
     retry = true;
 }
 
+void Pad::InputMappingWatch::CompleteRetry(const InputMappingStamp& reloaded) {
+    if (applied == reloaded) retry = false;
+}
+
 Pad::InputMappingStore::InputMappingStore(InputConfiguration initial) : current(std::make_shared<const InputConfiguration>(std::move(initial))) {}
 
 std::shared_ptr<const Pad::InputConfiguration> Pad::InputMappingStore::Snapshot() const {

@@ -778,6 +778,12 @@ void watchStampsAndDebounce() {
     require(watch.Poll(changed), "a setup failure retries the same stamp");
     require(!watch.Poll(changed), "a successful retry consumes the stamp");
     watch.RetryLast();
+    watch.CompleteRetry(first);
+    require(watch.Poll(changed), "reloading a different stamp keeps the retry pending");
+    watch.RetryLast();
+    watch.CompleteRetry(changed);
+    require(!watch.Poll(changed), "reloading the same stamp completes the pending retry");
+    watch.RetryLast();
     useConfig("Cross = KEY:H\n");
     const auto moving = Pad::InputMappingFileStamp("");
     require(!watch.Poll(moving), "a file still being written is not reloaded");

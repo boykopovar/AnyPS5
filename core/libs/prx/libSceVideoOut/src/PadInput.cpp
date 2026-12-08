@@ -449,22 +449,30 @@ bool PadInput::applyMappingSnapshot() {
 }
 
 void PadInput::reloadInputMapping() {
-    if (publishInputMapping(mappings, appTitleId()) != Pad::InputMappingLoadResult::Loaded) return;
+    const auto titleId = appTitleId();
+    {
+        const std::lock_guard lock(mappingReloadMutex);
+        std::optional<Pad::InputMappingStamp> stamp;
+        if (mappingMonitor && titleId == mappingMonitor->titleId) stamp = Pad::InputMappingFileStamp(titleId);
+        if (publishInputMapping(mappings, titleId) != Pad::InputMappingLoadResult::Loaded) return;
+        if (stamp && *stamp == Pad::InputMappingFileStamp(titleId)) mappingMonitor->watch.CompleteRetry(*stamp);
+    }
     applyMappingSnapshot();
     APS5_LOG_CHARS_OUT("Pad: input mapping reloaded");
 }
 
 void PadInput::startInputMappingWatch(std::string titleId, Pad::InputMappingWatch watch) {
-    mappingWatchThread = std::thread([this, titleId = std::move(titleId), watch = std::move(watch)]() mutable {
-        watchInputMapping(titleId, std::move(watch));
-    });
+    mappingMonitor.emplace(InputMappingMonitor{std::move(titleId), std::move(watch)});
+    mappingWatchThread = std::thread([this] { watchInputMapping(); });
     APS5_LOG_CHARS_OUT("Pad: watching the input mapping for changes (ANYPS5_INPUT_WATCH=1)");
 }
 
-void PadInput::watchInputMapping(std::string titleId, Pad::InputMappingWatch watch) {
+void PadInput::watchInputMapping() {
+    auto& [titleId, watch] = *mappingMonitor;
     while (!mappingWatchStop) {
         for (int slice = 0; slice < 10 && !mappingWatchStop; ++slice) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (mappingWatchStop) return;
+        const std::lock_guard lock(mappingReloadMutex);
         if (!watch.Poll(Pad::InputMappingFileStamp(titleId))) continue;
         const auto result = publishInputMapping(mappings, titleId);
         if (result == Pad::InputMappingLoadResult::SetupFailed) watch.RetryLast();

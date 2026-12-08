@@ -126,6 +126,7 @@ public:
     explicit InputMappingWatch(InputMappingStamp applied);
     bool Poll(const InputMappingStamp& current);
     void RetryLast();
+    void CompleteRetry(const InputMappingStamp& reloaded);
 
 private:
     InputMappingStamp applied;
