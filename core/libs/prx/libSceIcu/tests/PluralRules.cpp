@@ -185,6 +185,18 @@ static_assert(std::is_same_v<decltype(&uplrules_selectWithFormat_nid_postfix),
 
 namespace {
 
+void* APS5_VABI HostAllocate(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI HostReallocate(const void*, void* pointer, std::size_t size) {
+    return std::realloc(pointer, size);
+}
+
+void APS5_VABI HostRelease(const void*, void* pointer) {
+    std::free(pointer);
+}
+
 constexpr std::int32_t IllegalArgument = 1;
 constexpr std::array<std::int32_t, 7> Failing{1, 2, 7, 15, 16, 27, 0x7fffffff};
 constexpr std::array<std::int32_t, 4> Passing{0, -128, -124, -1};
@@ -231,6 +243,9 @@ void Run() {
     Require(Unchanged(storage));
 
     std::int32_t status = 0;
+    u_cleanup_nid_postfix();
+    u_setMemoryFunctions_nid_postfix(nullptr, HostAllocate, HostReallocate, HostRelease, &status);
+    Require(status <= 0);
     UPluralRules* realRules = uplrules_openForType_nid_postfix("en", 0, &status);
     if (realRules != nullptr && status <= 0) {
         UEnumeration* keywords = uplrules_getKeywords_nid_postfix(realRules, &status);
@@ -252,6 +267,7 @@ void Run() {
     } else {
         Require(status == 2);
     }
+    u_cleanup_nid_postfix();
 }
 
 } // namespace UplrulesKeywordsAndSelect
