@@ -52,9 +52,11 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -88,6 +90,19 @@ void WriteGuest(T* address, const T& value, const char* message) {
         throw std::invalid_argument(message);
 }
 
+bool GuestWritableWithHostWrite(void* address, std::size_t size) {
+    if (!address)
+        return false;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(address, size);
+        writable = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
 void SetData(WebRtcBuffer& buffer, const std::uint8_t* data, std::size_t size) {
     if (size == 0) {
         buffer.size = 0;
@@ -96,7 +111,7 @@ void SetData(WebRtcBuffer& buffer, const std::uint8_t* data, std::size_t size) {
     if (size > buffer.capacity) {
         const std::size_t capacity = std::max<std::size_t>(size, buffer.capacity + buffer.capacity / 2);
         auto* grown = static_cast<std::uint8_t*>(_Znam_nid_postfix(capacity));
-        if (!GuestWritable_nid_no_patch(grown, size) || !GuestBytes(grown).CopyOut(data, size)) {
+        if (!GuestWritableWithHostWrite(grown, size) || !GuestBytes(grown).CopyOut(data, size)) {
             _ZdaPv_nid_postfix(grown);
             throw std::invalid_argument("App::Parse failed to copy payload data");
         }
@@ -105,7 +120,7 @@ void SetData(WebRtcBuffer& buffer, const std::uint8_t* data, std::size_t size) {
         buffer.data = grown;
         buffer.capacity = capacity;
     } else {
-        if (!GuestWritable_nid_no_patch(buffer.data, size) || !GuestBytes(buffer.data).CopyOut(data, size))
+        if (!GuestWritableWithHostWrite(buffer.data, size) || !GuestBytes(buffer.data).CopyOut(data, size))
             throw std::invalid_argument("App::Parse requires a writable destination buffer");
     }
     buffer.size = size;
@@ -140,7 +155,7 @@ bool APS5_VABI AppCreate_nid_no_patch(const WebRtcRtcpApp* app, std::uint8_t* pa
         throw std::invalid_argument("App::Create requires a packet object, buffer, and index");
     const auto hostApp = ReadGuest(app, "App::Create requires a readable packet object");
     std::size_t hostIndex = ReadGuest(index, "App::Create requires a readable index");
-    if (!GuestWritable_nid_no_patch(index, sizeof(*index)))
+    if (!GuestWritableWithHostWrite(index, sizeof(*index)))
         throw std::invalid_argument("App::Create requires a writable index");
     if (hostIndex > maxLength)
         throw std::invalid_argument("App::Create index exceeds maxLength");
@@ -158,7 +173,7 @@ bool APS5_VABI AppCreate_nid_no_patch(const WebRtcRtcpApp* app, std::uint8_t* pa
         hostIndex = 0;
         WriteGuest(index, hostIndex, "App::Create requires a writable index");
     }
-    if (!GuestWritable_nid_no_patch(packet + hostIndex, totalLength))
+    if (!GuestWritableWithHostWrite(packet + hostIndex, totalLength))
         throw std::invalid_argument("App::Create requires a writable destination buffer");
     std::vector<std::uint8_t> encoded(totalLength);
     const std::size_t words = (totalLength - HeaderLength) / 4;
@@ -195,7 +210,7 @@ void* const Vtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc4rtcp3AppC1Ev_nid_postfix(WebRtcRtcpApp* app) {
-    if (!app || !GuestWritable_nid_no_patch(app, sizeof(*app)))
+    if (!app || !GuestWritableWithHostWrite(app, sizeof(*app)))
         throw std::invalid_argument("App constructor requires a writable packet object");
     WebRtcRtcpApp host{};
     host.vtable = Vtable + 2;
@@ -203,7 +218,7 @@ void APS5_VABI _ZN6webrtc4rtcp3AppC1Ev_nid_postfix(WebRtcRtcpApp* app) {
 }
 
 bool APS5_VABI _ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(WebRtcRtcpApp* app, const WebRtcRtcpCommonHeader* packet) {
-    if (!app || !GuestWritable_nid_no_patch(app, sizeof(*app)))
+    if (!app || !GuestWritableWithHostWrite(app, sizeof(*app)))
         throw std::invalid_argument("App::Parse requires a writable packet object");
     if (!packet)
         throw std::invalid_argument("App::Parse requires a common header");
