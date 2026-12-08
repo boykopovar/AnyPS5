@@ -16,10 +16,10 @@ def output_key(paths, directory, output):
     return paths.normcase(paths.normpath(paths.join(directory, output)))
 
 
-def latest_ninja_outputs(log, paths, build_directory):
+def latest_ninja_outputs(log, paths, build_directory, encoding):
     if not stat.S_ISREG(log.stat().st_mode):
         raise ValueError(f"{log}: Ninja log must be a regular file")
-    with log.open(encoding="utf-8-sig") as source:
+    with log.open(encoding=encoding) as source:
         if source.readline().rstrip("\n") not in NINJA_LOG_HEADERS:
             raise ValueError(f"{log}: unsupported Ninja build log header")
         outputs = {}
@@ -37,7 +37,7 @@ def latest_ninja_outputs(log, paths, build_directory):
     return outputs
 
 
-def add_ninja_timings(units, log, build_directory):
+def add_ninja_timings(units, log, build_directory, encoding):
     directories = [directory for directory, _ in units]
     candidates = directories + ([build_directory] if build_directory else [])
     paths = ntpath if any(ntpath.splitdrive(directory)[0] for directory in candidates) else posixpath
@@ -46,7 +46,7 @@ def add_ninja_timings(units, log, build_directory):
             build_directory = paths.commonpath(directories) if directories else "."
         except ValueError:
             raise ValueError("compile directories have no common root; specify --ninja-build-dir") from None
-    outputs = latest_ninja_outputs(log, paths, build_directory)
+    outputs = latest_ninja_outputs(log, paths, build_directory, encoding)
     compile_outputs = set()
     entries_without_output = 0
     for (directory, _), records in units.items():
@@ -77,9 +77,12 @@ def main(argv=None):
     parser.add_argument("database", type=Path)
     parser.add_argument("--ninja-log", type=Path, help="add timings from this saved Ninja build log")
     parser.add_argument("--ninja-build-dir", help="original Ninja working directory for relative log paths")
+    parser.add_argument("--ninja-log-encoding", help="Python text encoding of the saved Ninja log (default: utf-8-sig)")
     args = parser.parse_args(argv)
     if args.ninja_build_dir is not None and args.ninja_log is None:
         parser.error("--ninja-build-dir requires --ninja-log")
+    if args.ninja_log_encoding is not None and args.ninja_log is None:
+        parser.error("--ninja-log-encoding requires --ninja-log")
     try:
         if not stat.S_ISREG(args.database.stat().st_mode):
             raise ValueError(f"{args.database}: compilation database must be a regular file")
@@ -94,8 +97,9 @@ def main(argv=None):
             units.setdefault((item["directory"], item["file"]), []).append(record)
         timing = None
         if args.ninja_log is not None:
-            timing = add_ninja_timings(units, args.ninja_log, args.ninja_build_dir)
-    except (OSError, ValueError, RecursionError) as error:
+            encoding = "utf-8-sig" if args.ninja_log_encoding is None else args.ninja_log_encoding
+            timing = add_ninja_timings(units, args.ninja_log, args.ninja_build_dir, encoding)
+    except (OSError, ValueError, RecursionError, LookupError) as error:
         parser.error(str(error))
     report = {"entries": len(entries), "units": [
         {"directory": directory, "file": file, "variants": len(records), "records": records}

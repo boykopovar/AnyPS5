@@ -281,6 +281,7 @@ with this syntax checker.
 
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
+Pass `--ninja-log <path>` to include build timings. The log defaults to UTF-8. For a log saved by an ANSI Windows Ninja build, pass its original code page with `--ninja-log-encoding`, for example `--ninja-log-encoding cp1252`.
 
 ## Pinned frame replay comparisons
 

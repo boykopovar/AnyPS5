@@ -126,6 +126,25 @@ class Tests(unittest.TestCase):
 
 
 
+    def test_saved_ninja_log_can_use_its_original_code_page(self):
+        database = self.root / "compile_commands.json"
+        log = self.root / ".ninja_log"
+        database.write_text(json.dumps([
+            {"directory": "Z:/build", "file": "café.c", "command": "cc -c café.c", "output": "café.o"},
+        ]), encoding="utf-8")
+        log.write_bytes("# ninja log v5\n1\t24\t0\tcafé.o\tcompile\n".encode("cp1252"))
+        result = self.run_tool(database, "--ninja-log", log, "--ninja-log-encoding", "cp1252")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["ninja_timings"]["matched_compile_outputs"], 1)
+        self.assertEqual(report["units"][0]["records"][0]["ninja_duration_ms"], 23)
+        invalid = self.run_tool(database, "--ninja-log", log, "--ninja-log-encoding", "missing-code-page")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("unknown encoding", invalid.stderr)
+        no_log = self.run_tool(database, "--ninja-log-encoding", "cp1252")
+        self.assertEqual(no_log.returncode, 2)
+        self.assertIn("--ninja-log-encoding requires --ninja-log", no_log.stderr)
+
     def test_ninja_log_joins_latest_outputs_and_reports_coverage(self):
         db = self.root / "compile_commands.json"
         log = self.root / ".ninja_log"
