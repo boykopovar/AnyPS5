@@ -40,7 +40,7 @@ struct HostImport {
     std::shared_ptr<const GuestAllocations::Range> range {};
     std::vector<std::shared_ptr<const GuestAllocations::Range>> ranges {};
     // Identity for the life of this import (see HostImportSerial); 0 until first asked for.
-    std::uint64_t serial = 0;
+    mutable std::uint64_t serial = 0;
     bool unwatched = false;
     bool settleOnDemand = false;
     bool dmaBuf = false;
@@ -439,7 +439,7 @@ public:
     void AllowPassStaging() { passStaging = true; }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
-    bool HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const;
+    std::vector<const ImageMirror*> HeldMirrors() const;
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
@@ -541,6 +541,8 @@ public:
     bool SpaceOnly() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
+    bool RebaseSpace();
+    void AbandonSpace();
     bool SpaceHeld() const;
     void HoldSpaceThrough(std::uint64_t recorder, std::uint64_t serial);
     bool ReleaseCompletedSpace(std::uint64_t recorder, std::uint64_t completedThrough);
@@ -589,6 +591,7 @@ private:
         std::shared_ptr<Buffer> buffer;
         // Guest bytes as uploaded; write-back only stores bytes the GPU changed.
         std::vector<std::byte> uploaded {};
+        std::uint64_t uploadedBegin = 0;
         // Registered allocation that is imported: its bytes are read from live guest memory, not a snapshot.
         bool hostBacked = false;
         // Set when the region is served by an imported allocation; nothing is copied or written back.
@@ -720,6 +723,23 @@ private:
     std::uint64_t spaceHeldBy = 0;
     std::unique_ptr<RetainedAddressSpace> retention;
     void ensureRetention();
+    bool takeSpace(std::shared_ptr<const AddressSpace> current);
+    struct SpaceOwner {
+        std::uint64_t begin;
+        std::uint64_t end;
+        std::uint64_t bufferEnd;
+        std::uint64_t directSerial;
+        std::weak_ptr<ImageMirror> mirror;
+        std::weak_ptr<Buffer> buffer;
+        bool writable;
+        bool runCut;
+        bool sparse;
+        bool hostBacked;
+    };
+    std::vector<SpaceOwner> spaceOwners;
+    bool spaceOwnersNoted = false;
+    bool spaceOwnersUsable = false;
+    void noteSpaceOwners();
     mutable std::uint64_t tableSerial = 0;
     mutable std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> tableRanges;
     // Import registry epoch when `direct` pointers were taken at acquire time; they are reused while
