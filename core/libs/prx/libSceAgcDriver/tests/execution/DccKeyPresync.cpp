@@ -334,6 +334,16 @@ void RunView(AgcDriver::VulkanDevice& device, const Scenario& scenario) {
     device.WaitIdle();
 }
 
+void RunSingleComponentColor(AgcDriver::VulkanDevice& device, const Scenario& color) {
+    Reset(color);
+    std::memset(color.keys, 0x80, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    RunView(device, color);
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+        Require(color.output[thread * 4u] == 0x3f800000u, "single-component color did not sample the 1110 fast-clear value");
+    }
+}
+
 std::uint64_t GuestBytes(const Scenario& scenario) {
     const std::span<const std::uint32_t> texture(scenario.sampleData.data() + 4, 8);
     return AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(texture)).guestBytes;
@@ -402,6 +412,7 @@ int main() {
         GuestBlock storedOutput;
         const auto clearView = Prepare(twoFormats.Data(), clearOutput.Data(), Format88Unorm);
         const auto storedView = Prepare(twoFormats.Data(), storedOutput.Data(), Format565Unorm);
+        RunSingleComponentColor(*device, Prepare(twoFormats.Data(), clearOutput.Data(), Format16Unorm));
         RunTwoFormatViews(*device, clearView, storedView);
         RunMixedWordKeys(*device, fills);
         RunWordFillKeyBytes(*device, fills);
