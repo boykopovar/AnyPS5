@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionProgress.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/QueueCensus.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -77,6 +78,7 @@ struct Submission {
     std::uint64_t serial;
     std::uint32_t queue;
     std::vector<std::uint32_t> commands;
+    std::shared_ptr<const std::vector<std::uint32_t>> censusCommands;
     std::shared_ptr<SubmissionProgress> progress;
 
     std::shared_ptr<const ShaderRegistry> shaders;
@@ -117,8 +119,11 @@ struct Submission {
         std::shared_ptr<const PreparedWaits> waits{};
         std::uint64_t copiedAt = 0;
         bool copiedUnderWrite = false;
+        std::size_t copiedWords = 0;
+        std::shared_ptr<const std::vector<std::uint32_t>> source{};
     };
     std::vector<IndirectSegment> indirectSegments;
+    std::size_t loweredPackets = 0;
 };
 
 struct QueueWorker {
@@ -129,6 +134,7 @@ struct QueueWorker {
     std::uint64_t executingWaitFree = 0;
     bool executingWaits = false;
     alignas(64) std::atomic<std::uint64_t> executingPacket{0};
+    QueueCensusSegment census;
     std::thread thread;
 };
 
