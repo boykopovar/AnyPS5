@@ -139,6 +139,7 @@ void DisplayWindow::Destroy() noexcept {
     removeSubclass();
     SDL_DestroyWindow(window);
     window = nullptr;
+    shownTitle.clear();
     borderless = false;
 }
 
@@ -208,30 +209,25 @@ void DisplayWindow::DrawableSize(std::uint32_t& width, std::uint32_t& height) co
 
 void DisplayWindow::UpdateTitle() {
     require(window != nullptr, "window must exist before updating title");
-    static const AppTitle title = GetAppTitle_nid_postfix();
-    static auto fpsStart = std::chrono::steady_clock::now();
-    static std::uint64_t fpsFrames = 0;
-    static double currentFps = 0.0;
-    const auto now = std::chrono::steady_clock::now();
     frameNum++;
-    fpsFrames++;
-    const double elapsed = std::chrono::duration<double>(now - fpsStart).count();
-    bool fpsWindowClosed = false;
-    if (elapsed >= 2.0) {
-        currentFps = static_cast<double>(fpsFrames) / elapsed;
-        fpsStart = now;
-        fpsFrames = 0;
-        fpsWindowClosed = true;
-    }
-    if (WindowTitleUpdate::ShouldPush(frameNum, fpsWindowClosed)) {
-        WindowTitleUpdate::Pipelines pipelines;
-        AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
-        char text[256];
-        std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)%s", title.value, currentFps, static_cast<unsigned long long>(frameNum), WindowTitleUpdate::PipelineSuffix(pipelines).c_str());
-        SDL_SetWindowTitle(window, text);
-    }
+    if (titleUpdate.Flip(frameNum, WindowTitleUpdate::Clock::now())) pushTitle();
     if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch());
-    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, currentFps);
+    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, titleUpdate.Fps());
+}
+
+void DisplayWindow::RefreshTitle() {
+    if (window != nullptr && titleUpdate.Refresh(WindowTitleUpdate::Clock::now())) pushTitle();
+}
+
+void DisplayWindow::pushTitle() {
+    static const AppTitle title = GetAppTitle_nid_postfix();
+    WindowTitleUpdate::Pipelines pipelines;
+    AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
+    char text[256];
+    std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), WindowTitleUpdate::PipelineSuffix(pipelines).c_str());
+    if (shownTitle == text) return;
+    shownTitle = text;
+    SDL_SetWindowTitle(window, text);
 }
 
 void DisplayWindow::installSubclass() {
