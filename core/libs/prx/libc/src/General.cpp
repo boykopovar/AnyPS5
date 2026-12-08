@@ -1312,14 +1312,8 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
         const auto required = path.size() + 1;
         if (buffer) {
             if (size < required) { errno = 34; return nullptr; }
-            try {
-                if (GuestCopyOut_nid_no_patch(buffer, path.c_str(), required)) return buffer;
-            } catch (const std::bad_alloc&) {
-                throw;
-            } catch (const std::exception&) {
-            }
-            errno = 14;
-            return nullptr;
+            if (!GuestCopyOut_nid_no_patch(buffer, path.c_str(), required)) { errno = 14; return nullptr; }
+            return buffer;
         }
         auto* const allocated = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(required));
         if (!allocated) { errno = 12; return nullptr; }

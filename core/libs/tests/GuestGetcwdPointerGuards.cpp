@@ -131,13 +131,14 @@ int main() {
     });
     *__error_nid_postfix() = 0;
     Require(getcwd_nid_postfix(untouched, required - 1) == nullptr && *__error_nid_postfix() == 34);
-    *__error_nid_postfix() = 0;
-    Require(getcwd_nid_postfix(untouched, sizeof(untouched)) == nullptr && *__error_nid_postfix() == 14);
-    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
-        throw std::filesystem::filesystem_error("host write hook failure", std::make_error_code(std::errc::permission_denied));
-    });
-    *__error_nid_postfix() = 0;
-    Require(getcwd_nid_postfix(untouched, sizeof(untouched)) == nullptr && *__error_nid_postfix() == 14);
+    bool propagated = false;
+    *__error_nid_postfix() = 71;
+    try {
+        static_cast<void>(getcwd_nid_postfix(untouched, sizeof(untouched)));
+    } catch (const std::runtime_error& failure) {
+        propagated = std::strcmp(failure.what(), "host write hook failure") == 0;
+    }
+    Require(propagated && *__error_nid_postfix() == 71);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
         throw std::bad_alloc();
     });
