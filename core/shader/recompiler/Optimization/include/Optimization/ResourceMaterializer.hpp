@@ -32,6 +32,7 @@ struct ImageTableSamplerElement {
     std::array<std::uint32_t, 4> words{};
     bool compare = false;
     bool point = false;
+    bool integerBorder = false;
 
     bool operator==(const ImageTableSamplerElement& other) const = default;
 };
