@@ -2459,6 +2459,8 @@ class ReleaseMainTests(unittest.TestCase):
             subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{pinned},3rdparty/example"], check=True)
             subprocess.run([*git, "commit", "--quiet", "-m", "release"], check=True)
             revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run([*git, "sparse-checkout", "set", "--cone", "docs/user"], check=True)
+            self.assertFalse((root / "core").exists())
             with patch.object(package_release, "ROOT", root.resolve()), patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/fork"}):
                 self.assertEqual(package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision]), 0)
             github = f"https://github.com/owner/fork"

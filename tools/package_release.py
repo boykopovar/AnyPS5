@@ -265,16 +265,19 @@ def package(platform, build, output, version):
         promote_native_assets(staging, output)
 
 
-def release_submodule_links(revision):
+def release_link_targets(revision):
     git = ["git", "-C", str(ROOT)]
-    tree = subprocess.check_output([*git, "ls-tree", "-rz", revision], encoding="utf-8")
+    tree = subprocess.check_output([*git, "ls-tree", "-rzt", revision], encoding="utf-8")
+    directories = {"."}
     commits = {}
     for item in tree.split("\0"):
-        if item.startswith("160000 commit "):
+        if item.startswith("040000 tree "):
+            directories.add(item.split("\t", 1)[1])
+        elif item.startswith("160000 commit "):
             metadata, path = item.split("\t", 1)
             commits[path] = metadata.rsplit(" ", 1)[1]
     if not commits:
-        return {}
+        return directories, {}
     modules = configparser.ConfigParser(interpolation=None)
     modules.read_string(subprocess.check_output([*git, "show", f"{revision}:.gitmodules"], encoding="utf-8"))
     links = {}
@@ -283,7 +286,7 @@ def release_submodule_links(revision):
         if path in commits:
             url = modules[section]["url"].removesuffix(".git")
             links[path] = f"{url}/tree/{commits[path]}" if url.startswith("https://github.com/") else url
-    return links
+    return directories, links
 
 
 def release_link_destinations(text, masked):
@@ -309,7 +312,7 @@ def release_link_destinations(text, masked):
                 break
 
 
-def release_document(document, repository, revision, submodule_links):
+def release_document(document, repository, revision, directories, submodule_links):
     from check_conventions import BACKSLASH_ESCAPE, link_syntax
 
     text = document.read_bytes().decode("utf-8")
@@ -337,8 +340,9 @@ def release_document(document, repository, revision, submodule_links):
                 upstream_path += "/" + quote(location.relative_to(submodule).as_posix())
             absolute = urlunsplit((upstream.scheme, upstream.netloc, upstream_path, url.query, url.fragment))
         else:
-            route = "tree" if target.is_dir() else "blob"
-            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(location.as_posix())}", url.query, url.fragment))
+            name = location.as_posix()
+            route = "tree" if name in directories else "blob"
+            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(name)}", url.query, url.fragment))
         parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
         cursor = end
     parts.append(text[cursor:])
@@ -361,9 +365,9 @@ def collect_docs(source, output, revision=None):
         if checkout != revision:
             raise ValueError("Documentation release revision must match the checkout's HEAD")
         try:
-            submodule_links = release_submodule_links(revision)
+            directories, submodule_links = release_link_targets(revision)
         except (configparser.Error, subprocess.CalledProcessError) as error:
-            raise ValueError(f"Cannot read submodule links at {revision}: {error}") from error
+            raise ValueError(f"Cannot read release link targets at {revision}: {error}") from error
     if not source.is_dir():
         raise RuntimeError(f"Documentation source is not a directory: {source}")
     documents = sorted(document for document in source.rglob("*.md") if document.is_file())
@@ -382,7 +386,7 @@ def collect_docs(source, output, revision=None):
             if revision is None:
                 shutil.copy2(document, target)
             else:
-                target.write_bytes(release_document(document, repository, revision, submodule_links))
+                target.write_bytes(release_document(document, repository, revision, directories, submodule_links))
                 shutil.copystat(document, target)
         try:
             for document in documents:
