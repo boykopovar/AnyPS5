@@ -42,7 +42,7 @@ def git(repo, *args, check=True):
 
 
 def lines(repo, *args):
-    return [line for line in git(repo, *args).stdout.splitlines() if line]
+    return [line for line in git(repo, *args).stdout.split("\n") if line]
 
 
 def names(repo, *args):

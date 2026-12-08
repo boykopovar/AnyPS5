@@ -551,6 +551,17 @@ class GitListTests(unittest.TestCase):
             self.make_repo(directory)
             self.assertEqual(len(check_main_sync.lines(Path(directory), 'rev-list', 'HEAD')), 1)
 
+    def test_subject_with_unicode_separator_keeps_the_pr_commit(self):
+        import subprocess as sp
+        with tempfile.TemporaryDirectory() as directory:
+            self.make_repo(directory)
+            (Path(directory) / "a.txt").write_text("new content", encoding="utf-8")
+            sp.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-qam", "fix: subject\u2028continued (#1234)"], check=True)
+            sha = sp.check_output(["git", "-C", directory, "rev-parse", "--short", "HEAD"], text=True).strip()
+            found = check_main_sync.merged_pull_requests(Path(directory), "HEAD^", "HEAD", ["a.txt"])
+            self.assertEqual(found, {1234: sha})
+
     def test_names_returns_the_tracked_file_names(self):
         with tempfile.TemporaryDirectory() as directory:
             self.make_repo(directory)
