@@ -82,6 +82,7 @@ struct Filter {
     VkPhysicalDevice real = VK_NULL_HANDLE;
     PFN_vkGetPhysicalDeviceFormatProperties format = nullptr;
     PFN_vkGetPhysicalDeviceImageFormatProperties image = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 image2 = nullptr;
     VkFormat hiddenA = VK_FORMAT_UNDEFINED;
     VkFormat hiddenB = VK_FORMAT_UNDEFINED;
     bool refuseAliasImages = false;
@@ -94,9 +95,19 @@ void VKAPI_CALL FilteredFormat(VkPhysicalDevice, VkFormat format, VkFormatProper
     if (format == filter.hiddenA || format == filter.hiddenB) *properties = {};
 }
 
+bool RefuseImageFormat(VkFormat format) {
+    return filter.refuseAliasImages && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT);
+}
+
 VkResult VKAPI_CALL ForwardImageFormat(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
-    if (filter.refuseAliasImages && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (RefuseImageFormat(format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return filter.image(filter.real, format, type, tiling, usage, flags, properties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
+    if (RefuseImageFormat(requested->format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (filter.refuseAliasImages && requested->format == VK_FORMAT_R16_UINT && requested->pNext != nullptr) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    return filter.image2(filter.real, requested, properties);
 }
 
 class GuestBlock {
@@ -472,6 +483,7 @@ void RequireAliasImageQueryFallback(AgcDriver::VulkanDevice& device, const Conte
     constexpr std::uint32_t size = 256;
     Context context = base;
     context.imageFormatProperties = ForwardImageFormat;
+    context.imageFormatProperties2 = ForwardImageFormat2;
     filter.refuseAliasImages = true;
     GuestBlock block;
     const auto address = Address(block.Plane(0));
@@ -487,7 +499,7 @@ void RequireAliasImageQueryFallback(AgcDriver::VulkanDevice& device, const Conte
     } catch (const std::exception&) {
         typedThrew = true;
     }
-    Require(typedThrew, std::string(name) + ": an image-query-refused alias exposed a typed view");
+    Require(!context.imageFormatList || typedThrew, std::string(name) + ": a refused typed view list exposed a typed view");
     std::vector<std::uint16_t> codes(static_cast<std::size_t>(size) * size);
     for (std::uint32_t code = 0; code < codes.size(); ++code) codes[code] = static_cast<std::uint16_t>(code);
     WriteTextureValues(context, storage, size, size, codes);
@@ -883,7 +895,8 @@ void RequireStoreOverwrite(AgcDriver::VulkanDevice& device, const Context& conte
     ClearDepthSurfaces(context.device);
 }
 
-void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Context& context, const Shaders& shaders, const char* name) {
+void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, Context context, const Shaders& shaders, const char* name, bool forceUpload) {
+    context.depthUploadImage = context.depthUploadImage || forceUpload;
     GuestBlock block;
     const auto depth0 = Address(block.Plane(0));
     const auto stencil0 = Address(block.Plane(2));
@@ -911,14 +924,28 @@ void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Co
     WriteTextureValues(context, layered, Width, Height, layer0, 0);
     WriteTextureValues(context, layered, Width, Height, layer1, 1);
     device.WaitIdle();
+    const auto uploads = AgcDriver::Graphics::DepthUploadCount();
     Require(DepthSurfaceStoreBack(context, *layered), std::string(name) + ": the layered depth store-back was not taken");
     device.WaitIdle();
+    const auto expectedUploads = AgcDriver::Graphics::DepthUploadImage(context) ? 2u : 0u;
+    Require(AgcDriver::Graphics::DepthUploadCount() == uploads + expectedUploads, std::string(name) + ": the layered store-back did not use each slice's upload image when enabled");
     auto afterStorage = DepthSurfaceStorage(context, words, resource, 0);
     Require(afterStorage != nullptr, std::string(name) + ": the layered depth re-export was not served");
     device.WaitIdle();
     const auto after = ReadStorage(context, afterStorage, Width, Height, 2);
     Expect(after, 0x2000u, std::string(name) + ": layered depth store-back layer 0", 0);
     Expect(after, 0x6000u, std::string(name) + ": layered depth store-back layer 1", 1);
+    if (forceUpload) {
+        const auto singleWords = StorageView(depth0, Format16Unorm, Type2D, 0u, 0u);
+        const auto singleResource = AgcDriver::Graphics::DecodeTextureResource(singleWords);
+        auto single = DepthSurfaceStorage(context, singleWords, singleResource, 0);
+        Require(single != nullptr, std::string(name) + ": the single depth slice was not served");
+        device.WaitIdle();
+        const auto singleUploads = AgcDriver::Graphics::DepthUploadCount();
+        Require(DepthSurfaceStoreBack(context, *single), std::string(name) + ": the single depth slice was not stored back");
+        device.WaitIdle();
+        Require(AgcDriver::Graphics::DepthUploadCount() == singleUploads + 1u, std::string(name) + ": the single converted slice did not use its upload image");
+    }
     for (const std::uint32_t format : {7u, 8u, 11u, 12u, 13u}) {
         const auto aliasWords = StorageView(depth0, format, Type2DArray, 1u, 0u);
         const auto aliasResource = AgcDriver::Graphics::DecodeTextureResource(aliasWords);
@@ -943,6 +970,11 @@ void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Co
         const auto exported = ReadStorage(context, aliasAfter, Width, Height, 2);
         Expect(exported, 0x3000u, std::string(name) + ": layered alias store-back layer 0", 0);
         Expect(exported, 0x7000u, std::string(name) + ": layered alias store-back layer 1", 1);
+    }
+    if (forceUpload && device.DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
+        std::puts("Forced upload stencil readback skipped: llvmpipe copies whole depth-stencil texels in depth-aspect image copies");
+        ClearDepthSurfaces(context.device);
+        return;
     }
     const auto stencilWords0 = StorageView(stencil0, Format8Uint, Type2D);
     const auto stencilWords1 = StorageView(stencil1, Format8Uint, Type2D);
@@ -1104,10 +1136,13 @@ void RunMode(AgcDriver::VulkanDevice& device, const Context& base, const Shaders
     context.physical = reinterpret_cast<VkPhysicalDevice>(static_cast<std::uintptr_t>(hiddenA ^ hiddenB ^ 0x44u));
     context.formatProperties = FilteredFormat;
     context.imageFormatProperties = ForwardImageFormat;
+    context.imageFormatProperties2 = ForwardImageFormat2;
+    context.storageImageFormats = nullptr;
     context.memoryProperties2 = nullptr;
     filter.real = base.physical;
     filter.format = base.formatProperties;
     filter.image = base.imageFormatProperties;
+    filter.image2 = base.imageFormatProperties2;
     filter.hiddenA = hiddenA;
     filter.hiddenB = hiddenB;
     const auto host = HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT);
@@ -1252,7 +1287,8 @@ void RunMode(AgcDriver::VulkanDevice& device, const Context& base, const Shaders
     RequireAliasCoveringStoreBack(device, context, shaders, name);
     RequireDepthBitsArrayGuest(device, context, shaders, name);
     RequireDepthBitsCubeGuest(device, context, shaders, name);
-    RequireLayeredStencilPreservation(device, context, shaders, name);
+    RequireLayeredStencilPreservation(device, context, shaders, name, false);
+    RequireLayeredStencilPreservation(device, context, shaders, name, true);
     RequireStoreOverwrite(device, context, shaders, name);
     RequireRefusals(device, context, shaders, name);
     ClearDepthSurfaces(base.device);

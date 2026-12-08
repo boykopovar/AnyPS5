@@ -49,6 +49,7 @@
 #include <vector>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1121,11 +1122,34 @@ int KernelSetProcessProperty_nid_no_patch(const void* name, std::int64_t value1,
 
 int APS5_VABI sceKernelUuidCreate(std::uint32_t* uuid) {
     if (!uuid) return sceInvalidArgument;
-    std::array<std::uint32_t, 4> value;
-    HostEntropy_nid_no_patch(value.data(), sizeof(value));
-    value[1] = (value[1] & 0x0fffffffu) | 0x40000000u;
-    value[2] = (value[2] & 0xffffff3fu) | 0x80u;
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), sizeof(value))) return SCE_KERNEL_ERROR_EFAULT;
+    static std::mutex uuidMutex;
+    static bool uuidSeeded = false;
+    static std::array<std::uint8_t, 8> uuidClockAndNode;
+    static std::uint64_t uuidLastTime = 0;
+    std::uint64_t time;
+    std::array<std::uint8_t, 8> clockAndNode;
+    {
+        std::lock_guard guard(uuidMutex);
+        if (!uuidSeeded) {
+            HostEntropy_nid_no_patch(uuidClockAndNode.data(), uuidClockAndNode.size());
+            uuidClockAndNode[0] = static_cast<std::uint8_t>((uuidClockAndNode[0] & 0x3fu) | 0x80u);
+            uuidClockAndNode[2] = static_cast<std::uint8_t>(uuidClockAndNode[2] | 0x01u);
+            uuidSeeded = true;
+        }
+        constexpr std::uint64_t gregorianToUnix100ns = 12219292800ull * 10000000ull;
+        const std::uint64_t now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 100) + gregorianToUnix100ns;
+        time = now > uuidLastTime ? now : uuidLastTime + 1;
+        uuidLastTime = time;
+        clockAndNode = uuidClockAndNode;
+    }
+    std::array<std::uint8_t, 16> value;
+    for (int i = 0; i < 4; ++i) value[i] = static_cast<std::uint8_t>(time >> (8 * i));
+    value[4] = static_cast<std::uint8_t>(time >> 32);
+    value[5] = static_cast<std::uint8_t>(time >> 40);
+    value[6] = static_cast<std::uint8_t>(time >> 48);
+    value[7] = static_cast<std::uint8_t>(((time >> 56) & 0x0fu) | 0x10u);
+    std::memcpy(value.data() + 8, clockAndNode.data(), clockAndNode.size());
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
 }
 
@@ -1182,6 +1206,30 @@ static int IoPermission(int operation, void* parameters) {
     return 0;
 }
 
+static int ExtendedFpuState(int operation, void* parameters) {
+    constexpr int i386GetXfpustate = 11;
+    constexpr std::uint32_t firstRejectedLength = 1024;
+    constexpr std::uint32_t largestAcceptedLength = 512;
+    std::uint64_t address = 0;
+    std::uint32_t length = 0;
+    if (operation == i386GetXfpustate) {
+        std::uint32_t arguments[2];
+        if (!GuestCopyIn_nid_no_patch(arguments, parameters, sizeof(arguments))) return SysarchFailure(guestFault);
+        address = arguments[0];
+        length = arguments[1];
+    } else {
+        unsigned char arguments[16];
+        if (!GuestCopyIn_nid_no_patch(arguments, parameters, sizeof(arguments))) return SysarchFailure(guestFault);
+        std::memcpy(&address, arguments, sizeof(address));
+        std::memcpy(&length, arguments + 8, sizeof(length));
+    }
+    if (length >= firstRejectedLength) return SysarchFailure(guestInvalid);
+    if (length == 0) return 0;
+    if (length > largestAcceptedLength) NotImplemented_nid_no_patch("sysarch: XFPUSTATE length between the largest measured accepted and smallest rejected");
+    if (address == 0) return SysarchFailure(guestFault);
+    NotImplemented_nid_no_patch("sysarch: copying out the extended FPU state");
+}
+
 int APS5_VABI sysarch(int operation, void* parameters) {
     constexpr int i386GetLdt = 0;
     constexpr int i386SetLdt = 1;
@@ -1206,6 +1254,7 @@ int APS5_VABI sysarch(int operation, void* parameters) {
     }
     if (operation == i386GetLdt || operation == i386SetLdt) return SysarchFailure(guestInvalid);
     if (operation == i386GetIoperm || operation == i386SetIoperm) return IoPermission(operation, parameters);
+    if (std::find(xfpuStateOperations.begin(), xfpuStateOperations.end(), operation) != xfpuStateOperations.end()) return ExtendedFpuState(operation, parameters);
     const bool i386 = operation == i386GetFsBase || operation == i386GetGsBase;
     if (!i386 && operation != getFsBase && operation != getGsBase && operation != setGsBase && operation != i386SetGsBase)
         NotImplemented_nid_no_patch(("sysarch: operation " + std::to_string(operation)).c_str());
