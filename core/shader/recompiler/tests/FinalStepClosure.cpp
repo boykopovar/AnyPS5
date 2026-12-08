@@ -1,4 +1,4 @@
-#include "SpirvBackend/SpirvOptimizer.hpp"
+#include "SpirvBackend/SpirvSpecializedFinalStep.hpp"
 #include <spirv-tools/libspirv.hpp>
 #include <cstdint>
 #include <cstdio>
