@@ -93,6 +93,8 @@ protected:
         return result;
     }
 
+    bool hasOpenContext() const { return context && avcodec_is_open(context); }
+
     bool tryReopen(std::vector<std::uint8_t> replacement) {
         avcodec_free_context(&context);
         extradata = std::move(replacement);
@@ -204,7 +206,15 @@ class AacDecoder final : public FfmpegDecoder {
 public:
     AacDecoder(std::int32_t wordSize, bool adts, bool highEfficiency, std::vector<AacLayout> layouts)
         : FfmpegDecoder(AV_CODEC_ID_AAC, wordSize, layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), highEfficiency ? Sbr::Implicit : Sbr::Absent, 0)),
-          adts(adts), highEfficiency(highEfficiency), sbr(highEfficiency ? Sbr::Implicit : Sbr::Absent), layouts(std::move(layouts)) {}
+          adts(adts), highEfficiency(highEfficiency), sbr(highEfficiency ? Sbr::Implicit : Sbr::Absent), createdLayouts(layouts), layouts(std::move(layouts)) {}
+
+    void Reset() override {
+        const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
+        if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
+        layouts = createdLayouts;
+        sbr = createdSbr;
+        tryReopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
+    }
 
     DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {
         if (!adts) return decodeAccessUnit(data, size, pcm, pcmSize);
@@ -261,6 +271,7 @@ private:
     bool adts;
     bool highEfficiency;
     Sbr sbr;
+    std::vector<AacLayout> createdLayouts;
     std::vector<AacLayout> layouts;
 };
 

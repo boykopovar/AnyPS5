@@ -723,6 +723,25 @@ static void CheckInitParam() {
     Require(sceNetInit_nid_postfix() == 0);
 }
 
+static void CheckSendNeverConnected() {
+    const int fresh = sceNetSocket("never-connected", 2, 1, 6);
+    const int listener = sceNetSocket("never-connected-listener", 2, 1, 6);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(fresh >= 0 && listener >= 0);
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 4) == 0);
+    bool refused = true;
+    for (const int descriptor : {fresh, listener}) {
+        char byte = 'x';
+        NetIovec out[] = {{&byte, 1}};
+        NetMsghdr message{nullptr, 0, out, 1, nullptr, 0, 0};
+        refused = refused && Failed(sceNetSend(descriptor, "x", 1, 0), 57);
+        refused = refused && Failed(sceNetSendto(descriptor, "x", 1, 0, nullptr, 0), 57);
+        refused = refused && Failed(sceNetSendmsg(descriptor, &message, 0), 57);
+    }
+    for (const int descriptor : {fresh, listener}) Require(sceNetSocketClose(descriptor) == 0);
+    Require(refused);
+}
+
 static void CheckIfFlags() {
     std::uint32_t flags = 0x5a5a5a5a;
     Require(sceNetConfigGetIfFlags(0, &flags) == 0);
@@ -3860,6 +3879,7 @@ int main(int argc, char** argv) {
     CheckEmptyEpoll();
     CheckResolverEpoll();
     CheckIfFlags();
+    CheckSendNeverConnected();
     CheckRejectedArguments();
     CheckDontWait();
     CheckNoSignal();
