@@ -18,6 +18,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,31 @@ bool AccessibleSpanPreservingErrno(void* pointer, std::size_t bytes) {
     if (!GuestReadable_nid_no_patch(pointer, bytes)) return false;
     const GuestArena::HostWrite writeGuard(pointer, bytes);
     return writeGuard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+}
+
+template <typename TFunction>
+bool ExecutableFunctionPreservingErrno(TFunction* function) {
+    if (!function) return false;
+    const PreservedErrno guard;
+    return GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(function));
+}
+
+template <typename TValue>
+TValue ReadAndVerifyWritable(TValue* target, const char* caller) {
+    TValue current{};
+    if (!CopyInPreservingErrno(&current, target, sizeof(current)) ||
+        !AccessibleSpanPreservingErrno(target, sizeof(current)) ||
+        !CopyOutPreservingErrno(target, &current, sizeof(current))) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return current;
+}
+
+template <typename TValue>
+void PublishOrFault(TValue* destination, const TValue& nextValue, const TValue& previousValue, const char* caller) {
+    if (CopyOutPreservingErrno(destination, &nextValue, sizeof(nextValue))) return;
+    CopyOutPreservingErrno(destination, &previousValue, sizeof(previousValue));
+    GuestFault_nid_no_patch(caller);
 }
 
 std::string ReadGuestCString(const char* source, const char* caller) {
@@ -97,26 +123,71 @@ struct GenericPasteboard {
     std::map<std::string, std::string> entries;
 };
 
-struct VectorElementsGuard {
-    NKWebKit::WpePasteboardString* strings = nullptr;
-    std::size_t initialized = 0;
+std::mutex& GenericPasteboardRegistryMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
 
-    ~VectorElementsGuard() {
-        if (!strings) return;
-        for (std::size_t index = 0; index < initialized; ++index) {
-            wpe_pasteboard_string_free(strings + index);
+std::unordered_set<const void*>& GenericPasteboardRegistry() {
+    static std::unordered_set<const void*> instances;
+    return instances;
+}
+
+void DestroyGenericPasteboard(GenericPasteboard* pasteboard) noexcept {
+    if (!pasteboard) return;
+    {
+        std::lock_guard lock(GenericPasteboardRegistryMutex());
+        GenericPasteboardRegistry().erase(pasteboard);
+    }
+    delete pasteboard;
+}
+
+using OwnedGenericPasteboard = std::unique_ptr<GenericPasteboard, decltype(&DestroyGenericPasteboard)>;
+
+OwnedGenericPasteboard CreateGenericPasteboard() {
+    OwnedGenericPasteboard pasteboard(new GenericPasteboard(), DestroyGenericPasteboard);
+    std::lock_guard lock(GenericPasteboardRegistryMutex());
+    GenericPasteboardRegistry().insert(pasteboard.get());
+    return pasteboard;
+}
+
+GenericPasteboard& RequireGenericPasteboard(void* data, const char* caller) {
+    if (!data) GuestFault_nid_no_patch(caller);
+    std::lock_guard lock(GenericPasteboardRegistryMutex());
+    if (!GenericPasteboardRegistry().contains(data)) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return *static_cast<GenericPasteboard*>(data);
+}
+
+struct HostVectorGuard {
+    std::vector<NKWebKit::WpePasteboardString> elements;
+    void* array = nullptr;
+
+    ~HostVectorGuard() {
+        for (const auto& element : elements) {
+            free_nid_postfix(element.data);
         }
-        free_nid_postfix(strings);
+        free_nid_postfix(array);
     }
 };
 
+NKWebKit::WpePasteboardString AllocatePasteboardString(const std::string& value, const char* caller) {
+    std::unique_ptr<void, decltype(&free_nid_postfix)> allocation(
+        calloc_nid_postfix(value.size() + 1, 1), free_nid_postfix);
+    if (!allocation) throw std::bad_alloc();
+    if (!value.empty() && !CopyOutPreservingErrno(allocation.get(), value.data(), value.size())) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return {static_cast<char*>(allocation.release()), value.size()};
+}
+
 void* APS5_VABI GenericInitialize(NKWebKit::WpePasteboard*) {
-    return new GenericPasteboard();
+    return CreateGenericPasteboard().release();
 }
 
 void APS5_VABI GenericGetTypes(void* data, NKWebKit::WpePasteboardStringVector* outVector) {
-    if (!data) GuestFault_nid_no_patch(__func__);
-    auto& pasteboard = *static_cast<GenericPasteboard*>(data);
+    auto& pasteboard = RequireGenericPasteboard(data, __func__);
     std::vector<std::string> keys;
     {
         std::lock_guard lock(pasteboard.mutex);
@@ -126,31 +197,29 @@ void APS5_VABI GenericGetTypes(void* data, NKWebKit::WpePasteboardStringVector* 
             keys.push_back(entry.first);
         }
     }
-    if (!AccessibleSpanPreservingErrno(outVector, sizeof(*outVector))) {
-        GuestFault_nid_no_patch(__func__);
-    }
-    VectorElementsGuard guard;
-    guard.strings = static_cast<NKWebKit::WpePasteboardString*>(
-        calloc_nid_postfix(keys.size(), sizeof(NKWebKit::WpePasteboardString)));
-    if (!guard.strings) throw std::bad_alloc();
-    if (!AccessibleSpanPreservingErrno(guard.strings, keys.size() * sizeof(NKWebKit::WpePasteboardString))) {
-        GuestFault_nid_no_patch(__func__);
-    }
+    const NKWebKit::WpePasteboardStringVector currentVector = ReadAndVerifyWritable(outVector, __func__);
+    HostVectorGuard guard;
+    guard.elements.reserve(keys.size());
     for (const auto& key : keys) {
-        wpe_pasteboard_string_initialize(guard.strings + guard.initialized, key.data(), key.size());
-        ++guard.initialized;
+        guard.elements.push_back(AllocatePasteboardString(key, __func__));
     }
-    const NKWebKit::WpePasteboardStringVector result{guard.strings, keys.size()};
-    if (!CopyOutPreservingErrno(outVector, &result, sizeof(result))) {
+    const std::size_t elementBytes = keys.size() * sizeof(NKWebKit::WpePasteboardString);
+    guard.array = calloc_nid_postfix(keys.size(), sizeof(NKWebKit::WpePasteboardString));
+    if (!guard.array) throw std::bad_alloc();
+    if (!AccessibleSpanPreservingErrno(guard.array, elementBytes) ||
+        !CopyOutPreservingErrno(guard.array, guard.elements.data(), elementBytes)) {
         GuestFault_nid_no_patch(__func__);
     }
-    guard.strings = nullptr;
+    const NKWebKit::WpePasteboardStringVector result{
+        static_cast<NKWebKit::WpePasteboardString*>(guard.array), keys.size()};
+    PublishOrFault(outVector, result, currentVector, __func__);
+    guard.elements.clear();
+    guard.array = nullptr;
 }
 
 void APS5_VABI GenericGetString(void* data, const char* type, NKWebKit::WpePasteboardString* outString) {
-    if (!data) GuestFault_nid_no_patch(__func__);
+    auto& pasteboard = RequireGenericPasteboard(data, __func__);
     const std::string key = ReadGuestCString(type, __func__);
-    auto& pasteboard = *static_cast<GenericPasteboard*>(data);
     std::optional<std::string> foundValue;
     {
         std::lock_guard lock(pasteboard.mutex);
@@ -158,14 +227,23 @@ void APS5_VABI GenericGetString(void* data, const char* type, NKWebKit::WpePaste
         if (it == pasteboard.entries.end()) return;
         foundValue = it->second;
     }
-    if (!AccessibleSpanPreservingErrno(outString, sizeof(*outString))) {
+    NKWebKit::WpePasteboardString currentString{};
+    if (!CopyInPreservingErrno(&currentString, outString, sizeof(currentString))) {
         GuestFault_nid_no_patch(__func__);
     }
-    wpe_pasteboard_string_initialize(outString, foundValue->data(), foundValue->size());
+    if (currentString.data) return;
+    if (!AccessibleSpanPreservingErrno(outString, sizeof(*outString)) ||
+        !CopyOutPreservingErrno(outString, &currentString, sizeof(currentString))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    const NKWebKit::WpePasteboardString allocated = AllocatePasteboardString(*foundValue, __func__);
+    std::unique_ptr<void, decltype(&free_nid_postfix)> payloadGuard(allocated.data, free_nid_postfix);
+    PublishOrFault(outString, allocated, currentString, __func__);
+    payloadGuard.release();
 }
 
 void APS5_VABI GenericWrite(void* data, NKWebKit::WpePasteboardStringMap* map) {
-    if (!data) GuestFault_nid_no_patch(__func__);
+    auto& pasteboard = RequireGenericPasteboard(data, __func__);
     NKWebKit::WpePasteboardStringMap guestMap{};
     if (!CopyInPreservingErrno(&guestMap, map, sizeof(guestMap))) {
         GuestFault_nid_no_patch(__func__);
@@ -189,7 +267,6 @@ void APS5_VABI GenericWrite(void* data, NKWebKit::WpePasteboardStringMap* map) {
             nextEntries.emplace(std::move(key), std::move(value));
         }
     }
-    auto& pasteboard = *static_cast<GenericPasteboard*>(data);
     std::lock_guard lock(pasteboard.mutex);
     pasteboard.entries.swap(nextEntries);
 }
@@ -217,7 +294,7 @@ void DispatchPasteboard(NKWebKit::WpePasteboard* pasteboard, TSlot NKWebKit::Wpe
         GuestFault_nid_no_patch(caller);
     }
     const auto slot = guestInterface.*slotMember;
-    if (!slot) GuestFault_nid_no_patch(caller);
+    if (!ExecutableFunctionPreservingErrno(slot)) GuestFault_nid_no_patch(caller);
     slot(guestPasteboard.interfaceData, args...);
 }
 
@@ -272,28 +349,38 @@ void APS5_VABI wpe_pasteboard_string_free(NKWebKit::WpePasteboardString* string)
 }
 
 void APS5_VABI wpe_pasteboard_string_vector_free(NKWebKit::WpePasteboardStringVector* vector) {
-    NKWebKit::WpePasteboardStringVector current{};
-    if (!CopyInPreservingErrno(&current, vector, sizeof(current))) {
-        GuestFault_nid_no_patch(__func__);
-    }
-    if (!AccessibleSpanPreservingErrno(vector, sizeof(*vector))) {
-        GuestFault_nid_no_patch(__func__);
-    }
+    const NKWebKit::WpePasteboardStringVector current = ReadAndVerifyWritable(vector, __func__);
+    std::vector<NKWebKit::WpePasteboardString> elements;
+    std::size_t elementBytes = 0;
     if (current.strings) {
         if (current.length > std::numeric_limits<std::size_t>::max() / sizeof(NKWebKit::WpePasteboardString)) {
             GuestFault_nid_no_patch(__func__);
         }
-        const std::size_t elementBytes = static_cast<std::size_t>(current.length) * sizeof(NKWebKit::WpePasteboardString);
-        if (elementBytes > 0 && !AccessibleSpanPreservingErrno(current.strings, elementBytes)) {
-            GuestFault_nid_no_patch(__func__);
-        }
-        for (std::uint64_t index = 0; index < current.length; ++index) {
-            wpe_pasteboard_string_free(current.strings + index);
+        elementBytes = static_cast<std::size_t>(current.length) * sizeof(NKWebKit::WpePasteboardString);
+        if (elementBytes > 0) {
+            elements.resize(static_cast<std::size_t>(current.length));
+            if (!CopyInPreservingErrno(elements.data(), current.strings, elementBytes) ||
+                !AccessibleSpanPreservingErrno(current.strings, elementBytes) ||
+                !CopyOutPreservingErrno(current.strings, elements.data(), elementBytes)) {
+                GuestFault_nid_no_patch(__func__);
+            }
+            const std::vector<NKWebKit::WpePasteboardString> cleared(elements.size());
+            if (!CopyOutPreservingErrno(current.strings, cleared.data(), elementBytes)) {
+                CopyOutPreservingErrno(current.strings, elements.data(), elementBytes);
+                GuestFault_nid_no_patch(__func__);
+            }
         }
     }
     const NKWebKit::WpePasteboardStringVector empty{};
     if (!CopyOutPreservingErrno(vector, &empty, sizeof(empty))) {
+        CopyOutPreservingErrno(vector, &current, sizeof(current));
+        if (elementBytes > 0) {
+            CopyOutPreservingErrno(current.strings, elements.data(), elementBytes);
+        }
         GuestFault_nid_no_patch(__func__);
+    }
+    for (const auto& element : elements) {
+        free_nid_postfix(element.data);
     }
     free_nid_postfix(current.strings);
 }
@@ -307,11 +394,13 @@ NKWebKit::WpePasteboard* APS5_VABI wpe_pasteboard_get_singleton() {
     std::unique_ptr<void, decltype(&free_nid_postfix)> allocation(
         calloc_nid_postfix(1, sizeof(NKWebKit::WpePasteboard)), free_nid_postfix);
     if (!allocation) throw std::bad_alloc();
-    std::unique_ptr<GenericPasteboard> data(
-        static_cast<GenericPasteboard*>(GenericPasteboardInterface.initialize(static_cast<NKWebKit::WpePasteboard*>(allocation.get()))));
+    OwnedGenericPasteboard data(
+        static_cast<GenericPasteboard*>(GenericPasteboardInterface.initialize(static_cast<NKWebKit::WpePasteboard*>(allocation.get()))),
+        DestroyGenericPasteboard);
     const NKWebKit::WpePasteboard descriptor{
         const_cast<NKWebKit::WpePasteboardInterface*>(&GenericPasteboardInterface), data.get()};
-    if (!CopyOutPreservingErrno(allocation.get(), &descriptor, sizeof(descriptor))) {
+    if (!AccessibleSpanPreservingErrno(allocation.get(), sizeof(descriptor)) ||
+        !CopyOutPreservingErrno(allocation.get(), &descriptor, sizeof(descriptor))) {
         GuestFault_nid_no_patch(__func__);
     }
     data.release();

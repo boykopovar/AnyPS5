@@ -474,14 +474,25 @@ int CheckPasteboard() {
 
     NKWebKit::WpePasteboard nullInterfacePasteboard{nullptr, nullptr};
     NKWebKit::WpePasteboard unmappedInterfacePasteboard{static_cast<NKWebKit::WpePasteboardInterface*>(unmappedPtr), nullptr};
+    NKWebKit::WpePasteboard forgedDataPasteboard{singleton->interface, &customState};
+    NKWebKit::WpePasteboard forgedNullDataPasteboard{singleton->interface, nullptr};
     NKWebKit::WpePasteboardInterface emptyInterface{};
     NKWebKit::WpePasteboard missingSlotsPasteboard{&emptyInterface, nullptr};
+    NKWebKit::WpePasteboardInterface dataSlotInterface{};
+    dataSlotInterface.getTypes =
+        reinterpret_cast<void (APS5_VABI*)(void*, NKWebKit::WpePasteboardStringVector*)>(&customState);
+    NKWebKit::WpePasteboard dataSlotPasteboard{&dataSlotInterface, nullptr};
     if (!ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(&nullInterfacePasteboard, &types); }, 85) ||
         !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(&unmappedInterfacePasteboard, &types); }, 86) ||
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(&forgedDataPasteboard, &types); }, 105) ||
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_string(&forgedDataPasteboard, "a", &plain); }, 106) ||
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(&forgedDataPasteboard, &emptyMap); }, 107) ||
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(&forgedNullDataPasteboard, &types); }, 108) ||
         !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(&missingSlotsPasteboard, &types); }, 87) ||
         !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_string(&missingSlotsPasteboard, "a", &plain); }, 88) ||
-        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(&missingSlotsPasteboard, &emptyMap); }, 89)) {
-        std::fprintf(stderr, "WPE pasteboard accepted invalid interface or missing vtable slot.\n");
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(&missingSlotsPasteboard, &emptyMap); }, 89) ||
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(&dataSlotPasteboard, &types); }, 109)) {
+        std::fprintf(stderr, "WPE pasteboard accepted invalid interface, backend data, or vtable slot.\n");
         return 1;
     }
 
@@ -498,6 +509,13 @@ int CheckPasteboard() {
     NKWebKit::WpePasteboardStringMap badKeyMap{&badKeyPair, 1};
     NKWebKit::WpePasteboardStringPair badValPair{{keepKey, 9}, {static_cast<char*>(unmappedPtr), 3}};
     NKWebKit::WpePasteboardStringMap badValMap{&badValPair, 1};
+    char newKey[] = "new/type";
+    char newVal[] = "new-value";
+    std::array<NKWebKit::WpePasteboardStringPair, 2> mixedPairs{{
+        {{newKey, 8}, {newVal, 9}},
+        {{keepKey, 9}, {static_cast<char*>(unmappedPtr), 3}},
+    }};
+    NKWebKit::WpePasteboardStringMap mixedMap{mixedPairs.data(), mixedPairs.size()};
 
     if (!ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_string(singleton, nullptr, &plain); }, 90) ||
         !ExpectThrowsPreservingErrno<std::runtime_error>(
@@ -514,8 +532,15 @@ int CheckPasteboard() {
         !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(singleton, &overflowMap); }, 98) ||
         !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(singleton, &badPairsMap); }, 99) ||
         !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(singleton, &badKeyMap); }, 100) ||
-        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(singleton, &badValMap); }, 101)) {
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(singleton, &badValMap); }, 101) ||
+        !ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_write(singleton, &mixedMap); }, 110)) {
         std::fprintf(stderr, "WPE pasteboard missed fault case.\n");
+        return 1;
+    }
+
+    wpe_pasteboard_get_string(singleton, "new/type", &sentinelValue);
+    if (sentinelValue.data != reinterpret_cast<char*>(std::uintptr_t{0x3000}) || sentinelValue.length != 77) {
+        std::fprintf(stderr, "WPE pasteboard exposed new key after multi-pair write fault.\n");
         return 1;
     }
 
@@ -545,6 +570,60 @@ int CheckPasteboard() {
         return 1;
     }
     ::munmap(mapping, pageSize * 2);
+
+    std::FILE* truncatedFile = std::tmpfile();
+    if (!truncatedFile) return 1;
+    const int truncatedFd = ::fileno(truncatedFile);
+    if (truncatedFd < 0 || ::ftruncate(truncatedFd, static_cast<off_t>(pageSize)) != 0) {
+        std::fclose(truncatedFile);
+        return 1;
+    }
+    void* fileMapping = ::mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_SHARED, truncatedFd, 0);
+    if (fileMapping == MAP_FAILED) {
+        std::fclose(truncatedFile);
+        return 1;
+    }
+    auto* fileBase = static_cast<unsigned char*>(fileMapping);
+    auto* straddlingTypes = reinterpret_cast<NKWebKit::WpePasteboardStringVector*>(fileBase + pageSize - sizeof(void*));
+    straddlingTypes->strings = reinterpret_cast<NKWebKit::WpePasteboardString*>(std::uintptr_t{0x2000});
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(singleton, straddlingTypes); }, 111) ||
+        straddlingTypes->strings != reinterpret_cast<NKWebKit::WpePasteboardString*>(std::uintptr_t{0x2000}) ||
+        liveAllocations.size() != 1 || !liveAllocations.contains(singleton)) {
+        ::munmap(fileMapping, pageSize * 2);
+        std::fclose(truncatedFile);
+        std::fprintf(stderr, "WPE pasteboard get_types corrupted output or leaked across truncated file boundary.\n");
+        return 1;
+    }
+
+    auto* straddlingString = reinterpret_cast<NKWebKit::WpePasteboardString*>(fileBase + pageSize - sizeof(char*));
+    straddlingString->data = nullptr;
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>(
+            [&] { wpe_pasteboard_get_string(singleton, "keep/type", straddlingString); }, 112) ||
+        straddlingString->data != nullptr || liveAllocations.size() != 1 || !liveAllocations.contains(singleton)) {
+        ::munmap(fileMapping, pageSize * 2);
+        std::fclose(truncatedFile);
+        std::fprintf(stderr, "WPE pasteboard get_string corrupted output or leaked across truncated file boundary.\n");
+        return 1;
+    }
+
+    auto* partialElements = reinterpret_cast<NKWebKit::WpePasteboardString*>(fileBase + pageSize) - 1;
+    *partialElements = {};
+    wpe_pasteboard_string_initialize(partialElements, "survive", 7);
+    char* keptElementData = partialElements->data;
+    NKWebKit::WpePasteboardStringVector partialVector{partialElements, 2};
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_string_vector_free(&partialVector); }, 113) ||
+        partialVector.strings != partialElements || partialVector.length != 2 ||
+        partialElements->data != keptElementData || partialElements->length != 7 ||
+        !liveAllocations.contains(keptElementData)) {
+        wpe_pasteboard_string_free(partialElements);
+        ::munmap(fileMapping, pageSize * 2);
+        std::fclose(truncatedFile);
+        std::fprintf(stderr, "WPE pasteboard string vector free mutated partial element on truncated mapping.\n");
+        return 1;
+    }
+    wpe_pasteboard_string_free(partialElements);
+    ::munmap(fileMapping, pageSize * 2);
+    std::fclose(truncatedFile);
 #endif
 
     wpe_pasteboard_get_string(singleton, "keep/type", &plain);
