@@ -56,13 +56,13 @@ struct PeImport {
     bool Weak = false;
     bool Function = false;
     bool Lazy = false;
+    bool LegacyQualified = false;
     std::optional<std::uint32_t> TlsOffset;
 };
 
 struct WindowsTlsLayout {
     std::uint32_t TemplateRva = 0;
     std::uint32_t IndexRva = 0;
-    bool LegacyQualified = false;
 };
 
 struct PeRelocations {

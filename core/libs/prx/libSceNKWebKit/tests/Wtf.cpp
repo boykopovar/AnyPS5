@@ -13,11 +13,13 @@
 #include <filesystem>
 #include <fstream>
 #ifndef _WIN32
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #else
 #include <io.h>
 #include <process.h>
+#include <windows.h>
 #endif
 #include <fcntl.h>
 #include <fstream>
@@ -69,10 +71,23 @@ static std::filesystem::path UniqueTestDirectory(const char* prefix) {
 
 template <typename Function, typename... Args>
 void* TryResult(Function function, Args... args) {
-    WTF::TryMallocReturnValue result{reinterpret_cast<void*>(std::uintptr_t{0xDEADBEEF})};
-    WTF::TryMallocReturnValue* returned = function(&result, args...);
-    Require(returned == &result);
-    return result.data;
+#ifdef _WIN32
+    auto* result = static_cast<WTF::TryMallocReturnValue*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(result != nullptr);
+#else
+    auto* result = static_cast<WTF::TryMallocReturnValue*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(result != MAP_FAILED);
+#endif
+    result->data = reinterpret_cast<void*>(std::uintptr_t{0xDEADBEEF});
+    WTF::TryMallocReturnValue* returned = function(result, args...);
+    Require(returned == result);
+    void* data = result->data;
+#ifdef _WIN32
+    Require(VirtualFree(result, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(result, 4096) == 0);
+#endif
+    return data;
 }
 
 using WTF::ClockType;
@@ -608,6 +623,19 @@ static void TestString() {
         std::size_t parsed = 99;
         Require(_ZN3WTF8Internal25parseDoubleFromLongStringEPKDsmRm(item.text, item.length, parsed) == item.value && parsed == item.parsed);
     }
+    std::u16string longNumber(5000, u'0');
+    longNumber[4999] = u'7';
+    longNumber += u" tail";
+    parsedLen = 0;
+    d = _ZN3WTF8Internal25parseDoubleFromLongStringEPKDsmRm(longNumber.data(), longNumber.size(), parsedLen);
+    Require(d == 7.0 && parsedLen == 5000);
+    bool threw = false;
+    try {
+        _ZN3WTF8Internal25parseDoubleFromLongStringEPKDsmRm(reinterpret_cast<const char16_t*>(std::uintptr_t{0x10}), 4, parsedLen);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw && parsedLen == 5000);
 }
 
 static void TestWebCorePure() {
@@ -738,6 +766,9 @@ static void TestAccumulatedLogs() {
     WTFLog(&accumulating, "%c", 0xE9);
     Require(AccumulatedLogsEqual("a1\nb\n\n\xE9\n"));
     Require(AccumulatedLogsEqual(""));
+
+    WTFLog(&accumulating, "%p|%p|%ls", nullptr, reinterpret_cast<void*>(0x1234), u"ab");
+    Require(AccumulatedLogsEqual("0|1234|ab\n"));
 
     WTFLog(&accumulating, "c");
     _ZN3WTF20resetAccumulatedLogsEv();
