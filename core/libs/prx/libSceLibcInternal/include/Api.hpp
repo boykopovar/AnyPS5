@@ -21,8 +21,23 @@ struct GuestOption {
     int value;
 };
 
+struct GuestEui64 {
+    std::uint8_t octet[8];
+};
+
 struct EtherAddress {
     std::uint8_t octet[6];
+};
+
+struct GuestCmsghdr {
+    std::uint32_t cmsg_len;
+    std::int32_t cmsg_level;
+    std::int32_t cmsg_type;
+};
+
+struct GuestIp6Ext {
+    std::uint8_t ip6e_nxt;
+    std::uint8_t ip6e_len;
 };
 
 struct GuestDirectoryEntry;
@@ -94,8 +109,23 @@ std::uint32_t APS5_VABI __inet_lnaof_nid_postfix(std::uint32_t address);
 std::uint32_t APS5_VABI inet_makeaddr_nid_postfix(std::uint32_t net, std::uint32_t host);
 std::uint32_t APS5_VABI __inet_makeaddr_nid_postfix(std::uint32_t net, std::uint32_t host);
 std::uint32_t APS5_VABI inet_network_nid_postfix(const char* text);
+int APS5_VABI eui64_aton_nid_postfix(const char* text, GuestEui64* id);
+int APS5_VABI eui64_ntoa_nid_postfix(const GuestEui64* id, char* text, std::size_t length);
 EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text);
 char* APS5_VABI ether_ntoa_nid_postfix(const EtherAddress* address);
+int APS5_VABI inet6_option_space_nid_postfix(int nbytes);
+int APS5_VABI inet6_option_init_nid_postfix(void* bp, GuestCmsghdr** cmsgp, int type);
+int APS5_VABI inet6_option_append_nid_postfix(GuestCmsghdr* cmsg, const std::uint8_t* typep, int multx, int plusy);
+std::uint8_t* APS5_VABI inet6_option_alloc_nid_postfix(GuestCmsghdr* cmsg, int datalen, int multx, int plusy);
+int APS5_VABI inet6_option_next_nid_postfix(const GuestCmsghdr* cmsg, std::uint8_t** tptrp);
+int APS5_VABI inet6_option_find_nid_postfix(const GuestCmsghdr* cmsg, std::uint8_t** tptrp, int type);
+int APS5_VABI inet6_opt_init_nid_postfix(void* extbuf, std::uint32_t extlen);
+int APS5_VABI inet6_opt_append_nid_postfix(void* extbuf, std::uint32_t extlen, int offset, std::uint8_t type, std::uint32_t len, std::uint8_t align, void** databufp);
+int APS5_VABI inet6_opt_finish_nid_postfix(void* extbuf, std::uint32_t extlen, int offset);
+int APS5_VABI inet6_opt_set_val_nid_postfix(void* databuf, int offset, void* val, std::uint32_t vallen);
+int APS5_VABI inet6_opt_next_nid_postfix(void* extbuf, std::uint32_t extlen, int offset, std::uint8_t* typep, std::uint32_t* lenp, void** databufp);
+int APS5_VABI inet6_opt_find_nid_postfix(void* extbuf, std::uint32_t extlen, int offset, std::uint8_t type, std::uint32_t* lenp, void** databufp);
+int APS5_VABI inet6_opt_get_val_nid_postfix(void* databuf, int offset, void* val, std::uint32_t vallen);
 std::uint32_t APS5_VABI __inet_network_nid_postfix(const char* text);
 char* APS5_VABI inet_neta_nid_postfix(std::uint32_t source, char* destination, std::size_t size);
 int APS5_VABI statvfs_nid_postfix(const char* path, LibcStatvfs* output);
