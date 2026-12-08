@@ -488,8 +488,10 @@ std::string PathName(const std::optional<Path>& path) {
     return path ? "the CPU path (" + std::string(AgcDriver::Graphics::IndirectDrawPathName(*path)) + ")" : std::string("the GPU");
 }
 
-std::string Classified(Fixture& fixture, const std::string& what, const ShaderRecompiler::RecompileResult& vertex, const std::vector<std::uint32_t>& userData, AgcDriver::Pm4::DrawParameters& draw, std::optional<Path> expectedPath, Rule expectedRule, bool rectList = false) {
-    const auto path = AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(vertex, fixture.State(rectList), Program(userData), fixture.device, draw, false);
+std::string Classified(Fixture& fixture, const std::string& what, const ShaderRecompiler::RecompileResult& vertex, const std::vector<std::uint32_t>& userData, AgcDriver::Pm4::DrawParameters& draw, std::optional<Path> expectedPath, Rule expectedRule, bool rectList = false, bool quadList = false) {
+    auto state = fixture.State(rectList);
+    state.quadList = quadList;
+    const auto path = AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(vertex, state, Program(userData), fixture.device, draw, false);
     const auto& indirect = *draw.indirect;
     const bool rules = expectedPath || (indirect.vertexRule == expectedRule && indirect.instanceRule == expectedRule);
     std::cout << what << ": classified to " << PathName(path) << '\n';
@@ -676,6 +678,41 @@ std::string Run(Fixture& fixture) {
         failures += fixture.Check("direct indexed draw, s16 1000, s17 40", bufferIndices, baseVertex, startInstance, true);
     }
     {
+        constexpr std::uint32_t indxOffset = 3;
+        constexpr std::uint32_t baseVertex = 0xfffffffdu;
+        constexpr std::uint32_t startInstance = 40;
+        const auto userData = fixture.UserData(baseVertex, startInstance);
+        const auto vertex = fixture.Vertex(VertexCode, userData);
+        const auto draw = FoldedDraw(vertex, userData, {indexAddress, Vertices, 2, Instances, 0, true, indxOffset, 0});
+        fixture.Place(0, bufferIndices, startInstance);
+        fixture.Draw(vertex, draw);
+        const std::array<std::uint32_t, Vertices> raw{bufferIndices[0] + indxOffset, bufferIndices[1] + indxOffset, bufferIndices[2] + indxOffset};
+        failures += fixture.Check("direct indexed draw, GE_INDX_OFFSET 3, s16 -3, s17 40", raw, baseVertex, startInstance, true);
+    }
+    {
+        constexpr std::uint32_t indxOffset = 0xfffffffdu;
+        constexpr std::uint32_t baseVertex = 3;
+        constexpr std::uint32_t startInstance = 40;
+        const auto userData = fixture.UserData(baseVertex, startInstance);
+        const auto vertex = fixture.Vertex(VertexCode, userData);
+        const auto draw = FoldedDraw(vertex, userData, {indexAddress, Vertices, 2, Instances, 0, true, indxOffset, 0});
+        fixture.Place(0, bufferIndices, startInstance);
+        fixture.Draw(vertex, draw);
+        const std::array<std::uint32_t, Vertices> raw{bufferIndices[0] + indxOffset, bufferIndices[1] + indxOffset, bufferIndices[2] + indxOffset};
+        failures += fixture.Check("direct indexed draw, GE_INDX_OFFSET -3, s16 3, s17 40", raw, baseVertex, startInstance, true);
+    }
+    for (const auto& [indxOffset, baseVertex] : {std::pair{0x7fffffffu, 1u}, std::pair{0x80000000u, 0xffffffffu}}) {
+        const std::string what = "direct indexed draw, GE_INDX_OFFSET " + std::to_string(static_cast<std::int32_t>(indxOffset)) + ", s16 " + std::to_string(static_cast<std::int32_t>(baseVertex));
+        const auto userData = fixture.UserData(baseVertex, 40);
+        const auto vertex = fixture.Vertex(VertexCode, userData);
+        try {
+            static_cast<void>(FoldedDraw(vertex, userData, {indexAddress, Vertices, 2, Instances, 0, true, indxOffset, 0}));
+            failures += what + ": a base vertex outside the signed 32-bit range was folded\n";
+        } catch (const std::exception& error) {
+            if (std::string(error.what()).find("draw vertex offset overflow") == std::string::npos) failures += what + ": rejected with " + error.what() + "\n";
+        }
+    }
+    {
         constexpr std::uint32_t baseVertex = 1000;
         constexpr std::uint32_t startInstance = 40;
         const auto userData = fixture.UserData(baseVertex, startInstance);
@@ -698,6 +735,17 @@ std::string Run(Fixture& fixture) {
         fixture.Place(baseVertex, raised, startInstance);
         fixture.Draw(vertex, draw);
         failures += fixture.Check("direct indexed draw whose lowest index is 3, s16 1000, s17 40", raised, baseVertex, startInstance, true);
+    }
+    {
+        constexpr std::uint32_t baseVertex = 0xfffffffdu;
+        constexpr std::uint32_t startInstance = 40;
+        const auto userData = fixture.UserData(baseVertex, startInstance);
+        const auto vertex = fixture.Vertex(VertexCode, userData);
+        const std::array<std::uint32_t, Vertices> raised{RaisedIndices[0], RaisedIndices[1], RaisedIndices[2]};
+        const auto draw = FoldedDraw(vertex, userData, {fixture.GuestIndices(RaisedIndices), Vertices, 2, Instances, 0, true, 0, 0});
+        fixture.Place(baseVertex, raised, startInstance);
+        fixture.Draw(vertex, draw);
+        failures += fixture.Check("direct indexed draw with base vertex -3 and lowest index 3, s16 -3, s17 40", raised, baseVertex, startInstance, true);
     }
     {
         constexpr std::uint32_t baseVertex = 1000;
@@ -750,6 +798,18 @@ std::string Run(Fixture& fixture) {
         }
         std::copy(wholeSlots.begin(), wholeSlots.end(), BufferTable.begin());
     }
+    {
+        const std::string what = "direct indexed quad-list draw with base vertex -3 and lowest index 0";
+        const auto userData = fixture.UserData(0xfffffffdu, 40);
+        const auto vertex = fixture.Vertex(VertexCode, userData);
+        const auto draw = FoldedDraw(vertex, userData, {reinterpret_cast<std::uintptr_t>(QuadIndices.data()), static_cast<std::uint32_t>(QuadIndices.size()), 2, Instances, 0, true, 0, 0});
+        try {
+            fixture.Draw(vertex, draw, false, false, true);
+            failures += what + ": accepted a draw that fetches below vertex 0\n";
+        } catch (const std::exception& error) {
+            if (std::string(error.what()).find("indexed draw vertex range overflow") == std::string::npos) failures += what + ": rejected with " + error.what() + "\n";
+        }
+    }
 
     const auto staleUserData = fixture.UserData(0x51u, 0x62u);
     const std::array<std::uint32_t, 5> indexedRecord{Vertices, Instances, 0, 700, 59455};
@@ -762,6 +822,9 @@ std::string Run(Fixture& fixture) {
         AgcDriver::Pm4::DrawParameters packet{indexAddress, static_cast<std::uint32_t>(Indices.size()), 2, 0, 0, true, 0, 0};
         packet.indirect = indexedIndirect;
         failures += Classified(fixture, what, fixture.Vertex(VertexCode, staleUserData), staleUserData, packet, Path::NotFolded, Rule::Constant);
+        AgcDriver::Pm4::DrawParameters quadPacket{indexAddress, static_cast<std::uint32_t>(Indices.size()), 2, 0, 0, true, 0, 0};
+        quadPacket.indirect = indexedIndirect;
+        failures += Classified(fixture, what + ", as a quad list", fixture.Vertex(VertexCode, staleUserData), staleUserData, quadPacket, Path::NotFolded, Rule::Constant, false, true);
         const auto arguments = AgcDriver::Pm4::ReadDrawArguments(indexedIndirect, 0);
         const auto userData = fixture.UserData(arguments.vertexOffset, arguments.firstInstance);
         const auto vertex = fixture.Vertex(VertexCode, userData);

@@ -1,0 +1,5 @@
+# libSceHttp2
+
+## add Functional
+
+- [sceHttp2ReadData and sceHttp2SendRequest](../../../core/libs/prx/libSceHttp2/Transport.cpp) (libSceHttp2) - `sceHttp2ReadData` copies the response out with `GuestCopyOut_nid_no_patch` and `sceHttp2SendRequest` copies `post_data` in with `GuestCopyIn_nid_no_patch` 16 KiB at a time before connecting, so the guest pointer is validated before the host buffer grows; an inaccessible non-null `data` or `post_data` returns `0x817B11FE` (`ERROR_INVALID_VALUE`) with `errno` preserved, as the cookie and WebSocket receive buffers in this library do, because the console's behaviour on unmapped memory is unmeasured, and an upload allocation failure returns the same code with no console analogue. `sceHttp2ReadData` copies at most one 16 KiB staging read into the guest per call and returns that short count without waiting for more data, so a streamed or chunked body that pauses at a staging boundary leaves the request open and the remainder readable on the next call.

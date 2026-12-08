@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -129,6 +130,34 @@ static void CheckInitialization() {
     REQUIRE(sceFiosIsInitialized(nullptr));
 }
 
+template <typename Call>
+static bool ThrowsNotImplemented(const char* name, Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()) == std::string(name) + " not implemented";
+    }
+    return false;
+}
+
+static void CheckArchiveExportsThrow(const std::string& directory, const std::string& file) {
+    SceFiosSize mountSize = 0;
+    SceFiosFH archive = 0;
+    const std::int32_t completedBefore = g_completed;
+    const SceFiosOpAttr attr = CountingAttr();
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSize", [&] { sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSizeSync", [&] { sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMount", [&] { sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountSync", [&] { sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrder", [&] { sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrderSync", [&] { sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmount", [&] { sceFiosArchiveUnmount(&attr, INT32_MAX); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmountSync", [&] { sceFiosArchiveUnmountSync(nullptr, INT32_MAX); }));
+    REQUIRE(mountSize == 0 && archive == 0 && g_completed == completedBefore);
+    SceFiosOp ops[4]{};
+    REQUIRE(sceFiosGetAllOps(ops, 4) == 0);
+}
+
 static void CheckQueries(const std::string& directory, const std::string& file) {
     REQUIRE(sceFiosIOFilterAdd(0, nullptr, nullptr) == SCE_FIOS_ERROR_BAD_PTR);
     REQUIRE(sceFiosIOFilterAdd(-1, FilterCallback, nullptr) == SCE_FIOS_ERROR_BAD_INDEX);
@@ -238,16 +267,7 @@ static void CheckQueries(const std::string& directory, const std::string& file) 
     REQUIRE(sceFiosOverlayGetInfo(overlayId, &overlayInfo) == SCE_FIOS_ERROR_BAD_OVERLAY);
     REQUIRE(sceFiosOverlayRemove(overlayId) == SCE_FIOS_ERROR_BAD_OVERLAY);
     REQUIRE(sceFiosOverlayGetList(overlayIds, 4, &overlayCount) == SCE_FIOS_OK && overlayCount == 0);
-    SceFiosSize mountSize = 0;
-    SceFiosFH archive = 0;
-    REQUIRE(sceFiosArchiveGetMountBufferSize(nullptr, file.c_str(), &mountSize) == 0);
-    REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize) == SCE_FIOS_ERROR_UNIMPLEMENTED);
-    REQUIRE(sceFiosArchiveMount(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == 0);
-    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == SCE_FIOS_ERROR_UNIMPLEMENTED);
-    REQUIRE(sceFiosArchiveMountWithOrder(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == 0);
-    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == SCE_FIOS_ERROR_UNIMPLEMENTED);
-    REQUIRE(sceFiosArchiveUnmount(nullptr, INT32_MAX) == 0);
-    REQUIRE(sceFiosArchiveUnmountSync(nullptr, INT32_MAX) == SCE_FIOS_ERROR_UNIMPLEMENTED);
+    CheckArchiveExportsThrow(directory, file);
     sceFiosCacheFlushSync();
     sceFiosCacheFlushFileSync(file.c_str());
     sceFiosCacheFlushFileRangeSync(file.c_str(), 0, 10);
@@ -1125,6 +1145,57 @@ static void CheckOverlayUpdates(const std::string& directory) {
     }
 }
 
+static void CheckOverlayPathOperations(const std::string& directory) {
+    const std::string source = directory + "/ovlio";
+    std::filesystem::create_directories(source);
+    std::ofstream(source + "/real.bin", std::ios::binary) << "overlay data";
+    const std::string virtualRoot = "/app0/ovlio";
+    const std::string virtualFile = virtualRoot + "/real.bin";
+    const std::int32_t id = AddOverlay(0, 3, virtualRoot, source);
+
+    REQUIRE(sceFiosFileExistsSync(nullptr, virtualFile.c_str()));
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, virtualRoot.c_str()));
+    REQUIRE(sceFiosFileGetSizeSync(nullptr, virtualFile.c_str()) == 12);
+    SceFiosStat stat{};
+    REQUIRE(sceFiosStatSync(nullptr, virtualFile.c_str(), &stat) == SCE_FIOS_OK && stat.fileSize == 12);
+    char read[16]{};
+    REQUIRE(sceFiosFileReadSync(nullptr, virtualFile.c_str(), read, sizeof(read), 0) == 12 && std::string(read) == "overlay data");
+
+    SceFiosFH fh = 0;
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, virtualFile.c_str(), nullptr) == SCE_FIOS_OK);
+    REQUIRE(virtualFile == sceFiosFHGetPath(fh));
+    char handleRead[16]{};
+    REQUIRE(sceFiosFHReadSync(nullptr, fh, handleRead, 7) == 7 && std::string(handleRead) == "overlay");
+    REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
+
+    alignas(8) std::uint8_t storage[0x1000]{};
+    SceFiosDH dh = 0;
+    REQUIRE(sceFiosDHOpenSync(nullptr, &dh, virtualRoot.c_str(), SceFiosBuffer{storage, sizeof(storage)}) == SCE_FIOS_OK);
+    SceFiosDirEntry entry{};
+    bool listed = false;
+    while (sceFiosDHReadSync(nullptr, dh, &entry) == SCE_FIOS_OK) {
+        if (std::string(entry.fullPath) == virtualFile) listed = entry.fileSize == 12 && (entry.statFlags & SCE_FIOS_STAT_DIRECTORY) == 0;
+    }
+    REQUIRE(listed);
+    REQUIRE(sceFiosDHCloseSync(nullptr, dh) == SCE_FIOS_OK);
+
+    const std::string written = virtualRoot + "/written.bin";
+    REQUIRE(sceFiosFileWriteSync(nullptr, written.c_str(), "abc", 3, 0) == 3);
+    REQUIRE(std::filesystem::file_size(source + "/written.bin") == 3);
+    REQUIRE(sceFiosRenameSync(nullptr, written.c_str(), (virtualRoot + "/renamed.bin").c_str()) == SCE_FIOS_OK);
+    REQUIRE(std::filesystem::exists(source + "/renamed.bin") && !std::filesystem::exists(source + "/written.bin"));
+    REQUIRE(sceFiosFileDeleteSync(nullptr, (virtualRoot + "/renamed.bin").c_str()) == SCE_FIOS_OK);
+    REQUIRE(!std::filesystem::exists(source + "/renamed.bin"));
+    REQUIRE(sceFiosDirectoryCreateSync(nullptr, (virtualRoot + "/sub").c_str()) == SCE_FIOS_OK);
+    REQUIRE(std::filesystem::is_directory(source + "/sub"));
+    REQUIRE(sceFiosDirectoryDeleteSync(nullptr, (virtualRoot + "/sub").c_str()) == SCE_FIOS_OK);
+    REQUIRE(!std::filesystem::exists(source + "/sub"));
+
+    REQUIRE(sceFiosOverlayRemove(id) == SCE_FIOS_OK);
+    REQUIRE(!sceFiosFileExistsSync(nullptr, virtualFile.c_str()));
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, virtualFile.c_str(), nullptr) == SCE_FIOS_ERROR_BAD_PATH);
+}
+
 static void CheckDirectories(const std::string& directory) {
     const std::string root = directory + "/listing";
     REQUIRE(sceFiosDirectoryCreateSync(nullptr, root.c_str()) == SCE_FIOS_OK);
@@ -1300,6 +1371,7 @@ int main() {
     CheckDirectories(directory.generic_string());
     CheckOverlayResolve(directory.generic_string());
     CheckOverlayUpdates(directory.generic_string());
+    CheckOverlayPathOperations(directory.generic_string());
     REQUIRE(sceFiosIOFilterGetInfo(0, nullptr, nullptr) == SCE_FIOS_ERROR_BAD_INDEX);
     CheckDates();
     CheckBadPointers(file);

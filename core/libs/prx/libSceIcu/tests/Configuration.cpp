@@ -420,6 +420,15 @@ void UprvMemoryWithUserFunctions() {
 
     Require(uprv_calloc_nid_postfix(0, 8) == zero && uprv_calloc_nid_postfix(8, 0) == zero && g_log.allocations == before + 1);
     Require(uprv_calloc_nid_postfix(2, (SIZE_MAX / 2) + 1) == zero && g_log.allocations == before + 1);
+
+    const int releases = g_log.releases;
+    g_log.context = nullptr;
+    uprv_free_nid_postfix(zero);
+    Require(g_log.releases == releases && g_log.context == nullptr);
+    uprv_free_nid_postfix(g_arena);
+    Require(g_log.releases == releases + 1 && g_log.lastRelease == g_arena && g_log.context == &marker);
+    uprv_free_nid_postfix(nullptr);
+    Require(g_log.releases == releases + 2 && g_log.lastRelease == nullptr);
     u_cleanup_nid_postfix();
 
     status = 0;
@@ -444,7 +453,10 @@ void UprvMemoryWithDefaultHeap() {
 
     char* copy = uprv_strdup_nid_postfix("default heap");
     Require(copy != nullptr && std::string(copy) == "default heap");
-    free_nid_postfix(copy);
+    uprv_free_nid_postfix(copy);
+    uprv_free_nid_postfix(uprv_realloc_nid_postfix(uprv_malloc_nid_postfix(8), 64));
+    uprv_free_nid_postfix(zero);
+    uprv_free_nid_postfix(nullptr);
     char* prefix = uprv_strndup_nid_postfix("default heap", 7);
     Require(prefix != nullptr && std::string(prefix) == "default");
     free_nid_postfix(prefix);

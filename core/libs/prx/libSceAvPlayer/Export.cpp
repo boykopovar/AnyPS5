@@ -87,15 +87,7 @@ int SceAvPlayerWriteLog(const char* format, VaList* arguments) {
     if (callback) {
         return callback(user_data, format, arguments);
     }
-#ifdef _WIN32
     return LibcDetail::PrintWindows(format, arguments);
-#else
-    std::va_list copy;
-    va_copy(copy, *reinterpret_cast<std::va_list*>(arguments));
-    const int result = std::vprintf(format, copy);
-    va_end(copy);
-    return result;
-#endif
 }
 
 }

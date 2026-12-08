@@ -14,6 +14,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
@@ -488,6 +489,15 @@ int APS5_VABI vsnwprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const
     return FormatWideSecure("vsnwprintf_s", false, buffer, size, format, args);
 }
 
+static bool WriteWideBytes(const std::string& bytes, std::FILE* native) {
+    const int previousError = errno;
+    errno = 0;
+    const bool written = std::fwrite(bytes.data(), 1, bytes.size(), native) == bytes.size();
+    const int nativeError = errno;
+    errno = nativeError != 0 ? GuestErrnoFromHost_nid_no_patch(nativeError) : previousError;
+    return written;
+}
+
 int APS5_VABI wprintf_nid_postfix(const char16_t* format, ...) {
     const FileStreamOperation_nid_no_patch operation(__stdoutp_nid_postfix);
     if (!operation.Open()) { errno = 9; return -1; }
@@ -498,7 +508,7 @@ int APS5_VABI wprintf_nid_postfix(const char16_t* format, ...) {
     try {
         const std::u16string text = FormatWide(format, reinterpret_cast<VaList*>(args));
         const std::string bytes = ToUtf8(text);
-        if (std::fwrite(bytes.data(), 1, bytes.size(), GetNativeStream(__stdoutp_nid_postfix)) == bytes.size()) result = static_cast<int>(text.size());
+        if (WriteWideBytes(bytes, GetNativeStream(__stdoutp_nid_postfix))) result = static_cast<int>(text.size());
     } catch (const WideEncodingError& error) {
         if (error.invalidSequence) errno = 86;
     } catch (const std::exception&) {
@@ -519,7 +529,7 @@ int APS5_VABI vfwprintf_nid_postfix(FileStream* stream, const char16_t* format, 
     try {
         const std::u16string text = FormatWideHost(hostFormat.c_str(), args);
         const std::string bytes = ToUtf8(text);
-        if (std::fwrite(bytes.data(), 1, bytes.size(), GetNativeStream(stream)) == bytes.size()) result = static_cast<int>(text.size());
+        if (WriteWideBytes(bytes, GetNativeStream(stream))) result = static_cast<int>(text.size());
     } catch (const WideEncodingError& error) {
         if (error.invalidSequence) errno = 86;
     } catch (const std::exception&) {
@@ -552,7 +562,7 @@ int APS5_VABI vfwprintf_s_nid_postfix(FileStream* stream, const char16_t* format
         const std::u16string text = FormatWideHost(hostFormat.c_str(), args, true);
         const std::string bytes = ToUtf8(text);
         if (text.size() <= static_cast<std::size_t>(INT_MAX) &&
-            std::fwrite(bytes.data(), 1, bytes.size(), GetNativeStream(stream)) == bytes.size()) result = static_cast<int>(text.size());
+            WriteWideBytes(bytes, GetNativeStream(stream))) result = static_cast<int>(text.size());
     } catch (const std::invalid_argument&) {
     }
     stream->SyncStatus();
@@ -647,7 +657,14 @@ char16_t* APS5_VABI fgetws_nid_postfix(char16_t* buffer, int size, FileStream* s
         errno = 22;
         return nullptr;
     };
-    if (!GuestWritable_nid_no_patch(buffer, sizeof(char16_t))) return unwritable();
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite writeGuard(buffer, sizeof(char16_t));
+        writable = writeGuard.Open() && GuestWritable_nid_no_patch(buffer, sizeof(char16_t));
+    }
+    errno = savedErrno;
+    if (!writable) return unwritable();
     std::u16string line;
     while (line.size() < static_cast<std::size_t>(size - 1)) {
         const std::int32_t character = fgetwc_nid_postfix(stream);

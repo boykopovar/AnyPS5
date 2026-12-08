@@ -209,10 +209,10 @@ int APS5_VABI rtprio_thread_nid_postfix(int function, int lwpid, GuestRtPrio* pr
     };
     if (function != Lookup && function != Set) return fail(function == 2 ? GuestEsrch : GuestEinval);
     auto* self = scePthreadSelf();
-    int policy = self->schedPolicy.load(std::memory_order_relaxed);
-    int schedPriority = self->priority.load(std::memory_order_relaxed);
-    const bool other = lwpid != 0 && static_cast<std::int64_t>(lwpid) != static_cast<std::int64_t>(self->tid);
-    if (other && !GetLiveGuestThreadSched_nid_no_patch(lwpid, policy, schedPriority)) return fail(GuestEsrch);
+    const std::int64_t targetTid = lwpid == 0 ? static_cast<std::int64_t>(self->tid) : lwpid;
+    int policy = 0;
+    int schedPriority = 0;
+    if (!GetLiveGuestThreadSched_nid_no_patch(targetTid, policy, schedPriority)) return fail(GuestEsrch);
     if (priority == nullptr) return fail(GuestEfault);
     GuestRtPrio requested{};
     if (function == Set && !GuestCopyIn_nid_no_patch(&requested, priority, sizeof(requested))) return fail(GuestEfault);
@@ -235,7 +235,10 @@ int APS5_VABI rtprio_thread_nid_postfix(int function, int lwpid, GuestRtPrio* pr
         NotImplemented_nid_no_patch("rtprio_thread: a normal-class set with the FIFO bit");
     }
     if (requestedClass != Realtime || value < 256 || value > 767) return fail(GuestEinval);
-    NotImplemented_nid_no_patch("rtprio_thread: a real-time priority change");
+    const int newPolicy = requested.type == Fifo ? GuestSchedFifo : GuestSchedRr;
+    const int newPriority = static_cast<int>(value);
+    if (!SetLiveGuestThreadSched_nid_no_patch(targetTid, newPolicy, newPriority)) return fail(GuestEsrch);
+    return 0;
 }
 
 int APS5_VABI pthread_setconcurrency_nid_postfix(int newLevel) {
@@ -268,12 +271,10 @@ void APS5_VABI pthread_exit_nid_postfix(void* value) {
 
 int APS5_VABI scePthreadGetschedparam(Pthread thread, int* policy, KernelSchedParam* param) {
     if (!policy || !param) return SCE_KERNEL_ERROR_EINVAL;
-    KernelSchedParam current{};
-    const int result = scePthreadGetprio(thread, &current.sched_priority);
-    if (result != 0) return result;
-    const auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
+    const auto live = LockLiveGuestThread(thread);
+    if (!live) return SCE_KERNEL_ERROR_ESRCH;
     const int currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
+    const KernelSchedParam current{thread->priority.load(std::memory_order_relaxed)};
     if (!GuestCopyOut_nid_no_patch(param, &current, sizeof(current)) ||
         !GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -285,11 +286,11 @@ int APS5_VABI scePthreadSetschedparam(Pthread thread, int policy, const KernelSc
     KernelSchedParam requested{};
     if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return SCE_KERNEL_ERROR_EFAULT;
     if (!AcceptsSchedParam(policy, requested.sched_priority)) return SCE_KERNEL_ERROR_EINVAL;
-    const int result = scePthreadSetprio(thread, requested.sched_priority);
-    if (result != 0) return result;
-    const auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
+    if (!thread) return SCE_KERNEL_ERROR_EINVAL;
+    const auto live = LockLiveGuestThread(thread);
+    if (!live) return SCE_KERNEL_ERROR_ESRCH;
     thread->schedPolicy.store(policy, std::memory_order_relaxed);
+    thread->priority.store(requested.sched_priority, std::memory_order_relaxed);
     return 0;
 }
 

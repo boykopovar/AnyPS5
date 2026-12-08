@@ -146,7 +146,8 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosFH* outFH, const char* pat
         if ((flags & SCE_FIOS_O_CREAT) != 0) native |= SCE_KERNEL_O_CREAT;
         if ((flags & SCE_FIOS_O_TRUNC) != 0) native |= SCE_KERNEL_O_TRUNC;
         const std::uint16_t mode = nativeMode == DefaultNativeMode ? CreateMode : static_cast<std::uint16_t>(nativeMode);
-        const int descriptor = sceKernelOpen(target.c_str(), native, (flags & SCE_FIOS_O_CREAT) != 0 ? mode : 0);
+        const std::int32_t intent = (flags & (SCE_FIOS_O_WRITE | SCE_FIOS_O_CREAT | SCE_FIOS_O_TRUNC | SCE_FIOS_O_APPEND)) != 0 ? 1 : 0;
+        const int descriptor = sceKernelOpen(Fios::ResolveOverlay(target, intent).c_str(), native, (flags & SCE_FIOS_O_CREAT) != 0 ? mode : 0);
         if (descriptor < 0) {
             completion.error = Fios::FromKernelError(descriptor);
             return;

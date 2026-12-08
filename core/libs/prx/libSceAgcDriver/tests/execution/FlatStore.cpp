@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -34,7 +35,13 @@ constexpr std::uint8_t Fill = 0xcd;
 #if defined(__linux__) && defined(ANYPS5_ENABLE_ASAN)
 constexpr std::array<std::uintptr_t, 2> GuestWindowAddresses{0x60000000, 0x200000000000};
 #elif defined(__linux__)
-constexpr std::array<std::uintptr_t, 2> GuestWindowAddresses{0x80000000000, 0x200000000000};
+constexpr std::array<std::uintptr_t, 2> GuestWindowAddresses{0x90000000000, 0x200000000000};
+#endif
+#ifdef __linux__
+static_assert(GuestWindowAddresses[0] + 2 * BlockBytes <= GuestArena::MapperWindowStart || GuestWindowAddresses[0] >= GuestArena::MapperWindowStart + GuestArena::MapperWindowBytes,
+              "flat store: the first watched block overlaps the AMM mapper window");
+static_assert(GuestWindowAddresses[1] + 2 * BlockBytes <= GuestArena::MapperWindowStart || GuestWindowAddresses[1] >= GuestArena::MapperWindowStart + GuestArena::MapperWindowBytes,
+              "flat store: the second watched block overlaps the AMM mapper window");
 #endif
 
 alignas(256) constexpr std::array<std::uint32_t, 45> FlatStoreCode{

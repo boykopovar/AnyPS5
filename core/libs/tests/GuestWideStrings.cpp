@@ -441,6 +441,24 @@ int main() {
     require(wcstoul_nid_postfix(wideSpace, &end, 10) == 0 && end == wideSpace);
     const char16_t* wideDigit = u"12١";
     require(wcstoll_nid_postfix(wideDigit, &end, 10) == 12 && end == wideDigit + 2);
+    auto** const unmappedEnd = reinterpret_cast<char16_t**>(std::uintptr_t{0x10});
+    static char16_t* const readOnlyEndStorage = nullptr;
+    auto** const readOnlyEnd = const_cast<char16_t**>(&readOnlyEndStorage);
+    *__error_nid_postfix() = 71;
+    requireRejected([&] { wcstod_nid_postfix(u"1.5", unmappedEnd); });
+    require(*__error_nid_postfix() == 71);
+    requireRejected([&] { wcstof_nid_postfix(u"1.5", unmappedEnd); });
+    requireRejected([&] { wcstold_nid_postfix(u"1.5", unmappedEnd); });
+    requireRejected([&] { wcstod_nid_postfix(u"nan(5)", unmappedEnd); });
+    requireRejected([&] { wcstod_nid_postfix(u"1.5", readOnlyEnd); });
+    requireRejected([&] { wcstol_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoll_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoimax_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoul_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoull_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoumax_nid_postfix(u"12", unmappedEnd, 10); });
+    requireRejected([&] { wcstoull_nid_postfix(u"12", unmappedEnd, 1); });
+    requireRejected([&] { wcstoll_nid_postfix(u"12", readOnlyEnd, 10); });
     require(wcstoull_nid_postfix(u"18446744073709551615", nullptr, 10) == ULLONG_MAX);
     struct UnsignedCase {
         const char16_t* text;

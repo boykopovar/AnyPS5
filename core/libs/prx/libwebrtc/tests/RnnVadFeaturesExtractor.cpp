@@ -1,10 +1,19 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -101,9 +110,72 @@ void CheckPffftBuffer(const WebRtcPffftFloatBuffer* buffer, std::size_t expected
     Require(AllZeroFloats(buffer->data, expectedSize));
 }
 
+struct GuardedBuffer {
+    void* base = nullptr;
+    std::size_t size = 0;
+
+    explicit GuardedBuffer(std::size_t minBytes) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size = ((minBytes + page - 1) / page) * page;
+        base = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size = ((minBytes + page - 1) / page) * page;
+        base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED)
+            base = nullptr;
+#endif
+        Require(base != nullptr);
+    }
+
+    ~GuardedBuffer() {
+        if (!base)
+            return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    template<typename T> T* As() const { return static_cast<T*>(base); }
+
+    void SetReadOnly() const {
+#ifdef _WIN32
+        DWORD prev = 0;
+        Require(VirtualProtect(base, size, PAGE_READONLY, &prev) != 0);
+#else
+        Require(mprotect(base, size, PROT_READ) == 0);
+#endif
+    }
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 void TestConstructDestroy() {
     liveAllocations = 0;
-    WebRtcRnnVadFeaturesExtractor extractor;
+    GuardedBuffer buffer(sizeof(WebRtcRnnVadFeaturesExtractor));
+    auto& extractor = *buffer.As<WebRtcRnnVadFeaturesExtractor>();
     std::memset(&extractor, 0x5a, sizeof(extractor));
     errno = 123;
     construct(&extractor, &AllFeatures);
@@ -174,7 +246,8 @@ void TestConstructDestroy() {
 
 void TestInvalid() {
     liveAllocations = 0;
-    WebRtcRnnVadFeaturesExtractor extractor;
+    GuardedBuffer buffer(sizeof(WebRtcRnnVadFeaturesExtractor));
+    auto& extractor = *buffer.As<WebRtcRnnVadFeaturesExtractor>();
     RequireInvalidArgument([] { construct(nullptr, &AllFeatures); });
     RequireInvalidArgument([&] { construct(&extractor, nullptr); });
     RequireInvalidArgument([] { destroy(nullptr); });
@@ -190,6 +263,16 @@ void TestInvalid() {
     extractor.lpResidualView = savedView;
     destroy(&extractor);
     Require(liveAllocations == 0);
+
+    GuardedBuffer readOnly(sizeof(WebRtcRnnVadFeaturesExtractor));
+    readOnly.SetReadOnly();
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.base);
+    g_expectedHostWriteSize = sizeof(WebRtcRnnVadFeaturesExtractor);
+    g_expectedHostWriteHits = 0;
+    errno = 71;
+    RequireInvalidArgument([&] { construct(readOnly.As<WebRtcRnnVadFeaturesExtractor>(), &AllFeatures); });
+    Require(g_expectedHostWriteHits == 1 && errno == 71 && liveAllocations == 0);
 }
 
 }

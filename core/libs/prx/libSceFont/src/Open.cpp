@@ -243,6 +243,7 @@ void WarnMissingSystemFont(std::uint32_t fontSetType) {
 
 void CopyStyleToCache(FontHandleNative* font) {
     std::memcpy(&font->cached_style.state, &font->style, sizeof(StyleStateBlock));
+    font->cached_style.cache_flags_and_direction &= 0xFFFF0000u;
 }
 
 template <typename TCall>

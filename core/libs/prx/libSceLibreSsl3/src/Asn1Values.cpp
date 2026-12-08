@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
@@ -23,11 +24,11 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
-Asn1String ReadString(const Asn1String* string, const char* message) {
+Asn1String ReadString(const Asn1String* string, const char* function) {
     if (!string) throw std::invalid_argument("ASN.1 value requires an object");
     Asn1String copy{};
     if (!GuestCopyIn_nid_no_patch(&copy, string, sizeof(copy)))
-        throw std::invalid_argument(message);
+        GuestFault_nid_no_patch(function);
     return copy;
 }
 
@@ -103,7 +104,7 @@ int APS5_VABI ASN1_STRING_set_nid_postfix(Asn1String* string, const void* data, 
     if (length == -1) {
         if (!data || !ScanGuestStringLength(data, length)) return 0;
     }
-    Asn1String value = ReadString(string, "ASN1_STRING_set: unreadable object");
+    Asn1String value = ReadString(string, "ASN1_STRING_set");
     if (data && length > 0 && value.data && value.length >= 0 && !(value.flags & BorrowedData)) {
         const auto source = reinterpret_cast<std::uintptr_t>(data);
         const auto old = reinterpret_cast<std::uintptr_t>(value.data);
@@ -132,7 +133,7 @@ int APS5_VABI ASN1_STRING_set_nid_postfix(Asn1String* string, const void* data, 
 
 int APS5_VABI ASN1_INTEGER_set_nid_postfix(Asn1String* integer, std::int64_t value) {
     ErrnoGuard errnoGuard;
-    Asn1String output = ReadString(integer, "ASN1_INTEGER_set: unreadable object");
+    Asn1String output = ReadString(integer, "ASN1_INTEGER_set");
     ClearData(integer, output, false);
     output = {0, value < 0 ? 0x102 : 2, nullptr, 0};
     if (!GuestCopyOut_nid_no_patch(integer, &output, sizeof(output)))
@@ -163,8 +164,8 @@ int APS5_VABI ASN1_INTEGER_set_nid_postfix(Asn1String* integer, std::int64_t val
 int APS5_VABI ASN1_OCTET_STRING_cmp_nid_postfix(const Asn1String* first, const Asn1String* second) {
     ErrnoGuard errnoGuard;
     if (!first || !second) return -1;
-    const Asn1String left = ReadString(first, "ASN1_OCTET_STRING_cmp: unreadable object");
-    const Asn1String right = ReadString(second, "ASN1_OCTET_STRING_cmp: unreadable object");
+    const Asn1String left = ReadString(first, "ASN1_OCTET_STRING_cmp");
+    const Asn1String right = ReadString(second, "ASN1_OCTET_STRING_cmp");
     if (left.length < 0 || right.length < 0)
         throw std::invalid_argument("ASN1_OCTET_STRING_cmp: negative length");
     if (left.length != right.length) return left.length - right.length;
@@ -174,11 +175,13 @@ int APS5_VABI ASN1_OCTET_STRING_cmp_nid_postfix(const Asn1String* first, const A
         std::array<unsigned char, ChunkBytes> leftChunk{};
         std::array<unsigned char, ChunkBytes> rightChunk{};
         const std::size_t totalLength = static_cast<std::size_t>(left.length);
-        for (std::size_t offset = 0; offset < totalLength; offset += leftChunk.size()) {
-            const std::size_t chunk = std::min(leftChunk.size(), totalLength - offset);
+        for (std::size_t offset = 0, chunk = 0; offset < totalLength; offset += chunk) {
+            const auto leftAddress = reinterpret_cast<std::uintptr_t>(left.data + offset);
+            const auto rightAddress = reinterpret_cast<std::uintptr_t>(right.data + offset);
+            chunk = std::min({totalLength - offset, ChunkBytes - (leftAddress & (ChunkBytes - 1)), ChunkBytes - (rightAddress & (ChunkBytes - 1))});
             if (!GuestCopyIn_nid_no_patch(leftChunk.data(), left.data + offset, chunk) ||
                 !GuestCopyIn_nid_no_patch(rightChunk.data(), right.data + offset, chunk))
-                throw std::invalid_argument("ASN1_OCTET_STRING_cmp: unreadable data");
+                GuestFault_nid_no_patch("ASN1_OCTET_STRING_cmp");
             const int order = std::memcmp(leftChunk.data(), rightChunk.data(), chunk);
             if (order) return order;
         }
@@ -192,7 +195,7 @@ int APS5_VABI ASN1_OCTET_STRING_cmp_nid_postfix(const Asn1String* first, const A
 void APS5_VABI ASN1_OCTET_STRING_free_nid_postfix(Asn1String* string) {
     if (!string) return;
     ErrnoGuard errnoGuard;
-    const Asn1String fields = ReadString(string, (std::string(__func__) + ": unreadable string").c_str());
+    const Asn1String fields = ReadString(string, __func__);
     if (fields.data && !(fields.flags & BorrowedData)) {
         if (fields.length < 0) throw std::invalid_argument(std::string(__func__) + ": negative owned data length");
         ZeroGuestBytes(fields.data, static_cast<std::size_t>(fields.length), (std::string(__func__) + ": unwritable data").c_str());

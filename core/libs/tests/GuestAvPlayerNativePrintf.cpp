@@ -129,6 +129,8 @@ int main() {
     CheckReentrantCallbackReplacement();
     Require(sceAvPlayerSetLogCallback(nullptr, nullptr) == 0);
     Require(sceAvPlayerPrintf("fallback %d\n", 1) > 0);
+    Require(sceAvPlayerPrintf("%p\n", static_cast<void*>(nullptr)) == 2);
+    Require(sceAvPlayerPrintf("%ls\n", u"ab") == 3);
 
     Captured = {};
     Require(sceAvPlayerSetLogCallback(reinterpret_cast<void*>(&CaptureLog), &Captured) == 0);

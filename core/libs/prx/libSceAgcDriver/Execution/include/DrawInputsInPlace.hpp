@@ -7,8 +7,8 @@
 namespace AgcDriver {
 
 inline bool DrawInputsInPlaceUsable(VkDriverId driver, bool windows, VkPhysicalDeviceType type) {
-    if (!windows) return true;
     if (driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY) return false;
+    if (!windows) return true;
     return driver != VK_DRIVER_ID_AMD_PROPRIETARY || type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 }
 

@@ -46,8 +46,21 @@ PeRelocations WindowsRelocationBuilder::Apply(WindowsLoadImage& image, const Dom
                 continue;
             }
             if (type == 16 || type == 17 || type == 18) {
-                if (symbol != 0)
-                    throw Domain::RelinkerException("Imported TLS relocation " + std::to_string(type) + " is not supported for this target", target);
+                if (symbol != 0) {
+                    if (type == 18 || !dynamicSection.GuestTlsImportSymbols.contains(symbol))
+                        throw Domain::RelinkerException("Imported TLS relocation " + std::to_string(type) + " is not supported for this target", target);
+                    const auto symbolOffset = static_cast<std::size_t>(symbol) * 24;
+                    if (dynamicSection.DynSymData[symbolOffset + 4] >> 4 == STB_WEAK)
+                        throw Domain::RelinkerException("Weak imported TLS relocation " + std::to_string(type) + " is not supported for this target", target);
+                    if (type == 16 && addend != 0)
+                        throw Domain::RelinkerException("DTPMOD64 relocation has a nonzero addend", target);
+                    image.RequireWritable(target, 8);
+                    image.WritePointer(target, 0);
+                    result.Imports.push_back({ReadString(dynamicSection.DynStrData, Io::ReadU32(dynamicSection.DynSymData, symbolOffset)), rva, addend, -1, type});
+                    if (const auto module = dynamicSection.ImportModules.find(target); module != dynamicSection.ImportModules.end())
+                        result.Imports.back().Library = module->second;
+                    continue;
+                }
                 if (type == 16 && !tlsModuleRelocations)
                     throw Domain::RelinkerException("Executable DTPMOD64 relocation is not supported for this target", target);
                 const auto tls = std::find_if(headers.begin(), headers.end(), [](const auto& header) { return header.Type == 7; });

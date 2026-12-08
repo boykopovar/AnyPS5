@@ -360,7 +360,7 @@ struct Image {
     std::vector<std::size_t> Ends;
 };
 
-Image place(const std::vector<Leaf>& leaves) {
+Image place(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}) {
     Image image;
     std::size_t at = 0x40;
     for (const auto& leaf : leaves) {
@@ -376,6 +376,7 @@ Image place(const std::vector<Leaf>& leaves) {
         image.Bytes.resize(image.Starts[index], 0xcc);
         image.Bytes.insert(image.Bytes.end(), leaves[index].Code.begin(), leaves[index].Code.end());
         image.Ends.push_back(image.Bytes.size());
+        image.Bytes.insert(image.Bytes.end(), gap.begin(), gap.end());
     }
     image.Bytes.resize((image.Bytes.size() + 15) / 16 * 16 + 16, 0xcc);
     require(image.Bytes.size() <= kStubBase, "the leaves do not fit before the stubs");
@@ -474,8 +475,8 @@ std::string hex(const std::uint64_t value) {
     return text.str();
 }
 
-Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves) {
-    const auto image = place(leaves);
+Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}) {
+    const auto image = place(leaves, gap);
     load(image, false);
     std::vector<Run> plain, clobbered;
     for (std::size_t index = 0; index < leaves.size(); ++index) {
@@ -532,6 +533,7 @@ int main() {
         }
         const SingleStepHandler singleStepHandler;
         runLeaves(framedLeaves());
+        runLeaves(framedLeaves(), std::vector<std::uint8_t>(16, 0x66));
         const auto stubbed = runLeaves(stubbedLeaves());
         require(stubbed.OperandStubs == 3 && stubbed.StubbedOperands == 5, "the leaves were framed with " + std::to_string(stubbed.OperandStubs) + " operand stubs carrying " + std::to_string(stubbed.StubbedOperands) + " rsp operands, not 3 carrying 5");
         const auto backward = runLeaves(backwardStubbedLeaves());

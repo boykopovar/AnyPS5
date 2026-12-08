@@ -15,6 +15,7 @@ struct SpirvRequirements {
     bool subgroupBallot = false;
     bool subgroupShuffle = false;
     bool subgroupLocalInvocationId = false;
+    bool readFirstLane = false;
     bool computeDerivatives = false;
     bool neighbourLaneReads = false;
     bool offsetBarycentricReads = false;
@@ -36,9 +37,11 @@ struct SpirvRequirements {
     bool imageInt64Atomics = false;
     bool gdsInt64Atomics = false;
     bool imageAtomicLocks = false;
+    bool narrowImageAtomicLocks = false;
     bool sharedInt64Atomics = false;
     bool float64 = false;
     bool float64NeedsDevice = false;
+    bool float64Rounded = false;
     bool float64Interpolation = false;
     bool coherentBuffers = false;
     bool coherentBufferAlias = false;

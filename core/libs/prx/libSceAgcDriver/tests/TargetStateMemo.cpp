@@ -1122,6 +1122,15 @@ void cachedDepthOverlap(AgcDriver::VulkanDevice& device) {
     };
     Require(hitsWith(small) == 1, "the memo did not hit the depth it was armed with (extent)");
     Require(hitsWith(grown) == 0, "a depth plane grown over the color by its extent alone hit the memo proved against the smaller plane");
+    auto ps4 = small;
+    ps4.samples = 2u;
+    ps4.gcn = true;
+    ps4.gcnSliceTiles = 1u;
+    auto ps4Grown = ps4;
+    ps4Grown.gcnSliceTiles = 16384u / 8u * (16384u / 8u);
+    Require(!DepthTargetOverlaps(ps4, higher.address, higher.bytes) && DepthTargetOverlaps(ps4Grown, higher.address, higher.bytes), "the PS4 depth plane at the lower block does not reach the higher block only by its slice size");
+    Require(hitsWith(ps4) == 1, "the memo did not hit a disjoint PS4 multisampled depth");
+    Require(hitsWith(ps4Grown) == 0, "a PS4 depth plane grown over the color by its slice size alone hit the memo proved against the smaller plane");
 }
 
 void colorMetadataDepthAlias(AgcDriver::VulkanDevice& device) {
@@ -1525,7 +1534,7 @@ void descriptorFields() {
     }
     {
         using Target = DepthTarget;
-        const std::array<FieldChange<Target>, 21> changes{{
+        const std::array<FieldChange<Target>, 26> changes{{
             {"address", [](Target& target) { ++target.address; }},
             {"stencilAddress", [](Target& target) { ++target.stencilAddress; }},
             {"extent.width", [](Target& target) { ++target.extent.width; }},
@@ -1546,7 +1555,12 @@ void descriptorFields() {
             {"htileDepthOnly", [](Target& target) { target.htileDepthOnly = !target.htileDepthOnly; }},
             {"gcn", [](Target& target) { target.gcn = !target.gcn; }},
             {"depthPartiallyResident", [](Target& target) { target.depthPartiallyResident = !target.depthPartiallyResident; }},
-            {"stencilPartiallyResident", [](Target& target) { target.stencilPartiallyResident = !target.stencilPartiallyResident; }}
+            {"stencilPartiallyResident", [](Target& target) { target.stencilPartiallyResident = !target.stencilPartiallyResident; }},
+            {"gcnSliceTiles", [](Target& target) { ++target.gcnSliceTiles; }},
+            {"gcnDepthTileIndex", [](Target& target) { ++target.gcnDepthTileIndex; }},
+            {"gcnStencilTileIndex", [](Target& target) { ++target.gcnStencilTileIndex; }},
+            {"gcnDepthTileSplit", [](Target& target) { ++target.gcnDepthTileSplit; }},
+            {"gcnStencilTileSplit", [](Target& target) { ++target.gcnStencilTileSplit; }}
         }};
         requireEveryFieldCounts(depthTarget(false), changes, "depth");
     }

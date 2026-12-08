@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -10,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/general/LogMacros.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -182,13 +184,13 @@ void PrintLaterWrites(std::span<const std::uint32_t> following) {
                 const auto bytes = label->Bytes();
                 std::uint64_t value = 0;
                 std::memcpy(&value, bytes.data(), std::min(bytes.size(), sizeof(value)));
-                std::fprintf(stderr, "[gpu]   later in this submission: %s at 0x%llx+0x%zx value 0x%llx\n", Pm4::Name(following[at]).c_str(), static_cast<unsigned long long>(label->address), bytes.size(), static_cast<unsigned long long>(value));
+                WriteLogLine(stderr, "[gpu]   later in this submission: %s at 0x%llx+0x%zx value 0x%llx\n", Pm4::Name(following[at]).c_str(), static_cast<unsigned long long>(label->address), bytes.size(), static_cast<unsigned long long>(value));
             }
             ++laterWrites;
         }
         at += words;
     }
-    if (laterWrites > ShownLaterWrites) std::fprintf(stderr, "[gpu]   later in this submission: %zu more label writes\n", laterWrites - ShownLaterWrites);
+    if (laterWrites > ShownLaterWrites) WriteLogLine(stderr, "[gpu]   later in this submission: %zu more label writes\n", laterWrites - ShownLaterWrites);
 }
 
 }
@@ -354,7 +356,10 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 if (takeLabel(localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal), refusal, false, false)) return;
             }
 
-            if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) localDevice->SubmitRecorded(false);
+            if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
+                localDevice->SubmitRecorded(false);
+            }
         }
     }
 
@@ -426,11 +431,13 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 pollRefused(refusal);
             }
             if (localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
                 localDevice->SubmitRecorded(false);
                 submitted = true;
             }
         }
         if (labelDue && !submitted && Graphics::Recorder::PendingLabelSince().has_value()) {
+            const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
             localDevice->SubmitRecorded(false);
             submitted = true;
         }
@@ -524,7 +531,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 static auto& reported = *new std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint64_t>;
                 static std::uint64_t timeouts = 0;
                 const std::lock_guard lock(reportedMutex);
-                if (++timeouts % 20 == 0) std::fprintf(stderr, "[gpu] %llu GPU waits have timed out\n", static_cast<unsigned long long>(timeouts));
+                if (++timeouts % 20 == 0) WriteLogLine(stderr, "[gpu] %llu GPU waits have timed out\n", static_cast<unsigned long long>(timeouts));
                 const auto [entry, inserted] = reported.try_emplace({queue, awaited}, reference);
                 fresh = inserted || entry->second != reference;
                 entry->second = reference;
@@ -532,8 +539,22 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             if (fresh) {
                 const std::uint64_t mask = wide ? packet[6] | (static_cast<std::uint64_t>(packet[7]) << 32u) : packet[5];
                 const std::uint64_t current = Pm4::LoadLabel(awaited, awaitedBytes);
-                std::fprintf(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s%s at 0x%llx timed out after %dms (function %u ref 0x%llx mask 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", requireMemory ? " (landing)" : "",
+                WriteLogLine(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s%s at 0x%llx timed out after %dms (function %u ref 0x%llx mask 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", requireMemory ? " (landing)" : "",
                              static_cast<unsigned long long>(awaited), waitTimeoutMs(), packet[1] & 7u, static_cast<unsigned long long>(reference), static_cast<unsigned long long>(mask), static_cast<unsigned long long>(current));
+                if (const auto* writers = TracedLabelWriters()) {
+                    for (std::size_t offset = 0; offset < awaitedBytes; offset += sizeof(std::uint32_t)) {
+                        const auto address = awaited + offset;
+                        if (const auto writer = writers->Find(address)) {
+                            const auto age = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - writer->time).count();
+                            std::fprintf(stderr, "[frame-waits] label 0x%llx: last recorded writer queue 0x%x value 0x%x %.1f ms ago\n", static_cast<unsigned long long>(address), writer->queue, writer->value, age);
+                        } else {
+                            std::fprintf(stderr, "[frame-waits] label 0x%llx: no recorded writer\n", static_cast<unsigned long long>(address));
+                        }
+                    }
+                    if (const auto evictions = writers->Evictions(); evictions != 0) {
+                        std::fprintf(stderr, "[frame-waits] label writer table evicted %llu older writers\n", static_cast<unsigned long long>(evictions));
+                    }
+                }
                 const auto address = awaited;
                 {
                     std::lock_guard historyLock(writeHistoryMutex());
@@ -553,7 +574,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                     for (const auto& [record, count] : writers) {
                         char last[48] = "";
                         if (record.valued) std::snprintf(last, sizeof(last), ", the last of value 0x%llx", static_cast<unsigned long long>(record.value));
-                        std::fprintf(stderr, "[gpu]   earlier write by queue 0x%x opcode 0x%x at 0x%llx+0x%llx (%zu in the write history%s)\n", record.queue, record.opcode, static_cast<unsigned long long>(record.target), static_cast<unsigned long long>(record.length), count, last);
+                        WriteLogLine(stderr, "[gpu]   earlier write by queue 0x%x opcode 0x%x at 0x%llx+0x%llx (%zu in the write history%s)\n", record.queue, record.opcode, static_cast<unsigned long long>(record.target), static_cast<unsigned long long>(record.length), count, last);
                     }
                 }
                 PrintLaterWrites(following);
@@ -563,13 +584,13 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                     const auto hit = reportDevice->PendingLabel(awaited, awaitedBytes, received, &refusal);
                     const auto since = Graphics::Recorder::PendingLabelSince();
                     const auto age = since.has_value() ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - *since).count() : -1.0;
-                    std::fprintf(stderr, "[gpu]   recorder: table %s (refusal %u), open batch writes it %d, snapshot write overlaps %d, pending completion labels %llu, write-back completions %llu, pending label age %.1f ms, write generation %llu seen %llu, queue 0 dormant %d, completions pending %d, label due %d\n",
+                    WriteLogLine(stderr, "[gpu]   recorder: table %s (refusal %u), open batch writes it %d, snapshot write overlaps %d, pending completion labels %llu, write-back completions %llu, pending label age %.1f ms, write generation %llu seen %llu, queue 0 dormant %d, completions pending %d, label due %d\n",
                                  hit.has_value() ? "hit" : "miss", static_cast<unsigned>(refusal), reportDevice->OpenWriteOverlaps(awaited, awaitedBytes) ? 1 : 0, Graphics::Recorder::SnapshotWriteOverlaps(awaited, awaitedBytes) ? 1 : 0,
                                  static_cast<unsigned long long>(Graphics::Recorder::PendingCompletionLabels()), static_cast<unsigned long long>(Graphics::Recorder::PendingWriteBackCompletions()), age,
                                  static_cast<unsigned long long>(Graphics::Recorder::WriteGeneration()), static_cast<unsigned long long>(seenGeneration), queue0Dormant.load(std::memory_order_relaxed) ? 1 : 0, completionsPending() ? 1 : 0, labelFlushDue() ? 1 : 0);
                 }
                 const auto queuedLabel = DrawPipeline::Queue0().PendingLabel(awaited, awaitedBytes);
-                std::fprintf(stderr, "[gpu]   draw pipeline: %zu outstanding, writes it %d, queued label %s 0x%llx; draw finisher busy %d; this worker holds %zu deferred labels\n", DrawPipeline::Queue0().Outstanding(),
+                WriteLogLine(stderr, "[gpu]   draw pipeline: %zu outstanding, writes it %d, queued label %s 0x%llx; draw finisher busy %d; this worker holds %zu deferred labels\n", DrawPipeline::Queue0().Outstanding(),
                              DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes) ? 1 : 0, queuedLabel.has_value() ? "value" : "none", static_cast<unsigned long long>(queuedLabel.value_or(0)), DrawFinisher::Busy() ? 1 : 0, deferredLabels().labels.size());
                 std::array<UnacceptedSubmit, MaximumUnacceptedSubmits> unaccepted;
                 const auto waiting = UnacceptedSubmits(unaccepted);
@@ -586,7 +607,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             stuckReported = true;
             const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
             const std::uint64_t current = Pm4::LoadLabel(awaited, awaitedBytes);
-            std::fprintf(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s at 0x%llx still waiting after %dms (function %u ref 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", static_cast<unsigned long long>(awaited), 10 * waitTimeoutMs(), packet[1] & 7u,
+            WriteLogLine(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s at 0x%llx still waiting after %dms (function %u ref 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", static_cast<unsigned long long>(awaited), 10 * waitTimeoutMs(), packet[1] & 7u,
                          static_cast<unsigned long long>(reference), static_cast<unsigned long long>(current));
             PrintLaterWrites(following);
         }

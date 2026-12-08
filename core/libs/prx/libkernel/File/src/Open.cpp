@@ -42,6 +42,8 @@
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
 #include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #include "prx/libc/include/CreationMask.hpp"
+#include "prx/libkernel/System/include/FaultSignals.hpp"
+#include <utility>
 static HANDLE OpenNativeHandle(const std::filesystem::path& p, int nativeFlags, DWORD desired, SECURITY_ATTRIBUTES& security,
     DWORD attributes, bool& created) {
     constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -146,6 +148,13 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     } while (done < n);
     return static_cast<std::int64_t>(done);
 }
+static thread_local bool brokenPipeWrite = false;
+void File::NoteBrokenPipeWrite() {
+    brokenPipeWrite = true;
+}
+void File::RaiseBrokenPipeAfterWrite(bool failed) {
+    if (std::exchange(brokenPipeWrite, false) && failed) RaiseBrokenPipeSignal_nid_no_patch();
+}
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     const auto positioned = File::LockPositionedTransfer(fd);
     if (File::HasFixedSizeWrites(fd)) {
@@ -172,7 +181,10 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
         if (result < 0) {
             if (done != 0) break;
             if (errno == ENOSPC && _doserrno == 0 && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EAGAIN;
-            if ((_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EPIPE;
+            if ((_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) && ::GetFileType(handle) == FILE_TYPE_PIPE) {
+                errno = EPIPE;
+                File::NoteBrokenPipeWrite();
+            }
             return -1;
         }
         done += static_cast<std::size_t>(result);
@@ -269,12 +281,17 @@ static int MapFlags(int sceFlags) {
     else if (acc == SCE_KERNEL_O_RDWR) f |= O_RDWR;
     else throw std::invalid_argument("sceKernelOpen: invalid access mode");
     if (sceFlags & SCE_KERNEL_O_APPEND) f |= O_APPEND;
+    if (sceFlags & SCE_KERNEL_O_NONBLOCK) f |= O_NONBLOCK;
     if (sceFlags & SCE_KERNEL_O_CREAT) f |= O_CREAT;
     if (sceFlags & SCE_KERNEL_O_TRUNC) f |= O_TRUNC;
     if (sceFlags & SCE_KERNEL_O_EXCL) f |= O_EXCL;
     if (sceFlags & SCE_KERNEL_O_SYNC) f |= O_SYNC;
     if (sceFlags & SCE_KERNEL_O_DIRECTORY) f |= O_DIRECTORY;
     if (sceFlags & SCE_KERNEL_O_CLOEXEC) f |= O_CLOEXEC;
+#ifdef __APPLE__
+    if (sceFlags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK))
+        f |= (sceFlags & SCE_KERNEL_O_EXLOCK) ? O_EXLOCK : O_SHLOCK;
+#endif
     return f;
 }
 #endif
@@ -327,26 +344,27 @@ static int CreationThroughSeparatorError(const std::filesystem::path& native, in
 }
 #endif
 
-static int OpenNative(const std::filesystem::path& native, int flags, std::uint16_t mode) {
-    if ((flags & SCE_KERNEL_O_DIRECTORY) != 0) flags &= ~SCE_KERNEL_O_CREAT;
+static int OpenNative(const std::filesystem::path& native, int requestedFlags, std::uint16_t mode, bool* lockedAtOpen = nullptr) {
+    if ((requestedFlags & SCE_KERNEL_O_DIRECTORY) != 0) requestedFlags &= ~SCE_KERNEL_O_CREAT;
     if (AppArchiveHasDirectory_nid_no_patch(native)) {
         std::error_code error;
         const auto status = std::filesystem::status(native, error);
         const bool hostDirectory = !error && std::filesystem::is_directory(status);
         if (hostDirectory || AppArchiveOnly_nid_no_patch(native)) {
-            if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY ||
-                (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)) != 0) return SceErrorFromErrno(EISDIR);
+            if ((requestedFlags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY ||
+                (requestedFlags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC)) != 0) return SceErrorFromErrno(EISDIR);
             const int fd = File::OpenDirectoryDescriptor(native);
             if (fd < 0) return SceErrorFromErrno(errno);
-            File::RememberDescriptor(fd, flags);
+            File::RememberDescriptor(fd, requestedFlags);
             return fd;
         }
     }
-    if (const auto archived = File::OpenArchivedFile(native, flags)) {
+    if (const auto archived = File::OpenArchivedFile(native, requestedFlags)) {
         if (*archived < 0) return SceErrorFromErrno(-*archived);
-        File::RememberDescriptor(*archived, flags);
+        File::RememberDescriptor(*archived, requestedFlags);
         return *archived;
     }
+    int flags = lockedAtOpen ? requestedFlags & ~SCE_KERNEL_O_TRUNC : requestedFlags;
     if ((flags & SCE_KERNEL_O_CREAT) != 0)
         if (const int error = AppArchiveCreateError_nid_no_patch(native)) return SceErrorFromErrno(error);
 #ifdef _WIN32
@@ -384,9 +402,16 @@ static int OpenNative(const std::filesystem::path& native, int flags, std::uint1
     if (separatorError == 2) errno = ENOENT;
     else fd = NativeOpen(openNative, MapFlags(flags), mode);
 #else
+#ifdef __APPLE__
+    if (lockedAtOpen) {
+        flags = requestedFlags;
+        *lockedAtOpen = true;
+    }
+#endif
     int fd = NativeOpen(native, MapFlags(flags), mode);
 #endif
 #ifdef __APPLE__
+    if (fd < 0 && lockedAtOpen && errno == EWOULDBLOCK) return SCE_KERNEL_ERROR_EWOULDBLOCK;
     if (fd >= 0 && (flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == SCE_KERNEL_O_CREAT) {
         struct stat opened{};
         if (::fstat(fd, &opened) == 0 && S_ISDIR(opened.st_mode)) {
@@ -439,8 +464,9 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
     if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) == 0) return OpenNative(native, flags, mode);
     constexpr int GuestEisdir = 21;
     const bool truncate = (flags & SCE_KERNEL_O_TRUNC) != 0;
-    const int fd = OpenNative(native, flags & ~SCE_KERNEL_O_TRUNC, mode);
-    if (fd < 0) return fd;
+    bool lockedAtOpen = false;
+    const int fd = OpenNative(native, flags, mode, &lockedAtOpen);
+    if (fd < 0 || lockedAtOpen) return fd;
     const int operation = ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
     int error = 0;
     try {

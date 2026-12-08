@@ -47,10 +47,18 @@ inline std::int64_t KernelFileResult(int saved, std::int64_t result) {
     *__error_nid_postfix() = result < 0 ? (static_cast<int>(result) & 0xffff) : saved;
     return result;
 }
+#ifdef _WIN32
+void NoteBrokenPipeWrite();
+void RaiseBrokenPipeAfterWrite(bool failed);
+#endif
 template <typename TCall>
 auto RunKernelFileCall(TCall call) {
     const int saved = *__error_nid_postfix();
-    return KernelFileResult(saved, call());
+    const auto result = call();
+#ifdef _WIN32
+    RaiseBrokenPipeAfterWrite(result < 0);
+#endif
+    return KernelFileResult(saved, result);
 }
 #ifdef _WIN32
 std::optional<std::filesystem::path> WindowsDescriptorPath_nid_no_patch(int descriptor);

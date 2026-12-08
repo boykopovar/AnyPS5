@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace ShaderRecompiler;
 
@@ -166,6 +167,21 @@ void SmrdLiteralOffset() {
     Check(Throws(truncated), "an SMRD literal offset past the end of the code was accepted");
 }
 
+void RefusalsKeepAReportName() {
+    const std::array<std::uint32_t, 1> logClamp{(0x3fu << 25u) | (1u << 17u) | (0x26u << 9u) | (256u + 5u)};
+    Check(RefusedAs(logClamp, "VOP3_PROMOTED", 0x1a6), "VOP1 v_log_clamp_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 1> minLegacy{(0x0du << 25u) | (1u << 17u) | (2u << 9u) | (256u + 5u)};
+    Check(RefusedAs(minLegacy, "VOP3_PROMOTED", 0x10d), "VOP2 v_min_legacy_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 2> mubufAddr64{(0x38u << 26u) | (0x0cu << 18u) | (1u << 15u), MtbufOperands};
+    Check(RefusedAs(mubufAddr64, "MUBUF_ADDR64", 0x0c), "an ADDR64 buffer_load_dword was not refused as MUBUF_ADDR64");
+    const std::array<std::uint32_t, 2> mtbufAddr64{Mtbuf(7u, 14u, 7u, true), MtbufOperands};
+    Check(RefusedAs(mtbufAddr64, "MTBUF_ADDR64", 7), "an ADDR64 tbuffer_store_format_xyzw was not refused as MTBUF_ADDR64");
+    const std::array<std::uint32_t, 2> mtbufInvalid{Mtbuf(7u, 0u, 7u, false), MtbufOperands};
+    Check(RefusedAs(mtbufInvalid, "MTBUF_FORMAT", 7), "an MTBUF with DFMT INVALID was not refused as MTBUF_FORMAT");
+    const std::array<std::uint32_t, 2> smrdBeyond{Smrd(10u, false, 0xffu), 0x40000u};
+    Check(RefusedAs(smrdBeyond, "SMRD_LITERAL_OFFSET", 10), "an SMRD literal offset past the RDNA offset range was not refused as SMRD_LITERAL_OFFSET");
+}
+
 void Vop3FormsOfMappedVop2AndVopcDecode() {
     const std::array<std::uint32_t, 3> subb{0xd2520401u, 0x001a0702u, 0xbf810000u};
     const auto borrow = Decode(subb);
@@ -266,6 +282,70 @@ void MovFedOpcodeDecode() {
     Check(Decode(vop3_1(0x189u)).op == RdnaOpcode::VMovB32, "VOP3 v_mov_fed_b32 did not decode as VMovB32");
 }
 
+void Sop2DecodesItsOpcodes() {
+    const auto sop2 = [](std::uint32_t op, std::uint32_t source1) {
+        return (2u << 30u) | (op << 23u) | (2u << 16u) | (source1 << 8u) | 4u;
+    };
+    const std::array<std::pair<std::uint32_t, RdnaOpcode>, 6> named{{
+        {0x0bu, RdnaOpcode::SCselectB64}, {0x0eu, RdnaOpcode::SAndB32}, {0x1eu, RdnaOpcode::SLshlB32},
+        {0x26u, RdnaOpcode::SMulI32}, {0x27u, RdnaOpcode::SBfeU32}, {0x2cu, RdnaOpcode::SAbsdiffI32},
+    }};
+    for (const auto& [op, expected] : named) {
+        const auto instruction = Decode(std::array<std::uint32_t, 2>{sop2(op, 6u), 0xbf810000u});
+        if (instruction.op != expected || instruction.wordCount != 1u) {
+            const auto what = "SOP2 opcode " + std::to_string(op) + " did not decode as its one-word RDNA opcode";
+            Check(false, what.c_str());
+        }
+        Check(instruction.destination.kind == RdnaOperandKind::ScalarRegister && instruction.destination.reg == 2u, "a SOP2 instruction lost its scalar destination");
+        Check(instruction.source0.kind == RdnaOperandKind::ScalarRegister && instruction.source0.reg == 4u && instruction.source1.kind == RdnaOperandKind::ScalarRegister && instruction.source1.reg == 6u, "a SOP2 instruction lost a scalar source");
+    }
+    const auto masked = Decode(std::array<std::uint32_t, 3>{sop2(0x0eu, 255u), 0x12345678u, 0xbf810000u});
+    Check(masked.op == RdnaOpcode::SAndB32 && masked.wordCount == 2u, "s_and_b32 with a literal is not two words");
+    Check(masked.source1.kind == RdnaOperandKind::LiteralConstant && masked.source1.value == 0x12345678u, "s_and_b32 lost its literal");
+}
+
+void Vop2ReversedShiftsSwapTheirSources() {
+    const auto vop2 = [](std::uint32_t op, std::uint32_t source0) {
+        return (op << 25u) | (1u << 17u) | (3u << 9u) | source0;
+    };
+    const std::array<std::pair<std::uint32_t, RdnaOpcode>, 3> shifts{{
+        {0x15u, RdnaOpcode::VLshrrevB32}, {0x17u, RdnaOpcode::VAshrrevI32}, {0x19u, RdnaOpcode::VLshlrevB32},
+    }};
+    for (const auto& [op, expected] : shifts) {
+        const auto vector = Decode(std::array<std::uint32_t, 2>{vop2(op, 256u + 2u), 0xbf810000u});
+        Check(vector.op == expected && vector.wordCount == 1u, "a GCN VOP2 shift did not decode as its RDNA reversed opcode");
+        Check(vector.destination.kind == RdnaOperandKind::VectorRegister && vector.destination.reg == 1u, "a GCN VOP2 shift lost its vector destination");
+        Check(vector.source0.kind == RdnaOperandKind::VectorRegister && vector.source0.reg == 3u, "a GCN VOP2 shift's count (vsrc1) is not the reversed opcode's first source");
+        Check(vector.source1.kind == RdnaOperandKind::VectorRegister && vector.source1.reg == 2u, "a GCN VOP2 shift's value (src0) is not the reversed opcode's second source");
+        const auto scalar = Decode(std::array<std::uint32_t, 2>{vop2(op, 5u), 0xbf810000u});
+        Check(scalar.op == expected && scalar.source0.kind == RdnaOperandKind::VectorRegister && scalar.source0.reg == 3u, "a GCN VOP2 shift of an SGPR value lost its count");
+        Check(scalar.source1.kind == RdnaOperandKind::ScalarRegister && scalar.source1.reg == 5u, "a GCN VOP2 shift of an SGPR value lost the SGPR");
+        const auto literal = Decode(std::array<std::uint32_t, 3>{vop2(op, 255u), 0x12345678u, 0xbf810000u});
+        Check(literal.op == expected && literal.wordCount == 2u, "a GCN VOP2 shift of a literal value is not two words");
+        Check(literal.source0.kind == RdnaOperandKind::VectorRegister && literal.source0.reg == 3u, "a GCN VOP2 shift of a literal value lost its count");
+        Check(literal.source1.kind == RdnaOperandKind::LiteralConstant && literal.source1.value == 0x12345678u, "a GCN VOP2 shift of a literal value lost the literal");
+    }
+}
+
+void Vop3ReversedShiftsSwapTheirSources() {
+    const auto vop3 = [](std::uint32_t op) {
+        return std::array<std::uint32_t, 3>{(0x34u << 26u) | (op << 17u) | 1u, (256u + 4u) | ((256u + 6u) << 9u), 0xbf810000u};
+    };
+    const std::array<std::pair<std::uint32_t, RdnaOpcode>, 6> shifts{{
+        {0x115u, RdnaOpcode::VLshrrevB32}, {0x117u, RdnaOpcode::VAshrrevI32}, {0x119u, RdnaOpcode::VLshlrevB32},
+        {0x161u, RdnaOpcode::VLshlrevB64}, {0x162u, RdnaOpcode::VLshrrevB64}, {0x163u, RdnaOpcode::VAshrrevI64},
+    }};
+    for (const auto& [op, expected] : shifts) {
+        const auto plain = Decode(vop3(op));
+        if (plain.op != expected || plain.wordCount != 2u) {
+            const auto what = "GCN VOP3 shift " + std::to_string(op) + " did not decode as its two-word RDNA reversed opcode";
+            Check(false, what.c_str());
+        }
+        Check(plain.source0.kind == RdnaOperandKind::VectorRegister && plain.source0.reg == 6u, "a GCN VOP3 shift's count (src1) is not the reversed opcode's first source");
+        Check(plain.source1.kind == RdnaOperandKind::VectorRegister && plain.source1.reg == 4u, "a GCN VOP3 shift's value (src0) is not the reversed opcode's second source");
+    }
+}
+
 }
 
 int main() {
@@ -276,10 +356,14 @@ int main() {
         RsqClampIsTagged();
         SopkComparesAndAdd();
         SmrdLiteralOffset();
+        RefusalsKeepAReportName();
         Vop3FormsOfMappedVop2AndVopcDecode();
         SdwaKeepsItsModifierWord();
         Vop3OpcodeTakesBit16();
         MovFedOpcodeDecode();
+        Sop2DecodesItsOpcodes();
+        Vop2ReversedShiftsSwapTheirSources();
+        Vop3ReversedShiftsSwapTheirSources();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

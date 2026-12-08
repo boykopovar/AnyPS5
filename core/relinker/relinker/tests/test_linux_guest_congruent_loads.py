@@ -76,7 +76,10 @@ def check_mapping(name, image, data):
         if alignment > 1:
             assert offset % alignment == address % alignment, (name, hex(address), hex(offset), hex(alignment))
     output = {header[3]: header for header in loads(data)}
-    for _, _, offset, address, _, file_size, _, align in loads(image):
+    assert all(header[6] for header in output.values()), (name, loads(data))
+    for _, _, offset, address, _, file_size, memory_size, align in loads(image):
+        if memory_size == 0:
+            continue
         moved = output[address]
         assert data[moved[2]:moved[2] + file_size] == image[offset:offset + file_size], (name, hex(address))
         assert moved[7] == align, (name, hex(address), moved[7], align)
@@ -111,9 +114,17 @@ CASES = (
                                ((4, 0x3000, 0x3000, 0x80, 0x80, 0x10, 0x11), (4, 0x3810, 0x3100, 0x80, 0x80, 0x10, 0x22)))),
     ("upper-neighbour", module((0x1000, 0x1000), (0x2000, 0x1000),
                                ((4, 0x3810, 0x3000, 0x80, 0x80, 0x10, 0x11), (4, 0x3100, 0x3100, 0x80, 0x80, 0x10, 0x22)))),
+    ("empty-load-in-data-page", module((0x1000, 0x1000), (0x2000, 0x1000),
+                                       ((4, 0x3000, 0x3000, 0x80, 0x80, 0x1000, 0x11), (6, 0x5040, 0x3040, 0, 0, 0x1000, 0)))),
+    ("empty-load-in-zero-fill", module((0x1000, 0x1000), (0x2000, 0x1000),
+                                       ((6, 0x3000, 0x3000, 0x10, 0x80, 0x1000, 0x11), (6, 0x3100, 0x3100, 0, 0, 0x1000, 0)))),
     ("no-file-bytes", module(extra=((6, 0xA10, 0x5000, 0, 0x80, 0x10, 0), (6, 0xA10, 0x6020, 0, 0, 0x10, 0)))),
     ("no-file-bytes-neighbour", module((0x1000, 0x1000), (0x2000, 0x1000),
                                        ((4, 0x3810, 0x3000, 0x80, 0x80, 0x10, 0x11), (6, 0x3100, 0x3100, 0, 0x80, 0x10, 0)))),
+    ("neighbour-other-page", module((0x1000, 0x1000), (0x2000, 0x1000),
+                                    ((4, 0x3000, 0x3000, 0x80, 0x80, 0x1000, 0x11), (4, 0x5100, 0x3100, 0x80, 0x80, 0x1000, 0x22)))),
+    ("zero-fill-neighbour", module((0x1000, 0x1000), (0x2000, 0x1000),
+                                   ((4, 0x3000, 0x3000, 0x10, 0x80, 0x1000, 0x11), (4, 0x3100, 0x3100, 0x80, 0x80, 0x1000, 0x22)))),
 )
 
 

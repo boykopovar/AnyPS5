@@ -239,12 +239,23 @@ private:
 void GuestPointers() {
     auto* unmappedStore = reinterpret_cast<LibreSslX509Store*>(0x10);
     auto* unmappedParam = reinterpret_cast<LibreSslX509VerifyParam*>(0x10);
+    auto* unmappedCert = reinterpret_cast<LibreSslX509*>(0x10);
     auto* method = X509_LOOKUP_file_nid_postfix();
     RequireRejected([&] { X509_STORE_set_flags_nid_postfix(unmappedStore, 1); }, "flags on an unmapped store");
     RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(unmappedStore, method); }, "lookup on an unmapped store");
+    RequireRejected([&] { X509_STORE_add_cert_nid_postfix(unmappedStore, unmappedCert); }, "add_cert on an unmapped store");
     RequireRejected([&] { X509_VERIFY_PARAM_set1_host_nid_postfix(unmappedParam, "a", 0); }, "host on unmapped verify parameters");
 
     auto* store = X509_STORE_new_nid_postfix();
+    RequireRejected([&] { X509_STORE_add_cert_nid_postfix(store, unmappedCert); }, "add_cert with an unmapped certificate");
+    {
+        LibreSslX509 cert {};
+        cert.references = 1;
+        FencedPages pages;
+        LibreSslX509* readOnlyCert = pages.ReadOnly(cert);
+        RequireRejected([&] { X509_STORE_add_cert_nid_postfix(store, readOnlyCert); }, "add_cert with a read-only certificate");
+        Require(readOnlyCert->references == 1, "rejected add_cert leaves read-only certificate unchanged");
+    }
     auto* param = store->param;
     store->param = unmappedParam;
     RequireRejected([&] { X509_STORE_set_flags_nid_postfix(store, 1); }, "flags with unmapped verify parameters");
@@ -285,6 +296,7 @@ void GuestPointers() {
     elements[0] = nullptr;
     lookups->data = elements;
     lookups->num = 0;
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, reinterpret_cast<LibreSslX509LookupMethod*>(0x10)); }, "an unmapped lookup method");
 
     Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "kept.example", 0) == 1, "a name before rejected identities");
     auto* id = param->id;

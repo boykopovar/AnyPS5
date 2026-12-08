@@ -13,6 +13,7 @@
 #include <freetype/internal/ftobjs.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -41,6 +43,17 @@ bool Throws(TFunction function) {
         function();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename TFunction>
+bool RefusesAsFault(const char* function, TFunction call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
     }
     return false;
 }
@@ -389,6 +402,9 @@ void AttachStream(const std::filesystem::path& root) {
         closes = nativeCloses = 0;
         Require(FT_Attach_Stream_nid_postfix(pair.face, &guest) == 0 && FT_Attach_Stream(pair.oracle, &native) == 0);
         Require(closes == 0 && nativeCloses == 0);
+        Require(RefusesAsFault("FT_Attach_Stream", [&] {
+            FT_Attach_Stream_nid_postfix(pair.face, reinterpret_cast<const GuestOpenArgs*>(std::uintptr_t{0x10}));
+        }));
         void* bogus = &bogus;
         guest.flags = native.flags = FT_OPEN_MEMORY | FT_OPEN_DRIVER | FT_OPEN_PARAMS;
         guest.driver = bogus;

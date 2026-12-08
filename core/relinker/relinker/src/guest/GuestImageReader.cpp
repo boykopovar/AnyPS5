@@ -17,139 +17,209 @@
 
 namespace Relinker {
 
-GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector<std::uint8_t> bytes, const bool windows, const bool functionSymbolRoots) const try {
-    const auto fail = [&](const std::string& message) { throw Domain::RelinkerException(Io::Utf8Path(path) + ": " + message); };
-    const auto range = [&](std::uint64_t offset, std::uint64_t size) {
-        if (offset > bytes.size() || size > bytes.size() - offset) {
+namespace {
+
+struct GuestReaderState {
+    const std::filesystem::path& Path;
+    const std::vector<std::uint8_t>& Bytes;
+    std::vector<Domain::ProgramHeader> Headers;
+    std::map<std::uint64_t, std::uint64_t> Loads;
+    const Domain::ProgramHeader* Dynamic = nullptr;
+    const Domain::ProgramHeader* Dynlib = nullptr;
+    const Domain::ProgramHeader* Tls = nullptr;
+    const Domain::ProgramHeader* EhFrame = nullptr;
+    std::map<std::uint64_t, std::uint64_t> Tags;
+    std::vector<std::uint64_t> Needed;
+    std::vector<std::uint64_t> ModuleImports;
+    std::vector<std::uint64_t> Ps4ModuleImports;
+    std::set<std::uint64_t> OwnModules;
+    std::vector<std::uint64_t> ModuleExports;
+    std::uint64_t StrSize = 0;
+    std::uint64_t StrOffset = 0;
+    std::string Soname;
+    std::vector<std::string> ModuleNames;
+
+    void Fail(const std::string& message) const {
+        throw Domain::RelinkerException(Io::Utf8Path(Path) + ": " + message);
+    }
+
+    void Range(const std::uint64_t offset, const std::uint64_t size) const {
+        if (offset > Bytes.size() || size > Bytes.size() - offset) {
             std::ostringstream message;
-            message << "ELF range exceeds file: offset=0x" << std::hex << offset << ", size=0x" << size << ", fileSize=0x" << bytes.size();
-            fail(message.str());
+            message << "ELF range exceeds file: offset=0x" << std::hex << offset << ", size=0x" << size << ", fileSize=0x" << Bytes.size();
+            Fail(message.str());
         }
-    };
-    range(0, 64);
-    if (Io::ReadU32(bytes, 0) != 0x464c457f || bytes[4] != 2 || bytes[5] != 1 || bytes[6] != 1 || Io::ReadU16(bytes, 18) != 62 || Io::ReadU32(bytes, 20) != 1) fail("Expected little-endian ELF64 x86-64");
-    const auto type = Io::ReadU16(bytes, 16);
-    if (type != 3 && type != 0xfe18) fail("ELF is not a shared module");
-    if (Io::ReadU16(bytes, 52) != 64 || Io::ReadU16(bytes, 54) != 56 || Io::ReadU16(bytes, 56) == 0) fail("Invalid ELF program header table");
-    range(Io::ReadU64(bytes, 32), static_cast<std::uint64_t>(Io::ReadU16(bytes, 56)) * 56);
+    }
+
+    void Mapped(const std::uint64_t address, const std::uint64_t size, const std::uint32_t flags) const {
+        for (const auto& header : Headers) {
+            if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress)) return;
+        }
+        Fail("Unmapped or inaccessible guest address " + std::to_string(address));
+    }
+
+    void RelativeAddress(const std::uint64_t address) const {
+        if (address < Loads.begin()->first || address > Loads.rbegin()->second)
+            Fail("Relative relocation addend is outside the ELF image " + std::to_string(address));
+    }
+
+    std::uint64_t Translate(const std::uint64_t address, const std::uint64_t size) const {
+        for (const auto& header : Headers) {
+            if (header.Type == 1 && address >= header.MappedAddress && address - header.MappedAddress <= header.FileSize && size <= header.FileSize - (address - header.MappedAddress)) return header.Offset + address - header.MappedAddress;
+        }
+        Fail("Unmapped ELF address " + std::to_string(address));
+        return std::uint64_t{};
+    }
+
+    std::optional<std::uint64_t> Value(const std::uint64_t standard, const std::uint64_t sce) const {
+        if (Tags.contains(standard) && Tags.contains(sce)) Fail("Missing or ambiguous dynamic tag " + std::to_string(standard));
+        if (Tags.contains(standard)) return Tags.at(standard);
+        if (Tags.contains(sce)) return Tags.at(sce);
+        return std::nullopt;
+    }
+
+    std::uint64_t Get(const std::uint64_t standard, const std::uint64_t sce) const {
+        const auto result = Value(standard, sce);
+        if (!result) Fail("Missing or ambiguous dynamic tag " + std::to_string(standard));
+        return *result;
+    }
+
+    std::uint64_t Table(const std::uint64_t standard, const std::uint64_t sce, const std::uint64_t size) const {
+        const auto tagValue = Get(standard, sce);
+        if (Tags.contains(standard)) return Translate(tagValue, size);
+        if (Dynlib == nullptr || tagValue > Dynlib->FileSize || size > Dynlib->FileSize - tagValue) Fail("SCE table exceeds dynamic data segment");
+        return Dynlib->Offset + tagValue;
+    }
+
+    std::string String(const std::uint64_t offset) const {
+        if (offset >= StrSize) Fail("String offset out of bounds");
+        const auto start = Bytes.begin() + static_cast<std::ptrdiff_t>(StrOffset + offset);
+        const auto end = Bytes.begin() + static_cast<std::ptrdiff_t>(StrOffset + StrSize);
+        const auto zero = std::find(start, end, 0);
+        if (zero == end) Fail("Unterminated ELF string");
+        return std::string(start, zero);
+    }
+
+    void ReadIdentityHeader(const bool fullValidation) {
+        Range(0, 64);
+        if (Io::ReadU32(Bytes, 0) != 0x464c457f || Bytes[4] != 2 || Bytes[5] != 1 || Bytes[6] != 1 || Io::ReadU16(Bytes, 18) != 62 || Io::ReadU32(Bytes, 20) != 1) Fail("Expected little-endian ELF64 x86-64");
+        const auto type = Io::ReadU16(Bytes, 16);
+        if (type != 3 && type != 0xfe18) Fail("ELF is not a shared module");
+        if (Io::ReadU16(Bytes, 52) != 64 || Io::ReadU16(Bytes, 54) != 56 || Io::ReadU16(Bytes, 56) == 0) Fail("Invalid ELF program header table");
+        Range(Io::ReadU64(Bytes, 32), static_cast<std::uint64_t>(Io::ReadU16(Bytes, 56)) * 56);
+        Headers = ElfReader(Bytes).ReadProgramHeaders();
+        constexpr std::uint32_t sceComment = 0x6fffff00;
+        constexpr std::uint32_t sceLibVersion = 0x6fffff01;
+        constexpr std::uint32_t note = 4;
+        for (const auto& header : Headers) {
+            if (header.Type == Elfpatcher::PT_GNU_STACK || header.Type == 0 || header.Type == sceComment || header.Type == sceLibVersion) continue;
+            if (header.Type == note && header.MappedAddress == 0 && header.MemorySize == 0) continue;
+            if (fullValidation || header.Type == 1 || header.Type == 2 || header.Type == 0x61000000)
+                Range(header.Offset, header.FileSize);
+            if (header.Type == 1) {
+                if (header.FileSize > header.MemorySize || header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress || (header.Flags & ~7u) != 0) Fail("Invalid load segment");
+                if (header.Alignment > 1 && header.Offset % header.Alignment != header.MappedAddress % header.Alignment) Fail("Invalid load segment alignment");
+                if (header.MemorySize == 0) continue;
+                const auto next = Loads.lower_bound(header.MappedAddress);
+                if ((next != Loads.end() && next->first < header.MappedAddress + header.MemorySize) || (next != Loads.begin() && std::prev(next)->second > header.MappedAddress)) Fail("Overlapping load segments");
+                Loads.emplace(header.MappedAddress, header.MappedAddress + header.MemorySize);
+            }
+            if (header.Type == 2) {
+                if (Dynamic != nullptr) Fail("Duplicate dynamic segment");
+                Dynamic = &header;
+            }
+            if (header.Type == 0x61000000) {
+                if (Dynlib != nullptr) Fail("Duplicate SCE dynamic data");
+                Dynlib = &header;
+            }
+            if (fullValidation && header.Type == 0x6474e550) {
+                if (EhFrame != nullptr) Fail("Duplicate EH frame segment");
+                EhFrame = &header;
+            }
+            if (fullValidation && header.Type == 7) {
+                if (Tls != nullptr || header.FileSize > header.MemorySize || (header.Alignment > 1 && !std::has_single_bit(header.Alignment))) Fail("Invalid TLS segment");
+                Tls = &header;
+            }
+        }
+        if (Loads.empty() || Dynamic == nullptr) Fail("Missing or invalid ELF load/dynamic segments");
+        bool terminated = false;
+        for (std::uint64_t offset = Dynamic->Offset; Dynamic->Offset + Dynamic->FileSize - offset >= 16; offset += 16) {
+            const auto tag = Io::ReadU64(Bytes, offset);
+            const auto tagValue = Io::ReadU64(Bytes, offset + 8);
+            if (tag == 0) { terminated = true; break; }
+            if (tag == 1) Needed.push_back(tagValue);
+            else if (tag == 0x61000045) ModuleImports.push_back(tagValue);
+            else if (tag == 0x6100000f) Ps4ModuleImports.push_back(tagValue);
+            else if (tag == 0x6100000d || tag == 0x61000043) {
+                OwnModules.insert(tagValue >> 48);
+                ModuleExports.push_back(tagValue);
+            }
+            else if (tag < 0x60000000 || tag == 0x6ffffef5 || tag == 0x6100003f || (tag >= 0x61000027 && tag <= 0x6100003b)
+                     || tag == 0x6000000c || tag == 0x6000000d || (tag >= 0x60000019 && tag <= 0x6000001c) || tag == 0x60000020 || tag == 0x60000021) {
+                const auto [entry, inserted] = Tags.emplace(tag, tagValue);
+                if (!inserted && entry->second != tagValue) Fail("Conflicting duplicate dynamic tag " + std::to_string(tag));
+            }
+        }
+        if (!terminated) Fail("Unterminated dynamic segment");
+        if (fullValidation) {
+            for (const auto unsupported : {15u, 22u}) {
+                if (Tags.contains(unsupported)) Fail("Unsupported dynamic tag " + std::to_string(unsupported));
+            }
+            if (Tags.contains(30) && (Tags.at(30) & ~(2ull | 8ull | 16ull)) != 0) Fail("Unsupported guest dynamic flags");
+        }
+        StrSize = Get(10, 0x61000037);
+        StrOffset = Table(5, 0x61000035, StrSize);
+        if (StrSize == 0 || Bytes[StrOffset] != 0) Fail("Invalid string or symbol table");
+        if (Tags.contains(14)) {
+            Soname = String(Tags.at(14));
+            if (Soname.empty() || Soname.find_first_of("\\:$\r\n") != std::string::npos) Fail("Invalid guest SONAME: " + Soname);
+        }
+        std::set<std::uint64_t> moduleIds;
+        for (const auto tagValue : ModuleExports) {
+            const auto name = String(tagValue & 0xffffffffu);
+            if (name.empty() || name.find_first_of("/\\:$\r\n") != std::string::npos) Fail("Invalid guest module name: " + name);
+            if (!moduleIds.insert(tagValue >> 48).second) Fail("Duplicate export module ID");
+            ModuleNames.push_back(name);
+        }
+    }
+};
+
+}
+
+GuestModuleIdentity GuestImageReader::ReadIdentity(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) const try {
+    GuestReaderState state{path, bytes};
+    state.ReadIdentityHeader(false);
+    return {std::move(state.Soname), std::move(state.ModuleNames)};
+} catch (Domain::RelinkerException& error) {
+    if (error.InputPath.empty()) error.InputPath = Io::Utf8Path(path);
+    throw;
+}
+
+GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector<std::uint8_t> bytes, const bool windows, const bool functionSymbolRoots) const try {
+    GuestReaderState state{path, bytes};
+    state.ReadIdentityHeader(true);
+    const auto fail = [&](const std::string& message) { state.Fail(message); };
+    const auto mapped = [&](std::uint64_t address, std::uint64_t size, std::uint32_t flags) { state.Mapped(address, size, flags); };
+    const auto relativeAddress = [&](std::uint64_t address) { state.RelativeAddress(address); };
+    const auto translate = [&](std::uint64_t address, std::uint64_t size) { return state.Translate(address, size); };
+    const auto value = [&](std::uint64_t standard, std::uint64_t sce) { return state.Value(standard, sce); };
+    const auto get = [&](std::uint64_t standard, std::uint64_t sce) { return state.Get(standard, sce); };
+    const auto table = [&](std::uint64_t standard, std::uint64_t sce, std::uint64_t size) { return state.Table(standard, sce, size); };
+    const auto string = [&](std::uint64_t offset) { return state.String(offset); };
+    const auto& tags = state.Tags;
+    const auto& needed = state.Needed;
+    const auto& moduleImports = state.ModuleImports;
+    const auto& ps4ModuleImports = state.Ps4ModuleImports;
+    const auto& ownModules = state.OwnModules;
+    const auto* tls = state.Tls;
     GuestImage image;
     image.SourcePath = path;
     image.FunctionSymbolRoots = functionSymbolRoots;
     image.OutputName = path.filename().string() + GuestModuleSuffix;
-    image.Headers = ElfReader(bytes).ReadProgramHeaders();
-    const Domain::ProgramHeader* dynamic = nullptr;
-    const Domain::ProgramHeader* dynlib = nullptr;
-    const Domain::ProgramHeader* tls = nullptr;
-    const Domain::ProgramHeader* ehFrame = nullptr;
-    std::map<std::uint64_t, std::uint64_t> loads;
-    constexpr std::uint32_t sceComment = 0x6fffff00;
-    constexpr std::uint32_t sceLibVersion = 0x6fffff01;
-    constexpr std::uint32_t note = 4;
-    for (const auto& header : image.Headers) {
-        if (header.Type == Elfpatcher::PT_GNU_STACK || header.Type == 0 || header.Type == sceComment || header.Type == sceLibVersion) continue;
-        if (header.Type == note && header.MappedAddress == 0 && header.MemorySize == 0) continue;
-        range(header.Offset, header.FileSize);
-        if (header.Type == 1) {
-            if (header.FileSize > header.MemorySize || header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress || (header.Flags & ~7u) != 0) fail("Invalid load segment");
-            if (header.Alignment > 1 && header.Offset % header.Alignment != header.MappedAddress % header.Alignment) fail("Invalid load segment alignment");
-            if (header.MemorySize == 0) continue;
-            const auto next = loads.lower_bound(header.MappedAddress);
-            if ((next != loads.end() && next->first < header.MappedAddress + header.MemorySize) || (next != loads.begin() && std::prev(next)->second > header.MappedAddress)) fail("Overlapping load segments");
-            loads.emplace(header.MappedAddress, header.MappedAddress + header.MemorySize);
-        }
-        if (header.Type == 2) {
-            if (dynamic != nullptr) fail("Duplicate dynamic segment");
-            dynamic = &header;
-        }
-        if (header.Type == 0x61000000) {
-            if (dynlib != nullptr) fail("Duplicate SCE dynamic data");
-            dynlib = &header;
-        }
-        if (header.Type == 0x6474e550) {
-            if (ehFrame != nullptr) fail("Duplicate EH frame segment");
-            ehFrame = &header;
-        }
-        if (header.Type == 7) {
-            if (tls != nullptr || header.FileSize > header.MemorySize || (header.Alignment > 1 && !std::has_single_bit(header.Alignment))) fail("Invalid TLS segment");
-            tls = &header;
-        }
-    }
-    if (loads.empty() || dynamic == nullptr) fail("Missing or invalid ELF load/dynamic segments");
-    std::map<std::uint64_t, std::uint64_t> tags;
-    std::vector<std::uint64_t> needed;
-    std::vector<std::uint64_t> moduleImports;
-    std::vector<std::uint64_t> ps4ModuleImports;
-    std::set<std::uint64_t> ownModules;
-    std::vector<std::uint64_t> moduleExports;
-    bool terminated = false;
-    for (std::uint64_t offset = dynamic->Offset; dynamic->Offset + dynamic->FileSize - offset >= 16; offset += 16) {
-        const auto tag = Io::ReadU64(bytes, offset);
-        const auto value = Io::ReadU64(bytes, offset + 8);
-        if (tag == 0) { terminated = true; break; }
-        if (tag == 1) needed.push_back(value);
-        else if (tag == 0x61000045) moduleImports.push_back(value);
-        else if (tag == 0x6100000f) ps4ModuleImports.push_back(value);
-        else if (tag == 0x6100000d || tag == 0x61000043) {
-            ownModules.insert(value >> 48);
-            moduleExports.push_back(value);
-        }
-        else if (tag < 0x60000000 || tag == 0x6ffffef5 || tag == 0x6100003f || (tag >= 0x61000027 && tag <= 0x6100003b)
-                 || tag == 0x6000000c || tag == 0x6000000d || (tag >= 0x60000019 && tag <= 0x6000001c) || tag == 0x60000020 || tag == 0x60000021) {
-            const auto [entry, inserted] = tags.emplace(tag, value);
-            if (!inserted && entry->second != value) fail("Conflicting duplicate dynamic tag " + std::to_string(tag));
-        }
-    }
-    if (!terminated) fail("Unterminated dynamic segment");
-    for (const auto unsupported : {15u, 22u}) {
-        if (tags.contains(unsupported)) fail("Unsupported dynamic tag " + std::to_string(unsupported));
-    }
-    if (tags.contains(30) && (tags.at(30) & ~(2ull | 8ull | 16ull)) != 0) fail("Unsupported guest dynamic flags");
     image.Symbolic = tags.contains(16) || (tags.contains(30) && (tags.at(30) & 2ull) != 0);
-    const auto mapped = [&](std::uint64_t address, std::uint64_t size, std::uint32_t flags) {
-        for (const auto& header : image.Headers) {
-            if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress)) return;
-        }
-        fail("Unmapped or inaccessible guest address " + std::to_string(address));
-    };
-    const auto relativeAddress = [&](std::uint64_t address) {
-        if (address < loads.begin()->first || address > loads.rbegin()->second)
-            fail("Relative relocation addend is outside the ELF image " + std::to_string(address));
-    };
-    const auto translate = [&](std::uint64_t address, std::uint64_t size) {
-        for (const auto& header : image.Headers) {
-            if (header.Type == 1 && address >= header.MappedAddress && address - header.MappedAddress <= header.FileSize && size <= header.FileSize - (address - header.MappedAddress)) return header.Offset + address - header.MappedAddress;
-        }
-        fail("Unmapped ELF address " + std::to_string(address));
-        return std::uint64_t{};
-    };
-    const auto value = [&](std::uint64_t standard, std::uint64_t sce) -> std::optional<std::uint64_t> {
-        if (tags.contains(standard) && tags.contains(sce)) fail("Missing or ambiguous dynamic tag " + std::to_string(standard));
-        if (tags.contains(standard)) return tags.at(standard);
-        if (tags.contains(sce)) return tags.at(sce);
-        return std::nullopt;
-    };
-    const auto get = [&](std::uint64_t standard, std::uint64_t sce) {
-        const auto result = value(standard, sce);
-        if (!result) fail("Missing or ambiguous dynamic tag " + std::to_string(standard));
-        return *result;
-    };
-    const auto table = [&](std::uint64_t standard, std::uint64_t sce, std::uint64_t size) {
-        const auto value = get(standard, sce);
-        if (tags.contains(standard)) return translate(value, size);
-        if (dynlib == nullptr || value > dynlib->FileSize || size > dynlib->FileSize - value) fail("SCE table exceeds dynamic data segment");
-        return dynlib->Offset + value;
-    };
-    const auto strSize = get(10, 0x61000037);
-    const auto strOffset = table(5, 0x61000035, strSize);
-    const auto string = [&](std::uint64_t offset) {
-        if (offset >= strSize) fail("String offset out of bounds");
-        const auto start = bytes.begin() + static_cast<std::ptrdiff_t>(strOffset + offset);
-        const auto end = bytes.begin() + static_cast<std::ptrdiff_t>(strOffset + strSize);
-        const auto zero = std::find(start, end, 0);
-        if (zero == end) fail("Unterminated ELF string");
-        return std::string(start, zero);
-    };
-    if (strSize == 0 || bytes[strOffset] != 0 || get(11, 0x6100003b) != 24) fail("Invalid string or symbol table");
+    image.Soname = std::move(state.Soname);
+    image.ModuleNames = std::move(state.ModuleNames);
+    if (get(11, 0x6100003b) != 24) fail("Invalid string or symbol table");
     std::uint64_t symSize = 0;
     if (tags.contains(0x6100003f)) symSize = tags.at(0x6100003f);
     else if (tags.contains(4)) {
@@ -227,7 +297,7 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
         const auto value = Io::ReadU64(bytes, symOffset + offset + 8);
         const auto size = Io::ReadU64(bytes, symOffset + offset + 16);
         const GuestSymbol symbol{name, info, visibility, section, value, size, library, qualifiedName};
-        if (offset == 0 && (info != 0 || visibility != 0 || section != 0 || value != 0 || size != 0 || !name.empty())) fail("Invalid null symbol");
+        if (offset == 0 && (Io::ReadU32(bytes, symOffset) != 0 || info != 0 || visibility != 0 || section != 0 || value != 0 || size != 0 || !name.empty())) fail("Invalid null symbol");
         if (offset == 0) {
             image.Symbols.push_back({{}, 0, 0, 0, 0, 0});
             continue;
@@ -249,17 +319,6 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
         Io::AppendString(image.Dynamic.DynStrData, name);
         if (consoleFileNames && section == 0 && !name.empty() && name == qualifiedName) image.NamedImports.push_back(image.Symbols.size());
         image.Symbols.push_back(symbol);
-    }
-    if (tags.contains(14)) {
-        image.Soname = string(tags.at(14));
-        if (image.Soname.empty() || image.Soname.find_first_of("\\:$\r\n") != std::string::npos) fail("Invalid guest SONAME: " + image.Soname);
-    }
-    std::set<std::uint64_t> moduleIds;
-    for (const auto value : moduleExports) {
-        const auto name = string(value & 0xffffffffu);
-        if (name.empty() || name.find_first_of("/\\:$\r\n") != std::string::npos) fail("Invalid guest module name: " + name);
-        if (!moduleIds.insert(value >> 48).second) fail("Duplicate export module ID");
-        image.ModuleNames.push_back(name);
     }
     std::set<std::string> dependencies;
     for (const auto offset : needed) {
@@ -287,7 +346,7 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
     std::vector<Domain::DynamicTag> relrTags;
     for (const auto& [tag, value] : tags)
         if (tag >= 35 && tag <= 37) relrTags.push_back({static_cast<std::int64_t>(tag), value});
-    for (const auto& [target, addend] : ReadRelrRelocations(bytes, image.Headers, relrTags)) {
+    for (const auto& [target, addend] : ReadRelrRelocations(bytes, state.Headers, relrTags)) {
         mapped(target, 8, 2);
         relativeAddress(addend);
         relocationTargets.emplace(target, target + 8);
@@ -375,6 +434,14 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
         if (*size % 8 != 0) fail("Unaligned guest lifecycle array size");
         mapped(*address, *size, 4);
         const auto fileOffset = translate(*address, *size);
+        auto overlapping = relocationTargets.lower_bound(*address);
+        if (overlapping != relocationTargets.begin() && std::prev(overlapping)->second > *address)
+            --overlapping;
+        const auto arrayEnd = *address + *size;
+        for (; overlapping != relocationTargets.end() && overlapping->first < arrayEnd; ++overlapping) {
+            if (overlapping->first < *address || (overlapping->first - *address) % 8 != 0)
+                fail("Misaligned guest lifecycle relocation");
+        }
         std::unordered_map<std::uint64_t, std::vector<std::pair<const std::vector<std::uint8_t>*, std::size_t>>> relocationsAt;
         for (const auto* table : {&image.Dynamic.RelaData, &image.Dynamic.RelaPltData})
             for (std::size_t position = 0; position < table->size(); position += 24)
@@ -407,6 +474,7 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
     if (preinitAddress && *preinitAddress != 0 && !preinitSize) fail("Incomplete guest lifecycle array");
     if (preinitSize && *preinitSize != 0 && !preinitAddress) fail("Incomplete guest lifecycle array");
     if (preinitSize && *preinitSize != 0 && !image.HasInit) fail("Guest PREINIT_ARRAY has no module initializer");
+    image.Headers = std::move(state.Headers);
     image.Bytes = std::move(bytes);
     return image;
 } catch (Domain::RelinkerException& error) {

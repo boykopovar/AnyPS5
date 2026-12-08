@@ -490,7 +490,9 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
             if (_target == Amd64OnlyTarget::FlushOnly) return std::nullopt;
             throw CodegenException(std::string(flush->Name) + " with a LOCK prefix");
         }
-        return _inPlace(*flush, length, {});
+        auto match = _inPlace(*flush, length, {});
+        match.MovableNop = true;
+        return match;
     }
     if (_target == Amd64OnlyTarget::FlushOnly)
         return std::nullopt;

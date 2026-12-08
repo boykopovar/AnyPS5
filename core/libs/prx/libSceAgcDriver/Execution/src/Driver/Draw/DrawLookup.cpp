@@ -26,7 +26,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             mix(graphics.stages.mesh.has_value());
             if (graphics.stages.mesh) {
                 const auto& mesh = *graphics.stages.mesh;
-                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize}) mix(value);
+                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize, mesh.verticesPerPrimitive}) mix(value);
             }
             mix(graphics.stages.tessellation.has_value());
             if (graphics.stages.tessellation) {
@@ -218,22 +218,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
 
                 const auto again = drawCache.find(drawKey);
                 if (again != drawCache.end() && again->second == entry) {
-                    if (rotate) {
-                        auto rotated = std::make_shared<DrawEntry>();
-                        rotated->decode = entry->decode;
-                        rotated->stages = entry->stages;
-                        rotated->shape = entry->shape;
-                        rotated->recipes.store(entry->recipes.load());
-                        for (std::size_t i = 0; i < programs.size(); ++i) {
-                            if (ranks[i] == 0) continue;
-                            auto& variants = rotated->stages[i];
-                            variants.erase(variants.begin() + static_cast<std::ptrdiff_t>(ranks[i]));
-                            variants.insert(variants.begin(), matched[i]);
-                        }
-                        rotated->touched = entry->touched;
-                        rotated->order = entry->order;
-                        again->second = std::move(rotated);
-                    }
+                    if (rotate) promoteDrawEntry(again->second, ranks, matched);
                     if (drawCacheHits - again->second->touched > DrawCacheEntries() / 8) {
                         drawOrder.splice(drawOrder.begin(), drawOrder, again->second->order);
                         again->second->touched = drawCacheHits;

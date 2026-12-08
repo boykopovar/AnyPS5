@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -178,8 +179,11 @@ static void LoweredHostLimitIsReported() {
     const rlim_t lowered = rlim_t{1} << 40;
     if (host.rlim_max != RLIM_INFINITY && host.rlim_max < lowered) return;
     host.rlim_cur = lowered;
-    Require(setrlimit(RLIMIT_DATA, &host) == 0);
-    Require(GuestLimit(GUEST_RLIMIT_DATA).rlim_cur == static_cast<std::int64_t>(lowered));
+    while (setrlimit(RLIMIT_DATA, &host) != 0) {
+        Require(errno == EINVAL && host.rlim_cur < rlim_t{1} << 47 && (host.rlim_max == RLIM_INFINITY || host.rlim_cur << 1 <= host.rlim_max));
+        host.rlim_cur <<= 1;
+    }
+    Require(GuestLimit(GUEST_RLIMIT_DATA).rlim_cur == static_cast<std::int64_t>(host.rlim_cur));
 #endif
 }
 #endif

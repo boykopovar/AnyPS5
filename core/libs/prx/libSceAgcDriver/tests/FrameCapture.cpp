@@ -240,6 +240,24 @@ void testCorrupt(const std::filesystem::path& source, const std::filesystem::pat
     checkThrows([&] { FrameCaptureReader reader(directory); }, "a file without the magic does not throw");
 }
 
+void testResumedCalls(const std::filesystem::path& directory) {
+    const auto calls = sampleCalls();
+    {
+        FrameCaptureWriter writer(directory, 1, FrameCaptureWriter::CallsVersionResumed);
+        for (const auto& call : calls) writer.WriteCall(call);
+        writer.Finish("{}");
+    }
+    std::string magic(FrameCaptureWriter::CallsMagicResumed.size(), '\0');
+    std::ifstream(directory / FrameCaptureWriter::CallsName, std::ios::binary).read(magic.data(), static_cast<std::streamsize>(magic.size()));
+    check(magic == FrameCaptureWriter::CallsMagicResumed, "a capture whose calls resume submissions before its frame start is not written as calls format 5");
+    const FrameCaptureReader reader(directory);
+    check(reader.Version() == FrameCaptureWriter::CallsVersionResumed, "a calls format 5 capture reads as format " + std::to_string(reader.Version()));
+    check(reader.Calls().size() == calls.size(), "a calls format 5 capture reads " + std::to_string(reader.Calls().size()) + " calls, not " + std::to_string(calls.size()));
+    for (std::size_t index = 0; index < calls.size(); ++index) check(sameCall(reader.Calls()[index], calls[index]), "call " + std::to_string(index) + " of a calls format 5 capture does not round-trip");
+    checkThrowsText([&] { FrameCaptureWriter writer(directory / "unknown", 1, 4); }, "frame capture: calls format 4 cannot be written", false, "a calls format this build does not know is written");
+    check(!std::filesystem::exists(directory / "unknown"), "a refused calls format left a capture directory");
+}
+
 void testWriter(const std::filesystem::path& directory) {
     FrameCaptureWriter writer(directory);
     writer.Finish("{}");
@@ -402,6 +420,7 @@ int main(int argc, char** argv) {
     testTruncated(root / "capture", root / "truncated");
     testVersionOne(root / "capture", root / "version-one");
     testCorrupt(root / "capture", root / "corrupt");
+    testResumedCalls(root / "resumed");
     testWriter(root / "writer");
     std::filesystem::remove_all(root);
     std::puts("frame capture tests passed");

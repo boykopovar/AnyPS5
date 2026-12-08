@@ -217,9 +217,10 @@ class _BoundedTreeBuilder(ET.TreeBuilder):
         raise ValueError("JUnit DTD and entity declarations are not allowed")
 
 
-def _element_value(element):
+def _element_value(element, *, include_tail=False):
     return {"tag": element.tag, "attributes": dict(element.attrib), "text": element.text,
-            "tail": element.tail, "children": [_element_value(child) for child in element]}
+            "tail": element.tail if include_tail else None,
+            "children": [_element_value(child, include_tail=True) for child in element]}
 
 
 def _case_state(status, details):

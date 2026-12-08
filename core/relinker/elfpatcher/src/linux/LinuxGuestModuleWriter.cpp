@@ -90,7 +90,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         if (header.Type != 1 && header.Type != 7 && header.Type != 0x6474e550 && header.Type != PT_GNU_STACK) continue;
         if (header.Type == 1) {
             end = std::max(end, header.MappedAddress + header.MemorySize);
-            if (header.Flags == 0) continue;
+            if (header.Flags == 0 || header.MemorySize == 0) continue;
             header.Flags |= 4;
         }
         if (header.Type == 7) header.Alignment = std::max<std::uint64_t>(header.Alignment, 1);
@@ -444,12 +444,10 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         const auto pageStart = load.MappedAddress - prefix;
         std::vector<std::uint8_t> page(static_cast<std::size_t>(prefix), 0);
         std::vector<bool> covered(static_cast<std::size_t>(prefix), false);
-        bool sharesMoved = false;
         for (std::size_t below = 0; below < position; ++below) {
             const auto& other = sources[order[below]];
             const auto start = std::max(other.MappedAddress, pageStart);
             const auto end = std::min(other.MappedAddress + other.MemorySize, load.MappedAddress);
-            if (start < end && moved[order[below]]) sharesMoved = true;
             for (auto address = start; address < end; ++address) {
                 const auto relative = address - other.MappedAddress;
                 covered[static_cast<std::size_t>(address - pageStart)] = true;
@@ -458,7 +456,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         }
         const auto mapped = load.Offset - prefix;
         bool differs = !congruent;
-        for (std::size_t index = 0; index < page.size() && !differs && sharesMoved; ++index)
+        for (std::size_t index = 0; index < page.size() && !differs; ++index)
             differs = covered[index] && bytes[static_cast<std::size_t>(mapped) + index] != page[index];
         if (!differs) continue;
         const auto alignment = std::max<std::uint64_t>(load.Alignment, kDefaultLoadAlignment);

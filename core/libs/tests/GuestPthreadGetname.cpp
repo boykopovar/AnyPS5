@@ -59,7 +59,7 @@ static void CheckUnusableBuffers(Pthread self, Pthread joined) {
         Require(pthread_getname_np_nid_postfix(nullptr, buffer) == GUEST_ESRCH);
         Require(pthread_getname_np_nid_postfix(joined, buffer) == GUEST_ESRCH);
         Require(scePthreadGetname(reinterpret_cast<Pthread>(0x10), buffer) == SCE_KERNEL_ERROR_ESRCH);
-        Require(scePthreadGetname(nullptr, buffer) == SCE_KERNEL_ERROR_EINVAL);
+        Require(scePthreadGetname(nullptr, buffer) == SCE_KERNEL_ERROR_ESRCH);
     }
     std::memset(memory, 'Z', Page);
     char* const exact = end - 5;
@@ -67,7 +67,7 @@ static void CheckUnusableBuffers(Pthread self, Pthread joined) {
     std::memset(memory, 'Z', Page);
     Require(scePthreadGetname(self, exact) == 0 && std::memcmp(exact, "kept", 5) == 0);
     Require(exact[-1] == 'Z');
-    Require(scePthreadGetname(self, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(scePthreadGetname(self, nullptr) == SCE_KERNEL_ERROR_EFAULT);
     Require(mprotect_nid_postfix(end, Page, 3) == 0);
     Require(mprotect_nid_postfix(readOnly, Page, 3) == 0);
     Require(munmap_nid_postfix(memory, 3 * Page) == 0);

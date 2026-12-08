@@ -32,6 +32,7 @@ constexpr std::string_view Manifest =
     "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n"
     "    <windowsSettings>\r\n"
     "      <heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>\r\n"
+    "      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\r\n"
     "    </windowsSettings>\r\n"
     "  </application>\r\n"
     "</assembly>\r\n";

@@ -17,7 +17,7 @@ SceFiosOp QueryExists(const SceFiosOpAttr* attr, const char* path, bool* outExis
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target, outExists, kind](Fios::Completion& completion) {
         SceFiosStat stat{};
-        const std::int32_t error = Fios::StatPath(target, stat);
+        const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(target, 0), stat);
         bool exists = false;
         if (error == SCE_FIOS_OK) {
             const bool directory = (stat.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0;
@@ -137,7 +137,7 @@ static SceFiosOp QuerySize(const SceFiosOpAttr* attr, const char* path) {
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target](Fios::Completion& completion) {
         SceFiosStat stat{};
-        if (const std::int32_t error = Fios::StatPath(target, stat)) {
+        if (const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(target, 0), stat)) {
             completion.error = error;
         } else if ((stat.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0) {
             completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
@@ -161,7 +161,7 @@ static SceFiosOp QueryStat(const SceFiosOpAttr* attr, const char* path, SceFiosS
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target, outStatus](Fios::Completion& completion) {
         SceFiosStat stat{};
-        if (const std::int32_t error = Fios::StatPath(target, stat)) {
+        if (const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(target, 0), stat)) {
             completion.error = error;
         } else if (outStatus == nullptr || !Fios::CopyOut(outStatus, &stat, sizeof(stat))) {
             completion.error = SCE_FIOS_ERROR_BAD_PTR;

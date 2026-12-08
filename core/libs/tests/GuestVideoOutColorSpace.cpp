@@ -10,8 +10,24 @@
 #include <cstring>
 #include <stdexcept>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+
 static constexpr int SYSTEM_USER = 255;
 static constexpr int MAIN_BUS = 0;
+
+static VideoOutColorSpaceConversionSettings* AllocateSettings() {
+#ifdef _WIN32
+    void* memory = VirtualAlloc(nullptr, sizeof(VideoOutColorSpaceConversionSettings), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return static_cast<VideoOutColorSpaceConversionSettings*>(memory);
+#else
+    void* memory = mmap(nullptr, sizeof(VideoOutColorSpaceConversionSettings), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? nullptr : static_cast<VideoOutColorSpaceConversionSettings*>(memory);
+#endif
+}
 
 static void Require(bool value) {
     if (!value) std::abort();
@@ -29,7 +45,9 @@ static void ExpectFailure(auto&& action) {
 
 int main() {
     VideoOutTestEnvironment environment;
-    VideoOutColorSpaceConversionSettings settings{};
+    VideoOutColorSpaceConversionSettings* settingsPage = AllocateSettings();
+    Require(settingsPage != nullptr);
+    VideoOutColorSpaceConversionSettings& settings = *settingsPage;
     std::memset(&settings, 0x5A, sizeof(settings));
 
     ExpectFailure([] { sceVideoOutColorSpaceConversionSettingsSetDefaultSdrToHdrConversion(nullptr); });

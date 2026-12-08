@@ -315,7 +315,7 @@ class Symbolizer:
             return symbol
         if symbol not in self.demangled:
             plain = symbol.lstrip("~")
-            result = subprocess.run(["c++filt", plain], capture_output=True, text=True)
+            result = subprocess.run(["c++filt", plain], capture_output=True, text=True, encoding="utf-8", errors="replace")
             text = result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else plain
             self.demangled[symbol] = ("~" if symbol.startswith("~") else "") + text
         return self.demangled[symbol]
@@ -427,6 +427,7 @@ def validate_window(later, earlier):
                 name, separator, _ = frame.partition("+0x")
                 if separator:
                     modules.add(name)
+    modules.discard("?")
     for name in sorted(modules):
         key = name.lower()
         if key not in later.headers or key not in earlier.headers:
@@ -672,16 +673,17 @@ def symbolize(parser, args):
             parser.error("symbolized output must be separate from module inputs")
     symbolizer = Symbolizer(args.libs, samples.headers, args.demangle, warn=lambda text: print("warning: " + text, file=sys.stderr), unverified=args.unverified)
     if args.json:
-        print(json.dumps(json_report(symbolizer, samples, args.top), ensure_ascii=True))
+        lines = [json.dumps(json_report(symbolizer, samples, args.top), ensure_ascii=True)]
     else:
-        for line in summarize(symbolizer, samples, args.top):
-            print(line)
+        lines = summarize(symbolizer, samples, args.top)
     if args.out:
         if not samples.stacks:
             parser.error("--out needs a collapsed-stack file")
         with open(args.out, "w", encoding="utf-8") as output:
             for frames, count in samples.stacks.items():
                 output.write(";".join(symbolizer.frame(frame) for frame in frames.split(";")) + f" {count}\n")
+    for line in lines:
+        print(line)
     return 0
 
 

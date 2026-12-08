@@ -1,6 +1,7 @@
 #include "LibcxxRegexErrorMessage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include <atomic>
 #include <cstdio>
@@ -680,6 +681,18 @@ void APS5_VABI _ZNSt8ios_base7failureD1Ev_nid_postfix(LibcException::ExceptionOb
 void APS5_VABI _ZNSt8ios_base7failureD2Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyMessage(self); }
 void APS5_VABI _ZNSt8ios_base7failureD0Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DeleteMessage(self); }
 const char* APS5_VABI _ZNKSt8ios_base7failure4whatEv_nid_postfix(const LibcException::ExceptionObject* self) { return LibcException::MessageWhat(self); }
+void APS5_VABI _ZNSt8ios_base7failureC1EPKcRKSt10error_code_nid_postfix(LibcException::SystemErrorObject* self, const char* message, const LibcException::ErrorCode* code) {
+    if (!code) GuestFault_nid_no_patch(__func__);
+    LibcExceptionConstructSystemError_nid_no_patch(self, *code, message);
+    self->base.vtable = &_ZTVNSt8ios_base7failureE_nid_postfix.destroy;
+}
+void APS5_VABI _ZNSt8ios_base7failureC2EPKcRKSt10error_code_nid_postfix(LibcException::SystemErrorObject* self, const char* message, const LibcException::ErrorCode* code) {
+    _ZNSt8ios_base7failureC1EPKcRKSt10error_code_nid_postfix(self, message, code);
+}
+void APS5_VABI _ZNSt8ios_base7failureC1ERKS0__nid_postfix(LibcException::SystemErrorObject* self, const LibcException::SystemErrorObject* source) {
+    LibcException::Copy(&self->base, &source->base, _ZTVNSt8ios_base7failureE_nid_postfix);
+    self->code = source->code;
+}
 
 [[noreturn]] void APS5_VABI __cxa_bad_cast_nid_postfix() { LibcException::ThrowPlain(_ZTVSt8bad_cast_nid_postfix); }
 [[noreturn]] void APS5_VABI __cxa_bad_typeid_nid_postfix() { LibcException::ThrowPlain(_ZTVSt10bad_typeid_nid_postfix); }
@@ -884,6 +897,56 @@ void APS5_VABI _ZNSt3__112system_errorC1ENS_10error_codeERKNS_12basic_stringIcNS
     }
     __cxa_throw_nid_postfix(object, reinterpret_cast<std::type_info*>(const_cast<LibcException::TypeRecord*>(&_ZTINSt3__112system_errorE_nid_postfix)),
         reinterpret_cast<decltype(LibcException::Header::destructor)>(LibcException::DestroyGuestMessage_nid_no_patch));
+}
+}
+
+namespace LibcException::Libcxx {
+static const char* APS5_VABI IostreamName_nid_no_patch(const CategoryObject*) { return "iostream"; }
+static String* APS5_VABI IostreamMessage_nid_no_patch(String* result, const CategoryObject*, int value) {
+    return FillString(result, value == 1 || BeyondLast(value) ? "unspecified iostream_category error" : StrerrorMessage(value));
+}
+const TypeRecord IostreamCategoryType {SingleTypeVtable + 2, "NSt3__119__iostream_categoryE", &DoMessageType};
+const void* const IostreamCategoryVtable[] {
+    nullptr, &IostreamCategoryType,
+    reinterpret_cast<const void*>(CategoryDestroy_nid_no_patch), reinterpret_cast<const void*>(CategoryDelete_nid_no_patch),
+    reinterpret_cast<const void*>(IostreamName_nid_no_patch), reinterpret_cast<const void*>(Condition_nid_no_patch),
+    reinterpret_cast<const void*>(EquivalentCondition_nid_no_patch), reinterpret_cast<const void*>(EquivalentCode_nid_no_patch),
+    reinterpret_cast<const void*>(IostreamMessage_nid_no_patch)
+};
+const CategoryObject IostreamCategory {IostreamCategoryVtable + 2};
+
+static void ConstructFailure(LibcxxSystemErrorObject* self, std::string what, const LibcxxErrorCode* code) {
+    if (!code) throw std::invalid_argument("std::__1::ios_base::failure: null error code");
+    ConstructSystemError(self, *code, std::move(what));
+    self->base.vtable = &_ZTVNSt3__18ios_base7failureE_nid_postfix.destroy;
+}
+}
+
+extern "C" {
+const LibcException::CategoryObject* APS5_VABI _ZNSt3__117iostream_categoryEv_nid_postfix() noexcept {
+    return &LibcException::Libcxx::IostreamCategory;
+}
+constinit const LibcException::TypeRecord _ZTINSt3__18ios_base7failureE_nid_postfix {
+    LibcException::SingleTypeVtable + 2, "NSt3__18ios_base7failureE", &_ZTINSt3__112system_errorE_nid_postfix,
+};
+constinit const LibcException::ExceptionVtable _ZTVNSt3__18ios_base7failureE_nid_postfix {
+    0, &_ZTINSt3__18ios_base7failureE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch,
+    LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
+};
+void APS5_VABI _ZNSt3__18ios_base7failureC1EPKcRKNS_10error_codeE_nid_postfix(
+    LibcException::LibcxxSystemErrorObject* self, const char* what, const LibcException::LibcxxErrorCode* code) {
+    LibcException::Libcxx::ConstructFailure(self, LibcException::Libcxx::WhatArgument(what), code);
+}
+void APS5_VABI _ZNSt3__18ios_base7failureC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEERKNS_10error_codeE_nid_postfix(
+    LibcException::LibcxxSystemErrorObject* self, const void* what, const LibcException::LibcxxErrorCode* code) {
+    LibcException::Libcxx::ConstructFailure(self,
+        LibcException::Libcxx::ReadString(static_cast<const LibcException::Libcxx::String*>(what)), code);
+}
+void APS5_VABI _ZNSt3__18ios_base7failureD1Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept {
+    LibcException::DestroyMessage(&self->base);
+}
+void APS5_VABI _ZNSt3__18ios_base7failureD2Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept {
+    LibcException::DestroyMessage(&self->base);
 }
 }
 

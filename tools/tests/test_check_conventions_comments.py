@@ -1026,6 +1026,22 @@ class RepositoryChecksTests(unittest.TestCase):
         self.assertEqual(check.status[name], "A")
         self.assertEqual(check.findings, [("comment", name, 1, ""), ("extension", name, 2, "__attribute__")])
 
+    def test_extension_named_only_in_a_comment_is_not_reported(self):
+        debt = self.root / "docs/dev/TechnicalDebt.md"
+        debt.parent.mkdir(parents=True)
+        debt.write_text("# Debt\n", encoding="utf-8")
+        self.commit()
+        debt.write_text("# Debt\n\n- gap\n", encoding="utf-8")
+        source = self.root / "core/tests/Mentions.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text("int Packed; // was __attribute__((packed))\n/*\n#pragma pack(1)\n*/\n"
+                          "__declspec(noinline) int Real(); // note\nconst char* Text = \"__declspec\";\n", encoding="utf-8")
+        self.commit()
+        check = Check("HEAD~1", "HEAD")
+        check.code()
+        name = source.relative_to(self.root).as_posix()
+        self.assertEqual(check.findings, [("extension", name, 5, "__declspec")])
+
     def test_moving_a_document_to_a_forbidden_path_is_rejected(self):
         (self.root / "README.md").rename(self.root / "investigation.md")
         self.commit()
@@ -1113,6 +1129,35 @@ class RepositoryChecksTests(unittest.TestCase):
         check = Check("HEAD~1", "HEAD")
         check.code()
         self.assertIn(("comment", "z.cpp", 2, ""), check.findings)
+
+    def test_system_lookup_names_in_cmake_strings_and_comments_are_ignored(self):
+        path = self.root / "cmake/Example.cmake"
+        path.parent.mkdir()
+        path.write_text('message(FATAL_ERROR "find_library could not locate it")\n'
+                        'option(USE_X "use pkg_check_modules result" OFF)\n'
+                        'set(NOTE [=[\nfind_package(Foo)\n]=])\n'
+                        '# find_package(Foo)\n'
+                        'set(X 1) # find_path(X x.h)\n'
+                        '#[[\nfind_program(P prog)\n]]\n'
+                        'find_package(Threads REQUIRED)\n', encoding="utf-8")
+        self.commit()
+        check = Check("HEAD~1", "HEAD")
+        check.build()
+        self.assertEqual(check.findings, [])
+
+    def test_system_lookup_after_hash_in_cmake_string_is_reported(self):
+        path = self.root / "cmake/Example.cmake"
+        path.parent.mkdir()
+        path.write_text('set(X "a#b")\n'
+                        'find_package(SDL2) # c\n'
+                        'set(Y "#") find_package(Bar)\n'
+                        'find_package("Baz")\n', encoding="utf-8")
+        self.commit()
+        check = Check("HEAD~1", "HEAD")
+        check.build()
+        self.assertEqual(check.findings, [("system-dependency", "cmake/Example.cmake", 2, "find_package(SDL2) # c"),
+                                          ("system-dependency", "cmake/Example.cmake", 3, 'set(Y "#") find_package(Bar)'),
+                                          ("system-dependency", "cmake/Example.cmake", 4, 'find_package("Baz")')])
 
     def test_submodule_outside_thirdparty_reports_without_crashing(self):
         head = self.git("rev-parse", "HEAD")

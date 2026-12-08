@@ -103,6 +103,25 @@ class LabelPlanJsonTests(unittest.TestCase):
         self.assertEqual(row["comment_marker"], pr_labels.MARKER)
         self.assertEqual(len(calls), 2)
 
+    def test_unblocks_plan_only_reads_standalone_fields(self):
+        bodies = (
+            ("This describes Unblocks: PPSA01325 #3232", []),
+            ("NotAnUnblocks: PPSA01325 #3232", []),
+            ("> Unblocks: PPSA01325 #3232", []),
+            ("    Unblocks: PPSA01325 #3232", []),
+            ("Details\r\nUnblocks: PPSA01325 #3232", [pr_labels.UNBLOCKS_LABEL]),
+            ("- Unblocks: PPSA01325 #3232", [pr_labels.UNBLOCKS_LABEL]),
+        )
+        for body, add in bodies:
+            with self.subTest(body=body):
+                output = io.StringIO()
+                with patch.object(pr_labels, "repository", return_value="test/repo"), \
+                        patch.object(pr_labels, "gh", return_value=json.dumps(pr(body=body))) as api, \
+                        contextlib.redirect_stdout(output):
+                    self.assertEqual(pr_labels.main(["--pr", "7", "--dry-run", "--json"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["plans"][0]["add"], add)
+                api.assert_called_once_with("api", "repos/test/repo/pulls/7")
+
     def test_plan_rows_match_the_text_plan(self):
         body = "Unblocks: PPSA01325"
         records = [

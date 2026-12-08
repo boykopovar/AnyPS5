@@ -20,7 +20,7 @@ import vulkan_validation_gate as processes
 ARMS = ("baseline", "candidate")
 FORCED = {"ANYPS5_REQUIRE_VULKAN": "1", "ANYPS5_HOST_REPORT": "1"}
 LIMITS = {"trials": (1, 20, 3), "warmups": (0, 5, 1), "timeout": (0.1, 3600, 120),
-          "log_mib": (1, 128, 16)}
+          "log_mib": (1, evidence.MAX_LOG_BYTES // (1024 * 1024), 16)}
 NOTES = [
     "These are observations of captured driver work, not live-title FPS or proof of capture fidelity.",
     "Each trial is a fresh process with --strict --no-synthesize --repeat 1; in-process caches start fresh.",
@@ -121,9 +121,12 @@ def _write_json(path, value):
     temporary.replace(path)
 
 
-def _read_json(path):
+def _read_json(path, strip_bom=False):
     with path.open("rb") as stream:
-        return evidence.load_replay_json(stream.read(evidence.MAX_JSON_BYTES + 1))
+        data = stream.read(evidence.MAX_JSON_BYTES + 1)
+    if len(data) > evidence.MAX_JSON_BYTES:
+        raise ValueError(f"JSON exceeds {evidence.MAX_JSON_BYTES} bytes")
+    return evidence.load_replay_json(data.removeprefix(b"\xef\xbb\xbf") if strip_bom else data)
 
 
 def _copy_tree(source, target, manifest):
@@ -465,17 +468,24 @@ def _offline_report(directory):
     environment = _environment(original["recipe"].get("environment", {}), shared=True)
     requires_validation = _requires_validation(environment)
     original["artifacts"] = report["artifacts"]
+    seen_run_paths = set()
     for run in original["runs"]:
         if not isinstance(run, dict) or run.get("arm") not in ARMS or run.get("phase") not in ("warmup", "trial"):
             raise ValueError("invalid run identity")
         if type(run.get("iteration")) is not int or not 1 <= run["iteration"] <= 20:
             raise ValueError("invalid run iteration")
-        if run.get("path") != f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}":
+        run_path = f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}"
+        if run.get("path") != run_path:
             raise ValueError("invalid run evidence path")
-        root = directory / run["path"]
+        if run_path in seen_run_paths:
+            raise ValueError(f"duplicate run evidence path: {run_path}")
+        seen_run_paths.add(run_path)
+        root = directory / run_path
         process = _read_json(root / "process.json")
         if not isinstance(process, dict) or type(process.get("timed_out")) is not bool or type(process.get("log_limit")) is not bool:
             raise ValueError("invalid process evidence")
+        if process.keys() & {"arm", "phase", "iteration", "path"}:
+            raise ValueError(f"process evidence contains run identity: {run_path}")
         if process.get("returncode") is not None and type(process["returncode"]) is not int:
             raise ValueError("invalid process return code")
         if not isinstance(process.get("io_errors"), list) or any(not isinstance(error, str) for error in process["io_errors"]):
@@ -495,6 +505,21 @@ def _offline_report(directory):
             native["issues"].append(f"process exit {run['returncode']}")
         native["issues"].extend(run["io_errors"])
         run["assessment"] = native
+    if original["complete"]:
+        expected_run_paths = set()
+        for phase, key in (("warmup", "warmups"), ("trial", "trials")):
+            low, high, default = LIMITS[key]
+            count = original["recipe"].get(key, default)
+            if type(count) is not int or not low <= count <= high:
+                raise ValueError(f"invalid saved recipe {key}")
+            expected_run_paths.update(f"runs/{phase}-{iteration:02d}-{arm}"
+                                      for iteration in range(1, count + 1) for arm in ARMS)
+        missing = expected_run_paths - seen_run_paths
+        if missing:
+            raise ValueError("complete comparison is missing planned runs: " + ", ".join(sorted(missing)))
+        unexpected = seen_run_paths - expected_run_paths
+        if unexpected:
+            raise ValueError("complete comparison has unexpected runs: " + ", ".join(sorted(unexpected)))
     _comparison_checks(original)
     return evidence.replay_comparison_report(original)
 
@@ -518,7 +543,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command in ("run", "validate"):
-            recipe = validate_replay_recipe(_read_json(args.recipe), args.recipe.absolute().parent)
+            recipe = validate_replay_recipe(_read_json(args.recipe, strip_bom=True), args.recipe.absolute().parent)
             if args.command == "validate":
                 for name, (files, size) in preflight_replay_inputs(recipe).items():
                     print(f"{name}: {files} files, {size} bytes")

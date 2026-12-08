@@ -154,6 +154,18 @@ void CasePermutations() {
     }
 }
 
+template <typename TCall>
+void Rejects(TCall call) {
+    errno = 71;
+    bool rejected = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        rejected = errno == 71 && std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(rejected);
+}
+
 void Boundaries() {
     std::string longList;
     for (int index = 0; index < 1024; ++index) longList += "tlsv1.0,!tlsv1.0,";
@@ -170,13 +182,16 @@ void Boundaries() {
     Require(tls_config_parse_protocols_nid_postfix(&alias[1], text) == 0);
     Require(alias[1] == 16);
     for (std::size_t i = 0; i < alias.size(); ++i) if (i != 1) Require(alias[i] == before[i]);
-    for (const auto* input : std::array<const char*, 3>{nullptr, "all", "bad"}) {
+    for (const auto* input : std::array<const char*, 2>{nullptr, "all"}) {
         const auto oldAttempts = attempts;
-        bool caught = false;
-        try { tls_config_parse_protocols_nid_postfix(nullptr, input); }
-        catch (const std::invalid_argument&) { caught = true; }
-        Require(caught && attempts == oldAttempts && live == nullptr);
+        const auto oldReleases = releases;
+        Rejects([&] { tls_config_parse_protocols_nid_postfix(nullptr, input); });
+        Require(attempts == oldAttempts + (input ? 1 : 0) && releases == oldReleases + (input ? 1 : 0) && live == nullptr);
     }
+    const auto oldAttempts = attempts;
+    Require(tls_config_parse_protocols_nid_postfix(nullptr, "bad") == -1);
+    Require(tls_config_parse_protocols_nid_postfix(nullptr, "all:!tlsv1.2:bad") == -1);
+    Require(attempts == oldAttempts + 2 && live == nullptr);
 }
 
 class ReadOnlyPage {
@@ -225,18 +240,6 @@ private:
     void* data = nullptr;
     std::size_t bytes = 0;
 };
-
-template <typename TCall>
-void Rejects(TCall call) {
-    errno = 71;
-    bool rejected = false;
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        rejected = errno == 71;
-    }
-    Require(rejected);
-}
 
 void GuestPointers() {
     std::uint32_t out = 0xdeadbeefu;

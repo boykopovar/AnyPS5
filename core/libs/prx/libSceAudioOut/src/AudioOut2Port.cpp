@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -89,6 +90,7 @@ static void AccumulatePadPort(const AudioOut2Port& port, const void* data, Audio
 }
 
 static void AccumulatePort(const AudioOut2Port& port, const void* data, float* out, std::uint32_t frames, const float* volume, float gain) {
+    if (gain == 0.0f) return;
     const auto& fold = *port.fold;
     float in[AUDIO_OUT2_PORT_CHANNELS_MAX];
     for (std::uint32_t frame = 0; frame < frames; frame++) {
@@ -97,12 +99,27 @@ static void AccumulatePort(const AudioOut2Port& port, const void* data, float* o
         float right = 0.0f;
         for (std::uint32_t c = 0; c < port.channels; c++) {
             const float sample = in[c] * volume[c];
+            if (!std::isfinite(sample)) continue;
             if (fold.left[c] != 0.0f) left += sample * fold.left[c];
             if (fold.right[c] != 0.0f) right += sample * fold.right[c];
         }
         out[frame * AUDIO_OUT2_OUTPUT_CHANNELS] += left * gain;
         out[frame * AUDIO_OUT2_OUTPUT_CHANNELS + 1] += right * gain;
     }
+}
+
+static bool ReadGuestPortBytes(void* destination, const void* source, std::size_t size) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    return ok;
+}
+
+static bool ReadPortGrain(std::vector<std::byte>& pcm, const AudioOut2Port& port, const void* data, std::uint32_t frames) {
+    if (frames > port.context->grain || port.channels > AUDIO_OUT2_PORT_CHANNELS_MAX) return false;
+    const auto sampleBytes = port.int16 ? sizeof(std::int16_t) : sizeof(float);
+    pcm.resize(static_cast<std::size_t>(frames) * port.channels * sampleBytes);
+    return ReadGuestPortBytes(pcm.data(), data, pcm.size());
 }
 
 AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snapshot) {
@@ -126,8 +143,7 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
                 captured.pcm = *setPcm;
                 std::copy_n(port.volume, port.channels, captured.volume.begin());
             } else if (snapshot) {
-                captured.pcm.resize(static_cast<std::size_t>(context.grain) * port.channels * (port.int16 ? sizeof(std::int16_t) : sizeof(float)));
-                std::memcpy(captured.pcm.data(), data, captured.pcm.size());
+                if (!ReadPortGrain(captured.pcm, port, data, context.grain)) continue;
                 std::copy_n(port.volume, port.channels, captured.volume.begin());
             }
             grain.push_back(std::move(captured));
@@ -139,13 +155,18 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
 std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2Grain& grain, float* out, float* padOut, std::uint32_t frames) {
     std::lock_guard lock(g_portsLock);
     std::uint32_t mixed = 0;
+    std::vector<std::byte> pcm;
     for (const auto& captured : grain) {
         const auto index = captured.index;
         const auto generation = captured.generation;
-        const void* data = captured.pcm.empty() ? captured.data : captured.pcm.data();
         if (index >= g_ports.size()) continue;
         const auto& port = g_ports[index];
         if (!port.used || port.generation != generation || port.context != &context || port.channels == 0) continue;
+        const void* data = captured.pcm.data();
+        if (captured.pcm.empty()) {
+            if (!ReadPortGrain(pcm, port, captured.data, frames)) continue;
+            data = pcm.data();
+        }
         const auto route = AudioOut2RouteForPort(port.type, port.channels);
         const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
         if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
@@ -170,13 +191,6 @@ void AudioOut2ReleasePorts(const AudioOut2Context& context) {
     }
 }
 
-static std::vector<std::byte> CopyGrain(const AudioOut2Port& port) {
-    if (port.data == nullptr || port.context == nullptr) return {};
-    std::vector<std::byte> pcm(static_cast<std::size_t>(port.context->grain) * port.channels * (port.int16 ? sizeof(std::int16_t) : sizeof(float)));
-    std::memcpy(pcm.data(), port.data, pcm.size());
-    return pcm;
-}
-
 static void MarkBufferReused(const AudioOut2Port& setter) {
     if (setter.data == nullptr) return;
     for (auto& port : g_ports) {
@@ -186,13 +200,6 @@ static void MarkBufferReused(const AudioOut2Port& setter) {
         }
         if (port.repeatedData == setter.data) port.repeatedReused = true;
     }
-}
-
-static bool ReadGuestPortBytes(void* destination, const void* source, std::size_t size) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(destination, source, size);
-    errno = savedErrno;
-    return ok;
 }
 
 static void TraceAttribute(AudioOut2PortHandle handle, const AudioOut2Port& port, const AudioOut2Attribute& attribute, const char* verdict) {
@@ -327,9 +334,12 @@ int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const Audi
         } else if (attribute.attribute_id == ATTRIBUTE_DATA && attribute.value_size == sizeof(entry->data)) {
             void* nextData = nullptr;
             if (!ReadGuestPortBytes(&nextData, attribute.value, sizeof(nextData))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            AudioOut2QueuedData queued{nextData, {}};
+            if (nextData != nullptr && !ReadPortGrain(queued.pcm, *entry, nextData, entry->context->grain)) {
+                return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+            }
             entry->data = nextData;
             MarkBufferReused(*entry);
-            AudioOut2QueuedData queued{entry->data, CopyGrain(*entry)};
             entry->repeatedData = entry->data != nullptr && entry->lastBuffer == nullptr ? entry->data : nullptr;
             entry->repeatedPcm = queued.pcm;
             entry->repeatedReused = false;

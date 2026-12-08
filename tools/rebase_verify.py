@@ -2,11 +2,12 @@ import argparse
 import codecs
 import collections
 import functools
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-CANDIDATES = ("upstream/main", "origin/main", "main")
+CANDIDATES = ("refs/remotes/upstream/main", "refs/remotes/origin/main", "refs/heads/main")
 NO_NEWLINE = "\\ No newline at end of file"
 
 
@@ -23,9 +24,13 @@ def default_onto(root, name=None):
     if name:
         return name
     for candidate in CANDIDATES:
-        if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
-                          capture_output=True).returncode == 0:
+        found = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
+                               capture_output=True, encoding="utf-8", errors="replace")
+        if found.returncode == 0:
             return candidate
+        if found.returncode != 1:
+            detail = found.stderr.strip() or f"exit status {found.returncode}"
+            raise ValueError(f"{root}: Git could not resolve the base branch: {detail}")
     raise ValueError(f"no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
 
 
@@ -41,10 +46,12 @@ def patch_path(header, prefix):
     return path[len(prefix):] if path.startswith(prefix) else None
 
 
-def changed_lines(root, base, tip):
+def diff_lines(root, base, tip):
     added = collections.defaultdict(collections.Counter)
     deleted = collections.defaultdict(collections.Counter)
+    positions = collections.defaultdict(lambda: collections.defaultdict(list))
     old_path, new_path, in_hunk = None, None, False
+    old_line = 0
     diff = git(root, "diff", "-U0", "--no-renames", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv",
                "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
                "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
@@ -59,13 +66,26 @@ def changed_lines(root, base, tip):
             new_path = patch_path(line, "b/")
         elif line.startswith("@@"):
             in_hunk = True
+            header = re.match(r"@@ -(\d+)(?:,\d+)? ", line)
+            old_line = int(header.group(1)) if header else 0
         elif in_hunk and line.startswith("+") and new_path is not None:
             text = line[1:]
             if lines[index + 1:index + 2] == [NO_NEWLINE]:
                 text += "\n" + NO_NEWLINE
             added[new_path][text] += 1
+        elif in_hunk and line.startswith(" ") and old_path is not None:
+            old_line += 1
         elif in_hunk and line.startswith("-") and old_path is not None:
-            deleted[old_path][line[1:]] += 1
+            text = line[1:]
+            deleted[old_path][text] += 1
+            if old_line:
+                positions[old_path][text].append(old_line)
+            old_line += 1
+    return added, deleted, positions
+
+
+def changed_lines(root, base, tip):
+    added, deleted, _ = diff_lines(root, base, tip)
     return added, deleted
 
 
@@ -170,6 +190,22 @@ def unchanged_base_content_differences(files, old_base, old, new_base, new):
     return problems
 
 
+def expected_deletions(deleted, positions, upstream_added, upstream_deleted, upstream_positions):
+    expected = {}
+    for path, lines in deleted.items():
+        upstream = upstream_deleted.get(path, collections.Counter()) - text_only(upstream_added.get(path, collections.Counter()))
+        branch_positions = positions.get(path, {})
+        credited_positions = upstream_positions.get(path, {})
+        remaining = collections.Counter()
+        for text, count in lines.items():
+            credits = min(count, upstream.get(text, 0),
+                          len(set(branch_positions.get(text, ())) & set(credited_positions.get(text, ()))))
+            if count > credits:
+                remaining[text] = count - credits
+        expected[path] = remaining
+    return expected
+
+
 def verify(root, old, new, onto):
     old, new, onto_commit = (git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^0").strip()
                              for ref in (old, new, onto))
@@ -182,15 +218,11 @@ def verify(root, old, new, onto):
     count_old, count_new = sum(old_people.values()), sum(new_people.values())
     if count_old != count_new:
         problems.append(f"the branch has {count_new} commits on {onto}, and had {count_old} on its old base")
-    old_added, old_deleted = changed_lines(root, old_base, old)
-    new_added, new_deleted = changed_lines(root, new_base, new)
+    old_added, old_deleted, old_positions = diff_lines(root, old_base, old)
+    new_added, new_deleted, _ = diff_lines(root, new_base, new)
     problems += differences(old_added, new_added)
-    upstream_added, upstream_deleted = changed_lines(root, old_base, new_base) if old_deleted else ({}, {})
-    expected_deleted = {
-        path: lines - (upstream_deleted.get(path, collections.Counter()) - text_only(upstream_added.get(path, collections.Counter())))
-        for path, lines in old_deleted.items()
-    }
-    problems += differences(expected_deleted, new_deleted, deleted=True)
+    upstream_added, upstream_deleted, upstream_positions = diff_lines(root, old_base, new_base) if old_deleted else ({}, {}, {})
+    problems += differences(expected_deletions(old_deleted, old_positions, upstream_added, upstream_deleted, upstream_positions), new_deleted, deleted=True)
     files = functools.cache(functools.partial(changed_files, root))
     problems += mode_differences(files, old_base, old, new_base, new)
     problems += binary_differences(files, old_base, old, new_base, new)

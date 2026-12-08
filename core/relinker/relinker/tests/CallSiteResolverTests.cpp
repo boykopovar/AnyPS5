@@ -44,6 +44,66 @@ void checkAddressSize() {
     auto resolver = Relinker::MakeCallSiteResolver();
     require(resolver->ResolveCallSites(rip, 0x100001000ULL, 0x100002800ULL, 8) == std::vector<Relinker::FileByteOffset>{0x100001000ULL}, "RIP-relative access was truncated");
     require(resolver->ResolveCallSites(rip, 0x100001000ULL, 0x2800, 8).empty(), "RIP-relative access matched a wrapped slot");
+
+    for (const auto opcode : {std::vector<std::uint8_t>{0xff, 0x15}, {0xff, 0x25}, {0xff, 0x35}, {0x48, 0x8b, 0x05}}) {
+        {
+            auto wrapUnder = std::vector<std::uint8_t>{0x67};
+            wrapUnder.insert(wrapUnder.end(), opcode.begin(), opcode.end());
+            wrapUnder.resize(wrapUnder.size() + 4);
+            constexpr std::uint64_t address = 0x1000ULL;
+            constexpr std::uint64_t slot = 0xfffff000ULL;
+            const auto displacement = static_cast<std::uint32_t>(slot - address - wrapUnder.size());
+            std::memcpy(wrapUnder.data() + wrapUnder.size() - 4, &displacement, 4);
+            auto wrapResolver = Relinker::MakeCallSiteResolver();
+            require(wrapResolver->ResolveCallSites(wrapUnder, address, slot, 8) == std::vector<Relinker::FileByteOffset>{address}, "EIP-relative backward wrap below 0 missing");
+            require(wrapResolver->ResolveCallSites(wrapUnder, address, 0xfffffffffffff000ULL, 8).empty(), "EIP-relative backward wrap sign-extended target");
+        }
+        {
+            auto wrapMinDisp = std::vector<std::uint8_t>{0x67};
+            wrapMinDisp.insert(wrapMinDisp.end(), opcode.begin(), opcode.end());
+            wrapMinDisp.resize(wrapMinDisp.size() + 4);
+            constexpr std::uint64_t address = 0x1000ULL;
+            constexpr std::uint32_t displacement = 0x80000000u;
+            std::memcpy(wrapMinDisp.data() + wrapMinDisp.size() - 4, &displacement, 4);
+            const std::uint64_t slot = 0x80001000ULL + wrapMinDisp.size();
+            auto wrapResolver = Relinker::MakeCallSiteResolver();
+            require(wrapResolver->ResolveCallSites(wrapMinDisp, address, slot, 8) == std::vector<Relinker::FileByteOffset>{address}, "EIP-relative INT32_MIN wrap missing");
+        }
+        {
+            auto wrapOver = std::vector<std::uint8_t>{0x67};
+            wrapOver.insert(wrapOver.end(), opcode.begin(), opcode.end());
+            wrapOver.resize(wrapOver.size() + 4);
+            constexpr std::uint64_t address = 0xffffffffffffff00ULL;
+            constexpr std::uint64_t slot = 0x100ULL;
+            const auto displacement = static_cast<std::uint32_t>(slot - static_cast<std::uint32_t>(address + wrapOver.size()));
+            std::memcpy(wrapOver.data() + wrapOver.size() - 4, &displacement, 4);
+            auto wrapResolver = Relinker::MakeCallSiteResolver();
+            require(wrapResolver->ResolveCallSites(wrapOver, address, slot, 8) == std::vector<Relinker::FileByteOffset>{address}, "EIP-relative forward wrap past 64-bit limit missing");
+        }
+    }
+
+    {
+        auto ripUnder = std::vector<std::uint8_t>{0xff, 0x15, 0, 0, 0, 0};
+        const auto displacement = static_cast<std::uint32_t>(0xfffff000u - 0x1006u);
+        std::memcpy(ripUnder.data() + 2, &displacement, 4);
+        auto ripResolver = Relinker::MakeCallSiteResolver();
+        require(ripResolver->ResolveCallSites(ripUnder, 0x1000ULL, 0xfffff000ULL, 8).empty(), "64-bit RIP-relative underflow matched wrapped 32-bit slot");
+        require(ripResolver->ResolveCallSites(ripUnder, 0x1000ULL, 0xfffffffffffff000ULL, 8).empty(), "64-bit RIP-relative underflow matched wrapped 64-bit slot");
+    }
+    {
+        auto ripOver = std::vector<std::uint8_t>{0xff, 0x15, 0, 0, 0, 0};
+        constexpr std::uint32_t displacement = 0x200u;
+        std::memcpy(ripOver.data() + 2, &displacement, 4);
+        auto ripResolver = Relinker::MakeCallSiteResolver();
+        require(ripResolver->ResolveCallSites(ripOver, 0xffffffffffffff00ULL, 0x106ULL, 8).empty(), "64-bit RIP-relative overflow matched wrapped slot");
+    }
+    {
+        auto ripMinDisp = std::vector<std::uint8_t>{0x48, 0x8b, 0x05, 0, 0, 0, 0};
+        constexpr std::uint32_t displacement = 0x80000000u;
+        std::memcpy(ripMinDisp.data() + 3, &displacement, 4);
+        auto ripResolver = Relinker::MakeCallSiteResolver();
+        require(ripResolver->ResolveCallSites(ripMinDisp, 0x1000ULL, 0x80001007ULL, 8).empty(), "64-bit RIP-relative INT32_MIN underflow matched wrapped slot");
+    }
 }
 
 std::vector<std::uint8_t> ripInstruction(std::vector<std::uint8_t> prefixes, std::uint8_t opcode, std::uint8_t modrm) {

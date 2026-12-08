@@ -120,6 +120,39 @@ void* Symbol(void* module, const std::string& name) {
 #endif
 }
 
+std::string LoadFailure(const std::string& name) {
+    if (OpenModule(name)) return {};
+#if defined(_WIN32)
+    HMODULE image = LoadLibraryExA(name.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!image) return "not found";
+    const auto* base = reinterpret_cast<const unsigned char*>(image);
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const auto& imports = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    std::string missing;
+    for (auto* entry = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); imports.VirtualAddress != 0 && entry->Name != 0; ++entry) {
+        const char* dependency = reinterpret_cast<const char*>(base + entry->Name);
+        if (HMODULE loaded = LoadLibraryExA(dependency, nullptr, DONT_RESOLVE_DLL_REFERENCES)) {
+            FreeLibrary(loaded);
+        } else {
+            missing += (missing.empty() ? "" : ", ") + std::string(dependency);
+        }
+    }
+    FreeLibrary(image);
+    return missing.empty() ? "LoadLibrary failed" : missing + " not found";
+#else
+    const char* error = dlerror();
+    return error ? error : "dlopen failed";
+#endif
+}
+
+[[noreturn]] void Finish() {
+    std::fflush(stdout);
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), 0);
+#endif
+    std::_Exit(0);
+}
+
 const std::vector<std::string>& Fallbacks() {
     static const std::vector<std::string> names = {"libc.prx", "libSceLibcInternal.prx", "libkernel.prx", "libkernel_sys.prx", "libScePosix.prx"};
     return names;
@@ -238,8 +271,15 @@ bool Build(const std::vector<std::string>& tokens, const std::map<std::string, s
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 2 && std::string(argv[1]) == "--required-modules") {
-        for (const auto& name : Fallbacks()) std::printf("MODULE\t%s\n", name.c_str());
-        return 0;
+#if defined(_WIN32)
+        if (argc >= 3) SetDllDirectoryA(argv[2]);
+#endif
+        for (const auto& name : Fallbacks()) {
+            std::printf("MODULE\t%s\n", name.c_str());
+            const auto failure = argc >= 3 ? LoadFailure(name) : std::string();
+            if (!failure.empty()) std::printf("UNLOADABLE\t%s\t%s\n", name.c_str(), failure.c_str());
+        }
+        Finish();
     }
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s MODULE_DIRECTORY [--skip ID,...] GOLDEN.tsv...\n", argv[0]);
@@ -337,9 +377,5 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("SUMMARY\tcompared %d\tmismatched %d\tskipped %d\n", compared, mismatched, skipped);
-    std::fflush(stdout);
-#if defined(_WIN32)
-    TerminateProcess(GetCurrentProcess(), 0);
-#endif
-    std::_Exit(0);
+    Finish();
 }

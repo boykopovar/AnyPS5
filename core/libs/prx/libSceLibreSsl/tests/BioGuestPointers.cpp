@@ -124,6 +124,14 @@ std::int64_t APS5_VABI ReconfiguringCallback(Bio* bio, int operation, const char
 
 void APS5_VABI DummyInfo(Bio*, int, const char*, int, std::int64_t, std::int64_t) {}
 
+bool sslFreeExCallbackRan = false;
+
+void APS5_VABI UpdateBioOnSslFree(void*, void* pointer, LibreSslExData*, int, std::int64_t, void*) {
+    sslFreeExCallbackRan = true;
+    auto* bio = static_cast<Bio*>(pointer);
+    if (bio) bio->callbackArgument = reinterpret_cast<char*>(bio);
+}
+
 template <typename TCall>
 void ExpectRuntimeError(TCall call, std::source_location location = std::source_location::current()) {
     methodCalls = 0;
@@ -571,6 +579,144 @@ void CheckBioGuestPointers() {
         Require(BIO_ctrl_nid_postfix(roMem, 1, 0, nullptr) == 1);
         Require(BIO_ctrl_nid_postfix(roMem, 10, 0, nullptr) == 5);
         Require(BIO_free_nid_postfix(roMem) == 1 && allocations == 0);
+    }
+
+    {
+        LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(context != nullptr);
+        LibreSslSsl* socketSsl = SSL_new_nid_postfix(context);
+        Require(socketSsl != nullptr && SSL_set_fd_nid_postfix(socketSsl, 7) == 1 && socketSsl->rbio != nullptr);
+        auto* socketBio = static_cast<Bio*>(socketSsl->rbio);
+        ExpectRuntimeError([&] { socketBio->method->control(nullptr, 8, 0, nullptr); });
+        ExpectRuntimeError([&] { socketBio->method->control(reinterpret_cast<Bio*>(noAccess), 8, 0, nullptr); });
+        ExpectRuntimeError([&] { socketBio->method->control(roBio, 8, 0, nullptr); });
+        ExpectRuntimeError([&] { socketBio->method->control(roBio, 9, 1, nullptr); });
+        Require(std::memcmp(roBio, roSnapshot.data(), sizeof(Bio)) == 0);
+        Require(socketBio->method->control(socketBio, 8, 0, nullptr) == 0);
+        Require(socketBio->method->control(socketBio, 9, 1, nullptr) == 1 && socketBio->method->control(socketBio, 8, 0, nullptr) == 1);
+        Require(socketBio->method->control(socketBio, 9, 0, nullptr) == 1 && socketBio->method->control(socketBio, 8, 0, nullptr) == 0);
+        SSL_free_nid_postfix(socketSsl);
+
+        Bio* sslBioTest = BIO_new_nid_postfix(sslMethod);
+        Require(sslBioTest != nullptr && sslBioTest->data != nullptr);
+        auto** attached = static_cast<void**>(sslBioTest->data);
+        sslBioTest->flags = 0xf;
+        sslBioTest->retryReason = 3;
+
+        pages.SetPage(0, true, true);
+        pages.SetPage(1, true, true);
+        LibreSslSslInternal activeInternal{};
+        activeInternal.handshakeFunc = reinterpret_cast<void*>(std::uintptr_t{1});
+        activeInternal.shutdown = 2;
+        auto* roActiveInternal = reinterpret_cast<LibreSslSslInternal*>(pages.base + 2048);
+        std::memcpy(roActiveInternal, &activeInternal, sizeof(activeInternal));
+        LibreSslSsl activeRoSsl{};
+        activeRoSsl.internal = &validInternal;
+        activeRoSsl.references = 1;
+        auto* roActiveSsl = reinterpret_cast<LibreSslSsl*>(pages.base + 2560);
+        std::memcpy(roActiveSsl, &activeRoSsl, sizeof(activeRoSsl));
+        auto* straddleSsl = reinterpret_cast<LibreSslSsl*>(pages.base + page - 16);
+        std::memcpy(straddleSsl, &validSsl, sizeof(validSsl));
+        auto* straddleText = reinterpret_cast<char*>(pages.base + page - 4);
+        std::memcpy(straddleText, "abcd", 4);
+        pages.SetPage(0, true, false);
+        pages.SetPage(1, false, false);
+
+        for (void* badSsl : {static_cast<void*>(noAccess), static_cast<void*>(straddleSsl), static_cast<void*>(roActiveSsl)}) {
+            *attached = badSsl;
+            sslBioTest->initialized = 1;
+            ExpectRuntimeError([&] { sslMethod->read(sslBioTest, readOut, 4); });
+            ExpectRuntimeError([&] { sslMethod->write(sslBioTest, "a", 1); });
+            if (badSsl != roActiveSsl) {
+                ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 10, 0, nullptr); });
+                ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 13, 0, nullptr); });
+                ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 11, 0, nullptr); });
+            }
+            ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 101, 0, nullptr); });
+            ExpectRuntimeError([&] { sslMethod->destroy(sslBioTest); });
+            Require(sslBioTest->flags == 0xf && sslBioTest->retryReason == 3);
+        }
+        Require(roActiveSsl->references == 1);
+
+        LibreSslSsl roInternalSsl{};
+        roInternalSsl.internal = roActiveInternal;
+        *attached = &roInternalSsl;
+        ExpectRuntimeError([&] { sslMethod->read(sslBioTest, readOut, 4); });
+        ExpectRuntimeError([&] { sslMethod->write(sslBioTest, "a", 1); });
+        ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 101, 0, nullptr); });
+        ExpectRuntimeError([&] { sslMethod->destroy(sslBioTest); });
+        Require(roActiveInternal->rwstate == 0);
+        sslBioTest->initialized = 0;
+
+        *attached = nullptr;
+        sslBioTest->flags = 0;
+        sslBioTest->retryReason = 0;
+        ERR_clear_error_nid_postfix();
+        Require(sslMethod->puts(sslBioTest, "abc") == -2 && ERR_get_error_nid_postfix() == 0x20fff078 && ERR_get_error_nid_postfix() == 0);
+        sslBioTest->initialized = 1;
+        ExpectRuntimeError([&] { BIO_puts_nid_postfix(sslBioTest, reinterpret_cast<const char*>(noAccess)); });
+        ExpectRuntimeError([&] { BIO_puts_nid_postfix(sslBioTest, straddleText); });
+        sslBioTest->initialized = 0;
+
+        ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 109, 0, noAccess); });
+        Require(sslBioTest->shutdown == 1 && sslBioTest->initialized == 0 && sslBioTest->next == nullptr && *attached == nullptr);
+
+        LibreSslSsl setSslCopy{};
+        setSslCopy.rbio = noAccess;
+        ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 109, 0, &setSslCopy); });
+        Require(sslBioTest->shutdown == 1 && sslBioTest->initialized == 0 && sslBioTest->next == nullptr && *attached == nullptr);
+
+        setSslCopy.rbio = roBio;
+        ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 109, 0, &setSslCopy); });
+        Require(sslBioTest->shutdown == 1 && sslBioTest->initialized == 0 && sslBioTest->next == nullptr && *attached == nullptr);
+        Require(std::memcmp(roBio, roSnapshot.data(), sizeof(Bio)) == 0);
+
+        setSslCopy.rbio = nullptr;
+        setSslCopy.wbio = nullptr;
+        *attached = &setSslCopy;
+        sslBioTest->next = reinterpret_cast<Bio*>(noAccess);
+        ExpectRuntimeError([&] { BIO_ctrl_nid_postfix(sslBioTest, 11, 0, nullptr); });
+        sslBioTest->next = nullptr;
+        *attached = nullptr;
+        Require(BIO_free_nid_postfix(sslBioTest) == 1);
+
+        const int exIndex = SSL_get_ex_new_index_nid_postfix(0, nullptr, nullptr, nullptr, UpdateBioOnSslFree);
+        Require(exIndex >= 0);
+        LibreSslSsl* destroyTarget = SSL_new_nid_postfix(context);
+        Bio* destroyBio = BIO_new_nid_postfix(sslMethod);
+        Require(destroyTarget != nullptr && destroyBio != nullptr);
+        Require(SSL_set_ex_data_nid_postfix(destroyTarget, exIndex, destroyBio) == 1);
+        Require(BIO_ctrl_nid_postfix(destroyBio, 109, 1, destroyTarget) == 1);
+        sslFreeExCallbackRan = false;
+        Require(sslMethod->destroy(destroyBio) == 1);
+        Require(sslFreeExCallbackRan && destroyBio->callbackArgument == reinterpret_cast<char*>(destroyBio));
+        Require(destroyBio->initialized == 0 && destroyBio->flags == 0 && destroyBio->references == 1 && destroyBio->data == nullptr);
+        destroyBio->method = nullptr;
+        Require(BIO_free_nid_postfix(destroyBio) == 1);
+
+        Bio* throwingDestroyBio = BIO_new_nid_postfix(sslMethod);
+        Require(throwingDestroyBio != nullptr && throwingDestroyBio->data != nullptr);
+        LibreSslSsl nullInternalSsl{};
+        *static_cast<void**>(throwingDestroyBio->data) = &nullInternalSsl;
+        bool destroyThrew = false;
+        try {
+            sslMethod->destroy(throwingDestroyBio);
+        } catch (const std::invalid_argument&) {
+            destroyThrew = true;
+        }
+        Require(destroyThrew && throwingDestroyBio->data == nullptr);
+        bool secondDestroyThrew = false;
+        try {
+            sslMethod->destroy(throwingDestroyBio);
+        } catch (const std::invalid_argument&) {
+            secondDestroyThrew = true;
+        }
+        Require(secondDestroyThrew);
+        throwingDestroyBio->method = nullptr;
+        Require(BIO_free_nid_postfix(throwingDestroyBio) == 1);
+
+        SSL_CTX_free_nid_postfix(context);
+        Require(allocations == 0);
     }
 }
 
