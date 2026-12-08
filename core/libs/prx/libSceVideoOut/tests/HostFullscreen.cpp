@@ -234,8 +234,14 @@ static bool DisplayRequired() {
 }
 
 static bool SkipsWithoutDisplay(const std::string& reason, bool required) {
+    const bool missingVulkanLoader =
+        reason.starts_with("DisplayWindow: Failed loading ") &&
+        (reason.find("vulkan-1.dll") != std::string::npos ||
+         reason.find("libvulkan.1.dylib") != std::string::npos ||
+         reason.find("libvulkan.so.1") != std::string::npos);
     return !required && (reason.find("Vulkan support") != std::string::npos ||
-                         reason.find("doesn't implement the VK_KHR_surface extension") != std::string::npos);
+                         reason.find("doesn't implement the VK_KHR_surface extension") != std::string::npos ||
+                         missingVulkanLoader);
 }
 
 static void SkipPolicyTest() {
@@ -245,11 +251,18 @@ static void SkipPolicyTest() {
     const std::string noSurface = "DisplayWindow: Installed Vulkan doesn't implement the VK_KHR_surface extension";
     Require(SkipsWithoutDisplay(noSurface, false), "a Vulkan driver without surface support did not skip");
     Require(!SkipsWithoutDisplay(noSurface, true), "a Vulkan driver without surface support skipped although a display was required");
-    for (const char* unexpected : {"DisplayWindow: failed to decode icon0.png", "DisplayWindow: initial window extent is smaller than the minimum", "SetWindowSubclass failed", ""}) {
+
+    for (const char* missingLoader : {
+             "DisplayWindow: Failed loading vulkan-1.dll: The specified module could not be found.",
+             "DisplayWindow: Failed loading libvulkan.1.dylib: image not found",
+             "DisplayWindow: Failed loading libvulkan.so.1: cannot open shared object file"}) {
+        Require(SkipsWithoutDisplay(missingLoader, false), "a missing Vulkan loader did not skip");
+        Require(!SkipsWithoutDisplay(missingLoader, true), "a missing Vulkan loader skipped although a display was required");
+    }
+    for (const char* unexpected : {"DisplayWindow: failed to decode icon0.png", "DisplayWindow: initial window extent is smaller than the minimum", "SetWindowSubclass failed", "unrelated error mentioning vulkan-1.dll", ""}) {
         Require(!SkipsWithoutDisplay(unexpected, false), (std::string("an unexpected failure was skipped: ") + unexpected).c_str());
     }
 }
-
 static std::filesystem::path OwnDirectory() {
     const auto base = std::filesystem::temp_directory_path();
     for (int attempt = 0; attempt < 100; ++attempt) {

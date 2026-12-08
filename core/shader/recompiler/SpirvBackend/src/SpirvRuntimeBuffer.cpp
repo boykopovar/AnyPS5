@@ -184,6 +184,13 @@ RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& inst
     return {base, context.Arg(*handle, 2u), stride, word3, both(state, nonzero(state, stride), nonzero(state, field(state, word1, 31u, 1u))), index, valid};
 }
 
+bool AlignsRawDwordAddress(SpirvValueEmitContext& context, const IrValue& instruction) {
+    const auto& memory = context.Memory(instruction);
+    const auto opcode = instruction.Opcode();
+    const auto scalar = opcode == IrOpcode::LoadBufferU32 || opcode == IrOpcode::StoreBufferU32;
+    return scalar && memory.kind == ResourceKind::Buffer && !memory.formatted && memory.dataBits == 32u && BufferAccessOf(opcode) != BufferAccess::Atomic;
+}
+
 RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t offset, std::uint32_t bytes) {
     auto& state = context.state;
     const auto u32 = TypeU32(state);
@@ -204,7 +211,8 @@ RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instru
     const auto offsetLsb = Binary(state, spv::OpBitwiseAnd, u32, offset, constant(3u));
     const auto swizzled = add(mul(add(mul(indexMsb, resource.stride), offsetMsb), indices), add(Binary(state, spv::OpShiftLeftLogical, u32, indexLsb, constant(2u)), offsetLsb));
     const auto linear = add(mul(resource.index, resource.stride), offset);
-    const auto byte = add(Select(state, u32, resource.swizzle, swizzled, linear), soffset);
+    auto byte = add(Select(state, u32, resource.swizzle, swizzled, linear), soffset);
+    if (AlignsRawDwordAddress(context, instruction)) byte = Binary(state, spv::OpBitwiseAnd, u32, byte, constant(~3u));
     const auto mode = field(state, resource.word3, 28u, 2u);
     const auto indexInBounds = less(resource.index, resource.records);
     const auto structured = both(state, indexInBounds, less(offset, resource.stride));
@@ -221,7 +229,8 @@ RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instructio
     const auto offset = Binary(state, spv::OpIAdd, TypeU32(state), resource.offset != 0u ? resource.offset : context.Arg(instruction, 2u), ConstantU32(state, resource.offset != 0u ? componentOffset : context.Memory(instruction).offset + componentOffset));
     const auto bytesAddress = byteAddress(context, instruction, resource, offset, ConstantU32(state, bytes));
     if (!context.Memory(instruction).gpuDescriptor) return bytesAddress;
-    return {AddBdaAddress(context, instruction, resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest), false), bytesAddress.inBounds};
+    const auto base = AlignsRawDwordAddress(context, instruction) ? Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), resource.base, BdaConstant(state, ~3ull)) : resource.base;
+    return {AddBdaAddress(context, instruction, base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest), false), bytesAddress.inBounds};
 }
 
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
@@ -271,7 +280,7 @@ std::uint32_t readBuffer(SpirvValueEmitContext& context, const IrValue& instruct
     auto& state = context.state;
     const auto access = directAccess(context, instruction, false, !context.Memory(instruction).coherent);
     const auto index = directWordIndex(state, access, address);
-    const auto misalignment = baseMisalignment(context, instruction);
+    const auto misalignment = AlignsRawDwordAddress(context, instruction) ? ConstantU32(state, 0u) : baseMisalignment(context, instruction);
     const auto unaligned = nonzero(state, misalignment);
     const auto next = EmitAddU32(state, index, ConstantU32(state, 1u));
     const auto last = Select(state, TypeU32(state), unaligned, next, index);
@@ -337,7 +346,6 @@ std::uint32_t readBufferHalf(SpirvValueEmitContext& context, const IrValue& inst
 
 std::uint32_t byteBuffers(SpirvEmitterState& state) {
     if (state.storageBufferU8Variable != 0u) return state.storageBufferU8Variable;
-    if (state.program.Resources().stage != IrShaderStage::Compute) return 0u;
     if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityStorageBuffer8BitAccess)) == state.supportedCapabilities.end()) return 0u;
     const IrBindingLayout& layout = state.program.Metadata().bindings;
     const auto binding = std::find_if(layout.descriptors.begin(), layout.descriptors.end(), [](const IrDescriptorBinding& descriptor) { return descriptor.kind == DescriptorBindingKind::Buffers; });
@@ -348,8 +356,9 @@ std::uint32_t byteBuffers(SpirvEmitterState& state) {
     const auto type = state.module.Type(spv::OpTypeArray, TypeStorageBufferU8Block(state), count);
     const auto variable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassStorageBuffer, type), spv::StorageClassStorageBuffer);
     state.module.AddName(variable, "buffers_u8");
-    state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, 0u);
-    state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, NativeBinding(state.program.Resources().stage, DescriptorBindingKind::Buffers));
+    const auto stage = state.program.Resources().stage;
+    state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, state.fragmentDescriptorSet && stage == IrShaderStage::Pixel ? RuntimeAbi::FragmentDescriptorSet : RuntimeAbi::DescriptorSet);
+    state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, NativeBinding(stage, DescriptorBindingKind::Buffers));
     state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
     if (state.storageBufferU64Variable == 0u && state.storageBufferCoherentVariable == 0u) state.module.AddAnnotation(spv::OpDecorate, state.storageBufferVariable, spv::DecorationAliased);
     if (state.requirements.coherentBuffers) state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationCoherent);
@@ -366,7 +375,7 @@ void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std
     const auto access = directAccess(context, instruction);
     const auto u32 = TypeU32(state);
     const auto index = directWordIndex(state, access, address);
-    const auto misalignment = baseMisalignment(context, instruction);
+    const auto misalignment = AlignsRawDwordAddress(context, instruction) ? ConstantU32(state, 0u) : baseMisalignment(context, instruction);
     const auto unaligned = nonzero(state, misalignment);
     const auto next = EmitAddU32(state, index, ConstantU32(state, 1u));
     const auto last = Select(state, u32, unaligned, next, index);
