@@ -553,7 +553,7 @@ private:
         IdTable<std::uint32_t> bitcasts;
         bitcasts.Reset(bound);
         std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> blockBitcasts;
-        std::map<std::array<std::uint32_t, 3>, std::uint32_t> blockNanTests;
+        std::map<std::array<std::uint32_t, 4>, std::uint32_t> blockNanTests;
         IdTable<std::pair<std::uint32_t, std::uint32_t>> constPointers;
         constPointers.Reset(bound);
         for (auto& instruction : instructions) {
@@ -627,8 +627,10 @@ private:
                 }
             }
             const bool nanTest = (op == spv::OpIsNan && instruction.size() == 4u) || (op == spv::OpFUnordNotEqual && instruction.size() == 5u && instruction[3] == instruction[4]);
-            if (nanTest && !decoratedResults.contains(instruction[2])) {
-                const auto [found, inserted] = blockNanTests.try_emplace(std::array<std::uint32_t, 3>{op, instruction[1], instruction[3]}, instruction[2]);
+            const bool nanBits = instruction.size() == 5u && ((op == spv::OpBitwiseAnd && value(instruction[4]) == 0x7fffffffu) || (op == spv::OpUGreaterThan && value(instruction[4]) == 0x7f800000u));
+            const bool nanSelect = op == spv::OpSelect && instruction.size() == 6u && value(instruction[5]) == 0xffc00000u;
+            if ((nanTest || nanBits || nanSelect) && !decoratedResults.contains(instruction[2])) {
+                const auto [found, inserted] = blockNanTests.try_emplace(std::array<std::uint32_t, 4>{op, instruction[1], instruction[3], nanSelect ? instruction[4] : 0u}, instruction[2]);
                 if (!inserted) {
                     instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], found->second});
                     changed = true;
