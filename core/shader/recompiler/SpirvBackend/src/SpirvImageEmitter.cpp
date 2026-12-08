@@ -3175,12 +3175,19 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         state.module.AddFunction(spv::OpCompositeExtract, u32, value, pair, index);
         return value;
     };
+    const auto addLink = [&](std::uint32_t from, std::uint32_t offset, std::uint32_t immediate) {
+        auto linkWrapped = ConstantBool(state, false);
+        const auto sum = BindlessAddSignedWrapping(state, BindlessAddWrapping(state, from, BdaConstant(state, offset & ~3u), linkWrapped), immediate, linkWrapped);
+        if (!recording) linkWrapped = Binary(state, spv::OpLogicalAnd, boolean, read, linkWrapped);
+        wrapped = Binary(state, spv::OpLogicalOr, boolean, wrapped, linkWrapped);
+        return sum;
+    };
     auto address = BindlessPair(state, part(0u), part(1u));
     for (const auto& hop : info.pointerHops) {
-        pair = readPointer(BindlessAddSignedWrapping(state, BindlessAddWrapping(state, address, BdaConstant(state, hop.offset & ~3u), wrapped), hop.immediate, wrapped));
+        pair = readPointer(addLink(address, hop.offset, hop.immediate));
         address = BindlessPair(state, part(0u), part(1u));
     }
-    address = BindlessAddSignedWrapping(state, BindlessAddWrapping(state, address, BdaConstant(state, info.indirectOffset & ~3u), wrapped), info.indirectImmediate, wrapped);
+    address = addLink(address, info.indirectOffset, info.indirectImmediate);
     const auto inBounds = Unary(state, spv::OpLogicalNot, boolean, wrapped);
     const auto unreadable = recording ? 0u : Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpLogicalAnd, boolean, readable, inBounds), Unary(state, spv::OpLogicalNot, boolean, read));
     const auto counted = Binary(state, spv::OpLogicalAnd, boolean, read, inBounds);
