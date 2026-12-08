@@ -269,6 +269,40 @@ static void CheckVirtualRangeNames() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(again), length) == 0);
 }
 
+static void CheckMapNamedDirectMemoryNames() {
+    constexpr std::size_t length = 0x10000;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length * 3, 0x10000, 0, &physical) == 0);
+    const char* const longest = "0123456789012345678901234567890";
+    const struct { const char* name; int result; const char* mapped; } cases[] = {
+        {longest, 0, longest},
+        {"01234567890123456789012345678901", static_cast<int>(0x8002003fu), ""},
+        {nullptr, static_cast<int>(0x8002000eu), ""},
+    };
+    void* mappings[std::size(cases)] = {};
+    std::int64_t offset = 0;
+    std::size_t index = 0;
+    for (const auto& item : cases) {
+        void*& mapping = mappings[index++];
+        Require(sceKernelMapNamedDirectMemory(&mapping, length, 3, 0, physical + offset, 0x10000, item.name) == item.result);
+        Require(mapping != nullptr);
+        Require(std::strcmp(NameAt(mapping), item.mapped) == 0);
+        offset += length;
+    }
+    for (void* mapping : mappings) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, length * 3) == 0);
+    const struct { const char* name; const char* mapped; } flexibleCases[] = {
+        {"01234567890123456789012345678901", longest},
+        {nullptr, ""},
+    };
+    for (const auto& item : flexibleCases) {
+        void* mapping = nullptr;
+        Require(sceKernelMapNamedFlexibleMemory(&mapping, length, 3, 0, item.name) == 0);
+        Require(std::strcmp(NameAt(mapping), item.mapped) == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
+    }
+}
+
 static void CheckAudioCoprocessorProtection() {
     constexpr std::size_t length = 0x4000;
     void* writable = nullptr;
@@ -1796,14 +1830,21 @@ static void CheckFixedReservationOverPartlyMappedRange() {
     Require(static_cast<unsigned char*>(below)[0] == 0x2d);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(below), page) == 0);
     auto* hostEnd = reinterpret_cast<unsigned char*>(0x1000000000ull + GuestArena::GuestAddressOffset);
-    void* above = hostEnd;
-    Require(sceKernelMapFlexibleMemory(&above, page, 3, 0x10) == 0 && above == hostEnd);
-    hostEnd[0] = 0x4e;
-    void* straddling = hostEnd - page;
-    Require(sceKernelReserveVirtualRange(&straddling, page * 2, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
-    Require(sceKernelVirtualQuery(above, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && kept.protection == 3);
-    Require(hostEnd[0] == 0x4e);
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(above), page) == 0);
+#ifdef _WIN32
+    const bool hostAbove = GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(reinterpret_cast<std::uintptr_t>(hostEnd), page);
+#else
+    const bool hostAbove = GuestArena::GuestArenaOverlapsHostRegion_nid_no_patch(reinterpret_cast<std::uintptr_t>(hostEnd), page);
+#endif
+    if (!hostAbove) {
+        void* above = hostEnd;
+        Require(sceKernelMapFlexibleMemory(&above, page, 3, 0x10) == 0 && above == hostEnd);
+        hostEnd[0] = 0x4e;
+        void* straddling = hostEnd - page;
+        Require(sceKernelReserveVirtualRange(&straddling, page * 2, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
+        Require(sceKernelVirtualQuery(above, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && kept.protection == 3);
+        Require(hostEnd[0] == 0x4e);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(above), page) == 0);
+    }
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
 
@@ -5454,6 +5495,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryWireLayout();
     CheckNamedAndHintedMappings();
     CheckVirtualRangeNames();
+    CheckMapNamedDirectMemoryNames();
     CheckInternalNamedFlexibleMapping();
     CheckFlexibleFixedReplacement();
     CheckMunmapScopedFlexibleRelease();

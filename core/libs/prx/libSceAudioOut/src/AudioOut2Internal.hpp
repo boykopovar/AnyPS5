@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <optional>
 #include <stop_token>
 #include <utility>
@@ -28,6 +29,8 @@
 bool AudioOut2TraceEnabled();
 // Seconds since the first AudioOut2 call, for the trace.
 double AudioOut2TraceSeconds();
+std::uint64_t AudioOut2TraceOccurrence(std::atomic<std::uint64_t>& occurrences);
+std::uint64_t AudioOutTraceOccurrence(std::atomic<std::uint64_t>& occurrences);
 bool AudioOut2IsInitialized_nid_no_patch();
 void AudioOut2MarkInitialized_nid_no_patch();
 bool AudioOut2TryInitialize_nid_no_patch();
@@ -100,6 +103,9 @@ struct AudioOut2Context {
     std::uint32_t queued = 0;
     std::chrono::steady_clock::time_point playHead;
     SDL_AudioDeviceID device = 0;
+    std::mutex deviceLock;
+    std::string defaultOutput;
+    std::chrono::steady_clock::time_point nextDefaultOutputCheck;
     HostGainRamp hostGain{AUDIO_OUT2_SAMPLE_RATE / 100};
     // Stereo float mix of the ports for one grain.
     std::vector<float> mix;
