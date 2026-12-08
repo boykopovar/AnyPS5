@@ -10,6 +10,26 @@ import base_ref
 
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
+PATHSPEC_CHUNK = 200
+PATHSPEC_CHARS = 24000
+
+
+def command_units(command):
+    return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
+
+
+def pathspec_chunks(paths, fixed=()):
+    base = command_units(fixed) + 1
+    chunk, size = [], base
+    for path in paths:
+        units = command_units([path]) + 1
+        if chunk and (len(chunk) >= PATHSPEC_CHUNK or size + units > PATHSPEC_CHARS):
+            yield chunk
+            chunk, size = [], base
+        chunk.append(path)
+        size += units
+    if chunk:
+        yield chunk
 
 
 def git(repo, *args, check=True):
@@ -58,9 +78,13 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    for line in lines(repo, "--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--", *paths):
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
+    touched = set()
+    for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
+        touched.update(lines(repo, *log, *chunk))
+    for line in lines(repo, *log):
         match = PULL_REQUEST.search(line)
-        if match:
+        if match and line in touched:
             found[int(match.group(1) or match.group(2))] = line.split(" ", 1)[0]
     return found
 
