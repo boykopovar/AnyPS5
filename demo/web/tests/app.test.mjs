@@ -939,6 +939,33 @@ test("a browser that denies direct ZIP writes explains how to continue", async t
   assert.equal(current.messages.at(-1).mode, "memory");
 });
 
+test("an aborted writable reports the selected ZIP and permits retry", async t => {
+  let attempts = 0;
+  const reason = "The browser could not open this file for writing.";
+  const { get, workers } = await setup(t, "writable-aborted", {
+    showSaveFilePicker: async () => ({
+      name: "selected.zip",
+      async createWritable() {
+        if (++attempts === 1) throw new DOMException(reason, "AbortError");
+        return {};
+      }
+    })
+  });
+  const current = await selected(get, workers, "first.zip");
+  await get("convert").onclick();
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, "selected.zip: " + reason);
+  assert.equal(get("cancel").hidden, true);
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(current.terminated, false);
+  assert.deepEqual(current.messages.map(message => message.type), ["inspect"]);
+
+  await get("convert").onclick();
+  assert.equal(get("error").hidden, true);
+  assert.deepEqual(current.messages.map(message => message.type), ["inspect", "convert"]);
+});
+
 test("Cancel is available while a selected ZIP destination opens", async t => {
   const opening = deferred();
   const pending = deferred();

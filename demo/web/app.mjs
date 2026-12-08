@@ -477,8 +477,9 @@ $("cancel").onclick = () => {
   if (!$("cancel").hidden) return fail(() => translate(locale, "cancelled"));
 };
 async function createZipSink(name, current) {
+  let handle;
   try {
-    const handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }] });
+    handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }] });
     if (!current()) return null;
     const writable = await handle.createWritable();
     if (!current()) {
@@ -487,7 +488,9 @@ async function createZipSink(name, current) {
     }
     return writable;
   } catch (error) {
-    if (error.name === "AbortError") throw error;
+    if (error.name === "AbortError" && handle) {
+      throw localizedError(() => translate(locale, "errorPrefixed", { name: handle.name, message: error.message || error.name }));
+    }
     if (error.name === "NotAllowedError" || error.name === "SecurityError") throw localizedError(() => translate(locale, "zipDirectDenied"));
     throw error;
   }
