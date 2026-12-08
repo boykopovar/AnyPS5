@@ -4,6 +4,7 @@
 #include "normalizer2impl.h"
 #include "rbbidata.h"
 #include "ucmndata.h"
+#include "ucnv_bld.h"
 #include "ucnv_io.h"
 #include "ucol_swp.h"
 #include "udataswp.h"
@@ -183,6 +184,11 @@ std::int32_t APS5_VABI unorm2_swap_nid_postfix(const UDataSwapper* swapper, cons
 std::int32_t APS5_VABI ucnv_swapAliases_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
     void* outData, std::int32_t* status) {
     return Run<ucnv_swapAliases>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI ucnv_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<ucnv_swap>(swapper, inData, length, outData, status);
 }
 
 std::int32_t APS5_VABI uchar_swapNames_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,

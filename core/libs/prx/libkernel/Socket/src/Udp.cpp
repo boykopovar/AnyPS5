@@ -1691,13 +1691,28 @@ int GuestSockets::Stat(int descriptor, FileStat* status) {
     int count = 0;
     if (!receiveShut && QueuedBytes(*socket, count) == 0) available = count;
 #endif
+    bool peerClosed = false;
+    if (!receiveShut && available == 0) {
+#ifdef _WIN32
+        WSAPOLLFD entry{socket->value, POLLRDNORM, 0};
+        peerClosed = WSAPoll(&entry, 1, 0) > 0 && (entry.revents & POLLHUP) != 0;
+#elif defined(__APPLE__)
+        pollfd entry{socket->value, POLLIN, 0};
+        char byte;
+        peerClosed = socket->type == 1 && ::poll(&entry, 1, 0) > 0 && (entry.revents & POLLIN) != 0 &&
+                     ::recv(socket->value, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+#else
+        pollfd entry{socket->value, POLLIN | POLLRDHUP, 0};
+        peerClosed = ::poll(&entry, 1, 0) > 0 && (entry.revents & POLLRDHUP) != 0;
+#endif
+    }
     *status = FileStat{};
     if (socket->family == GuestUnix) {
         status->st_dev = NoDevice;
         status->st_ino = inode;
     }
     status->st_mode = 0140000;
-    if (!receiveShut || available > 0) status->st_mode |= 0444;
+    if ((!receiveShut && !peerClosed) || available > 0) status->st_mode |= 0444;
     if (!sendShut) status->st_mode |= 0222;
     status->st_size = available;
     status->st_blksize = static_cast<std::uint32_t>(sendBuffer);
@@ -3372,6 +3387,17 @@ static bool Transferred(ssize_t copied, std::size_t bytes, const char* call, int
     throw std::runtime_error(std::string("recvmsg: ") + call + " failed with errno " + std::to_string(errno));
 }
 #endif
+static bool FirstOutputWritable(const std::vector<KernelIovec>& vectors) {
+    for (const auto& vector : vectors) {
+        if (vector.length == 0) continue;
+        const int saved = errno;
+        const GuestArena::HostWrite guard(vector.base, 1);
+        const bool writable = guard.Open() && GuestWritable_nid_no_patch(vector.base, 1);
+        errno = saved;
+        return writable;
+    }
+    return true;
+}
 static bool GuestRange(const void* pointer, std::size_t bytes) {
     const auto start = reinterpret_cast<std::uintptr_t>(pointer);
     return start != 0 && bytes <= UINTPTR_MAX - start;
@@ -3483,6 +3509,12 @@ std::int64_t APS5_VABI recvmsg_nid_no_patch(int descriptor, GuestMsghdr* message
         size = sizeof(native);
         if (const int waited = WaitForTransfer(*socket, false, flags, descriptor)) return Fail(waited);
         shut = ReceiveEnded(*socket);
+        if (socket->type == 1 && !passing && !shut && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
+            char next = 0;
+            const auto pending = ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type));
+            if (pending < 0) return Fail(NativeError());
+            if (pending > 0) return Fail(14);
+        }
 #ifndef _WIN32
         if (passing) {
             std::vector<char> control(CMSG_SPACE(MostPassedDescriptors * sizeof(int)));
