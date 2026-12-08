@@ -1235,13 +1235,24 @@ class ReleasePackageTests(unittest.TestCase):
                 with zipfile.ZipFile(output / "prx-linux-v1.zip") as archive:
                     self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
 
-    def test_linux_sanitizer_packages_omit_stale_allocator_runtimes(self):
+    def test_linux_sanitizer_packages_match_the_configured_library_set(self):
+        guest_sanitizer = "libSceAddressSanitizer.prx"
+        (self.source / "core/libs/prx/libSceAddressSanitizer").mkdir()
+        with self.assertRaisesRegex(RuntimeError, r"Missing patched libraries: libSceAddressSanitizer\.prx"):
+            package_release.package("linux", self.build, self.output, "v1")
+
         for option in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"):
             with self.subTest(option=option):
                 (self.build / "CMakeCache.txt").write_text(f"{option}:BOOL=ON\n", encoding="utf-8")
                 package_release.package("linux", self.build, self.output, "v1")
-                with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
-                    self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/licenses/mimalloc.txt"])
+                for name in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    expected = ["libs/libc.prx", "libs/licenses/mimalloc.txt"]
+                    with zipfile.ZipFile(self.output / (name + ".zip")) as archive:
+                        self.assertEqual(archive.namelist(), expected)
+                    with tarfile.open(self.output / (name + ".tar.gz")) as archive:
+                        self.assertEqual(archive.getnames(), expected)
+                (self.library.parent / guest_sanitizer).write_bytes(b"stale patched library")
+                (self.unpatched.parent / guest_sanitizer).write_bytes(b"stale unpatched library")
 
     def test_missing_or_ambiguous_tracy_client_preserves_existing_assets(self):
         (self.build / "CMakeCache.txt").write_text("APS5_ENABLE_TRACY:BOOL=ON\n", encoding="utf-8")

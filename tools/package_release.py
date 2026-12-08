@@ -71,9 +71,13 @@ def tracy_runtime(platform, build):
     return clients
 
 
+def linux_sanitizer_build(platform, build):
+    return platform == "linux" and any(cmake_option(build, name) for name in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"))
+
+
 def native_auxiliary_runtimes(platform, build):
     names = {"linux": ("libmimalloc.so",), "windows": ("mimalloc.dll", "mimalloc-redirect.dll"), "macos": ("libmimalloc.dylib",)}[platform]
-    if platform == "linux" and any(cmake_option(build, name) for name in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN")):
+    if linux_sanitizer_build(platform, build):
         names = ()
     return [build / "core/libs/libs" / name for name in names] + tracy_runtime(platform, build)
 
@@ -152,6 +156,8 @@ def package(platform, build, output, version):
     epoch = package_headers.source_date_epoch()
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
     expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir() if directory.is_dir() and not directory.name.startswith(".")}
+    if linux_sanitizer_build(platform, build):
+        expected.discard("libSceAddressSanitizer.prx")
     missing = expected - {library.name for library in libraries}
     if missing:
         raise RuntimeError(f"Missing patched libraries: {', '.join(sorted(missing))}")
