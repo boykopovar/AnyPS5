@@ -6,6 +6,7 @@
 
 #include FT_OUTLINE_H
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,23 +24,43 @@ FT_Pos HostCoordinate(std::int64_t value) {
     return static_cast<FT_Pos>(value);
 }
 
+bool CopyGuestIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool ReadHostLibrary(GuestLibrary* library, FT_Library& host) {
+    host = nullptr;
+    if (!library) return true;
+    // `host` is the first member of GuestLibrary. Copy from the raw guest address so no
+    // typed member access is formed on a possibly misaligned or short guest pointer.
+    return CopyGuestIn(&host, static_cast<const void*>(library), sizeof(host));
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI FreeTypeOutlineGetBitmap_nid_no_patch(GuestLibrary* library, GuestOutline* outline, const GuestBitmap* bitmap) {
-    FT_Library host = library ? library->host : nullptr;
     GuestBitmap source{};
-    if (!bitmap || !GuestCopyIn_nid_no_patch(&source, bitmap, sizeof(source))) return FT_Outline_Get_Bitmap(host, nullptr, nullptr);
+    if (!bitmap || !CopyGuestIn(&source, bitmap, sizeof(source))) {
+        FT_Library host = nullptr;
+        (void)ReadHostLibrary(library, host);
+        return FT_Outline_Get_Bitmap(host, nullptr, nullptr);
+    }
     const FT_Bitmap target{source.rows, source.width, source.pitch, source.buffer, source.num_grays, source.pixel_mode, source.palette_mode, source.palette};
+    FT_Library host = nullptr;
+    if (!ReadHostLibrary(library, host)) return FT_Outline_Get_Bitmap(nullptr, nullptr, &target);
     GuestOutline header{};
-    if (!outline || !GuestCopyIn_nid_no_patch(&header, outline, sizeof(header))) return FT_Outline_Get_Bitmap(host, nullptr, &target);
+    if (!outline || !CopyGuestIn(&header, outline, sizeof(header))) return FT_Outline_Get_Bitmap(host, nullptr, &target);
     std::vector<GuestVector> guestPoints(header.n_points);
     std::vector<unsigned char> tags(header.n_points);
     std::vector<std::uint16_t> contours(header.n_contours);
-    if (!GuestCopyIn_nid_no_patch(guestPoints.data(), header.points, guestPoints.size() * sizeof(GuestVector)) ||
-        !GuestCopyIn_nid_no_patch(tags.data(), header.tags, tags.size()) ||
-        !GuestCopyIn_nid_no_patch(contours.data(), header.contours, contours.size() * sizeof(std::uint16_t))) {
+    if (!CopyGuestIn(guestPoints.data(), header.points, guestPoints.size() * sizeof(GuestVector)) ||
+        !CopyGuestIn(tags.data(), header.tags, tags.size()) ||
+        !CopyGuestIn(contours.data(), header.contours, contours.size() * sizeof(std::uint16_t))) {
         return FT_Outline_Get_Bitmap(host, nullptr, &target);
     }
     std::vector<FT_Vector> points;
@@ -47,8 +68,11 @@ int APS5_VABI FreeTypeOutlineGetBitmap_nid_no_patch(GuestLibrary* library, Guest
     for (const GuestVector& point : guestPoints) points.push_back({HostCoordinate(point.x), HostCoordinate(point.y)});
     FT_Outline native{header.n_contours, header.n_points, points.data(), tags.data(), contours.data(), header.flags};
     const RasterTargetSpan written = RasterTargetSpan_nid_no_patch(source);
+    const int savedErrno = errno;
     GuestArena::HostWrite write(written.begin, written.bytes);
-    if (written.bytes != 0 && (!write.Open() || !GuestWritable_nid_no_patch(written.begin, written.bytes))) return FT_Err_Invalid_Argument;
+    const bool writable = written.bytes == 0 || (write.Open() && GuestWritable_nid_no_patch(written.begin, written.bytes));
+    errno = savedErrno;
+    if (!writable) return FT_Err_Invalid_Argument;
     return FT_Outline_Get_Bitmap(host, &native, &target);
 }
 
