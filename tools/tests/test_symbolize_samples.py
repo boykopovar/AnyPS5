@@ -744,8 +744,11 @@ class SymbolizeSamplesTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("bad-address.txt:2:", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-        samples.write_text("# 5 samples\nMy Game.exe 0xABCD 5 5\n", encoding="utf-8")
-        self.assertEqual(symbolize_samples.load(samples).self_counts[("My Game.exe", "0xABCD")], 5)
+        for space in (" ", "\u00a0"):
+            with self.subTest(space=space):
+                fields = space.join(("My Game.exe", "0xABCD", "5", "5"))
+                samples.write_text(f"# 5 samples\n{fields}\n", encoding="utf-8")
+                self.assertEqual(symbolize_samples.load(samples).self_counts[("My Game.exe", "0xABCD")], 5)
 
     def test_collapsed_stack_with_spaced_numeric_module_name_keeps_its_count(self):
         samples = self.root / "worker.collapsed.txt"
@@ -757,6 +760,7 @@ class SymbolizeSamplesTests(unittest.TestCase):
         prefixes = (
             ("", {}),
             ("# samples=5 depth=64 truncated=0\n", {}),
+            ("# 5 samples\n", {}),
             ("# 10 samples\nouter;inner 5\n", {"outer;inner": 5}),
         )
         for prefix, preceding_stacks in prefixes:
@@ -1023,6 +1027,8 @@ class SymbolizeSamplesTests(unittest.TestCase):
             ("address-self-incomplete-frame", "# 9 samples\nlibSceAgcDriver.prx 0x1011 many+0xNOTHEX 9\n", 2),
             ("address-self-offset-only", "# 9 samples\nlibSceAgcDriver.prx 0x1011 +0x10 9\n", 2),
             ("worker-self-frame-suffix", "# 9 samples\nlibSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
+            ("headerless-self-frame-suffix", "libSceAgcDriver.prx 0x1011 many+0x10 9\n", 1),
+            ("identity-only-self-frame-suffix", "# module libSceAgcDriver.prx 0x3000 0x10\nlibSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
             ("thread-self-frame-suffix", "thread 7 samples 9\n  libSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
         ]
         for label, text, line_number in cases:
