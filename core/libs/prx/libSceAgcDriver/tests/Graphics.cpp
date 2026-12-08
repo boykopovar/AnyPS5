@@ -14978,6 +14978,7 @@ void pipelineDeferredBuildCacheOffTests() {
 }
 
 bool failGraphicsPipelineCreation = false;
+bool failPipelineExecutableProperties = false;
 
 void pipelineLibraryPathFailureTests() {
     using namespace AgcDriver::Graphics;
@@ -14992,6 +14993,18 @@ void pipelineLibraryPathFailureTests() {
             return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
                 if (failGraphicsPipelineCreation && (infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
                 return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+            });
+        }
+        if (std::strcmp(name, "vkGetPipelineExecutablePropertiesKHR") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, const VkPipelineInfoKHR*, std::uint32_t* count, VkPipelineExecutablePropertiesKHR*) -> VkResult {
+                *count = 0;
+                return failPipelineExecutableProperties ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+            });
+        }
+        if (std::strcmp(name, "vkGetPipelineExecutableStatisticsKHR") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, const VkPipelineExecutableInfoKHR*, std::uint32_t* count, VkPipelineExecutableStatisticKHR*) -> VkResult {
+                *count = 0;
+                return VK_SUCCESS;
             });
         }
         return mockProc(device, name);
@@ -15015,6 +15028,19 @@ void pipelineLibraryPathFailureTests() {
     Require(threw, "a graphics pipeline whose creation failed did not throw");
     Require(discarded() == before, "a graphics pipeline whose creation failed was counted under its library path");
     Require(mock.live == 0, "a graphics pipeline whose creation failed leaked Vulkan objects");
+    context.pipelineExecutableInfo = true;
+    failPipelineExecutableProperties = true;
+    threw = false;
+    try {
+        Pipeline failed(context, state, VertexInputLayout{}, PipelineSetLayouts{}, shaders);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    failPipelineExecutableProperties = false;
+    context.pipelineExecutableInfo = false;
+    Require(threw, "a graphics pipeline whose statistics query failed did not throw");
+    Require(discarded() == before, "a graphics pipeline whose statistics query failed was counted under its library path");
+    Require(mock.live == 0, "a graphics pipeline whose statistics query failed leaked Vulkan objects");
     {
         Pipeline created(context, state, VertexInputLayout{}, PipelineSetLayouts{}, shaders);
         Require(discarded() == before + 1, "a created graphics pipeline was not counted once under its library path");
