@@ -118,7 +118,6 @@ using PipelineIdText = std::array<char, 40>;
 [[nodiscard]] bool PipelineIdsTraced() noexcept;
 [[nodiscard]] PipelineIdText ComputePipelineId(std::uint64_t high, std::uint64_t low, bool pushConstants) noexcept;
 [[nodiscard]] PipelineIdText GraphicsPipelineId(const GraphicsPipelineRecipe& recipe) noexcept;
-[[nodiscard]] std::optional<std::uint64_t> GraphicsRecipeStateDigest(const State& state, std::span<const CompiledShader> shaders, bool splitSets) noexcept;
 void TracePipelineId(const char* site, const char* id, const char* outcome, const char* detail = "") noexcept;
 
 // The journal belongs to the device that wrote it, named by the same properties as the driver's

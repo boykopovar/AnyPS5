@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureCache.hpp"
@@ -15738,6 +15739,48 @@ void pipelineStoreTouchTests() {
     Require(mock.live == 0, "pipeline store touch tests leaked Vulkan objects");
 }
 
+void pipelineIdentityClampTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.depthBiasClamp = true;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 411;
+    fragment.variantId = 412;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State built{};
+    built.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    built.depthTest = true;
+    built.depthCompare = VK_COMPARE_OP_LESS;
+    built.depthBias = true;
+    built.depthBiasConstant = 4.0f;
+    built.depthBiasClamp = 0.5f;
+    auto served = built;
+    served.depthBiasClamp = 1.0f;
+    const auto builtId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    const auto servedId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    Require(std::string_view(builtId.data()) != std::string_view(servedId.data()), "two depth bias clamps gave one pipeline ID");
+    bool created = false;
+    {
+        const auto first = CachedPipeline(context, built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created);
+        Require(created, "the first draw did not build its pipeline");
+        const auto second = CachedPipeline(context, served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created);
+        Require(!created && second == first, "a draw that differs only in its depth bias clamp did not share the stored pipeline");
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-clamp] built %s served %s\n", builtId.data(), servedId.data());
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    ClearCachedPipelines(context.device);
+    ClearPipelineLibraries(context.device);
+    Require(mock.live == 0, "pipeline identity clamp tests leaked Vulkan objects");
+}
+
 // A journal longer than the store's starting bound: 1032 recorded pipelines replayed into an empty
 // store all stay resident (the replay grows the bound instead of dropping what does not fit).
 void pipelineStoreReplayGrowthTests() {
@@ -17163,6 +17206,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
             pipelineDeferredBuildTests();
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-clamp") {
+            pipelineIdentityClampTests();
+            std::cout << "pipeline identity clamp test passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-touch") {

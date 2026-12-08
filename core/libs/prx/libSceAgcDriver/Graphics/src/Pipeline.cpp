@@ -1823,6 +1823,8 @@ struct PipelineStore {
         std::uint64_t hash;
         std::vector<std::byte> key;
         std::shared_ptr<Pipeline> pipeline;
+        PipelineIdText id{};
+        bool firstUseTraced = false;
     };
     AgcDriver::Mutex mutex;
     // Least recently used first.
@@ -1921,7 +1923,6 @@ void reportPipelines(PipelineStore& store) {
 
 struct PipelineIdUses {
     std::mutex mutex;
-    std::set<std::pair<std::uint64_t, std::uint64_t>> recipes;
     std::unordered_set<std::string> ids;
 };
 
@@ -1930,17 +1931,6 @@ thread_local bool deferredBuildWorker = false;
 PipelineIdUses& pipelineIdUses() {
     static auto* uses = new PipelineIdUses;
     return *uses;
-}
-
-bool firstStoreUse(std::uint64_t hash, std::optional<std::uint64_t> folded) noexcept {
-    if (!folded) return true;
-    try {
-        auto& uses = pipelineIdUses();
-        std::lock_guard lock(uses.mutex);
-        return uses.recipes.emplace(hash, *folded).second;
-    } catch (...) {
-        return true;
-    }
 }
 
 void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) {
@@ -1967,10 +1957,18 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     };
     const bool traced = PipelineIdsTraced() && !PipelineJournalReplaying();
     std::optional<GraphicsPipelineRecipe> recipe;
-    const auto traceUse = [&](const char* firstUse, const char* how, double milliseconds) noexcept {
+    const auto recipeId = [&]() noexcept {
         try {
             if (!recipe.has_value()) recipe = MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout);
-            const auto id = GraphicsPipelineId(*recipe);
+            return GraphicsPipelineId(*recipe);
+        } catch (...) {
+            return PipelineIdText{};
+        }
+    };
+    const auto traceUse = [&](const char* firstUse, const char* how, double milliseconds) noexcept {
+        try {
+            const auto id = recipeId();
+            if (id[0] == '\0') return;
             if (firstUse != nullptr) traceFirstGraphicsUse(id, firstUse);
             if (how == nullptr) return;
             char detail[96];
@@ -2013,6 +2011,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     const auto hash = hashKey(key);
     // The store's entry of the key, or nullptr with `found` telling a miss (the key is new) from a
     // collision (another configuration owns the hash, so this one stays private).
+    PipelineIdText residentId{};
     const auto lookup = [&](bool& collision) -> std::shared_ptr<Pipeline> {
         collision = false;
         const auto found = store.index.find(hash);
@@ -2026,6 +2025,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         // this one was destroyed without ClearCachedPipelines: such an entry is a miss.
         if (alive(*it, context)) {
             store.entries.splice(store.entries.end(), store.entries, it);
+            if (traced && !deferredBuildWorker && !it->firstUseTraced) {
+                it->firstUseTraced = true;
+                residentId = it->id;
+            }
             return it->pipeline;
         }
         abandon(store, it);
@@ -2068,7 +2071,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     }
     const auto serveResident = [&] {
         report(PipelineStoreDisposition::Resident);
-        if (traced && !deferredBuildWorker && firstStoreUse(hash, GraphicsRecipeStateDigest(state, shaders, resources.split))) traceUse("hit", nullptr, 0.0);
+        if (residentId[0] != '\0') traceFirstGraphicsUse(residentId, "hit");
         return resident;
     };
     if (resident != nullptr) return serveResident();
@@ -2101,13 +2104,11 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     // Built outside the mutex: a draw that finds its pipeline resident is not held behind another
     // thread's build (the journal replay builds here too), and a device's driver compiles in
     // parallel when several threads build at once.
-    if (traced) {
-        if (!deferredBuildWorker) static_cast<void>(firstStoreUse(hash, GraphicsRecipeStateDigest(state, shaders, resources.split)));
-        traceUse("create", nullptr, 0.0);
-    }
+    if (traced) traceUse("create", nullptr, 0.0);
     const auto started = std::chrono::steady_clock::now();
     auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
     if (traced) traceUse(nullptr, "store miss", since(started));
+    const auto createdId = PipelineIdsTraced() ? recipeId() : PipelineIdText{};
     const bool replaying = PipelineJournalReplaying();
     {
         std::lock_guard lock(store.mutex);
@@ -2120,6 +2121,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         if (auto raced = lookup(collision)) {
             if (storeHash != nullptr) *storeHash = hash;
             report(PipelineStoreDisposition::Resident);
+            if (residentId[0] != '\0') traceFirstGraphicsUse(residentId, "hit");
             return raced;
         }
         if (collision) {
@@ -2142,10 +2144,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             store.capacity = std::min(store.capacity * 2u, PipelineStore::MaximumEntries);
         }
         if (replaying) {
-            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId});
             store.index[hash] = store.entries.begin();
         } else {
-            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, createdId});
             store.index[hash] = std::prev(store.entries.end());
         }
         while (store.entries.size() > storeBound(store)) {
@@ -2430,7 +2432,6 @@ void ClearCachedPipelines(VkDevice device) {
     ReleaseMeshWindow(device);
     auto& uses = pipelineIdUses();
     std::lock_guard usesLock(uses.mutex);
-    uses.recipes.clear();
     uses.ids.clear();
 }
 

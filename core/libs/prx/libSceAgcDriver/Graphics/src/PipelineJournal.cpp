@@ -1851,26 +1851,6 @@ PipelineIdText GraphicsPipelineId(const GraphicsPipelineRecipe& recipe) noexcept
     return text;
 }
 
-std::optional<std::uint64_t> GraphicsRecipeStateDigest(const State& state, std::span<const CompiledShader> shaders, bool splitSets) noexcept {
-    struct DigestStorage {};
-    try {
-        auto& bytes = HostThreadLocal<std::vector<std::byte>, DigestStorage>();
-        bytes.clear();
-        Writer writer(bytes);
-        for (const auto& shader : shaders) {
-            writer.U32(shader.pushConstantOffset);
-            writer.Bool(GeneratedPipelineStage(state, shader.stage));
-        }
-        writer.Bool(splitSets);
-        encodeState(writer, state);
-        PayloadHash hash(bytes.size());
-        hash.Update(bytes);
-        return hash.Finish();
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
 void TracePipelineId(const char* site, const char* id, const char* outcome, const char* detail) noexcept {
     try {
         AgcDriver::ProfilePrint_nid_no_patch("[pipeline-id] %s %s %s%s%s\n", site, id, outcome, detail[0] == '\0' ? "" : " ", detail);
