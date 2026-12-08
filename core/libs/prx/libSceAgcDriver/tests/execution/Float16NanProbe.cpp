@@ -90,6 +90,7 @@ void VerifySpirv() {
     target.maxWorkgroupInvocations = 1024;
     target.maxWorkgroupSharedMemoryBytes = 49152;
     target.float16DenormPreserve = true;
+    target.fmaFloat16 = true;
     const auto compile = [&](std::span<const std::uint32_t> code, bool hostNans, bool ieee) {
         const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
         const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
