@@ -90,7 +90,6 @@ char* APS5_VABI dirname_nid_postfix(const char* path) {
     }
 
     std::array<char, 1024> copied{};
-    std::array<char, 256> bytes{};
     const auto start = reinterpret_cast<std::uintptr_t>(path);
     std::size_t offset = 0;
     std::size_t slashRunStart = 0;
@@ -133,23 +132,12 @@ char* APS5_VABI dirname_nid_postfix(const char* path) {
     while (!complete) {
         if (start > UINTPTR_MAX - offset) { errno = 14; return nullptr; }
         const auto address = start + offset;
-        const auto count = (std::min)(bytes.size(), static_cast<std::size_t>(UINTPTR_MAX - address));
-        if (count == 0) { errno = 14; return nullptr; }
-        if (copyIn(bytes.data(), reinterpret_cast<const void*>(address), count)) {
-            for (std::size_t index = 0; index < count; ++index) {
-                if (consume(bytes[index])) {
-                    complete = true;
-                    break;
-                }
-            }
-        } else {
-            char value = 0;
-            if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
-                errno = 14;
-                return nullptr;
-            }
-            complete = consume(value);
+        char value = 0;
+        if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+            errno = 14;
+            return nullptr;
         }
+        complete = consume(value);
         if (overflow) { errno = 14; return nullptr; }
     }
     if (!sawByte) {

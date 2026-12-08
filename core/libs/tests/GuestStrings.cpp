@@ -29,6 +29,15 @@ extern "C" char* suboptarg_nid_postfix;
 static std::uintptr_t g_hostWriteAddr = 0;
 static std::size_t g_hostWriteBytes = 0;
 static std::size_t g_hostWriteHits = 0;
+static std::uintptr_t g_hostReadBegin = 0;
+static std::uintptr_t g_hostReadEnd = 0;
+static std::size_t g_hostReadHits = 0;
+static bool g_hostReadUnexpected = false;
+
+static void HostReadHook(std::uintptr_t address, std::size_t bytes) {
+    ++g_hostReadHits;
+    if (bytes != 1 || address < g_hostReadBegin || address >= g_hostReadEnd) g_hostReadUnexpected = true;
+}
 
 static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
     if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
@@ -349,7 +358,15 @@ static void CheckDirnameGuestPath() {
     char* path = memory + page - 4;
     std::memcpy(path, "/a", 3);
     *__error_nid_postfix() = 71;
-    Require(std::strcmp(dirname_nid_postfix(path), "/") == 0 && *__error_nid_postfix() == 71);
+    g_hostReadBegin = reinterpret_cast<std::uintptr_t>(path);
+    g_hostReadEnd = g_hostReadBegin + 3;
+    g_hostReadHits = 0;
+    g_hostReadUnexpected = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&HostReadHook);
+    const char* result = dirname_nid_postfix(path);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(g_hostReadHits == 3 && !g_hostReadUnexpected);
+    Require(std::strcmp(result, "/") == 0 && *__error_nid_postfix() == 71);
     const std::string deep = std::string(500, 'd') + "/leaf";
     Require(std::strcmp(dirname_nid_postfix(deep.c_str()), std::string(500, 'd').c_str()) == 0);
     const char* previousResult = dirname_nid_postfix("keep/value");
