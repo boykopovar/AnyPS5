@@ -1,6 +1,7 @@
 #include "prx/libkernel/DirectMemory/MemoryPool.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -73,12 +74,18 @@ struct PhysicalMemoryPool {
 
         while (cur <= end && alignedLen <= end - cur) {
             size_t lastUsed;
-            if (!_lastUsedPage(static_cast<size_t>(cur / kPage), pageCount, lastUsed)) {
-                _commit(cur, alignedLen, memoryType);
-                *physOut = static_cast<int64_t>(cur);
-                return 0;
+            if (_lastUsedPage(static_cast<size_t>(cur / kPage), pageCount, lastUsed)) {
+                if (!RoundUp(static_cast<uint64_t>(_nextFreePage(lastUsed + 1, static_cast<size_t>(end / kPage))) * kPage, align, cur)) break;
+                continue;
             }
-            if (!RoundUp((static_cast<uint64_t>(lastUsed) + 1) * kPage, align, cur)) break;
+            uint64_t claimEnd;
+            if (DirectMemoryReleaseClaimed(cur, cur + alignedLen, &claimEnd)) {
+                if (!RoundUp(claimEnd, align, cur)) break;
+                continue;
+            }
+            _commit(cur, alignedLen, memoryType);
+            *physOut = static_cast<int64_t>(cur);
+            return 0;
         }
         return SCE_KERNEL_ERROR_EAGAIN;
     }
@@ -86,6 +93,71 @@ struct PhysicalMemoryPool {
     bool Free(uint64_t start, size_t len) { return _release(start, len, false); }
 
     bool CheckedFree(uint64_t start, size_t len) { return _release(start, len, true); }
+
+    DirectMemoryReleaseClaim TryClaimRelease(uint64_t start, size_t len, bool requireAllocated) {
+        uint64_t lo, hi;
+        if (!PageSpan(start, len, lo, hi)) return DirectMemoryReleaseClaim::Refused;
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
+        if (!_claimed(lo, hi) && DirectMemoryTryAddReleaseClaim(lo, hi)) return DirectMemoryReleaseClaim::Claimed;
+        return DirectMemoryReleaseClaim::Busy;
+    }
+
+    DirectMemoryReleaseClaim AwaitReleaseClaim(uint64_t start, size_t len, bool requireAllocated) {
+        uint64_t lo, hi;
+        if (!PageSpan(start, len, lo, hi)) return DirectMemoryReleaseClaim::Refused;
+        std::unique_lock<std::mutex> lock(_mutex);
+        if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
+        if (!_claimed(lo, hi) && !DirectMemoryMapHeld(lo, hi)) return DirectMemoryReleaseClaim::Busy;
+        ++_releaseWaiters;
+        _claimFinished.wait(lock);
+        --_releaseWaiters;
+        if (requireAllocated && (!_allUsed(static_cast<size_t>(lo / kPage), static_cast<size_t>((hi - lo) / kPage)) || _claimed(lo, hi))) return DirectMemoryReleaseClaim::Refused;
+        return DirectMemoryReleaseClaim::Busy;
+    }
+
+    size_t ReleaseWaiters() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _releaseWaiters;
+    }
+
+    void WakeReleaseClaims() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _claimFinished.notify_all();
+    }
+
+    void FinishRelease(uint64_t start, size_t len) {
+        uint64_t lo, hi;
+        if (!PageSpan(start, len, lo, hi)) return;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            try {
+                (void)_releaseLocked(lo, hi, false);
+            } catch (...) {
+                DirectMemoryRemoveReleaseClaim(lo);
+                _claimFinished.notify_all();
+                throw;
+            }
+            DirectMemoryRemoveReleaseClaim(lo);
+        }
+        _claimFinished.notify_all();
+    }
+
+    void AbandonRelease(uint64_t start, size_t len) noexcept {
+        uint64_t lo, hi;
+        if (!PageSpan(start, len, lo, hi)) return;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            DirectMemoryRemoveReleaseClaim(lo);
+        }
+        _claimFinished.notify_all();
+    }
+
+    std::unique_lock<std::mutex> Lock() { return std::unique_lock<std::mutex>(_mutex); }
+
+    void RequireLocked(const std::unique_lock<std::mutex>& lock) const {
+        if (lock.mutex() != &_mutex || !lock.owns_lock()) throw std::logic_error("DirectMemory pool: the caller does not hold the pool lock");
+    }
 
     bool Find(uint64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType) {
         if (!start || !end || !memoryType || offset >= kPoolBytes) return false;
@@ -101,10 +173,15 @@ struct PhysicalMemoryPool {
     }
 
     bool Retype(uint64_t start, size_t len, int memoryType) {
+        const auto lock = Lock();
+        return RetypeLocked(lock, start, len, memoryType);
+    }
+
+    bool RetypeLocked(const std::unique_lock<std::mutex>& lock, uint64_t start, size_t len, int memoryType) {
+        RequireLocked(lock);
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return false;
 
-        std::lock_guard<std::mutex> lock(_mutex);
         const bool splitLo = _splitAt(lo);
         try {
             _splitAt(hi);
@@ -118,15 +195,11 @@ struct PhysicalMemoryPool {
         return true;
     }
 
-    bool LargestFree(int64_t searchStart, int64_t searchEnd, size_t alignment, int64_t* startOut, size_t* sizeOut) {
-        if (!startOut || !sizeOut) return false;
-        if (searchStart < 0 || searchEnd <= searchStart) return false;
-        uint64_t align;
-        if (!NormalizeAlignment(alignment, align)) return false;
-
-        uint64_t cur;
-        if (!RoundUp(static_cast<uint64_t>(searchStart), kPage, cur)) return false;
-        const uint64_t limit = std::min<uint64_t>(static_cast<uint64_t>(searchEnd), kPoolBytes) & ~(kPage - 1);
+    int LargestFree(int64_t searchStart, int64_t searchEnd, size_t alignment, int64_t* startOut, size_t* sizeOut) {
+        if ((alignment & (alignment - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+        const uint64_t alignMask = std::max<uint64_t>(alignment, kPage) - 1;
+        uint64_t cur = searchStart > 0 ? std::min<uint64_t>(static_cast<uint64_t>(searchStart) & ~(kPage - 1), kPoolBytes) : 0;
+        const uint64_t limit = searchEnd > 0 ? std::min<uint64_t>((static_cast<uint64_t>(searchEnd) + kPage - 1) & ~(kPage - 1), kPoolBytes) : 0;
 
         std::lock_guard<std::mutex> lock(_mutex);
         uint64_t bestStart = 0;
@@ -140,19 +213,21 @@ struct PhysicalMemoryPool {
             uint64_t runEnd = cur;
             while (runEnd < limit && !_used[runEnd / kPage]) runEnd += kPage;
 
-            uint64_t alignedStart;
-            if (!RoundUp(cur, align, alignedStart)) break;
-            if (alignedStart < runEnd && runEnd - alignedStart > bestSize) {
-                bestStart = alignedStart;
-                bestSize = runEnd - alignedStart;
+            const int64_t low = std::max(static_cast<int64_t>(cur), searchStart);
+            const int64_t high = std::min(static_cast<int64_t>(runEnd), searchEnd);
+            const int64_t alignedStart = static_cast<int64_t>((static_cast<uint64_t>(low) + alignMask) & ~alignMask);
+            const uint64_t size = static_cast<uint64_t>(high) - static_cast<uint64_t>(alignedStart);
+            if (low < high && alignedStart < high && size > bestSize) {
+                bestStart = static_cast<uint64_t>(alignedStart);
+                bestSize = size;
             }
             cur = runEnd;
         }
 
-        if (bestSize == 0) return false;
+        if (bestSize == 0) return SCE_KERNEL_ERROR_ENOMEM;
         *startOut = static_cast<int64_t>(bestStart);
         *sizeOut = static_cast<size_t>(bestSize);
-        return true;
+        return 0;
     }
 
     size_t FreeRun(uint64_t offset, uint64_t limit) {
@@ -186,6 +261,10 @@ private:
         return false;
     }
 
+    size_t _nextFreePage(size_t first, size_t limit) const {
+        return static_cast<size_t>(std::find(_used + first, _used + limit, false) - _used);
+    }
+
     bool _allUsed(size_t first, size_t count) const {
         for (size_t i = 0; i < count; ++i) {
             if (!_used[first + i]) return false;
@@ -202,7 +281,7 @@ private:
         if (!ins.second) throw std::logic_error("DirectMemory pool: block map and page flags disagree");
 
         try {
-            CreateDirectMemoryBacking(static_cast<int64_t>(start), static_cast<size_t>(len), type);
+            CreateDirectMemoryBacking(static_cast<int64_t>(start), static_cast<size_t>(len));
         } catch (...) {
             _blocks.erase(ins.first);
             throw;
@@ -211,20 +290,33 @@ private:
         _mark(static_cast<size_t>(start / kPage), static_cast<size_t>(len / kPage), true);
     }
 
+    static bool _claimed(uint64_t lo, uint64_t hi) { return DirectMemoryReleaseClaimed(lo, hi, nullptr); }
+
     bool _release(uint64_t start, size_t len, bool requireAllocated) {
         uint64_t lo, hi;
         if (!PageSpan(start, len, lo, hi)) return false;
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _releaseLocked(lo, hi, requireAllocated);
+    }
+
+    bool _releaseLocked(uint64_t lo, uint64_t hi, bool requireAllocated) {
         const size_t first = static_cast<size_t>(lo / kPage);
         const size_t count = static_cast<size_t>((hi - lo) / kPage);
-
-        std::lock_guard<std::mutex> lock(_mutex);
         if (requireAllocated && !_allUsed(first, count)) return false;
 
         const bool splitLo = _splitAt(lo);
         bool splitHi = false;
         try {
             splitHi = _splitAt(hi);
-            ForgetDirectMemory(static_cast<int64_t>(lo), static_cast<size_t>(hi - lo));
+            for (size_t page = first; page < first + count;) {
+                if (!_used[page]) {
+                    ++page;
+                    continue;
+                }
+                const size_t runStart = page;
+                while (page < first + count && _used[page]) ++page;
+                ForgetDirectMemory(static_cast<int64_t>(runStart * kPage), static_cast<size_t>((page - runStart) * kPage));
+            }
         } catch (...) {
             if (splitHi) _unsplitAt(hi);
             if (splitLo) _unsplitAt(lo);
@@ -256,6 +348,8 @@ private:
     }
 
     std::mutex _mutex;
+    std::condition_variable _claimFinished;
+    size_t _releaseWaiters = 0;
     bool _used[kNumPages] = {};
     BlockMap _blocks;
 };
@@ -278,6 +372,38 @@ bool DirectMemoryCheckedFree(int64_t start, size_t len) {
     return PhysicalMemoryPool::Instance().CheckedFree(static_cast<uint64_t>(start), len);
 }
 
+DirectMemoryReleaseClaim DirectMemoryTryClaimRelease(int64_t start, size_t len, bool requireAllocated) {
+    return PhysicalMemoryPool::Instance().TryClaimRelease(static_cast<uint64_t>(start), len, requireAllocated);
+}
+
+DirectMemoryReleaseClaim DirectMemoryAwaitReleaseClaim(int64_t start, size_t len, bool requireAllocated) {
+    return PhysicalMemoryPool::Instance().AwaitReleaseClaim(static_cast<uint64_t>(start), len, requireAllocated);
+}
+
+size_t DirectMemoryReleaseWaitersForTest() {
+    return PhysicalMemoryPool::Instance().ReleaseWaiters();
+}
+
+bool DirectMemoryClaimRelease(int64_t start, size_t len, bool requireAllocated) {
+    for (;;) {
+        const auto claim = DirectMemoryTryClaimRelease(start, len, requireAllocated);
+        if (claim != DirectMemoryReleaseClaim::Busy) return claim == DirectMemoryReleaseClaim::Claimed;
+        if (DirectMemoryAwaitReleaseClaim(start, len, requireAllocated) == DirectMemoryReleaseClaim::Refused) return false;
+    }
+}
+
+void DirectMemoryFinishRelease(int64_t start, size_t len) {
+    PhysicalMemoryPool::Instance().FinishRelease(static_cast<uint64_t>(start), len);
+}
+
+void DirectMemoryAbandonRelease(int64_t start, size_t len) noexcept {
+    PhysicalMemoryPool::Instance().AbandonRelease(static_cast<uint64_t>(start), len);
+}
+
+void DirectMemoryWakeReleaseClaims() {
+    PhysicalMemoryPool::Instance().WakeReleaseClaims();
+}
+
 bool DirectMemoryFind(int64_t offset, bool findNext, int64_t* start, int64_t* end, int* memoryType) {
     return PhysicalMemoryPool::Instance().Find(static_cast<uint64_t>(offset), findNext, start, end, memoryType);
 }
@@ -286,7 +412,15 @@ void DirectMemoryRetype(int64_t start, size_t len, int memoryType) {
     (void)PhysicalMemoryPool::Instance().Retype(static_cast<uint64_t>(start), len, memoryType);
 }
 
-bool DirectMemoryLargestFree(int64_t searchStart, int64_t searchEnd, size_t alignment, int64_t* startOut, size_t* sizeOut) {
+std::unique_lock<std::mutex> DirectMemoryPoolLock() {
+    return PhysicalMemoryPool::Instance().Lock();
+}
+
+void DirectMemoryRetypeLocked(const std::unique_lock<std::mutex>& pool, int64_t start, size_t len, int memoryType) {
+    (void)PhysicalMemoryPool::Instance().RetypeLocked(pool, static_cast<uint64_t>(start), len, memoryType);
+}
+
+int DirectMemoryLargestFree(int64_t searchStart, int64_t searchEnd, size_t alignment, int64_t* startOut, size_t* sizeOut) {
     return PhysicalMemoryPool::Instance().LargestFree(searchStart, searchEnd, alignment, startOut, sizeOut);
 }
 

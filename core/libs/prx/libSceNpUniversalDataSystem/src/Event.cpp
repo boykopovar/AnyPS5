@@ -1,11 +1,12 @@
+#include "prx/libSceNpUniversalDataSystem/include/Api.hpp"
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
-#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -21,13 +22,6 @@ Uds::Owned<NpUniversalDataSystemEvent>& events() {
     return registry;
 }
 
-bool firstProgress(std::int32_t trophyId) {
-    static std::mutex mutex;
-    static std::set<std::int32_t> logged;
-    std::lock_guard lock(mutex);
-    return logged.insert(trophyId).second;
-}
-
 void ignore(const NpUniversalDataSystemEvent& event, int context, const std::string& reason) {
     std::fprintf(stderr, "[trophy] ignored %s posted to context %d: %s\n", Uds::Describe(event).c_str(), context, reason.c_str());
 }
@@ -38,19 +32,25 @@ void post(const NpUniversalDataSystemEvent& event, int context) {
     const auto trophy = Uds::RecognizeTrophyEvent(event);
     switch (trophy.kind) {
     case Uds::TrophyEventKind::None:
+    case Uds::TrophyEventKind::Progress:
         if (const auto owner = Uds::FindContext(context)) NpTrophy2ApplyEvent_nid_no_patch(owner->userId, owner->serviceLabel, Uds::StatEvent(event));
         return;
     case Uds::TrophyEventKind::Malformed:
         ignore(event, context, trophy.problem);
-        return;
-    case Uds::TrophyEventKind::Progress:
-        if (firstProgress(trophy.trophyId)) ignore(event, context, "trophy progress is not recorded");
         return;
     case Uds::TrophyEventKind::Unlock:
         if (const auto owner = Uds::FindContext(context)) NpTrophy2RecordUnlock_nid_no_patch(owner->userId, owner->serviceLabel, trophy.trophyId);
         else ignore(event, context, "the context does not exist");
         return;
     }
+}
+
+}
+
+namespace Uds {
+
+Owned<NpUniversalDataSystemEvent>& PublicEvents() {
+    return events();
 }
 
 }
@@ -63,25 +63,46 @@ int APS5_VABI sceNpUniversalDataSystemCreateEvent(
     NpUniversalDataSystemEvent** new_event,
     NpUniversalDataSystemEventPropertyObject** prop_ptr)
 {
-    if (event_name == nullptr || new_event == nullptr) {
-        APS5_INVALID_ARG_EX;
+    if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
+    std::string name;
+    if (event_name == nullptr || CopyGuestString_nid_no_patch(event_name, 0x1000, name) != 0 || name.empty()) {
+        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_EVENT_NAME;
     }
+    if (new_event == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     auto event = std::make_unique<NpUniversalDataSystemEvent>();
-    event->name = event_name;
+    event->name = std::move(name);
     if (prop != nullptr) event->properties = prop->Clone();
-    *new_event = events().Adopt(std::move(event));
+    auto* created = events().Adopt(std::move(event));
+    int savedErrno = errno;
+    bool copied = GuestCopyOut_nid_no_patch(new_event, &created, sizeof(created));
+    errno = savedErrno;
+    if (!copied) {
+        events().Release(created);
+        return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    }
     if (prop_ptr != nullptr) {
-        *prop_ptr = &(*new_event)->properties;
+        auto* properties = &created->properties;
+        savedErrno = errno;
+        copied = GuestCopyOut_nid_no_patch(prop_ptr, &properties, sizeof(properties));
+        errno = savedErrno;
+        if (!copied) {
+            events().Release(created);
+            return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+        }
     }
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
 int APS5_VABI sceNpUniversalDataSystemDestroyEvent(NpUniversalDataSystemEvent* event) {
+    if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     events().Release(event);
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
 int APS5_VABI sceNpUniversalDataSystemPostEvent(int context, int handle, const void* event, uint64_t options) {
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
     if (event == nullptr) {
         APS5_INVALID_ARG_EX;
     }
@@ -94,10 +115,15 @@ int APS5_VABI sceNpUniversalDataSystemPostEvent(int context, int handle, const v
 }
 
 int APS5_VABI sceNpUniversalDataSystemEventEstimateSize(const NpUniversalDataSystemEvent* event, size_t* size) {
-    if (event == nullptr || size == nullptr) {
-        APS5_INVALID_ARG_EX;
-    }
-    *size = NP_UNIVERSAL_DATA_SYSTEM_EMPTY_EVENT_SIZE;
+    if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
+    if (event == nullptr || !events().Contains(event)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_EVENT;
+    if (size == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    const size_t value = Uds::MessagePackSize(*event);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(size, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
 
@@ -107,15 +133,29 @@ int APS5_VABI sceNpUniversalDataSystemEventToString(
     size_t buf_size,
     size_t* string_size)
 {
-    if (event == nullptr) {
-        APS5_INVALID_ARG_EX;
+    if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
+    std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
+    if (event == nullptr || !events().Contains(event)) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NULL_EVENT;
+    if (buf == nullptr) {
+        if (string_size == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+        buf_size = 0;
     }
-    const size_t json_len = std::strlen(NP_UNIVERSAL_DATA_SYSTEM_EMPTY_JSON) + 1;
+    const std::string text = Uds::DebugString(*event);
+    if (buf_size != 0) {
+        const size_t copied = std::min(text.size(), buf_size - 1);
+        std::string truncated(text, 0, copied);
+        truncated.push_back('\0');
+        const int savedErrno = errno;
+        const bool written = GuestCopyOut_nid_no_patch(buf, truncated.data(), truncated.size());
+        errno = savedErrno;
+        if (!written) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    }
     if (string_size != nullptr) {
-        *string_size = json_len;
-    }
-    if (buf != nullptr && buf_size > 0) {
-        std::snprintf(buf, buf_size, "%s", NP_UNIVERSAL_DATA_SYSTEM_EMPTY_JSON);
+        const size_t value = text.size();
+        const int savedErrno = errno;
+        const bool written = GuestCopyOut_nid_no_patch(string_size, &value, sizeof(value));
+        errno = savedErrno;
+        if (!written) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     }
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }

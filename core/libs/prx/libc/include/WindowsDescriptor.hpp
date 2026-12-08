@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_WINDOWSDESCRIPTOR_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_WINDOWSDESCRIPTOR_HPP
 
+#include "GuestFileNumber.hpp"
 #include <cstdint>
 #include <io.h>
 #include <stdexcept>
@@ -15,10 +16,14 @@ static inline HANDLE WindowsDescriptorHandle_nid_no_patch(int descriptor) {
     const auto previous = _set_thread_local_invalid_parameter_handler(ignore);
     const auto handle = ::_get_osfhandle(descriptor);
     _set_thread_local_invalid_parameter_handler(previous);
+    if (handle < 0)
+        return INVALID_HANDLE_VALUE;
     return reinterpret_cast<HANDLE>(handle);
 }
 
 static inline ACCESS_MASK WindowsHandleAccess_nid_no_patch(HANDLE handle, int descriptor, const char* function) {
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE || handle == reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(-2)))
+        throw std::runtime_error(std::string(function) + ": cannot read the access of descriptor " + std::to_string(descriptor) + ", status=-1");
     using QueryObject = NTSTATUS(NTAPI*)(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
     static const auto query = reinterpret_cast<QueryObject>(reinterpret_cast<void*>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryObject")));
     PUBLIC_OBJECT_BASIC_INFORMATION information{};
@@ -26,6 +31,14 @@ static inline ACCESS_MASK WindowsHandleAccess_nid_no_patch(HANDLE handle, int de
     if (status < 0)
         throw std::runtime_error(std::string(function) + ": cannot read the access of descriptor " + std::to_string(descriptor) + ", status=" + std::to_string(status));
     return information.GrantedAccess;
+}
+
+static inline std::uint32_t WindowsFileNumber_nid_no_patch(std::uint64_t fileId) {
+    return GuestFileNumber_nid_no_patch(fileId);
+}
+
+static inline std::uint32_t WindowsFileNumber_nid_no_patch(const BY_HANDLE_FILE_INFORMATION& identity) {
+    return WindowsFileNumber_nid_no_patch((static_cast<std::uint64_t>(identity.nFileIndexHigh) << 32) | identity.nFileIndexLow);
 }
 
 static inline bool WindowsHandleOnlyAppends_nid_no_patch(ACCESS_MASK access) {

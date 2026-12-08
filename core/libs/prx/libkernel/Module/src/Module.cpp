@@ -1,11 +1,16 @@
+#include "prx/libkernel/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -20,7 +25,7 @@
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
-#else
+#elif !defined(__EMSCRIPTEN__)
 #include <string_view>
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #endif
@@ -44,7 +49,7 @@ void WriteUnwindInfo(const UnwindImage& image, const std::uint8_t* base, ModuleI
   if (image.hasTables) {
     info->eh_frame_hdr_addr = image.tables.header;
     info->eh_frame_addr = image.tables.frames;
-    info->eh_frame_size = image.tables.framesSize;
+    info->eh_frame_size = image.tables.framesSize + sizeof(std::uint32_t);
     info->seg0_addr = reinterpret_cast<std::uint64_t>(base);
     info->seg0_size = image.size;
   }
@@ -108,8 +113,7 @@ extern "C" void ForgetUnloadedUnwindImages_nid_no_patch() {
   std::lock_guard lock(unwindImagesMutex);
   for (const auto base : unloaded) UnwindImages().erase(base);
 }
-#elif !defined(__APPLE__)
-extern "C" int APS5_VABI sceKernelGetModuleInfoFromAddr(std::uint64_t address, int flags, ModuleInfoEx* info);
+#elif !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
 
 namespace {
 struct ImageSearch {
@@ -140,7 +144,7 @@ bool IsRelinkedImage(std::uint64_t address) {
 void FillGuestUnwindInfo(std::uint64_t address, ModuleInfoForUnwind* info) {
   ModuleInfoEx module{};
   module.st_size = sizeof(ModuleInfoEx);
-  if (sceKernelGetModuleInfoFromAddr(address, 2, &module) != 0)
+  if (sceKernelGetModuleInfoFromAddr(address, 1, &module) != 0)
     throw std::runtime_error("sceKernelGetModuleInfoForUnwind: failed to query guest module information");
   info->eh_frame_hdr_addr = module.eh_frame_hdr_addr;
   info->eh_frame_addr = module.eh_frame_addr;
@@ -149,32 +153,26 @@ void FillGuestUnwindInfo(std::uint64_t address, ModuleInfoForUnwind* info) {
 }
 #endif
 
-extern "C" {
-void* APS5_VABI dlopen_nid_postfix(const char* path, int flags);
-void* APS5_VABI dlsym_nid_postfix(void* handle, const char* name);
-int APS5_VABI dlclose_nid_postfix(void* handle);
-}
-
 namespace {
 constexpr int kRtldNow = 2;
+
+std::optional<std::string> SystemLibraryPath(std::string_view path) {
+    const std::string sandbox = std::string("/") + sceKernelGetFsSandboxRandomWord() + "/common/lib/";
+    for (const std::string_view prefix : {std::string_view("/system/common/lib/"), std::string_view(sandbox)}) {
+        if (!path.starts_with(prefix)) continue;
+        const auto name = path.substr(prefix.size());
+        if (name.size() <= 5 || !name.ends_with(".sprx") || name.find('/') != std::string_view::npos) return std::nullopt;
+        return "libs/" + std::string(name.substr(0, name.size() - 5)) + ".prx";
+    }
+    return std::nullopt;
+}
 }
 
-extern "C" {
+#if !defined(__EMSCRIPTEN__)
+namespace {
 
-int APS5_VABI sceKernelDlsym(KernelModule handle, const char* symbol, void** addr) {
- if (!symbol || !addr) return SCE_KERNEL_ERROR_EFAULT;
- void* module = handle == 0 ? dlopen_nid_postfix(nullptr, kRtldNow) : reinterpret_cast<void*>(static_cast<intptr_t>(handle));
- void* found = dlsym_nid_postfix(module, symbol);
- if (handle == 0 && module) dlclose_nid_postfix(module);
- if (!found) return SCE_KERNEL_ERROR_ESRCH;
- *addr = found;
- return 0;
-}
-
-int APS5_VABI sceKernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleInfoForUnwind* info) {
-  (void)flags;
-  if (!info) return SCE_KERNEL_ERROR_EFAULT;
-#ifdef _WIN32
+int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
+#if defined(_WIN32)
   if (FillKnownUnwindImage(addr, info)) return 0;
   MEMORY_BASIC_INFORMATION mbi{};
   if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) return SCE_KERNEL_ERROR_ESRCH;
@@ -220,6 +218,19 @@ int APS5_VABI sceKernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleIn
     info->eh_frame_hdr_addr = frames != nullptr ? image->dlpi_addr + frames->p_vaddr : 0;
     info->eh_frame_addr = 0;
     info->eh_frame_size = 0;
+    if (frames != nullptr) {
+      const auto loaded = [image](std::uintptr_t begin, std::uint64_t size) {
+        for (std::uint16_t index = 0; index < image->dlpi_phnum; ++index) {
+          const auto& header = image->dlpi_phdr[index];
+          const std::uintptr_t start = image->dlpi_addr + header.p_vaddr;
+          if (header.p_type == PT_LOAD && begin >= start && begin - start <= header.p_memsz && size <= header.p_memsz - (begin - start)) return true;
+        }
+        return false;
+      };
+      const auto tables = EhFrame::ReadTables(loaded, info->eh_frame_hdr_addr, "sceKernelGetModuleInfoForUnwind");
+      info->eh_frame_addr = tables.frames;
+      info->eh_frame_size = tables.framesSize + sizeof(std::uint32_t);
+    }
     info->seg0_addr = image->dlpi_addr + first->p_vaddr;
     info->seg0_size = first->p_memsz;
     search.found = true;
@@ -255,10 +266,78 @@ int APS5_VABI sceKernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleIn
 #endif
 }
 
+struct ErrnoGuard {
+  int saved = errno;
+  ~ErrnoGuard() { errno = saved; }
+};
+
+bool CopyUnwindSize(const ModuleInfoForUnwind* info, std::uint64_t& size) {
+  return GuestCopyIn_nid_no_patch(&size, &info->st_size, sizeof(size));
+}
+
+bool StoreUnwindInfo(ModuleInfoForUnwind* info, const ModuleInfoForUnwind& value) {
+  const GuestArena::HostWrite guard(info, sizeof(value));
+  if (!guard.Open() || !GuestWritable_nid_no_patch(info, sizeof(value))) return false;
+  return GuestCopyOut_nid_no_patch(info, &value, sizeof(value));
+}
+
+}
+#endif
+
+extern "C" {
+
+int APS5_VABI sceKernelDlsym(KernelModule handle, const char* symbol, void** addr) {
+ if (!symbol || !addr) return SCE_KERNEL_ERROR_EFAULT;
+ void* module = handle == 0 ? dlopen_nid_postfix(nullptr, kRtldNow) : reinterpret_cast<void*>(static_cast<intptr_t>(handle));
+ void* found = dlsym_nid_postfix(module, symbol);
+ if (handle == 0 && module) dlclose_nid_postfix(module);
+ if (!found) return SCE_KERNEL_ERROR_ESRCH;
+ if (!GuestCopyOut_nid_no_patch(addr, &found, sizeof(found))) return SCE_KERNEL_ERROR_EFAULT;
+ return 0;
+}
+
+int APS5_VABI sceKernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleInfoForUnwind* info) {
+#if defined(__EMSCRIPTEN__)
+  static_cast<void>(addr);
+  static_cast<void>(flags);
+  if (!info) return SCE_KERNEL_ERROR_EFAULT;
+  NotImplemented_nid_no_patch(__func__);
+#else
+  const ErrnoGuard restoreErrno;
+  if (flags != 1 && flags != 2) {
+    if (!info) throw std::invalid_argument("sceKernelGetModuleInfoForUnwind: a null output with flags other than 1 or 2, which the console clears without checking");
+    constexpr ModuleInfoForUnwind empty{};
+    if (!StoreUnwindInfo(info, empty)) return SCE_KERNEL_ERROR_EFAULT;
+    return SCE_KERNEL_ERROR_EINVAL;
+  }
+  if (!info) return SCE_KERNEL_ERROR_EFAULT;
+  std::uint64_t size = 0;
+  if (!CopyUnwindSize(info, size)) return SCE_KERNEL_ERROR_EFAULT;
+  if (size < sizeof(ModuleInfoForUnwind)) return SCE_KERNEL_ERROR_EINVAL;
+  if (flags == 2) NotImplemented_nid_no_patch("sceKernelGetModuleInfoForUnwind: flags 2, a search by the module's second address range");
+  ModuleInfoForUnwind local{};
+  if (FindModuleInfoForUnwind(addr, &local) != 0) {
+    constexpr ModuleInfoForUnwind empty{};
+    if (!StoreUnwindInfo(info, empty)) return SCE_KERNEL_ERROR_EFAULT;
+    return SCE_KERNEL_ERROR_ESRCH;
+  }
+  local.st_size = size;
+  if (!StoreUnwindInfo(info, local)) return SCE_KERNEL_ERROR_EFAULT;
+  return 0;
+#endif
+}
+
 namespace {
 
 thread_local PendingModuleArgs pendingModuleArgs;
 thread_local int pendingModuleInitResult = 0;
+
+bool StoreModuleResult(int* result, int value) {
+    const int savedErrno = errno;
+    const bool stored = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
+    errno = savedErrno;
+    return stored;
+}
 
 }
 
@@ -275,17 +354,19 @@ void __aps5_set_module_init_result_nid_no_patch(int result) {
 }
 
 KernelModule APS5_VABI sceKernelLoadStartModule(const char* module_file_name, size_t args, const void* argp, uint32_t flags, const KernelLoadModuleOpt* opt, int* res) {
- (void)flags;
- (void)opt;
- if (res) *res = 0;
+ if (flags != 0 || opt != nullptr) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EINVAL);
+ if (res && !StoreModuleResult(res, 0)) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
  if (!module_file_name) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
+ std::string guestPath;
+ if (CopyGuestPath_nid_no_patch(module_file_name, guestPath)) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
  pendingModuleArgs = {args, argp};
  pendingModuleInitResult = 0;
- void* handle = dlopen_nid_postfix(module_file_name, kRtldNow);
+ const auto systemLibrary = SystemLibraryPath(guestPath);
+ void* handle = dlopen_nid_postfix(systemLibrary ? systemLibrary->c_str() : guestPath.c_str(), kRtldNow);
  const int started = pendingModuleInitResult;
  pendingModuleArgs = {};
  pendingModuleInitResult = 0;
- if (res) *res = started;
+ if (res) StoreModuleResult(res, started);
  if (!handle) return static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
  return static_cast<KernelModule>(reinterpret_cast<intptr_t>(handle));
 }
@@ -293,24 +374,39 @@ KernelModule APS5_VABI sceKernelLoadStartModule(const char* module_file_name, si
 int APS5_VABI sceKernelStopUnloadModule(KernelModule handle, size_t args, const void* argp, uint32_t flags, const KernelUnloadModuleOpt* opt, int* res) {
  (void)args;
  (void)argp;
- (void)flags;
- (void)opt;
- if (res) *res = 0;
- return dlclose_nid_postfix(reinterpret_cast<void*>(static_cast<intptr_t>(handle))) == 0 ? 0 : SCE_KERNEL_ERROR_ESRCH;
+ if (flags != 0 || opt != nullptr || handle == 0) return SCE_KERNEL_ERROR_EINVAL;
+ if (res) {
+  const int savedErrno = errno;
+  const GuestArena::HostWrite write(res, sizeof(*res));
+  const bool writable = write.Open() && GuestWritable_nid_no_patch(res, sizeof(*res));
+  errno = savedErrno;
+  if (!writable) return SCE_KERNEL_ERROR_EFAULT;
+ }
+ if (dlclose_nid_postfix(reinterpret_cast<void*>(static_cast<intptr_t>(handle))) != 0) return SCE_KERNEL_ERROR_ESRCH;
+ if (res) StoreModuleResult(res, 0);
+ return 0;
 }
 
 }
 
 extern "C" {
 
-int APS5_VABI __elf_phdr_match_addr_nid_postfix(dl_phdr_info* phdrInfo, void* addr) {
-    if (phdrInfo == nullptr) throw std::invalid_argument("__elf_phdr_match_addr: phdr_info is null");
+int APS5_VABI __elf_phdr_match_addr_nid_postfix(const ModuleInfoEx* module, void* addr) {
+    if (module == nullptr) throw std::invalid_argument("__elf_phdr_match_addr: module info is null");
+    static_assert(offsetof(ModuleInfoEx, segment_count) == offsetof(ModuleInfoEx, segments) + sizeof(ModuleInfoEx::segments));
+    struct {
+        ModuleSegmentInfo segments[std::size(ModuleInfoEx{}.segments)];
+        std::uint32_t segment_count;
+    } table{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&table, &module->segments, sizeof(table.segments) + sizeof(table.segment_count));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("__elf_phdr_match_addr: module info is unreadable");
     const auto address = reinterpret_cast<std::uintptr_t>(addr);
-    for (std::uint16_t i = 0; i < phdrInfo->dlpi_phnum; ++i) {
-        const Elf64_Phdr& header = phdrInfo->dlpi_phdr[i];
-        if (header.p_type != PT_LOAD || (header.p_flags & PF_X) == 0) continue;
-        const std::uintptr_t begin = phdrInfo->dlpi_addr + header.p_vaddr;
-        if (begin <= address && address + sizeof(addr) < begin + header.p_memsz) return 1;
+    for (std::uint32_t i = 0; i < table.segment_count && i < std::size(table.segments); ++i) {
+        const auto& segment = table.segments[i];
+        if ((segment.prot & 4) == 0 || segment.size < sizeof(addr)) continue;
+        if (segment.address <= address && address - segment.address <= segment.size - sizeof(addr)) return 1;
     }
     return 0;
 }

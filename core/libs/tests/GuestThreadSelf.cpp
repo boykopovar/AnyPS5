@@ -1,3 +1,9 @@
+#include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
+#include "prx/libkernel/Pthread/include/Mutex.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <cstdint>
 #include <cstdlib>
@@ -9,38 +15,6 @@
 #include <windows.h>
 #endif
 
-extern "C" {
-int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name);
-int APS5_VABI scePthreadJoin(Pthread thread, void** retval);
-int APS5_VABI scePthreadDetach(Pthread thread);
-int APS5_VABI pthread_join_nid_postfix(Pthread thread, void** value);
-int APS5_VABI pthread_detach_nid_postfix(Pthread thread);
-void APS5_VABI scePthreadExit(void* retval);
-Pthread APS5_VABI scePthreadSelf();
-int APS5_VABI scePthreadGetthreadid(void);
-int APS5_VABI pthread_getthreadid_np_nid_postfix(void);
-void APS5_VABI scePthreadTestcancel();
-void APS5_VABI pthread_testcancel_nid_postfix(void);
-int APS5_VABI scePthreadSetcancelstate(int state, int* old_state);
-int APS5_VABI scePthreadSetcanceltype(int type, int* old_type);
-void APS5_VABI pthread_set_name_np_nid_postfix(Pthread thread, const char* name);
-int APS5_VABI scePthreadGetname(Pthread thread, char* name);
-int APS5_VABI scePthreadMutexattrInit(PthreadMutexattr* attr);
-int APS5_VABI scePthreadMutexattrDestroy(PthreadMutexattr* attr);
-int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type);
-int APS5_VABI scePthreadMutexInit(PthreadMutex* mutex, const PthreadMutexattr* attr, const char* name);
-int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex);
-int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex);
-int APS5_VABI scePthreadMutexUnlock(PthreadMutex* mutex);
-int APS5_VABI scePthreadAttrInit(PthreadAttr* attr);
-int APS5_VABI scePthreadAttrDestroy(PthreadAttr* attr);
-int APS5_VABI scePthreadAttrGet(Pthread thread, PthreadAttr* attr);
-int APS5_VABI scePthreadAttrGetstackaddr(const PthreadAttr* attr, void** stack_addr);
-int APS5_VABI scePthreadAttrGetstacksize(const PthreadAttr* attr, size_t* stack_size);
-int APS5_VABI mprotect_nid_postfix(void* address, std::size_t length, int protection) noexcept;
-int APS5_VABI sceKernelIsStack(void* addr, void** start, void** end);
-}
-
 static bool StackContains(Pthread thread, const void* address) {
     PthreadAttr attr = nullptr;
     if (scePthreadAttrInit(&attr) != 0 || scePthreadAttrGet(thread, &attr) != 0) return false;
@@ -48,23 +22,27 @@ static bool StackContains(Pthread thread, const void* address) {
     size_t size = 0;
     const bool queried = scePthreadAttrGetstackaddr(&attr, &stack) == 0 && scePthreadAttrGetstacksize(&attr, &size) == 0;
     scePthreadAttrDestroy(&attr);
+
     const auto begin = reinterpret_cast<std::uintptr_t>(stack);
     const auto value = reinterpret_cast<std::uintptr_t>(address);
     return queried && stack != nullptr && size != 0 && value >= begin && value - begin < size;
 }
 
 static constexpr int SCE_OK = 0;
-static constexpr int SCE_KERNEL_ERROR_EINVAL = 0x80020016;
-static constexpr int SCE_KERNEL_ERROR_EPERM = 0x80020001;
-static constexpr int SCE_KERNEL_ERROR_EDEADLK = 0x8002000b;
 static constexpr int GUEST_EDEADLK = 11;
 static constexpr int GUEST_EINVAL = 22;
 static constexpr int MUTEX_TYPE_RECURSIVE = 2;
-static constexpr int PTHREAD_CANCEL_ENABLE = 0;
-static constexpr int PTHREAD_CANCEL_ASYNCHRONOUS = 2;
+static constexpr int GuestPthread_Cancel_Enable = 0;
+static constexpr int GuestPthread_Cancel_Asynchronous = 2;
 static constexpr std::intptr_t WorkerRetval = 0x1234;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+static void RequireGuestObject(Pthread thread) {
+    Require(GuestArena::GuestAddressOffset != 0 || reinterpret_cast<std::uintptr_t>(thread) < (std::uintptr_t{1} << 40));
+    GuestAllocations::Mutation mutation;
+    Require(mutation.Covers(thread, sizeof(std::int64_t)));
+}
 
 #ifdef _WIN32
 static constexpr std::uintptr_t GuestPage = 0x4000;
@@ -78,6 +56,7 @@ static void ReportedStack(Pthread thread, std::uintptr_t* begin, std::uintptr_t*
     size_t size = 0;
     Require(scePthreadAttrGetstackaddr(&attr, &stack) == SCE_OK && scePthreadAttrGetstacksize(&attr, &size) == SCE_OK);
     scePthreadAttrDestroy(&attr);
+
     *begin = reinterpret_cast<std::uintptr_t>(stack);
     *end = *begin + size;
 }
@@ -110,6 +89,7 @@ static DWORD WINAPI DefaultSizeHostThread(void*) {
     Require(sceKernelIsStack(&local, &start, &end) == SCE_OK);
     RequireGuardable(reinterpret_cast<std::uintptr_t>(start), reinterpret_cast<std::uintptr_t>(end));
     RequireGuardableStack(scePthreadSelf());
+    RequireGuestObject(scePthreadSelf());
     return 0;
 }
 
@@ -165,12 +145,14 @@ static void* APS5_VABI Worker(void* arg) {
     context.posixJoinSelf = pthread_join_nid_postfix(context.selfFromWorker, nullptr);
     int oldState = -1;
     int oldType = -1;
-    context.testcancelReturned = scePthreadSetcancelstate(PTHREAD_CANCEL_ENABLE, &oldState) == SCE_OK &&
-        scePthreadSetcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, &oldType) == SCE_OK;
+    context.testcancelReturned = scePthreadSetcancelstate(GuestPthread_Cancel_Enable, &oldState) == SCE_OK &&
+        scePthreadSetcanceltype(GuestPthread_Cancel_Asynchronous, &oldType) == SCE_OK;
     scePthreadTestcancel();
     pthread_testcancel_nid_postfix();
-    context.testcancelReturned = context.testcancelReturned && oldState == PTHREAD_CANCEL_ENABLE;
+
+    context.testcancelReturned = context.testcancelReturned && oldState == GuestPthread_Cancel_Enable;
     scePthreadExit(reinterpret_cast<void*>(WorkerRetval));
+
     return nullptr;
 }
 
@@ -178,6 +160,7 @@ int main() {
     const Pthread mainSelf = scePthreadSelf();
     Require(mainSelf != nullptr);
     Require(scePthreadSelf() == mainSelf);
+    RequireGuestObject(mainSelf);
     const std::int64_t mainTid = ThreadIdField(mainSelf);
     Require(mainTid != 0);
     Require(scePthreadGetthreadid() == static_cast<int>(mainTid));
@@ -217,6 +200,7 @@ int main() {
     Require(reinterpret_cast<std::intptr_t>(result) == WorkerRetval);
     Require(context.selfFromWorker != nullptr);
     Require(context.selfFromWorker == context.thread);
+    RequireGuestObject(context.thread);
     Require(context.selfFromWorker != mainSelf);
     Require(context.workerTid != 0 && context.workerTid != mainTid);
     Require(context.workerThreadId == static_cast<int>(context.workerTid));
@@ -229,14 +213,15 @@ int main() {
 
     scePthreadTestcancel();
     pthread_testcancel_nid_postfix();
-
     Require(scePthreadMutexUnlock(&mutex) == SCE_OK);
     Require(scePthreadMutexDestroy(&mutex) == SCE_OK);
 
     char name[32] = {'x'};
     pthread_set_name_np_nid_postfix(mainSelf, "q2-main");
+
     Require(scePthreadGetname(mainSelf, name) == SCE_OK && std::strcmp(name, "q2-main") == 0);
     pthread_set_name_np_nid_postfix(mainSelf, nullptr);
+
     Require(scePthreadGetname(mainSelf, name) == SCE_OK && name[0] == '\0');
     pthread_set_name_np_nid_postfix(nullptr, "ignored");
 

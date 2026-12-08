@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <atomic>
@@ -17,16 +18,24 @@
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
+#ifndef __EMSCRIPTEN__
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
-#include "prx/libSceVideoOut/include/BufferReuseTracker.hpp"
+#include "prx/libSceVideoOut/include/HostDisplayMode.hpp"
 #include "prx/libSceVideoOut/include/HostHdrProbe.hpp"
+#endif
+#include "prx/libSceVideoOut/include/BufferReuseTracker.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 
+#ifndef __EMSCRIPTEN__
 #include "SDL.h"
+#endif
 #include "SceTypes.hpp"
 
 static constexpr int VIDEO_OUT_ERROR_INVALID_VALUE = -2144796671;
+static constexpr int VIDEO_OUT_ERROR_INVALID_PITCH = static_cast<int>(0x80290004u);
+static constexpr int VIDEO_OUT_ERROR_INVALID_TILING_MODE = static_cast<int>(0x80290007u);
+static constexpr int VIDEO_OUT_ERROR_INVALID_ASPECT_RATIO = static_cast<int>(0x80290008u);
 static constexpr int VIDEO_OUT_ERROR_INVALID_ADDRESS = -2144796670;
 static constexpr int VIDEO_OUT_ERROR_INVALID_HANDLE = -2144796661;
 static constexpr int VIDEO_OUT_ERROR_INVALID_EVENT_QUEUE = -2144796660;
@@ -40,10 +49,12 @@ static constexpr int VIDEO_OUT_ERROR_UNSUPPORTED_OUTPUT_MODE = -2144796650;
 static constexpr int VIDEO_OUT_ERROR_UNAVAILABLE_OUTPUT_MODE = -2144796647;
 static constexpr int VIDEO_OUT_ERROR_INVALID_EVENT = -2144796659;
 static constexpr int VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE = -2144796642;
+static constexpr int VIDEO_OUT_ERROR_NOT_MAIN_BUS = static_cast<int>(0x8029001bu);
 
 static constexpr int VIDEO_OUT_BUS_TYPE_MAIN = 0;
 static constexpr int VIDEO_OUT_BUS_TYPE_OVERLAY = 1;
 static constexpr int VIDEO_OUT_BUS_TYPE_SUB = 2;
+static constexpr int VIDEO_OUT_BUS_TYPE_HMD2_MAIN = 0x20;
 
 static constexpr uint32_t VIDEO_OUT_DEFAULT_WIDTH = 1920;
 static constexpr uint32_t VIDEO_OUT_DEFAULT_HEIGHT = 1080;
@@ -71,6 +82,7 @@ static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED = 0;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED = 1;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE = 0;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY = 8;
+static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_VR = 7;
 static constexpr std::uint32_t VIDEO_OUT_DCC_CONTROL_BLOCK_LAYOUT = 0x10026c;
 
 static constexpr int VIDEO_OUT_EVENT_FLIP = 0;
@@ -90,10 +102,12 @@ static constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_119_88HZ = 0x000000000000000FULL
 
 static constexpr std::uint32_t VIDEO_OUT_DYNAMIC_RANGE_SDR = 1;
 static constexpr std::uint32_t VIDEO_OUT_DYNAMIC_RANGE_HDR = 2;
-static constexpr std::uint64_t VIDEO_OUT_OUTPUT_STATUS_FLAG_HDR = 1;
 
 static constexpr uint64_t VIDEO_OUT_REFRESH_RATE_59_94HZ = 3;
 static constexpr uint64_t VIDEO_OUT_REFRESH_RATE_119_88HZ = 13;
+
+static constexpr std::uint32_t VIDEO_OUT_RESOLUTION_1080P = 1;
+static constexpr std::uint32_t VIDEO_OUT_RESOLUTION_2160P = 2;
 
 struct VideoOutBuffer {
     int groupIndex = -1;
@@ -108,6 +122,7 @@ struct BufferAttributeGroup {
     int category = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
     bool occupied = false;
     bool ps4 = false;
+    uint32_t ps4Pitch = 0;
 };
 
 AgcDriver::DisplayBuffer DescribeVideoOutBuffer(const VideoOutBuffer& buffer, const BufferAttributeGroup& group);
@@ -134,6 +149,8 @@ struct VideoOutConfig {
     bool opened = false;
     bool closing = false;
     bool ps4 = false;
+    bool buffersEverRegistered = false;
+    bool shownBufferUnregistered = false;
     std::exception_ptr failure;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     int flipRate = 0;
@@ -223,8 +240,10 @@ public:
     std::shared_ptr<VideoOutConfig> GetConfig(int handle);
     bool IsOpen(int handle);
     bool HasConfig(int handle);
+    int GetBusType(int handle);
     bool SupportsHighFrameRate();
     int GetDisplayRefreshRate();
+    std::uint32_t GetDisplayResolution();
 
     // 0, or VIDEO_OUT_ERROR_FLIP_QUEUE_FULL when the title has VIDEO_OUT_FLIP_QUEUE_CAPACITY flips pending.
     int SubmitFlip(int handle, int index, int flipMode, int64_t flipArg);
@@ -237,6 +256,7 @@ private:
     void vblankEnd(std::uint64_t tick);
     void updateDisplayRefreshRate();
     void processFlip(FlipRequest& req);
+    std::optional<AgcDriver::DisplayBuffer> overlayPlane();
     void triggerEvents(VideoOutConfig& cfg, int eventKind, void* triggerData);
     void pollHostHdr();
 
@@ -247,10 +267,14 @@ private:
     std::array<std::shared_ptr<AgcDriver::IVideoOutput>, VIDEO_OUT_NUM_MAX> outputs;
     std::shared_ptr<FlipQueue> flipQueue = std::make_shared<FlipQueue>();
 
+#ifndef __EMSCRIPTEN__
     DisplayWindow window;
     HostHdrProbe hdrProbe;
+#endif
     std::uint64_t hdrGeneration = 0;
     std::atomic<int> displayRefreshRate{0};
+    std::atomic<std::uint32_t> displayResolution{VIDEO_OUT_RESOLUTION_1080P};
+    std::optional<HostDisplayMode> knownDisplayMode;
 
     std::jthread presentThread;
     std::jthread vblankThread;

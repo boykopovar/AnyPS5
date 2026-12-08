@@ -10,6 +10,7 @@ from test_guest_intel_trampolines import main_fixture, pe_sections
 from test_guest_module_directories import module_with_symbol, needed_libraries
 from test_guest_needed_modules import executable_with_needed, module_with_needed
 from test_macos_output import MachO
+from test_windows_import_modules import executable, provider
 
 
 def pe_export_names(data):
@@ -150,6 +151,11 @@ def main():
                 assert artifact.read_bytes().startswith(b"MZ" if windows else b"\x7fELF")
                 assert module.read_bytes() == original
                 assert not (case / "sce_module").exists()
+                if relative == "." and not windows:
+                    converted = output.read_bytes()
+                    result, output = convert(case, windows, ["--module-dir", relative], standard=False)
+                    assert result.returncode == 0, (result.stdout, result.stderr)
+                    assert output.read_bytes() == converted and module.read_bytes() == original
                 for invalid in ("missing", "../outside"):
                     failed, _ = convert(case, windows, ["--module-dir", invalid], standard=False)
                     assert failed.returncode == 2, (invalid, failed.stdout, failed.stderr)
@@ -192,9 +198,27 @@ def main():
             assert result.returncode == 0, (result.stdout, result.stderr)
             needed = case / "app0" / "Media" / "Modules" / "needed.prx.guest.prx"
             if windows:
-                assert "__aps5_guest_initialize" not in pe_export_names(needed.read_bytes())
+                assert "__aps5_guest_initialize" in pe_export_names(needed.read_bytes())
+                if os.name == "nt":
+                    run = subprocess.run([str(output)], capture_output=True, text=True, timeout=30)
+                    assert run.returncode == 42, (run.returncode, run.stdout, run.stderr)
             else:
                 assert "$ORIGIN/app0/Media/Modules/needed.prx.guest.prx" in needed_libraries(output.read_bytes()), needed_libraries(output.read_bytes())
+
+            for directory, deferred in (("Media/Modules", True), ("sce_module", False)):
+                case = work / f"{windows}-imported-{deferred}"
+                (case / directory).mkdir(parents=True)
+                (case / directory / "needed.prx").write_bytes(provider(42))
+                result, output = convert(case, windows, ["--module-dir", directory] if deferred else [], executable("needed.prx"))
+                assert result.returncode == 0, (result.stdout, result.stderr)
+                line = f"Deferred module app0/{directory}/needed.prx.guest.prx: the executable imports from it, but it starts only when the title loads it\n"
+                if windows:
+                    assert (line.encode() in output.read_bytes()) == deferred, directory
+                    if os.name == "nt":
+                        run = subprocess.run([str(output)], capture_output=True, text=True, timeout=30)
+                        assert run.returncode == 42 and (line in run.stdout) == deferred, (directory, run.returncode, run.stdout, run.stderr)
+                else:
+                    assert f"$ORIGIN/app0/{directory}/needed.prx.guest.prx" in needed_libraries(output.read_bytes()), needed_libraries(output.read_bytes())
 
             case = work / f"{windows}-root"
             case.mkdir()
@@ -214,6 +238,15 @@ def main():
                 run = subprocess.run([str(output)], capture_output=True, text=True, timeout=30)
                 assert run.returncode == 42, (run.returncode, run.stdout, run.stderr)
 
+            case = work / f"{windows}-root-input-link"
+            case.mkdir()
+            (case / "root.prx").write_bytes(module_with_symbol(True))
+            (case / "input.elf").write_bytes(main_fixture())
+            os.link(case / "input.elf", case / "input-link.exe")
+            result, output = convert(case, windows, ["--module-dir", "."])
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert list((case / "app0").rglob("*.guest.prx")) == [case / "app0" / "root.prx.guest.prx"], list(case.rglob("*.guest.prx"))
+
             case = work / f"{windows}-root-needed"
             case.mkdir()
             (case / "needed.prx").write_bytes(module_with_symbol(True))
@@ -221,7 +254,7 @@ def main():
             assert result.returncode == 0, (result.stdout, result.stderr)
             needed = case / "app0" / "needed.prx.guest.prx"
             if windows:
-                assert "__aps5_guest_initialize" not in pe_export_names(needed.read_bytes())
+                assert "__aps5_guest_initialize" in pe_export_names(needed.read_bytes())
             else:
                 assert "$ORIGIN/app0/needed.prx.guest.prx" in needed_libraries(output.read_bytes()), needed_libraries(output.read_bytes())
 
@@ -239,7 +272,8 @@ def main():
             for rejected, message in ((str(plugins), "inside the guest module parent directory"),
                                       ("../outside", "inside the guest module parent directory"),
                                       ("Media/Missing", "not a directory"),
-                                      ("sce_module", "Duplicate guest module directory")):
+                                      ("sce_module", "Duplicate guest module directory"),
+                                      ("sce_module", "sce_module, sce_modules and prx are relinked without --module-dir")):
                 result, output = convert(case, windows, ["--module-dir", rejected])
                 assert result.returncode == 2 and message in result.stderr, (rejected, result.stderr)
 
@@ -250,6 +284,7 @@ def main():
             for names in aliases:
                 result, output = convert(case, windows, [option for name in names for option in ("--module-dir", name)])
                 assert result.returncode == 2 and "Duplicate guest module directory" in result.stderr, (names, result.stderr)
+                assert ("relinked without --module-dir" in result.stderr) == (names != ["Media/Plugins", "media/plugins"]), (names, result.stderr)
             if not (case / "MEDIA").exists():
                 (case / "SCE_MODULE").mkdir()
                 result, output = convert(case, windows, ["--module-dir", "SCE_MODULE"])
@@ -298,6 +333,22 @@ def main():
                 assert result.returncode == 2 and "inside the guest module parent directory" in result.stderr, (name, result.stderr)
                 assert not output.exists() and not list(case.rglob("*.guest.prx"))
                 assert (external / "plugin.prx").read_bytes() == original
+            if os.name != "nt":
+                for name in ("linked", "Media/linked"):
+                    link = case / name
+                    link.symlink_to(external, target_is_directory=True)
+                    result, output = convert(case, windows, ["--module-dir", name], cwd=case)
+                    assert result.returncode == 2 and "inside the guest module parent directory" in result.stderr, (name, result.stdout, result.stderr)
+                    assert not output.exists() and not list(case.rglob("*.guest.prx"))
+                    assert (external / "plugin.prx").read_bytes() == original
+                inside = work / f"{windows}-inside-link"
+                modules = inside / "Media" / "Plugins"
+                modules.mkdir(parents=True)
+                (modules / "plugin.prx").write_bytes(original)
+                (inside / "linked").symlink_to(modules, target_is_directory=True)
+                result, output = convert(inside, windows, ["--module-dir", "linked"], standard=False)
+                assert result.returncode == 0, (result.stdout, result.stderr)
+                assert (inside / "app0" / "linked" / "plugin.prx.guest.prx").is_file()
     print("Guest module directory option tests passed")
 
 

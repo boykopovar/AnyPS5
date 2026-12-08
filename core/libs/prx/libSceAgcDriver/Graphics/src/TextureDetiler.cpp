@@ -1,16 +1,24 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetile_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/CmaskClear_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileImage_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/TextureRepack_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/DepthConvert_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileImageWords_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/TextureDetileWords_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/Bc1Decode_spv.h"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -37,6 +45,7 @@ struct Push {
     std::uint32_t columnBegin;
     std::uint32_t rowBegin;
     std::uint32_t pipeBankXor;
+    std::uint32_t splitStride;
 };
 
 std::uint32_t BlockBytesFor(TextureTileMode tileMode) {
@@ -64,6 +73,39 @@ std::uint32_t PipelineKey(TextureTileMode tileMode, std::uint32_t elementBytes, 
     return (image ? 1u << 18 : 0u) | (thick ? 1u << 17 : 0u) | (retile ? 1u << 16 : 0u) | (static_cast<std::uint32_t>(tileMode) << 8) | elementBytes;
 }
 
+std::vector<DetileWindow> OversizedBands(const Context& context, TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, bool thick, bool linearBuffer, const DetileWindow& window) {
+    const bool whole = window.rangeBegin == 0 && window.rangeEnd == 0xffffffffu && window.tiledBase == 0 && window.linearBase == 0 && window.linearBytes == 0 && window.columnBegin == 0 && window.columnEnd == 0 && window.rowBegin == 0 && window.rowEnd == 0;
+    if (!whole || layout.tail || thick || layout.gcnMicroTiled || layout.gcnSplitStride != 0 || IsGcnTiled(tileMode) || layout.height == 0 || layout.tiledSize > UINT32_MAX || (linearBuffer && layout.linearSize > UINT32_MAX)) return {};
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const std::uint64_t limit = context.limits.maxStorageBufferRange;
+    if (limit <= alignment + 4u) return {};
+    const auto budget = limit - alignment - 4u;
+    const bool linear = tileMode == TextureTileMode::kLinear;
+    const auto block = linear ? std::array<std::uint32_t, 3>{0u, 0u, 1u} : ThinBlockLayout(tileMode, elementBytes);
+    const std::uint64_t rowHeight = block[2];
+    const std::uint64_t tiledPerRow = linear ? layout.pitchBytes : static_cast<std::uint64_t>(layout.blocksPerRow) * block[0];
+    const std::uint64_t linearPerRow = rowHeight * layout.pitchBytes;
+    if (rowHeight == 0 || tiledPerRow == 0) return {};
+    const auto rowsPerBand = budget / std::max(tiledPerRow, linearBuffer ? linearPerRow : std::uint64_t{0});
+    if (rowsPerBand == 0) return {};
+    std::vector<DetileWindow> bands;
+    const auto blockRows = (layout.height + rowHeight - 1u) / rowHeight;
+    for (std::uint64_t row = 0; row < blockRows; row += rowsPerBand) {
+        const auto rows = std::min(rowsPerBand, blockRows - row);
+        DetileWindow band{};
+        band.rangeBegin = static_cast<std::uint32_t>(row * tiledPerRow);
+        band.rangeEnd = static_cast<std::uint32_t>(std::min<std::uint64_t>(layout.tiledSize, (row + rows) * tiledPerRow));
+        band.tiledBase = band.rangeBegin;
+        band.rowBegin = static_cast<std::uint32_t>(row * rowHeight);
+        band.rowEnd = static_cast<std::uint32_t>(std::min<std::uint64_t>(layout.height, (row + rows) * rowHeight));
+        band.linearBase = linearBuffer ? band.rowBegin * layout.pitchBytes : 0u;
+        band.linearBytes = linearBuffer ? std::min<std::uint64_t>(layout.linearSize - band.linearBase, static_cast<std::uint64_t>(band.rowEnd - band.rowBegin) * layout.pitchBytes) : 0u;
+        band.pipeBankXor = window.pipeBankXor;
+        if (band.rangeBegin < band.rangeEnd) bands.push_back(band);
+    }
+    return bands;
+}
+
 }
 
 TextureDetiler::TextureDetiler(const Context& context) : context(context) {
@@ -89,10 +131,20 @@ TextureDetiler::TextureDetiler(const Context& context) : context(context) {
         pipelineLayoutInfo.pushConstantRangeCount = 1;
         pipelineLayoutInfo.pPushConstantRanges = &pushRange;
         Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &pipelineLayoutInfo, nullptr, &pipelineLayout), "vkCreatePipelineLayout");
-        VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        moduleInfo.codeSize = sizeof(TEXTURE_DETILE_SPV);
-        moduleInfo.pCode = TEXTURE_DETILE_SPV;
-        Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &moduleInfo, nullptr, &module), "vkCreateShaderModule");
+        module = CreateShaderModule(context, TEXTURE_DETILE_SPV, sizeof(TEXTURE_DETILE_SPV), "vkCreateShaderModule");
+        std::array<VkDescriptorSetLayoutBinding, 3> depthBindings{};
+        for (std::uint32_t index = 0; index < depthBindings.size(); ++index) {
+            depthBindings[index].binding = index;
+            depthBindings[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            depthBindings[index].descriptorCount = 1;
+            depthBindings[index].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo depthLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        depthLayoutInfo.bindingCount = static_cast<std::uint32_t>(depthBindings.size());
+        depthLayoutInfo.pBindings = depthBindings.data();
+        Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &depthLayoutInfo, nullptr, &depthConvertDescriptorLayout), "vkCreateDescriptorSetLayout depth convert");
+        pipelineLayoutInfo.pSetLayouts = &depthConvertDescriptorLayout;
+        Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &pipelineLayoutInfo, nullptr, &depthConvertPipelineLayout), "vkCreatePipelineLayout depth convert");
         bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layoutInfo, nullptr, &imageDescriptorLayout), "vkCreateDescriptorSetLayout");
         pipelineLayoutInfo.pSetLayouts = &imageDescriptorLayout;
@@ -103,11 +155,81 @@ TextureDetiler::TextureDetiler(const Context& context) : context(context) {
     }
 }
 
+TextureDetiler::TextureDetiler(const Context& context, Retired) : context(context) {
+}
+
 TextureDetiler::~TextureDetiler() {
+    if (!recorders.empty() && retireToRecorders()) return;
     release();
 }
 
+bool TextureDetiler::retireToRecorders() noexcept {
+    try {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        std::vector<Recorder*> busy;
+        for (const auto& [recorder, id] : recorders) {
+            if (Recorder::Alive(id) && !recorder->Idle()) busy.push_back(recorder);
+        }
+        if (busy.empty()) return false;
+        std::shared_ptr<TextureDetiler> retired(new TextureDetiler(context, Retired{}));
+        retired->adopt(*this);
+        for (auto* recorder : busy) {
+            if (!recorder->KeepWithOutstanding(retired)) {
+                static_cast<void>(new (std::nothrow) std::shared_ptr<TextureDetiler>(retired));
+                break;
+            }
+        }
+        return true;
+    } catch (...) {
+        return true;
+    }
+}
+
+void TextureDetiler::adopt(TextureDetiler& other) noexcept {
+    descriptorLayout = std::exchange(other.descriptorLayout, VK_NULL_HANDLE);
+    pipelineLayout = std::exchange(other.pipelineLayout, VK_NULL_HANDLE);
+    module = std::exchange(other.module, VK_NULL_HANDLE);
+    pipelines = std::exchange(other.pipelines, {});
+    descriptorSets = std::exchange(other.descriptorSets, {});
+    cmaskDescriptorLayout = std::exchange(other.cmaskDescriptorLayout, VK_NULL_HANDLE);
+    cmaskPipelineLayout = std::exchange(other.cmaskPipelineLayout, VK_NULL_HANDLE);
+    cmaskPipeline = std::exchange(other.cmaskPipeline, VK_NULL_HANDLE);
+    cmaskDescriptorSets = std::exchange(other.cmaskDescriptorSets, {});
+    cmaskErrors = std::move(other.cmaskErrors);
+    imageDescriptorLayout = std::exchange(other.imageDescriptorLayout, VK_NULL_HANDLE);
+    imagePipelineLayout = std::exchange(other.imagePipelineLayout, VK_NULL_HANDLE);
+    imageModule = std::exchange(other.imageModule, VK_NULL_HANDLE);
+    repackModule = std::exchange(other.repackModule, VK_NULL_HANDLE);
+    repackPipeline = std::exchange(other.repackPipeline, VK_NULL_HANDLE);
+    imageWordModule = std::exchange(other.imageWordModule, VK_NULL_HANDLE);
+    wordModule = std::exchange(other.wordModule, VK_NULL_HANDLE);
+    imageDescriptorSets = std::exchange(other.imageDescriptorSets, {});
+    readbackDescriptorLayout = std::exchange(other.readbackDescriptorLayout, VK_NULL_HANDLE);
+    readbackPipelineLayout = std::exchange(other.readbackPipelineLayout, VK_NULL_HANDLE);
+    readbackModules = std::exchange(other.readbackModules, {});
+    readbackPipelines = std::exchange(other.readbackPipelines, {});
+    readbackDescriptorSets = std::exchange(other.readbackDescriptorSets, {});
+    multisampleUploadModule = std::exchange(other.multisampleUploadModule, VK_NULL_HANDLE);
+    depthConvertDescriptorLayout = std::exchange(other.depthConvertDescriptorLayout, VK_NULL_HANDLE);
+    depthConvertPipelineLayout = std::exchange(other.depthConvertPipelineLayout, VK_NULL_HANDLE);
+    depthConvertModule = std::exchange(other.depthConvertModule, VK_NULL_HANDLE);
+    depthConvertPipeline = std::exchange(other.depthConvertPipeline, VK_NULL_HANDLE);
+    depthConvertDescriptorSets = std::exchange(other.depthConvertDescriptorSets, {});
+}
+
 void TextureDetiler::release() noexcept {
+    if (bc1DecodePipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, bc1DecodePipeline, nullptr);
+    for (const auto pool : readbackDescriptorSets.pools) context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context.device, pool, nullptr);
+    for (const auto& entry : readbackPipelines) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, entry.second, nullptr);
+    for (const auto shader : readbackModules) if (shader) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, shader, nullptr);
+    if (multisampleUploadModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, multisampleUploadModule, nullptr);
+    for (const auto pool : depthConvertDescriptorSets.pools) context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context.device, pool, nullptr);
+    if (depthConvertPipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, depthConvertPipeline, nullptr);
+    if (depthConvertModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, depthConvertModule, nullptr);
+    if (depthConvertPipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, depthConvertPipelineLayout, nullptr);
+    if (depthConvertDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, depthConvertDescriptorLayout, nullptr);
+    if (readbackPipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, readbackPipelineLayout, nullptr);
+    if (readbackDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, readbackDescriptorLayout, nullptr);
     for (const auto pool : cmaskDescriptorSets.pools) context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context.device, pool, nullptr);
     if (cmaskPipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, cmaskPipeline, nullptr);
     if (cmaskPipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, cmaskPipelineLayout, nullptr);
@@ -118,6 +240,8 @@ void TextureDetiler::release() noexcept {
     if (imageModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, imageModule, nullptr);
     if (repackPipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, repackPipeline, nullptr);
     if (repackModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, repackModule, nullptr);
+    if (imageWordModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, imageWordModule, nullptr);
+    if (wordModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, wordModule, nullptr);
     if (imagePipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, imagePipelineLayout, nullptr);
     if (imageDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, imageDescriptorLayout, nullptr);
     for (const auto& entry : pipelines) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, entry.second, nullptr);
@@ -137,6 +261,11 @@ VkFormat TextureDetiler::ImageElementFormat(std::uint32_t elementBytes) {
     }
 }
 
+bool TextureDetiler::UsesWordGroups(bool wordGroupsFaulty, std::uint32_t elementBytes, bool equation, bool retile, bool image) {
+    if (wordGroupsFaulty || elementBytes >= 4u) return false;
+    return image ? retile && !equation : !retile || !equation;
+}
+
 VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image) {
     Require(std::has_single_bit(elementBytes) && elementBytes <= 16u, "unsupported element size for texture detiling");
     const auto key = PipelineKey(tileMode, elementBytes, retile, thick, image);
@@ -145,8 +274,18 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
     }
     // Constants 0-3 select element size, block size, addressing family and direction; 4-19 carry the
     // per-bit XOR equation for the equation family (2); 20-21 override the block extent in elements.
-    std::array<std::uint32_t, 22> values{elementBytes, BlockBytesFor(tileMode), tileMode == TextureTileMode::kLinear ? 0u : 1u, retile ? 1u : 0u};
-    if (thick) {
+    const bool gcn = IsGcnTiled(tileMode);
+    std::array<std::uint32_t, 26> values{elementBytes, gcn ? 0u : BlockBytesFor(tileMode), tileMode == TextureTileMode::kLinear ? 0u : 1u, retile ? 1u : 0u};
+    if (gcn) {
+        Require(!thick || IsGcnThick(tileMode), "PS4 thin tiled surfaces are detiled thin");
+        const auto geometry = GcnTiling(tileMode, elementBytes);
+        values[1] = geometry.blockBytes;
+        values[2] = 2u;
+        std::copy(geometry.equation.begin(), geometry.equation.end(), values.begin() + 4);
+        values[20] = geometry.blockWidth;
+        values[21] = geometry.blockHeight;
+        std::copy(geometry.splitMasks.begin(), geometry.splitMasks.end(), values.begin() + 22);
+    } else if (thick) {
         const auto thickMode = tileMode == TextureTileMode::kStandard4KB ? 0x105u : tileMode == TextureTileMode::kS4KBX ? 0x115u : tileMode == TextureTileMode::kStandard64KB ? 0x109u : tileMode == TextureTileMode::kS64KBX ? 0x119u : tileMode == TextureTileMode::kD64KBX ? 0x11au : 0u;
         Require(thickMode != 0, "3D textures are only detiled thick from SW_4KB_S, SW_4KB_S_X, SW_64KB_S, SW_64KB_S_X or SW_64KB_D_X");
         const auto* equation = FindTextureSwizzleEquation(thickMode, elementBytes);
@@ -162,13 +301,14 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
         values[2] = 2u;
         std::copy(equation->bits.begin(), equation->bits.end(), values.begin() + 4);
     }
-    if (image && imageModule == VK_NULL_HANDLE) {
-        VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        moduleInfo.codeSize = sizeof(TEXTURE_DETILE_IMAGE_SPV);
-        moduleInfo.pCode = TEXTURE_DETILE_IMAGE_SPV;
-        Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &moduleInfo, nullptr, &imageModule), "vkCreateShaderModule");
+    const bool words = UsesWordGroups(context.detileWordGroupsFaulty, elementBytes, values[2] == 2u, retile, image);
+    auto& shader = image ? (words ? imageWordModule : imageModule) : (words ? wordModule : module);
+    if (shader == VK_NULL_HANDLE) {
+        if (!image) shader = CreateShaderModule(context, TEXTURE_DETILE_WORDS_SPV, sizeof(TEXTURE_DETILE_WORDS_SPV), "vkCreateShaderModule detile words");
+        else if (words) shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_WORDS_SPV, sizeof(TEXTURE_DETILE_IMAGE_WORDS_SPV), "vkCreateShaderModule detile image words");
+        else shader = CreateShaderModule(context, TEXTURE_DETILE_IMAGE_SPV, sizeof(TEXTURE_DETILE_IMAGE_SPV), "vkCreateShaderModule");
     }
-    std::array<VkSpecializationMapEntry, 22> entries{};
+    std::array<VkSpecializationMapEntry, 26> entries{};
     for (std::uint32_t index = 0; index < entries.size(); ++index) entries[index] = {index, index * 4u, 4};
     VkSpecializationInfo specialization{};
     specialization.mapEntryCount = static_cast<std::uint32_t>(entries.size());
@@ -177,7 +317,7 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
     specialization.pData = values.data();
     VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = image ? imageModule : module;
+    stage.module = shader;
     stage.pName = "main";
     stage.pSpecializationInfo = &specialization;
     VkComputePipelineCreateInfo createInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -190,6 +330,15 @@ VkPipeline TextureDetiler::pipeline(TextureTileMode tileMode, std::uint32_t elem
     }
     pipelines.emplace_back(key, result);
     return result;
+}
+
+std::uint32_t TextureDetiler::layerBankXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer) {
+    if (layout.gcnMicroTiled || !IsGcnMacroTiled(tileMode)) return 0u;
+    const auto key = (static_cast<std::uint32_t>(tileMode) << 8u) | elementBytes;
+    for (const auto& entry : gcnGeometries) {
+        if (entry.first == key) return GcnLayerBankXor(entry.second, layer);
+    }
+    return GcnLayerBankXor(gcnGeometries.emplace_back(key, GcnTiling(tileMode, elementBytes)).second, layer);
 }
 
 void TextureDetiler::checkWindow(const TileMipLayout& layout, const DetileWindow& window, std::uint32_t& columnEnd, std::uint32_t& rowEnd) const {
@@ -206,7 +355,7 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     Require(source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "texture detiling requires source and destination buffers");
     std::uint32_t columnEnd = 0, rowEnd = 0;
     checkWindow(layout, window, columnEnd, rowEnd);
-    const auto target = pipeline(tileMode, elementBytes, retile, thick);
+    const auto target = pipeline(MipTileMode(tileMode, layout), elementBytes, retile, thick && !(IsGcnThick(tileMode) && layout.gcnMicroTiled));
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto sourceDescriptorOffset = sourceOffset - sourceOffset % alignment;
     const auto destinationDescriptorOffset = destinationOffset - destinationOffset % alignment;
@@ -219,6 +368,11 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     const std::uint64_t linearBytes = window.linearBytes != 0 ? window.linearBytes : layout.linearSize - std::min<std::uint64_t>(window.linearBase, layout.linearSize);
     const auto sourceRange = (sourceBase + (retile ? linearBytes : tiledBytes) + 3) / 4 * 4;
     const auto destinationRange = (destinationBase + (retile ? tiledBytes : linearBytes) + 3) / 4 * 4;
+    if (sourceRange > context.limits.maxStorageBufferRange || destinationRange > context.limits.maxStorageBufferRange) {
+        const auto bands = OversizedBands(context, tileMode, elementBytes, layout, thick, true, window);
+        for (const auto& band : bands) Dispatch(commands, tileMode, elementBytes, source, sourceOffset + (retile ? band.linearBase : band.tiledBase), destination, destinationOffset + (retile ? band.tiledBase : band.linearBase), layout, retile, slice, thick, band);
+        if (!bands.empty()) return;
+    }
     Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "texture detiling buffer range exceeds device limits");
     const auto set = allocateSet();
     const VkDescriptorBufferInfo sourceInfo{source, sourceDescriptorOffset, sourceRange};
@@ -236,9 +390,9 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     writes[1].descriptorCount = 1;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[1].pBufferInfo = &destinationInfo;
-    context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    context.Function<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, target);
-    context.Function<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    context.BindComputePipeline(commands, target);
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
     Push push{};
     push.srcBase = static_cast<std::uint32_t>(sourceBase);
     push.dstBase = static_cast<std::uint32_t>(destinationBase);
@@ -257,21 +411,25 @@ void TextureDetiler::Dispatch(VkCommandBuffer commands, TextureTileMode tileMode
     push.linearBase = window.linearBase;
     push.columnBegin = window.columnBegin;
     push.rowBegin = window.rowBegin;
-    push.pipeBankXor = window.pipeBankXor;
-    context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
+    push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, slice);
+    push.splitStride = layout.gcnSplitStride;
+    context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
     const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;
     const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
-    context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, groupsX, groupsY, 1);
+    context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
 }
 
-void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes) {
+void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack) {
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a texel repack needs a command buffer and its buffers");
-    Require(bytes != 0 && bytes % 4u == 0 && sourceOffset % 4u == 0 && destinationOffset % 4u == 0, "a texel repack needs whole aligned words");
+    const std::uint64_t texelBytes = repack == TextureRepack::Rotate1_5_5_5 ? 2u : 4u;
+    Require(bytes != 0 && bytes % texelBytes == 0 && sourceOffset % texelBytes == 0 && destinationOffset % 4u == sourceOffset % 4u, "a texel repack needs whole aligned texels");
+    const std::uint32_t skipLow = sourceOffset % 4u != 0u ? 1u : 0u;
+    const std::uint32_t skipHigh = (sourceOffset + bytes) % 4u != 0u ? 1u : 0u;
+    bytes += sourceOffset % 4u + 2u * skipHigh;
+    sourceOffset -= sourceOffset % 4u;
+    destinationOffset -= destinationOffset % 4u;
     if (repackPipeline == VK_NULL_HANDLE) {
-        VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        moduleInfo.codeSize = sizeof(TEXTURE_REPACK_SPV);
-        moduleInfo.pCode = TEXTURE_REPACK_SPV;
-        Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &moduleInfo, nullptr, &repackModule), "vkCreateShaderModule repack");
+        repackModule = CreateShaderModule(context, TEXTURE_REPACK_SPV, sizeof(TEXTURE_REPACK_SPV), "vkCreateShaderModule repack");
         VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         stage.module = repackModule;
@@ -289,6 +447,7 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     const auto destinationRange = destinationOffset - destinationDescriptorOffset + bytes;
     Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "a texel repack exceeds the device's storage buffer range");
     const auto words = bytes / 4u;
+    if (skipLow != 0u || skipHigh != 0u) RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     constexpr std::uint64_t rowWords = 64u * 1024u;
     const auto rows = (words + rowWords - 1u) / rowWords;
     Require(words <= UINT32_MAX && rows <= context.limits.maxComputeWorkGroupCount[1], "a texel repack exceeds the device's dispatch limits");
@@ -304,12 +463,81 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
         writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[index].pBufferInfo = index == 0 ? &sourceInfo : &destinationInfo;
     }
-    context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    context.Function<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, repackPipeline);
-    context.Function<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
-    const std::array<std::uint32_t, 4> push{static_cast<std::uint32_t>(sourceOffset - sourceDescriptorOffset), static_cast<std::uint32_t>(destinationOffset - destinationDescriptorOffset), static_cast<std::uint32_t>(words), static_cast<std::uint32_t>(std::min(words, rowWords))};
-    context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
-    context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, static_cast<std::uint32_t>((std::min(words, rowWords) + 63u) / 64u), static_cast<std::uint32_t>(rows), 1);
+    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    context.BindComputePipeline(commands, repackPipeline);
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+    const std::array<std::uint32_t, 7> push{static_cast<std::uint32_t>(sourceOffset - sourceDescriptorOffset), static_cast<std::uint32_t>(destinationOffset - destinationDescriptorOffset), static_cast<std::uint32_t>(words), static_cast<std::uint32_t>(std::min(words, rowWords)), static_cast<std::uint32_t>(repack), skipLow, skipHigh};
+    context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
+    context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, static_cast<std::uint32_t>((std::min(words, rowWords) + 63u) / 64u), static_cast<std::uint32_t>(rows), 1);
+}
+
+void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint32_t width, std::uint32_t rows, std::uint32_t sourceRowPitchBytes, std::uint32_t destinationRowPitchBytes, VkFormat depthFormat, bool toDepth, const std::function<void(std::function<void()>)>& registerValidation) {
+    Require(static_cast<bool>(registerValidation), "a depth conversion needs a validation owner");
+    Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a depth conversion needs a command buffer and its buffers");
+    Require(depthFormat == VK_FORMAT_D24_UNORM_S8_UINT || depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT, "a depth conversion needs D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT");
+    Require(width != 0 && rows != 0, "a depth conversion needs a non-empty rectangle");
+    Require(sourceOffset % 4u == 0 && destinationOffset % 4u == 0, "a depth conversion needs word-aligned buffers");
+    const std::uint32_t pairCount = (width + 1u) / 2u;
+    const std::uint32_t sourceWordsInRow = toDepth ? pairCount : width;
+    const std::uint32_t destinationWordsInRow = toDepth ? width : pairCount;
+    Require(sourceRowPitchBytes % 4u == 0 && destinationRowPitchBytes % 4u == 0, "a depth conversion needs word-aligned rows");
+    Require(sourceRowPitchBytes / 4u >= sourceWordsInRow && destinationRowPitchBytes / 4u >= destinationWordsInRow, "a depth conversion needs rows that hold their words");
+    const std::uint32_t sourceWordsPerRow = sourceRowPitchBytes / 4u;
+    const std::uint32_t destinationWordsPerRow = destinationRowPitchBytes / 4u;
+    const std::uint32_t mode = (toDepth ? 0u : 2u) + (depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ? 1u : 0u);
+    if (depthConvertPipeline == VK_NULL_HANDLE) {
+        if (depthConvertModule == VK_NULL_HANDLE) depthConvertModule = CreateShaderModule(context, DEPTH_CONVERT_SPV, sizeof(DEPTH_CONVERT_SPV), "vkCreateShaderModule depth convert");
+        VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = depthConvertModule;
+        stage.pName = "main";
+        VkComputePipelineCreateInfo createInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        createInfo.stage = stage;
+        createInfo.layout = depthConvertPipelineLayout;
+        auto pipelineCacheLock = context.LockPipelineCacheForUse();
+        Check(context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &createInfo, nullptr, &depthConvertPipeline), "vkCreateComputePipelines depth convert");
+    }
+    auto fault = std::make_shared<Buffer>(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::memset(fault->Bytes().data(), 0, 4);
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const auto sourceDescriptorOffset = sourceOffset - sourceOffset % alignment;
+    const auto destinationDescriptorOffset = destinationOffset - destinationOffset % alignment;
+    const auto sourceBase = (sourceOffset - sourceDescriptorOffset) / 4u;
+    const auto destinationBase = (destinationOffset - destinationDescriptorOffset) / 4u;
+    Require(sourceBase <= UINT32_MAX && destinationBase <= UINT32_MAX, "a depth conversion buffer offset exceeds the addressable range");
+    const auto sourceRange = sourceBase * 4u + static_cast<std::uint64_t>(rows - 1u) * sourceRowPitchBytes + static_cast<std::uint64_t>(sourceWordsInRow) * 4u;
+    const auto destinationRange = destinationBase * 4u + static_cast<std::uint64_t>(rows - 1u) * destinationRowPitchBytes + static_cast<std::uint64_t>(destinationWordsInRow) * 4u;
+    Require(sourceRange <= context.limits.maxStorageBufferRange && destinationRange <= context.limits.maxStorageBufferRange, "a depth conversion exceeds the device's storage buffer range");
+    const std::uint32_t groupsX = (pairCount + 7u) / 8u;
+    const std::uint32_t groupsY = (rows + 7u) / 8u;
+    Require(64u <= context.limits.maxComputeWorkGroupInvocations && groupsX <= context.limits.maxComputeWorkGroupCount[0] && groupsY <= context.limits.maxComputeWorkGroupCount[1], "a depth conversion exceeds the device's dispatch limits");
+    const auto set = allocateFrom(depthConvertDescriptorSets, depthConvertDescriptorLayout, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 * 3}}, "vkCreateDescriptorPool depth convert", "vkAllocateDescriptorSets depth convert", "vkResetDescriptorPool depth convert");
+    const VkDescriptorBufferInfo sourceInfo{source, sourceDescriptorOffset, sourceRange};
+    const VkDescriptorBufferInfo destinationInfo{destination, destinationDescriptorOffset, destinationRange};
+    const VkDescriptorBufferInfo faultInfo{fault->Handle(), 0, 4};
+    std::array<VkWriteDescriptorSet, 3> writes{};
+    for (std::uint32_t index = 0; index < writes.size(); ++index) {
+        writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[index].dstSet = set;
+        writes[index].dstBinding = index;
+        writes[index].descriptorCount = 1;
+        writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[index].pBufferInfo = index == 0 ? &sourceInfo : index == 1 ? &destinationInfo : &faultInfo;
+    }
+    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    registerValidation([fault] {
+        fault->Invalidate();
+        std::uint32_t failed = 0;
+        std::memcpy(&failed, fault->Bytes().data(), sizeof(failed));
+        if (failed != 0) throw std::runtime_error("AGC graphics: a nonfinite D32 depth value cannot be converted to D16");
+    });
+    context.BindComputePipeline(commands, depthConvertPipeline);
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, depthConvertPipelineLayout, 0, 1, &set, 0, nullptr);
+    const std::array<std::uint32_t, 8> push{static_cast<std::uint32_t>(sourceBase), static_cast<std::uint32_t>(destinationBase), pairCount, rows, sourceWordsPerRow, destinationWordsPerRow, width, mode};
+    context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, depthConvertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
 std::uint32_t TextureDetiler::CmaskErrors() {
@@ -342,11 +570,7 @@ void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask
         pipelineLayoutInfo.pushConstantRangeCount = 1;
         pipelineLayoutInfo.pPushConstantRanges = &pushRange;
         Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &pipelineLayoutInfo, nullptr, &cmaskPipelineLayout), "vkCreatePipelineLayout CMASK clear");
-        VkShaderModuleCreateInfo moduleInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        moduleInfo.codeSize = sizeof(CMASK_CLEAR_SPV);
-        moduleInfo.pCode = CMASK_CLEAR_SPV;
-        VkShaderModule cmaskModule = VK_NULL_HANDLE;
-        Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &moduleInfo, nullptr, &cmaskModule), "vkCreateShaderModule CMASK clear");
+        VkShaderModule cmaskModule = CreateShaderModule(context, CMASK_CLEAR_SPV, sizeof(CMASK_CLEAR_SPV), "vkCreateShaderModule CMASK clear");
         VkComputePipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipelineInfo.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -381,24 +605,24 @@ void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask
     writes[0].pBufferInfo = &cmaskInfo;
     writes[1].pBufferInfo = &errorInfo;
     writes[2].pImageInfo = &imageInfo;
-    context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     const auto barrier = [&](VkPipelineStageFlags source, VkPipelineStageFlags destination, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) {
         VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         memory.srcAccessMask = sourceAccess;
         memory.dstAccessMask = destinationAccess;
-        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, source, destination, 0, 1, &memory, 0, nullptr, 0, nullptr);
+        context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, source, destination, 0, 1, &memory, 0, nullptr, 0, nullptr);
     };
     constexpr VkAccessFlags anyWrite = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
     constexpr VkAccessFlags anyAccess = anyWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_HOST_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-    barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    context.Function<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, cmaskPipeline);
-    context.Function<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, cmaskPipelineLayout, 0, 1, &set, 0, nullptr);
+    barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    context.BindComputePipeline(commands, cmaskPipeline);
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, cmaskPipelineLayout, 0, 1, &set, 0, nullptr);
     const std::uint32_t mask = elementBytes >= 4 ? 0xffffffffu : (1u << (elementBytes * 8u)) - 1u;
     const std::array<std::uint32_t, 7> push{static_cast<std::uint32_t>(base), width, height, (width + 1023u) / 1024u, clearWords[0] & mask, elementBytes == 8 ? clearWords[1] : 0u, write ? 1u : 0u};
-    context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, cmaskPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
-    context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, (width + 7u) / 8u, (height + 7u) / 8u, 1);
-    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, anyAccess);
-    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, cmask, cmaskOffset, cmaskBytes, 0xffffffffu);
+    context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, cmaskPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
+    context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (width + 7u) / 8u, (height + 7u) / 8u, 1);
+    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, anyAccess);
+    context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, cmask, cmaskOffset, cmaskBytes, 0xffffffffu);
     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, anyAccess);
 }
 
@@ -409,13 +633,18 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     Require(ImageElementFormat(elementBytes) != VK_FORMAT_UNDEFINED, "unsupported element size for texture detiling through an image");
     std::uint32_t columnEnd = 0, rowEnd = 0;
     checkWindow(layout, window, columnEnd, rowEnd);
-    const auto target = pipeline(tileMode, elementBytes, retile, false, true);
+    const auto target = pipeline(MipTileMode(tileMode, layout), elementBytes, retile, false, true);
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
     const auto descriptorOffset = tiledOffset - tiledOffset % alignment;
     const auto base = tiledOffset - descriptorOffset;
     Require(base <= UINT32_MAX, "texture detiling buffer offset exceeds addressable range");
     const std::uint64_t tiledBytes = window.rangeEnd == 0xffffffffu ? layout.tiledSize : std::min<std::uint64_t>(layout.tiledSize, window.rangeEnd) - window.tiledBase;
     const auto range = (base + tiledBytes + 3) / 4 * 4;
+    if (range > context.limits.maxStorageBufferRange) {
+        const auto bands = OversizedBands(context, tileMode, elementBytes, layout, false, false, window);
+        for (const auto& band : bands) DispatchImage(commands, tileMode, elementBytes, tiled, tiledOffset + band.tiledBase, view, layout, retile, slice, band);
+        if (!bands.empty()) return;
+    }
     Require(range <= context.limits.maxStorageBufferRange, "texture detiling buffer range exceeds device limits");
     const auto set = allocateSet(true);
     const VkDescriptorBufferInfo bufferInfo{tiled, descriptorOffset, range};
@@ -433,9 +662,9 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     writes[1].descriptorCount = 1;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[1].pImageInfo = &imageInfo;
-    context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    context.Function<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, target);
-    context.Function<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, imagePipelineLayout, 0, 1, &set, 0, nullptr);
+    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    context.BindComputePipeline(commands, target);
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, imagePipelineLayout, 0, 1, &set, 0, nullptr);
     Push push{};
     push.srcBase = static_cast<std::uint32_t>(retile ? 0 : base);
     push.dstBase = static_cast<std::uint32_t>(retile ? base : 0);
@@ -454,11 +683,59 @@ void TextureDetiler::DispatchImage(VkCommandBuffer commands, TextureTileMode til
     push.linearBase = 0;
     push.columnBegin = window.columnBegin;
     push.rowBegin = window.rowBegin;
-    push.pipeBankXor = window.pipeBankXor;
-    context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, imagePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
+    push.pipeBankXor = window.pipeBankXor ^ layerBankXor(tileMode, elementBytes, layout, slice);
+    push.splitStride = layout.gcnSplitStride;
+    context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, imagePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &push);
     const auto groupsX = (columnEnd - window.columnBegin + 7u) / 8u;
     const auto groupsY = (rowEnd - window.rowBegin + 7u) / 8u;
-    context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, groupsX, groupsY, 1);
+    context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
+}
+
+void TextureDetiler::DispatchBc1Decode(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, const TileMipLayout& layout) {
+    Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "BC1 decode needs a command buffer and both buffers");
+    Require(sourceOffset % 4u == 0u && destinationOffset % 4u == 0u, "BC1 decode needs word-aligned buffers");
+    const auto pitch = static_cast<std::uint64_t>(layout.pitchBytes);
+    const auto decodedPitch = pitch * 8u;
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 4);
+    const auto range = context.limits.maxStorageBufferRange;
+    Require(pitch % 8u == 0 && layout.width != 0 && layout.width <= pitch / 8u && layout.height != 0, "BC1 decode needs a valid block layout");
+    Require(decodedPitch + alignment - 1u <= range, "a decoded BC1 block row exceeds the device's storage buffer range");
+    const auto maxRows = static_cast<std::uint32_t>(std::min<VkDeviceSize>((range - alignment + 1u) / decodedPitch, context.limits.maxComputeWorkGroupCount[1]));
+
+    if (bc1DecodePipeline == VK_NULL_HANDLE) {
+        const auto create = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
+        const auto destroy = context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule");
+        auto pipelineCacheLock = context.LockPipelineCacheForUse();
+        const auto shader = CreateShaderModule(context, BC1_DECODE_SPV, sizeof(BC1_DECODE_SPV), "vkCreateShaderModule BC1 decode");
+        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, shader, "main", nullptr};
+        info.layout = pipelineLayout;
+        const auto result = create(context.device, context.pipelineCache, 1, &info, nullptr, &bc1DecodePipeline);
+        destroy(context.device, shader, nullptr);
+        Check(result, "vkCreateComputePipelines BC1 decode");
+    }
+
+    context.BindComputePipeline(commands, bc1DecodePipeline);
+    for (std::uint32_t row = 0; row < layout.height;) {
+        const auto rows = std::min(layout.height - row, maxRows);
+        const auto src = sourceOffset + row * pitch;
+        const auto dst = destinationOffset + row * decodedPitch;
+        const std::array<VkDescriptorBufferInfo, 2> buffers{{
+            {source, src - src % alignment, src % alignment + rows * pitch},
+            {destination, dst - dst % alignment, dst % alignment + rows * decodedPitch},
+        }};
+        const auto set = allocateSet();
+        std::array<VkWriteDescriptorSet, 2> writes{};
+        for (std::uint32_t index = 0; index < writes.size(); ++index) {
+            writes[index] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, index, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[index], nullptr};
+        }
+        context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+        const std::array<std::uint32_t, 4> push{static_cast<std::uint32_t>(src % alignment), static_cast<std::uint32_t>(dst % alignment), layout.width, layout.pitchBytes / 8u};
+        context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
+        context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (layout.width + 63u) / 64u, rows, 1);
+        row += rows;
+    }
 }
 
 }

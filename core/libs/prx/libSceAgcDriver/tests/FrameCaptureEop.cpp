@@ -1,0 +1,742 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "SceTypes.hpp"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+#include "tests/TemporaryFile.hpp"
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::uint64_t Accept(std::uint64_t submissions) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return std::exchange(driver.accepted, driver.accepted + submissions);
+    }
+    static void Complete(std::uint64_t serial) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        driver.markCompleted(serial);
+    }
+};
+
+}
+
+namespace {
+
+using AgcDriver::FrameCallKind;
+using AgcDriver::FrameCaptureReader;
+using AgcDriver::FrameCaptureWriter;
+using AgcDriver::FrameMemoryKind;
+
+constexpr std::uint32_t Handle = 7;
+constexpr std::size_t BlockBytes = 1u << 20;
+constexpr std::size_t Frames = 6;
+constexpr std::size_t CapturedFrames = 3;
+
+void check(bool condition, const std::string& reason) {
+    if (!condition) throw std::runtime_error(reason);
+}
+
+class Request final : public AgcDriver::IFlipRequest {
+public:
+    explicit Request(std::atomic<int>& ready) : ready(ready) {}
+    void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override { ++ready; }
+    void Fail(std::exception_ptr error) noexcept override {
+        if (!error) std::terminate();
+    }
+
+private:
+    std::atomic<int>& ready;
+};
+
+class Output final : public AgcDriver::IVideoOutput {
+public:
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return std::make_shared<Request>(ready); }
+    void Fail(std::exception_ptr error) noexcept override {
+        if (!error) std::terminate();
+    }
+    std::atomic<int> ready = 0;
+};
+
+class HeldOutput final : public AgcDriver::IVideoOutput {
+public:
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return std::make_shared<Request>(ready); }
+    void WaitForFlipRoom() override {
+        std::unique_lock lock(mutex);
+        waiting = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return room; });
+    }
+    void Fail(std::exception_ptr error) noexcept override {
+        if (!error) std::terminate();
+    }
+    bool WaitUntilHeld() {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(10), [&] { return waiting; });
+    }
+    void Open() {
+        {
+            std::lock_guard lock(mutex);
+            room = true;
+        }
+        changed.notify_all();
+    }
+    std::atomic<int> ready = 0;
+
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool waiting = false;
+    bool room = false;
+};
+
+std::byte* allocate() {
+    auto* const block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, 65536));
+    check(block != nullptr, "cannot allocate guest memory");
+    GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, 0x04, BlockBytes);
+    GuestAllocations::Mutation mutation;
+    mutation.Add(block, BlockBytes, true, true, true);
+    return block;
+}
+
+void submitEopFrame(std::byte* block, std::size_t frame) {
+    const auto token = AgcDriverReserveEopFlip_nid_postfix(AgcDriver::FlipInfo{Handle, 0, 1, static_cast<std::int64_t>(frame)});
+    check(token != 0, "the EOP flip of frame " + std::to_string(frame) + " was not reserved");
+    auto* const words = reinterpret_cast<std::uint32_t*>(block + frame * 256);
+    const auto label = reinterpret_cast<std::uintptr_t>(block + BlockBytes / 2 + frame * 8);
+    const std::array<std::uint32_t, 8> release{0xc0064900u, 0x06200504u, 0x42010000u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), 1u, 0u, token};
+    std::memcpy(words, release.data(), sizeof(release));
+    Packet packet{words, static_cast<std::uint32_t>(release.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the EOP submission of frame " + std::to_string(frame) + " failed");
+}
+
+std::uint32_t* submitRewound(std::byte* block, std::size_t frame) {
+    const auto token = AgcDriverReserveEopFlip_nid_postfix(AgcDriver::FlipInfo{Handle, 0, 1, static_cast<std::int64_t>(frame)});
+    check(token != 0, "the EOP flip of frame " + std::to_string(frame) + " was not reserved");
+    auto* const words = reinterpret_cast<std::uint32_t*>(block + frame * 256);
+    const auto label = reinterpret_cast<std::uintptr_t>(block + BlockBytes / 2 + frame * 8);
+    const std::array<std::uint32_t, 10> commands{0xc0005900u, 0u, 0xc0064900u, 0x06200504u, 0x42010000u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), 1u, 0u, token};
+    std::memcpy(words, commands.data(), sizeof(commands));
+    Packet packet{words, static_cast<std::uint32_t>(commands.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the rewound submission of frame " + std::to_string(frame) + " failed");
+    return &words[1];
+}
+
+void release(std::uint32_t* control) {
+    std::atomic_ref<std::uint32_t>(*control).store(AgcDriver::Pm4::RewindValid, std::memory_order_release);
+}
+
+void waitPresented(const Output& output, int presented) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (output.ready.load() < presented) {
+        check(std::chrono::steady_clock::now() < deadline, "the rewind tail of frame " + std::to_string(presented - 1) + " did not flip");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void submitRewindFrame(std::byte* block, std::size_t frame, const Output& output) {
+    const auto presented = output.ready.load();
+    release(submitRewound(block, frame));
+    waitPresented(output, presented + 1);
+}
+
+std::filesystem::path captureDirectory() {
+#ifdef _WIN32
+    const wchar_t* directory = _wgetenv(L"APS5_FRAME_CAPTURE");
+#else
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+#endif
+    check(directory != nullptr && *directory != 0, "APS5_FRAME_CAPTURE is not set");
+    return directory;
+}
+
+std::filesystem::path triggerPath() {
+#ifdef _WIN32
+    const wchar_t* trigger = _wgetenv(L"APS5_FRAME_CAPTURE_TRIGGER");
+#else
+    const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+#endif
+    return trigger == nullptr ? std::filesystem::path() : std::filesystem::path(trigger);
+}
+
+std::filesystem::path clearCaptureAndTrigger() {
+    const auto trigger = triggerPath();
+    check(!trigger.empty(), "the test needs APS5_FRAME_CAPTURE_TRIGGER");
+    const std::filesystem::path directory(captureDirectory());
+    std::filesystem::remove(trigger);
+    std::filesystem::remove_all(directory);
+    return directory;
+}
+
+void checkCapturedFrames(const std::filesystem::path& directory) {
+    const FrameCaptureReader reader{directory};
+    check(!reader.Truncated(), "the capture is truncated");
+    check(reader.Header().find("\"frames\":" + std::to_string(CapturedFrames)) != std::string::npos, "the capture header does not record " + std::to_string(CapturedFrames) + " frames: " + reader.Header());
+    const auto& calls = reader.Calls();
+    const auto start = std::find_if(calls.begin(), calls.end(), [](const auto& call) { return call.kind == FrameCallKind::FrameStart; });
+    check(start != calls.end(), "the capture has no frame start");
+    std::size_t submits = 0, reservations = 0;
+    FrameCallKind first = FrameCallKind::End;
+    for (auto call = start + 1; call != calls.end(); ++call) {
+        if (call->kind == FrameCallKind::Submit || call->kind == FrameCallKind::ReserveEopFlip) {
+            if (first == FrameCallKind::End) first = call->kind;
+            submits += call->kind == FrameCallKind::Submit;
+            reservations += call->kind == FrameCallKind::ReserveEopFlip;
+        }
+    }
+    check(first == FrameCallKind::ReserveEopFlip, "the capture started between a reservation and the submission that flips it");
+    check(submits == CapturedFrames && reservations == CapturedFrames,
+          "the captured frames hold " + std::to_string(submits) + " submissions and " + std::to_string(reservations) + " reservations, expected " + std::to_string(CapturedFrames) + " of each");
+}
+
+void testEopFramesCountOnce() {
+    const auto directory = captureDirectory();
+    auto* const block = allocate();
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    for (std::size_t frame = 0; frame < Frames; ++frame) submitEopFrame(block, frame);
+    AgcDriverWaitIdle_nid_postfix();
+    check(output->ready.load() == static_cast<int>(Frames), "the driver presented " + std::to_string(output->ready.load()) + " of the EOP flips");
+    checkCapturedFrames(directory);
+}
+
+void testRewindTailFramesCount() {
+    const auto directory = captureDirectory();
+    std::filesystem::remove_all(directory);
+    auto* const block = allocate();
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    for (std::size_t frame = 0; frame < Frames; ++frame) submitRewindFrame(block, frame, *output);
+    AgcDriverWaitIdle_nid_postfix();
+    check(std::filesystem::exists(directory), "flips made by rewind tails did not reach the frame recorder, so the capture did not start");
+    checkCapturedFrames(directory);
+}
+
+void testRewindReleasedAfterCall() {
+    const auto directory = captureDirectory();
+    std::filesystem::remove_all(directory);
+    auto* const block = allocate();
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    std::chrono::steady_clock::duration slowest{};
+    std::uint32_t* parked = nullptr;
+    for (std::size_t frame = 0; frame < Frames; ++frame) {
+        const auto began = std::chrono::steady_clock::now();
+        auto* const control = submitRewound(block, frame);
+        slowest = std::max(slowest, std::chrono::steady_clock::now() - began);
+        if (parked != nullptr) {
+            release(parked);
+            waitPresented(*output, static_cast<int>(frame));
+        }
+        parked = control;
+    }
+    release(parked);
+    waitPresented(*output, static_cast<int>(Frames));
+    for (std::size_t frame = Frames; frame < 2 * Frames; ++frame) submitRewindFrame(block, frame, *output);
+    AgcDriverWaitIdle_nid_postfix();
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(slowest).count();
+    check(slowest < std::chrono::seconds(1), "a driver call waited " + std::to_string(waited) + " ms at a frame boundary for a REWIND its thread releases after the call");
+    check(std::filesystem::exists(directory), "the capture did not start at an idle frame boundary after the busy ones");
+    checkCapturedFrames(directory);
+    const FrameCaptureReader reader{std::filesystem::path(directory)};
+    const auto start = std::find_if(reader.Calls().begin(), reader.Calls().end(), [](const auto& call) { return call.kind == FrameCallKind::FrameStart; });
+    check(start->values.at(0) >= Frames - 1, "the capture started at frame boundary " + std::to_string(start->values.at(0)) + ", while a REWIND was still parked");
+}
+
+void testFlipsCountPerThread() {
+    auto* const block = allocate();
+    const auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto before = driver.FlipSubmissions();
+    std::uint64_t otherBefore = 0, otherAfter = 0;
+    std::exception_ptr failure;
+    std::thread submitter([&] {
+        try {
+            otherBefore = driver.FlipSubmissions();
+            submitEopFrame(block, 0);
+            otherAfter = driver.FlipSubmissions();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    submitter.join();
+    if (failure) std::rethrow_exception(failure);
+    AgcDriverWaitIdle_nid_postfix();
+    check(otherAfter == otherBefore + 1, "the flipping submission did not count on the thread that made it");
+    check(driver.FlipSubmissions() == before, "a flip submitted on another thread changed this thread's flip count, so a submission of this thread that overlaps it would end a captured frame");
+}
+
+void testSettledHoldsAdmissions() {
+    AgcDriverWaitIdle_nid_postfix();
+    check(AgcDriverHoldSettled_nid_postfix(1000), "the idle driver did not settle");
+    std::uint64_t before = 0, completed = 0;
+    AgcDriverSerialProgress_nid_postfix(&before, &completed);
+    std::atomic<bool> admitted{false};
+    std::thread submitter([&] {
+        AgcDriverSuspendPoint_nid_postfix();
+        admitted.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::uint64_t accepted = 0;
+    AgcDriverSerialProgress_nid_postfix(&accepted, &completed);
+    const bool held = !admitted.load() && accepted == before;
+    AgcDriverReleaseSettled_nid_postfix();
+    submitter.join();
+    AgcDriverWaitIdle_nid_postfix();
+    check(held, "the driver admitted a submission while a settled hold was taken on an idle driver");
+}
+
+void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
+    std::memcpy(at, words.data(), words.size_bytes());
+    Packet packet{reinterpret_cast<std::uint32_t*>(at), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
+}
+
+void testWaitingRecorderAdmitsBesideBlockedFlip() {
+    const auto directory = clearCaptureAndTrigger();
+    auto* const block = allocate();
+    auto output = std::make_shared<HeldOutput>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    auto* const done = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
+    auto* const registers = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2 + 256);
+    registers[0] = 0x10;
+    registers[1] = 74;
+    const auto at = [](const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer); };
+    const std::array<std::uint32_t, 10> listed{
+        0xc0039f00u, static_cast<std::uint32_t>(at(registers)), static_cast<std::uint32_t>(at(registers) >> 32u), 0x80000000u, 1u,
+        0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(at(done)), static_cast<std::uint32_t>(at(done) >> 32u), 1u};
+    submitWords(listed, block);
+    std::exception_ptr flipFailure;
+    std::thread flipper([&] {
+        try {
+            const std::array<std::uint32_t, 6> flip{AgcDriver::FlipPacketHeader, Handle, 0, 1, 0, 0};
+            submitWords(flip, block + 1024);
+        } catch (...) {
+            flipFailure = std::current_exception();
+        }
+    });
+    const bool held = output->WaitUntilHeld();
+    std::promise<void> admitted;
+    auto admission = admitted.get_future();
+    std::thread writer([&] {
+        const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+        submitWords(nop, block + 2048);
+        admitted.set_value();
+    });
+    const bool besideFlip = admission.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    output->Open();
+    writer.join();
+    flipper.join();
+    if (flipFailure) std::rethrow_exception(flipFailure);
+    AgcDriverWaitIdle_nid_postfix();
+    check(held, "the flip submission did not wait for flip room");
+    check(besideFlip, "with the frame recorder waiting for its trigger, a submission waited for another thread's submission that was waiting for flip room");
+    check(std::atomic_ref<std::uint32_t>(*done).load() == 1, "the register list submitted before the flip was not executed");
+    check(!std::filesystem::exists(directory) || std::filesystem::is_empty(directory), "the frame recorder started without its trigger");
+}
+
+class Latch {
+public:
+    void Open() {
+        {
+            std::lock_guard lock(mutex);
+            open = true;
+        }
+        changed.notify_all();
+    }
+    bool Wait() {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(10), [&] { return open; });
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool open = false;
+};
+
+class HeldCall {
+public:
+    HeldCall(AgcDriver::FrameRecorder& recorder, const Packet& packet) : thread([this, &recorder, &packet] {
+        try {
+            recorder.Submit(packet, 0, [&] {
+                entered.Open();
+                check(release.Wait(), "the test did not release a call held in its acceptance");
+                check(sceAgcDriverSubmitDcb(const_cast<Packet*>(&packet)) == 0, "a held call's submission was refused");
+            });
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }) {}
+    HeldCall(const HeldCall&) = delete;
+    HeldCall& operator=(const HeldCall&) = delete;
+    ~HeldCall() {
+        release.Open();
+        if (thread.joinable()) thread.join();
+    }
+    bool Entered() { return entered.Wait(); }
+    void Finish() {
+        release.Open();
+        thread.join();
+        if (failure) std::rethrow_exception(failure);
+    }
+
+private:
+    Latch entered;
+    Latch release;
+    std::exception_ptr failure;
+    std::thread thread;
+};
+
+void finishedWithin(const std::function<void()>& call, const char* what) {
+    auto done = std::make_shared<std::promise<void>>();
+    auto finished = done->get_future();
+    std::thread([call, done] {
+        try {
+            call();
+            done->set_value();
+        } catch (...) {
+            done->set_exception(std::current_exception());
+        }
+    }).detach();
+    if (finished.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        std::fprintf(stderr, "FAILED: %s did not return within 10 s\n", what);
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+    finished.get();
+}
+
+void testRecorderBeforeFirstSubmission(const std::string& mode) {
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const std::filesystem::path directory(captureDirectory());
+    std::filesystem::remove_all(directory);
+    const auto trigger = triggerPath();
+    if (!trigger.empty()) std::filesystem::remove(trigger);
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    auto* const block = allocate();
+    auto* const label = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
+    *label = 2;
+    const auto address = reinterpret_cast<std::uintptr_t>(label);
+    const std::array<std::uint32_t, 5> write{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 1u};
+    std::memcpy(block, write.data(), sizeof(write));
+    const Packet packet{reinterpret_cast<std::uint32_t*>(block), static_cast<std::uint32_t>(write.size()), 0, {}};
+    if (mode == "before_prior") {
+        driver.Submit(&packet, 0);
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    const bool early = mode == "before_first";
+    recorder->Submit(packet, 0, [&] {
+        check(std::filesystem::exists(directory / FrameCaptureWriter::MemoryName) == early,
+              early ? "capture did not start before accepting the first submission" : "capture started despite a delayed or previously accepted submission");
+        driver.Submit(&packet, 0);
+    });
+    AgcDriverWaitIdle_nid_postfix();
+    check(*label == 1, "the submission did not write its label");
+    if (!trigger.empty()) { std::ofstream(trigger) << 1; }
+    recorder->FrameBoundary();
+    if (!early) recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    const auto submits = std::ranges::count_if(reader.Calls(), [](const auto& call) { return call.kind == FrameCallKind::Submit; });
+    check(submits == (early ? 1 : 0), "the capture did not retain exactly the submissions accepted while recording");
+    const bool snapshotted = std::ranges::any_of(reader.Chunks(), [&](const auto& chunk) {
+        if (chunk.kind != FrameMemoryKind::Snapshot || chunk.address > address || address + 4 > chunk.address + chunk.bytes) return false;
+        const auto bytes = reader.Read(chunk);
+        std::uint32_t value = 0;
+        std::memcpy(&value, bytes.data() + (address - chunk.address), sizeof(value));
+        return value == (early ? 2u : 1u);
+    });
+    check(snapshotted, "the initial snapshot was not taken on the requested side of the first submission");
+    const auto begin = std::ranges::find_if(reader.Calls(), [](const auto& call) { return call.kind == FrameCallKind::FrameStart; });
+    check(begin != reader.Calls().end(), "the capture has no frame start");
+    check(early ? begin->accepted == 0 && begin->completed == 0 : begin->accepted != 0 && begin->accepted == begin->completed,
+          "the capture started at an unexpected driver serial");
+}
+
+void testRecorderStartsAfterAdmittedCalls() {
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const auto directory = clearCaptureAndTrigger();
+    const auto trigger = triggerPath();
+    const auto started = [&] { return std::filesystem::exists(directory / FrameCaptureWriter::MemoryName); };
+    std::atomic<bool> holding{false};
+    std::atomic<std::uint64_t> waits{0};
+    std::atomic<std::uint64_t> waitsWhileHeld{0};
+    AgcDriver::FrameRecorder::SetStartIdleWaitForTest([&] {
+        waits.fetch_add(1);
+        if (holding.load()) waitsWhileHeld.fetch_add(1);
+        return AgcDriver::DriverDetail::Driver::Get().WaitIdleUnlessTitleWaitsFor(std::chrono::seconds(10));
+    });
+    struct Restore {
+        ~Restore() { AgcDriver::FrameRecorder::SetStartIdleWaitForTest({}); }
+    } restore;
+    auto* const block = allocate();
+    const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+    std::memcpy(block, nop.data(), sizeof(nop));
+    const Packet idle{reinterpret_cast<std::uint32_t*>(block), static_cast<std::uint32_t>(nop.size()), 0, {}};
+
+    bool inner = false;
+    finishedWithin([&] { recorder->Submit(idle, 0, [&] { recorder->Submit(idle, 0, [&] { inner = true; }); }); }, "a call accepted from inside another call's acceptance");
+    check(inner, "the call accepted from inside another call's acceptance did not run");
+
+    bool thrown = false;
+    try {
+        recorder->Submit(idle, 0, [] { throw std::runtime_error("refused by the test"); });
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    check(thrown, "a call whose acceptance threw did not pass the exception on");
+
+    auto* const label = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
+    const auto address = reinterpret_cast<std::uintptr_t>(label);
+    const std::array<std::uint32_t, 5> write{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 1u};
+    std::memcpy(block + 1024, write.data(), sizeof(write));
+    const Packet labelled{reinterpret_cast<std::uint32_t*>(block + 1024), static_cast<std::uint32_t>(write.size()), 0, {}};
+    std::optional<HeldCall> first(std::in_place, *recorder, labelled);
+    std::optional<HeldCall> second(std::in_place, *recorder, labelled);
+    check(first->Entered() && second->Entered(), "the held calls did not reach their acceptance");
+    holding.store(true);
+    { std::ofstream(trigger) << 1; }
+    finishedWithin([&] { recorder->FrameBoundary(); }, "a frame boundary while two calls were being accepted");
+    const bool deferredBoth = !started();
+    first->Finish();
+    first.reset();
+    finishedWithin([&] { recorder->FrameBoundary(); }, "a frame boundary while the second of two calls was being accepted");
+    const bool deferredSecond = !started();
+    holding.store(false);
+    second->Finish();
+    second.reset();
+    check(deferredBoth, "the frame recorder started while two calls it does not record were still being accepted");
+    check(deferredSecond, "the frame recorder started once the first of two overlapping calls was accepted, while the second was still being accepted");
+    check(waitsWhileHeld.load() == 0, "the frame recorder waited for the driver to go idle while a call it does not record was still being accepted");
+    finishedWithin([&] { recorder->FrameBoundary(); }, "a frame boundary after the held calls");
+    check(started(), "the frame recorder did not start once no call was being accepted, so a call whose acceptance threw or re-entered is still counted");
+    check(waits.load() == 1, "the frame recorder did not wait for the driver to go idle exactly once, at the start");
+    finishedWithin([&] { recorder->FrameBoundary(); }, "the frame boundary that ends the capture");
+    AgcDriverWaitIdle_nid_postfix();
+    const FrameCaptureReader reader(directory);
+    const bool snapshotted = std::ranges::any_of(reader.Chunks(), [&](const auto& chunk) {
+        if (chunk.kind != FrameMemoryKind::Snapshot || chunk.address > address || address + 4 > chunk.address + chunk.bytes) return false;
+        const auto bytes = reader.Read(chunk);
+        std::uint32_t value = 0;
+        std::memcpy(&value, bytes.data() + (address - chunk.address), sizeof(value));
+        return value == 1;
+    });
+    check(snapshotted, "the snapshot does not hold the label written by the GPU work of a call accepted before the start");
+}
+
+}
+
+template<class Function>
+std::string capturedStandardError(Function function) {
+    std::fflush(stderr);
+    std::FILE* const captured = TemporaryFile::Open();
+    check(captured != nullptr, "could not open a temporary file for standard error");
+#ifdef _WIN32
+    const int saved = ::_dup(::_fileno(stderr));
+    check(saved >= 0 && ::_dup2(::_fileno(captured), ::_fileno(stderr)) == 0, "could not redirect standard error");
+#else
+    const int saved = ::dup(::fileno(stderr));
+    check(saved >= 0 && ::dup2(::fileno(captured), ::fileno(stderr)) == ::fileno(stderr), "could not redirect standard error");
+#endif
+    std::exception_ptr failure;
+    try {
+        function();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    std::fflush(stderr);
+#ifdef _WIN32
+    const bool restored = ::_dup2(saved, ::_fileno(stderr)) == 0 && ::_close(saved) == 0;
+#else
+    const bool restored = ::dup2(saved, ::fileno(stderr)) == ::fileno(stderr) && ::close(saved) == 0;
+#endif
+    std::rewind(captured);
+    std::string text;
+    char buffer[4096];
+    while (const auto read = std::fread(buffer, 1, sizeof(buffer), captured)) text.append(buffer, read);
+    std::fclose(captured);
+    check(restored, "could not restore standard error");
+    if (failure) std::rethrow_exception(failure);
+    return text;
+}
+
+std::size_t occurrences(const std::string& text, const std::string& needle) {
+    std::size_t count = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++count;
+    return count;
+}
+
+void testWaitingRecorderReportsProgress() {
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const auto trigger = triggerPath();
+    const bool triggerFile = !trigger.empty();
+    const char* scheduled = std::getenv("APS5_FRAME_CAPTURE_AT_FLIP");
+    check(triggerFile != (scheduled != nullptr && *scheduled != '\0'), "the waiting log test needs exactly one of APS5_FRAME_CAPTURE_TRIGGER and APS5_FRAME_CAPTURE_AT_FLIP");
+    const std::filesystem::path directory(captureDirectory());
+    std::filesystem::remove_all(directory);
+    if (triggerFile) std::ofstream(trigger) << 1;
+    std::uint64_t waits = 0;
+    AgcDriver::FrameRecorder::SetStartIdleWaitForTest([&] {
+        ++waits;
+        return false;
+    });
+    struct Restore {
+        ~Restore() { AgcDriver::FrameRecorder::SetStartIdleWaitForTest({}); }
+    } restore;
+    const auto log = capturedStandardError([&] { recorder->RewindTailFlips(650); });
+    if (triggerFile) std::filesystem::remove(trigger);
+    check(waits == 600, "the recorder did not try to start once per frame boundary until it gave up: " + std::to_string(waits) + " tries");
+    check(occurrences(log, "[frame-capture] waiting to start the capture:") == 12, "the waiting recorder did not report at the first and every 50th boundary:\n" + log);
+    for (const auto attempt : {1u, 50u, 100u, 550u}) {
+        check(log.find("at " + std::to_string(attempt) + " of up to 600 frame boundaries") != std::string::npos, "no waiting report at boundary " + std::to_string(attempt) + ":\n" + log);
+    }
+    check(log.find("at 2 of up to 600") == std::string::npos && log.find("at 600 of up to 600") == std::string::npos, "the waiting recorder reported between its intervals or at its last try:\n" + log);
+    check(occurrences(log, "[frame-capture] giving up:") == 1, "the waiting recorder did not give up once after 600 boundaries:\n" + log);
+    check(log.find("giving up") > log.rfind("[frame-capture] waiting to start the capture:"), "the waiting recorder reported after it gave up:\n" + log);
+    check(log.find("trigger") == std::string::npos, "the waiting recorder mentioned a trigger:\n" + log);
+    check(log.find("[frame-capture] started") == std::string::npos && !std::filesystem::exists(directory / FrameCaptureWriter::MemoryName), "the capture started although the driver never went idle");
+}
+
+void testOutOfOrderCompletionsCountAsProgress() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    AgcDriverWaitIdle_nid_postfix();
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto before = driver.WorkProgress();
+    const auto first = DriverTestAccess::Accept(2);
+    DriverTestAccess::Complete(first + 2);
+    const auto ahead = driver.WorkProgress();
+    const auto serialsAhead = driver.SerialProgress();
+    DriverTestAccess::Complete(first + 1);
+    const auto caughtUp = driver.WorkProgress();
+    const auto serialsCaughtUp = driver.SerialProgress();
+    check(ahead.first == before.first + 1, "a submission that completed out of order did not count as progress");
+    check(serialsAhead.second == first, "a submission that completed out of order moved the in-order serial");
+    check(caughtUp.first == before.first + 2 && serialsCaughtUp.second == first + 2, "the progress count changed wrongly when the earlier submission completed");
+}
+
+void testStallStopsOnlyWithoutProgress() {
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const char* configured = std::getenv("APS5_FRAME_CAPTURE_STALL_MS");
+    check(configured != nullptr && std::string(configured) == "250", "the stall test needs APS5_FRAME_CAPTURE_STALL_MS=250");
+    check(recorder->Stall() == std::chrono::milliseconds(250), "the recorder did not take its stall limit from APS5_FRAME_CAPTURE_STALL_MS");
+    constexpr std::chrono::milliseconds Stall(250);
+    using Progress = std::pair<std::uint64_t, std::uint64_t>;
+    std::vector<std::chrono::milliseconds> waits;
+    std::uint64_t completed = 0;
+    const bool serials = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return waits.size() == 4;
+    }, [&] { return Progress{completed++, 0}; }, Stall);
+    check(serials && waits.size() == 4, "the wait gave up while submissions kept completing: " + std::to_string(waits.size()) + " waits");
+    check(std::ranges::all_of(waits, [&](auto timeout) { return timeout == Stall; }), "a wait was not given the whole stall limit");
+    waits.clear();
+    std::uint64_t packets = 0;
+    const bool packetsOnly = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return waits.size() == 3;
+    }, [&] { return Progress{7, packets++}; }, Stall);
+    check(packetsOnly && waits.size() == 3, "the wait gave up while packets of one submission kept finishing: " + std::to_string(waits.size()) + " waits");
+    waits.clear();
+    std::uint64_t moved = 0;
+    const bool stalled = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return false;
+    }, [&] { return Progress{std::min<std::uint64_t>(moved++, 2), 0}; }, Stall);
+    check(!stalled && waits.size() == 3, "the wait did not give up after one stall limit without progress: " + std::to_string(waits.size()) + " waits");
+    waits.clear();
+    const bool hung = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return false;
+    }, [] { return Progress{5, 9}; }, Stall);
+    check(!hung && waits.size() == 1, "a hung wait was retried although nothing progressed");
+    AgcDriverWaitIdle_nid_postfix();
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto began = std::chrono::steady_clock::now();
+    const bool idle = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitIdleFor(timeout); }, [&] { return driver.WorkProgress(); }, Stall);
+    check(idle && std::chrono::steady_clock::now() - began < Stall, "the idle driver did not end the wait at once");
+    testOutOfOrderCompletionsCountAsProgress();
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc > 1 && std::string(argv[1]) == "stall") {
+            testStallStopsOnlyWithoutProgress();
+            std::puts("frame capture stall tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]).starts_with("before_")) {
+            testRecorderBeforeFirstSubmission(argv[1]);
+            std::puts("frame capture first submission tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "waiting_log") {
+            testWaitingRecorderReportsProgress();
+            std::puts("frame capture waiting log tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "rewind") {
+            testRewindTailFramesCount();
+            std::puts("frame capture rewind tail tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "startup") {
+            testRecorderStartsAfterAdmittedCalls();
+            std::puts("frame capture startup tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "waiting") {
+            testWaitingRecorderAdmitsBesideBlockedFlip();
+            std::puts("frame capture waiting recorder tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "rewind_held") {
+            testRewindReleasedAfterCall();
+            std::puts("frame capture busy boundary tests passed");
+            return 0;
+        }
+        testEopFramesCountOnce();
+        testFlipsCountPerThread();
+        testSettledHoldsAdmissions();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAILED: %s\n", error.what());
+        return 1;
+    }
+    std::puts("frame capture EOP tests passed");
+    return 0;
+}

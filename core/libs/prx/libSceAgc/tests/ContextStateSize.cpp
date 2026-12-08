@@ -1,14 +1,13 @@
+#include "prx/libSceAgc/DcbState/include/ContextState.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
-
-extern "C" std::uint64_t APS5_VABI sceAgcDcbContextStateOpGetSize(std::uint32_t operation);
-extern "C" std::uint32_t* APS5_VABI sceAgcDcbContextStateOp_0100(CommandBuffer* buf, std::uint32_t operation);
 
 namespace {
 
@@ -37,12 +36,44 @@ void testSizes() {
         check(sceAgcDcbContextStateOp_0100(&buffer, operation) == words.data(), "context state op did not start at the cursor");
         const auto written = static_cast<std::uint64_t>(buffer.cursor_up - words.data()) * sizeof(std::uint32_t);
         check(written == sizes[operation], "context state size differs from the written packets");
+        if (operation == 1) {
+            continue;
+        }
+
+        std::array<std::uint32_t, 64> unversionedWords{};
+        CommandBuffer unversionedBuffer{unversionedWords.data(), unversionedWords.data() + unversionedWords.size(),
+                                        unversionedWords.data(), unversionedWords.data() + unversionedWords.size(),
+                                        nullptr, nullptr, 0};
+        check(sceAgcDcbContextStateOp(&unversionedBuffer, operation) == unversionedWords.data(), "context state op did not start at the cursor");
+        const auto unversionedWritten = static_cast<std::uint64_t>(unversionedBuffer.cursor_up - unversionedWords.data()) * sizeof(std::uint32_t);
+        check(unversionedWritten == sizes[operation], "context state size differs from the written packets");
+        check(words == unversionedWords, "unversioned context state op mismatch with versioned op");
     }
 }
 
-void testRejections() {
-    expectFailure([] { sceAgcDcbContextStateOpGetSize(4); });
-    expectFailure([] { sceAgcDcbContextStateOpGetSize(0xffffffffu); });
+void testConsolePush() {
+    std::array<std::uint32_t, 8> words{};
+    words.fill(0xdeadbeefu);
+    CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    const std::array<std::uint32_t, 5> expected{0xc0012800u, 0, 0x80018001u, 0xc0001200u, 1};
+    check(sceAgcDcbContextStateOp(&buffer, 1) == words.data(), "console context push did not start at the cursor");
+    check(std::equal(expected.begin(), expected.end(), words.begin()), "console context push packet mismatch");
+    check(buffer.cursor_up == words.data() + expected.size() && words[expected.size()] == 0xdeadbeefu, "console context push cursor advance mismatch");
+    check(sceAgcDcbContextStateOpGetSize(1) >= expected.size() * sizeof(std::uint32_t), "console context push is larger than its reported size");
+    std::array<std::uint32_t, 4> small{};
+    CommandBuffer full{small.data(), small.data() + small.size(), small.data(), small.data() + small.size(), nullptr, nullptr, 0};
+    expectFailure([&] { sceAgcDcbContextStateOp(&full, 1); });
+    check(full.cursor_up == small.data(), "a refused console context push advanced the cursor");
+    expectFailure([] { sceAgcDcbContextStateOp(nullptr, 1); });
+}
+
+void testInvalidOperations() {
+    for (const std::uint32_t operation : {4u, 15u, 16u, 0xffu, 0x100u, 0x103u, 0xffffffffu}) {
+        check(sceAgcDcbContextStateOpGetSize(operation) == 0, "an invalid context state operation did not return size 0");
+    }
+    std::array<std::uint32_t, 64> words{};
+    CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    expectFailure([&] { sceAgcDcbContextStateOp_0100(&buffer, 4); });
 }
 
 }
@@ -50,7 +81,8 @@ void testRejections() {
 int main() {
     try {
         testSizes();
-        testRejections();
+        testConsolePush();
+        testInvalidOperations();
         LibcRunShutdown_nid_postfix();
         std::puts("AGC context state size tests passed");
         return 0;

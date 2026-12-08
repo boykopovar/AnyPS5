@@ -1,3 +1,6 @@
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
@@ -14,35 +17,12 @@
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
-
-extern "C" {
-int APS5_VABI open_nid_postfix(const char*, int, int);
-int APS5_VABI close_nid_postfix(int);
-int APS5_VABI pipe_nid_postfix(int*);
-int* APS5_VABI __error_nid_postfix();
-std::int64_t APS5_VABI read_nid_postfix(int, void*, std::uint64_t);
-std::int64_t APS5_VABI write_nid_postfix(int, const char*, std::int64_t);
-std::int64_t APS5_VABI _read_nid_postfix(int, void*, std::size_t);
-std::int64_t APS5_VABI _write_nid_postfix(int, const void*, std::size_t);
-std::int64_t APS5_VABI lseek_nid_postfix(int, std::int64_t, int);
-std::int64_t APS5_VABI pread_nid_postfix(int, void*, std::size_t, std::int64_t);
-std::int64_t APS5_VABI pwrite_nid_disambig1_nid_postfix(int, const void*, std::size_t, std::int64_t);
-std::int64_t APS5_VABI sceKernelRead(int, void*, std::size_t);
-std::int64_t APS5_VABI sceKernelWrite(int, const void*, std::size_t);
-std::int64_t APS5_VABI sceKernelLseek(int, std::int64_t, int);
-int APS5_VABI sceKernelStat(const char*, FileStat*);
-int APS5_VABI sceKernelUnlink(const char*);
-int APS5_VABI sceKernelTruncate_nid_postfix(const char*, std::int64_t);
-int APS5_VABI sceKernelUtimes_nid_postfix(const char*, const void*);
-int APS5_VABI sceKernelMkdir(const char*, std::uint16_t);
-int APS5_VABI sceKernelRmdir(const char*);
-int APS5_VABI sceKernelRename(const char*, const char*);
-}
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -140,15 +120,29 @@ int main() {
     RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(descriptor, payload, oversized, 0); }, EINVAL);
     RequirePosixFailure([&] { return read_nid_postfix(-1, buffer, oversized); }, EINVAL);
     RequirePosixFailure([&] { return write_nid_postfix(-1, payload, -1); }, EINVAL);
+    RequirePosixFailure([&] { return pread_nid_postfix(-1, buffer, 1, 0); }, EBADF);
+    RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(-1, payload, 1, 0); }, EBADF);
+    RequirePosixFailure([&] { return pread_nid_postfix(descriptor, buffer, 1, -1); }, EINVAL);
+    RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(descriptor, payload, 1, -1); }, EINVAL);
+    RequirePosixFailure([&] { return pread_nid_postfix(descriptor, nullptr, 1, 0); }, EFAULT);
+    RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(descriptor, nullptr, 1, 0); }, EFAULT);
+    Require(pread_nid_postfix(descriptor, nullptr, 0, 0) == 0);
+    Require(pwrite_nid_disambig1_nid_postfix(descriptor, nullptr, 0, 0) == 0);
+    RequirePosixFailure([&] { return pread_nid_postfix(-1, nullptr, 0, 0); }, EBADF);
+    RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(-1, nullptr, 0, 0); }, EBADF);
 #ifdef _WIN32
+    int ends[2]{};
+    Require(::_pipe(ends, 64, _O_BINARY) == 0);
     errno = EACCES;
     bool limitDiagnosticPreserved = false;
     try {
-        write_nid_postfix(descriptor, payload, static_cast<std::int64_t>(std::numeric_limits<unsigned int>::max()) + 1);
+        write_nid_postfix(ends[1], payload, static_cast<std::int64_t>(std::numeric_limits<unsigned int>::max()) + 1);
+
     } catch (const std::runtime_error& error) {
         limitDiagnosticPreserved = std::string(error.what()).find("nbytes exceeds platform limit") != std::string::npos;
     }
     Require(limitDiagnosticPreserved && errno == EACCES);
+    Require(::_close(ends[0]) == 0 && ::_close(ends[1]) == 0);
 #endif
     char direct[1]{};
     Require(sceKernelRead(-1, direct, 1) == static_cast<std::int32_t>(0x80020009u));
@@ -160,6 +154,14 @@ int main() {
     Require(sceKernelWrite(descriptor, nullptr, 0) == 0);
     Require(sceKernelRead(-1, nullptr, 0) == static_cast<std::int32_t>(0x80020009u));
     Require(sceKernelWrite(-1, nullptr, 0) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelPread(-1, direct, 1, 0) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelPwrite(-1, direct, 1, 0) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelPread(descriptor, nullptr, 1, 0) == static_cast<std::int32_t>(0x8002000eu));
+    Require(sceKernelPwrite(descriptor, nullptr, 1, 0) == static_cast<std::int32_t>(0x8002000eu));
+    Require(sceKernelPread(descriptor, direct, 1, -1) == static_cast<std::int32_t>(0x80020016u));
+    Require(sceKernelPwrite(descriptor, direct, 1, -1) == static_cast<std::int32_t>(0x80020016u));
+    Require(sceKernelPread(descriptor, nullptr, 0, 0) == 0);
+    Require(sceKernelPwrite(descriptor, nullptr, 0, 0) == 0);
     FileStat nullStat{};
     Require(sceKernelStat(nullptr, &nullStat) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelStat(nullptr, nullptr) == static_cast<std::int32_t>(0x8002000eu));
@@ -169,7 +171,7 @@ int main() {
     Require(sceKernelMkdir(nullptr, 0777) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelRmdir(nullptr) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelRename(nullptr, "dest") == static_cast<std::int32_t>(0x8002000eu));
-    Require(sceKernelRename("src", nullptr) == static_cast<std::int32_t>(0x8002000eu));
+    Require(sceKernelRename("src", nullptr) == static_cast<std::int32_t>(0x80020002u));
     Require(sceKernelRename(nullptr, nullptr) == static_cast<std::int32_t>(0x8002000eu));
     Require(close_nid_postfix(descriptor) == 0);
     const int readOnly = open_nid_postfix(fileName.c_str(), SCE_KERNEL_O_RDONLY, 0);
@@ -191,6 +193,29 @@ int main() {
     Require(_read_nid_postfix(descriptors[0], pipeBuffer, sizeof(pipeBuffer)) == sizeof(pipeBuffer));
     Require(std::memcmp(pipeBuffer, pipePayload, sizeof(pipePayload)) == 0);
     Require(close_nid_postfix(descriptors[0]) == 0);
+    int capacityDescriptors[2] = {-1, -1};
+    Require(pipe_nid_postfix(capacityDescriptors) == 0);
+    std::string largePayload(8192, 'x');
+    Require(write_nid_postfix(capacityDescriptors[1], largePayload.data(), largePayload.size()) == static_cast<std::int64_t>(largePayload.size()));
+    Require(close_nid_postfix(capacityDescriptors[1]) == 0);
+    std::string largeBuffer(8192, '\0');
+    Require(_read_nid_postfix(capacityDescriptors[0], largeBuffer.data(), largeBuffer.size()) == static_cast<std::int64_t>(largeBuffer.size()));
+    Require(largeBuffer == largePayload);
+    Require(close_nid_postfix(capacityDescriptors[0]) == 0);
+#ifdef _WIN32
+    constexpr int GuestEpipe = 32;
+    int brokenPipe[2] = {-1, -1};
+    Require(pipe_nid_postfix(brokenPipe) == 0);
+    Require(close_nid_postfix(brokenPipe[0]) == 0);
+    RequirePosixFailure([&] { return write_nid_postfix(brokenPipe[1], pipePayload, 1); }, GuestEpipe);
+    RequirePosixFailure([&] { return _write_nid_postfix(brokenPipe[1], pipePayload, 1); }, GuestEpipe);
+    Require(sceKernelWrite(brokenPipe[1], pipePayload, 1) == static_cast<std::int32_t>(0x80020000u | GuestEpipe));
+    char brokenByte = 'b';
+    const KernelIovec brokenVector{&brokenByte, 1};
+    RequirePosixFailure([&] { return writev_nid_postfix(brokenPipe[1], &brokenVector, 1); }, GuestEpipe);
+    Require(sceKernelWritev(brokenPipe[1], &brokenVector, 1) == static_cast<std::int32_t>(0x80020000u | GuestEpipe));
+    Require(close_nid_postfix(brokenPipe[1]) == 0);
+#endif
 #ifndef _WIN32
     int nonBlockingPipe[2] = {-1, -1};
     Require(pipe_nid_postfix(nonBlockingPipe) == 0);

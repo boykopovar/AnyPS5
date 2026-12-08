@@ -1,117 +1,452 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
+#include <filesystem>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "SDL.h"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
+#include "prx/libSceVideoOut/include/DualSenseStatus.hpp"
+#include "prx/libScePad/include/PadTriggerEffect.hpp"
+#include "prx/libSceVideoOut/include/PadStatusSdl.hpp"
+#include "prx/libSceVideoOut/include/DualSenseHaptics.hpp"
+#include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
+#include "prx/libScePad/include/PadRumbleIntensity.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceVideoOut/include/HostVolumeInput.hpp"
+#include "prx/libScePad/include/HostVolumeSettings.hpp"
+#include "prx/libScePad/include/HostVolumeControl.hpp"
+#include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 
-PadInput::PadInput() : PadInput(Pad::LoadInputMapping()) {
+namespace {
+
+constexpr auto DefaultControllerButtons = [] {
+    using Pad::PadButton;
+    std::array<PadButton, SDL_CONTROLLER_BUTTON_MAX> buttons{};
+    buttons[SDL_CONTROLLER_BUTTON_A] = PadButton::Cross;
+    buttons[SDL_CONTROLLER_BUTTON_B] = PadButton::Circle;
+    buttons[SDL_CONTROLLER_BUTTON_X] = PadButton::Square;
+    buttons[SDL_CONTROLLER_BUTTON_Y] = PadButton::Triangle;
+    buttons[SDL_CONTROLLER_BUTTON_BACK] = PadButton::TouchPad;
+    buttons[SDL_CONTROLLER_BUTTON_START] = PadButton::Options;
+    buttons[SDL_CONTROLLER_BUTTON_LEFTSTICK] = PadButton::L3;
+    buttons[SDL_CONTROLLER_BUTTON_RIGHTSTICK] = PadButton::R3;
+    buttons[SDL_CONTROLLER_BUTTON_LEFTSHOULDER] = PadButton::L1;
+    buttons[SDL_CONTROLLER_BUTTON_RIGHTSHOULDER] = PadButton::R1;
+    buttons[SDL_CONTROLLER_BUTTON_DPAD_UP] = PadButton::Up;
+    buttons[SDL_CONTROLLER_BUTTON_DPAD_RIGHT] = PadButton::Right;
+    buttons[SDL_CONTROLLER_BUTTON_DPAD_DOWN] = PadButton::Down;
+    buttons[SDL_CONTROLLER_BUTTON_DPAD_LEFT] = PadButton::Left;
+    buttons[SDL_CONTROLLER_BUTTON_TOUCHPAD] = PadButton::TouchPad;
+    return buttons;
+}();
+
+void stopRumble(SDL_GameController* controller) {
+    SDL_GameControllerRumble(controller, 0, 0, 0);
+    if (SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) SDL_GameControllerRumbleTriggers(controller, 0, 0, 0);
 }
 
-PadInput::PadInput(Pad::InputConfiguration configuration) : keyboardMouse(std::move(configuration)) {
-    openFirstAvailableController();
+bool publishInputMapping(Pad::InputMappingStore& mappings, const std::string& titleId) {
+    Pad::InputConfiguration configuration;
+    std::string error;
+    if (!Pad::TryLoadInputMapping(titleId, configuration, error)) {
+        APS5_LOG_ERR("Pad: input mapping reload rejected, the previous mapping stays active: %s", error.c_str());
+        return false;
+    }
+    mappings.Publish(std::move(configuration));
+    return true;
+}
+
+std::string appTitleId() {
+    if (!std::filesystem::exists(ResolvePath_nid_no_patch("/app0/sce_sys/param.json")) && !std::filesystem::exists(ResolvePath_nid_no_patch("/app0/sce_sys/param.sfo"))) return {};
+    const auto titleId = GetAppTitleId_nid_postfix();
+    return std::string(titleId.value, std::find(titleId.value, titleId.value + sizeof(titleId.value), '\0'));
+}
+
+}
+
+PadInput::PadInput() : PadInput(Pad::LoadInputMapping(appTitleId())) {
+    HostVolumeConfigureFromEnvironment_nid_no_patch();
+    startInputMappingWatch();
+}
+
+static_assert(PAD_MAX_CONTROLLERS == AgcDriver::PadStatusSlots, "the pad status panel lists one line per controller slot");
+static_assert(PAD_MAX_CONTROLLERS == Pad::ControllerAssignmentSlots, "controller assignment must cover every pad slot");
+
+PadInput::PadInput(Pad::InputConfiguration configuration) : mappings(std::move(configuration)), appliedMapping(mappings.Snapshot()), keyboardMouse(*appliedMapping), statusProvider{[this] { return statusSnapshot(); }}, port0Mode(PadScriptActive_nid_postfix() ? Port0Presence::Mode::Default : Port0Presence::ConfiguredMode()), port0(port0Mode, false) {
+    static_cast<void>(Pad::RumblePercent());
+    static_cast<void>(Pad::RumblePausesOnFocusLoss());
+    identifyMode = Pad::IdentifyModeFromEnvironment();
+    openAvailableControllers();
+    port0 = Port0Presence::Presence(port0Mode, slots[0].controller != nullptr);
+    if (port0Mode == Port0Presence::Mode::Controller) applyPort0(port0.Connected());
 }
 
 PadInput::~PadInput() {
-    closeController();
+    mappingWatchStop = true;
+    if (mappingWatchThread.joinable()) mappingWatchThread.join();
+    for (int i = 0; i < PAD_MAX_CONTROLLERS; ++i) {
+        closeController(i);
+    }
+    if (controllerSubsystem) SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
 }
 
-void PadInput::openFirstAvailableController() {
-    if (controller != nullptr) return;
+void PadInput::openAvailableControllers() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
-    if ((SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER) == 0) {
-        if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
-            APS5_LOG_ERR("Pad: SDL game controller init failed: %s", SDL_GetError());
-            return;
-        }
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
+        APS5_LOG_ERR("Pad: SDL game controller init failed: %s", SDL_GetError());
+        return;
     }
+    controllerSubsystem = true;
     for (int deviceIndex = 0; deviceIndex < SDL_NumJoysticks(); ++deviceIndex) {
         if (!SDL_IsGameController(deviceIndex)) continue;
         openController(deviceIndex);
-        if (controller != nullptr) return;
     }
 }
 
 void PadInput::openController(int deviceIndex) {
-    if (controller != nullptr || !SDL_IsGameController(deviceIndex)) return;
-    controller = SDL_GameControllerOpen(deviceIndex);
-    if (controller == nullptr) {
+    if (!SDL_IsGameController(deviceIndex)) return;
+    const auto instanceId = SDL_JoystickGetDeviceInstanceID(deviceIndex);
+    for (int i = 0; i < PAD_MAX_CONTROLLERS; ++i) {
+        if (slots[i].controller != nullptr && slots[i].instanceId == instanceId) return;
+    }
+    std::array<bool, Pad::ControllerAssignmentSlots> occupied{};
+    bool hasFreeSlot = false;
+    for (int i = 0; i < PAD_MAX_CONTROLLERS; ++i) {
+        occupied[static_cast<std::size_t>(i)] = slots[i].controller != nullptr;
+        hasFreeSlot = hasFreeSlot || !occupied[static_cast<std::size_t>(i)];
+    }
+    if (!hasFreeSlot) return;
+    SDL_GameController* gc = SDL_GameControllerOpen(deviceIndex);
+    if (gc == nullptr) {
         APS5_LOG_ERR("Pad: could not open game controller %d: %s", deviceIndex, SDL_GetError());
         return;
     }
-    const char* name = SDL_GameControllerName(controller);
-    APS5_LOG_OUT("Pad: connected game controller: %s (type %d, sensors accel=%d gyro=%d, touchpads=%d, led=%d, trigger rumble=%d)",
-        name != nullptr ? name : "unknown", static_cast<int>(SDL_GameControllerGetType(controller)),
-        SDL_GameControllerHasSensor(controller, SDL_SENSOR_ACCEL) == SDL_TRUE, SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO) == SDL_TRUE,
-        SDL_GameControllerGetNumTouchpads(controller), SDL_GameControllerHasLED(controller) == SDL_TRUE, SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE);
-    enableSensors();
-    outputPending = true;
+    const char* controllerSerial = SDL_GameControllerGetSerial(gc);
+    const std::string serial = controllerSerial != nullptr ? controllerSerial : "";
+    const char* logSerial = std::getenv("ANYPS5_PAD_LOG_CONTROLLER_SERIAL");
+    if (logSerial != nullptr && std::strcmp(logSerial, "1") == 0) {
+        APS5_LOG_OUT("Pad: SDL controller %d serial: %s", deviceIndex, serial.empty() ? "<unavailable>" : serial.c_str());
+    }
+    const int slot = controllerAssignment.SelectSlot(serial, occupied);
+    if (slot < 0) {
+        SDL_GameControllerClose(gc);
+        return;
+    }
+    controllerAssignment.Connect(slot, serial);
+    slots[slot].controller = gc;
+    slots[slot].instanceId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc));
+    slots[slot].state = {};
+    slots[slot].outputSequence = 0;
+    slots[slot].outputState = {};
+    slots[slot].outputPending = true;
+    slots[slot].rumbleLive = false;
+    slots[slot].nextRumbleRefresh = {};
+    slots[slot].lightBar.Reset();
+    slots[slot].triggerEffect.Reset();
+    openStatus(slot);
+    slots[slot].identify = Pad::IdentifyScheduler{};
+    const char* name = SDL_GameControllerName(gc);
+    slots[slot].kind = PadKindFromSdl(SDL_GameControllerGetType(gc));
+    slots[slot].name = name != nullptr ? name : "";
+    APS5_LOG_OUT("Pad: connected game controller (slot %d): %s (type %d, sensors accel=%d gyro=%d, touchpads=%d, led=%d, trigger rumble=%d)",
+        slot, name != nullptr ? name : "unknown", static_cast<int>(SDL_GameControllerGetType(gc)),
+        SDL_GameControllerHasSensor(gc, SDL_SENSOR_ACCEL) == SDL_TRUE, SDL_GameControllerHasSensor(gc, SDL_SENSOR_GYRO) == SDL_TRUE,
+        SDL_GameControllerGetNumTouchpads(gc), SDL_GameControllerHasLED(gc) == SDL_TRUE, SDL_GameControllerHasRumbleTriggers(gc) == SDL_TRUE);
+    if (identifyMode != Pad::IdentifyMode::Off) {
+        if (SDL_GameControllerHasRumble(gc) == SDL_TRUE) {
+            slots[slot].identify.Bind(std::chrono::steady_clock::now(), static_cast<unsigned>(slot) + 1, identifyMode);
+        } else {
+            APS5_LOG_OUT("Pad: identify pulse skipped for slot %d: the controller has no rumble support", slot);
+        }
+    }
+    enableSensors(slot);
+    if (slot > 0) {
+        PadSetPortConnected_nid_postfix(slot, true);
+        UserServiceSetUserConnected_nid_postfix(slot, true);
+    }
+    if (slot == 0) openHaptics(gc);
 }
 
-void PadInput::enableSensors() {
+void PadInput::enableSensors(int slot) {
+    if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+    SDL_GameController* controller = slots[slot].controller;
     if (controller == nullptr) return;
-    const SDL_bool wanted = outputState.motionEnabled ? SDL_TRUE : SDL_FALSE;
+    const SDL_bool wanted = slots[slot].outputState.motionEnabled ? SDL_TRUE : SDL_FALSE;
     if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_ACCEL) == SDL_TRUE) SDL_GameControllerSetSensorEnabled(controller, SDL_SENSOR_ACCEL, wanted);
     if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO) == SDL_TRUE) SDL_GameControllerSetSensorEnabled(controller, SDL_SENSOR_GYRO, wanted);
 }
 
-void PadInput::closeController() {
-    if (controller == nullptr) return;
-    SDL_GameControllerClose(controller);
-    controller = nullptr;
-    controllerState = {};
+void PadInput::openStatus(int slot) {
+    if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+    PadClearTriggerStatus_nid_postfix(slot);
+    SDL_GameController* controller = slots[slot].controller;
+    if (controller == nullptr || SDL_GameControllerGetType(controller) != SDL_CONTROLLER_TYPE_PS5) return;
+    const char* path = SDL_GameControllerPath(controller);
+    if (path == nullptr) return;
+    slots[slot].statusHid = SDL_hid_open_path(path, 0);
+    if (slots[slot].statusHid == nullptr) {
+        APS5_LOG_ERR("Pad: could not open the DualSense trigger state report (slot %d): %s", slot, SDL_GetError());
+    }
+}
+
+void PadInput::pollStatus(int slot) {
+    if (slot < 0 || slot >= PAD_MAX_CONTROLLERS || slots[slot].statusHid == nullptr) return;
+    std::array<std::uint8_t, 78> report{};
+    while (true) {
+        const int read = SDL_hid_read_timeout(slots[slot].statusHid, report.data(), report.size(), 0);
+        if (read == 0) return;
+        if (read < 0) {
+            APS5_LOG_ERR("Pad: could not read the DualSense trigger state report (slot %d): %s", slot, SDL_GetError());
+            closeStatus(slot);
+            return;
+        }
+        DualSenseStatus::TriggerStatus status;
+        if (!DualSenseStatus::Parse(report.data(), static_cast<std::size_t>(read), status)) continue;
+        PadPublishTriggerStatus_nid_postfix(slot, status.leftEffect, status.leftStatus, status.rightEffect, status.rightStatus);
+    }
+}
+
+void PadInput::closeStatus(int slot) {
+    if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+    PadClearTriggerStatus_nid_postfix(slot);
+    if (slots[slot].statusHid == nullptr) return;
+    SDL_hid_close(slots[slot].statusHid);
+    slots[slot].statusHid = nullptr;
+}
+
+void PadInput::openHaptics(SDL_GameController* controller) {
+    if (controller == nullptr || SDL_GameControllerGetType(controller) != SDL_CONTROLLER_TYPE_PS5) return;
+    const char* path = SDL_GameControllerPath(controller);
+    if (path == nullptr) return;
+    bool bluetooth = false;
+    SDL_hid_device_info* devices = SDL_hid_enumerate(0x054c, 0);
+    for (auto* device = devices; device != nullptr; device = device->next) {
+        if (device->path != nullptr && std::strcmp(device->path, path) == 0) bluetooth = device->interface_number == -1;
+    }
+    SDL_hid_free_enumeration(devices);
+    if (!bluetooth) return;
+    haptics = SDL_hid_open_path(path, 0);
+    if (haptics == nullptr) {
+        APS5_LOG_ERR("Pad: could not open the Bluetooth DualSense for haptics: %s", SDL_GetError());
+        return;
+    }
+    hapticsRunning = true;
+    PadSetHapticStreamOpen_nid_postfix(true);
+    hapticsThread = std::thread([this] { streamHaptics(); });
+    APS5_LOG_CHARS_OUT("Pad: vibration ports play on the Bluetooth DualSense as haptics reports");
+}
+
+void PadInput::streamHaptics() {
+    std::uint8_t sequence = 0;
+    std::uint8_t counter = 0;
+    const auto write = [this](std::span<const std::uint8_t> report) {
+        if (SDL_hid_write(haptics, report.data(), report.size()) >= 0) return true;
+        APS5_LOG_ERR("Pad: a Bluetooth DualSense haptics report failed (%s); haptics stop until the controller reconnects", SDL_GetError());
+        hapticsRunning = false;
+        return false;
+    };
+    if (!write(DualSenseHaptics::PowerReport(sequence++))) return;
+    auto next = std::chrono::steady_clock::now() - DualSenseHaptics::ReportInterval;
+    while (hapticsRunning) {
+        std::array<std::int8_t, DualSenseHaptics::SamplesBytes> samples{};
+        if (!PadWaitTakeHapticBlock_nid_postfix(samples.data(), 50)) continue;
+        if (std::all_of(samples.begin(), samples.end(), [](std::int8_t sample) { return sample == 0; })) continue;
+        next = DualSenseHaptics::NextReport(next, std::chrono::steady_clock::now());
+        PreciseSleepUntil(next);
+        if (const auto due = hapticsReconfigureAt.load(); due != 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= due) {
+            hapticsReconfigureAt = 0;
+            if (!write(DualSenseHaptics::PowerReport(sequence++))) return;
+        }
+        if (!write(DualSenseHaptics::Report(sequence++, counter++, samples))) return;
+    }
+}
+
+void PadInput::closeHaptics() {
+    if (haptics == nullptr) return;
+    PadSetHapticStreamOpen_nid_postfix(false);
+    hapticsRunning = false;
+    if (hapticsThread.joinable()) hapticsThread.join();
+    SDL_hid_close(haptics);
+    haptics = nullptr;
+    hapticsRumbled = false;
+    hapticsReconfigureAt = 0;
+}
+
+void PadInput::closeController(int slot) {
+    if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+    closeStatus(slot);
+    if (slot == 0) closeHaptics();
+    if (slots[slot].controller == nullptr) return;
+    controllerAssignment.Disconnect(slot);
+    SDL_GameControllerClose(slots[slot].controller);
+    slots[slot].controller = nullptr;
+    slots[slot].instanceId = -1;
+    slots[slot].kind = AgcDriver::PadKind::Unknown;
+    slots[slot].name.clear();
+    slots[slot].state = {};
+    slots[slot].outputState = {};
+    slots[slot].outputPending = false;
+    if (slot > 0) {
+        PadSetPortConnected_nid_postfix(slot, false);
+        UserServiceSetUserConnected_nid_postfix(slot, false);
+    }
+}
+
+AgcDriver::PadStatusSnapshot PadInput::statusSnapshot() const {
+    AgcDriver::PadStatusSnapshot snapshot;
+    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        SDL_GameController* controller = slots[slot].controller;
+        if (controller == nullptr) continue;
+        auto& status = snapshot.slots[static_cast<std::size_t>(slot)];
+        status.connected = true;
+        status.kind = slots[slot].kind;
+        status.name = slots[slot].name;
+        status.power = PadPowerFromSdl(SDL_JoystickCurrentPowerLevel(SDL_GameControllerGetJoystick(controller)));
+    }
+    return snapshot;
+}
+
+void PadInput::reportStatus() {
+    AgcDriverPadStatusPoll_nid_postfix(&statusProvider);
+}
+
+void PadInput::applyPort0(bool connected) {
+    PadSetPortConnected_nid_postfix(0, connected);
+    UserServiceSetUserConnected_nid_postfix(0, connected);
+}
+
+void PadInput::updatePort0() {
+    if (const auto change = port0.Observe(slots[0].controller != nullptr, std::chrono::steady_clock::now())) applyPort0(*change);
 }
 
 void PadInput::applyOutput() {
-    PadOutputState fetched;
-    if (PadFetchOutput_nid_postfix(&outputSequence, &fetched)) {
-        const bool motionChanged = fetched.motionEnabled != outputState.motionEnabled;
-        outputState = fetched;
-        outputPending = true;
-        if (motionChanged) enableSensors();
-    }
-    if (controller == nullptr) return;
-    const auto now = std::chrono::steady_clock::now();
-    const bool isPs5 = SDL_GameControllerGetType(controller) == SDL_CONTROLLER_TYPE_PS5;
-    const auto large = isPs5 ? outputState.vibrationLarge : std::max(outputState.vibrationLarge, outputState.audioVibrationLarge);
-    const auto small = isPs5 ? outputState.vibrationSmall : std::max(outputState.vibrationSmall, outputState.audioVibrationSmall);
-    const bool rumbling = large != 0 || small != 0;
-    const bool triggerRumble = outputState.trigger[0].fallback != 0 || outputState.trigger[1].fallback != 0;
-    if (!outputPending) {
-        if ((rumbling || (triggerRumble && !isPs5)) && now >= nextRumbleRefresh) outputPending = true;
-        else return;
-    }
-    outputPending = false;
-    nextRumbleRefresh = now + std::chrono::milliseconds(700);
-    constexpr Uint32 rumbleMs = 2000;
-    SDL_GameControllerRumble(controller, static_cast<Uint16>(large * 257), static_cast<Uint16>(small * 257), rumbling ? rumbleMs : 0);
-    if (SDL_GameControllerHasLED(controller) == SDL_TRUE) {
-        if (outputState.lightBarValid) SDL_GameControllerSetLED(controller, outputState.lightBar[0], outputState.lightBar[1], outputState.lightBar[2]);
-        else SDL_GameControllerSetLED(controller, 0, 64, 255);
-    }
-    if (outputState.triggerTouched) {
-        if (isPs5) {
-            Uint8 effect[47] = {};
-            effect[0] = 0x04 | 0x08;
-            std::memcpy(effect + 10, outputState.trigger[1].effect, 11);
-            std::memcpy(effect + 21, outputState.trigger[0].effect, 11);
-            SDL_GameControllerSendEffect(controller, effect, sizeof(effect));
-        } else if (SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) {
-            SDL_GameControllerRumbleTriggers(controller, static_cast<Uint16>(outputState.trigger[0].fallback * 257), static_cast<Uint16>(outputState.trigger[1].fallback * 257), triggerRumble ? rumbleMs : 0);
+    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        PadOutputState fetched;
+        if (PadFetchOutputForPort_nid_postfix(slot, &slots[slot].outputSequence, &fetched)) {
+            const bool motionChanged = fetched.motionEnabled != slots[slot].outputState.motionEnabled;
+            slots[slot].outputState = fetched;
+            slots[slot].outputPending = true;
+            if (motionChanged) enableSensors(slot);
         }
+        SDL_GameController* controller = slots[slot].controller;
+        if (controller == nullptr) continue;
+        const auto now = std::chrono::steady_clock::now();
+        const bool isPs5 = SDL_GameControllerGetType(controller) == SDL_CONTROLLER_TYPE_PS5;
+        const auto large = std::max(slots[slot].outputState.vibrationLarge, slots[slot].outputState.audioVibrationLarge);
+        const auto small = std::max(slots[slot].outputState.vibrationSmall, slots[slot].outputState.audioVibrationSmall);
+        const unsigned rumblePercent = Pad::RumblePercent();
+        const auto motors = Pad::MakeRumbleCommand(large, small, rumblePercent, 2000);
+        const auto triggers = Pad::MakeRumbleCommand(slots[slot].outputState.trigger[0].fallback, slots[slot].outputState.trigger[1].fallback, rumblePercent, 2000);
+        const bool rumbling = motors.Active();
+        const bool triggerRumble = triggers.Active();
+        const bool triggerTouched = slots[slot].outputState.triggerTouched[0] || slots[slot].outputState.triggerTouched[1];
+        TriggerEffectCache::Effect effect{};
+        if (isPs5 && triggerTouched) effect = PadTriggerEffect::Build(slots[slot].outputState);
+        const bool effectPending = isPs5 && triggerTouched && slots[slot].triggerEffect.NeedsSend(effect);
+        if (SDL_GameControllerHasLED(controller) == SDL_TRUE) {
+            struct PlayerLedColor { Uint8 r, g, b; };
+            static constexpr PlayerLedColor defaultColors[4] = {
+                {0, 64, 255},
+                {255, 0, 0},
+                {0, 255, 0},
+                {255, 0, 128}
+            };
+            const auto& def = defaultColors[slot % 4];
+            const LightBarPacer::Color color = slots[slot].outputState.lightBarValid
+                ? LightBarPacer::Color{slots[slot].outputState.lightBar[0], slots[slot].outputState.lightBar[1], slots[slot].outputState.lightBar[2]}
+                : LightBarPacer::Color{def.r, def.g, def.b};
+            if (slots[slot].lightBar.Due(color, now)) slots[slot].lightBar.Result(color, now, SDL_GameControllerSetLED(controller, color[0], color[1], color[2]) == 0);
+        }
+        const bool suppressed = Pad::RumbleSuppressed(Pad::RumblePausesOnFocusLoss(), HostVolumeFocused_nid_no_patch());
+        if (suppressed && slots[slot].rumbleLive) {
+            stopRumble(controller);
+            slots[slot].rumbleLive = false;
+        }
+        const bool titleActive = suppressed || slots[slot].outputPending || rumbling || triggerRumble;
+        if (slots[slot].identify.Tick(now, titleActive, rumblePercent, [controller](std::uint16_t low, std::uint16_t high, std::uint32_t durationMs) {
+                SDL_GameControllerRumble(controller, low, high, durationMs);
+            })) continue;
+        if (!slots[slot].outputPending) {
+            if (effectPending || ((rumbling || (triggerRumble && !isPs5)) && now >= slots[slot].nextRumbleRefresh)) slots[slot].outputPending = true;
+            else continue;
+        }
+        if (!suppressed) {
+            slots[slot].outputPending = false;
+            slots[slot].nextRumbleRefresh = now + std::chrono::milliseconds(700);
+            SDL_GameControllerRumble(controller, motors.low, motors.high, motors.durationMs);
+            slots[slot].rumbleLive = rumbling || triggerRumble;
+        }
+        if (slot == 0 && haptics != nullptr) {
+            if (hapticsRumbled && !rumbling) hapticsReconfigureAt = (now + DualSenseHaptics::RumbleSettle).time_since_epoch().count();
+            hapticsRumbled = rumbling;
+        }
+        if (triggerTouched) {
+            if (isPs5) {
+                if (slots[slot].triggerEffect.NeedsSend(effect)) {
+                    slots[slot].triggerEffect.Result(effect, SDL_GameControllerSendEffect(controller, effect.data(), static_cast<int>(effect.size())) == 0);
+                }
+            } else if (!suppressed && SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) {
+                SDL_GameControllerRumbleTriggers(controller, triggers.low, triggers.high, triggers.durationMs);
+            }
+        }
+    }
+}
+
+bool PadInput::applyMappingSnapshot() {
+    auto snapshot = mappings.Snapshot();
+    if (snapshot == appliedMapping) return false;
+    appliedMapping = snapshot;
+    keyboardMouse.Replace(*snapshot);
+    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        if (slots[slot].controller != nullptr) slots[slot].state = sampleController(slot);
+    }
+    static_cast<void>(keyboardMouse.PadChordRequests(slots[0].state.buttons));
+    return true;
+}
+
+void PadInput::reloadInputMapping() {
+    if (!publishInputMapping(mappings, appTitleId())) return;
+    applyMappingSnapshot();
+    APS5_LOG_CHARS_OUT("Pad: input mapping reloaded");
+}
+
+void PadInput::startInputMappingWatch() {
+    const char* enabled = std::getenv("ANYPS5_INPUT_WATCH");
+    if (enabled == nullptr || std::string_view(enabled) != "1") return;
+    auto titleId = appTitleId();
+    auto watch = Pad::InputMappingWatch(Pad::InputMappingFileStamp(titleId));
+    mappingWatchThread = std::thread([this, titleId = std::move(titleId), watch = std::move(watch)]() mutable {
+        watchInputMapping(titleId, std::move(watch));
+    });
+    APS5_LOG_CHARS_OUT("Pad: watching the input mapping for changes (ANYPS5_INPUT_WATCH=1)");
+}
+
+void PadInput::watchInputMapping(std::string titleId, Pad::InputMappingWatch watch) {
+    while (!mappingWatchStop) {
+        for (int slice = 0; slice < 10 && !mappingWatchStop; ++slice) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (mappingWatchStop) return;
+        if (!watch.Poll(Pad::InputMappingFileStamp(titleId))) continue;
+        if (publishInputMapping(mappings, titleId)) APS5_LOG_CHARS_OUT("Pad: input mapping reloaded from a file change");
     }
 }
 
@@ -122,49 +457,53 @@ void PadInput::setMouseMode(bool enabled) {
     keyboardMouse.SetMouseMode(enabled);
 }
 
-PadInputState PadInput::sampleController() const {
-    PadInputState result;
-    if (controller == nullptr) return result;
-    const auto readButton = [this](SDL_GameControllerButton button) {
-        return SDL_GameControllerGetButton(controller, button) != 0;
-    };
-    const auto addButton = [&result, &readButton](SDL_GameControllerButton source, Pad::PadButton button) {
-        if (readButton(source)) result.buttons |= static_cast<std::uint32_t>(button);
-    };
-    addButton(SDL_CONTROLLER_BUTTON_A, Pad::PadButton::Cross);
-    addButton(SDL_CONTROLLER_BUTTON_B, Pad::PadButton::Circle);
-    addButton(SDL_CONTROLLER_BUTTON_X, Pad::PadButton::Square);
-    addButton(SDL_CONTROLLER_BUTTON_Y, Pad::PadButton::Triangle);
-    addButton(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, Pad::PadButton::L1);
-    addButton(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, Pad::PadButton::R1);
-    const auto type = SDL_GameControllerGetType(controller);
-    const bool viewPressed = type != SDL_CONTROLLER_TYPE_PS4 && type != SDL_CONTROLLER_TYPE_PS5 && readButton(SDL_CONTROLLER_BUTTON_BACK);
-    if (viewPressed) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::TouchPad);
-    addButton(SDL_CONTROLLER_BUTTON_START, Pad::PadButton::Options);
-    addButton(SDL_CONTROLLER_BUTTON_LEFTSTICK, Pad::PadButton::L3);
-    addButton(SDL_CONTROLLER_BUTTON_RIGHTSTICK, Pad::PadButton::R3);
-    addButton(SDL_CONTROLLER_BUTTON_DPAD_UP, Pad::PadButton::Up);
-    addButton(SDL_CONTROLLER_BUTTON_DPAD_RIGHT, Pad::PadButton::Right);
-    addButton(SDL_CONTROLLER_BUTTON_DPAD_DOWN, Pad::PadButton::Down);
-    addButton(SDL_CONTROLLER_BUTTON_DPAD_LEFT, Pad::PadButton::Left);
-    addButton(SDL_CONTROLLER_BUTTON_TOUCHPAD, Pad::PadButton::TouchPad);
+void PadInput::pauseMouseMode() {
+    setMouseMode(false);
+    mouseModePaused = true;
+    AgcDriverPadStatusMouseMode_nid_postfix(nullptr, false);
+}
 
-    const auto triggerValue = [this](SDL_GameControllerAxis axis) {
+void PadInput::showMouseModeStatus() const {
+    const auto* shortcut = keyboardMouse.MouseModeShortcut(MouseIsOpen_nid_no_patch());
+    AgcDriverPadStatusMouseMode_nid_postfix(shortcut, keyboardMouse.MouseMode());
+}
+
+PadInputState PadInput::sampleController(int slot) const {
+    PadInputState result;
+    if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return result;
+    SDL_GameController* controller = slots[slot].controller;
+    if (controller == nullptr) return result;
+    const auto type = SDL_GameControllerGetType(controller);
+    const bool hasPlayStationLayout = type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5;
+    bool touchpadButtonPressed = false;
+    for (std::size_t index = 0; index < DefaultControllerButtons.size(); ++index) {
+        const auto source = static_cast<SDL_GameControllerButton>(index);
+        const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasPlayStationLayout
+            ? Pad::PadButton::None : DefaultControllerButtons[index];
+        const auto button = appliedMapping->controllerButtons[index].value_or(defaultButton);
+        if (button == Pad::PadButton::None || SDL_GameControllerGetButton(controller, source) == 0) continue;
+        result.buttons |= static_cast<std::uint32_t>(button);
+        touchpadButtonPressed |= button == Pad::PadButton::TouchPad && source != SDL_CONTROLLER_BUTTON_TOUCHPAD;
+    }
+
+    const auto triggerValue = [controller](SDL_GameControllerAxis axis) {
         const auto value = std::clamp<int>(SDL_GameControllerGetAxis(controller, axis), 0, 32767);
         return static_cast<std::uint8_t>((value * 255 + 16383) / 32767);
     };
-    result.analogButtonsL2 = triggerValue(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-    result.analogButtonsR2 = triggerValue(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    result.analogButtonsL2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0
+        ? 255 : triggerValue(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    result.analogButtonsR2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0
+        ? 255 : triggerValue(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
     if (result.analogButtonsL2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
     if (result.analogButtonsR2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
 
-    const auto stick = [this](SDL_GameControllerAxis xAxis, SDL_GameControllerAxis yAxis, int deadzonePercent) {
+    const auto stick = [this, controller](SDL_GameControllerAxis xAxis, SDL_GameControllerAxis yAxis, int deadzonePercent) {
         return Pad::StickWithDeadzone(SDL_GameControllerGetAxis(controller, xAxis), SDL_GameControllerGetAxis(controller, yAxis), deadzonePercent);
     };
     const auto left = stick(SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, keyboardMouse.Configuration().settings.leftStickDeadzonePercent);
     const auto right = stick(SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, keyboardMouse.Configuration().settings.rightStickDeadzonePercent);
     result.sticks = {left[0], left[1], right[0], right[1]};
-    switch (SDL_GameControllerGetType(controller)) {
+    switch (type) {
         case SDL_CONTROLLER_TYPE_PS5: result.deviceKind = 1; break;
         case SDL_CONTROLLER_TYPE_PS4: result.deviceKind = 2; break;
         default: result.deviceKind = 3; break;
@@ -185,38 +524,55 @@ PadInputState PadInput::sampleController() const {
             float pressure = 0.0f;
             if (SDL_GameControllerGetTouchpadFinger(controller, 0, finger, &down, &x, &y, &pressure) != 0 || down == 0) continue;
             result.touch[finger].active = true;
-            result.touch[finger].x = static_cast<std::uint16_t>(std::clamp(x, 0.0f, 1.0f) * 1919.0f);
-            result.touch[finger].y = static_cast<std::uint16_t>(std::clamp(y, 0.0f, 1.0f) * 942.0f);
+            result.touch[finger].x = static_cast<std::uint16_t>(std::clamp(x, 0.0f, 1.0f) * (kTouchPadWidth - 1));
+            result.touch[finger].y = static_cast<std::uint16_t>(std::clamp(y, 0.0f, 1.0f) * (kTouchPadHeight - 1));
         }
     }
-    if (viewPressed && !result.touch[0].active && !result.touch[1].active) {
-        result.touch[0] = {true, 960, 471, 0};
+    if (touchpadButtonPressed && !result.touch[0].active && !result.touch[1].active) {
+        result.touch[0] = {true, kTouchPadWidth / 2, kTouchPadHeight / 2, 0};
     }
     return result;
 }
 
 void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
+    if (applyMappingSnapshot()) publish(window.FrameNumber(), 0);
     if (event.type == SDL_CONTROLLERDEVICEADDED) {
         openController(event.cdevice.which);
         return;
     }
-    if (event.type == SDL_CONTROLLERDEVICEREMOVED && controller != nullptr) {
-        const auto instanceId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller));
-        if (instanceId == event.cdevice.which) {
-            closeController();
-            openFirstAvailableController();
-            publish();
+    if (event.type == SDL_CONTROLLERDEVICEREMOVED) {
+        for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+            if (slots[slot].controller != nullptr && slots[slot].instanceId == event.cdevice.which) {
+                closeController(slot);
+                publish(window.FrameNumber(), slot);
+                break;
+            }
         }
         return;
     }
     if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP ||
         event.type == SDL_CONTROLLERAXISMOTION || event.type == SDL_CONTROLLERDEVICEREMAPPED) {
-        publish();
+        SDL_JoystickID which = -1;
+        if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP) which = event.cbutton.which;
+        else if (event.type == SDL_CONTROLLERAXISMOTION) which = event.caxis.which;
+        else if (event.type == SDL_CONTROLLERDEVICEREMAPPED) which = event.cdevice.which;
+        for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+            if (slots[slot].controller != nullptr && slots[slot].instanceId == which) {
+                slots[slot].state = sampleController(slot);
+                const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
+                    (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+                if (slot == 0 && (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP || trigger)) dispatchPadChords(window);
+                publish(window.FrameNumber(), slot);
+                return;
+            }
+        }
         return;
     }
     if (event.type == SDL_WINDOWEVENT) {
-        if (keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now()).releaseMouse) setMouseMode(false);
-        publish();
+        if (keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now()).releaseMouse) pauseMouseMode();
+        HostVolume volume;
+        if (window.Handle() != nullptr && ApplyHostFocusEvent(event, SDL_GetWindowID(window.Handle()), &volume)) APS5_LOG_ERR("%s", HostVolumeMessage(volume).c_str());
+        publish(window.FrameNumber(), 0);
         return;
     }
     // APS5_NO_PAD_INPUT=1 keeps a measurement run from reacting to keys or mouse buttons that reach
@@ -226,28 +582,137 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
         event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP;
     if (!input || ignoreInput) return;
     if (event.type == SDL_KEYDOWN && ImeCapturesKeyboard_nid_postfix()) return;
+    if (event.type != SDL_KEYUP && event.type != SDL_MOUSEBUTTONUP && ModalDialogCapturesInput_nid_postfix()) return;
     keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
+    static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
+    keyboardMouse.SetMouseTouchpad(mouseTouchpad);
+    static const bool mouseGyro = std::getenv("ANYPS5_MOUSE_GYRO") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_GYRO")) == "1";
+    keyboardMouse.SetMouseGyro(mouseGyro);
+    int viewportWidth = 0;
+    int viewportHeight = 0;
+    if (window.Handle() != nullptr) SDL_GetWindowSize(window.Handle(), &viewportWidth, &viewportHeight);
+    keyboardMouse.SetViewport(viewportWidth, viewportHeight);
     const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now());
-    if (requests.toggleFullscreen && window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle())) window.ToggleFullscreen();
-    if (requests.togglePerformanceOverlay && window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle())) AgcDriverTogglePerformanceOverlay_nid_postfix();
-    if (requests.toggleMouse) setMouseMode(!keyboardMouse.MouseMode());
-    if (event.type != SDL_MOUSEMOTION) publish();
+    const bool targetsWindow = window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle());
+    applyRequests(requests, targetsWindow, window);
+    if (requests.toggleMouse) {
+        setMouseMode(!keyboardMouse.MouseMode());
+        mouseModePaused = false;
+        showMouseModeStatus();
+    }
+    if (event.type != SDL_MOUSEMOTION) publish(window.FrameNumber(), 0);
 }
 
-void PadInput::Update() {
-    if (controller != nullptr) SDL_GameControllerUpdate();
+void PadInput::dispatchPadChords(DisplayWindow& window) {
+    const auto requests = keyboardMouse.PadChordRequests(slots[0].state.buttons);
+    if (ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix()) return;
+    const bool focused = window.Handle() != nullptr && SDL_GetKeyboardFocus() == window.Handle();
+    applyRequests(requests, focused, window);
+}
+
+void PadInput::applyRequests(const Pad::InputRequests& requests, bool windowFocused, DisplayWindow& window) {
+    if (requests.reloadInputMapping) reloadInputMapping();
+    if (requests.toggleFullscreen && windowFocused) window.ToggleFullscreen();
+    if (requests.toggleBorderless && windowFocused) window.ToggleBorderless();
+    if (requests.togglePerformanceOverlay && windowFocused) AgcDriverTogglePerformanceOverlay_nid_postfix();
+    if (requests.screenshot && windowFocused) AgcDriverRequestScreenshot_nid_postfix();
+    if (requests.showPadStatus && windowFocused) {
+        AgcDriverPadStatusShow_nid_postfix();
+        reportStatus();
+    }
+    if (windowFocused) {
+        HostVolume volume;
+        if (ApplyHostVolumeRequests(requests, &volume)) APS5_LOG_ERR("%s", HostVolumeMessage(volume).c_str());
+    }
+}
+
+void PadInput::Update(const DisplayWindow& window) {
+    const bool mappingChanged = applyMappingSnapshot();
+    if (!hostFocusSynced && window.Handle() != nullptr) {
+        hostFocusSynced = true;
+        HostVolume volume;
+        if (HostVolumeFocus_nid_no_patch(SDL_GetKeyboardFocus() == window.Handle(), &volume)) APS5_LOG_ERR("%s", HostVolumeMessage(volume).c_str());
+    }
+    bool anyController = false;
+    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        if (slots[slot].controller != nullptr) {
+            anyController = true;
+            break;
+        }
+    }
+    if (anyController) SDL_GameControllerUpdate();
+    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        if (slots[slot].controller != nullptr) pollStatus(slot);
+    }
+    updatePort0();
+    reportStatus();
     applyOutput();
-    if (controller != nullptr) controllerState = sampleController();
-    if (keyboardMouse.MouseMode() && SDL_GetKeyboardFocus() == nullptr) {
-        keyboardMouse.Release();
-        setMouseMode(false);
-        publish();
-        return;
+    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        if (slots[slot].controller != nullptr) {
+            slots[slot].state = sampleController(slot);
+        }
+    }
+    if (keyboardMouse.MouseMode() || mouseModePaused) {
+        auto* const focused = SDL_GetKeyboardFocus();
+        if (keyboardMouse.MouseMode() && focused == nullptr) {
+            keyboardMouse.Release();
+            pauseMouseMode();
+            publish(window.FrameNumber(), 0);
+            return;
+        }
+        if (mouseModePaused && focused != nullptr && focused == window.Handle()) {
+            mouseModePaused = false;
+            showMouseModeStatus();
+        }
     }
     const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
-    if (controller != nullptr || keyboardMouse.MouseMode() || changed) publish();
+    const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
+    const bool captureChanged = std::exchange(padCaptured, captured) != captured;
+    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged || mappingChanged) {
+        publish(window.FrameNumber(), 0);
+    }
+    for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        if (slots[slot].controller != nullptr) {
+            publish(window.FrameNumber(), slot);
+        }
+    }
 }
 
-void PadInput::publish() {
-    PadPublishInput_nid_postfix(keyboardMouse.Compose(controllerState));
+void PadInput::publish(std::uint64_t frame) {
+    for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
+        publish(frame, slot);
+    }
+}
+
+PadInputState PadInput::handOff(int slot, PadInputState state) {
+    auto& held = slots[slot].heldThroughCapture;
+    const bool imeCaptures = ImeCapturesPad_nid_postfix();
+    if (imeCaptures || ModalDialogCapturesInput_nid_postfix()) {
+        if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
+        if (slot == 0 && imeCaptures) ImePublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
+        else if (slot == 0) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
+        held = state.buttons;
+        PadInputState neutral;
+        neutral.hasMotion = false;
+        neutral.deviceKind = state.deviceKind;
+        neutral.intercepted = true;
+        return neutral;
+    }
+    held &= state.buttons;
+    state.buttons &= ~held;
+    if ((held & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 0;
+    if ((held & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0) state.analogButtonsR2 = 0;
+    return state;
+}
+
+void PadInput::publish(std::uint64_t frame, int slot) {
+    if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
+    if (slot == 0) {
+        const auto composed = port0.Connected() ? keyboardMouse.Compose(slots[0].state) : PadInputState{};
+        const auto state = handOff(0, composed);
+        PadPublishInput_nid_postfix(state);
+        if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr) VideoOutTelemetry::EmitPadIfChanged(*telemetry, telemetryFilter, frame, state);
+    } else {
+        PadPublishInputForPort_nid_postfix(slot, handOff(slot, slots[slot].state));
+    }
 }

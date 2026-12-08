@@ -1,12 +1,22 @@
+#include "prx/libSceAudioOut/include/AudioOut.hpp"
+#include "prx/libSceAudioOut/include/OutputDevice.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <prx/libc/include/General.hpp>
 
@@ -16,7 +26,12 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
+#include "prx/libSceAudioOut/include/HostGain.hpp"
+#include "prx/libScePad/include/HostVolumeControl.hpp"
 #include "AudioOutShutdown.hpp"
+#include "AudioOut2PadMix.hpp"
+#include "prx/libScePad/include/PadState.hpp"
+#include "prx/libScePad/include/PadRumbleIntensity.hpp"
 
 static constexpr int PORT_TYPE_MAIN = 0;
 static constexpr int PORT_TYPE_BGM = 1;
@@ -35,10 +50,13 @@ static constexpr int DEFAULT_PADSPK_MIX_LEVEL = 11626;
 static constexpr std::uint32_t FORMAT_MASK = 0xFFu;
 static constexpr std::uint64_t TARGET_LATENCY_US = 40000;
 static constexpr std::uint64_t DRAIN_TIMEOUT_US = 200000;
+static constexpr std::uint64_t DEFAULT_OUTPUT_CHECK_US = 1000000;
 static constexpr std::uint64_t DRAIN_SLEEP_US = 1000;
+static constexpr std::uint64_t DEVICE_RETRY_US = 2000000;
+static constexpr std::uint64_t DEVICE_OPEN_WAIT_US = 100000;
 static constexpr int MONITOR_TYPE_HDMI = 1;
 static constexpr std::uint32_t HDMI_MONITOR_INFO_SIZE = 0x180;
-static constexpr std::uint32_t EX_MONITOR_INFO_MIN_SIZE = 0xA0;
+static constexpr std::uint32_t EX_MONITOR_INFO_SIZE = 0x400;
 static constexpr std::uint32_t EX_OPEN_MODE_MAX = 10;
 static constexpr std::uint32_t EX_OPEN_MODES = 0x61F;
 static constexpr std::uint32_t EX_CONFIGURE_MODE_DEFAULT = 0xFF;
@@ -117,14 +135,46 @@ struct Port {
     int mixLevel = DEFAULT_VOLUME;
     std::uint64_t lastDataOutputTime = 0;
     std::uint64_t virtualQueueEnd = 0;
+    std::uint64_t nextDeviceRetry = 0;
+    std::uint64_t generation = 0;
+    bool opening = false;
+    AudioOut2PadLayout padLayout;
     SDL_AudioDeviceID device = 0;
     SDL_AudioSpec spec = {};
+    std::string defaultOutput;
+    std::uint64_t nextDefaultOutputCheck = 0;
+    HostGainRamp hostGain;
 };
 
-static std::mutex g_mutex;
+struct PortState {
+    std::mutex mutex;
+    Port ports[PORTS_MAX];
+    std::condition_variable deviceOpened;
+};
+
+static PortState& Ports() {
+    static auto* state = new PortState();
+    return *state;
+}
+
 static std::array<std::mutex, PORTS_MAX> g_outputMutexes;
-static Port g_ports[PORTS_MAX];
 static bool g_sdlInitialized = false;
+static std::uint64_t g_portGenerations = 0;
+
+static bool traceEnabled() {
+    static const bool enabled = std::getenv("APS5_TRACE_AUDIOOUT") != nullptr;
+    return enabled;
+}
+
+std::uint64_t AudioOutTraceOccurrence(std::atomic<std::uint64_t>& occurrences) {
+    if (!traceEnabled()) return 0;
+    const auto occurrence = ++occurrences;
+    return std::has_single_bit(occurrence) ? occurrence : 0;
+}
+
+static int portHandle(const Port& port) {
+    return static_cast<int>(&port - Ports().ports) + 1;
+}
 
 static bool ensureSdlAudio() {
     if (g_sdlInitialized) {
@@ -137,33 +187,182 @@ static bool ensureSdlAudio() {
     return true;
 }
 
-static bool openDevice(Port& port) {
-    if (!ensureSdlAudio()) {
-        return false;
+static std::string selectedOutputDevice(const char* requested) {
+    if (requested == nullptr || *requested == '\0') return SdlDefaultOutputDeviceName();
+    const int count = SDL_GetNumAudioDevices(0);
+    std::vector<std::string> names;
+    for (int index = 0; index < count; ++index) {
+        const char* name = SDL_GetAudioDeviceName(index, 0);
+        if (name != nullptr) names.emplace_back(name);
     }
+    if (FindOutputDevice(names, requested)) return requested;
+    std::string listed;
+    for (const auto& name : names) listed += "\n  " + name;
+    APS5_LOG_OUT("AudioOut: ANYPS5_AUDIO_DEVICE '%s' is not an output device; using the default. Output devices:%s\n", requested, listed.c_str());
+    return SdlDefaultOutputDeviceName();
+}
+
+struct DeviceSettings {
+    std::uint32_t freq = 0;
+    Format format = Format::Unknown;
+    int channels = 0;
+    std::uint32_t samplesNum = 0;
+};
+
+static DeviceSettings deviceSettings(const Port& port) {
+    return {port.freq, port.format, port.channels, port.samplesNum};
+}
+
+static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_AudioSpec& obtained, std::string& defaultOutput) {
+    if (SdlAudioReportsNoOutputEndpoint(SDL_GetCurrentAudioDriver(), SDL_GetNumAudioDevices(0))) return 0;
     SDL_AudioSpec desired{};
-    desired.freq = static_cast<int>(port.freq);
-    desired.format = sdlFormat(port.format);
-    desired.channels = static_cast<Uint8>(port.channels);
-    desired.samples = static_cast<Uint16>(port.samplesNum);
+    desired.freq = static_cast<int>(settings.freq);
+    desired.format = sdlFormat(settings.format);
+    desired.channels = static_cast<Uint8>(settings.channels);
+    desired.samples = static_cast<Uint16>(settings.samplesNum);
     desired.callback = nullptr;
+    const char* requested = std::getenv("ANYPS5_AUDIO_DEVICE");
+    const auto name = selectedOutputDevice(requested);
+    const SDL_AudioDeviceID device = SDL_OpenAudioDevice(name.empty() ? nullptr : name.c_str(), 0, &desired, &obtained, 0);
+    if (device != 0) SDL_PauseAudioDevice(device, 0);
+    defaultOutput = device != 0 && !(requested != nullptr && name == requested) ? name : std::string();
+    return device;
+}
+
+static bool openDevice(Port& port) {
+    if (!ensureSdlAudio()) return false;
     SDL_AudioSpec obtained{};
-    port.device = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
-    if (port.device == 0) {
-        return false;
-    }
+    port.device = openOutputDevice(deviceSettings(port), obtained, port.defaultOutput);
+    if (port.device == 0) return false;
     port.spec = obtained;
-    SDL_PauseAudioDevice(port.device, 0);
+    port.nextDefaultOutputCheck = sceKernelGetProcessTime() + DEFAULT_OUTPUT_CHECK_US;
     return true;
 }
 
-static void closeDevice(Port& port) {
-    if (port.device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) {
-        SDL_ClearQueuedAudio(port.device);
-        SDL_CloseAudioDevice(port.device);
+static bool openVibrationDevice(Port& port) {
+    if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
+    const int count = SDL_GetNumAudioDevices(0);
+    if (count < 0) throw std::runtime_error(std::string("AudioOut: could not enumerate controller sound cards: ") + SDL_GetError());
+    for (int index = 0; index < count; ++index) {
+        const char* name = SDL_GetAudioDeviceName(index, 0);
+        if (!AudioOut2IsPadAudioDevice(name)) continue;
+        const std::string controllerName(name);
+        SDL_AudioSpec native{};
+        if (SDL_GetAudioDeviceSpec(index, 0, &native) == 0 && native.channels != 0 && native.channels != AUDIO_OUT2_PAD_CHANNELS) continue;
+        port.padLayout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
+        SDL_AudioSpec desired{};
+        desired.freq = static_cast<int>(port.freq);
+        desired.format = AUDIO_F32SYS;
+        desired.channels = static_cast<Uint8>(port.padLayout.channels);
+        desired.samples = static_cast<Uint16>(port.samplesNum);
+        port.device = SDL_OpenAudioDevice(controllerName.c_str(), 0, &desired, &port.spec, 0);
+        if (port.device == 0) throw std::runtime_error(std::string("AudioOut: could not open the controller sound card: ") + SDL_GetError());
+        SDL_PauseAudioDevice(port.device, 0);
+        return true;
     }
+    return false;
+}
+
+static void closeHostDevice(SDL_AudioDeviceID device) {
+    if (device != 0 && SDL_WasInit(SDL_INIT_AUDIO) != 0) {
+        SDL_ClearQueuedAudio(device);
+        SDL_CloseAudioDevice(device);
+    }
+}
+
+static void closeDevice(Port& port) {
+    closeHostDevice(port.device);
     port.device = 0;
     port.spec = {};
+    port.defaultOutput.clear();
+}
+
+static bool defaultOutputChanged(Port& port) {
+    if (port.defaultOutput.empty()) return false;
+    const auto now = sceKernelGetProcessTime();
+    if (now < port.nextDefaultOutputCheck) return false;
+    port.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK_US;
+    const auto current = SdlDefaultOutputDeviceName();
+    return !current.empty() && current != port.defaultOutput;
+}
+
+static void replaceDeviceInBackground(std::size_t index, std::uint64_t generation, DeviceSettings settings, SDL_AudioDeviceID stopped) {
+    closeHostDevice(stopped);
+    SDL_AudioSpec obtained{};
+    std::string defaultOutput;
+    const SDL_AudioDeviceID device = openOutputDevice(settings, obtained, defaultOutput);
+    bool installed = false;
+    {
+        std::lock_guard<std::mutex> lock(Ports().mutex);
+        Port& port = Ports().ports[index];
+        if (port.used && port.generation == generation) {
+            port.opening = false;
+            port.device = device;
+            port.spec = device != 0 ? obtained : SDL_AudioSpec{};
+            port.nextDeviceRetry = device == 0 ? sceKernelGetProcessTime() + DEVICE_RETRY_US : 0;
+            port.defaultOutput = std::move(defaultOutput);
+            port.nextDefaultOutputCheck = sceKernelGetProcessTime() + DEFAULT_OUTPUT_CHECK_US;
+            installed = true;
+            static std::atomic<std::uint64_t> failures{0};
+            if (const auto occurrence = device == 0 ? AudioOutTraceOccurrence(failures) : 0)
+                std::fprintf(stderr, "[audioout] port %zu: the host device did not reopen (%s); output is paced and discarded until the retry in %llu ms (failure %llu)\n", index + 1, SDL_GetError(), static_cast<unsigned long long>(DEVICE_RETRY_US / 1000), static_cast<unsigned long long>(occurrence));
+        }
+    }
+    Ports().deviceOpened.notify_all();
+    if (!installed) closeHostDevice(device);
+}
+
+static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point& deadline) {
+    if (port.opening) return;
+    SDL_AudioDeviceID stopped = 0;
+    if (port.device == 0) {
+        if (port.nextDeviceRetry == 0 || sceKernelGetProcessTime() < port.nextDeviceRetry) return;
+    } else {
+        if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED && !defaultOutputChanged(port)) return;
+        if (port.type == PORT_TYPE_VIBRATION) {
+            closeDevice(port);
+        } else {
+            stopped = port.device;
+            port.device = 0;
+            port.spec = {};
+            port.defaultOutput.clear();
+        }
+    }
+    if (port.type == PORT_TYPE_VIBRATION) {
+        try {
+            openVibrationDevice(port);
+        } catch (const std::runtime_error& error) {
+            port.device = 0;
+            port.spec = {};
+            static std::atomic<std::uint64_t> failures{0};
+            if (const auto occurrence = AudioOutTraceOccurrence(failures))
+                std::fprintf(stderr, "[audioout] port %d: the controller sound card did not reopen (%s); the port runs without a device (failure %llu)\n", portHandle(port), error.what(), static_cast<unsigned long long>(occurrence));
+        }
+        return;
+    }
+    if (!ensureSdlAudio()) {
+        port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
+        closeHostDevice(stopped);
+        static std::atomic<std::uint64_t> failures{0};
+        if (const auto occurrence = AudioOutTraceOccurrence(failures))
+            std::fprintf(stderr, "[audioout] port %d: SDL audio is unavailable (%s); output is paced and discarded until the retry in %llu ms (failure %llu)\n", portHandle(port), SDL_GetError(), static_cast<unsigned long long>(DEVICE_RETRY_US / 1000), static_cast<unsigned long long>(occurrence));
+        return;
+    }
+    port.opening = true;
+    const auto index = static_cast<std::size_t>(&port - Ports().ports);
+    const std::uint64_t generation = port.generation;
+    try {
+        std::thread(replaceDeviceInBackground, index, generation, deviceSettings(port), stopped).detach();
+    } catch (const std::system_error&) {
+        port.opening = false;
+        port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
+        closeHostDevice(stopped);
+        return;
+    }
+    if (deadline == std::chrono::steady_clock::time_point{}) {
+        deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(DEVICE_OPEN_WAIT_US);
+    }
+    Ports().deviceOpened.wait_until(lock, deadline, [&] { return !port.opening || port.generation != generation; });
 }
 
 static constexpr std::uint32_t STD_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
@@ -218,10 +417,35 @@ static const void* prepareBuffer(const Port& port, const void* data, std::vector
     return buf.data();
 }
 
+static std::vector<float> prepareVibration(const Port& port, const void* data) {
+    checkedBufferSize(port.samplesNum, AUDIO_OUT2_PAD_CHANNELS, sizeof(float));
+    std::vector<std::uint8_t> prepared;
+    const auto* samples = prepareBuffer(port, data, prepared);
+    std::vector<float> pad(static_cast<std::size_t>(port.samplesNum) * AUDIO_OUT2_PAD_CHANNELS, 0.0f);
+    constexpr float unity[2] = {1.0f, 1.0f};
+    for (std::uint32_t frame = 0; frame < port.samplesNum; ++frame) {
+        float input[2]{};
+        for (int channel = 0; channel < port.channels; ++channel) {
+            const auto index = static_cast<std::size_t>(frame) * port.channels + channel;
+            input[channel] = formatIsFloat(port.format) ? static_cast<const float*>(samples)[index] : static_cast<const std::int16_t*>(samples)[index] / 32768.0f;
+        }
+        AudioOut2AccumulatePadFrame(AudioOut2Route::PadVibration, input, port.channels, unity, pad.data() + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
+    }
+    AudioOut2FinishPadMix(pad.data(), port.samplesNum);
+    return pad;
+}
+
 static void sleepUs(std::unique_lock<std::mutex>& lock, std::uint64_t us) {
     lock.unlock();
     PreciseSleepUs(us);
     lock.lock();
+}
+
+static void clearStalledQueue(const Port& port) {
+    static std::atomic<std::uint64_t> stalls{0};
+    if (const auto occurrence = AudioOutTraceOccurrence(stalls))
+        std::fprintf(stderr, "[audioout] port %d: device %u did not drain in %llu ms; discarded %u queued bytes (stall %llu)\n", portHandle(port), static_cast<unsigned>(port.device), static_cast<unsigned long long>(DRAIN_TIMEOUT_US / 1000), static_cast<unsigned>(SDL_GetQueuedAudioSize(port.device)), static_cast<unsigned long long>(occurrence));
+    SDL_ClearQueuedAudio(port.device);
 }
 
 static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex>& lock) {
@@ -229,7 +453,7 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         const std::uint64_t waitStart = sceKernelGetProcessTime();
         while (SDL_GetQueuedAudioSize(port.device) > 0) {
             if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
-                SDL_ClearQueuedAudio(port.device);
+                clearStalledQueue(port);
                 break;
             }
             sleepUs(lock, DRAIN_SLEEP_US);
@@ -238,12 +462,20 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
     }
 
     std::vector<std::uint8_t> prepareBuf;
-    const void* prepared = prepareBuffer(port, data, prepareBuf);
-    const std::uint32_t preparedSize = checkedBufferSize(port.samplesNum,
-        static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
-
-    const void* queueData = prepared;
-    const std::uint32_t queueSize = preparedSize;
+    std::vector<float> padFrames;
+    const void* queueData = nullptr;
+    std::uint32_t queueSize = 0;
+    if (port.type == PORT_TYPE_VIBRATION) {
+        queueSize = checkedBufferSize(port.samplesNum, port.padLayout.channels, sizeof(float));
+        const auto pad = prepareVibration(port, data);
+        padFrames.resize(static_cast<std::size_t>(port.samplesNum) * port.padLayout.channels);
+        AudioOut2WritePadFrames(pad.data(), port.padLayout, padFrames.data(), port.samplesNum, Pad::RumblePercent());
+        queueData = padFrames.data();
+    } else {
+        queueData = prepareBuffer(port, data, prepareBuf);
+        queueData = HostGainFilter(port.hostGain, HostVolumeGain_nid_no_patch(), queueData, formatIsFloat(port.format), port.samplesNum, static_cast<unsigned>(port.channels), prepareBuf);
+        queueSize = checkedBufferSize(port.samplesNum, static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
+    }
 
     const std::uint64_t bufferUs = port.freq != 0
         ? (1000000ULL * port.samplesNum) / port.freq
@@ -256,7 +488,7 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
 
     while (SDL_GetQueuedAudioSize(port.device) > minQueued) {
         if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
-            SDL_ClearQueuedAudio(port.device);
+            clearStalledQueue(port);
             break;
         }
         sleepUs(lock, DRAIN_SLEEP_US);
@@ -280,6 +512,30 @@ static void paceVirtualPort(Port& port, bool hasData, std::unique_lock<std::mute
     port.virtualQueueEnd += (1000000ULL * port.samplesNum) / port.freq;
 }
 
+static void outputVirtualPort(Port& port, const void* data, std::unique_lock<std::mutex>& lock) {
+    if (data != nullptr) {
+        checkedBufferSize(port.samplesNum, static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
+    }
+    const auto pad = port.type == PORT_TYPE_VIBRATION && data != nullptr ? prepareVibration(port, data) : std::vector<float>{};
+    paceVirtualPort(port, data != nullptr, lock);
+    const auto source = portHandle(port);
+    if (port.type == PORT_TYPE_VIBRATION && data == nullptr) PadClearLegacyAudioHaptics_nid_postfix(source);
+    if (!pad.empty() && PadHapticStreamOpen_nid_postfix()) {
+        PadSubmitHapticFrames_nid_postfix(pad.data() + AUDIO_OUT2_PAD_VIBRATION_LEFT, pad.data() + AUDIO_OUT2_PAD_VIBRATION_RIGHT, AUDIO_OUT2_PAD_CHANNELS, port.samplesNum, port.freq);
+    } else if (!pad.empty()) {
+        constexpr std::uint32_t grainFrames = 256;
+        const auto begin = port.virtualQueueEnd - (1000000ULL * port.samplesNum) / port.freq;
+        for (std::uint32_t frame = 0; frame < port.samplesNum;) {
+            const auto count = std::min(grainFrames, port.samplesNum - frame);
+            const auto start = begin + (1000000ULL * frame) / port.freq;
+            const auto end = begin + (1000000ULL * (frame + count)) / port.freq;
+            const auto rumble = AudioOut2RumbleFromPadFrames(pad.data() + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS, count);
+            PadQueueLegacyAudioHaptics_nid_postfix(source, start, end, rumble[0], rumble[1]);
+            frame += count;
+        }
+    }
+}
+
 static bool portTypeValid(int type) {
     return (type >= PORT_TYPE_MAIN && type <= PORT_TYPE_PADSPK) ||
            type == PORT_TYPE_VIBRATION ||
@@ -288,50 +544,92 @@ static bool portTypeValid(int type) {
 }
 
 static Port* getPort(int handle) {
+    if (handle <= 0 || handle > PORTS_MAX) return nullptr;
     const int idx = handle - 1;
-    if (idx < 0 || idx >= PORTS_MAX || !g_ports[idx].used) {
+    if (!Ports().ports[idx].used) {
         return nullptr;
     }
-    return &g_ports[idx];
+    return &Ports().ports[idx];
+}
+
+static bool g_closedMainHandles[PORTS_MAX];
+
+static int missingPortError(int handle) {
+    return handle > 0 && handle <= PORTS_MAX && g_closedMainHandles[handle - 1] ? -2144993279 : -2144993277;
 }
 
 static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     for (int i = 0; i < PORTS_MAX; i++) {
-        if (!g_ports[i].used) {
-            Port& port = g_ports[i];
+        if (!Ports().ports[i].used) {
+            Port& port = Ports().ports[i];
             port.used = true;
+            g_closedMainHandles[i] = false;
+            port.generation = ++g_portGenerations;
             port.type = type;
             port.samplesNum = len;
             port.freq = freq;
             port.format = format;
             port.channels = channelsForFormat(format);
             port.lastDataOutputTime = 0;
+            port.hostGain = HostGainRamp(freq / 100, HostVolumeGain_nid_no_patch());
             port.virtualQueueEnd = sceKernelGetProcessTime();
             port.mixLevel = type == PORT_TYPE_PADSPK ? DEFAULT_PADSPK_MIX_LEVEL : DEFAULT_VOLUME;
+            if (type == PORT_TYPE_VIBRATION) {
+                try {
+                    openVibrationDevice(port);
+                } catch (...) {
+                    port = Port{};
+                    throw;
+                }
+            }
             for (int c = 0; c < port.channels; c++) {
                 port.volume[c] = DEFAULT_VOLUME;
             }
             if (type != PORT_TYPE_VIBRATION && type != PORT_TYPE_EX && type != PORT_TYPE_SYS) {
-                openDevice(port);
+                if (!openDevice(port)) port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
             }
-            static const bool trace = std::getenv("APS5_TRACE_AUDIOOUT") != nullptr;
-            if (trace) std::fprintf(stderr, "[audioout] port %d: type %d, %u samples at %u Hz, format %d, device %u\n", i + 1, type, len, freq, static_cast<int>(format), static_cast<unsigned>(port.device));
+            if (traceEnabled()) std::fprintf(stderr, "[audioout] port %d: type %d, %u samples at %u Hz, format %d, device %u\n", i + 1, type, len, freq, static_cast<int>(format), static_cast<unsigned>(port.device));
             return i + 1;
         }
     }
     return -2144993275;
 }
 
+static std::atomic<bool> g_audioOut2Initialized{false};
+static std::atomic<bool> g_audioOutInitialized{false};
+static constexpr int SCE_AUDIO_OUT2_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x80268004);
+static constexpr int SCE_AUDIO_OUT_ERROR_ALREADY_INITIALIZED = static_cast<int>(0x8026000e);
+static constexpr int SCE_AUDIO_OUT_ERROR_INVALID_FORMAT = static_cast<int>(0x80260007);
+
+bool AudioOut2IsInitialized_nid_no_patch() {
+    return g_audioOut2Initialized.load();
+}
+
+void AudioOut2MarkInitialized_nid_no_patch() {
+    g_audioOut2Initialized.store(true);
+}
+
+bool AudioOut2TryInitialize_nid_no_patch() {
+    return !g_audioOut2Initialized.exchange(true);
+}
+
 extern "C" {
 
+int APS5_VABI sceAudioOut2Initialize(void) {
+    return g_audioOut2Initialized.exchange(true) ? SCE_AUDIO_OUT2_ERROR_ALREADY_INITIALIZED : 0;
+}
+
 int APS5_VABI sceAudioOutInit() {
+    if (g_audioOutInitialized.exchange(true)) return SCE_AUDIO_OUT_ERROR_ALREADY_INITIALIZED;
+    AudioOut2MarkInitialized_nid_no_patch();
     return 0;
 }
 
 int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len,
     std::uint32_t freq, std::uint32_t param) {
     (void)userId;
+    (void)index;
     if (!portTypeValid(type)) {
         return -2144993270;
     }
@@ -340,9 +638,6 @@ int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len
     }
     if (freq == 0) {
         return -2144993272;
-    }
-    if (index != 0) {
-        throw std::runtime_error("sceAudioOutOpen: index != 0 not supported");
     }
 
     Format format = Format::Unknown;
@@ -356,22 +651,26 @@ int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len
         case 6: format = Format::S16_8ChStd; break;
         case 7: format = Format::F32_8ChStd; break;
         default:
-            throw std::runtime_error("sceAudioOutOpen: unknown format param");
+            return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT;
     }
 
+    if (type == PORT_TYPE_VIBRATION && channelsForFormat(format) > 2) throw std::runtime_error("sceAudioOutOpen: vibration layouts above stereo are not implemented");
     return allocatePort(type, len, freq, format);
 }
 
 int APS5_VABI sceAudioOutClose(int handle) {
     if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return -2144993277;
     }
+    const bool wasMain = port->type == PORT_TYPE_MAIN;
     closeDevice(*port);
+    if (port->type == PORT_TYPE_VIBRATION) PadClearLegacyAudioHaptics_nid_postfix(handle);
     *port = Port{};
+    g_closedMainHandles[handle - 1] = wasMain;
     return 0;
 }
 
@@ -379,14 +678,16 @@ int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) try {
     const AudioOutCall call;
     if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::unique_lock<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return -2144993277;
     }
 
+    std::chrono::steady_clock::time_point reopenDeadline{};
+    reopenStoppedDevice(*port, lock, reopenDeadline);
     if (port->device == 0) {
-        paceVirtualPort(*port, ptr != nullptr, lock);
+        outputVirtualPort(*port, ptr, lock);
     } else {
         queueAudio(*port, ptr, lock);
     }
@@ -411,7 +712,7 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) 
     for (int index = 0; index < PORTS_MAX; ++index) {
         if (selected[index]) outputLocks[index] = std::unique_lock<std::mutex>(g_outputMutexes[index]);
     }
-    std::unique_lock<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(Ports().mutex);
 
     for (std::uint32_t i = 0; i < num; i++) {
         if (getPort(param[i].handle) == nullptr) {
@@ -420,10 +721,12 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) 
     }
 
     Port& first = *getPort(param[0].handle);
+    std::chrono::steady_clock::time_point reopenDeadline{};
     for (std::uint32_t i = 0; i < num; i++) {
         Port& port = *getPort(param[i].handle);
+        reopenStoppedDevice(port, lock, reopenDeadline);
         if (port.device == 0) {
-            paceVirtualPort(port, param[i].ptr != nullptr, lock);
+            outputVirtualPort(port, param[i].ptr, lock);
         } else {
             queueAudio(port, param[i].ptr, lock);
         }
@@ -443,24 +746,39 @@ int APS5_VABI sceAudioOutSetVolume(int handle, std::uint32_t flag, int* vol) {
     if (vol == nullptr) {
         return -2144993276;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
-        return -2144993277;
+        return missingPortError(handle);
+    }
+    if ((flag & 0xffu) == 0) {
+        return -2144993261;
     }
     const bool isStd = formatIsStd(port->format);
-    for (int i = 0; i < port->channels; i++, flag >>= 1u) {
-        if ((flag & 1u) == 0) {
+    std::array<int, 8> updatedVolumes{};
+    std::array<bool, 8> hasUpdated{};
+    for (int i = 0; i < port->channels; i++) {
+        const std::uint32_t srcIdx = isStd ? STD_8CH_MAP[i] : static_cast<std::uint32_t>(i);
+        if ((flag >> srcIdx & 1u) == 0) {
             continue;
         }
-        int srcIdx = i;
-        if (isStd) {
-            if (i == 4) srcIdx = 6;
-            else if (i == 5) srcIdx = 7;
-            else if (i == 6) srcIdx = 4;
-            else if (i == 7) srcIdx = 5;
+        int value = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&value, vol + srcIdx, sizeof(value));
+        errno = savedErrno;
+        if (!copied) {
+            return -2144993276;
         }
-        port->volume[i] = vol[srcIdx];
+        if (port->type == PORT_TYPE_MAIN && (value < 0 || value > 32768)) {
+            return -2144993271;
+        }
+        updatedVolumes[i] = value;
+        hasUpdated[i] = true;
+    }
+    for (int i = 0; i < port->channels; i++) {
+        if (hasUpdated[i]) {
+            port->volume[i] = updatedVolumes[i];
+        }
     }
     return 0;
 }
@@ -469,12 +787,18 @@ int APS5_VABI sceAudioOutGetLastOutputTime(int handle, std::uint64_t* outputTime
     if (outputTime == nullptr) {
         return -2144993276;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
-        return -2144993277;
+        return missingPortError(handle);
     }
-    *outputTime = port->lastDataOutputTime;
+    const std::uint64_t time = port->lastDataOutputTime;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(outputTime, &time, sizeof(time));
+    errno = savedErrno;
+    if (!copied) {
+        return -2144993276;
+    }
     return 0;
 }
 
@@ -482,44 +806,54 @@ int APS5_VABI sceAudioOutGetPortState(int handle, AudioOutPortState* state) {
     if (state == nullptr) {
         return -2144993276;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
-        return -2144993277;
+        return missingPortError(handle);
     }
-    state->rerouteCounter = 0;
-    state->volume = 127;
-    state->flag = 0;
-    state->activeState = 0;
-    state->reserved[0] = 0;
+    AudioOutPortState localState{};
+    localState.rerouteCounter = 0;
+    localState.volume = 127;
+    localState.flag = 0;
+    localState.activeState = 0;
+    localState.reserved[0] = 0;
     switch (port->type) {
         case PORT_TYPE_MAIN:
         case PORT_TYPE_BGM:
         case PORT_TYPE_AUDIO3D:
-            state->output = 1;
-            state->channel = static_cast<std::uint8_t>(port->channels > 2 ? 2 : port->channels);
+            localState.output = 1;
+            localState.channel = static_cast<std::uint8_t>(port->channels > 2 ? 2 : port->channels);
             break;
         case PORT_TYPE_VOICE:
         case PORT_TYPE_PERSONAL:
-            state->output = 0x40;
-            state->channel = 1;
+            localState.output = 0x40;
+            localState.channel = 1;
             break;
         case PORT_TYPE_PADSPK:
         case PORT_TYPE_VIBRATION:
-            state->output = 4;
-            state->channel = 1;
+            localState.output = 4;
+            localState.channel = 1;
             break;
         case PORT_TYPE_AUX:
-            state->output = 0x80;
-            state->channel = 0;
+            localState.output = 0x80;
+            localState.channel = 0;
             break;
         default:
             throw std::runtime_error("sceAudioOutGetPortState: unknown port type");
     }
+    static std::atomic<std::uint64_t> queries{0};
+    if (const auto occurrence = AudioOutTraceOccurrence(queries))
+        std::fprintf(stderr, "[audioout] GetPortState port %d: fixed state output 0x%x, channel %u, volume %u, reroute counter 0, flag 0 (query %llu)\n", handle, static_cast<unsigned>(localState.output), static_cast<unsigned>(localState.channel), static_cast<unsigned>(localState.volume), static_cast<unsigned long long>(occurrence));
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(state, &localState, sizeof(localState));
+    errno = savedErrno;
+    if (!copied) {
+        return -2144993276;
+    }
     return 0;
 }
 
-int APS5_VABI sceAudioOutDeviceIdOpen() {
+int APS5_VABI sceAudioOutDeviceIdOpen(std::uint64_t deviceId, std::int32_t type, std::int32_t index, std::uint32_t length, std::int32_t frequency, std::uint32_t parameter) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -529,7 +863,7 @@ int APS5_VABI sceAudioOutSysClose(int handle) {
         throw std::runtime_error("sceAudioOutSysClose: handle " + std::to_string(handle) + " is not an open Sys port");
     }
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr || port->type != PORT_TYPE_SYS) {
         throw std::runtime_error("sceAudioOutSysClose: handle " + std::to_string(handle) + " is not an open Sys port");
@@ -551,19 +885,17 @@ int APS5_VABI sceAudioOutSysConfigureOutput(int type, std::uint64_t flags, std::
     if (target != SYS_CONFIGURE_TARGET_HDMI) {
         throw std::runtime_error("sceAudioOutSysConfigureOutput: target " + std::to_string(target) + " not supported");
     }
+    static std::atomic<std::uint64_t> calls{0};
+    if (const auto occurrence = AudioOutTraceOccurrence(calls))
+        std::fprintf(stderr, "[audioout] SysConfigureOutput: HDMI TrueHD output accepted; the host output is not reconfigured (call %llu)\n", static_cast<unsigned long long>(occurrence));
     return 0;
 }
 
 int APS5_VABI sceAudioOutSysGetHdmiMonitorInfo(int type, void* info, std::uint32_t size) {
-    if (type != MONITOR_TYPE_HDMI) {
-        throw std::runtime_error("sceAudioOutSysGetHdmiMonitorInfo: monitor type " + std::to_string(type) + " not supported");
-    }
-    if (size != HDMI_MONITOR_INFO_SIZE) {
-        throw std::runtime_error("sceAudioOutSysGetHdmiMonitorInfo: size " + std::to_string(size) + " not supported");
-    }
-    if (info == nullptr) {
-        return -2144993276;
-    }
+    if (info == nullptr) return static_cast<int>(0x80260004);
+    if (size != HDMI_MONITOR_INFO_SIZE) return static_cast<int>(0x80260006);
+    if (type != MONITOR_TYPE_HDMI && type != 0x10) return static_cast<int>(0x8026000C);
+    if (type == 0x10) throw std::runtime_error("sceAudioOutSysGetHdmiMonitorInfo: monitor type 16 not supported");
     std::memset(info, 0, HDMI_MONITOR_INFO_SIZE);
     return 0;
 }
@@ -576,20 +908,21 @@ int APS5_VABI sceAudioOutSysOpen(int userId, std::uint32_t mode) {
     return allocatePort(PORT_TYPE_SYS, SYS_PORT_SAMPLES, SYS_PORT_FRAME_RATE, Format::S16_8Ch);
 }
 
-int APS5_VABI sceAudioOutSetMixLevelPadSpk(int handle, int mixLevel) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+int APS5_VABI sceAudioOutSetMainOutput() {
+    return 0;
+}
+
+int APS5_VABI sceAudioOutSetMixLevelPadSpk(int handle, std::uint32_t mixLevel) {
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return -2144993277;
     }
-    if (port->type != PORT_TYPE_PADSPK) {
-        return -2144993270;
-    }
     if (mixLevel > DEFAULT_VOLUME) {
         return -2144993260;
     }
-    if (mixLevel < 0) {
-        throw std::runtime_error("sceAudioOutSetMixLevelPadSpk: negative mix level not supported");
+    if (port->type != PORT_TYPE_PADSPK) {
+        return -2144993270;
     }
     port->mixLevel = mixLevel;
     return 0;
@@ -600,7 +933,7 @@ int APS5_VABI sceAudioOutExClose(int handle) {
         throw std::runtime_error("sceAudioOutExClose: handle " + std::to_string(handle) + " is not an open Ex port");
     }
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr || port->type != PORT_TYPE_EX) {
         throw std::runtime_error("sceAudioOutExClose: handle " + std::to_string(handle) + " is not an open Ex port");
@@ -622,20 +955,24 @@ int APS5_VABI sceAudioOutExConfigureOutput(int control, std::uint64_t flags, std
     if ((target < 1 || target > 3) && target != EX_CONFIGURE_TARGET_DEFAULT) {
         throw std::runtime_error("sceAudioOutExConfigureOutput: target " + std::to_string(target) + " not supported");
     }
+    static std::atomic<std::uint64_t> calls{0};
+    if (const auto occurrence = AudioOutTraceOccurrence(calls))
+        std::fprintf(stderr, "[audioout] ExConfigureOutput: mode 0x%x, target 0x%x accepted; the host output is not reconfigured (call %llu)\n", mode, target, static_cast<unsigned long long>(occurrence));
     return 0;
 }
 
 int APS5_VABI sceAudioOutExGetMonitorInfo(int type, int index, void* info, std::uint32_t size) {
-    if (type != 0 || index != 0) {
-        throw std::runtime_error("sceAudioOutExGetMonitorInfo: monitor " + std::to_string(type) + ", " + std::to_string(index) + " not supported");
-    }
-    if (size < EX_MONITOR_INFO_MIN_SIZE) {
-        throw std::runtime_error("sceAudioOutExGetMonitorInfo: size " + std::to_string(size) + " not supported");
-    }
-    if (info == nullptr) {
-        return -2144993276;
-    }
-    std::memset(info, 0, size);
+    if (type != 0) return static_cast<int>(0x80260003);
+    if (info == nullptr) return static_cast<int>(0x80260004);
+    if (size != EX_MONITOR_INFO_SIZE) return static_cast<int>(0x80260006);
+    const std::array<std::uint8_t, EX_MONITOR_INFO_SIZE> empty{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(info, empty.data(), empty.size());
+    errno = savedErrno;
+    if (!copied) return static_cast<int>(0x80260004);
+    static std::atomic<std::uint64_t> queries{0};
+    if (const auto occurrence = AudioOutTraceOccurrence(queries))
+        std::fprintf(stderr, "[audioout] ExGetMonitorInfo index %d: returned 0x%x zero bytes; no monitor capabilities are read from the host (query %llu)\n", index, EX_MONITOR_INFO_SIZE, static_cast<unsigned long long>(occurrence));
     return 0;
 }
 
@@ -646,6 +983,24 @@ int APS5_VABI sceAudioOutExOpen(int userId, std::uint32_t mode) {
     }
     const bool highRate = mode == 3 || mode == 4 || mode == 10;
     return allocatePort(PORT_TYPE_EX, highRate ? 1024 : 256, highRate ? 192000 : 48000, Format::S16Stereo);
+}
+
+int APS5_VABI sceAudioOutGetSystemState(AudioOutSystemState* state) {
+    if (state == nullptr) {
+        return -2144993276;
+    }
+    AudioOutSystemState localState{};
+    localState.loudness = 0.0f;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(state, &localState, sizeof(localState));
+    errno = savedErrno;
+    if (!copied) {
+        return -2144993276;
+    }
+    static std::atomic<std::uint64_t> queries{0};
+    if (const auto occurrence = AudioOutTraceOccurrence(queries))
+        std::fprintf(stderr, "[audioout] GetSystemState: reported loudness 0; the host mix is not measured (query %llu)\n", static_cast<unsigned long long>(occurrence));
+    return 0;
 }
 
 }

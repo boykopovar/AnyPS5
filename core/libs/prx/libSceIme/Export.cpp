@@ -1,16 +1,35 @@
+#include "prx/libc/include/general/ExportMacros.hpp"
+#include "prx/libSceIme/include/InventoryExports.hpp"
+#include "prx/libSceIme/include/Api.hpp"
+#include "prx/libSceIme/include/ImeClipboard.hpp"
+#include <atomic>
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceIme/include/ImeComposition.hpp"
+#include "prx/libSceIme/include/ImeFilterText.hpp"
+#include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
+#include "prx/libSceIme/include/ImeKeyboardView.hpp"
+#include "prx/libSceImeDialog/include/PadKeyboard.hpp"
+
+static_assert(sizeof(ImeEditText) == 64);
+static_assert(offsetof(ImeEvent, param) == 8);
+static_assert(sizeof(ImeVshCaretGeometry) == 16);
+static_assert(sizeof(ImeVshTextGeometry) == 16);
 
 namespace {
 
@@ -37,12 +56,18 @@ constexpr int ErrorInvalidMode = static_cast<int>(0x80bc0024u);
 constexpr int ErrorInvalidParam = static_cast<int>(0x80bc0030u);
 constexpr int ErrorInvalidAddress = static_cast<int>(0x80bc0031u);
 constexpr int ErrorInvalidReserved = static_cast<int>(0x80bc0032u);
+constexpr int ErrorInternal = static_cast<int>(0x80bc00ffu);
 constexpr uint32_t ValidKeyboardModes = 0x0000007f;
 constexpr uint32_t TypeNumber = 4;
 constexpr uint32_t ValidOptions = 0x00007bff;
 constexpr uint32_t OptionMultiline = 0x00000001;
 constexpr uint32_t OptionUseOver2K = 0x00004000;
 constexpr uint32_t EnterLabelLast = 3;
+constexpr uint32_t ExtendedSetPriority = 0x00000002;
+constexpr uint32_t ExtendedPriorityShift = 0x00000004;
+constexpr uint32_t PrioritySymbol = 2;
+constexpr uint32_t PriorityAccent = 3;
+constexpr uint32_t DisableController = 0x00000001;
 constexpr uint32_t AlignmentLast = 2;
 constexpr uint32_t PanelPriorityLast = 3;
 constexpr uint32_t MaxTextLength = 2048;
@@ -53,20 +78,48 @@ constexpr uint32_t EventUpdateText = 1;
 constexpr uint32_t EventUpdateCaret = 2;
 constexpr uint32_t EventPressClose = 4;
 constexpr uint32_t EventPressEnter = 5;
+#ifdef __APPLE__
+constexpr bool kAppleBuild = true;
+#else
+constexpr bool kAppleBuild = false;
+#endif
 constexpr uint32_t CaretMoveLeft = 1;
 constexpr uint32_t CaretMoveRight = 2;
 
+struct PendingInput {
+    ImeHostInput input;
+    std::u16string paste;
+    bool pad = false;
+    bool clear = false;
+};
+
 struct Session {
     Param param{};
+    ImeExtKeyboardFilter extKeyboardFilter = nullptr;
     std::u16string text;
     std::uint32_t caret = 0;
     std::deque<ImeEvent> events;
+    std::deque<PendingInput> hostInputs;
+    ImeComposition composition;
+    ImeDialog::PadKeyboardState keyboard;
+    std::uint64_t id = 0;
+    std::uint64_t revision = 0;
+};
+
+struct DeferredFilter {
+    std::u16string oldText;
 };
 
 std::mutex g_keyboardMutex;
 std::set<int32_t> g_openKeyboards;
 std::mutex g_imeMutex;
 std::optional<Session> g_session;
+std::atomic<ImeHostTextSink> g_textSink{nullptr};
+std::atomic<ImeHostPreeditSink> g_preeditSink{nullptr};
+std::atomic<ImeHostPadSink> g_padSink{nullptr};
+std::atomic<ImeHostClipboardSink> g_clipboardSink{nullptr};
+std::atomic<ImeKeyboardViewProvider> g_viewProvider{nullptr};
+std::uint64_t g_nextSessionId = 0;
 
 void PanelSize(const Param& param, uint32_t* width, uint32_t* height) {
     const uint32_t scale = (param.option & OptionUseOver2K) != 0 ? 2 : 1;
@@ -90,38 +143,35 @@ bool ValidText(const char16_t* text, std::size_t length, bool multiline) {
     return true;
 }
 
-std::size_t TextLength(const char16_t* text, std::size_t limit) {
-    std::size_t length = 0;
-    while (length < limit && text[length] != u'\0') ++length;
-    return length;
+bool ReadGuestText(const char16_t* source, std::size_t limit, std::u16string* outText) {
+    outText->clear();
+    if (limit == 0) return true;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    if (base == 0) return false;
+    const std::uintptr_t maxAddress = std::numeric_limits<std::uintptr_t>::max();
+    const int savedErrno = errno;
+    for (std::size_t i = 0; i < limit; ++i) {
+        if (i > (maxAddress - base) / sizeof(char16_t)) {
+            errno = savedErrno;
+            return false;
+        }
+        char16_t unit = u'\0';
+        const bool copied = GuestCopyIn_nid_no_patch(&unit, reinterpret_cast<const char16_t*>(base + i * sizeof(char16_t)), sizeof(unit));
+        if (!copied) {
+            errno = savedErrno;
+            return false;
+        }
+        if (unit == u'\0') break;
+        outText->push_back(unit);
+    }
+    errno = savedErrno;
+    return true;
 }
 
 std::u16string DecodeUtf8(const char* text, std::size_t size) {
     std::u16string units;
-    for (std::size_t i = 0; i < size;) {
-        const auto lead = static_cast<unsigned char>(text[i]);
-        std::uint32_t codePoint = 0;
-        std::size_t extra = 0;
-        if (lead < 0x80) codePoint = lead;
-        else if ((lead & 0xe0) == 0xc0) { codePoint = lead & 0x1f; extra = 1; }
-        else if ((lead & 0xf0) == 0xe0) { codePoint = lead & 0x0f; extra = 2; }
-        else if ((lead & 0xf8) == 0xf0) { codePoint = lead & 0x07; extra = 3; }
-        else throw std::invalid_argument("IME host input: invalid UTF-8 lead byte");
-        if (extra != 0 && i + extra >= size) throw std::invalid_argument("IME host input: truncated UTF-8 sequence");
-        for (std::size_t k = 1; k <= extra; ++k) {
-            const auto next = static_cast<unsigned char>(text[i + k]);
-            if ((next & 0xc0) != 0x80) throw std::invalid_argument("IME host input: invalid UTF-8 continuation byte");
-            codePoint = (codePoint << 6) | (next & 0x3f);
-        }
-        i += extra + 1;
-        if (codePoint >= 0x10000) {
-            codePoint -= 0x10000;
-            units.push_back(static_cast<char16_t>(0xd800 + (codePoint >> 10)));
-            units.push_back(static_cast<char16_t>(0xdc00 + (codePoint & 0x3ff)));
-        } else {
-            units.push_back(static_cast<char16_t>(codePoint));
-        }
-    }
+    for (const char32_t point : ImeHostText::DecodeUtf8Lenient(text, size, false))
+        ImeHostText::AppendUtf16(units, point);
     return units;
 }
 
@@ -155,7 +205,68 @@ void QueueCaretSteps(Session& session, uint32_t direction, std::size_t steps) {
     }
 }
 
-void Insert(Session& session, std::u16string units) {
+struct EditDelta {
+    std::uint32_t index = 0;
+    std::int32_t length = 0;
+};
+
+EditDelta ComputeEditDelta(const std::u16string& before, const std::u16string& after) {
+    std::size_t prefix = 0;
+    while (prefix < before.size() && prefix < after.size() && before[prefix] == after[prefix]) ++prefix;
+    std::size_t beforeTail = before.size();
+    std::size_t afterTail = after.size();
+    while (beforeTail > prefix && afterTail > prefix && before[beforeTail - 1] == after[afterTail - 1]) {
+        --beforeTail;
+        --afterTail;
+    }
+    return {static_cast<std::uint32_t>(prefix),
+            static_cast<std::int32_t>(afterTail - prefix) - static_cast<std::int32_t>(beforeTail - prefix)};
+}
+
+void NormalizeCaret(Session& session) {
+    if (session.caret > session.text.size()) session.caret = static_cast<std::uint32_t>(session.text.size());
+    if (session.caret > 0 && session.caret < session.text.size() &&
+        IsHighSurrogate(session.text[session.caret - 1]) && IsLowSurrogate(session.text[session.caret])) {
+        ++session.caret;
+    }
+}
+
+bool RunTextFilter(ImeTextFilter filter, const std::u16string& text, std::uint32_t maxLength, bool multiline,
+                   std::u16string* filtered) {
+    std::vector<char16_t> buffer(maxLength + 1, u'\0');
+    std::uint32_t length = maxLength;
+    if (filter(buffer.data(), &length, text.c_str(), static_cast<std::uint32_t>(text.size())) != 0) {
+        return false;
+    }
+    if (length > maxLength || !ValidText(buffer.data(), length, multiline)) {
+        return false;
+    }
+    filtered->assign(buffer.data(), buffer.data() + length);
+    return true;
+}
+
+void CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText) {
+    if (filtered) {
+        session.text = *filtered;
+        NormalizeCaret(session);
+    }
+    if (session.text == oldText) return;
+    SyncBuffers(session);
+    const EditDelta edit = ComputeEditDelta(oldText, session.text);
+    QueueText(session, EventUpdateText, edit.index, edit.length);
+}
+
+std::optional<DeferredFilter> CommitEdit(Session& session, const std::u16string& oldText, std::uint32_t plainIndex,
+                                         std::int32_t plainDelta) {
+    if (session.param.filter) {
+        return DeferredFilter{oldText};
+    }
+    SyncBuffers(session);
+    QueueText(session, EventUpdateText, plainIndex, plainDelta);
+    return std::nullopt;
+}
+
+std::optional<DeferredFilter> Insert(Session& session, std::u16string units) {
     const bool multiline = (session.param.option & OptionMultiline) != 0;
     std::u16string accepted;
     for (const char16_t unit : units) {
@@ -165,12 +276,12 @@ void Insert(Session& session, std::u16string units) {
     const std::size_t room = session.param.max_text_length - session.text.size();
     std::size_t count = std::min(accepted.size(), room);
     if (count > 0 && count < accepted.size() && IsHighSurrogate(accepted[count - 1])) --count;
-    if (count == 0) return;
+    if (count == 0) return std::nullopt;
     const uint32_t index = session.caret;
+    const std::u16string oldText = session.text;
     session.text.insert(index, accepted, 0, count);
     session.caret += static_cast<uint32_t>(count);
-    SyncBuffers(session);
-    QueueText(session, EventUpdateText, index, static_cast<int32_t>(count));
+    return CommitEdit(session, oldText, index, static_cast<int32_t>(count));
 }
 
 std::size_t UnitsBefore(const Session& session) {
@@ -185,97 +296,316 @@ std::size_t UnitsAfter(const Session& session) {
     return caret + 1 < session.text.size() && IsHighSurrogate(session.text[caret]) && IsLowSurrogate(session.text[caret + 1]) ? 2 : 1;
 }
 
-void Apply(Session& session, const ImeHostInput& input) {
+std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pending) {
+    const ImeHostInput& input = pending.input;
+    if (input.kind == ImeHostInputKind::Preedit) {
+        session.composition.Set(pending.paste, input.start, input.length);
+        return std::nullopt;
+    }
+    if (ImeRouteWhileComposing(session.composition, input.kind) == ImeCompositionRoute::Swallow) {
+        if (pending.pad) ImeDialog::PadKeyboardNoteInsert(session.keyboard, false);
+        return std::nullopt;
+    }
+    if (pending.clear) {
+        if (session.text.empty()) return std::nullopt;
+        const std::u16string oldText = session.text;
+        session.text.clear();
+        session.caret = 0;
+        return CommitEdit(session, oldText, 0, -static_cast<int32_t>(oldText.size()));
+    }
     switch (input.kind) {
         case ImeHostInputKind::Text: {
             std::size_t size = 0;
             while (size < sizeof(input.text) && input.text[size] != '\0') ++size;
-            Insert(session, DecodeUtf8(input.text, size));
-            return;
+            return Insert(session, DecodeUtf8(input.text, size));
         }
         case ImeHostInputKind::Backspace: {
             const std::size_t units = UnitsBefore(session);
-            if (units == 0) return;
+            if (units == 0) return std::nullopt;
+            const std::u16string oldText = session.text;
             session.caret -= static_cast<uint32_t>(units);
             session.text.erase(session.caret, units);
-            SyncBuffers(session);
-            QueueText(session, EventUpdateText, session.caret, -static_cast<int32_t>(units));
-            return;
+            return CommitEdit(session, oldText, session.caret, -static_cast<int32_t>(units));
         }
         case ImeHostInputKind::Delete: {
             const std::size_t units = UnitsAfter(session);
-            if (units == 0) return;
+            if (units == 0) return std::nullopt;
+            const std::u16string oldText = session.text;
             session.text.erase(session.caret, units);
-            SyncBuffers(session);
-            QueueText(session, EventUpdateText, session.caret, -static_cast<int32_t>(units));
-            return;
+            return CommitEdit(session, oldText, session.caret, -static_cast<int32_t>(units));
         }
         case ImeHostInputKind::Left: {
             const std::size_t units = UnitsBefore(session);
             session.caret -= static_cast<uint32_t>(units);
             QueueCaretSteps(session, CaretMoveLeft, units);
-            return;
+            return std::nullopt;
         }
         case ImeHostInputKind::Right: {
             const std::size_t units = UnitsAfter(session);
             session.caret += static_cast<uint32_t>(units);
             QueueCaretSteps(session, CaretMoveRight, units);
-            return;
+            return std::nullopt;
         }
         case ImeHostInputKind::Home: {
-            const std::size_t units = session.caret;
-            session.caret = 0;
+            std::size_t target = 0;
+            if (input.moveToLineBoundary && (session.param.option & OptionMultiline) != 0 && session.caret > 0) {
+                const std::size_t previous = session.text.find_last_of(u"\r\n", session.caret - 1);
+                if (previous != std::u16string::npos) target = previous + 1;
+            }
+            const std::size_t units = session.caret - target;
+            session.caret = static_cast<uint32_t>(target);
             QueueCaretSteps(session, CaretMoveLeft, units);
-            return;
+            return std::nullopt;
         }
         case ImeHostInputKind::End: {
-            const std::size_t units = session.text.size() - session.caret;
-            session.caret = static_cast<uint32_t>(session.text.size());
+            std::size_t target = session.text.size();
+            if (input.moveToLineBoundary && (session.param.option & OptionMultiline) != 0) {
+                const std::size_t next = session.text.find_first_of(u"\r\n", session.caret);
+                if (next != std::u16string::npos) target = next;
+            }
+            const std::size_t units = target - session.caret;
+            session.caret = static_cast<uint32_t>(target);
             QueueCaretSteps(session, CaretMoveRight, units);
-            return;
+            return std::nullopt;
         }
         case ImeHostInputKind::Enter:
-            if ((session.param.option & OptionMultiline) != 0) {
-                Insert(session, u"\n");
-            } else {
-                QueueText(session, EventPressEnter, session.caret, 0);
+            if (!pending.pad && (session.param.option & OptionMultiline) != 0) {
+                return Insert(session, u"\n");
             }
-            return;
+            if (const ImeHostClipboardSink clipboardSink = g_clipboardSink.load(); clipboardSink && ImeClipboard::CopyEnabled(std::getenv("ANYPS5_IME_COPY"), kAppleBuild) && !session.text.empty()) {
+                const std::string utf8 = ImeClipboard::Utf8(session.text);
+                clipboardSink(utf8.c_str(), utf8.size());
+            }
+            QueueText(session, EventPressEnter, session.caret, 0);
+            return std::nullopt;
         case ImeHostInputKind::Escape:
             QueueText(session, EventPressClose, session.caret, 0);
-            return;
+            return std::nullopt;
+        case ImeHostInputKind::Paste: {
+            const std::size_t before = session.text.size();
+            std::optional<DeferredFilter> deferred = Insert(session, pending.paste);
+            if (pending.pad) ImeDialog::PadKeyboardNoteInsert(session.keyboard, session.text.size() != before);
+            return deferred;
+        }
+        case ImeHostInputKind::Preedit:
+            return std::nullopt;
     }
     throw std::invalid_argument("IME host input: unknown input kind");
 }
 
-int ValidateOpen(const Param* param, const ExtendedParam* extended) {
+void QueuePad(Session& session, ImeHostInputKind kind, std::u16string text = {}, bool clear = false) {
+    PendingInput pending;
+    pending.input.kind = kind;
+    pending.paste = std::move(text);
+    pending.pad = true;
+    pending.clear = clear;
+    session.hostInputs.push_back(std::move(pending));
+}
+
+void ReceivePad(const ImeHostPad& pad) {
+    std::lock_guard lock(g_imeMutex);
+    if (!g_session) return;
+    Session& session = *g_session;
+    ImeDialog::PadKeyboardResult result = ImeDialog::PadKeyboardStep(session.keyboard, {pad.buttons, pad.leftX, pad.leftY, pad.l2}, ImeDialog::PadKeyboardState::Clock::now());
+    switch (result.edit) {
+        case ImeDialog::PadEdit::None:
+            break;
+        case ImeDialog::PadEdit::Insert:
+            QueuePad(session, ImeHostInputKind::Paste, std::move(result.text));
+            break;
+        case ImeDialog::PadEdit::Backspace:
+            QueuePad(session, ImeHostInputKind::Backspace);
+            break;
+        case ImeDialog::PadEdit::Clear:
+            QueuePad(session, ImeHostInputKind::Backspace, {}, true);
+            break;
+        case ImeDialog::PadEdit::CaretLeft:
+            QueuePad(session, ImeHostInputKind::Left);
+            break;
+        case ImeDialog::PadEdit::CaretRight:
+            QueuePad(session, ImeHostInputKind::Right);
+            break;
+        case ImeDialog::PadEdit::CaretHome:
+            QueuePad(session, ImeHostInputKind::Home);
+            break;
+        case ImeDialog::PadEdit::CaretEnd:
+            QueuePad(session, ImeHostInputKind::End);
+            break;
+    }
+    if (result.finish == ImeDialog::PadFinish::Done) QueuePad(session, ImeHostInputKind::Enter);
+    else if (result.finish == ImeDialog::PadFinish::Cancel) QueuePad(session, ImeHostInputKind::Escape);
+}
+
+ImeKeySymbol KeySymbol(const ImeDialog::PadKeyboardState& keyboard, ImeDialog::PadKeyGlyph glyph) {
+    switch (glyph) {
+        case ImeDialog::PadKeyGlyph::Shift:
+            return keyboard.caseState == ImeDialog::PadKeyboardCase::Upper ? ImeKeySymbol::ShiftFilled : keyboard.caseState == ImeDialog::PadKeyboardCase::CapsLock ? ImeKeySymbol::CapsLock : ImeKeySymbol::ShiftOutline;
+        case ImeDialog::PadKeyGlyph::Backspace: return ImeKeySymbol::Backspace;
+        case ImeDialog::PadKeyGlyph::ArrowLeft: return ImeKeySymbol::ArrowLeft;
+        case ImeDialog::PadKeyGlyph::ArrowRight: return ImeKeySymbol::ArrowRight;
+        case ImeDialog::PadKeyGlyph::ArrowUp: return ImeKeySymbol::ArrowUp;
+        case ImeDialog::PadKeyGlyph::ArrowDown: return ImeKeySymbol::ArrowDown;
+        case ImeDialog::PadKeyGlyph::None: break;
+    }
+    return ImeKeySymbol::None;
+}
+
+bool ProvideView(ImeKeyboardView& view) {
+    std::lock_guard lock(g_imeMutex);
+    if (!g_session) return false;
+    const Session& session = *g_session;
+    view.text = session.text;
+    view.caret = session.caret;
+    view.preedit = session.composition.text;
+    view.preeditCursor = session.composition.cursor;
+    view.preeditSelection = session.composition.selection;
+    view.rows = ImeDialog::PadKeyboardRows(session.keyboard);
+    view.columns = ImeDialog::PadKeyboardColumns();
+    view.keys.clear();
+    const ImeDialog::PadKey* selected = ImeDialog::PadKeyboardSelected(session.keyboard);
+    for (const auto& key : ImeDialog::PadKeyboardKeys(session.keyboard)) {
+        view.keys.push_back({key.row, key.column, key.columnSpan, key.rowSpan, ImeDialog::PadKeyboardLabel(session.keyboard, key), KeySymbol(session.keyboard, key.glyph), key.badge != nullptr ? std::u16string(key.badge) : std::u16string(), &key == selected});
+    }
+    return true;
+}
+
+ImeDialog::PadKeyboardOptions KeyboardOptions(const Param& param, const ExtendedParam* extended) {
+    ImeDialog::PadKeyboardOptions options;
+    options.multiline = (param.option & OptionMultiline) != 0;
+    options.currency = ImeDialog::PadKeyboardCurrencyFor(param.supported_languages);
+    options.enterLabel = param.enter_label;
+    if (extended != nullptr && (extended->option & ExtendedSetPriority) != 0) {
+        options.family = extended->priority == PrioritySymbol ? ImeDialog::PadKeyboardFamily::Symbols : extended->priority == PriorityAccent ? ImeDialog::PadKeyboardFamily::Specials : ImeDialog::PadKeyboardFamily::Latin;
+        if ((extended->option & ExtendedPriorityShift) != 0 && options.family != ImeDialog::PadKeyboardFamily::Symbols) options.caseState = ImeDialog::PadKeyboardCase::CapsLock;
+    }
+    return options;
+}
+
+void ClaimPanel() {
+    ImeHostPadSink noSink = nullptr;
+    if (!g_padSink.compare_exchange_strong(noSink, &ReceivePad)) return;
+    ImeKeyboardViewProvider noProvider = nullptr;
+    if (g_viewProvider.compare_exchange_strong(noProvider, &ProvideView)) return;
+    ImeHostPadSink sink = &ReceivePad;
+    g_padSink.compare_exchange_strong(sink, nullptr);
+}
+
+void ReleasePanel() {
+    ImeHostPadSink sink = &ReceivePad;
+    g_padSink.compare_exchange_strong(sink, nullptr);
+    ImeKeyboardViewProvider provider = &ProvideView;
+    g_viewProvider.compare_exchange_strong(provider, nullptr);
+}
+
+int ValidateOpen(const Param* param, const ExtendedParam* extended, Param* outParam = nullptr, ExtendedParam* outExt = nullptr, std::u16string* outText = nullptr) {
     if (!param) return ErrorInvalidAddress;
-    if (param->user_id == UserIdInvalid) return ErrorInvalidUserId;
-    if (param->type > TypeNumber) return ErrorInvalidType;
-    if (param->enter_label > EnterLabelLast) return ErrorInvalidEnterLabel;
-    if (param->input_method != 0) return ErrorInvalidInputMethod;
-    if ((param->option & ~ValidOptions) != 0) return ErrorInvalidOption;
-    if (param->max_text_length == 0 || param->max_text_length > MaxTextLength) return ErrorInvalidMaxTextLength;
-    if (!param->input_text_buffer) return ErrorInvalidInputTextBuffer;
-    const float maxX = (param->option & OptionUseOver2K) != 0 ? 3840.0f : 1920.0f;
-    const float maxY = (param->option & OptionUseOver2K) != 0 ? 2160.0f : 1080.0f;
-    if (!(param->posx >= 0.0f && param->posx < maxX)) return ErrorInvalidPosX;
-    if (!(param->posy >= 0.0f && param->posy < maxY)) return ErrorInvalidPosY;
-    if (param->horizontal_alignment > AlignmentLast) return ErrorInvalidHorizontalAlignment;
-    if (param->vertical_alignment > AlignmentLast) return ErrorInvalidVerticalAlignment;
+    Param localParam{};
+    const bool copiedParam = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam));
+    if (!copiedParam) return ErrorInvalidAddress;
+    if (localParam.user_id == UserIdInvalid) return ErrorInvalidUserId;
+    if (localParam.type > TypeNumber) return ErrorInvalidType;
+    if (localParam.enter_label > EnterLabelLast) return ErrorInvalidEnterLabel;
+    if (localParam.input_method != 0) return ErrorInvalidInputMethod;
+    if ((localParam.option & ~ValidOptions) != 0) return ErrorInvalidOption;
+    if (localParam.max_text_length == 0 || localParam.max_text_length > MaxTextLength) return ErrorInvalidMaxTextLength;
+    if (!localParam.input_text_buffer) return ErrorInvalidInputTextBuffer;
+    const float maxX = (localParam.option & OptionUseOver2K) != 0 ? 3840.0f : 1920.0f;
+    const float maxY = (localParam.option & OptionUseOver2K) != 0 ? 2160.0f : 1080.0f;
+    if (!(localParam.posx >= 0.0f && localParam.posx < maxX)) return ErrorInvalidPosX;
+    if (!(localParam.posy >= 0.0f && localParam.posy < maxY)) return ErrorInvalidPosY;
+    if (localParam.horizontal_alignment > AlignmentLast) return ErrorInvalidHorizontalAlignment;
+    if (localParam.vertical_alignment > AlignmentLast) return ErrorInvalidVerticalAlignment;
+    ExtendedParam localExt{};
     if (extended) {
-        if (extended->priority > PanelPriorityLast) return ErrorInvalidExtended;
-        for (const std::int8_t byte : extended->reserved) {
+        const bool copiedExt = GuestCopyIn_nid_no_patch(&localExt, extended, sizeof(localExt));
+        if (!copiedExt) return ErrorInvalidAddress;
+        if (localExt.priority > PanelPriorityLast) return ErrorInvalidExtended;
+        for (const std::int8_t byte : localExt.reserved) {
             if (byte != 0) return ErrorInvalidExtended;
         }
     }
-    if (!param->work || (reinterpret_cast<std::uintptr_t>(param->work) & 3u) != 0) return ErrorInvalidWork;
-    if (!param->handler) return ErrorInvalidHandler;
-    for (const std::int8_t byte : param->reserved) {
+    if (!localParam.work || (reinterpret_cast<std::uintptr_t>(localParam.work) & 3u) != 0) return ErrorInvalidWork;
+    if (!localParam.handler) return ErrorInvalidHandler;
+    for (const std::int8_t byte : localParam.reserved) {
         if (byte != 0) return ErrorInvalidReserved;
     }
-    const std::size_t length = TextLength(param->input_text_buffer, param->max_text_length);
-    if (!ValidText(param->input_text_buffer, length, (param->option & OptionMultiline) != 0)) return ErrorInvalidText;
+    std::u16string localText;
+    if (!ReadGuestText(localParam.input_text_buffer, localParam.max_text_length, &localText)) return ErrorInvalidAddress;
+    if (!ValidText(localText.data(), localText.size(), (localParam.option & OptionMultiline) != 0)) return ErrorInvalidText;
+    if (outParam) *outParam = localParam;
+    if (outExt) *outExt = localExt;
+    if (outText) *outText = std::move(localText);
+    return 0;
+}
+
+constexpr std::uint32_t ImeCheckTextLengthLimit = 0x800;
+
+bool ReadImeTextLength(const char16_t* text, std::uint32_t& length) {
+    if (text == nullptr) {
+        length = 0;
+        return true;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(text);
+    for (std::uint32_t index = 0; index < ImeCheckTextLengthLimit; ++index) {
+        const auto offset = static_cast<std::uintptr_t>(index) * sizeof(char16_t);
+        if (base > UINTPTR_MAX - offset) return false;
+        char16_t unit = u'\0';
+        const bool copied = GuestCopyIn_nid_no_patch(&unit, reinterpret_cast<const void*>(base + offset), sizeof(unit));
+        if (!copied) return false;
+        if (unit == u'\0') {
+            length = index;
+            return true;
+        }
+    }
+    length = ImeCheckTextLengthLimit;
+    return true;
+}
+
+int CheckEditTextInfo(const ImeEditText* info, std::uint8_t repair, const char* function) {
+    if (info == nullptr) NotImplemented_nid_no_patch(function);
+    ImeEditText localInfo{};
+    const bool copiedInfo = GuestCopyIn_nid_no_patch(&localInfo, info, sizeof(localInfo));
+    if (!copiedInfo) NotImplemented_nid_no_patch(function);
+
+    std::uint32_t textLength = 0;
+    if (!ReadImeTextLength(localInfo.str, textLength)) NotImplemented_nid_no_patch(function);
+
+    const std::uint32_t areaCount = std::min(localInfo.area_num, 4u);
+    localInfo.area_num = areaCount;
+    bool changed = false;
+    for (std::uint32_t index = 0; index < areaCount; ++index) {
+        ImeTextAreaProperty& area = localInfo.text_area[index];
+        const auto mode = static_cast<std::uint32_t>(area.mode);
+        if (mode < 2 || mode > 4) continue;
+        bool invalid = area.index > textLength;
+        if (!invalid) {
+            invalid = area.length < 0 || static_cast<std::uint32_t>(area.length) > textLength ||
+                      area.index + static_cast<std::uint32_t>(area.length) > textLength;
+        }
+        if (!invalid) continue;
+        if (repair == 0) return -3;
+        area.index = 0;
+        changed = true;
+    }
+
+    if (localInfo.caret_index > textLength) {
+        if (repair == 0) return -3;
+        localInfo.caret_index = textLength;
+        changed = true;
+    }
+
+    if (changed && (repair & 1u) != 0) {
+        const auto destination = reinterpret_cast<std::uintptr_t>(info);
+        if (destination > UINTPTR_MAX - 32u) NotImplemented_nid_no_patch(function);
+        const auto* source = reinterpret_cast<const unsigned char*>(&localInfo);
+        const int copyErrno = errno;
+        const bool copiedTail = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(destination + 32u), source + 32u, 32u);
+        errno = copyErrno;
+        if (!copiedTail) NotImplemented_nid_no_patch(function);
+        const bool copiedHead = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(destination), source, 32u);
+        errno = copyErrno;
+        if (!copiedHead) NotImplemented_nid_no_patch(function);
+    }
     return 0;
 }
 
@@ -284,33 +614,129 @@ int ValidateOpen(const Param* param, const ExtendedParam* extended) {
 extern "C" {
 
 void ImePublishInput_nid_postfix(const ImeHostInput& input) {
-    std::lock_guard lock(g_imeMutex);
-    if (g_session) Apply(*g_session, input);
+    if (input.kind == ImeHostInputKind::Preedit) {
+        std::size_t size = 0;
+        while (size < sizeof(input.text) && input.text[size] != '\0') ++size;
+        ImePublishPreedit_nid_postfix(input.text, size, input.start, input.length);
+        return;
+    }
+    {
+        std::lock_guard lock(g_imeMutex);
+        if (g_session) {
+            g_session->hostInputs.push_back({input, {}});
+            return;
+        }
+    }
+    const ImeHostTextSink sink = g_textSink.load();
+    if (sink == nullptr) return;
+    std::u16string units;
+    if (input.kind == ImeHostInputKind::Text) {
+        std::size_t size = 0;
+        while (size < sizeof(input.text) && input.text[size] != '\0') ++size;
+        units = DecodeUtf8(input.text, size);
+    }
+    sink(input.kind, units.data(), units.size());
+}
+
+void ImePublishPreedit_nid_postfix(const char* text, std::size_t size, std::int32_t start, std::int32_t length) {
+    if (text == nullptr) return;
+    std::u16string units = ImeHostText::PreeditUnits(text, size);
+    {
+        std::lock_guard lock(g_imeMutex);
+        if (g_session) {
+            ImeHostInput input;
+            input.kind = ImeHostInputKind::Preedit;
+            input.start = start;
+            input.length = length;
+            g_session->hostInputs.push_back({input, std::move(units)});
+            return;
+        }
+    }
+    const ImeHostPreeditSink sink = g_preeditSink.load();
+    if (sink != nullptr) sink(units.data(), units.size(), start, length);
+}
+
+void ImePublishPaste_nid_postfix(const char* text, std::size_t size) {
+    if (text == nullptr) return;
+    {
+        std::lock_guard lock(g_imeMutex);
+        if (g_session) {
+            std::u16string units = ImeHostText::ClipboardUnits(text, size, (g_session->param.option & OptionMultiline) != 0);
+            if (units.empty()) return;
+            ImeHostInput input;
+            input.kind = ImeHostInputKind::Paste;
+            g_session->hostInputs.push_back({input, std::move(units)});
+            return;
+        }
+    }
+    const ImeHostTextSink sink = g_textSink.load();
+    if (sink == nullptr) return;
+    const std::u16string units = ImeHostText::ClipboardUnits(text, size, false);
+    if (units.empty()) return;
+    sink(ImeHostInputKind::Paste, units.data(), units.size());
 }
 
 bool ImeCapturesKeyboard_nid_postfix() {
     std::lock_guard lock(g_imeMutex);
-    return g_session.has_value();
+    return g_session.has_value() || g_textSink.load() != nullptr;
+}
+
+void ImeSetHostTextSink_nid_no_patch(ImeHostTextSink sink) {
+    g_textSink = sink;
+}
+
+void ImeSetHostPreeditSink_nid_no_patch(ImeHostPreeditSink sink) {
+    g_preeditSink = sink;
+}
+
+bool ImeCapturesPad_nid_postfix() {
+    return g_padSink.load() != nullptr;
+}
+
+void ImePublishPad_nid_postfix(const ImeHostPad& pad) {
+    if (const ImeHostPadSink sink = g_padSink.load()) sink(pad);
+}
+
+void ImeSetHostPadSink_nid_no_patch(ImeHostPadSink sink) {
+    g_padSink = sink;
+}
+
+void ImeSetHostClipboardSink_nid_no_patch(ImeHostClipboardSink sink) {
+    g_clipboardSink = sink;
+}
+
+void ImeSetKeyboardViewProvider_nid_no_patch(ImeKeyboardViewProvider provider) {
+    g_viewProvider = provider;
+}
+
+bool ImeReadKeyboardView_nid_postfix(ImeKeyboardView& view) {
+    const ImeKeyboardViewProvider provider = g_viewProvider.load();
+    return provider != nullptr && provider(view);
 }
 
 int APS5_VABI sceImeOpen_nid_postfix(const Param* param, const ExtendedParam* extended) {
     std::lock_guard lock(g_imeMutex);
     if (g_session) return ErrorBusy;
-    if (const int error = ValidateOpen(param, extended)) return error;
-    if (param->filter) NotImplemented_nid_no_patch("sceImeOpen: text filter");
-    if (extended && extended->ext_keyboard_filter) NotImplemented_nid_no_patch("sceImeOpen: external keyboard filter");
+    Param localParam{};
+    ExtendedParam localExt{};
+    std::u16string localText;
+    if (const int error = ValidateOpen(param, extended, &localParam, &localExt, &localText)) return error;
     Session session;
-    session.param = *param;
-    session.text.assign(param->input_text_buffer, TextLength(param->input_text_buffer, param->max_text_length));
+    session.id = ++g_nextSessionId;
+    session.param = localParam;
+    session.extKeyboardFilter = extended ? localExt.ext_keyboard_filter : nullptr;
+    session.text = std::move(localText);
     session.caret = static_cast<uint32_t>(session.text.size());
+    session.keyboard = ImeDialog::PadKeyboardOpen(KeyboardOptions(localParam, extended ? &localExt : nullptr));
     SyncBuffers(session);
     ImeEvent open{};
     open.id = EventOpen;
-    open.param.rect.x = param->posx;
-    open.param.rect.y = param->posy;
-    PanelSize(*param, &open.param.rect.width, &open.param.rect.height);
+    open.param.rect.x = localParam.posx;
+    open.param.rect.y = localParam.posy;
+    PanelSize(localParam, &open.param.rect.width, &open.param.rect.height);
     session.events.push_back(open);
     g_session = std::move(session);
+    if (!extended || (localExt.disable_device & DisableController) == 0) ClaimPanel();
     return 0;
 }
 
@@ -318,6 +744,7 @@ int APS5_VABI sceImeClose_nid_postfix(void) {
     std::lock_guard lock(g_imeMutex);
     if (!g_session) return ErrorNotOpened;
     g_session.reset();
+    ReleasePanel();
     return 0;
 }
 
@@ -326,22 +753,29 @@ int APS5_VABI sceImeGetPanelPositionAndForm(PositionAndForm* form) {
     if (!g_session) return ErrorNotOpened;
     if (!form) return ErrorInvalidAddress;
     const Param& param = g_session->param;
-    *form = {};
-    form->type = param.type;
-    form->posx = param.posx;
-    form->posy = param.posy;
-    form->horizontal_alignment = param.horizontal_alignment;
-    form->vertical_alignment = param.vertical_alignment;
-    PanelSize(param, &form->width, &form->height);
+    PositionAndForm localForm{};
+    localForm.type = param.type;
+    localForm.posx = param.posx;
+    localForm.posy = param.posy;
+    localForm.horizontal_alignment = param.horizontal_alignment;
+    localForm.vertical_alignment = param.vertical_alignment;
+    PanelSize(param, &localForm.width, &localForm.height);
+    if (!GuestCopyOut_nid_no_patch(form, &localForm, sizeof(localForm))) return ErrorInvalidAddress;
     return 0;
 }
 
 int APS5_VABI sceImeGetPanelSize(const Param* param, uint32_t* width, uint32_t* height) {
- if (!param || !width || !height) return ErrorInvalidAddress;
- if (param->type > TypeNumber) return ErrorInvalidType;
- if ((param->option & ~ValidOptions) != 0) return ErrorInvalidOption;
- PanelSize(*param, width, height);
- return 0;
+    Param localParam{};
+    if (!GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam))) return ErrorInvalidAddress;
+    if (!width || !height) return ErrorInvalidAddress;
+    if (localParam.type > TypeNumber) return ErrorInvalidType;
+    if ((localParam.option & ~ValidOptions) != 0) return ErrorInvalidOption;
+    uint32_t localWidth = 0;
+    uint32_t localHeight = 0;
+    PanelSize(localParam, &localWidth, &localHeight);
+    if (!GuestCopyOut_nid_no_patch(width, &localWidth, sizeof(localWidth))) return ErrorInvalidAddress;
+    if (!GuestCopyOut_nid_no_patch(height, &localHeight, sizeof(localHeight))) return ErrorInvalidAddress;
+    return 0;
 }
 
 int APS5_VABI sceImeKeyboardClose(int32_t user_id) {
@@ -358,16 +792,20 @@ int APS5_VABI sceImeKeyboardGetInfo(uint32_t resource_id, KeyboardInfo* info) {
 }
 
 int APS5_VABI sceImeKeyboardGetResourceId(int32_t user_id, KeyboardResourceIdArray* resource_ids) {
- if (!resource_ids) return ErrorInvalidAddress;
- if (user_id == UserIdInvalid) return ErrorInvalidUserId;
- *resource_ids = {};
- resource_ids->user_id = user_id;
- std::lock_guard lock(g_keyboardMutex);
- return g_openKeyboards.contains(user_id) ? ErrorConnectionFailed : ErrorNotOpened;
+    {
+        std::lock_guard lock(g_keyboardMutex);
+        if (!g_openKeyboards.contains(user_id)) return ErrorNotOpened;
+    }
+    if (!resource_ids) return ErrorInvalidAddress;
+    KeyboardResourceIdArray localIds{};
+    localIds.user_id = user_id;
+    if (!GuestCopyOut_nid_no_patch(resource_ids, &localIds, sizeof(localIds))) return ErrorInvalidAddress;
+    return ErrorConnectionFailed;
 }
 
 int APS5_VABI sceImeKeyboardOpen(int32_t user_id, const KeyboardParam* param) {
- if (!param) APS5_INVALID_ARG_EX;
+ if (!param) return ErrorInvalidAddress;
+ if (user_id == UserIdInvalid) return ErrorInvalidUserId;
  std::lock_guard lock(g_keyboardMutex);
  if (!g_openKeyboards.insert(user_id).second) return ErrorBusy;
  return 0;
@@ -380,18 +818,52 @@ int APS5_VABI sceImeKeyboardSetMode(int32_t user_id, uint32_t mode) {
  return (mode & ~ValidKeyboardModes) == 0 ? 0 : ErrorInvalidMode;
 }
 
+int APS5_VABI sceImeFilterText(char16_t* dst, int32_t* out_length, uint32_t capacity,
+                               const ime_filter::FilterParam* param, const char16_t* src, uint32_t src_length) {
+    return static_cast<int>(ime_filter::FilterText(dst, out_length, capacity, param, src, src_length));
+}
+
+int APS5_VABI sceImeCheckFilterText(char16_t* text, std::uint8_t repair) {
+    if (!text) return -3;
+    constexpr std::size_t maxLength = 0x98;
+    for (std::size_t index = 0; index < maxLength; ++index) {
+        char16_t character = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&character, text + index, sizeof(character));
+        errno = savedErrno;
+        if (!copied) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        if (character == 0) return 0;
+    }
+    if (!repair) return -2;
+    constexpr char16_t terminator = 0;
+    const bool copied = GuestCopyOut_nid_no_patch(text + maxLength, &terminator, sizeof(terminator));
+    if (!copied) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return 0;
+}
+
 void APS5_VABI sceImeParamInit(Param* param) {
- if (!param) return;
- std::memset(param, 0, sizeof(*param));
- param->user_id = -1;
+    if (!param) return;
+    Param localParam{};
+    localParam.user_id = -1;
+    GuestCopyOut_nid_no_patch(param, &localParam, sizeof(localParam));
 }
 
 int APS5_VABI sceImeSetCaret(const Caret* caret) {
     std::lock_guard lock(g_imeMutex);
     if (!g_session) return ErrorNotOpened;
     if (!caret) return ErrorInvalidAddress;
-    if (caret->index > g_session->text.size()) return ErrorInvalidParam;
-    g_session->caret = caret->index;
+    Caret localCaret{};
+    const bool copied = GuestCopyIn_nid_no_patch(&localCaret, caret, sizeof(localCaret));
+    if (!copied) return ErrorInvalidAddress;
+    if (localCaret.index > g_session->text.size()) return ErrorInvalidParam;
+    g_session->caret = localCaret.index;
+    NormalizeCaret(*g_session);
+    ++g_session->revision;
+    return 0;
+}
+
+int APS5_VABI sceImeSetConsecutiveClauseConversionEnabled(std::uint8_t enabled) {
+    (void)enabled;
     return 0;
 }
 
@@ -400,10 +872,16 @@ int APS5_VABI sceImeSetText(const char16_t* text, uint32_t length) {
     if (!g_session) return ErrorNotOpened;
     if (!text) return ErrorInvalidAddress;
     Session& session = *g_session;
-    const std::size_t count = TextLength(text, std::min(length, session.param.max_text_length));
-    if (!ValidText(text, count, (session.param.option & OptionMultiline) != 0)) return ErrorInvalidText;
-    session.text.assign(text, count);
-    if (session.caret > session.text.size()) session.caret = static_cast<uint32_t>(session.text.size());
+    std::u16string localText;
+    if (!ReadGuestText(text, std::min<std::size_t>(length, session.param.max_text_length), &localText)) {
+        return ErrorInvalidAddress;
+    }
+    if (!ValidText(localText.data(), localText.size(), (session.param.option & OptionMultiline) != 0)) {
+        return ErrorInvalidText;
+    }
+    session.text = std::move(localText);
+    ++session.revision;
+    NormalizeCaret(session);
     SyncBuffers(session);
     return 0;
 }
@@ -417,19 +895,314 @@ int APS5_VABI sceImeSetTextGeometry(TextAreaMode mode, const TextGeometry* geome
 }
 
 int APS5_VABI sceImeUpdate(EventHandler handler) {
-    if (!handler) APS5_INVALID_ARG_EX;
+    bool keyboardOpen;
+    {
+        std::lock_guard lock(g_keyboardMutex);
+        keyboardOpen = !g_openKeyboards.empty();
+    }
+    if (!keyboardOpen) {
+        std::lock_guard lock(g_imeMutex);
+        if (!g_session) return ErrorNotOpened;
+    }
+    if (!handler) return ErrorInvalidHandler;
     for (;;) {
         ImeEvent event{};
         void* arg = nullptr;
+        bool deliver = false;
+        bool runFilter = false;
+        ImeTextFilter filter = nullptr;
+        std::u16string filterText;
+        std::u16string filterOldText;
+        std::uint32_t filterMaxLength = 0;
+        bool filterMultiline = false;
+        std::uint64_t sessionId = 0;
+        std::uint64_t sessionRevision = 0;
         {
             std::lock_guard lock(g_imeMutex);
-            if (!g_session || g_session->param.handler != handler || g_session->events.empty()) return 0;
-            event = g_session->events.front();
-            g_session->events.pop_front();
-            arg = g_session->param.arg;
+            if (!g_session || g_session->param.handler != handler) return 0;
+            if (!g_session->events.empty()) {
+                event = g_session->events.front();
+                g_session->events.pop_front();
+                arg = g_session->param.arg;
+                deliver = true;
+            } else if (!g_session->hostInputs.empty()) {
+                const PendingInput pending = std::move(g_session->hostInputs.front());
+                g_session->hostInputs.pop_front();
+                if (const std::optional<DeferredFilter> deferred = Apply(*g_session, pending)) {
+                    runFilter = true;
+                    filter = g_session->param.filter;
+                    filterText = g_session->text;
+                    filterOldText = deferred->oldText;
+                    filterMaxLength = g_session->param.max_text_length;
+                    filterMultiline = (g_session->param.option & OptionMultiline) != 0;
+                    sessionId = g_session->id;
+                    sessionRevision = g_session->revision;
+                }
+            } else {
+                return 0;
+            }
         }
+        if (runFilter) {
+            std::u16string filtered;
+            const bool accepted = RunTextFilter(filter, filterText, filterMaxLength, filterMultiline, &filtered);
+            std::lock_guard lock(g_imeMutex);
+            if (g_session && g_session->id == sessionId) {
+                if (g_session->revision == sessionRevision) {
+                    CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText);
+                } else if (g_session->text == filterText) {
+                    g_session->text = filterOldText;
+                    NormalizeCaret(*g_session);
+                }
+            }
+            continue;
+        }
+        if (!deliver) continue;
         handler(arg, &event);
     }
 }
+
+int APS5_VABI sceImeVshOpen(ImeVshContext** context, const ImeVshParameter* parameter, const char16_t* text) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeKeyboardUpdate(EventHandler handler) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshUpdate(ImeVshContext* context) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshUpdateContext(ImeVshContext* context, const char16_t* text, std::uint32_t caretIndex) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshClearPreedit(ImeVshContext* context) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshNotifySetText(ImeVshContext* context, const char16_t* text, std::uint32_t length) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSetCaretGeometry(ImeVshContext* context, const ImeVshCaretGeometry* geometry) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshConfirmPreedit(ImeVshContext* context) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSetCaretIndexInPreedit(ImeVshContext* context, std::int32_t index) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSetPreeditGeometry(ImeVshContext* context, const ImeVshTextGeometry* geometry) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSetSelectGeometry(ImeVshContext* context, const ImeVshTextGeometry* geometry) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshClose(ImeVshContext* context) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshGetPanelPositionAndForm(ImeVshContext* context, PositionAndForm* form) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeSetCandidateIndex(std::int32_t index) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeConfirmCandidate(std::int32_t index) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeDisableController(void) {
+    std::lock_guard lock(g_imeMutex);
+    if (!g_session) return ErrorNotOpened;
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeSetVoiceDictationEnabled(bool enabled) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeSetEditEventWithRemotePlayEnabled(bool enabled) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeForTestFunction(void) {
+    return ErrorInternal;
+}
+
+int APS5_VABI sceImeVshInformConfirmdString2(ImeVshContext* context, const char16_t* text, std::int32_t firstParameter, std::int32_t secondParameter, std::int32_t thirdParameter) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSetSelectionText(ImeVshContext* context, const char16_t* text, std::uint32_t length) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeCheckUpdateTextInfo(ImeEditText* info, std::uint8_t repair) {
+    return CheckEditTextInfo(info, repair, __func__);
+}
+
+int APS5_VABI sceImeCheckRemoteEventParam(ImeEvent* event, std::uint8_t repair) {
+    if (event == nullptr) NotImplemented_nid_no_patch(__func__);
+    std::uint32_t eventId = 0;
+    const bool copiedId = GuestCopyIn_nid_no_patch(&eventId, event, sizeof(eventId));
+    if (!copiedId) NotImplemented_nid_no_patch(__func__);
+    if (eventId != EventUpdateText) return 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(event);
+    if (address > UINTPTR_MAX - offsetof(ImeEvent, param)) NotImplemented_nid_no_patch(__func__);
+    return CheckEditTextInfo(reinterpret_cast<const ImeEditText*>(address + offsetof(ImeEvent, param)), repair, __func__);
+}
+
+int APS5_VABI sceImeKeyboardOpenInternal(std::int32_t userId, EventHandler handler, const KeyboardParam* param) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSetParam(ImeVshContext* context, const ImeVshParameter* parameter) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshUpdateContext2(ImeVshContext* context, const char16_t* text, std::uint32_t caretIndex) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSendTextInfo(ImeVshContext* context, const void* info, std::uint32_t size) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshInformConfirmdString(ImeVshContext* context, const char16_t* text, std::int32_t parameter) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshNotifyCurrentTextInfo(ImeVshContext* context, const char16_t* text, std::int32_t caretIndex, std::int32_t preeditFirst, std::int32_t preeditSecond, std::int32_t selectionFirst, std::int32_t selectionSecond) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshNotifyCurrentTextInfoForReconvertText(ImeVshContext* context, const char16_t* text, std::int32_t caretIndex, std::int32_t preeditFirst, std::int32_t preeditSecond, std::int32_t selectionFirst, std::int32_t selectionSecond, std::int32_t option) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshNotifyDeleteText(ImeVshContext* context, const char16_t* text, std::int32_t length, std::int32_t parameter) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshNotifyUpdateCaretText(ImeVshContext* context, const char16_t* text, std::int32_t length, std::int32_t parameter) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshCheckAutoReConvertingPreeditText(ImeVshContext* context, const char16_t* text) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshSetPanelPosition(ImeVshContext* context, float x, float y, std::int32_t horizontalAlignment, std::int32_t verticalAlignment) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeVshNotifyPreeditMetaInfo(ImeVshContext* context, const ImePreeditMetaInfo* info) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeConfigSet(std::uint64_t unusedArgument, std::uint64_t configuration, std::uint32_t key, std::uint32_t value) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeConfigGet(std::uint64_t unusedArgument, std::uint64_t configuration, std::uint32_t key) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeDicGetWords(std::int32_t userId, std::uint64_t dictionary, ImeDictionaryWord* words) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeDicAddWord(std::int32_t userId, std::uint64_t dictionary, const ImeDictionaryWord* word) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeDicDeleteWord(std::int32_t userId, std::uint64_t dictionary, const ImeDictionaryWord* word) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeDicReplaceWord(std::int32_t userId, std::uint64_t dictionary, const ImeDictionaryWord* oldWord, const ImeDictionaryWord* newWord) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeDicDeleteLearnDics(std::int32_t userId) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceImeDicDeleteUserDics(std::int32_t userId) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+int APS5_VABI FinalizeImeModule_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI InitializeImeModule_nid_postfix(void) {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+}
+
+extern "C" {
+
+int APS5_VABI libSceImeUnknown_NbbzN9GRg_plus_c_nid_no_patch() {
+    NotImplemented_nid_no_patch(__func__);
+}
+APS5_EXPORT("NbbzN9GRg+c", libSceImeUnknown_NbbzN9GRg_plus_c_nid_no_patch);
+
+int APS5_VABI libSceImeUnknown_aChMGUoc7QI_nid_no_patch() {
+    NotImplemented_nid_no_patch(__func__);
+}
+APS5_EXPORT("aChMGUoc7QI", libSceImeUnknown_aChMGUoc7QI_nid_no_patch);
 
 }

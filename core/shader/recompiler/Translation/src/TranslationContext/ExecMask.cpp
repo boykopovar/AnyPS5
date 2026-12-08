@@ -15,12 +15,7 @@ IrU32 TranslationContext::hostExecWord(std::uint32_t half) {
     if (half != 0u && program.WaveSize() != 64u) {
         return word;
     }
-    auto active = ballotMask(IrU1(ir.ConstantBool(true)));
-    if (program.Resources().stage == IrShaderStage::Pixel) {
-        const IrU64 lanes(ir.ConstructU64(active[0].Value(), active[1].Value()));
-        active = extractU64(IrU64(ir.Emit(IrOpcode::WqmU64, IrType::U64, {&lanes.Value()})));
-    }
-    return IrU32(ir.BitwiseAnd(word.Value(), active[half].Value()));
+    return IrU32(ir.BitwiseAnd(word.Value(), ballotMask(IrU1(ir.ConstantBool(true)))[half].Value()));
 }
 
 IrU1 TranslationContext::threadBit(const std::array<IrU32, 2>& mask) {
@@ -150,6 +145,20 @@ std::array<IrU32, 2> TranslationContext::writeMask(const RdnaOperand& operand, I
     }
 }
 
+void TranslationContext::writeMaskLanes(const RdnaOperand& operand, IrU1 lane, IrU1 valid) {
+    switch (operand.kind) {
+        case RdnaOperandKind::ScalarRegister: {
+            const ScalarReg reg = static_cast<ScalarReg>(operand.reg);
+            ir.SetThreadBitScalarReg(reg, lane.Value());
+            ir.SetScalarMaskTag(reg, valid.Value());
+            break;
+        }
+        case RdnaOperandKind::ExecLo: ir.SetExec(lane.Value()); break;
+        case RdnaOperandKind::VccLo: ir.SetVcc(lane.Value()); break;
+        default: break;
+    }
+}
+
 void TranslationContext::writeCompareResult(const RdnaOperand& operand, IrU1 value) {
     if (operand.kind == RdnaOperandKind::Scc) {
         writeOperand(operand, &value.Value());
@@ -184,8 +193,18 @@ void TranslationContext::AddBranchCondition(const BasicBlock& source, BlockInfo&
         case BranchCondition::Always: condition = IrU1(ir.ConstantBool(true)); break;
         case BranchCondition::SccZero: condition = IrU1(ir.LogicalNot(ir.GetScc())); break;
         case BranchCondition::SccNonZero: condition = IrU1(ir.GetScc()); break;
-        case BranchCondition::VccZero: condition = IrU1(ir.LogicalNot(ir.GetVcc())); break;
-        case BranchCondition::VccNonZero: condition = IrU1(ir.GetVcc()); break;
+        case BranchCondition::VccZero:
+        case BranchCondition::VccNonZero: {
+            const bool zero = source.terminator.condition == BranchCondition::VccZero;
+            if (program.Resources().stage == IrShaderStage::Compute && program.WaveSize() == 32u) {
+                auto& oldZero = ir.LogicalNot(ir.GetVcc());
+                auto& wordZero = ir.Emit(IrOpcode::ResolveWave32VccZero, IrType::U1, {&ir.GetVccLo(), &oldZero});
+                condition = IrU1(zero ? wordZero : ir.LogicalNot(wordZero));
+            } else {
+                condition = IrU1(zero ? ir.LogicalNot(ir.GetVcc()) : ir.GetVcc());
+            }
+            break;
+        }
         case BranchCondition::ExecZero: condition = IrU1(ir.LogicalNot(ir.GetExec())); break;
         case BranchCondition::ExecNonZero: condition = IrU1(ir.GetExec()); break;
         case BranchCondition::IndirectTarget: {

@@ -20,9 +20,17 @@ enum class InputControl {
     TouchLeft,
     TouchRight,
     StickModifier,
+    Shake,
     ToggleMouse,
     ToggleFullscreen,
-    TogglePerformanceOverlay
+    TogglePerformanceOverlay,
+    Screenshot,
+    ShowPadStatus,
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
+    ReloadInputMapping,
+    ToggleBorderless
 };
 
 enum class PadButton : std::uint32_t {
@@ -45,6 +53,11 @@ enum class PadButton : std::uint32_t {
     TouchPad = 0x100000
 };
 
+enum class InputMode : std::uint8_t {
+    Hold,
+    Turbo
+};
+
 enum class MouseButton : std::uint8_t {
     None = 0,
     Left = SDL_BUTTON_LEFT,
@@ -60,6 +73,9 @@ struct InputBinding {
     InputControl control;
     PadButton button = PadButton::None;
     int wheelDirection = 0;
+    int wheelTilt = 0;
+    std::uint32_t padButtons = 0;
+    InputMode mode = InputMode::Hold;
 };
 
 }

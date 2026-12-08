@@ -1,0 +1,36 @@
+#pragma once
+
+#include "SceTypes.hpp"
+#include "prx/libSceLibcInternal/include/RuntimeInternals.hpp"
+
+extern "C" {
+
+int APS5_VABI _WPutfld_nid_postfix();
+int APS5_VABI _Save_state_nid_postfix();
+char* APS5_VABI _Strerror_nid_postfix(int error, char* buffer);
+void* APS5_VABI _Ttotm_nid_postfix(void* time, std::int64_t seconds, int isdst);
+int APS5_VABI _Restore_state_nid_postfix();
+int APS5_VABI _WGenld_nid_postfix();
+int APS5_VABI _Tzoff_nid_postfix();
+int APS5_VABI _WPutstr_nid_postfix();
+int APS5_VABI _Skip_nid_postfix();
+int APS5_VABI _WPuttxt_nid_postfix();
+int APS5_VABI _WGetfloat_nid_postfix();
+int APS5_VABI _WFrprep_nid_postfix();
+int APS5_VABI _WLitob_nid_postfix();
+int APS5_VABI _WGetfld_nid_postfix();
+void APS5_VABI _Unlock_spin_lock_nid_postfix(volatile char* lock, int mode = 0);
+void APS5_VABI _Setgloballocale_nid_postfix(void* pointer);
+int APS5_VABI _Wctomb_nid_postfix(char* destination, std::uint16_t value, void* state);
+int APS5_VABI _WGetint_nid_postfix();
+int APS5_VABI _WScanf_nid_postfix();
+int APS5_VABI _WFwprep_nid_postfix();
+double APS5_VABI _Sincos_nid_postfix(double x, double* cosine);
+int APS5_VABI _WLdtob_nid_postfix();
+int APS5_VABI _WPrintf_nid_postfix();
+int APS5_VABI _WGetstr_nid_postfix();
+int APS5_VABI _Scanf_nid_postfix();
+double APS5_VABI _Tan_nid_postfix(double x, int quadrants);
+int APS5_VABI _Strcollx_nid_postfix(const char* s1, const char* s2, LibcCollationState* state);
+
+}
