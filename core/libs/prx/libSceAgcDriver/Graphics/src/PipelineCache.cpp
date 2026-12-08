@@ -49,7 +49,7 @@ const char* payloadProblem(std::span<const std::byte> data, const VkPhysicalDevi
     VulkanHeader vulkan{};
     if (data.size() < sizeof(vulkan)) return "no Vulkan header";
     std::memcpy(&vulkan, data.data(), sizeof(vulkan));
-    if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
+    if (vulkan.headerSize != sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
     return nullptr;
 }
 
@@ -305,7 +305,7 @@ void PipelineCache::seedFromSibling() try {
             newestTime = time;
         }
     }
-    if (error) return;
+    if (error && error != std::errc::no_such_file_or_directory) return;
     if (newest.empty()) {
         markSeeded("none");
         return;

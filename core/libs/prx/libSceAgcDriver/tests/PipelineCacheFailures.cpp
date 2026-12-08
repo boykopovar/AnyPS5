@@ -24,6 +24,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -559,7 +560,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 14> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo"};
+constexpr std::array<std::string_view, 16> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -650,6 +651,24 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         std::puts("own-file: a folder with no sibling still loads and saves its own cache");
         return 0;
     }
+    if (mode == "seed-missing-root") {
+        std::filesystem::remove_all(root);
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a missing cache root was seeded");
+        }
+        Check(std::filesystem::exists(marker) && Text(marker) == "none\n", "a missing cache root left no marker");
+        const auto kept = root / "kept";
+        std::filesystem::rename(root / VersionFolder(), kept);
+        MakeSibling(root, context, properties, older, 4096);
+        std::filesystem::rename(kept, root / VersionFolder());
+        merges = 0;
+        PipelineCache again(context, properties);
+        Check(merges == 0 && CacheSize(again.Handle()) == 64, "a sibling that appeared after the first start was merged");
+        Check(Text(marker) == "none\n", "the marker changed on a second start");
+        std::puts("seed-missing-root: a first start without a cache root marked the folder and a later sibling was not merged");
+        return 0;
+    }
     if (mode == "seed-merge") {
         const auto sibling = MakeSibling(root, context, properties, older, 4096);
         const auto before = Read(sibling);
@@ -693,7 +712,7 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         } else std::puts("seed-newest: merged the sibling with the newest cache file");
         return 0;
     }
-    if (mode == "seed-invalid" || mode == "seed-foreign" || mode == "seed-driver-uuid" || mode == "seed-truncated") {
+    if (mode == "seed-invalid" || mode == "seed-foreign" || mode == "seed-driver-uuid" || mode == "seed-truncated" || mode == "seed-header-size") {
         const auto good = MakeSibling(root, context, properties, newer, 4096);
         const auto bad = MakeSibling(root, context, properties, older, 4096, mode == "seed-foreign" ? 99 : 42, mode == "seed-driver-uuid" ? 1 : 0);
         if (mode == "seed-invalid") {
@@ -702,6 +721,15 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
             Check(static_cast<bool>(file.write(zero.data(), zero.size())), "could not corrupt the sibling");
         }
         if (mode == "seed-truncated") std::filesystem::resize_file(bad, 100);
+        if (mode == "seed-header-size") {
+            auto bytes = Read(bad);
+            const std::uint32_t headerSize = 40;
+            std::memcpy(bytes.data() + 24, &headerSize, sizeof(headerSize));
+            const auto hash = ShaderRecompiler::HashBytes(std::as_bytes(std::span<const char>(bytes)).subspan(24));
+            std::memcpy(bytes.data() + 16, &hash, sizeof(hash));
+            std::ofstream file(bad, std::ios::binary | std::ios::trunc);
+            Check(static_cast<bool>(file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()))), "could not rewrite the sibling's header size");
+        }
         SetAge(good, 2h);
         const auto before = Read(bad);
         const auto compatible = Read(good);
