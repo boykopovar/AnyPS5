@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStageTimingKeys.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -1511,6 +1512,7 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
         std::lock_guard lock(liveRecordersMutex);
         liveRecorders.push_back(id);
     }
+    if (context.bufferPool) context.bufferPool->AttachRecorder(id);
     // Idempotent: the same hook for every recorder (the deferred lists are per thread, not per recorder).
     GuestMemory::SetGpuUnlockHook(&ReleaseDeferredKeeps);
     if (ProcTable() && context.deviceProc != nullptr) {
@@ -1558,6 +1560,7 @@ Recorder::~Recorder() {
     }
     setWriteOnlyHazards(false);
     if (open != nullptr) discard(std::move(open));
+    if (context.bufferPool) context.bufferPool->DetachRecorder(id);
     ForgetHtileMasks_nid_no_patch(id);
     progressWatcher.reset();
     holdKept.clear();
@@ -1867,6 +1870,13 @@ CommandState& Recorder::GraphicsState() {
 
 Recorder* Recorder::Active() {
     return activeRecorder;
+}
+
+bool Recorder::CanReadWithoutFlush(std::uint64_t address, std::size_t bytes) {
+    const auto hook = GuestMemory::CurrentFlushHook();
+    if (!hook) return true;
+    return hook == &FlushForAccess && HookSnapshotEnabled() && HookClearAccess() && !HookFlushCpuBlocks() &&
+           !(QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) && ClearAccess(address, bytes);
 }
 
 void Recorder::Activate() {
@@ -5484,6 +5494,7 @@ void Recorder::Submit() {
         newestSubmitted = batch->serial;
         newestSubmittedAt = batch->submittedAt;
     }
+    if (context.bufferPool) context.bufferPool->NoteSubmitted(id, batch->serial);
     submissionSerial.fetch_add(1, std::memory_order_relaxed);
     if (timeline != VK_NULL_HANDLE) {
         if (!progressWatcher) {
@@ -5994,6 +6005,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                 BdaResources::NoteFinished(recorder.context.device, batch->serial);
             } catch (...) {
             }
+            if (recorder.context.bufferPool) recorder.context.bufferPool->NoteFinished(recorder.id, batch->serial);
         }
     } finishingScope{*this, batch.get()};
     finishing.push_back(batch.get());

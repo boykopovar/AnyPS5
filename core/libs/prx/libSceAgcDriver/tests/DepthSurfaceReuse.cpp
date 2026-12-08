@@ -701,6 +701,11 @@ void TestRetiredSurfaceRelease(const Context& context) {
     const auto sampledImage = lastImage;
     auto view = lookup(context, {sampled, FormatR32Float, 256, 256});
     Require(view != nullptr, "an R32F view of a D32 surface's own extent must sample its depth plane");
+    auto raw = lookup(context, {sampled, FormatR32Uint, 256, 256});
+    Require(raw != nullptr && raw != view, "a raw depth bits view of a D32 surface must be a second view of its depth plane");
+    Require(view->RetainedBytes() == 65536u && raw->RetainedBytes() == 65536u, "a sampled view of a single-sample depth surface must report the allocation it keeps alive");
+    Require(view->AllocationIdentity() == raw->AllocationIdentity() && view->AllocationIdentity() != view.get(), "two views of one single-sample depth surface must name its one allocation");
+    raw.reset();
     RetireDepthSurfaces(context.device, sampled, bytes);
     DepthSurfaceView(context, {sampled + 0x100000u, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
     Require(!destroyed(sampledImage), "a retired depth surface must keep its image while its sampled view is held");

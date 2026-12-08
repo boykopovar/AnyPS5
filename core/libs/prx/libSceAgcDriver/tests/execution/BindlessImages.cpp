@@ -107,6 +107,10 @@ int main(int argc, char** argv) {
             std::cout << "bindless images: skipped, " << reason << '\n';
             return VulkanTestSkipped;
         }
+        if (heap && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
+            std::cout << "bindless images: skipped, unproven on CPU Vulkan (llvmpipe): it faults on a raw-address load that no invocation takes (issue #29543)\n";
+            return VulkanTestSkipped;
+        }
         if (heap) {
             using AgcDriver::Graphics::DescriptorHeap;
             const auto context = device->graphicsContext();
