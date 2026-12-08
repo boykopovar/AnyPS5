@@ -75,6 +75,13 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
         }
         return false;
     };
+    const auto copyIn = [](void* destination, const void* source, std::size_t bytes) {
+        try {
+            return GuestCopyIn_nid_no_patch(destination, source, bytes);
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
     std::string_view name = ".";
     if (path != nullptr) {
         std::array<char, 256> bytes;
@@ -86,7 +93,7 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
             const auto address = start + offset;
             const auto count = (std::min)(bytes.size(), static_cast<std::size_t>(UINTPTR_MAX - address));
             if (count == 0) { errno = 14; return nullptr; }
-            if (GuestCopyIn_nid_no_patch(bytes.data(), reinterpret_cast<const void*>(address), count)) {
+            if (copyIn(bytes.data(), reinterpret_cast<const void*>(address), count)) {
                 for (std::size_t index = 0; index < count; ++index) {
                     if (consume(bytes[index])) {
                         complete = true;
@@ -97,7 +104,7 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
                 if (!complete) offset += count;
             } else {
                 char value = 0;
-                if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+                if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
                     errno = 14;
                     return nullptr;
                 }
@@ -120,9 +127,13 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     const auto bytes = text.size() + 1;
     bool copied;
     {
-        const GuestArena::HostWrite output(buffer, bytes);
-        copied = output.Open() && GuestWritable_nid_no_patch(buffer, bytes) &&
-            GuestCopyOut_nid_no_patch(buffer, text.c_str(), bytes);
+        try {
+            const GuestArena::HostWrite output(buffer, bytes);
+            copied = output.Open() && GuestWritable_nid_no_patch(buffer, bytes) &&
+                GuestCopyOut_nid_no_patch(buffer, text.c_str(), bytes);
+        } catch (const std::exception&) {
+            copied = false;
+        }
     }
     errno = copied ? savedError : 14;
     return copied ? buffer : nullptr;

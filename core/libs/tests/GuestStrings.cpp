@@ -35,6 +35,10 @@ static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
     errno = EIO;
 }
 
+static void ThrowingHostWriteHook(std::uintptr_t, std::size_t) {
+    throw std::runtime_error("host write hook failure");
+}
+
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
         std::fprintf(stderr, "%s:%u: guest string check failed in %s\n", location.file_name(), static_cast<unsigned>(location.line()), location.function_name());
@@ -350,6 +354,12 @@ static void CheckBasenameGuestPath() {
     const char* result = basename_r_nid_postfix(path, buffer);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(result == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
+    std::strcpy(buffer, "kept");
+    *__error_nid_postfix() = 71;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingHostWriteHook);
+    result = basename_r_nid_postfix(path, buffer);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(result == nullptr && *__error_nid_postfix() == 14 && std::strcmp(buffer, "kept") == 0);
     char* partial = memory + page - 2;
     std::memcpy(partial, "ke", 2);
     *__error_nid_postfix() = 0;
