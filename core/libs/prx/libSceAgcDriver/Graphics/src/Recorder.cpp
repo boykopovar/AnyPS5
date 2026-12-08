@@ -2689,8 +2689,9 @@ std::atomic<std::uint64_t> submissionsAtPresent{0};
 std::atomic<std::uint64_t> settledFrames{0};
 std::atomic<std::uint64_t> settledFrameBusyNs{0};
 std::atomic<bool> batchStampsRequested{false};
-std::atomic<std::uint64_t> stampedBatches{0};
-std::atomic<std::uint64_t> stampedBatchNs{0};
+struct StampedTotals { std::uint64_t batches = 0; std::uint64_t nanoseconds = 0; };
+AgcDriver::Mutex stampedMutex;
+StampedTotals stampedTotals;
 std::atomic<std::uint64_t> timingDropped{0};
 struct TimingTotals { std::uint64_t count = 0; double ms = 0; std::uint64_t bytes = 0; };
 AgcDriver::Mutex timingMutex;
@@ -2699,8 +2700,9 @@ double timingProgramMs = 0, timingClassMs = 0, timingUnionMs = 0, timingBatchMs 
 std::uint64_t timingBatches = 0;
 
 void noteStampedBatch(double nanoseconds) {
-    stampedBatchNs.fetch_add(static_cast<std::uint64_t>(nanoseconds), std::memory_order_relaxed);
-    stampedBatches.fetch_add(1, std::memory_order_release);
+    std::lock_guard lock(stampedMutex);
+    ++stampedTotals.batches;
+    stampedTotals.nanoseconds += static_cast<std::uint64_t>(nanoseconds);
 }
 
 bool DrawOrGpuProfiled() {
@@ -2876,8 +2878,8 @@ void Recorder::RequestBatchStamps() {
 }
 
 std::pair<std::uint64_t, std::uint64_t> Recorder::StampedBatches() {
-    const auto batches = stampedBatches.load(std::memory_order_acquire);
-    return {batches, stampedBatchNs.load(std::memory_order_relaxed)};
+    std::lock_guard lock(stampedMutex);
+    return {stampedTotals.batches, stampedTotals.nanoseconds};
 }
 
 void Recorder::AddGpuTiming(CommandClass which, double nanoseconds, std::uint64_t bytes) {

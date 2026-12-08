@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "GuestMemoryLifetimeSupport.hpp"
 #include <iterator>
 #include <limits>
 #include <string_view>
@@ -1757,6 +1758,7 @@ bool testPassWork() {
         std::printf("skipped, no usable Vulkan device: %s\n", error.what());
         return false;
     }
+    if (!device->DmaBufImportSelected() && !GuestMemoryLifetimeHasHostImports(device->Device())) return false;
     AgcDriverRequestBatchStamps_nid_postfix();
     const auto start = workCounters();
     check(start.batchStamps, "the replay's request did not turn batch stamps on");
