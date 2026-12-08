@@ -1,0 +1,5 @@
+# relinker
+
+## add Functional
+
+- [Executable modules](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) - a bundled module's needed module that is the title's own executable is bound to it only when `--executable-module` names it (case-sensitive): the unwrapped executable has no module name, so it is not detected. It conflicts with `--executable`, and a referenced TLS import or export across it fails. A weak import the executable lacks resolves to 0 on Windows, while Linux and macOS may find it elsewhere. Unscoped imports search the executable only on Linux and macOS. A name the output still loads as a host library is rejected: on Linux `libkernel.prx` for a module with an initializer and `libc.prx` next to `libSceLibcInternal.prx`, on macOS always `libkernel.prx` and `libc.prx`, which the executable links. macOS binds keep flat lookup, not the main-executable ordinal; macOS output was not executed. Trackmania (PPSA02195, `libaegir.prx` needs `GbxGame`) was not converted.
