@@ -73,11 +73,11 @@ async function setup(t, name, overrides = {}) {
   return { get, workers };
 }
 
-async function inspect(worker, count) {
+async function inspect(worker, count, warnings = [{ key: "warnSceSysMissing" }]) {
   for (let index = 0; index < count; index++) {
     await worker.onmessage({ data: {
       type: "inspected", index,
-      summary: { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024, warnings: [{ key: "warnSceSysMissing" }] }
+      summary: { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024, warnings }
     } });
   }
   await worker.onmessage({ data: { type: "inspection-complete" } });
@@ -1109,6 +1109,50 @@ test("the live log and failure details keep the last 150 lines across worker mes
   const report = get("error").children[1].children[1].textContent;
   assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected));
 });
+
+for (const otherWarnings of [false, true]) {
+  test("missing icon warnings apply only to Windows" + (otherWarnings ? " alongside other warnings" : ""), async t => {
+    const { get, workers } = await setup(t, "windows-icon-warning-" + otherWarnings);
+    let target = "windows";
+    document.querySelector = () => ({ value: target });
+    const setTarget = value => {
+      target = value;
+      get("target").listeners.get("change")();
+    };
+    const acknowledge = () => {
+      get("acknowledge").checked = true;
+      get("acknowledge").listeners.get("change")();
+    };
+    const warnings = [{ key: "warnIconMissing" }];
+    if (otherWarnings) warnings.push({ key: "warnModulesMissing" });
+    const shownWarnings = () => get("warning-list").children.map(item => item.textContent);
+    const translated = items => items.map(({ key }) => translate("en", key));
+
+    get("file").files = [{ name: "app.zip" }];
+    get("file").onchange();
+    await inspect(workers[0], 1, warnings);
+    assert.deepEqual(shownWarnings(), translated(warnings));
+    assert.equal(get("convert").disabled, true);
+
+    setTarget("linux");
+    assert.deepEqual(shownWarnings(), translated(warnings.slice(1)));
+    assert.equal(get("warnings").hidden, !otherWarnings);
+    assert.equal(get("convert").disabled, otherWarnings);
+    if (otherWarnings) acknowledge();
+    assert.equal(get("convert").disabled, false);
+
+    setTarget("windows");
+    assert.deepEqual(shownWarnings(), translated(warnings));
+    assert.equal(get("acknowledge").checked, false);
+    assert.equal(get("convert").disabled, true);
+    acknowledge();
+    assert.equal(get("convert").disabled, false);
+
+    setTarget("linux");
+    assert.deepEqual(shownWarnings(), translated(warnings.slice(1)));
+    assert.equal(get("convert").disabled, false);
+  });
+}
 
 test("inspection warnings follow the selected language without losing their app label", async t => {
   const { get, workers } = await setup(t, "locale-inspection-warnings");
