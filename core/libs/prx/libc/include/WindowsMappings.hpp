@@ -122,9 +122,10 @@ public:
         std::lock_guard lock(mutex);
         if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
+        const auto end = start + bytes;
         reset(start, bytes);
-        for (auto cursor = start; cursor < start + bytes; cursor += pageBytes) {
-            split(cursor, pageBytes);
+        for (auto cursor = start; cursor < end; cursor += pageBytes) {
+            if (end - cursor > pageBytes && !VirtualFree(reinterpret_cast<void*>(cursor), pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest page");
             if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
             remember(zeroViews, cursor, cursor + pageBytes);
         }

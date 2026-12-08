@@ -448,7 +448,7 @@ static void IgnoreTrappedRead(std::uintptr_t, std::uintptr_t) {}
 
 static bool ArmReadTrap(std::uintptr_t address, std::size_t bytes, const char* check, const char* failure) {
     bool skip = !GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&IgnoreTrappedRead);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     skip = skip || !GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, bytes);
 #endif
     if (skip) {
