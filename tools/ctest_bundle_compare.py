@@ -241,7 +241,10 @@ def _case_state(status, details):
             return "unknown", "JUnit status contradicts outcome element"
         if kind == "failure" and status == "fail":
             messages = {detail["message"] for detail in details}
-            if messages == {"Timeout"}:
+            if len(messages) == 1 and messages.issubset({
+                    "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
+                    "Subprocess aborted", "BAD_COMMAND",
+            }):
                 return "error", None
             if messages.difference({None, "", "Failed"}):
                 return "unknown", "unrecognized CTest failure termination"
