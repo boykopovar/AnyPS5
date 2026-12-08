@@ -691,7 +691,7 @@ def unittest_classes(path):
         return (any(not known_class_decorator(decorator) for decorator in node.decorator_list)
                 or any(not known_class_keyword(keyword) for keyword in node.keywords))
 
-    def test_methods(body):
+    def unittest_bindings(body):
         pending = list(body)
         while pending:
             item = pending.pop()
@@ -718,7 +718,7 @@ def unittest_classes(path):
                 if not isinstance(item, (ast.Import, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                     pending.extend(ast.iter_child_nodes(item))
                 continue
-            if name.startswith("test"):
+            if name.startswith("test") or name == "__init_subclass__":
                 yield name
 
     suites = {}
@@ -727,10 +727,13 @@ def unittest_classes(path):
         if not any(base.endswith("TestCase") for base in bases):
             continue
         ancestors = [classes[base] for base in bases & classes.keys()]
-        if any(unresolved_class_setup(ancestor) for ancestor in ancestors):
+        bindings = {ancestor.name: set(unittest_bindings(ancestor.body)) for ancestor in ancestors}
+        if any(unresolved_class_setup(ancestor)
+               or (ancestor.name != name and "__init_subclass__" in bindings[ancestor.name])
+               for ancestor in ancestors):
             suites[name] = None
             continue
-        methods = {method for ancestor in ancestors for method in test_methods(ancestor.body)}
+        methods = {method for names in bindings.values() for method in names if method != "__init_subclass__"}
         if methods:
             unresolved = any(not known_base(parent) for ancestor in ancestors for parent in ancestor.bases)
             suites[name] = None if unresolved else methods

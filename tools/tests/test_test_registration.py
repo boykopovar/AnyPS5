@@ -1168,6 +1168,26 @@ class ScriptClassSelectionTests(unittest.TestCase):
                         "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
                         "tools/tests/test_a.py": script}), missing)
 
+    def test_inherited_subclass_hook_prevents_counting_method_selections_as_complete(self):
+        hook = ("    def __init_subclass__(cls):\n"
+                "        super().__init_subclass__()\n"
+                "        cls.test_generated = lambda self: None\n")
+        helper = ("def create_test(cls):\n    super(Mixin, cls).__init_subclass__()\n"
+                  "    cls.test_generated = lambda self: None\n\n")
+        for inherited, own, expected in (
+            (hook, "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("    __init_subclass__ = classmethod(create_test)\n", "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("    pass\n", hook, {}),
+            ("    pass\n", "", {}),
+        ):
+            suite = helper + f"class Mixin:\n{inherited}\nclass ATests(Mixin, unittest.TestCase):\n{own}"
+            script = self.CASES.replace("class ATests(unittest.TestCase):\n", suite)
+            for selector, missing in (("ATests.test_a", expected), ("ATests", {})):
+                with self.subTest(inherited=inherited, own=own, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), missing)
+
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests)\n"
