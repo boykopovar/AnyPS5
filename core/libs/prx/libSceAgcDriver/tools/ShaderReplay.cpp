@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -85,83 +86,76 @@ const char* GraphicsFieldsCurrent() {
     return !RuntimeGraphicsFields(false) ? "off" : RuntimeGraphicsFormats(false) ? "on" : "stride";
 }
 
-void FollowCapturedSwitch(const char* name, const std::vector<const char*>& captured, const char* environment, std::size_t kept = 0) {
-    if (captured.empty()) return;
-    std::vector<std::string_view> seen;
-    for (const char* state : captured) {
-        if (std::ranges::find(seen, std::string_view(state)) == seen.end()) seen.emplace_back(state);
-    }
+struct CapturedSwitch {
+    std::string_view state;
+    std::filesystem::path path;
+};
+
+bool FollowCapturedSwitch(const char* name, std::vector<CapturedSwitch> captured, const char* current, std::size_t kept = 0) {
+    if (captured.empty()) return true;
     const auto rank = [](std::string_view state) { return state == "on" ? 0 : state == "stride" ? 1 : 2; };
-    std::ranges::sort(seen, {}, rank);
+    std::ranges::stable_sort(captured, {}, [&](const CapturedSwitch& entry) { return rank(entry.state); });
+    std::vector<std::pair<std::string_view, std::size_t>> seen;
+    for (const auto& entry : captured) {
+        if (seen.empty() || seen.back().first != entry.state) seen.emplace_back(entry.state, 0u);
+        ++seen.back().second;
+    }
+    const char* environment = std::getenv(name);
     if (seen.size() > 1u) {
-        std::string modes;
+        std::string counts;
         for (std::size_t index = 0; index < seen.size(); ++index) {
-            if (index != 0u) modes += index + 1u == seen.size() ? (seen.size() == 2u ? " and " : ", and ") : ", ";
-            modes += seen[index];
+            const auto& [state, count] = seen[index];
+            if (index == 0u) {
+                counts = std::to_string(count) + (count == 1u ? " request was" : " requests were") + " captured with " + name + " " + std::string(state);
+                continue;
+            }
+            counts += index + 1u == seen.size() ? (seen.size() == 2u ? " and " : ", and ") : ", ";
+            counts += std::to_string(count) + " with it " + std::string(state);
         }
-        std::printf("warning: the requests were captured with %s %s%s; each is replayed with it %s, as the environment sets it\n", name, seen.size() == 2u ? "both " : "", modes.c_str(), environment);
-        return;
+        std::printf("%s: %s\n", environment == nullptr ? "error" : "warning", counts.c_str());
+        for (const auto& entry : captured) std::printf("  %s: %s\n", std::string(entry.state).c_str(), Display(entry.path).c_str());
+        if (environment == nullptr) {
+            std::printf("one replay reads %s once, so it cannot replay more than one setting; replay each group separately, or set %s to replay them all under one setting\n", name, name);
+            return false;
+        }
+        std::printf("replaying them all with it %s, as the environment sets it\n", current);
+        return true;
     }
-    const std::string_view state = captured.front();
-    if (state == environment) return;
+    if (environment != nullptr) return true;
+    const std::string state(seen.front().first);
+    if (state == current) return true;
     if (kept != 0u) {
-        std::printf("warning: the requests were captured with %s %s, and %zu graphics request%s without a mode keep%s it %s from the environment; each is replayed with it %s, as the environment sets it\n", name, captured.front(), kept, kept == 1u ? "" : "s", kept == 1u ? "s" : "", environment, environment);
-        return;
+        std::printf("warning: the requests were captured with %s %s, and %zu graphics request%s without a mode keep%s it %s from the environment; each is replayed with it %s, as the environment sets it\n", name, state.c_str(), kept, kept == 1u ? "" : "s", kept == 1u ? "s" : "", current, current);
+        return true;
     }
-    const char* value = state == "off" ? "" : state == "stride" ? "stride" : "1";
+    const char* value = state == "stride" ? "stride" : "1";
 #ifdef _WIN32
     const bool set = _putenv_s(name, value) == 0;
 #else
-    const bool set = (*value == '\0' ? unsetenv(name) : setenv(name, value, 1)) == 0;
+    const bool set = setenv(name, value, 1) == 0;
 #endif
     if (!set) throw std::runtime_error(std::string("cannot set ") + name + " to follow the requests");
-    std::printf("the requests include a capture with %s %s; replaying them with it %s\n", name, captured.front(), captured.front());
-}
-
-bool FollowCapturedRuntimeDescriptorFields(const std::vector<std::filesystem::path>& on, const std::vector<std::filesystem::path>& off) {
-    using namespace ShaderRecompiler::PipelineSpecialization;
-    const char* environment = std::getenv(RuntimeDescriptorFieldsSwitch);
-    if (!on.empty() && !off.empty()) {
-        std::printf("%s: %zu request%s captured with %s on and %zu with it off\n", environment == nullptr ? "error" : "warning", on.size(), on.size() == 1u ? " was" : "s were", RuntimeDescriptorFieldsSwitch, off.size());
-        for (const auto& path : on) std::printf("  on: %s\n", Display(path).c_str());
-        for (const auto& path : off) std::printf("  off: %s\n", Display(path).c_str());
-        if (environment == nullptr) {
-            std::printf("one replay reads %s once, so it cannot replay both; replay each group separately, or set %s to replay them all under one setting\n", RuntimeDescriptorFieldsSwitch, RuntimeDescriptorFieldsSwitch);
-            return false;
-        }
-        std::printf("replaying them all with it %s, as the environment sets it\n", SwitchState(SwitchOn(RuntimeDescriptorFieldsSwitch)));
-        return true;
-    }
-    if (on.empty() || environment != nullptr) return true;
-#ifdef _WIN32
-    const bool set = _putenv_s(RuntimeDescriptorFieldsSwitch, "1") == 0;
-#else
-    const bool set = setenv(RuntimeDescriptorFieldsSwitch, "1", 1) == 0;
-#endif
-    if (!set) throw std::runtime_error(std::string("cannot set ") + RuntimeDescriptorFieldsSwitch + " to follow the requests");
-    std::printf("the requests include a capture with %s on; replaying them with it on\n", RuntimeDescriptorFieldsSwitch);
+    std::printf("the requests include a capture with %s %s; replaying them with it %s\n", name, state.c_str(), state.c_str());
     return true;
 }
 
 bool FollowCapturedSwitches(std::span<const std::filesystem::path> paths) {
     using namespace ShaderRecompiler::PipelineSpecialization;
-    std::vector<std::filesystem::path> descriptorOn;
-    std::vector<std::filesystem::path> descriptorOff;
-    std::vector<const char*> graphicsFields;
+    std::vector<CapturedSwitch> descriptorFields;
+    std::vector<CapturedSwitch> graphicsFields;
     std::size_t keptGraphics = 0;
     for (const auto& path : paths) {
         try {
             const auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
-            (DescriptorFieldsCaptured(request) ? descriptorOn : descriptorOff).push_back(path);
+            descriptorFields.push_back({SwitchState(DescriptorFieldsCaptured(request)), path});
             if (request.request.shader.stage == ShaderRecompiler::ShaderStage::Compute) continue;
-            if (request.runtimeGraphicsFields.has_value()) graphicsFields.push_back(GraphicsFieldsState(*request.runtimeGraphicsFields));
+            if (request.runtimeGraphicsFields.has_value()) graphicsFields.push_back({GraphicsFieldsState(*request.runtimeGraphicsFields), path});
             else ++keptGraphics;
         } catch (const std::exception&) {
         }
     }
-    if (!FollowCapturedRuntimeDescriptorFields(descriptorOn, descriptorOff)) return false;
-    FollowCapturedSwitch(RuntimeGraphicsFieldsSwitch, graphicsFields, GraphicsFieldsEnvironment(), keptGraphics);
-    return true;
+    if (!FollowCapturedSwitch(RuntimeDescriptorFieldsSwitch, std::move(descriptorFields), SwitchState(SwitchOn(RuntimeDescriptorFieldsSwitch)))) return false;
+    return FollowCapturedSwitch(RuntimeGraphicsFieldsSwitch, std::move(graphicsFields), GraphicsFieldsEnvironment(), keptGraphics);
 }
 
 bool g_disassemble = false;

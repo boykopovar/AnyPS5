@@ -12,18 +12,20 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
 
-int GraphicsFieldsRequest(const std::filesystem::path& directory) {
+int GraphicsFieldsRequest(const std::filesystem::path& directory, bool formats) {
     using namespace ShaderRecompiler;
+    const char* mode = formats ? "1" : "stride";
 #ifdef _WIN32
-    const bool set = _putenv_s(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, "stride") == 0;
+    const bool set = _putenv_s(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, mode) == 0;
 #else
-    const bool set = setenv(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, "stride", 1) == 0;
+    const bool set = setenv(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, mode, 1) == 0;
 #endif
-    if (!set || !PipelineSpecialization::RuntimeGraphicsFields(false) || PipelineSpecialization::RuntimeGraphicsFormats(false) || PipelineSpecialization::RuntimeDescriptorFields(true)) throw std::runtime_error("cannot turn on run-time graphics strides alone to write a request captured with them");
+    if (!set || !PipelineSpecialization::RuntimeGraphicsFields(false) || PipelineSpecialization::RuntimeGraphicsFormats(false) != formats || PipelineSpecialization::RuntimeDescriptorFields(true)) throw std::runtime_error(std::string("cannot set run-time graphics fields to ") + mode + " alone to write a request captured with them");
     std::filesystem::create_directories(directory);
     const std::vector<std::uint32_t> code{0xe00c2000u, 0x80000105u, 0xe0002000u, 0x80010605u, 0xbf8c3f70u, 0x06020d01u, 0xf80008cfu, 0x04030201u, 0xbf810000u};
     const std::array<std::uint32_t, 8> userData{0x00300000u, 16u << 16u, 3u, 0xfacu | (77u << 12u) | (1u << 28u), 0x00400000u, 4u << 16u, 3u, 0xfacu | (22u << 12u) | (1u << 28u)};
@@ -48,16 +50,17 @@ int GraphicsFieldsRequest(const std::filesystem::path& directory) {
     request.graphics->specializedImageSelectors = true;
     request.useCache = false;
     const auto text = RequestSerializer{}.Serialize(request);
-    if (RequestSerializer::Version(text) != GraphicsFieldsRequestVersion) throw std::runtime_error("a request captured with run-time graphics strides did not take the graphics fields request version");
+    if (RequestSerializer::Version(text) != GraphicsFieldsRequestVersion) throw std::runtime_error("a request captured with run-time graphics fields did not take the graphics fields request version");
     const auto replayed = RequestSerializer{}.Deserialize(text);
-    if (replayed.runtimeGraphicsFields != RuntimeGraphicsFieldsStride || replayed.runtimeDescriptorFields != std::optional<bool>(false)) throw std::runtime_error("the request did not record run-time graphics strides without run-time descriptor fields");
+    if (replayed.runtimeGraphicsFields != (formats ? RuntimeGraphicsFieldsAll : RuntimeGraphicsFieldsStride) || replayed.runtimeDescriptorFields != std::optional<bool>(false)) throw std::runtime_error("the request did not record its run-time graphics fields without run-time descriptor fields");
     if (!replayed.request.graphics.has_value() || !replayed.request.graphics->specializedImageSelectors) throw std::runtime_error("the request did not record its specialized image selectors");
     if (!replayed.request.target.descriptorLimits.has_value() || replayed.request.target.descriptorLimits->stageStorageBuffers != 7u || replayed.request.target.descriptorLimits->setStorageBuffers != 9u) throw std::runtime_error("the request did not record the device's descriptor limits");
-    if (RequestSerializer{}.Serialize(replayed.request) != text) throw std::runtime_error("a request captured with run-time graphics strides did not serialize back to the same text");
+    if (RequestSerializer{}.Serialize(replayed.request) != text) throw std::runtime_error("a request captured with run-time graphics fields did not serialize back to the same text");
     const auto words = Recompile(request).spirv.Words().size();
-    std::ofstream file(directory / "graphics_fields.req", std::ios::binary);
+    const std::string name = formats ? "graphics_fields_all" : "graphics_fields";
+    std::ofstream file(directory / (name + ".req"), std::ios::binary);
     file << text;
-    std::ofstream expected(directory / "graphics_fields.words", std::ios::binary);
+    std::ofstream expected(directory / (name + ".words"), std::ios::binary);
     expected << words;
     if (!file || !expected) throw std::runtime_error("cannot write synthetic replay request");
     std::printf("graphics fields request written (%zu SPIR-V words)\n", words);
@@ -65,7 +68,8 @@ int GraphicsFieldsRequest(const std::filesystem::path& directory) {
 }
 
 int main(int argc, char** argv) try {
-    if (argc == 3 && std::string_view(argv[2]) == "--graphics-fields") return GraphicsFieldsRequest(argv[1]);
+    if (argc == 3 && std::string_view(argv[2]) == "--graphics-fields") return GraphicsFieldsRequest(argv[1], false);
+    if (argc == 3 && std::string_view(argv[2]) == "--graphics-fields-all") return GraphicsFieldsRequest(argv[1], true);
     if (argc != 2) return 2;
     using namespace ShaderRecompiler;
 #ifdef _WIN32
