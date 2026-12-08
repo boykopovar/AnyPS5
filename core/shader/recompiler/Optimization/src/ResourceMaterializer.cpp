@@ -3297,6 +3297,8 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     return reject(reason, message + words);
 }
 
+}
+
 ViewLevelsPastChain ResourceMaterializer::LevelsPastChain(const DescriptorValue& descriptor) {
     if (descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return {};
     const auto type = rawImageType(descriptor);
