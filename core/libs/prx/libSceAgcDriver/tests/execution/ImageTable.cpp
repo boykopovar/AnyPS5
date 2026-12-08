@@ -69,6 +69,7 @@ constexpr std::uint32_t Format32SInt = 21;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format32_32UInt = 62;
 constexpr std::uint32_t Format11_11_10UInt = 34;
+constexpr std::uint32_t Format11_11_10Float = 36;
 constexpr std::uint32_t Format8_8Srgb = 129;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type3D = 10;
@@ -1147,6 +1148,14 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[0] = 1;
         Keys[1] = 0;
         requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color numeric class disagrees", name + " active integer T#");
+        Keys[0] = 0;
+        const auto packedImage = Image(UintTexels.data(), Format11_11_10Float);
+        const auto packedDirect = RunDirect(device, sampler, packedImage);
+        Require(!Faulted(packedDirect), name + ": the direct 11_11_10 float control faulted");
+        SetRecord(0, PointClamp, packedImage);
+        const auto packedFloat = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
+        Require(!Faulted(packedFloat), name + ": an 11_11_10 float table T#, sampled through a float view, was classed as an integer image:\n" + packedFloat.log);
+        Require(Group(packedFloat, 0) == Group(packedDirect, 0), name + ": the 11_11_10 float table T# disagrees with its direct control");
         SetRecord(0, PointClamp, floatImage);
         SetRecord(1, sampler, floatImage);
         for (const bool tableImage : {false, true}) {
