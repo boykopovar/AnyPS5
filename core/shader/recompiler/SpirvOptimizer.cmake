@@ -20,7 +20,9 @@ function(shader_cache_final_step_sources out)
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvOptimizer.cmake"
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PatchSpirvTools.cmake"
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCacheVersion.cmake"
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp")
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include/SpirvBackend/SpirvSpecializedFinalStep.hpp"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvInstructionOperands.hpp")
     if(ANYPS5_ENABLE_SPIRV_TOOLS)
         list(APPEND sources "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvOptimizer.cpp")
     endif()
