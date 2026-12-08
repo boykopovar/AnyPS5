@@ -213,6 +213,97 @@ class TopInsertTests(unittest.TestCase):
 
 
 class FetchTests(unittest.TestCase):
+    def test_fetch_completes_shallow_history_before_comparing_paths(self):
+        def run(where, *args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com", *args],
+                cwd=where, text=True,
+            ).strip()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            consumer = root / "consumer"
+            source.mkdir()
+            run(source, "init", "-q", "-b", "main")
+            workflow = source / "workflow.yml"
+            workflow.write_text("old workflow\n", encoding="utf-8")
+            run(source, "add", "workflow.yml")
+            run(source, "commit", "-qm", "initial workflow")
+            initial = run(source, "rev-parse", "HEAD")
+            workflow.write_text("new workflow\n", encoding="utf-8")
+            run(source, "commit", "-qam", "update workflow")
+            common = run(source, "rev-parse", "HEAD")
+            run(source, "commit", "-qm", "first main advance", "--allow-empty")
+            run(source, "commit", "-qm", "second main advance", "--allow-empty")
+            run(source, "switch", "-qc", "side", initial)
+            run(source, "commit", "-qm", "short independent history", "--allow-empty")
+            run(source, "switch", "-q", "main")
+            run(source, "merge", "--no-ff", "-qm", "merge short history", "side")
+            base = run(source, "rev-parse", "HEAD")
+            run(source, "switch", "-qc", "peer", common)
+            (source / "peer.txt").write_text("peer change\n", encoding="utf-8")
+            run(source, "add", "peer.txt")
+            run(source, "commit", "-qm", "peer change")
+            head = run(source, "rev-parse", "HEAD")
+
+            run(root, "clone", "-q", "--depth=3", "--branch", "main", source.as_uri(), str(consumer))
+            run(consumer, "fetch", "-q", "origin", "refs/heads/peer")
+            self.assertEqual(run(consumer, "merge-base", base, head), initial)
+            self.assertIn("workflow.yml", run(consumer, "diff", "--name-only", initial, head).splitlines())
+
+            run(consumer, "config", f"url.{source.as_uri()}.insteadOf", "https://github.com/owner/project.git")
+            prs = {7: {"ref": "refs/pr/7", "sha": head}}
+            original = Path.cwd()
+            try:
+                os.chdir(consumer)
+                with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
+                        patch.object(pr_overlap, "BASE_REF", base):
+                    pr_overlap.fetch_heads(base, prs, check_existing=True)
+                    paths, _, _ = pr_overlap.probe(prs[7])
+            finally:
+                os.chdir(original)
+                pr_overlap._REPO_ROOTS.clear()
+
+            self.assertEqual(run(consumer, "merge-base", base, head), common)
+            self.assertEqual(paths, {"peer.txt"})
+
+    def test_rejects_shallow_fork_history_after_successful_upstream_fetch(self):
+        def run(where, *args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgsign=false", *args], cwd=where, text=True,
+            ).strip()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream, fork, consumer = (root / name for name in ("upstream", "fork", "consumer"))
+            upstream.mkdir()
+            run(upstream, "init", "-q", "-b", "main")
+            run(upstream, "commit", "-qm", "upstream base", "--allow-empty")
+            base = run(upstream, "rev-parse", "HEAD")
+            run(root, "clone", "-q", upstream.as_uri(), str(fork))
+            run(fork, "switch", "-qc", "topic")
+            for number in range(3):
+                run(fork, "commit", "-qm", f"fork commit {number}", "--allow-empty")
+            run(root, "clone", "-q", "--depth=2", "--branch", "topic", fork.as_uri(), str(consumer))
+            run(consumer, "fetch", "-q", "--unshallow", "--no-write-fetch-head", upstream.as_uri(), base)
+            self.assertEqual(run(consumer, "rev-parse", "--is-shallow-repository"), "true")
+            run(consumer, "config", f"url.{upstream.as_uri()}.insteadOf", "https://github.com/owner/project.git")
+
+            original = Path.cwd()
+            try:
+                os.chdir(consumer)
+                with patch.object(pr_overlap, "REPO", "owner/project", create=True):
+                    with self.assertRaisesRegex(ValueError, "repository is still shallow"):
+                        pr_overlap.fetch_heads(base, {})
+            finally:
+                os.chdir(original)
+                pr_overlap._REPO_ROOTS.clear()
+
+            run(consumer, "fetch", "-q", "--unshallow", "origin")
+            self.assertEqual(run(consumer, "merge-base", base, "HEAD"), base)
+
     def test_concurrent_fetches_do_not_replace_shared_refs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -276,10 +367,11 @@ class FetchTests(unittest.TestCase):
         }
         with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
                 patch.object(pr_overlap, "partial_clone_filter", return_value=""), \
-                patch.object(pr_overlap, "git", side_effect=[f"{'c' * 40}\trefs/heads/main\n", ""]) as git:
+                patch.object(pr_overlap, "git", side_effect=[f"{'c' * 40}\trefs/heads/main\n", "false\n", ""]) as git:
             self.assertEqual(pr_overlap.fetch("main", prs), "c" * 40)
         self.assertEqual([call.args for call in git.call_args_list], [
             ("ls-remote", "--exit-code", "https://github.com/owner/project.git", "refs/heads/main"),
+            ("rev-parse", "--is-shallow-repository"),
             ("fetch", "--no-write-fetch-head", "--no-tags", "-q", "https://github.com/owner/project.git",
              "c" * 40, "a" * 40, "b" * 40),
         ])
@@ -295,11 +387,11 @@ class FetchTests(unittest.TestCase):
         }
         with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
                 patch.object(pr_overlap, "partial_clone_filter", return_value=""), \
-                patch.object(pr_overlap, "git", side_effect=[f"{'f' * 40}\trefs/heads/main\n", "", "", ""]) as git:
+                patch.object(pr_overlap, "git", side_effect=[f"{'f' * 40}\trefs/heads/main\n", "false\n", "", "", ""]) as git:
             pr_overlap.fetch("main", prs)
-        self.assertEqual(git.call_count, 4)
-        self.assertEqual([len(call.args) - 5 for call in git.call_args_list[1:]], [100, 100, 51])
-        self.assertEqual(git.call_args_list[1].args[5], "f" * 40)
+        self.assertEqual(git.call_count, 5)
+        self.assertEqual([len(call.args) - 5 for call in git.call_args_list[2:]], [100, 100, 51])
+        self.assertEqual(git.call_args_list[2].args[5], "f" * 40)
         self.assertEqual(git.call_args_list[-1].args[-1], "00000000000000000000000000000000000000f9")
 
 
