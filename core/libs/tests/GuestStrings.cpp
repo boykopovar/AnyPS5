@@ -363,12 +363,16 @@ static void CheckBasenameGuestPath() {
     g_hostReadEnd = g_hostReadBegin + 4;
     g_hostReadHits = 0;
     g_hostReadUnexpected = false;
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(buffer);
+    g_hostWriteBytes = 2;
+    g_hostWriteHits = 0;
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&HostReadHook);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
     const char* result = basename_r_nid_postfix(path, buffer);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     Require(g_hostReadHits == 4 && !g_hostReadUnexpected);
+    Require(g_hostWriteHits == 1);
     Require(result == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
     std::strcpy(buffer, "kept");
     *__error_nid_postfix() = 71;

@@ -111,15 +111,11 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     if (name.size() >= 1024) { errno = 63; return nullptr; }
     const std::string text(name);
     const auto bytes = text.size() + 1;
-    bool copied;
-    {
-        try {
-            const GuestArena::HostWrite output(buffer, bytes);
-            copied = output.Open() && GuestWritable_nid_no_patch(buffer, bytes) &&
-                GuestCopyOut_nid_no_patch(buffer, text.c_str(), bytes);
-        } catch (const std::exception&) {
-            copied = false;
-        }
+    bool copied = false;
+    try {
+        copied = GuestWritable_nid_no_patch(buffer, bytes) && GuestCopyOut_nid_no_patch(buffer, text.c_str(), bytes);
+    } catch (const std::exception&) {
+        copied = false;
     }
     errno = copied ? savedError : 14;
     return copied ? buffer : nullptr;
