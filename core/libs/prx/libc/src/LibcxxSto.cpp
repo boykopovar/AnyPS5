@@ -59,7 +59,7 @@ auto ConvertInteger(const void* value, std::uint64_t* index, int base, const cha
 extern "C" int APS5_VABI _ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
     const void* value, std::uint64_t* index, int base) {
     constexpr const char* RangeError = "stoi: out of range";
-    const auto result = ConvertInteger(value, index, base, "stoi: no conversion", RangeError, strtoll_nid_postfix);
+    const auto result = ConvertInteger(value, index, base, "stoi: no conversion", RangeError, SonyStrtollHost_nid_no_patch);
     if (result < std::numeric_limits<int>::min() || result > std::numeric_limits<int>::max()) {
         _ZSt14_Xout_of_rangePKc_nid_postfix(RangeError);
     }
@@ -68,15 +68,15 @@ extern "C" int APS5_VABI _ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcE
 
 extern "C" std::uint64_t APS5_VABI _ZNSt3__15stoulERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
     const void* value, std::uint64_t* index, int base) {
-    return ConvertInteger(value, index, base, "stoul: no conversion", "stoul: out of range", strtoul_nid_postfix);
+    return ConvertInteger(value, index, base, "stoul: no conversion", "stoul: out of range", SonyStrtoullHost_nid_no_patch);
 }
 
 extern "C" std::uint64_t APS5_VABI _ZNSt3__16stoullERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
     const void* value, std::uint64_t* index, int base) {
-    return ConvertInteger(value, index, base, "stoull: no conversion", "stoull: out of range", strtoull_nid_postfix);
+    return ConvertInteger(value, index, base, "stoull: no conversion", "stoull: out of range", SonyStrtoullHost_nid_no_patch);
 }
 
 extern "C" float APS5_VABI _ZNSt3__14stofERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm_nid_postfix(
     const void* value, std::uint64_t* index) {
-    return Convert(value, index, "stof: no conversion", "stof: out of range", strtof_nid_postfix);
+    return Convert(value, index, "stof: no conversion", "stof: out of range", SonyStrtofHost_nid_no_patch);
 }
