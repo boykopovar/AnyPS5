@@ -1625,6 +1625,115 @@ void verifySignedSrtComparison() {
     }
 }
 
+void verifySrtFloatToSignedConversion() {
+    using namespace ShaderRecompiler;
+    IrResourcePlan plan;
+    plan.srtPlanComplete = true;
+    plan.userDataBase = 8;
+    std::vector<std::unique_ptr<IrValue>> values;
+    std::uint32_t id = 0;
+    const auto make = [&](IrOpcode opcode, IrType type, std::initializer_list<IrValue*> arguments = {}) -> IrValue& {
+        auto value = std::make_unique<IrValue>(opcode, type, id++);
+        for (auto* argument : arguments) value->AddArgument(argument);
+        values.push_back(std::move(value));
+        return *values.back();
+    };
+    const auto constant = [&](std::uint32_t bits) -> IrValue& {
+        auto& value = make(IrOpcode::Void, IrType::U32);
+        value.SetImmediateU32(bits);
+        return value;
+    };
+    auto& registerValue = make(IrOpcode::Void, IrType::ScalarReg);
+    registerValue.SetRegister({RegisterBank::Scalar, 8u});
+    auto& userData = make(IrOpcode::GetUserData, IrType::U32, {&registerValue});
+    auto& asFloat = make(IrOpcode::BitCastF32U32, IrType::F32, {&userData});
+    auto& zero = constant(0x00000000u);
+    auto& upper = constant(0x41800000u);
+    auto& nan = make(IrOpcode::FPIsNan32, IrType::Bool, {&asFloat});
+    auto& low = make(IrOpcode::FPOrdLessThanEqual32, IrType::Bool, {&asFloat, &zero});
+    auto& high = make(IrOpcode::FPOrdGreaterThanEqual32, IrType::Bool, {&asFloat, &upper});
+    auto& nonFinite = make(IrOpcode::LogicalOr, IrType::Bool, {&nan, &low});
+    auto& safeLow = make(IrOpcode::SelectF32, IrType::F32, {&nonFinite, &zero, &asFloat});
+    auto& safe = make(IrOpcode::SelectF32, IrType::F32, {&high, &upper, &safeLow});
+    auto& converted = make(IrOpcode::ConvertS32F32, IrType::U32, {&safe});
+    auto& clamped = make(IrOpcode::SelectU32, IrType::U32, {&high, &constant(1u), &constant(0u)});
+    auto& clipped = make(IrOpcode::BitwiseAnd32, IrType::U32, {&converted, &constant(0xfffu)});
+    auto& shifted = make(IrOpcode::ShiftLeftLogical32, IrType::U32, {&clamped, &constant(12u)});
+    auto& assembled = make(IrOpcode::BitwiseOr32, IrType::U32, {&clipped, &shifted});
+    DescriptorSource source;
+    source.dwordCount = 2u;
+    source.dwords[0] = &converted;
+    source.dwords[1] = &assembled;
+    plan.descriptorSources.push_back(source);
+    plan.materializationSources = {0u};
+    for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
+        require(SrtWalker().ValidateRuntimeValue(plan, source.dwords[dword]), "SRT float-to-signed conversion: the runtime validator rejects a descriptor dword the evaluator computes");
+    }
+    const std::array<std::uint32_t, 1> sourceIndex{0u};
+    const std::array<std::pair<std::uint32_t, std::array<std::uint32_t, 2>>, 6> cases{{
+        {0x40700000u, {3u, 3u}},
+        {0xc0300000u, {0u, 0u}},
+        {0x3f000000u, {0u, 0u}},
+        {0x7fc00000u, {0u, 0u}},
+        {0x459c4000u, {16u, 0x1010u}},
+        {0x41800000u, {16u, 0x1010u}},
+    }};
+    for (const bool tape : {false, true}) {
+        for (const auto& [input, expected] : cases) {
+            const std::array<std::uint32_t, 1> userDataWords{input};
+            const SrtRuntime runtime{userDataWords};
+            std::vector<DescriptorValue> descriptors;
+            std::vector<std::uint32_t> flat;
+            std::vector<std::uint8_t> active;
+            const auto* compiled = tape ? Detail::SrtTape::For(plan) : nullptr;
+            if (tape) require(compiled != nullptr, "SRT float-to-signed conversion: the plan has no SRT tape");
+            const bool ok = tape ? compiled->Run(plan, runtime, descriptors, flat, active) : Detail::EvaluateRuntimeSourcesImpl(plan, sourceIndex, runtime, descriptors, flat, false, {}, active);
+            require(ok, "SRT float-to-signed conversion: descriptor expression could not be evaluated");
+            require(descriptors.size() == 1u && descriptors[0].dwordCount == expected.size(), "SRT float-to-signed conversion: descriptor shape changed");
+            for (std::size_t index = 0; index < expected.size(); ++index) {
+                require(descriptors[0].dwords[index] == expected[index], "SRT float-to-signed conversion: the rounded value or its masked field is wrong");
+            }
+        }
+    }
+
+    IrResourcePlan directPlan;
+    directPlan.srtPlanComplete = true;
+    directPlan.userDataBase = 8;
+    auto& rounded = make(IrOpcode::ConvertS32F32, IrType::U32, {&asFloat});
+    DescriptorSource directSource;
+    directSource.dwordCount = 1u;
+    directSource.dwords[0] = &rounded;
+    directPlan.descriptorSources.push_back(directSource);
+    directPlan.materializationSources = {0u};
+    require(SrtWalker().ValidateRuntimeValue(directPlan, directSource.dwords[0]), "SRT float-to-signed conversion: the runtime validator rejects a direct conversion");
+    const auto evaluateDirect = [&](std::uint32_t input, bool tape, std::vector<DescriptorValue>& descriptors) {
+        const std::array<std::uint32_t, 1> userDataWords{input};
+        const SrtRuntime runtime{userDataWords};
+        std::vector<std::uint32_t> flat;
+        std::vector<std::uint8_t> active;
+        if (!tape) return Detail::EvaluateRuntimeSourcesImpl(directPlan, sourceIndex, runtime, descriptors, flat, false, {}, active);
+        const auto* compiled = Detail::SrtTape::For(directPlan);
+        require(compiled != nullptr, "SRT float-to-signed conversion: the direct plan has no SRT tape");
+        return compiled->Run(directPlan, runtime, descriptors, flat, active);
+    };
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 3> directCases{{
+        {0x40700000u, 3u},
+        {0xc0300000u, 0xfffffffeu},
+        {0x40000000u, 2u},
+    }};
+    for (const bool tape : {false, true}) {
+        for (const auto& [input, expected] : directCases) {
+            std::vector<DescriptorValue> descriptors;
+            require(evaluateDirect(input, tape, descriptors), "SRT float-to-signed conversion: a direct conversion could not be evaluated");
+            require(descriptors.size() == 1u && descriptors[0].dwordCount == 1u && descriptors[0].dwords[0] == expected, "SRT float-to-signed conversion: the direct conversion does not round toward zero into two's complement");
+        }
+        for (const std::uint32_t unrepresentable : {0x7fc00000u, 0x4f000000u}) {
+            std::vector<DescriptorValue> descriptors;
+            require(!evaluateDirect(unrepresentable, tape, descriptors), "SRT float-to-signed conversion: a NaN or an out-of-range float was converted anyway");
+        }
+    }
+}
+
 void verifyTypeZeroImageMaterialization() {
     using namespace ShaderRecompiler;
     for (const std::uint32_t type : {0u, 1u, 2u}) {
@@ -13039,17 +13148,80 @@ void verifyQuadMaskNeighbourReads() {
         require(!outputStoresNested(compile(livePermute, masked, true)), "a color export of a pixel program that reads neighbour lanes is stored inside an EXEC branch, which lets drivers move those reads out of uniform control flow");
         require(outputStoresKeepInactiveColor(compile(livePermute, masked, true)), "a color export of a pixel program that reads neighbour lanes does not keep an inactive lane's previous color, so a later valid-mask export would show a color written under EXEC clear");
     }
-    for (const auto code : {std::span<const std::uint32_t>(explicitExec), std::span<const std::uint32_t>(constantWqm), std::span<const std::uint32_t>(permute)}) {
+    const std::array<std::pair<std::span<const std::uint32_t>, spv::Op>, 3> neighbourReads{{
+        {std::span<const std::uint32_t>(explicitExec), spv::OpGroupNonUniformIAdd},
+        {std::span<const std::uint32_t>(constantWqm), spv::OpGroupNonUniformIAdd},
+        {std::span<const std::uint32_t>(permute), spv::OpGroupNonUniformShuffle},
+    }};
+    for (const auto& [code, crossLane] : neighbourReads) {
         const auto unmasked = compile(code, false, false);
-        require(declares(unmasked, spv::OpGroupNonUniformShuffle), "the neighbour-read test did not retain its cross-lane shuffle");
+        require(declares(unmasked, crossLane), "the neighbour-read test did not retain its cross-lane read");
         expectFailure([&] { static_cast<void>(compile(code, true, false)); }, "shaderDemoteToHelperInvocation", "a quad mask killed helper lanes before a cross-lane read with EXEC enabled for those lanes");
         const auto masked = compile(code, true, true);
-        require(declares(masked, spv::OpDemoteToHelperInvocation) && declares(masked, spv::OpGroupNonUniformShuffle), "a quad mask with demote did not preserve its cross-lane shuffle path");
+        require(declares(masked, spv::OpDemoteToHelperInvocation) && declares(masked, crossLane), "a quad mask with demote did not preserve its cross-lane read path");
     }
     require(declares(compile(comparisonBallot, false, false), spv::OpGroupNonUniformBallot), "the comparison test did not retain its subgroup ballot");
     expectFailure([&] { static_cast<void>(compile(comparisonBallot, true, false)); }, "shaderDemoteToHelperInvocation", "a quad mask killed helper lanes before a ballot with EXEC enabled for those lanes");
     const auto maskedBallot = compile(comparisonBallot, true, true);
     require(declares(maskedBallot, spv::OpDemoteToHelperInvocation) && declares(maskedBallot, spv::OpGroupNonUniformBallot), "a quad mask with demote did not preserve its ballot path");
+}
+
+void verifyReadFirstLaneWaveSum() {
+    using namespace ShaderRecompiler;
+    constexpr std::array<std::uint32_t, 6> explicitExec{0xbefe04c1u, 0x7e000500u, 0x7e020200u, 0xf800180fu, 0x01010101u, 0xbf810000u};
+    constexpr std::array<std::uint32_t, 5> shuffleOnly{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle};
+    constexpr std::array<std::uint32_t, 6> arithmetic{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    constexpr std::array<std::uint32_t, 7> clustered{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformClustered};
+    const auto compile = [&](std::uint32_t waveSize, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported) {
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Fragment, 0x59000u, explicitExec, 0, {}};
+        request.context.waveSize = waveSize;
+        request.context.pixel = ShaderPixelStageInfo{};
+        request.context.pixel->inputAddr = PixelInputBit(PixelInput::PositionX);
+        request.context.pixel->posX = true;
+        request.context.pixel->quadPixelMask = 0xfu;
+        request.context.pixel->targetOutputMode[0] = 9u;
+        request.context.pixel->targetExportMapping.fill(0xe4u);
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = subgroupSize;
+        request.target.supportedCapabilities = supported;
+        request.layout.pushConstantSizeBytes = 128u;
+        request.useCache = false;
+        return Recompile(request);
+    };
+    struct CrossLane {
+        bool shuffle = false;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> sums;
+    };
+    const auto crossLane = [](const RecompileResult& result) {
+        const auto& words = result.spirv.Words();
+        std::map<std::uint32_t, std::uint32_t> constants;
+        CrossLane found;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "readfirstlane wave sum: truncated SPIR-V instruction");
+            const auto opcode = static_cast<spv::Op>(words[cursor] & 0xffffu);
+            if (opcode == spv::OpConstant && count == 4u) constants[words[cursor + 2]] = words[cursor + 3];
+            if (opcode == spv::OpGroupNonUniformShuffle) found.shuffle = true;
+            if (opcode == spv::OpGroupNonUniformIAdd) {
+                const auto cluster = count == 7u ? constants.at(words[cursor + 6]) : 0u;
+                found.sums.emplace_back(words[cursor + 4], cluster);
+            }
+            cursor += count;
+        }
+        return found;
+    };
+    const auto whole = crossLane(compile(32u, 32u, arithmetic));
+    require(!whole.shuffle && whole.sums.size() == 1u && whole.sums.front() == std::pair{static_cast<std::uint32_t>(spv::GroupOperationReduce), 0u}, "v_readfirstlane of a wave32 program on a 32-lane subgroup is not one Reduce over the subgroup");
+    const auto split = crossLane(compile(32u, 64u, clustered));
+    require(!split.shuffle && split.sums.size() == 1u && split.sums.front() == std::pair{static_cast<std::uint32_t>(spv::GroupOperationClusteredReduce), 32u}, "v_readfirstlane of a wave32 program on a 64-lane subgroup is not one ClusteredReduce over 32 lanes");
+    const auto splitWithoutClusters = crossLane(compile(32u, 64u, arithmetic));
+    require(splitWithoutClusters.shuffle && splitWithoutClusters.sums.empty(), "v_readfirstlane of a wave32 program on a 64-lane subgroup without clustered operations does not keep the shuffle");
+    const auto wide = crossLane(compile(64u, 32u, clustered));
+    require(wide.shuffle && wide.sums.empty(), "v_readfirstlane of a wave64 program on a 32-lane subgroup does not keep the shuffle");
+    const auto withoutArithmetic = crossLane(compile(32u, 32u, shuffleOnly));
+    require(withoutArithmetic.shuffle && withoutArithmetic.sums.empty(), "v_readfirstlane without subgroup arithmetic does not keep the shuffle");
 }
 
 void verifyFmaskImageMode() {
@@ -14478,6 +14650,11 @@ int main(int argc, char** argv) {
             std::cout << "Quad masks preserve neighbour-lane helpers or refuse without demote\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--readfirstlane-wave-sum") {
+            verifyReadFirstLaneWaveSum();
+            std::cout << "v_readfirstlane sums over the guest wave where the device can and keeps the shuffle elsewhere\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--spanned-shuffle-memory") {
             verifySpannedShuffleThroughMemory();
             std::cout << "Spanned wave64 shuffles go through workgroup memory only when the target asks for it\n";
@@ -14656,6 +14833,7 @@ int main(int argc, char** argv) {
         verifyFrontendPair();
         verifyLayoutPair();
         verifySignedSrtComparison();
+        verifySrtFloatToSignedConversion();
         verifyTypeZeroImageMaterialization();
         verifyUnsetFormatImageMaterialization();
         verifyOutOfRangeConstantReads();
@@ -14761,6 +14939,7 @@ int main(int argc, char** argv) {
         verifySrgbDepthCompareModes();
         verifyRuntimeImageSwitchDeduplication();
         verifyQuadMaskNeighbourReads();
+        verifyReadFirstLaneWaveSum();
         verifySpannedShuffleThroughMemory();
         verifyNarrowWave32ReadFirstLaneExchange();
         verifyPixelQuadPermReads();

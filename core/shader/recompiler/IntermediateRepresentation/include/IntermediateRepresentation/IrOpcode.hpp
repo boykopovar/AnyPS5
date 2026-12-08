@@ -271,6 +271,7 @@ enum class IrOpcode : std::uint16_t {
     FPAddRound64,
     FPMulRound64,
     FPFma64,
+    FPFmaRound64,
     FPFmaScale64,
     FPFmaScale32,
     FPMin64,
@@ -506,6 +507,8 @@ enum class IrOpcode : std::uint16_t {
     SelectU32,
     ImageBvhIntersectRay,
     NanPropagateF32,
+    ResolveWave32VccLane,
+    ResolveWave32VccZero,
     Count
 };
 

@@ -312,6 +312,7 @@ constexpr std::array<OpcodeMeta, static_cast<std::size_t>(IrOpcode::Count)> Meta
     makeMeta("FPAddRound64", U64, U64, U64, U32),
     makeMeta("FPMulRound64", U64, U64, U64, U32),
     makeMeta("FPFma64", U64, U64, U64, U64),
+    makeMeta("FPFmaRound64", U64, U64, U64, U64, U32),
     makeMeta("FPFmaScale64", U64, U64, U64, U64, U32),
     makeMeta("FPFmaScale32", F32, F32, F32, F32, U32),
     makeMeta("FPMin64", U64, U64, U64),
@@ -547,6 +548,8 @@ constexpr std::array<OpcodeMeta, static_cast<std::size_t>(IrOpcode::Count)> Meta
     makeMeta("SelectU32", U32, U1, U32, U32),
     makeMeta("ImageBvhIntersectRay", U32x4, U32x4, ImageAddress, U1),
     makeMeta("NanPropagateF32", F32, F32, U32, U1, F32, F32, F32),
+    makeMeta("ResolveWave32VccLane", U1, U32, U1),
+    makeMeta("ResolveWave32VccZero", U1, U32, U1),
 }};
 
 const OpcodeMeta& metaOf(IrOpcode opcode) {
