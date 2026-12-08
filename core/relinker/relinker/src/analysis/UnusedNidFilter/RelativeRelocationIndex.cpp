@@ -2,10 +2,11 @@
 #include <relinker/parsing/ElfReader.hpp>
 #include <relinker/parsing/RelrRelocations.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
-#include <unordered_map>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace Relinker::UnusedNidFilter {
 
@@ -68,7 +69,7 @@ void collectRelativeEntries(
     bool hasSceDynlibData,
     std::uint64_t sceTableBase,
     std::uint64_t sceTableSize,
-    std::unordered_map<VirtualAddress, VirtualAddress>& out
+    std::vector<std::pair<VirtualAddress, VirtualAddress>>& out
 ) {
     if (tableSize == 0 && !sceTable) return;
     if (tableSize % RelaEntSize != 0)
@@ -84,6 +85,7 @@ void collectRelativeEntries(
     if (tableSize > elfBytes.size() - tableFileOff)
         throw RelinkerException("Relocation table out of bounds", tableFileOff);
 
+    out.reserve(out.size() + static_cast<std::size_t>(tableSize / RelaEntSize));
     for (std::uint64_t off = 0; off < tableSize; off += RelaEntSize) {
         std::size_t pos = static_cast<std::size_t>(tableFileOff + off);
         if (pos > elfBytes.size() || RelaEntSize > elfBytes.size() - pos)
@@ -102,9 +104,7 @@ void collectRelativeEntries(
         if (rOffset > std::numeric_limits<VirtualAddress>::max() - 8)
             throw RelinkerException("Relocation target address overflow", rOffset);
 
-        auto [it, inserted] = out.emplace(static_cast<VirtualAddress>(rOffset), static_cast<VirtualAddress>(rAddend));
-        if (!inserted && it->second != static_cast<VirtualAddress>(rAddend))
-            throw RelinkerException("Conflicting relative relocation targets for slot", rOffset);
+        out.emplace_back(static_cast<VirtualAddress>(rOffset), static_cast<VirtualAddress>(rAddend));
     }
 }
 
@@ -112,12 +112,31 @@ void collectRelativeEntries(
 
 class RelativeRelocationIndex : public IRelativeRelocationIndex {
 public:
-    explicit RelativeRelocationIndex(std::unordered_map<VirtualAddress, VirtualAddress> targets)
-        : _targets(std::move(targets)) {}
+    explicit RelativeRelocationIndex(std::vector<std::pair<VirtualAddress, VirtualAddress>> targets)
+        : _targets(std::move(targets)) {
+        std::sort(_targets.begin(), _targets.end(), [](const auto& left, const auto& right) {
+            return left.first < right.first;
+        });
+        for (std::size_t index = 1; index < _targets.size(); ++index) {
+            if (_targets[index].first == _targets[index - 1].first &&
+                _targets[index].second != _targets[index - 1].second) {
+                throw RelinkerException("Conflicting relative relocation targets for slot", _targets[index].first);
+            }
+        }
+        _targets.erase(
+            std::unique(_targets.begin(), _targets.end(), [](const auto& left, const auto& right) {
+                return left.first == right.first;
+            }),
+            _targets.end()
+        );
+    }
 
     std::optional<VirtualAddress> TargetOfSlot(VirtualAddress slotVaddr) const override {
-        auto it = _targets.find(slotVaddr);
-        if (it == _targets.end()) return std::nullopt;
+        const auto it = std::lower_bound(
+            _targets.begin(), _targets.end(), slotVaddr,
+            [](const auto& entry, VirtualAddress key) { return entry.first < key; }
+        );
+        if (it == _targets.end() || it->first != slotVaddr) return std::nullopt;
         return it->second;
     }
 
@@ -133,7 +152,7 @@ public:
     }
 
 private:
-    std::unordered_map<VirtualAddress, VirtualAddress> _targets;
+    std::vector<std::pair<VirtualAddress, VirtualAddress>> _targets;
 };
 
 std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
@@ -177,7 +196,7 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
         loads.push_back({header.MappedAddress, header.Offset, header.FileSize});
     }
 
-    std::unordered_map<VirtualAddress, VirtualAddress> targets;
+    std::vector<std::pair<VirtualAddress, VirtualAddress>> targets;
     bool hasDynamic = false;
 
     for (std::uint16_t i = 0; i < phCount; ++i) {
@@ -324,12 +343,12 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
             collectRelativeEntries(elfBytes, loads, *relaVa, *relaSz, hasOsRela, hasSceDynlibData, sceTableBase, sceTableSize, targets);
         if (jmprelVa.has_value())
             collectRelativeEntries(elfBytes, loads, *jmprelVa, *pltrelsz, hasOsJmprel, hasSceDynlibData, sceTableBase, sceTableSize, targets);
-        for (const auto& [target, addend] : ReadRelrRelocations(elfBytes, headers, relrTags)) {
+        const auto relrs = ReadRelrRelocations(elfBytes, headers, relrTags);
+        targets.reserve(targets.size() + relrs.size());
+        for (const auto& [target, addend] : relrs) {
             if (addend > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                 throw RelinkerException("Relative relocation target address is negative", target);
-            const auto [found, inserted] = targets.emplace(target, addend);
-            if (!inserted && found->second != addend)
-                throw RelinkerException("Conflicting relative relocation targets for slot", target);
+            targets.emplace_back(target, addend);
         }
     }
 

@@ -89,6 +89,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -252,31 +253,180 @@ inline std::int32_t uidna_nameToASCII(const UIDNA* idna, const UChar* name, std:
 
 template<typename T, std::size_t inlineCapacity = 0> class Vector {
 public:
-    Vector() = default;
-    std::size_t size() const { return m_storage.size(); }
-    bool isEmpty() const { return m_storage.empty(); }
-    void clear() { m_storage.clear(); }
-    T* data() { return m_storage.data(); }
-    const T* data() const { return m_storage.data(); }
-    T& operator[](std::size_t index) { return m_storage[index]; }
-    const T& operator[](std::size_t index) const { return m_storage[index]; }
-    T& last() { return m_storage.back(); }
-    const T& last() const { return m_storage.back(); }
-    void append(const T& value) { m_storage.push_back(value); }
-    template<typename U> void append(const U* values, std::size_t count) { m_storage.insert(m_storage.end(), values, values + count); }
-    void uncheckedAppend(const T& value) { m_storage.push_back(value); }
-    void reserveCapacity(std::size_t capacity) { m_storage.reserve(capacity); }
-    void reserveInitialCapacity(std::size_t capacity) { m_storage.reserve(capacity); }
-    void shrink(std::size_t size) { m_storage.resize(std::min(size, m_storage.size())); }
-    void resize(std::size_t size) { m_storage.resize(size); }
-    void remove(std::size_t position, std::size_t count) { m_storage.erase(m_storage.begin() + position, m_storage.begin() + position + count); }
-    const T* begin() const { return m_storage.data(); }
-    const T* end() const { return m_storage.data() + m_storage.size(); }
-    T takeLast() { T value = std::move(m_storage.back()); m_storage.pop_back(); return value; }
-    std::vector<T>& storage() { return m_storage; }
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+
+    Vector() noexcept = default;
+
+    ~Vector() noexcept
+    {
+        deallocateHeap();
+    }
+
+    Vector(const Vector& other)
+    {
+        append(other.data(), other.size());
+    }
+
+    Vector(Vector&& other) noexcept
+    {
+        moveFrom(std::move(other));
+    }
+
+    Vector& operator=(const Vector& other)
+    {
+        if (this == &other)
+            return *this;
+        clear();
+        append(other.data(), other.size());
+        return *this;
+    }
+
+    Vector& operator=(Vector&& other) noexcept
+    {
+        if (this == &other)
+            return *this;
+        deallocateHeap();
+        moveFrom(std::move(other));
+        return *this;
+    }
+
+    std::size_t size() const { return m_size; }
+    bool isEmpty() const { return m_size == 0; }
+    void clear() { m_size = 0; }
+    T* data() { return m_data; }
+    const T* data() const { return m_data; }
+    T& operator[](std::size_t index) { return m_data[index]; }
+    const T& operator[](std::size_t index) const { return m_data[index]; }
+    T& last() { return m_data[m_size - 1]; }
+    const T& last() const { return m_data[m_size - 1]; }
+    void append(const T& value)
+    {
+        if (m_size == m_capacity)
+            growCapacity(m_size + 1);
+        m_data[m_size++] = value;
+    }
+    template<typename U> void append(const U* values, std::size_t count)
+    {
+        if (!count)
+            return;
+        reserveCapacity(m_size + count);
+        if constexpr (std::is_same_v<std::remove_cv_t<U>, T>) {
+            std::memcpy(m_data + m_size, values, count * sizeof(T));
+            m_size += count;
+        } else {
+            for (std::size_t i = 0; i < count; ++i)
+                m_data[m_size++] = static_cast<T>(values[i]);
+        }
+    }
+    void uncheckedAppend(const T& value) { m_data[m_size++] = value; }
+    void reserveCapacity(std::size_t capacity)
+    {
+        if (capacity > m_capacity)
+            growCapacity(capacity);
+    }
+    void reserveInitialCapacity(std::size_t capacity) { reserveCapacity(capacity); }
+    void shrink(std::size_t size)
+    {
+        if (size < m_size)
+            m_size = size;
+    }
+    void resize(std::size_t size)
+    {
+        if constexpr (std::is_default_constructible_v<T>) {
+            if (size > m_capacity)
+                growCapacity(size);
+            for (std::size_t i = m_size; i < size; ++i)
+                m_data[i] = T { };
+            m_size = size;
+        }
+    }
+    void remove(std::size_t position, std::size_t count)
+    {
+        if (!count || position >= m_size)
+            return;
+        const std::size_t actual = std::min(count, m_size - position);
+        const std::size_t tail = m_size - position - actual;
+        if (tail)
+            std::memmove(m_data + position, m_data + position + actual, tail * sizeof(T));
+        m_size -= actual;
+    }
+    const T* begin() const { return m_data; }
+    const T* end() const { return m_data + m_size; }
+    T takeLast() { return std::move(m_data[--m_size]); }
 
 private:
-    std::vector<T> m_storage;
+    struct EmptyInlineStorage { };
+    union InlineStorage {
+        InlineStorage() noexcept { }
+        ~InlineStorage() noexcept = default;
+        T elements[inlineCapacity > 0 ? inlineCapacity : 1];
+    };
+    using StorageType = std::conditional_t<(inlineCapacity > 0), InlineStorage, EmptyInlineStorage>;
+
+    T* inlineData() noexcept
+    {
+        if constexpr (inlineCapacity > 0)
+            return m_inline.elements;
+        else
+            return nullptr;
+    }
+
+    const T* inlineData() const noexcept
+    {
+        if constexpr (inlineCapacity > 0)
+            return m_inline.elements;
+        else
+            return nullptr;
+    }
+
+    bool isHeap() const noexcept
+    {
+        if constexpr (inlineCapacity > 0)
+            return m_data != inlineData();
+        else
+            return m_data != nullptr;
+    }
+
+    void deallocateHeap() noexcept
+    {
+        if (isHeap())
+            ::operator delete(m_data, std::align_val_t { alignof(T) });
+    }
+
+    void growCapacity(std::size_t minCapacity)
+    {
+        const std::size_t grown = std::max(minCapacity, m_capacity ? m_capacity * 2 : std::size_t { 16 });
+        auto* next = static_cast<T*>(::operator new(grown * sizeof(T), std::align_val_t { alignof(T) }));
+        if (m_size)
+            std::memcpy(next, m_data, m_size * sizeof(T));
+        deallocateHeap();
+        m_data = next;
+        m_capacity = grown;
+    }
+
+    void moveFrom(Vector&& other) noexcept
+    {
+        if (other.isHeap()) {
+            m_data = other.m_data;
+            m_size = other.m_size;
+            m_capacity = other.m_capacity;
+            other.m_data = other.inlineData();
+            other.m_size = 0;
+            other.m_capacity = inlineCapacity;
+        } else {
+            m_data = inlineData();
+            m_capacity = inlineCapacity;
+            m_size = other.m_size;
+            if (m_size)
+                std::memcpy(m_data, other.m_data, m_size * sizeof(T));
+            other.m_size = 0;
+        }
+    }
+
+    StorageType m_inline;
+    T* m_data { inlineData() };
+    std::size_t m_size { 0 };
+    std::size_t m_capacity { inlineCapacity };
 };
 
 class StringView;
@@ -555,12 +705,12 @@ struct EncodedBytes {
 };
 static_assert(sizeof(EncodedBytes) == 16);
 
-inline Vector<std::uint8_t> encodeForURLParsing(const URLTextEncoding& encoding, StringView view)
+inline Vector<std::uint8_t, 256> encodeForURLParsing(const URLTextEncoding& encoding, StringView view)
 {
     using Function = void (APS5_VABI*)(EncodedBytes*, const URLTextEncoding*, WtfAbi::StringView);
     EncodedBytes bytes { nullptr, 0, 0 };
     reinterpret_cast<Function>(const_cast<void*>(encoding.vtable[0]))(&bytes, &encoding, { view.is8Bit() ? static_cast<const void*>(view.characters8()) : static_cast<const void*>(view.characters16()), view.length(), view.is8Bit() });
-    Vector<std::uint8_t> result;
+    Vector<std::uint8_t, 256> result;
     result.append(bytes.buffer, bytes.size);
     if (bytes.buffer)
         _ZN3WTF8fastFreeEPv(bytes.buffer);
@@ -734,7 +884,7 @@ public:
     URL result() { return m_url; }
 
     URL m_url;
-    Vector<LChar> m_asciiBuffer;
+    Vector<LChar, 256> m_asciiBuffer;
     bool m_urlIsSpecial { false };
     bool m_urlIsFile { false };
     bool m_hostHasPercentOrNonASCII { false };
@@ -742,8 +892,7 @@ public:
     const void* m_inputBegin { nullptr };
 
     bool m_didSeeSyntaxViolation { false };
-    static constexpr size_t defaultInlineBufferSize = 2048;
-    using LCharBuffer = Vector<LChar, defaultInlineBufferSize>;
+    using LCharBuffer = Vector<LChar, 0>;
 
     template<typename CharacterType> void parse(const CharacterType*, const unsigned length, const URL&, const URLTextEncoding*);
     template<typename CharacterType> void parseAuthority(CodePointIterator<CharacterType>);
@@ -781,7 +930,7 @@ public:
     void appendToASCIIBuffer(UChar32);
     void appendToASCIIBuffer(const char*, size_t);
     void appendToASCIIBuffer(const LChar* characters, size_t size) { appendToASCIIBuffer(reinterpret_cast<const char*>(characters), size); }
-    template<typename CharacterType> void encodeNonUTF8Query(const Vector<UChar>& source, const URLTextEncoding&, CodePointIterator<CharacterType>);
+    template<typename CharacterType, std::size_t N> void encodeNonUTF8Query(const Vector<UChar, N>& source, const URLTextEncoding&, CodePointIterator<CharacterType>);
     void copyASCIIStringUntil(const String&, size_t length);
     bool copyBaseWindowsDriveLetter(const URL&);
     StringView parsedDataView(size_t start, size_t length);
@@ -811,7 +960,8 @@ public:
     bool shouldPopPath(unsigned);
 };
 
-ALWAYS_INLINE static void appendCodePoint(Vector<UChar>& destination, UChar32 codePoint)
+template<std::size_t N>
+ALWAYS_INLINE static void appendCodePoint(Vector<UChar, N>& destination, UChar32 codePoint)
 {
     if (U_IS_BMP(codePoint)) {
         destination.append(static_cast<UChar>(codePoint));
@@ -1220,7 +1370,8 @@ bool URLParser::shouldCopyFileURL(CodePointIterator<CharacterType> iterator)
     return !isSlashQuestionOrHash(*iterator);
 }
 
-static void percentEncodeByte(uint8_t byte, Vector<LChar>& buffer)
+template<std::size_t N>
+static void percentEncodeByte(uint8_t byte, Vector<LChar, N>& buffer)
 {
     buffer.append('%');
     buffer.append(upperNibbleToASCIIHexDigit(byte));
@@ -1295,8 +1446,8 @@ ALWAYS_INLINE void URLParser::utf8QueryEncode(const CodePointIterator<CharacterT
     }
 }
 
-template<typename CharacterType>
-void URLParser::encodeNonUTF8Query(const Vector<UChar>& source, const URLTextEncoding& encoding, CodePointIterator<CharacterType> iterator)
+template<typename CharacterType, std::size_t N>
+void URLParser::encodeNonUTF8Query(const Vector<UChar, N>& source, const URLTextEncoding& encoding, CodePointIterator<CharacterType> iterator)
 {
     auto encoded = encodeForURLParsing(encoding, StringView(source.data(), source.size()));
     auto* data = encoded.data();
@@ -1801,7 +1952,7 @@ void URLParser::parse(const CharacterType* input, const unsigned length, const U
     URL_PARSER_LOG("Parsing URL <%s> base <%s>", String(input, length).utf8().data(), base.string().utf8().data());
     m_url = { };
 
-    Vector<UChar> queryBuffer;
+    Vector<UChar, 256> queryBuffer;
 
     unsigned endIndex = length;
     while (UNLIKELY(endIndex && isC0ControlOrSpace(input[endIndex - 1]))) {
