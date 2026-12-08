@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import ctypes
 import errno
@@ -799,6 +800,53 @@ class PreparationTests(unittest.TestCase):
                 if failure is not None:
                     failure.__traceback__ = None
 
+    def accepted_layout(self, build, *patches):
+        stopped = RuntimeError("the layout was accepted")
+        try:
+            with contextlib.ExitStack() as stack:
+                for active in (patch.object(title_run, "lock_work", side_effect=stopped), *patches):
+                    stack.enter_context(active)
+                with self.assertRaises(RuntimeError) as raised:
+                    title_run.main(["--games", str(self.root / "games"), "--out", str(self.root / "out"), "--build", str(build), "PPSA00001"])
+            self.assertIs(raised.exception, stopped)
+        finally:
+            stopped.__traceback__ = None
+
+    def test_a_build_directory_removed_during_the_layout_check_is_skipped(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        build = self.root / "build"
+        gone = build / "core/relinker/test-temp/gone"
+        gone.mkdir(parents=True)
+        (build / "core/libs/libs").mkdir(parents=True)
+        scandir = os.scandir
+
+        def scan(path=".", *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == gone:
+                gone.rmdir()
+            return scandir(path, *args, **kwargs)
+
+        self.accepted_layout(build, patch.object(title_run.os, "scandir", scan))
+        self.assertFalse(gone.exists())
+
+    @unittest.skipUnless(os.name == "nt", "reparse point attributes are read on Windows only")
+    def test_a_build_file_removed_during_the_layout_check_is_skipped(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        build = self.root / "build"
+        gone = build / "core/relinker/test-temp/gone.tmp"
+        gone.parent.mkdir(parents=True)
+        gone.write_bytes(b"")
+        (build / "core/libs/libs").mkdir(parents=True)
+        exists = Path.exists
+
+        def vanish(path, *args, **kwargs):
+            present = exists(path, *args, **kwargs)
+            if present and path == gone:
+                gone.unlink()
+            return present
+
+        self.accepted_layout(build, patch.object(Path, "exists", vanish))
+        self.assertFalse(exists(gone))
+
     def test_lock_acquisition_error_releases_the_earlier_work_lock(self):
         first, second = "PPSA00001", "PPSA00002"
         for title_id in (first, second):
@@ -1299,7 +1347,7 @@ class PreparationTests(unittest.TestCase):
     def prepare_with_relinker_report(self, report, entry=None, source=None, second=0):
         source = source or self.other_modules_package()
         build = self.root / "build"
-        (build / "core/libs/libs").mkdir(parents=True)
+        (build / "core/libs/libs").mkdir(parents=True, exist_ok=True)
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
@@ -1333,6 +1381,20 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((work / "relink.log").read_text(encoding="utf-8"),
                          "Converted modules: 1\n" + report + "Relinking with --module-dir modules\nConverted modules: 2\n")
         self.assertEqual((work / "app0/modules/libPlugin.prx").read_bytes(), b"\x7fELF" + bytes(60))
+
+    def test_prepare_leaves_out_modules_the_build_ships(self):
+        source = self.other_modules_package()
+        for name in ("extra/libShipped.prx", "modules/libshipped.sprx"):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(b"\x7fELF" + bytes(60))
+        (self.root / "build/core/libs/libs").mkdir(parents=True)
+        (self.root / "build/core/libs/libs/libShipped.prx").write_bytes(b"shipped library")
+        report = ("Needed module not converted: libShipped.prx at extra/libShipped.prx; add --module-dir extra\n"
+                  "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n")
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, source=source)
+        self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
+        self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
+        self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
@@ -1605,10 +1667,8 @@ class PadTests(unittest.TestCase):
         self.work = Path(directory.name) / "work"
         self.work.mkdir()
         self.run_index = 0
-        environment = unittest.mock.patch.dict(os.environ)
-        environment.start()
-        self.addCleanup(environment.stop)
-        os.environ.pop("APS5_PAD_RECORD", None)
+        self.environment = dict(os.environ)
+        self.environment.pop("APS5_PAD_RECORD", None)
 
     def run_with(self, pad, seconds=1, ready_after=0, recording="APS5_PAD_RECORDING 1\n0 0 128 128 128 128 0 0\n", extra_env=None):
         seen = {}
@@ -1646,7 +1706,9 @@ class PadTests(unittest.TestCase):
             def kill(self):
                 pass
 
-        with unittest.mock.patch.object(title_run, "Session", FakeSession), unittest.mock.patch.object(title_run, "CLOSE_SECONDS", 0), \
+        with unittest.mock.patch.object(os, "environ", self.environment), \
+                unittest.mock.patch.object(title_run, "Session", FakeSession), \
+                unittest.mock.patch.object(title_run, "CLOSE_SECONDS", 0), \
                 unittest.mock.patch.object(title_run.time, "monotonic", side_effect=lambda: clock[0]), \
                 unittest.mock.patch.object(title_run.time, "sleep", side_effect=sleep):
             result = title_run.run_title(self.work / "eboot.exe", self.work, run_dir, seconds, extra_env or {}, pad)
@@ -1663,8 +1725,8 @@ class PadTests(unittest.TestCase):
         self.assertIsNotNone(result["pad_queued_s"])
 
     def test_no_pad_leaves_the_input_file_alone(self):
-        with unittest.mock.patch.dict(os.environ, {"APS5_PAD_INPUT_FILE": str(self.work / "outside.txt")}):
-            result, env = self.run_with(None)
+        self.environment["APS5_PAD_INPUT_FILE"] = str(self.work / "outside.txt")
+        result, env = self.run_with(None)
         self.assertNotIn("APS5_PAD_INPUT_FILE", env)
         self.assertNotIn("pad_queued_s", result)
 
@@ -1721,14 +1783,13 @@ class PadTests(unittest.TestCase):
         self.assertIsNotNone(result["pad_queued_s"])
 
     def test_default_audio_driver_is_dummy(self):
-        with unittest.mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SDL_AUDIODRIVER", None)
-            _, env = self.run_with(None)
+        self.environment.pop("SDL_AUDIODRIVER", None)
+        _, env = self.run_with(None)
         self.assertEqual(env["SDL_AUDIODRIVER"], "dummy")
 
     def test_inherited_audio_driver_is_preserved(self):
-        with unittest.mock.patch.dict(os.environ, {"SDL_AUDIODRIVER": "wasapi"}):
-            _, env = self.run_with(None)
+        self.environment["SDL_AUDIODRIVER"] = "wasapi"
+        _, env = self.run_with(None)
         self.assertEqual(env["SDL_AUDIODRIVER"], "wasapi")
 
 
@@ -1773,9 +1834,33 @@ class SessionTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "LoadExec hand-over is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
     def test_exit_code_of_the_last_process(self):
-        session = self.start("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time, sys; time.sleep(1); sys.exit(7)'])")
-        self.assertTrue(wait_until(lambda: not session.alive()))
-        self.assertEqual(session.exit_code(), 7)
+        for status in (0, 7, 259):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                parent_status = 7 if status == 0 else 0
+                launch, release, child_pid = (Path(directory) / name for name in ("launch", "release", "child-pid"))
+                child = (f"import sys, time; from pathlib import Path; release = Path({str(release)!r})\n"
+                         f"while not release.exists(): time.sleep(0.01)\nsys.exit({status})")
+                parent = (f"import subprocess, sys, time; from pathlib import Path; launch = Path({str(launch)!r})\n"
+                          "while not launch.exists(): time.sleep(0.01)\n"
+                          f"child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+                          f"Path({str(child_pid)!r}).write_text(str(child.pid)); sys.exit({parent_status})")
+                session = self.start(parent, interactive=True)
+                self.assertIn(session.process.pid, session.process_ids())
+                launch.touch()
+                self.assertTrue(wait_until(lambda: session.process.poll() == parent_status))
+                pid = int(child_pid.read_text())
+                self.assertIn(pid, session.process_ids())
+                self.assertTrue(session.alive())
+                active = title_run.wintypes.DWORD()
+                self.assertTrue(title_run.kernel32.GetExitCodeProcess(session.handles[pid], ctypes.byref(active)))
+                self.assertEqual(active.value, 259)
+                self.assertEqual(session.exit_code(), parent_status)
+                with patch.object(session, "process_ids", return_value=set()):
+                    self.assertEqual(session.exit_code(), parent_status)
+                release.touch()
+                self.assertTrue(wait_until(lambda: not session.alive()))
+                self.assertEqual(session.exit_code(), status)
+                self.assertEqual(title_run.classify(True, session.exit_code(), None, False, None), "crashed" if status else "exited")
 
     @unittest.skipUnless(os.name == "nt", "job process list is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)

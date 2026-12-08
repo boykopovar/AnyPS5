@@ -281,6 +281,7 @@ static int MapFlags(int sceFlags) {
     else if (acc == SCE_KERNEL_O_RDWR) f |= O_RDWR;
     else throw std::invalid_argument("sceKernelOpen: invalid access mode");
     if (sceFlags & SCE_KERNEL_O_APPEND) f |= O_APPEND;
+    if (sceFlags & SCE_KERNEL_O_NONBLOCK) f |= O_NONBLOCK;
     if (sceFlags & SCE_KERNEL_O_CREAT) f |= O_CREAT;
     if (sceFlags & SCE_KERNEL_O_TRUNC) f |= O_TRUNC;
     if (sceFlags & SCE_KERNEL_O_EXCL) f |= O_EXCL;
@@ -288,10 +289,8 @@ static int MapFlags(int sceFlags) {
     if (sceFlags & SCE_KERNEL_O_DIRECTORY) f |= O_DIRECTORY;
     if (sceFlags & SCE_KERNEL_O_CLOEXEC) f |= O_CLOEXEC;
 #ifdef __APPLE__
-    if (sceFlags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) {
+    if (sceFlags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK))
         f |= (sceFlags & SCE_KERNEL_O_EXLOCK) ? O_EXLOCK : O_SHLOCK;
-        if (sceFlags & SCE_KERNEL_O_NONBLOCK) f |= O_NONBLOCK;
-    }
 #endif
     return f;
 }
@@ -723,6 +722,27 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
         if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
         return StatNative(native, std::string_view(path).back() == '/', sb);
     });
+}
+
+bool GuestPathIdentity_nid_no_patch(const char* path, File::FileIdentity* identity) {
+    std::string copy;
+    if (CopyGuestPath_nid_no_patch(path, copy) != 0 || copy.empty()) return false;
+    std::filesystem::path native;
+    if (ResolvePathError_nid_no_patch(copy.c_str(), native, true, true) != 0) return false;
+    if (AppArchiveOnly_nid_no_patch(native)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(native, &node)) throw std::logic_error("GuestPathIdentity: " + native.string() + " left app0.zar while reading its identity");
+        *identity = File::FileIdentity{0, node.Handle, true};
+        return true;
+    }
+#ifdef _WIN32
+    std::error_code error;
+    const auto metadataPath = NativeMetadataPath(native, error);
+    if (error) return false;
+    return File::TryReadFileIdentity(metadataPath, identity);
+#else
+    return File::TryReadFileIdentity(native, identity);
+#endif
 }
 
 int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, bool follow) {

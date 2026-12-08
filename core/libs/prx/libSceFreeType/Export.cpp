@@ -191,7 +191,7 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
     if (!memory || !alibrary) return FT_Err_Invalid_Argument;
     GuestMemoryRec record{};
-    if (!CopyGuestIn(&record, memory, sizeof(record))) NotImplemented_nid_no_patch("FT_New_Library");
+    if (!CopyGuestIn(&record, memory, sizeof(record))) GuestFault_nid_no_patch("FT_New_Library");
     if (!record.alloc || !record.free || !record.realloc) {
         throw std::runtime_error("FT_New_Library: a guest FT_Memory with a null alloc, free or realloc callback is not implemented");
     }
@@ -272,6 +272,9 @@ int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsign
 int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
     if (!args) return FT_Err_Invalid_Argument;
     if (!library) return FT_Err_Invalid_Library_Handle;
+    GuestOpenArgs guestArgs{};
+    if (!CopyGuestIn(&guestArgs, args, sizeof(guestArgs))) GuestFault_nid_no_patch("FT_Open_Face");
+    args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
     if (args->flags & (FT_OPEN_DRIVER | FT_OPEN_PARAMS)) {
         throw std::runtime_error("FT_Open_Face: opening with a driver or parameters is not implemented");
@@ -345,7 +348,7 @@ int APS5_VABI FreeTypeAttachStream_nid_no_patch(GuestFaceRec* face, const GuestO
     if (!owner) return FT_Attach_Stream(nullptr, nullptr);
     if (!parameters) return FT_Attach_Stream(owner->host, nullptr);
     GuestOpenArgs args{};
-    if (!CopyGuestIn(&args, parameters, sizeof(args))) NotImplemented_nid_no_patch("FT_Attach_Stream");
+    if (!CopyGuestIn(&args, parameters, sizeof(args))) GuestFault_nid_no_patch("FT_Attach_Stream");
     const std::uint32_t mode = args.flags & (FT_OPEN_MEMORY | FT_OPEN_STREAM | FT_OPEN_PATHNAME);
     auto* guestStream = static_cast<GuestStreamRec*>(args.stream);
     if (mode != FT_OPEN_MEMORY && mode != FT_OPEN_PATHNAME && (mode != FT_OPEN_STREAM || !guestStream)) {

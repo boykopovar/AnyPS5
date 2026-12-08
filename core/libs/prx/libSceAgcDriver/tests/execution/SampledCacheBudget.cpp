@@ -1282,12 +1282,25 @@ void secondUseTests(const Context& context) {
     const auto capacity = static_cast<std::size_t>(Budget / bytes);
     Require(capacity >= 2u && capacity < Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
     for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    const auto address = block.Surface(capacity);
+    const std::array ranges{std::pair{address, address + SurfaceBytes}};
+    const auto subscription = AgcDriver::GuestMemory::SubscribeWrites(ranges);
+    const auto before = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
+    for (unsigned lookup = 0; lookup < 2; ++lookup) {
+        const auto refused = Sampled(context, address);
+        Require(refused->Released(), "a texture refused by the full cache was available for resource-cache reuse");
+    }
+    const auto notices = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) - before;
+    Require(notices == 0, "two refused texture lookups sent " + std::to_string(notices) + " release notices to the surface subscriber");
     Recorder::CountPresent();
-    auto first = Sampled(context, block.Surface(capacity));
+    auto first = Sampled(context, address);
     Require(TextureCacheUsage().sampledEntries == capacity && first.use_count() == 1, "the first use in a frame of a texture the cache does not hold was cached in place of one the last frame used");
-    const auto second = Sampled(context, block.Surface(capacity));
-    Require(Sampled(context, block.Surface(capacity)) == second, "a texture used a second time in a frame whose least recently used entry is from the last frame was not cached");
+    const auto second = Sampled(context, address);
+    Require(Sampled(context, address) == second, "a texture used a second time in a frame whose least recently used entry is from the last frame was not cached");
     Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture admitted on its second use left the cache over its budget");
+    const auto admitted = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
+    ClearCachedTextures(context.device);
+    Require(second->Released() && AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) > admitted, "evicting the admitted texture did not notify its surface subscriber");
 }
 
 void earlyMissTests(const Context& context) {
