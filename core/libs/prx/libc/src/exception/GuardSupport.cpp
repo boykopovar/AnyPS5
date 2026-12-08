@@ -24,13 +24,16 @@ public:
     ActiveStack() = default;
     ActiveStack(const ActiveStack&) = delete;
     ActiveStack& operator=(const ActiveStack&) = delete;
-    ~ActiveStack() {
+
+    void Teardown() {
         std::free(overflow);
         overflow = nullptr;
         capacity = InlineCapacity;
         depth = 0;
         destroyed = true;
     }
+
+    static void ArmTeardown();
 
     bool Contains(const std::uint64_t* guardObject) const {
         std::uint64_t* const* items = Data();
@@ -43,6 +46,7 @@ public:
         if (depth == capacity) {
             if (capacity > std::numeric_limits<std::size_t>::max() / 2 / sizeof(std::uint64_t*)) return false;
             const std::size_t nextCapacity = capacity * 2;
+            ArmTeardown();
             auto* grown = static_cast<std::uint64_t**>(std::realloc(overflow, nextCapacity * sizeof(std::uint64_t*)));
             if (!grown) return false;
             if (!overflow) std::memcpy(grown, inlineSlots, InlineCapacity * sizeof(std::uint64_t*));
@@ -72,6 +76,15 @@ public:
 };
 
 thread_local ActiveStack stack {};
+
+struct ActiveStackTeardown {
+    ~ActiveStackTeardown() { stack.Teardown(); }
+};
+
+void ActiveStack::ArmTeardown() {
+    thread_local ActiveStackTeardown teardown;
+    static_cast<void>(teardown);
+}
 }
 
 extern "C" {
