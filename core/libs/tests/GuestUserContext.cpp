@@ -747,6 +747,15 @@ void CheckMakecontextPointers() {
             partlyWritable->mcontext.rsp == partlyWritable->mcontext.rbx && partlyWritable->mcontext.len == sizeof(UserMcontext),
         "makecontext sets the machine context of a context whose earlier part is read-only");
 
+    std::uint8_t* const invalidated = AllocatePages(page * 2);
+    UserUcontext* const lenOnly = reinterpret_cast<UserUcontext*>(invalidated + page - offsetof(UserUcontext, mcontext) - offsetof(UserMcontext, len));
+    std::memcpy(lenOnly, &captured, sizeof(captured));
+    ProtectPages(invalidated, page, true);
+    Require(!Faults([&] { makecontext_nid_postfix(lenOnly, &EntryThunk, 7); }),
+        "makecontext stores only mc_len when it invalidates a context, so a read-only machine context before it still works");
+    Require(lenOnly->mcontext.len == 0 && lenOnly->mcontext.rip == captured.mcontext.rip && lenOnly->mcontext.rsp == captured.mcontext.rsp,
+        "makecontext invalidates a context by clearing mc_len and nothing else");
+
     std::uint8_t* const frozenStack = AllocatePages(page);
     ProtectPages(frozenStack, page, true);
     UserUcontext context = captured;
