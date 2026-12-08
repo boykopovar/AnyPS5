@@ -269,6 +269,40 @@ static void CheckVirtualRangeNames() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(again), length) == 0);
 }
 
+static void CheckMapNamedDirectMemoryNames() {
+    constexpr std::size_t length = 0x10000;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, length * 3, 0x10000, 0, &physical) == 0);
+    const char* const longest = "0123456789012345678901234567890";
+    const struct { const char* name; int result; const char* mapped; } cases[] = {
+        {longest, 0, longest},
+        {"01234567890123456789012345678901", static_cast<int>(0x8002003fu), ""},
+        {nullptr, static_cast<int>(0x8002000eu), ""},
+    };
+    void* mappings[std::size(cases)] = {};
+    std::int64_t offset = 0;
+    std::size_t index = 0;
+    for (const auto& item : cases) {
+        void*& mapping = mappings[index++];
+        Require(sceKernelMapNamedDirectMemory(&mapping, length, 3, 0, physical + offset, 0x10000, item.name) == item.result);
+        Require(mapping != nullptr);
+        Require(std::strcmp(NameAt(mapping), item.mapped) == 0);
+        offset += length;
+    }
+    for (void* mapping : mappings) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, length * 3) == 0);
+    const struct { const char* name; const char* mapped; } flexibleCases[] = {
+        {"01234567890123456789012345678901", longest},
+        {nullptr, ""},
+    };
+    for (const auto& item : flexibleCases) {
+        void* mapping = nullptr;
+        Require(sceKernelMapNamedFlexibleMemory(&mapping, length, 3, 0, item.name) == 0);
+        Require(std::strcmp(NameAt(mapping), item.mapped) == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), length) == 0);
+    }
+}
+
 static void CheckAudioCoprocessorProtection() {
     constexpr std::size_t length = 0x4000;
     void* writable = nullptr;
@@ -4494,10 +4528,23 @@ static void CheckRegularFileMapping() {
     for (std::size_t at = page + tail; at < page + 2 * hostPage; ++at) Require(rounded[at] == 0);
 #ifdef _WIN32
     for (std::size_t at = page + 2 * hostPage; at < page * 2; ++at) Require(rounded[at] == 0);
-    *__error_nid_postfix() = 0;
-    Require(mmap_nid_postfix(nullptr, page * 3, 1, 0x1, partial, 0) == reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)) && *__error_nid_postfix() == 45);
 #endif
     Require(munmap_nid_postfix(const_cast<unsigned char*>(rounded), page * 2) == 0);
+    for (const int kind : {0x1, 0x2}) {
+        auto* longer = static_cast<volatile unsigned char*>(mmap_nid_postfix(nullptr, page * 3, 1, kind, partial, 0));
+        Require(longer != reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
+        Require(longer[5] == 0x77 && longer[page + tail - 1] == 0x22 && longer[page + tail] == 0);
+        Require(mprotect_nid_postfix(const_cast<unsigned char*>(longer), page * 3, kind == 0x1 ? 1 : 3) == 0);
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION pastEnd{};
+        Require(VirtualQuery(const_cast<unsigned char*>(longer) + page * 2, &pastEnd, sizeof(pastEnd)) == sizeof(pastEnd));
+        Require(pastEnd.State == MEM_RESERVE && reinterpret_cast<std::uintptr_t>(pastEnd.BaseAddress) + pastEnd.RegionSize >= reinterpret_cast<std::uintptr_t>(longer) + page * 3);
+#endif
+        Require(munmap_nid_postfix(const_cast<unsigned char*>(longer), page * 3) == 0);
+    }
+    auto* beyond = mmap_nid_postfix(nullptr, page, 1, 0x1, partial, page * 4);
+    Require(beyond != reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
+    Require(munmap_nid_postfix(beyond, page) == 0);
     Require(sceKernelClose(partial) == 0);
     Require(std::filesystem::file_size(path) == page + tail);
     const int partialWritable = sceKernelOpen(path.string().c_str(), SCE_KERNEL_O_RDWR, 0);
@@ -5463,6 +5510,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryWireLayout();
     CheckNamedAndHintedMappings();
     CheckVirtualRangeNames();
+    CheckMapNamedDirectMemoryNames();
     CheckInternalNamedFlexibleMapping();
     CheckFlexibleFixedReplacement();
     CheckMunmapScopedFlexibleRelease();
