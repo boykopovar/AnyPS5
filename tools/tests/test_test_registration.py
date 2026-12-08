@@ -1113,6 +1113,43 @@ class ScriptClassSelectionTests(unittest.TestCase):
                     "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
                     "tools/tests/test_a.py": script}), expected)
 
+    def test_boolean_attribute_is_ignored_but_alias_in_operand_counts(self):
+        for expression, expected in (
+            ("not False", {}),
+            ("not (test_alias := test_a)", {"tools/tests/test_a.py": ["ATests"]}),
+        ):
+            with self.subTest(expression=expression):
+                script = self.CASES.replace("class BTests", f"    test_enabled = {expression}\n\nclass BTests")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), expected)
+
+    def test_class_decorator_prevents_counting_method_selections_as_complete(self):
+        decorator = "def add_test(cls):\n    cls.test_generated = lambda self: None\n    return cls\n\n"
+        for suite in (
+            "@add_test\nclass ATests(unittest.TestCase):\n    def test_a(self):\n        pass",
+            "@add_test\nclass Mixin:\n    pass\n\nclass ATests(unittest.TestCase, Mixin):\n    def test_a(self):\n        pass",
+            "@add_test\nclass ATests(unittest.TestCase):\n    pass",
+        ):
+            script = self.CASES.replace("class ATests(unittest.TestCase):\n    def test_a(self):\n        pass", decorator + suite)
+            method = "test_a" if "def test_a" in suite else "test_generated"
+            for selector, expected in (
+                (f"ATests.{method}", {"tools/tests/test_a.py": ["ATests"]}),
+                ("ATests", {}),
+            ):
+                with self.subTest(suite=suite, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), expected)
+
+    def test_unittest_skip_decorators_leave_method_selections_known(self):
+        for decorator in ('skip("optional")', 'skipIf(False, "optional")', 'skipUnless(True, "optional")'):
+            with self.subTest(decorator=decorator):
+                script = self.CASES.replace("class ATests", f"@unittest.{decorator}\nclass ATests")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), {})
+
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests)\n"

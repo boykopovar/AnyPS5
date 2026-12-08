@@ -670,6 +670,11 @@ def unittest_classes(path):
         return (isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name)
                 and base.value.id == "unittest" and base.attr in {"TestCase", "IsolatedAsyncioTestCase"})
 
+    def known_class_decorator(decorator):
+        return (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                and isinstance(decorator.func.value, ast.Name) and decorator.func.value.id == "unittest"
+                and decorator.func.attr in {"skip", "skipIf", "skipUnless"})
+
     def test_methods(body):
         pending = list(body)
         while pending:
@@ -685,8 +690,12 @@ def unittest_classes(path):
                     targets = item.targets if isinstance(item, ast.Assign) else [item.target]
                     if all(isinstance(target, ast.Name) for target in targets):
                         value = item.value
-                        if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub)):
-                            value = value.operand
+                        if isinstance(value, ast.UnaryOp):
+                            if isinstance(value.op, ast.Not):
+                                pending.append(value.operand)
+                                continue
+                            if isinstance(value.op, (ast.UAdd, ast.USub)):
+                                value = value.operand
                         if value is None or isinstance(value, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set,
                                                                ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                             continue
@@ -701,9 +710,13 @@ def unittest_classes(path):
         bases = lineage(name, {name})
         if not any(base.endswith("TestCase") for base in bases):
             continue
-        methods = {method for base in bases & classes.keys() for method in test_methods(classes[base].body)}
+        ancestors = [classes[base] for base in bases & classes.keys()]
+        if any(not known_class_decorator(decorator) for ancestor in ancestors for decorator in ancestor.decorator_list):
+            suites[name] = None
+            continue
+        methods = {method for ancestor in ancestors for method in test_methods(ancestor.body)}
         if methods:
-            unresolved = any(not known_base(parent) for base in bases & classes.keys() for parent in classes[base].bases)
+            unresolved = any(not known_base(parent) for ancestor in ancestors for parent in ancestor.bases)
             suites[name] = None if unresolved else methods
     return suites
 
