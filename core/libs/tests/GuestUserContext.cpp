@@ -737,6 +737,16 @@ void CheckMakecontextPointers() {
     Require(Faults([&] { makecontext_nid_postfix(frozen, &EntryThunk, 0); }), "makecontext faults on a context it cannot write");
     Require(std::memcmp(readOnly, &captured, sizeof(captured)) == 0, "a context that cannot be written stays as it was");
 
+    std::uint8_t* const partial = AllocatePages(page * 2);
+    UserUcontext* const partlyWritable = reinterpret_cast<UserUcontext*>(partial + page - offsetof(UserUcontext, mcontext));
+    std::memcpy(partlyWritable, &captured, sizeof(captured));
+    ProtectPages(partial, page, true);
+    Require(!Faults([&] { makecontext_nid_postfix(partlyWritable, &EntryThunk, 0); }),
+        "makecontext writes only the machine context, so a context whose earlier part is read-only still works");
+    Require(partlyWritable->mcontext.rdi == reinterpret_cast<std::uint64_t>(partlyWritable) && partlyWritable->mcontext.rip != captured.mcontext.rip &&
+            partlyWritable->mcontext.rsp == partlyWritable->mcontext.rbx && partlyWritable->mcontext.len == sizeof(UserMcontext),
+        "makecontext sets the machine context of a context whose earlier part is read-only");
+
     std::uint8_t* const frozenStack = AllocatePages(page);
     ProtectPages(frozenStack, page, true);
     UserUcontext context = captured;
