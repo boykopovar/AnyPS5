@@ -205,7 +205,6 @@ std::int64_t APS5_VABI FT_Get_PS_Font_ValueForward_nid_no_patch(FreeType::GuestF
 }
 APS5_EXPORT("Ik17GQynFpw", FT_Get_PS_Font_ValueForward_nid_no_patch);
 
-
 void* APS5_VABI FT_Get_RendererForward_nid_no_patch(FreeType::GuestLibrary* library, std::uint32_t format) {
     return FT_Get_Renderer_nid_postfix(library, format);
 }

@@ -138,6 +138,7 @@ public:
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
     void PrepareForReplacement();
+    void DropGraphicsPipelines();
     void startJournalReplay();
     bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
     // Sends recorded work to the GPU without waiting for it. With `reapFirst` it first retires batches
@@ -428,6 +429,7 @@ public:
         std::uint64_t queued, builtAhead, takenOver;
     };
     static GraphicsLibraryVisits GraphicsLibraryVisitCounts();
+    std::shared_ptr<Graphics::Pipeline> PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders);
 
 public:
     // The device's Graphics::Context: a copy of the one built at setup (its instance functions
