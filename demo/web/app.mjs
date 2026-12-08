@@ -298,7 +298,7 @@ async function onMessage({ data }, currentWorker) {
         return summary.warnings.map(warning => ({ ...warning, name }));
       });
       renderWarnings();
-      $("status").hidden = true;
+      $("status").dataset.inspectionComplete = "";
       $("cancel").hidden = true;
       lock(false);
       update();
@@ -414,6 +414,7 @@ async function selectInputs(inputs) {
   $("log").textContent = "";
   for (const id of ["error", "done", "download", "warnings", "selection"]) $(id).hidden = true;
   $("acknowledge").checked = false;
+  delete $("status").dataset.inspectionComplete;
   $("status").hidden = false;
   $("cancel").hidden = false;
   $("phase").textContent = translate(locale, "inspectingFiles");
@@ -446,6 +447,7 @@ $("change").onclick = () => {
   selectedInputs = [];
   summaries = [];
   inspectionComplete = false;
+  $("status").hidden = true;
   $("file").value = "";
   $("folder").value = "";
   $("patch").value = "";
@@ -498,6 +500,9 @@ $("convert").onclick = async () => {
   if ($("convert").disabled) return;
   const currentWorker = worker;
   let preparingOutput = true;
+  const status = $("status");
+  status.hidden = true;
+  delete status.dataset.inspectionComplete;
   working = true;
   $("error").hidden = true;
   lock(true);

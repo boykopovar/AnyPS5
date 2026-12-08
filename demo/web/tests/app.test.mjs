@@ -6,6 +6,7 @@ import { translate } from "../i18n.mjs";
 
 class Element {
   children = [];
+  dataset = {};
   listeners = new Map();
   value = "";
   checked = false;
