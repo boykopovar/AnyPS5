@@ -12,6 +12,8 @@
 #include <exception>
 #include <future>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -22,6 +24,17 @@
 
 static void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename TCall>
+static void RequireNotImplemented(TCall call, const std::string& function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        Require(error.what() == function + " not implemented");
+        return;
+    }
+    std::abort();
 }
 
 static void TestForwardTransformExecution() {
@@ -69,25 +82,25 @@ static void TestInverseTransformExecution() {
     alignas(128) std::byte commands[512]{};
     alignas(128) float input[512]{};
     alignas(128) float spectrum[512]{};
-    alignas(128) float pcm[257]{};
+    alignas(128) float pcm[513]{};
     input[0] = 0.125f;
-    input[256] = 0.5f;
-    input[300] = -0.75f;
-    pcm[256] = -9.0f;
+    input[100] = 0.5f;
+    input[255] = -0.75f;
+    pcm[512] = -9.0f;
     const void* sources[] = {input};
     void* forwardOutputs[] = {spectrum};
     const void* inverseInputs[] = {spectrum};
     void* inverseOutputs[] = {pcm};
     AcmBatchInfo info{commands, 0, sizeof(commands)};
-    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, forwardOutputs, 0) == 0);
-    Require(sceAcm_IFFT(&info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 1) == 0);
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, forwardOutputs, 1) == 0);
+    Require(sceAcm_IFFT(&info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 0) == 0);
     std::uint32_t id = 0;
     Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0 && id != 0);
     Require(sceAcmBatchWait(context, id, 0) == 0);
-    for (std::size_t sample = 0; sample < 256; ++sample) {
-        Require(std::abs(pcm[sample] - input[256 + sample]) <= 1e-6f);
+    for (std::size_t sample = 0; sample < 512; ++sample) {
+        Require(std::abs(pcm[sample] - (sample < 256 ? input[sample] : 0.0f)) <= 1e-6f);
     }
-    Require(pcm[256] == -9.0f);
+    Require(pcm[512] == -9.0f);
     Require(sceAcmContextDestroy(context) == 0);
 }
 
@@ -633,7 +646,15 @@ int main() {
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
     AcmBatchId submitted = 0;
-    Require(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
+    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted)); }, "sceAcmBatchStartBuffer");
+    Require(submitted == 0);
+    const AcmBatchInfo* const complexDescriptors[]{&commandBatch};
+    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffers(context1, 0, complexDescriptors, nullptr, &submitted)); }, "sceAcmBatchStartBuffers");
+    Require(submitted == 0);
+    alignas(128) std::byte realCommands[128]{};
+    AcmBatchInfo realBatch{realCommands, 0, sizeof(realCommands)};
+    Require(sceAcm_FFT(&realBatch, 512, 1, 0, sources, 0, outputs, 1) == 0 && realBatch.offset == 72);
+    Require(sceAcmBatchStartBuffer(context1, realBatch.buffer, realBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
     Require(sceAcmBatchWait(context1, submitted, 0) == 0);
     const AcmBatchInfo emptyDescriptor{};
     const AcmBatchInfo* const validDescriptors[]{&commandBatch, &emptyDescriptor};
