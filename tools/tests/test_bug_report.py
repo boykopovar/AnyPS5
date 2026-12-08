@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 import io
 import json
@@ -211,6 +212,14 @@ class BundleTests(unittest.TestCase):
         out, _ = self.bundle()
         with zipfile.ZipFile(out) as bundle:
             self.assertEqual(json.loads(bundle.read("anyps5-report.json")), {"path": "~/title.elf"})
+
+    def test_bundles_and_redacts_a_powershell_log(self):
+        text = "[sce] opened /home/ana/games/title.elf\r\nserverfestivo: 192.168.1.20 connected\r\n"
+        self.log.write_bytes(codecs.BOM_UTF16_LE + text.encode("utf-16-le"))
+        out, _ = self.bundle()
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5.log"),
+                             b"[sce] opened ~/games/title.elf\n<host>: <ip> connected\n")
 
     def test_missing_log_and_input_are_left_out(self):
         _, names = self.bundle(log=self.root / "absent.log", input_config=None)

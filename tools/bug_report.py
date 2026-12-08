@@ -1,6 +1,8 @@
+import codecs
 import argparse
 from contextlib import suppress
 import getpass
+from io import TextIOWrapper
 import json
 import os
 import platform
@@ -103,7 +105,16 @@ def bundle_members(report, *, home, user, host, log=None, input_config=None, env
     if profile is not None and profile.is_file():
         members["anyps5-input-profile.ini"] = redact(profile.read_text(encoding="utf-8", errors="replace"), **identity)
     if log is not None and Path(log).is_file():
-        members["anyps5.log"] = redact(Path(log).read_text(encoding="utf-8", errors="replace"), **identity)
+        with Path(log).open("rb") as raw:
+            bom = raw.peek(4)[:4]
+            if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+                encoding = "utf-32"
+            elif bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+                encoding = "utf-16"
+            else:
+                encoding = "utf-8-sig"
+            with TextIOWrapper(raw, encoding=encoding, errors="replace") as stream:
+                members["anyps5.log"] = redact(stream.read(), **identity)
     if input_config is not None and Path(input_config).is_file():
         members["anyps5-input.ini"] = redact(Path(input_config).read_text(encoding="utf-8", errors="replace"), **identity)
     if environ is not None:
