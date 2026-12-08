@@ -1,10 +1,13 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <new>
+#include <stdexcept>
 #include <string>
 #ifdef _WIN32
 #include <windows.h>
@@ -123,8 +126,24 @@ int main() {
 
     char untouched[16];
     std::memset(untouched, '#', sizeof(untouched));
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        throw std::runtime_error("host write hook failure");
+    });
     *__error_nid_postfix() = 0;
     Require(getcwd_nid_postfix(untouched, required - 1) == nullptr && *__error_nid_postfix() == 34);
+    *__error_nid_postfix() = 0;
+    Require(getcwd_nid_postfix(untouched, sizeof(untouched)) == nullptr && *__error_nid_postfix() == 14);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        throw std::filesystem::filesystem_error("host write hook failure", std::make_error_code(std::errc::permission_denied));
+    });
+    *__error_nid_postfix() = 0;
+    Require(getcwd_nid_postfix(untouched, sizeof(untouched)) == nullptr && *__error_nid_postfix() == 14);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        throw std::bad_alloc();
+    });
+    *__error_nid_postfix() = 0;
+    Require(getcwd_nid_postfix(untouched, sizeof(untouched)) == nullptr && *__error_nid_postfix() == 12);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     for (char ch : untouched) Require(ch == '#');
 
     *__error_nid_postfix() = 0;
