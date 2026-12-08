@@ -37,12 +37,8 @@ void Stop() {
 }
 
 AudioOutCall::AudioOutCall() {
-    static const bool registered = [] {
-        LibcRegisterShutdownWaitHook_nid_no_patch(SuspendForShutdown, ResumeAfterShutdown);
-        LibcRegisterShutdown_nid_postfix(Stop);
-        return true;
-    }();
-    static_cast<void>(registered);
+    static const bool registered = LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(Stop, SuspendForShutdown, ResumeAfterShutdown);
+    if (!registered) throw ProcessShutdown{};
     ++threadDepth;
     inside.fetch_add(1);
     if (stopping.load() || LibcShutdownToken_nid_postfix().stop_requested()) {
