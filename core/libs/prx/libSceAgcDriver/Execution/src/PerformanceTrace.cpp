@@ -60,6 +60,7 @@ struct Session {
     std::vector<std::vector<TraceThread::Total>> windowBase;
     std::uint64_t windowOwnedUnbound = 0;
     Allocations windowAllocations{};
+    SubmitWaitCounts windowSubmitWaits{};
     std::optional<TraceInterval> interval;
     bool intervalOpen = false;
     std::uint64_t intervalFirstPresent = 0;
@@ -67,6 +68,7 @@ struct Session {
     std::vector<std::vector<TraceThread::Total>> intervalBase;
     std::uint64_t intervalOwnedUnbound = 0;
     Allocations intervalAllocations{};
+    SubmitWaitCounts intervalSubmitWaits{};
     std::vector<Clock::time_point> intervalPresents;
     Clock::time_point first{};
     std::uint64_t present = 0;
@@ -282,6 +284,7 @@ std::optional<std::vector<TraceThreadTotals>> PerformanceTrace::ThreadTotals() {
 void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const Allocations& allocations) {
     auto& state = session();
     state.interval->Restart(now - state.first);
+    if (!state.intervalOpen) state.intervalSubmitWaits = SubmitWaits();
     state.intervalOpen = true;
     state.intervalFirstPresent = present;
     state.intervalGpuBusy = VulkanDevice::PresentCounts().gpuBusyMs;
@@ -320,6 +323,11 @@ Allocations PerformanceTrace::FlushInterval(Clock::time_point now, std::uint32_t
 #ifdef _WIN32
     summary.allocations = AllocationsSince(allocations, state.intervalAllocations);
 #endif
+    const auto submitWaits = SubmitWaits();
+#ifdef _WIN32
+    summary.submitWaits = SubmitWaitCountsSince(submitWaits, state.intervalSubmitWaits);
+#endif
+    state.intervalSubmitWaits = submitWaits;
     summary.window = state.interval->Describe();
     summary.firstPresent = state.intervalFirstPresent;
     summary.gpuBusyMs = VulkanDevice::PresentCounts().gpuBusyMs - state.intervalGpuBusy;
@@ -375,6 +383,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
         state.windowBase = totalsOf(state.threads);
         state.windowOwnedUnbound = OwnedDrawUnbound();
         state.windowAllocations = AllocationTotals();
+        state.windowSubmitWaits = SubmitWaits();
         state.firstPresent = present;
         state.gpuBusyAtOpen = VulkanDevice::PresentCounts().gpuBusyMs;
         TraceClockSample clock;
@@ -403,6 +412,9 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     presentCount.fetch_add(1, std::memory_order_relaxed);
     if (edge != TraceWindow::Edge::Close) return;
     state.windowOpen = false;
+#ifdef _WIN32
+    const auto windowSubmitWaits = SubmitWaits();
+#endif
     buffering.store(false, std::memory_order_relaxed);
 #ifdef _WIN32
     const auto windowAllocations = AllocationTotals();
@@ -429,6 +441,7 @@ void PerformanceTrace::Present(std::uint32_t width, std::uint32_t height, const 
     summary.ownedDrawUnbound = OwnedDrawUnbound() - state.windowOwnedUnbound;
 #ifdef _WIN32
     summary.allocations = AllocationsSince(windowAllocations, state.windowAllocations);
+    summary.submitWaits = SubmitWaitCountsSince(windowSubmitWaits, state.windowSubmitWaits);
 #endif
     summary.window = state.window->Describe();
     summary.firstPresent = state.firstPresent;

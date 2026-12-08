@@ -588,12 +588,23 @@ std::uint32_t BlendPackedColor(SpirvEmitterState& state, IrBufferFormat format, 
     const auto sourceFactor = control & 0x1fu;
     const auto combine = (control >> 5u) & 7u;
     const auto destinationFactor = (control >> 8u) & 0x1fu;
-    const auto sourceAlpha = state.module.AllocateId();
-    state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), sourceAlpha, color, 3u);
+    const bool normalized = info.type == SpirvFormatComponentType::Unorm;
+    const auto unit = [&](std::uint32_t value) {
+        if (!normalized) return value;
+        const auto raised = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, TypeF32(state), raised, GlslStd450(state), GLSLstd450NMax, value, ConstantF32Value(state, 0.0f));
+        const auto clamped = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, TypeF32(state), clamped, GlslStd450(state), GLSLstd450NMin, raised, ConstantF32Value(state, 1.0f));
+        return clamped;
+    };
+    const auto alpha = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), alpha, color, 3u);
+    const auto sourceAlpha = unit(alpha);
     std::array<std::uint32_t, 4> components{};
     for (std::uint32_t component = 0; component < components.size(); ++component) {
-        const auto source = state.module.AllocateId();
-        state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), source, color, component);
+        const auto exported = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, TypeF32(state), exported, color, component);
+        const auto source = component < info.componentCount ? unit(exported) : exported;
         if (component >= info.componentCount) {
             components[component] = source;
             continue;
@@ -707,9 +718,10 @@ void MergeColorTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     const auto stored = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), stored, EmitStorageImageRead(state, resource, coord, sample), 0u);
     const bool floating = merge.packing == ColorExportPacking::Float11_11_10;
-    if (!floating && merge.packing != ColorExportPacking::Unorm4_4_4_4) FailEmit("a color target merge into an unsupported packing");
-    if (merge.blendControl != 0u && !floating) FailEmit("a blending color target merge into a target other than 11_11_10 float");
-    const auto format = floating ? IrBufferFormat::Format10_11_11Float : IrBufferFormat::Format4_4_4_4UNorm;
+    const bool unorm = merge.packing == ColorExportPacking::Unorm10_11_11;
+    if (!floating && !unorm && merge.packing != ColorExportPacking::Unorm4_4_4_4) FailEmit("a color target merge into an unsupported packing");
+    if (merge.blendControl != 0u && !floating && !unorm) FailEmit("a blending color target merge into a target other than 11_11_10 float or 10_11_11 unorm");
+    const auto format = floating ? IrBufferFormat::Format10_11_11Float : unorm ? IrBufferFormat::Format11_11_10UNorm : IrBufferFormat::Format4_4_4_4UNorm;
     const auto word = PackExport(state, format, merge.blendControl != 0u ? BlendPackedColor(state, format, color, stored, merge.blendControl) : color);
     const auto kept = EmitBinaryU32(state, spv::OpBitwiseAnd, stored, ConstantU32(state, ~merge.mask));
     const auto merged = EmitOrU32(state, kept, EmitBinaryU32(state, spv::OpBitwiseAnd, word, ConstantU32(state, merge.mask)));
@@ -902,6 +914,60 @@ std::uint32_t ExportVector(SpirvValueEmitContext& ctx, std::uint32_t data, const
     const auto vector = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4u), vector, f32[0], f32[1], f32[2], f32[3]);
     return vector;
+}
+
+std::uint32_t EmitRtzColorExport(SpirvValueEmitContext& ctx, const IrValue& inst, const ExportInfo& exp, bool uintOutput) {
+    auto& state = ctx.state;
+    const auto* data = inst.Argument(0)->Resolve();
+    if (!exp.compr || exp.en != 15u || MrtOutputMode(state, exp) != 4u || data->Opcode() != IrOpcode::CompositeConstructU32x4 || data->UseCount() != 1u) {
+        return ExportVector(ctx, ctx.Arg(inst, 0), exp, uintOutput);
+    }
+    const auto* first = data->Argument(0)->Resolve();
+    const auto* predicate = first->Opcode() == IrOpcode::SelectU32 ? first->Argument(0)->Resolve() : nullptr;
+    std::array<std::uint32_t, 2> previous{};
+    std::array<std::uint32_t, 4> sources{};
+    for (std::size_t pair = 0; pair < 2u; ++pair) {
+        const auto* packed = data->Argument(pair)->Resolve();
+        if (predicate != nullptr) {
+            if (packed->Opcode() != IrOpcode::SelectU32 || packed->Argument(0)->Resolve() != predicate || packed->UseCount() != 1u) {
+                return ExportVector(ctx, ctx.Arg(inst, 0), exp, uintOutput);
+            }
+            previous[pair] = ctx.Arg(*packed, 2);
+            packed = packed->Argument(1)->Resolve();
+        }
+        if (packed->Opcode() != IrOpcode::PackFloat2x16Rtz || packed->UseCount() != 1u || packed->Flags<std::uint64_t>() != 0u) {
+            return ExportVector(ctx, ctx.Arg(inst, 0), exp, uintOutput);
+        }
+        sources[pair * 2u] = ctx.Arg(*packed, 0);
+        sources[pair * 2u + 1u] = ctx.Arg(*packed, 1);
+    }
+    const auto f32x4 = TypeF32Vector(state, 4u);
+    const auto u32x4 = TypeU32Vector(state, 4u);
+    const auto splat = [&](std::uint32_t value) {
+        const auto word = ConstantU32(state, value);
+        return state.module.Constant(spv::OpConstantComposite, u32x4, word, word, word, word);
+    };
+    const auto color = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, f32x4, color, std::span<const std::uint32_t>(sources));
+    const auto bits = Unary(state, spv::OpBitcast, u32x4, color);
+    const auto mag = Binary(state, spv::OpBitwiseAnd, u32x4, bits, splat(0x7fffffffu));
+    const auto offset = Binary(state, spv::OpISub, u32x4, mag, splat(0x38800000u));
+    const auto normals = Binary(state, spv::OpULessThan, TypeBoolVector(state, 4u), offset, splat(0x47800000u - 0x38800000u));
+    const auto selected = predicate != nullptr ? ctx.Def(predicate) : 0u;
+    auto direct = Unary(state, spv::OpAll, TypeBool(state), normals);
+    if (selected != 0u) direct = Binary(state, spv::OpLogicalAnd, TypeBool(state), selected, direct);
+    return EmitValueIfElse(state, direct, f32x4, [&] {
+        return Unary(state, spv::OpBitcast, f32x4, Binary(state, spv::OpBitwiseAnd, u32x4, bits, splat(0xffffe000u)));
+    }, [&] {
+        std::array<std::uint32_t, 2> words{};
+        for (std::size_t pair = 0; pair < words.size(); ++pair) {
+            const auto halfPair = EmitPackFloat2x16Rtz(state, sources[pair * 2u], sources[pair * 2u + 1u]);
+            words[pair] = selected != 0u ? Select(state, TypeU32(state), selected, halfPair, previous[pair]) : halfPair;
+        }
+        const auto packed = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, u32x4, packed, words[0], words[1], ConstantU32(state, 0u), ConstantU32(state, 0u));
+        return ExportVector(ctx, packed, exp, uintOutput);
+    });
 }
 
 float PointSizeFloor(const ShaderVertexInputInfo& vertex) {
@@ -1743,55 +1809,27 @@ std::uint32_t EmitCompareU32Constant(SpirvEmitterState& state, std::uint32_t opc
     return result;
 }
 
-std::uint32_t EmitSubConstantMinusU32(SpirvEmitterState& state, std::uint32_t constant, std::uint32_t value) {
-    const auto result = state.module.AllocateId();
-    state.module.AddFunction(spv::OpISub, TypeU32(state), result, ConstantU32(state, constant), value);
-    return result;
-}
-
 std::uint32_t EmitF32ToF16RtzBits(SpirvEmitterState& state, std::uint32_t f32) {
-    const auto bits = state.module.AllocateId();
-    state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, f32);
-
+    const auto u32 = TypeU32(state);
+    const auto bits = Unary(state, spv::OpBitcast, u32, f32);
+    const auto magnitude = EmitAndConstant(state, bits, 0x7fffffffu);
     const auto sign = EmitAndConstant(state, EmitShiftRightConstant(state, bits, 16u), 0x8000u);
-    const auto exponent = EmitAndConstant(state, EmitShiftRightConstant(state, bits, 23u), 0xffu);
-    const auto mantissa = EmitAndConstant(state, bits, 0x007fffffu);
+    const auto top = EmitShiftRightConstant(state, magnitude, 13u);
+    const auto rebased = Binary(state, spv::OpISub, u32, top, ConstantU32(state, (127u - 15u) << 10u));
+    const auto normal = EmitUMin32(state, rebased, ConstantU32(state, 0x7bffu));
 
-    const auto halfExponent = state.module.AllocateId();
-    const auto normalExponent = state.module.AllocateId();
-    const auto normalMantissa = EmitShiftRightConstant(state, mantissa, 13u);
-    const auto normalPayload = state.module.AllocateId();
-    const auto normal = state.module.AllocateId();
-    state.module.AddFunction(spv::OpISub, TypeU32(state), halfExponent, exponent, ConstantU32(state, 112u));
-    state.module.AddFunction(spv::OpShiftLeftLogical, TypeU32(state), normalExponent, halfExponent, ConstantU32(state, 10u));
-    state.module.AddFunction(spv::OpBitwiseOr, TypeU32(state), normalPayload, normalExponent, normalMantissa);
-    state.module.AddFunction(spv::OpBitwiseOr, TypeU32(state), normal, sign, normalPayload);
+    const auto minNormal = ConstantU32(state, 0x38800000u);
+    const auto belowNormal = Binary(state, spv::OpULessThan, TypeBool(state), magnitude, minNormal);
+    const auto bounded = Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, belowNormal, magnitude, minNormal));
+    const auto units = Binary(state, spv::OpFMul, TypeF32(state), bounded, ConstantF32Value(state, 0x1p24f));
+    const auto subnormal = Unary(state, spv::OpConvertFToU, u32, units);
+    const auto finite = Select(state, u32, belowNormal, subnormal, normal);
 
-    const auto mantissaWithHidden = Binary(state, spv::OpBitwiseOr, TypeU32(state), mantissa, ConstantU32(state, 0x00800000u));
-    const auto rawSubShift = EmitSubConstantMinusU32(state, 126u, exponent);
-    const auto exponentLt103 = EmitCompareU32Constant(state, spv::OpULessThan, exponent, 103u);
-    const auto exponentGt112 = EmitCompareU32Constant(state, spv::OpUGreaterThan, exponent, 112u);
-    const auto subShiftLow = Select(state, TypeU32(state), exponentLt103, ConstantU32(state, 31u), rawSubShift);
-    const auto subShift = Select(state, TypeU32(state), exponentGt112, ConstantU32(state, 14u), subShiftLow);
-    const auto subMantissa = state.module.AllocateId();
-    const auto subnormal = state.module.AllocateId();
-    state.module.AddFunction(spv::OpShiftRightLogical, TypeU32(state), subMantissa, mantissaWithHidden, subShift);
-    state.module.AddFunction(spv::OpBitwiseOr, TypeU32(state), subnormal, sign, subMantissa);
-
-    const auto nanPayload = Binary(state, spv::OpBitwiseOr, TypeU32(state), EmitShiftRightConstant(state, mantissa, 13u), ConstantU32(state, 0x0200u));
-    const auto nan = Binary(state, spv::OpBitwiseOr, TypeU32(state), sign, Binary(state, spv::OpBitwiseOr, TypeU32(state), ConstantU32(state, 0x7c00u), nanPayload));
-    const auto inf = Binary(state, spv::OpBitwiseOr, TypeU32(state), sign, ConstantU32(state, 0x7c00u));
-    const auto maxFinite = Binary(state, spv::OpBitwiseOr, TypeU32(state), sign, ConstantU32(state, 0x7bffu));
-    const auto mantissaZero = EmitCompareU32Constant(state, spv::OpIEqual, mantissa, 0u);
-    const auto special = Select(state, TypeU32(state), mantissaZero, inf, nan);
-
-    const auto exponentLe112 = EmitCompareU32Constant(state, spv::OpULessThanEqual, exponent, 112u);
-    const auto exponentGe143 = EmitCompareU32Constant(state, spv::OpUGreaterThanEqual, exponent, 143u);
-    const auto exponentEq255 = EmitCompareU32Constant(state, spv::OpIEqual, exponent, 255u);
-    const auto finite0 = Select(state, TypeU32(state), exponentLe112, subnormal, normal);
-    const auto finite1 = Select(state, TypeU32(state), exponentLt103, sign, finite0);
-    const auto finite2 = Select(state, TypeU32(state), exponentGe143, maxFinite, finite1);
-    return EmitAndConstant(state, Select(state, TypeU32(state), exponentEq255, special, finite2), 0xffffu);
+    const auto nan = Binary(state, spv::OpBitwiseOr, u32, EmitAndConstant(state, top, 0x1ffu), ConstantU32(state, 0x7e00u));
+    const auto infinity = ConstantU32(state, 0x7f800000u);
+    const auto special = Select(state, u32, Binary(state, spv::OpIEqual, TypeBool(state), magnitude, infinity), ConstantU32(state, 0x7c00u), nan);
+    const auto result = Select(state, u32, Binary(state, spv::OpULessThan, TypeBool(state), magnitude, infinity), finite, special);
+    return Binary(state, spv::OpBitwiseOr, u32, sign, result);
 }
 
 std::uint32_t EmitMinMaxU32Value(SpirvEmitterState& state, std::uint32_t lhs, std::uint32_t rhs, bool maxValue) {
@@ -2443,7 +2481,7 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
         }
         const bool uintOutput = MrtOutputMode(state, exp) == 7u;
         const auto vectorType = uintOutput ? TypeU32Vector(state, 4u) : TypeF32Vector(state, 4u);
-        auto value = ExportVector(ctx, data, exp, uintOutput);
+        auto value = EmitRtzColorExport(ctx, inst, exp, uintOutput);
         if (state.program.Resources().stage == IrShaderStage::Pixel && exp.kind == ExportTargetKind::Mrt) {
             if (exp.index >= 8u) throw std::runtime_error("fragment export target exceeds the runtime mapping table");
             const auto exported = value;

@@ -503,14 +503,31 @@ class FrameReplaySweepTests(unittest.TestCase):
         passed = self.bundle("passed")
         failed = self.bundle("failed", candidate_exit=3)
         incomplete = self.bundle("incomplete", missing_candidate=True)
-        result = self.sweep(("Pass | and <tag>", passed), ("Stops", failed), ("Partial", incomplete))
+        result = self.sweep(("Pass | and <tag>", passed), ("*Stops* ~~early~~", failed), ("_Partial_", incomplete))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(r"Pass \| and &lt;tag&gt;", result.stdout)
+        self.assertIn(r"\*Stops\* \~\~early\~\~", result.stdout)
+        self.assertIn(r"\_Partial\_", result.stdout)
         self.assertIn("APS5_TEST_SETTING", result.stdout)
         self.assertNotIn("private setting value", result.stdout)
         self.assertNotIn(str(self.root), result.stdout)
         self.assertIn("1 / 1 | 0 / 1 | exit 3 (1) | complete", result.stdout)
         self.assertIn("1 / 1 | 0 / 0 | none recorded | incomplete", result.stdout)
+
+    def test_preserves_repeated_spaces_in_case_labels(self):
+        first, second = self.bundle("first"), self.bundle("second")
+        result = self.sweep(("Case A", first), ("Case  A", second))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| Case A |", result.stdout)
+        self.assertIn("| Case &nbsp;A |", result.stdout)
+
+    def test_rejects_labels_that_only_differ_in_edge_spaces(self):
+        first = self.bundle("first")
+        second = self.bundle("second")
+        result = self.sweep(("padded case", first), (" padded case ", second))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("distinct", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_refuses_different_capture_or_baseline_settings(self):
         matching = self.bundle("matching")
