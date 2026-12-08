@@ -94,7 +94,8 @@ public:
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
-    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    enum class AheadDemand { Dispatch, Speculative };
+    PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand = AheadDemand::Dispatch);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
     // Starts the journal replay if the device has not (a headless device starts it at its first

@@ -103,7 +103,7 @@ bool DispatchMissItemsEnabled() {
 bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
     if (device == nullptr) return false;
     if (const auto limit = MaxComputeSpirvWords(); limit != 0 && staged->spirv.size() > limit) return false;
-    const auto ahead = device->ComputePipelineAhead(*staged);
+    const auto ahead = device->ComputePipelineAhead(*staged, VulkanDevice::AheadDemand::Speculative);
     if (ahead != VulkanDevice::PipelineAhead::Start) return ahead == VulkanDevice::PipelineAhead::Building || ahead == VulkanDevice::PipelineAhead::Built;
     std::fprintf(stderr, "[staged-form] 0x%llx: building the window-select form in the background; its dispatches run the array form until it is built\n", static_cast<unsigned long long>(address));
     try {

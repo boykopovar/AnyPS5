@@ -3477,7 +3477,7 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
     }
 }
 
-VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader) {
+VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand) {
     if (shader.spirv.size() < 5 || shader.spirv[0] != 0x07230203u) return PipelineAhead::Unavailable;
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto pushStages = Graphics::PushConstantStages(shaders);
@@ -3493,7 +3493,7 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
         else if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
         else if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) ahead = PipelineAhead::Building;
         else state->computePipelinesQueued.insert(key);
-        firstUse = ComputeFirstUse(state->computeFirstUses, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
+        if (demand == AheadDemand::Dispatch) firstUse = ComputeFirstUse(state->computeFirstUses, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
     }
     TraceComputeFirstUse(key, firstUse);
     return ahead;

@@ -748,6 +748,13 @@ void IdentityLogTests() {
         device->PrebuildComputePipeline(ahead, reinterpret_cast<std::uintptr_t>(aheadCode.data()));
         Require(device->AwaitComputePipelineAhead(ahead, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the build ahead did not settle");
         dispatch(*device, aheadCode);
+        const auto stagedCode = ComputeCode(15);
+        const auto staged = CompileCompute(*device, stagedCode, words, 32);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] speculative\n");
+        Require(device->ComputePipelineAhead(staged, AgcDriver::VulkanDevice::AheadDemand::Speculative) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a new compute pipeline was not handed out for a speculative build");
+        device->PrebuildComputePipeline(staged, reinterpret_cast<std::uintptr_t>(stagedCode.data()));
+        Require(device->AwaitComputePipelineAhead(staged, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the speculative build did not settle");
+        dispatch(*device, stagedCode);
         AgcDriver::ProfilePrint_nid_no_patch("[identity-log] end\n");
     }
     AgcDriver::ProfileOutput_nid_no_patch().Flush();
