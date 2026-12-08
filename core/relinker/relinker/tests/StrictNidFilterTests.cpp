@@ -597,7 +597,7 @@ void fsTlsReadsIgnoreUnrelatedImports() {
     emit(input, 9, {0x64, 0x8B, 0x04, 0x25, 0xF0, 0xFF, 0xFF, 0xFF});
     emit(input, 17, {0xC3});
     const auto reachable = AnalyzeStrictReachability(input);
-    require(reachable.Instructions.size() == 3, "FS TLS reads were not decoded as live instructions");
+    require(reachable.InstructionCount == 3, "FS TLS reads were not decoded as live instructions");
     require(reachable.ImportSlots.empty(), "Reachable FS TLS read retained every import");
 
     auto dead = fixture();
