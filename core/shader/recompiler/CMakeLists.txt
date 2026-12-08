@@ -272,6 +272,7 @@ function(add_shader_recompiler target runtimeTarget)
             DebugProbeActive
             DecodeRdnaInstruction
             DepthBitsTextureWidth
+            DescriptorRole
             ExactF32Arithmetic
             HashBytes
             ImageOverwriteCovers
