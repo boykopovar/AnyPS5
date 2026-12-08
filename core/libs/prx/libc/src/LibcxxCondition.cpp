@@ -1,8 +1,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/LibcxxConditionForwards.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -18,9 +20,14 @@ const LibcxxConditionForwards_nid_no_patch& Kernel(const char* function) {
     return *forwards;
 }
 
+bool HostWritable(void* pointer, std::size_t bytes) {
+    const GuestArena::HostWrite guard(pointer, bytes);
+    return guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+}
+
 PthreadCond* CheckedCondition(PthreadCond* self, const char* function) {
     if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadCond) != 0 ||
-        !GuestWritable_nid_no_patch(self, sizeof(PthreadCond)))
+        !HostWritable(self, sizeof(PthreadCond)))
         throw std::invalid_argument(std::string(function) + ": invalid condition variable address");
     return self;
 }
@@ -37,7 +44,7 @@ PthreadMutex* CheckedLock(const void* lock, const char* function) {
     if (reinterpret_cast<std::uintptr_t>(lock) % alignof(GuestUniqueLock) != 0 ||
         !GuestCopyIn_nid_no_patch(&value, lock, sizeof(value)) || !value.owns ||
         reinterpret_cast<std::uintptr_t>(value.mutex) % alignof(PthreadMutex) != 0 ||
-        !GuestWritable_nid_no_patch(value.mutex, sizeof(PthreadMutex)))
+        !HostWritable(value.mutex, sizeof(PthreadMutex)))
         throw std::invalid_argument(std::string(function) + ": unique_lock does not own a valid mutex");
     return value.mutex;
 }
