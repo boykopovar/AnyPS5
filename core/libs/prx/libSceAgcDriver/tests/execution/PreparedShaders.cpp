@@ -493,7 +493,8 @@ void ReferencedRegistrationPreparation() {
     const std::vector<std::uint32_t> commands{0xc0027600u, 0x20cu, static_cast<std::uint32_t>(bound >> 8u), static_cast<std::uint32_t>(bound >> 40u)};
     Require(AgcDriver::DriverDetail::ReferencedPrograms(commands, {}).addresses == std::vector<std::uint64_t>{bound}, "a compute program bound with SET_SH_REG was not found in the submission");
     const std::vector<std::uint32_t> indirect{0xc0036300u, 0, 0, 0, 2};
-    const std::map<std::size_t, std::vector<std::uint32_t>> lists{{0, {0xc8u, static_cast<std::uint32_t>(unrelated >> 8u), 0xc9u, static_cast<std::uint32_t>(unrelated >> 40u)}}};
+    AgcDriver::DriverDetail::RegisterLists lists;
+    lists.append(0, {0xc8u, static_cast<std::uint32_t>(unrelated >> 8u), 0xc9u, static_cast<std::uint32_t>(unrelated >> 40u)});
     Require(AgcDriver::DriverDetail::ReferencedPrograms(indirect, lists).addresses == std::vector<std::uint64_t>{unrelated}, "a vertex program bound through an indirect register list was not found in the submission");
     const std::vector<std::uint32_t> lowOnly{0xc0017600u, 0x008u, static_cast<std::uint32_t>(bound >> 8u)};
     Require(AgcDriver::DriverDetail::ReferencedPrograms(lowOnly, {}).addresses.empty(), "a program address without its high register was resolved");
@@ -631,11 +632,14 @@ void UnprovenProgramsAtSubmit() {
     const std::vector<std::uint32_t> vertexLowOnly{0xc0017600u, 0x048u, low ^ 1u};
     Require(!AgcDriver::DriverDetail::ReferencedPrograms(joined({&graphicsPair, &vertexLowOnly, &draw}), {}).complete, "an incomplete classic vertex pair was hidden by a complete pixel pair");
     const std::vector<std::uint32_t> indirectGraphics{0xc0036300u, 0, 0, 0, 4};
-    const std::map<std::size_t, std::vector<std::uint32_t>> graphicsRegisters{{0, {0x008u, low, 0x009u, high, 0x048u, low ^ 1u, 0x049u, high}}};
+    AgcDriver::DriverDetail::RegisterLists graphicsRegisters;
+    graphicsRegisters.append(0, {0x008u, low, 0x009u, high, 0x048u, low ^ 1u, 0x049u, high});
     const auto indirectPrograms = AgcDriver::DriverDetail::ReferencedPrograms(joined({&indirectGraphics, &draw}), graphicsRegisters);
     Require(indirectPrograms.complete && indirectPrograms.addresses == expectedPrograms, "an indirect list lost its classic vertex program pair");
-    const std::map<std::size_t, std::vector<std::uint32_t>> invalidList{{0, {0xffffffffu, 0}}};
-    const std::map<std::size_t, std::vector<std::uint32_t>> validList{{0, {0x20cu, low}}};
+    AgcDriver::DriverDetail::RegisterLists invalidList;
+    invalidList.append(0, {0xffffffffu, 0});
+    AgcDriver::DriverDetail::RegisterLists validList;
+    validList.append(0, {0x20cu, low});
     Require(!AgcDriver::DriverDetail::ReferencedPrograms(indirectList, invalidList).complete, "an indirect register list the worker reads again was reported as fully scanned");
     Require(AgcDriver::DriverDetail::ReferencedPrograms(indirectList, validList).addresses.empty(), "a lone indirect register was resolved to a program");
     const std::vector<std::uint32_t> predicatedPair{0xc0027601u, 0x20cu, low, high};
@@ -659,7 +663,22 @@ void UnprovenProgramsAtSubmit() {
         std::atomic_ref<std::uint32_t>(rewound[1]).store(0x80000000u, std::memory_order_release);
         AgcDriverWaitIdle_nid_postfix();
         while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        Require(rewindWaited, "a submission ending in a REWIND did not wait for the queued preparations, though its tail is not scanned");
+        Require(!rewindWaited, "a submission ending in a REWIND waited for queued preparations its pre-REWIND commands do not bind");
+    }
+    alignas(4) static std::array<std::uint32_t, 7> rewoundUnproven{0xc0017600u, 0x20cu, low, 0xc0005900u, 0, 0xc0001000u, 0};
+    {
+        std::atomic<bool> ran{false};
+        AgcDriver::DriverDetail::SubmitRegistrationPreparation([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            ran.store(true, std::memory_order_release);
+        });
+        Packet packet{rewoundUnproven.data(), static_cast<std::uint32_t>(rewoundUnproven.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "a REWIND submission with a half-written program address failed");
+        const bool rewindWaited = ran.load(std::memory_order_acquire);
+        std::atomic_ref<std::uint32_t>(rewoundUnproven[4]).store(0x80000000u, std::memory_order_release);
+        AgcDriverWaitIdle_nid_postfix();
+        while (!ran.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        Require(rewindWaited, "a REWIND submission with a half-written program address did not wait for the queued preparations");
     }
     commands = pair;
     waited = SubmitBehindSlowPreparation(commands, done);
@@ -744,7 +763,7 @@ void UnsupportedTypeRegistration() {
     header.shader.code = code.data();
     header.shader.sh_registers = header.registers.data();
     header.shader.num_sh_registers = header.registers.size();
-    header.shader.type = 8;
+    header.shader.type = 9;
     AgcDriverRegisterShader_nid_postfix(&header.shader);
     AgcDriverRegisterShader_nid_postfix(&header.shader);
 }
@@ -1249,6 +1268,28 @@ std::string Logged(TAction action) {
     return capture.Finish();
 }
 
+void FetchShaderRegistration() {
+    alignas(256) static const std::array<std::uint32_t, 1> fetchCode{0xbf810000u};
+    alignas(256) static const std::array<std::uint32_t, 1> unknownCode{0xbf810000u};
+    struct Header {
+        Shader shader{};
+    } fetch, unknown;
+    for (auto* header : {&fetch, &unknown}) {
+        header->shader.file_header = 0x34333231u;
+        header->shader.version = 0x18;
+        header->shader.header_size = sizeof(Header);
+        header->shader.shader_size = sizeof(fetchCode);
+    }
+    fetch.shader.code = fetchCode.data();
+    fetch.shader.type = 8;
+    unknown.shader.code = unknownCode.data();
+    unknown.shader.type = 9;
+    const auto fetchLog = Logged([&] { AgcDriverRegisterShader_nid_postfix(&fetch.shader); });
+    Require(fetchLog.find("unsupported registered shader type") == std::string::npos, "a fetch shader was logged as an unsupported registered shader type");
+    const auto unknownLog = Logged([&] { AgcDriverRegisterShader_nid_postfix(&unknown.shader); });
+    Require(unknownLog.find("unsupported registered shader type 9") != std::string::npos, "an unknown registered shader type was not logged");
+}
+
 void SettleResolvedAbis() {
     AgcDriver::DriverDetail::AwaitRegistrationPreparation();
     while (AgcDriver::DriverDetail::RegistrationPreparationsPending() != std::optional<std::size_t>{0}) std::this_thread::yield();
@@ -1746,6 +1787,22 @@ void AbiDeferredRectanglePairs() {
     ExpectFailure([] { AgcDriverShutdown_nid_postfix(); }, "an emulated per-vertex parameter is not exported by the vertex shader");
 }
 
+void UndrawnGraphicsPlans() {
+    static AbiHeader front;
+    DescribeFront(front);
+    AgcDriverRegisterShader_nid_postfix(&front.shader);
+    const std::array<const Shader*, 1> stages{&front.shader};
+    const std::array<ShaderRegister, 1> primitive{{{0x242, 4}}};
+    const auto before = ShaderRecompiler::ResourcePlanTotals();
+    AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, {}, primitive);
+    const auto after = ShaderRecompiler::ResourcePlanTotals();
+    const auto entries = AgcDriver::DriverDetail::Driver::Get().PreparedEntries(&front.shader);
+    std::cout << "prepared vertex entries: " << entries << ", undrawn plans: " << before.heldPlans << " to " << after.heldPlans
+              << ", " << before.heldBytes << " to " << after.heldBytes << " bytes\n";
+    Require(entries != 0, "resolving the graphics ABI did not prepare the vertex stage");
+    Require(after.heldPlans == before.heldPlans && after.heldBytes == before.heldBytes, "resolving the undrawn graphics stages retained their disk-backed resource plans");
+}
+
 void CommittedAbis() {
     static AbiHeader front;
     static AbiHeader pixel;
@@ -2114,6 +2171,12 @@ int main(int argc, char** argv) {
 #endif
         const std::string_view abiMode = argc == 2 ? argv[1] : "";
         const bool abiDeferred = abiMode == "--abi-deferred-compute" || abiMode == "--abi-deferred-concurrent" || abiMode == "--abi-deferred-pixel" || abiMode == "--abi-deferred-stages" || abiMode == "--abi-deferred-rectangle" || abiMode == "--abi-deferred-undecodable-state" || abiMode == "--abi-deferred-registration-failure" || abiMode == "--abi-deferred-vertex-inputs" || abiMode == "--abi-deferred-rectangle-pairs" || abiMode == "--abi-deferred-background-draw" || abiMode == "--abi-deferred-background-progress" || abiMode == "--abi-deferred-background-close";
+        if (abiMode == "--undrawn-graphics-plans") {
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            UndrawnGraphicsPlans();
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         Require(argc == 1 || abiDeferred || (argc == 2 && (std::string_view(argv[1]) == "--indirect" || std::string_view(argv[1]) == "--fail-before-registration" || std::string_view(argv[1]) == "--deferred" || std::string_view(argv[1]) == "--deferred-undecodable" || std::string_view(argv[1]) == "--registered-workgroup" || std::string_view(argv[1]) == "--dispatch-ahead-prewarm" || std::string_view(argv[1]) == "--lazy")), "invalid test arguments");
         if (abiDeferred) {
             if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
@@ -2182,6 +2245,7 @@ int main(int argc, char** argv) {
         UnprovenProgramsAtSubmit();
         RegistrationRetry();
         RegistrationWithoutSpecials();
+        FetchShaderRegistration();
         Registration(argc == 2);
         std::cout << "prepared shader and transactional registration tests passed\n";
         return 0;

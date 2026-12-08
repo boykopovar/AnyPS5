@@ -27,13 +27,34 @@ if(BUILD_TESTING)
         set_tests_properties(guest_np_integer_radices PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCommon>")
     endif()
+
+    add_test_executable(guest_np_util_settings_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpUtilSettings.cpp)
+    target_include_directories(guest_np_util_settings_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_util_settings_tests PRIVATE libSceNpCommon libSceRegMgr libc)
+    configure_windows_unwind(guest_np_util_settings_tests)
+    add_test(NAME guest_np_util_settings COMMAND guest_np_util_settings_tests)
+    set_tests_properties(guest_np_util_settings PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_np_util_settings PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCommon>")
+    endif()
 endif()
 
 target_include_directories(libSceNpCommon PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(libSceNpCommon PRIVATE libc libkernel libSceRtc libSceUserService)
+target_link_libraries(libSceNpCommon PRIVATE libc libkernel libSceRegMgr libSceRtc libSceUserService)
 configure_windows_unwind(libSceNpCommon)
 
 if(BUILD_TESTING)
+    add_test_executable(guest_np_dbg_dump_binary_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpDbgDumpBinary.cpp)
+    target_include_directories(guest_np_dbg_dump_binary_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_dbg_dump_binary_tests PRIVATE libSceNpCommon libc)
+    configure_windows_unwind(guest_np_dbg_dump_binary_tests)
+    add_test(NAME guest_np_dbg_dump_binary COMMAND guest_np_dbg_dump_binary_tests)
+    if(WIN32)
+        set_tests_properties(guest_np_dbg_dump_binary PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCommon>")
+    endif()
+
     add_test_executable(guest_np_common_state_predicate_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCommonStatePredicates.cpp)
     target_include_directories(guest_np_common_state_predicate_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_np_common_state_predicate_tests PRIVATE libSceNpCommon libc)
@@ -51,6 +72,16 @@ if(BUILD_TESTING)
     add_test(NAME guest_np_common_rtc COMMAND guest_np_common_rtc_tests)
     if(WIN32)
         set_tests_properties(guest_np_common_rtc PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCommon>")
+    endif()
+
+    add_test_executable(guest_np_dbg_dump_text_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpDbgDumpText.cpp)
+    target_include_directories(guest_np_dbg_dump_text_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_dbg_dump_text_tests PRIVATE libSceNpCommon libc)
+    configure_windows_unwind(guest_np_dbg_dump_text_tests)
+    add_test(NAME guest_np_dbg_dump_text COMMAND guest_np_dbg_dump_text_tests)
+    if(WIN32)
+        set_tests_properties(guest_np_dbg_dump_text PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCommon>")
     endif()
 endif()

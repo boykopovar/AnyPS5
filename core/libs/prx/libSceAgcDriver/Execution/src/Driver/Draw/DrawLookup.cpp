@@ -26,7 +26,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             mix(graphics.stages.mesh.has_value());
             if (graphics.stages.mesh) {
                 const auto& mesh = *graphics.stages.mesh;
-                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize}) mix(value);
+                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize, mesh.verticesPerPrimitive}) mix(value);
             }
             mix(graphics.stages.tessellation.has_value());
             if (graphics.stages.tessellation) {
@@ -114,6 +114,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             mix(static_cast<std::uint64_t>(pixel.rasterPrimitive));
             mix(pixel.ditheredAlphaToCoverage);
             mix(pixel.ditheredAlphaSamples);
+            mix(static_cast<std::uint64_t>(pixel.singleSampleDither));
             mix(pixel.quadPixelMask);
             for (const auto mask : pixel.quadSampleMask) mix(mask);
             mix(pixel.iteratesSamples);
@@ -130,6 +131,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
         if (entry != nullptr) {
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             std::optional<DrawMiss> miss;
+            auto validationMiss = EntryOutcome::Differing;
             std::vector<std::size_t> ranks(programs.size(), 0);
             std::uint64_t stageValidations = 0, stageEqual = 0, compared = 0, imagesFlushed = 0, runsSynced = 0, dataStages = 0, dataWords = 0;
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
@@ -187,7 +189,10 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                     if (matched[i] != nullptr) continue;
                     if (!anyLayout) miss = DrawMiss::Layout;
                     else if (outcome == EntryOutcome::QueuedStores) miss = DrawMiss::QueuedStores;
-                    else if (outcome != EntryOutcome::Differing) miss = DrawMiss::Gate;
+                    else if (outcome != EntryOutcome::Differing) {
+                        miss = DrawMiss::Gate;
+                        validationMiss = outcome;
+                    }
                     else miss = roles[i] == Role::Fragment ? DrawMiss::FragmentDiffering : i == 0 ? DrawMiss::FrontDiffering : DrawMiss::OtherDiffering;
                 }
             }
@@ -213,23 +218,8 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
 
                 const auto again = drawCache.find(drawKey);
                 if (again != drawCache.end() && again->second == entry) {
-                    if (rotate) {
-                        auto rotated = std::make_shared<DrawEntry>();
-                        rotated->decode = entry->decode;
-                        rotated->stages = entry->stages;
-                        rotated->shape = entry->shape;
-                        rotated->recipes.store(entry->recipes.load());
-                        for (std::size_t i = 0; i < programs.size(); ++i) {
-                            if (ranks[i] == 0) continue;
-                            auto& variants = rotated->stages[i];
-                            variants.erase(variants.begin() + static_cast<std::ptrdiff_t>(ranks[i]));
-                            variants.insert(variants.begin(), matched[i]);
-                        }
-                        rotated->touched = entry->touched;
-                        rotated->order = entry->order;
-                        again->second = std::move(rotated);
-                    }
-                    if (drawCacheHits - again->second->touched > drawCacheEntries() / 8) {
+                    if (rotate) promoteDrawEntry(again->second, ranks, matched);
+                    if (drawCacheHits - again->second->touched > DrawCacheEntries() / 8) {
                         drawOrder.splice(drawOrder.begin(), drawOrder, again->second->order);
                         again->second->touched = drawCacheHits;
                         ++counters.touches;
@@ -243,6 +233,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 if (dataStages != 0 && verifyDrawDataHits()) drawHit = false;
             } else {
                 ++counters.misses[static_cast<std::size_t>(*miss)];
+                if (*miss == DrawMiss::Gate) ++counters.validationMisses[static_cast<std::size_t>(validationMiss)];
                 if (registerKey && entry->decode != nullptr) ++counters.decodePartial;
             }
             if (profile) {

@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -12,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <new>
@@ -21,6 +24,9 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#ifdef APS5_AGC_ALLOCATION_COUNT
+#include "AllocationCounter.hpp"
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -67,6 +73,15 @@ VkImage lastImage = VK_NULL_HANDLE;
 std::vector<VkImage> clearedImages;
 VkImageUsageFlags lastImageUsage = 0;
 std::uint32_t imagesDestroyed = 0;
+std::uint32_t dispatches = 0;
+std::uint32_t shaderModulesCreated = 0;
+std::uint32_t shaderModulesDestroyed = 0;
+std::uint32_t pipelinesBound = 0;
+std::uint32_t descriptorSetsBound = 0;
+std::uint32_t pushConstantsRecorded = 0;
+bool failNextComputePipeline = false;
+bool failDepthConvertValidation = false;
+std::array<std::uint8_t, 1u << 20u> mappedMemory{};
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageReads;
 std::vector<std::pair<VkImage, VkImageAspectFlags>> imageWrites;
 std::vector<VkImage> destroyedImages;
@@ -82,6 +97,10 @@ VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* in
 
 VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* requirements) {
     *requirements = {65536, 65536, 1};
+}
+
+VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements2(VkDevice, const VkImageMemoryRequirementsInfo2*, VkMemoryRequirements2* requirements) {
+    requirements->memoryRequirements = {65536, 65536, 1};
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL allocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* memory) {
@@ -128,6 +147,34 @@ VKAPI_ATTR VkResult VKAPI_CALL getFenceStatus(VkDevice, VkFence) {
     return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL resetFences(VkDevice, std::uint32_t, const VkFence*) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL deviceWaitIdle(VkDevice) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {}
+VKAPI_ATTR void VKAPI_CALL cmdFillBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, std::uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL cmdCopyBuffer(VkCommandBuffer, VkBuffer, VkBuffer, std::uint32_t, const VkBufferCopy*) {}
+VKAPI_ATTR void VKAPI_CALL cmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
+VKAPI_ATTR void VKAPI_CALL cmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL cmdResetQueryPool(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t) {}
+VKAPI_ATTR void VKAPI_CALL cmdCopyQueryPoolResults(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {}
+VKAPI_ATTR VkResult VKAPI_CALL createQueryPool(VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool* pool) {
+    *pool = newHandle<VkQueryPool>();
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroyQueryPool(VkDevice, VkQueryPool, const VkAllocationCallbacks*) {}
+
+VKAPI_ATTR VkResult VKAPI_CALL getQueryPoolResults(VkDevice, VkQueryPool, std::uint32_t, std::uint32_t, std::size_t size, void* data, VkDeviceSize, VkQueryResultFlags) {
+    std::memset(data, 0, size);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL cmdWriteTimestamp(VkCommandBuffer, VkPipelineStageFlagBits, VkQueryPool, std::uint32_t) {}
 VKAPI_ATTR void VKAPI_CALL freeCommandBuffers(VkDevice, VkCommandPool, std::uint32_t, const VkCommandBuffer*) {}
 VKAPI_ATTR void VKAPI_CALL destroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
 VKAPI_ATTR void VKAPI_CALL destroyImageView(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
@@ -166,9 +213,12 @@ VKAPI_ATTR VkResult VKAPI_CALL bindBufferMemory(VkDevice, VkBuffer, VkDeviceMemo
 }
 
 VKAPI_ATTR void VKAPI_CALL destroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
-VKAPI_ATTR VkResult VKAPI_CALL mapMemory(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void**) {
-    return VK_ERROR_MEMORY_MAP_FAILED;
+VKAPI_ATTR VkResult VKAPI_CALL mapMemory(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** data) {
+    *data = mappedMemory.data();
+    return VK_SUCCESS;
 }
+VKAPI_ATTR VkResult VKAPI_CALL invalidateMappedMemoryRanges(VkDevice, std::uint32_t, const VkMappedMemoryRange*) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL flushMappedMemoryRanges(VkDevice, std::uint32_t, const VkMappedMemoryRange*) { return VK_SUCCESS; }
 VKAPI_ATTR void VKAPI_CALL unmapMemory(VkDevice, VkDeviceMemory) {}
 VKAPI_ATTR VkResult VKAPI_CALL createDescriptorSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout* layout) {
     *layout = newHandle<VkDescriptorSetLayout>();
@@ -179,16 +229,55 @@ VKAPI_ATTR VkResult VKAPI_CALL createPipelineLayout(VkDevice, const VkPipelineLa
     return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL createShaderModule(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* module) {
+    ++shaderModulesCreated;
     *module = newHandle<VkShaderModule>();
     return VK_SUCCESS;
 }
+VKAPI_ATTR VkResult VKAPI_CALL createComputePipelines(VkDevice, VkPipelineCache, std::uint32_t, const VkComputePipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipeline) {
+    if (failNextComputePipeline) {
+        failNextComputePipeline = false;
+        *pipeline = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    *pipeline = newHandle<VkPipeline>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL destroyPipeline(VkDevice, VkPipeline, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL createDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+    *pool = newHandle<VkDescriptorPool>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL resetDescriptorPool(VkDevice, VkDescriptorPool, VkDescriptorPoolResetFlags) {
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL destroyDescriptorPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL allocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet* set) {
+    *set = newHandle<VkDescriptorSet>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL updateDescriptorSets(VkDevice, std::uint32_t, const VkWriteDescriptorSet*, std::uint32_t, const VkCopyDescriptorSet*) {}
+VKAPI_ATTR void VKAPI_CALL cmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) { ++pipelinesBound; }
+VKAPI_ATTR void VKAPI_CALL cmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, std::uint32_t, std::uint32_t, const VkDescriptorSet*, std::uint32_t, const std::uint32_t*) { ++descriptorSetsBound; }
+VKAPI_ATTR void VKAPI_CALL cmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*) { ++pushConstantsRecorded; }
+VKAPI_ATTR void VKAPI_CALL cmdDispatch(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t) {
+    ++dispatches;
+    if (failDepthConvertValidation) {
+        const std::uint32_t fault = 1u;
+        std::memcpy(mappedMemory.data(), &fault, sizeof(fault));
+    }
+}
 VKAPI_ATTR void VKAPI_CALL destroyDescriptorSetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) {}
 VKAPI_ATTR void VKAPI_CALL destroyPipelineLayout(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) {}
-VKAPI_ATTR void VKAPI_CALL destroyShaderModule(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
+VKAPI_ATTR void VKAPI_CALL destroyShaderModule(VkDevice, VkShaderModule, const VkAllocationCallbacks*) { ++shaderModulesDestroyed; }
 
 VKAPI_ATTR void VKAPI_CALL formatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
     *properties = {};
     properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+}
+
+VKAPI_ATTR void VKAPI_CALL formatPropertiesWithStorage(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+    *properties = {};
+    properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL sampledDepthProperties(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags, VkImageCreateFlags, VkImageFormatProperties* properties) {
@@ -200,13 +289,34 @@ VKAPI_ATTR VkResult VKAPI_CALL sampledDepthProperties(VkPhysicalDevice, VkFormat
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL attachmentOnlyProperties(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags, VkImageCreateFlags, VkImageFormatProperties*) {
-    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+VKAPI_ATTR VkResult VKAPI_CALL attachmentOnlyProperties(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags usage, VkImageCreateFlags, VkImageFormatProperties* properties) {
+    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    *properties = {};
+    properties->maxExtent = {16384, 16384, 1};
+    properties->maxArrayLayers = 1;
+    properties->maxMipLevels = 1;
+    properties->sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL twoSampleAttachmentProperties(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags usage, VkImageCreateFlags, VkImageFormatProperties* properties) {
+    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    *properties = {};
+    properties->maxExtent = {16384, 16384, 1};
+    properties->maxArrayLayers = 1;
+    properties->maxMipLevels = 1;
+    properties->sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT;
+    return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL formatPropertiesWithoutD16S8(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
     *properties = {};
     if (format != VK_FORMAT_D16_UNORM_S8_UINT) properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+}
+
+VKAPI_ATTR void VKAPI_CALL formatPropertiesWithoutD16S8Storage(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    *properties = {};
+    if (format != VK_FORMAT_D16_UNORM_S8_UINT) properties->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
 }
 
 VKAPI_ATTR void VKAPI_CALL formatPropertiesOnlyD32S8(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
@@ -218,6 +328,7 @@ PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice, const char* name) {
     static const std::map<std::string_view, PFN_vkVoidFunction> table{
         {"vkCreateImage", reinterpret_cast<PFN_vkVoidFunction>(createImage)},
         {"vkGetImageMemoryRequirements", reinterpret_cast<PFN_vkVoidFunction>(imageMemoryRequirements)},
+        {"vkGetImageMemoryRequirements2", reinterpret_cast<PFN_vkVoidFunction>(imageMemoryRequirements2)},
         {"vkAllocateMemory", reinterpret_cast<PFN_vkVoidFunction>(allocateMemory)},
         {"vkBindImageMemory", reinterpret_cast<PFN_vkVoidFunction>(bindImageMemory)},
         {"vkCreateImageView", reinterpret_cast<PFN_vkVoidFunction>(createImageView)},
@@ -229,6 +340,19 @@ PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice, const char* name) {
         {"vkWaitForFences", reinterpret_cast<PFN_vkVoidFunction>(waitForFences)},
         {"vkGetFenceStatus", reinterpret_cast<PFN_vkVoidFunction>(getFenceStatus)},
         {"vkFreeCommandBuffers", reinterpret_cast<PFN_vkVoidFunction>(freeCommandBuffers)},
+        {"vkResetFences", reinterpret_cast<PFN_vkVoidFunction>(resetFences)},
+        {"vkDeviceWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(deviceWaitIdle)},
+        {"vkCmdUpdateBuffer", reinterpret_cast<PFN_vkVoidFunction>(cmdUpdateBuffer)},
+        {"vkCmdFillBuffer", reinterpret_cast<PFN_vkVoidFunction>(cmdFillBuffer)},
+        {"vkCmdCopyBuffer", reinterpret_cast<PFN_vkVoidFunction>(cmdCopyBuffer)},
+        {"vkCmdBeginQuery", reinterpret_cast<PFN_vkVoidFunction>(cmdBeginQuery)},
+        {"vkCmdEndQuery", reinterpret_cast<PFN_vkVoidFunction>(cmdEndQuery)},
+        {"vkCmdResetQueryPool", reinterpret_cast<PFN_vkVoidFunction>(cmdResetQueryPool)},
+        {"vkCmdCopyQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(cmdCopyQueryPoolResults)},
+        {"vkCmdWriteTimestamp", reinterpret_cast<PFN_vkVoidFunction>(cmdWriteTimestamp)},
+        {"vkCreateQueryPool", reinterpret_cast<PFN_vkVoidFunction>(createQueryPool)},
+        {"vkDestroyQueryPool", reinterpret_cast<PFN_vkVoidFunction>(destroyQueryPool)},
+        {"vkGetQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(getQueryPoolResults)},
         {"vkDestroyFence", reinterpret_cast<PFN_vkVoidFunction>(destroyFence)},
         {"vkDestroyImageView", reinterpret_cast<PFN_vkVoidFunction>(destroyImageView)},
         {"vkDestroyImage", reinterpret_cast<PFN_vkVoidFunction>(destroyImage)},
@@ -243,10 +367,23 @@ PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice, const char* name) {
         {"vkBindBufferMemory", reinterpret_cast<PFN_vkVoidFunction>(bindBufferMemory)},
         {"vkDestroyBuffer", reinterpret_cast<PFN_vkVoidFunction>(destroyBuffer)},
         {"vkMapMemory", reinterpret_cast<PFN_vkVoidFunction>(mapMemory)},
+        {"vkInvalidateMappedMemoryRanges", reinterpret_cast<PFN_vkVoidFunction>(invalidateMappedMemoryRanges)},
+        {"vkFlushMappedMemoryRanges", reinterpret_cast<PFN_vkVoidFunction>(flushMappedMemoryRanges)},
         {"vkUnmapMemory", reinterpret_cast<PFN_vkVoidFunction>(unmapMemory)},
         {"vkCreateDescriptorSetLayout", reinterpret_cast<PFN_vkVoidFunction>(createDescriptorSetLayout)},
         {"vkCreatePipelineLayout", reinterpret_cast<PFN_vkVoidFunction>(createPipelineLayout)},
         {"vkCreateShaderModule", reinterpret_cast<PFN_vkVoidFunction>(createShaderModule)},
+        {"vkCreateComputePipelines", reinterpret_cast<PFN_vkVoidFunction>(createComputePipelines)},
+        {"vkDestroyPipeline", reinterpret_cast<PFN_vkVoidFunction>(destroyPipeline)},
+        {"vkCreateDescriptorPool", reinterpret_cast<PFN_vkVoidFunction>(createDescriptorPool)},
+        {"vkResetDescriptorPool", reinterpret_cast<PFN_vkVoidFunction>(resetDescriptorPool)},
+        {"vkDestroyDescriptorPool", reinterpret_cast<PFN_vkVoidFunction>(destroyDescriptorPool)},
+        {"vkAllocateDescriptorSets", reinterpret_cast<PFN_vkVoidFunction>(allocateDescriptorSets)},
+        {"vkUpdateDescriptorSets", reinterpret_cast<PFN_vkVoidFunction>(updateDescriptorSets)},
+        {"vkCmdBindPipeline", reinterpret_cast<PFN_vkVoidFunction>(cmdBindPipeline)},
+        {"vkCmdBindDescriptorSets", reinterpret_cast<PFN_vkVoidFunction>(cmdBindDescriptorSets)},
+        {"vkCmdPushConstants", reinterpret_cast<PFN_vkVoidFunction>(cmdPushConstants)},
+        {"vkCmdDispatch", reinterpret_cast<PFN_vkVoidFunction>(cmdDispatch)},
         {"vkDestroyDescriptorSetLayout", reinterpret_cast<PFN_vkVoidFunction>(destroyDescriptorSetLayout)},
         {"vkDestroyPipelineLayout", reinterpret_cast<PFN_vkVoidFunction>(destroyPipelineLayout)},
         {"vkDestroyShaderModule", reinterpret_cast<PFN_vkVoidFunction>(destroyShaderModule)}
@@ -365,7 +502,7 @@ void TestD16StencilFallback(const Context& context) {
     static int withoutTag = 0;
     Context without = context;
     without.physical = reinterpret_cast<VkPhysicalDevice>(&withoutTag);
-    without.formatProperties = formatPropertiesWithoutD16S8;
+    without.formatProperties = formatPropertiesWithoutD16S8Storage;
     constexpr std::uint64_t d16s8 = 0x70000000;
     constexpr std::uint64_t d16s8Stencil = 0x70800000;
     Require(HostDepthFormat(without, VK_FORMAT_D16_UNORM_S8_UINT) == VK_FORMAT_D24_UNORM_S8_UINT, "a device without D16_UNORM_S8_UINT must store it as D24_UNORM_S8_UINT");
@@ -374,26 +511,54 @@ void TestD16StencilFallback(const Context& context) {
     Require(lastImageFormat == VK_FORMAT_D24_UNORM_S8_UINT, "a D16_UNORM_S8_UINT surface was not created as D24_UNORM_S8_UINT on a device without it");
     Require(lookup(without, {d16s8, FormatR16Unorm, 256, 256}) != nullptr, "an R16 view of a D16 surface stored as D24 must still sample its depth plane");
     Require(lookup(without, {d16s8Stencil, FormatR8Uint, 256, 256}) != nullptr, "an 8-bit view of the stencil plane of a D16 surface stored as D24 must sample it");
+    DepthSurfaceView(without, {d16s8 + 0x20000, d16s8Stencil + 0x10000, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    imageReads.clear();
+    imageWrites.clear();
+    Require(lookup(without, {d16s8Stencil, FormatR8Uint, 256, 256, TileDepth64KB, Type2DArray, 1}) != nullptr && lastImageFormat == VK_FORMAT_R8_UINT, "two slices of the stencil plane of a D16 surface stored as D24 must assemble through an R8_UINT plane copy");
+    Require(imageReads.size() == 2 && imageReads[0].second == VK_IMAGE_ASPECT_STENCIL_BIT && imageReads[1].second == VK_IMAGE_ASPECT_STENCIL_BIT, "the layered stencil plane copy must read the stencil aspect of each resident slice");
+    Require(imageWrites.size() == 2 && imageWrites[0].second == VK_IMAGE_ASPECT_COLOR_BIT && imageWrites[1].second == VK_IMAGE_ASPECT_COLOR_BIT, "the layered stencil plane copy must write the color aspect of its R8_UINT array");
+    DepthSurfaceView(without, {d16s8 + 0x40000, d16s8Stencil + 0x10000, {128, 128}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    imageReads.clear();
+    bool displacedFallback = false;
+    try {
+        static_cast<void>(lookup(without, {d16s8Stencil, FormatR8Uint, 256, 256, TileDepth64KB, Type2DArray, 1}));
+    } catch (const std::runtime_error&) {
+        displacedFallback = true;
+    }
+    Require(displacedFallback && imageReads.empty(), "a stencil slice displaced by a newer owner of another extent must not reuse the older surface");
     Require(HostDepthBiasConstant(without, VK_FORMAT_D16_UNORM_S8_UINT, 2.0f) == 512.0f, "a 16-bit depth bias must be scaled by 256 for D24 storage");
     Require(HostDepthBiasConstant(without, VK_FORMAT_D32_SFLOAT_S8_UINT, 2.0f) == 2.0f, "a D32 depth bias must not be scaled");
-    const auto refused = [&](const View& view) {
-        try {
-            lookup(without, view);
-        } catch (const std::runtime_error& error) {
-            return std::string_view(error.what()).find("a depth plane that the device stores in another depth format is not implemented") != std::string_view::npos;
-        }
-        return false;
-    };
-    Require(refused({d16s8, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 1}), "two slices of a D16 surface stored as D24 must be refused, as the plane copy would read the wider image as 16-bit texels");
-    Require(refused({d16s8, FormatR16Uint, 256, 256, TileStandard64KB}), "an R16_UINT view of a D16 surface stored as D24 must be refused");
-    std::string storageError;
-    try {
-        const auto words = tsharp({d16s8, FormatR16Unorm, 256, 256});
-        DepthSurfaceStorage(without, words, DecodeTextureResource(words), 0);
-    } catch (const std::runtime_error& error) {
-        storageError = error.what();
-    }
-    Require(storageError.find("depth plane") != std::string::npos && storageError.find("stored as") != std::string::npos, "storage access to the depth plane of a D16 surface stored as D24 must throw");
+    TextureDetiler detiler(without);
+    without.detiler = &detiler;
+    dispatches = 0;
+    Require(lookup(without, {d16s8, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 1}) != nullptr, "two slices of a D16 surface stored as D24 must be converted");
+    Require(dispatches == 2u, "two slices of a D16 surface stored as D24 must each dispatch a depth conversion");
+    dispatches = 0;
+    Require(lookup(without, {d16s8, FormatR16Uint, 256, 256, TileStandard64KB}) != nullptr, "an R16_UINT view of a D16 surface stored as D24 must be converted");
+    Require(dispatches == 1u, "an R16_UINT view of a D16 surface stored as D24 must dispatch a depth conversion");
+    ClearDepthSurfaces(without.device);
+
+    without.imageFormatProperties = sampledDepthProperties;
+    DepthSurfaceView(without, {d16s8, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    const auto singleSliceImage = lastImage;
+    DepthSurfaceView(without, {d16s8 + 0x20000, d16s8Stencil + 0x20000, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    const auto displacedSingleImage = lastImage;
+    DepthSurfaceView(without, {d16s8 + 0x20000, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0, 0, false, 2});
+    const auto multisampledSliceImage = lastImage;
+    imageReads.clear();
+    Require(lookup(without, {d16s8, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 1}) != nullptr, "a layered depth lookup over a multisampled second slice must fall back instead of copying the multisampled image");
+    Require(imageReads.size() == 1u && imageReads[0].first == singleSliceImage && imageReads[0].first != multisampledSliceImage && imageReads[0].first != displacedSingleImage, "depthSlice must reject multisampled and displaced owners for image-to-buffer copies");
+    ClearDepthSurfaces(without.device);
+
+    DepthSurfaceView(without, {d16s8, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    const auto stencilDisplacedBase = lastImage;
+    DepthSurfaceView(without, {d16s8 + 0x20000, d16s8Stencil + 0x20000, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    const auto stencilDisplacedDepth = lastImage;
+    DepthSurfaceView(without, {d16s8 + 0x60000, d16s8 + 0x20000, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    const auto newerStencilOwner = lastImage;
+    imageReads.clear();
+    Require(lookup(without, {d16s8, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 1}) != nullptr, "a layered depth lookup over a slice displaced by a newer stencil owner must fall back to guest memory");
+    Require(imageReads.size() == 1u && imageReads[0].first == stencilDisplacedBase && imageReads[0].first != stencilDisplacedDepth && imageReads[0].first != newerStencilOwner, "depthSlice must not copy a depth surface displaced by a newer stencil owner");
     ClearDepthSurfaces(without.device);
 
     static int onlyTag = 0;
@@ -409,6 +574,27 @@ void TestD16StencilFallback(const Context& context) {
         threw = true;
     }
     Require(threw, "a constant 16-bit depth bias on D32_SFLOAT_S8_UINT storage must throw");
+    TextureDetiler onlyDetiler(only);
+    only.detiler = &onlyDetiler;
+    DepthSurfaceView(only, {d16s8, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    DepthSurfaceView(only, {d16s8 + 0x80000, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    failDepthConvertValidation = true;
+    for (std::uint32_t attempt = 0; attempt < 2u; ++attempt) {
+        dispatches = 0;
+        bool validationFailed = false;
+        try {
+            static_cast<void>(lookup(only, {d16s8, FormatR16Uint, 256, 256, TileStandard64KB}));
+        } catch (const std::runtime_error& error) {
+            validationFailed = std::string_view(error.what()).find("nonfinite D32 depth value") != std::string_view::npos;
+        }
+        Require(validationFailed && dispatches == 1u, "a failed DepthPlaneCopy conversion must roll back its cached layer so the next lookup retries validation");
+    }
+    failDepthConvertValidation = false;
+    dispatches = 0;
+    Require(lookup(only, {d16s8, FormatR16Uint, 256, 256, TileStandard64KB}) != nullptr && dispatches == 1u, "a retry after a rolled-back DepthPlaneCopy conversion must succeed once validation passes");
+    dispatches = 0;
+    Require(lookup(only, {d16s8, FormatR16Uint, 256, 256, TileStandard64KB}) != nullptr && dispatches == 0u, "a subsequent lookup after a valid DepthPlaneCopy conversion must reuse the cached layer");
+    ClearDepthSurfaces(only.device);
 }
 
 void TestMultisampleDepthOwnership(Context context) {
@@ -422,6 +608,15 @@ void TestMultisampleDepthOwnership(Context context) {
     DepthTarget target{0x71000000, 0, {129, 67}, VK_FORMAT_D32_SFLOAT, 0.0f, 0, 0, false, 4};
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "lack of sampled MSAA support must retain attachment rendering");
     Require((lastImageUsage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0, "unsupported sampled usage must not be requested for a native depth attachment");
+    ClearDepthSurfaces(context.device);
+    context.imageFormatProperties = twoSampleAttachmentProperties;
+    std::string unheld;
+    try {
+        DepthSurfaceView(context, target);
+    } catch (const std::runtime_error& error) {
+        unheld = error.what();
+    }
+    Require(unheld.find("cannot hold 4 samples on this device") != std::string::npos, "a four-sample depth target in a format the device holds only at one or two samples must be refused, not created");
     ClearDepthSurfaces(context.device);
     context.imageFormatProperties = sampledDepthProperties;
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a supported sampled MSAA format must retain attachment rendering without import eligibility");
@@ -461,6 +656,21 @@ void TestMultisampleStencilAliases(Context context) {
     }
 }
 
+}
+
+void TestRetiredMultisampleHtileReplacement(Context context) {
+    context.imageFormatProperties = sampledDepthProperties;
+    ClearDepthSurfaces(context.device);
+    std::vector<std::uint32_t> htileWords(static_cast<std::size_t>(HtileMetadataBytes({256, 256})) / 4u, 0xffffffffu);
+    DepthTarget target{0x74000000, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false, 4};
+    target.htileAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(htileWords.data()));
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a multisampled depth target with HTILE must retain attachment rendering");
+    const auto image = lastImage;
+    RetireDepthSurfaces(context.device, target.address, MultisampledDepthBytes_nid_no_patch(target.extent, 4u, target.samples));
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(target.htileAddress), htileWords.size() * sizeof(std::uint32_t));
+    DepthSurfaceView(context, target);
+    Require(lastImage != image, "binding a retired multisampled depth surface again after only its HTILE memory was replaced must create a new surface");
+    ClearDepthSurfaces(context.device);
 }
 
 void TestRetiredSurfaceRelease(const Context& context) {
@@ -597,6 +807,96 @@ void TestUntrackedHtileStencilScan(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestReplacedInteriorHtilePage(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    Require(bytes >= 3u * 4096u, "the HTILE must span more than two pages");
+    Require(!AgcDriver::GuestMemory::Watched(htile, bytes), "the HTILE must lie outside the write watch");
+    DepthTarget target{0xc4000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    target.htileAddress = htile;
+    untrackedHtileBegin = htile;
+    untrackedHtileEnd = htile + bytes;
+    const auto view = [&] {
+        untrackedHtileReads = 0;
+        DepthSurfaceView(context, target);
+        return untrackedHtileReads.load();
+    };
+    AgcDriver::GuestMemory::SetFlushHook(&CountUntrackedHtileReads);
+    try {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(view() >= 2, "the first check of an HTILE outside the write watch must read it");
+        Require(view() == 1, "an HTILE outside the write watch that held no clear must not be read again before its stamp moves");
+        std::fill(words.begin(), words.end(), 0u);
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htile + 4096u), 4096u);
+        clearedImages.clear();
+        Require(view() >= 2, "an HTILE whose interior page was replaced must be read again in the same collect epoch");
+        Require(std::ranges::find(clearedImages, lastImage) != clearedImages.end(), "a clear in an HTILE whose interior page was replaced must be found");
+    } catch (...) {
+        AgcDriver::GuestMemory::SetFlushHook(nullptr);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    ClearDepthSurfaces(context.device);
+}
+
+void TestReplacedStencilPlane(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr std::uint64_t depth = 0xa0000000;
+    constexpr std::uint64_t stencil = 0xa1000000;
+    DepthSurfaceView(context, {depth, stencil, {320, 180}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0});
+    Require(ResidentDepthOwnersOver(depth, 4096u, false) == 1, "a single-sample depth/stencil surface is not resident over its depth plane");
+    Require(lookup(context, {stencil, FormatR8Uint, 320, 180}) != nullptr, "an 8-bit view of a resident stencil plane must sample the stencil plane");
+    const auto retired = RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(stencil + 4096u), 4096u);
+    Require(retired.surfaces == 1, "replacing a page of the stencil plane alone did not retire the single-sample depth/stencil surface");
+    Require(ResidentDepthOwnersOver(depth, 4096u, false) == 0, "a depth/stencil surface whose stencil plane alone was replaced stayed resident over its depth plane");
+    Require(lookup(context, {stencil, FormatR8Uint, 320, 180}) == nullptr, "a view of a replaced stencil plane was served by the retired surface");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestDepthFootprintEnds(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr std::uint64_t depth = 0xa4000000;
+    constexpr std::uint64_t stencil = 0xa5000000;
+    constexpr std::uint64_t htile = 0xa6000000;
+    DepthTarget target{depth, stencil, {1024, 512}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    target.htileAddress = htile;
+    DepthSurfaceView(context, target);
+    for (const auto& [begin, bytes] : {std::pair<std::uint64_t, std::uint64_t>{depth, 1024u * 512u * 4u}, {stencil, 1024u * 512u}, {htile, 32768u}}) {
+        Require(ResidentDepthOwnersOver(begin + bytes - 1u, 1u, false) == 1, "a depth surface is not resident over the last byte of one of its planes");
+        Require(ResidentDepthOwnersOver(begin + bytes, 1u, false) == 0, "a depth surface is resident past the end of one of its planes");
+    }
+    ClearDepthSurfaces(context.device);
+}
+
+void TestReplacedDeferredHtileClear(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    DepthTarget first{0x32000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    first.htileAddress = 0x33000000;
+    auto second = first;
+    second.htileAddress = 0x33100000;
+    const auto clearedAtRebind = [&](bool recorded, bool replaced) {
+        const auto created = createdImages.size();
+        DepthSurfaceView(context, first);
+        Require(createdImages.size() > created, "a depth surface was not created");
+        const auto owner = createdImages[created];
+        if (recorded) NoteHtileDepthClear(second.htileAddress, bytes);
+        if (replaced) RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(second.htileAddress + bytes - 4096u), 4096u);
+        clearedImages.clear();
+        DepthSurfaceView(context, second);
+        const bool cleared = std::ranges::find(clearedImages, owner) != clearedImages.end();
+        ClearDepthSurfaces(context.device);
+        return cleared;
+    };
+    Require(!clearedAtRebind(false, false), "a depth surface bound again with another HTILE was cleared without a recorded clear");
+    Require(clearedAtRebind(true, false), "an HTILE clear recorded while no depth surface used that HTILE did not clear the surface bound with it");
+    Require(!clearedAtRebind(true, true), "an HTILE clear recorded while no depth surface used that HTILE cleared the surface bound with it after a page of the HTILE was replaced");
+}
+
 void TestUntrackedHtileDriverStore(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -633,7 +933,13 @@ void TestUntrackedHtileDriverStore(const Context& context) {
 }
 
 void TestRepeatedDepthViewAllocations(const Context& context) {
-#ifdef __GLIBC__
+#if defined(__GLIBC__) || defined(APS5_AGC_ALLOCATION_COUNT)
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    BeginAllocationCount_nid_no_patch();
+    AllocateForCount_nid_no_patch(2048);
+    const auto controlAllocations = EndAllocationCount_nid_no_patch();
+    Require(controlAllocations == 1, "the AGC allocation counter must observe a known allocation inside the driver");
+#endif
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{256, 256};
     DepthTarget target{0xa4000000, 0xa5000000, extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
@@ -643,11 +949,19 @@ void TestRepeatedDepthViewAllocations(const Context& context) {
     Require(view != VK_NULL_HANDLE, "a mirrorable depth and stencil surface must render");
     draw();
     const auto images = createdImages.size();
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    BeginAllocationCount_nid_no_patch();
+#else
     countedAllocations = 0;
     countingAllocations = true;
+#endif
     VkImageView repeated = VK_NULL_HANDLE;
     for (int index = 0; index < 16; ++index) repeated = draw();
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const auto countedAllocations = EndAllocationCount_nid_no_patch();
+#else
     countingAllocations = false;
+#endif
     Require(repeated == view && createdImages.size() == images, "a repeated draw into a resident depth surface must reuse its image and view");
     Require(countedAllocations == 0, "a repeated draw into a resident depth surface allocated " + std::to_string(countedAllocations) + " times over 16 draws: its view resolution must not rebuild per-surface geometry");
     ClearDepthSurfaces(context.device);
@@ -712,7 +1026,7 @@ void TestReadOnlyStalePlaneFlush(const Context& context) {
     try {
         static_cast<void>(FlushDepthPlanes(address, planeBytes));
     } catch (const std::runtime_error& error) {
-        rejected = std::string_view(error.what()).find("storage texture has no committed guest pages") != std::string_view::npos;
+        rejected = std::string_view(error.what()).find("storage texture has no writable guest pages") != std::string_view::npos;
     }
     Require(rejected, "a mapped read-only depth plane must retain the unsupported-store rejection");
     Require(DepthPlanesStale(), "a mapped read-only depth plane must retain its pending results");
@@ -883,26 +1197,412 @@ void TestRetireStaleSurfaceWithoutWrittenUnits(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestD16DepthConvertEdgeCases(const Context& context) {
+    shaderModulesCreated = 0;
+    shaderModulesDestroyed = 0;
+    failNextComputePipeline = false;
+    {
+        TextureDetiler detiler(context);
+        const auto initialModules = shaderModulesCreated;
+        Buffer source(context, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buffer destination(context, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        CommandBatch batch(context);
+        const auto registerValidation = [&](std::function<void()> validation) { batch.OnValidated(std::move(validation)); };
+        failNextComputePipeline = true;
+        bool pipelineFailed = false;
+        try {
+            detiler.DispatchDepthConvert(batch.Handle(), source.Handle(), 0, destination.Handle(), 0, 2, 1, 4, 8, VK_FORMAT_D24_UNORM_S8_UINT, true, registerValidation);
+        } catch (const std::runtime_error&) {
+            pipelineFailed = true;
+        }
+        Require(pipelineFailed && !failNextComputePipeline, "the injected depth-convert pipeline creation failure did not trigger");
+        Require(shaderModulesCreated == initialModules + 1u, "a failed depth-convert pipeline creation did not retain one shader module");
+        dispatches = 0;
+        detiler.DispatchDepthConvert(batch.Handle(), source.Handle(), 0, destination.Handle(), 0, 2, 1, 4, 8, VK_FORMAT_D24_UNORM_S8_UINT, true, registerValidation);
+        Require(shaderModulesCreated == initialModules + 1u && dispatches == 1u, "retrying depth-convert pipeline creation created a duplicate shader module instead of reusing the existing handle");
+
+        pipelinesBound = 0;
+        descriptorSetsBound = 0;
+        pushConstantsRecorded = 0;
+        dispatches = 0;
+        bool registrationFailed = false;
+        try {
+            detiler.DispatchDepthConvert(batch.Handle(), source.Handle(), 0, destination.Handle(), 0, 2, 1, 4, 8, VK_FORMAT_D24_UNORM_S8_UINT, true, [](std::function<void()>) {
+                throw std::runtime_error("simulated registration failure");
+            });
+        } catch (const std::runtime_error& error) {
+            registrationFailed = std::string_view(error.what()).find("simulated registration failure") != std::string_view::npos;
+        }
+        Require(registrationFailed, "a throwing registerValidation callback did not propagate out of DispatchDepthConvert");
+        Require(pipelinesBound == 0u && descriptorSetsBound == 0u && pushConstantsRecorded == 0u && dispatches == 0u, "a failing registerValidation callback still recorded compute commands");
+    }
+    Require(shaderModulesDestroyed == shaderModulesCreated, "TextureDetiler teardown leaked a shader module after pipeline creation retry");
+
+    static int mixedTag = 0;
+    Context only = context;
+    only.physical = reinterpret_cast<VkPhysicalDevice>(&mixedTag);
+    only.formatProperties = formatPropertiesOnlyD32S8;
+    TextureDetiler onlyDetiler(only);
+    only.detiler = &onlyDetiler;
+    const auto stride = DepthSliceBytes({256, 256}, 2u);
+    GuestBlock block(4u * static_cast<std::size_t>(stride));
+    const auto base = block.Address();
+    AgcDriver::GuestMemory::MarkWritten(base + stride, static_cast<std::size_t>(stride));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(only, {base, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    const auto layer0Image = lastImage;
+    DepthSurfaceView(only, {base + 2u * stride, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    const auto layer2Image = lastImage;
+    DepthSurfaceView(only, {base + 3u * stride, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    failDepthConvertValidation = false;
+    dispatches = 0;
+    imageReads.clear();
+    Require(lookup(only, {base, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 2}) != nullptr, "the initial 3-layer mixed DepthPlaneCopy lookup did not succeed");
+    Require(dispatches == 3u && imageReads.size() == 2u && imageReads[0].first == layer0Image && imageReads[1].first == layer2Image, "the initial 3-layer mixed DepthPlaneCopy lookup did not populate all three layers");
+    AgcDriver::GuestMemory::MarkWritten(base + stride, static_cast<std::size_t>(stride));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(only, {base + 2u * stride, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    DepthSurfaceView(only, {base + 3u * stride, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
+    failDepthConvertValidation = true;
+    for (std::uint32_t attempt = 0; attempt < 2u; ++attempt) {
+        dispatches = 0;
+        imageReads.clear();
+        bool validationFailed = false;
+        try {
+            static_cast<void>(lookup(only, {base, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 2}));
+        } catch (const std::runtime_error& error) {
+            validationFailed = std::string_view(error.what()).find("nonfinite D32 depth value") != std::string_view::npos;
+        }
+        Require(validationFailed && dispatches == 2u && imageReads.size() == 1u && imageReads[0].first == layer2Image, "a mixed-layer DepthPlaneCopy failure must keep unchanged layer 0 cached while rolling back and retrying both guest layer 1 and surface layer 2");
+    }
+    failDepthConvertValidation = false;
+    dispatches = 0;
+    imageReads.clear();
+    Require(lookup(only, {base, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 2}) != nullptr, "the mixed-layer retry after validation passes did not succeed");
+    Require(dispatches == 2u && imageReads.size() == 1u && imageReads[0].first == layer2Image, "the mixed-layer retry did not replay layers 1 and 2 while keeping layer 0 cached");
+    dispatches = 0;
+    imageReads.clear();
+    Require(lookup(only, {base, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 2}) != nullptr, "the cached mixed-layer lookup did not succeed");
+    Require(dispatches == 0u && imageReads.empty(), "a subsequent mixed-layer lookup did not reuse all three cached layers");
+    ClearDepthSurfaces(only.device);
+}
+
+
+void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
+    static int storageTag = 0;
+    Context owned = context;
+    owned.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
+    owned.formatProperties = formatPropertiesWithStorage;
+    TextureDetiler detiler(owned);
+    owned.detiler = &detiler;
+    const auto stride = DepthSliceBytes({256, 256}, 4u);
+    GuestBlock block(4u * static_cast<std::size_t>(stride));
+    const auto base = block.Address();
+    const auto touches = [](VkImage image) {
+        return std::ranges::any_of(imageReads, [&](const auto& read) { return read.first == image; }) || std::ranges::any_of(imageWrites, [&](const auto& write) { return write.first == image; }) || std::ranges::any_of(imageCopies, [&](const auto& copy) { return std::get<0>(copy) == image || std::get<1>(copy) == image; });
+    };
+    const auto forget = [] {
+        imageReads.clear();
+        imageWrites.clear();
+        imageCopies.clear();
+    };
+
+    const DepthTarget first{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    const auto firstView = DepthSurfaceView(owned, first);
+    const auto firstImage = lastImage;
+    DepthSurfaceView(owned, {base, base + 3u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0});
+    const auto secondImage = lastImage;
+    Require(DepthSurfaceView(owned, first) == firstView, "rebinding the first pairing must reuse its view");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(owned);
+        recorder.Activate();
+        const auto planeWords = tsharp({base, FormatR32Float, 256, 256, TileDepth64KB});
+        const auto covering = StorageTexture::Create(owned, detiler, DecodeTextureResource(planeWords), 0);
+        forget();
+        Require(DepthSurfaceStoreBack(owned, *covering), "the newest pairing did not take the independent storage image");
+        Require(touches(secondImage) && !touches(firstImage), "an image without whole-plane write proof overwrote another pairing");
+        forget();
+        Require(DepthSurfaceStoreBack(owned, *covering, true), "a proven store over a whole depth plane must be stored back");
+        Require(touches(firstImage), "a covering store-back must write the pairing that owns the depth plane, not only the newest pairing created");
+        Require(touches(secondImage), "a covering store-back must also write a live pairing that covers the depth plane without owning it");
+    }
+    ClearDepthSurfaces(owned.device);
+
+    std::vector<std::uint32_t> htileWords(static_cast<std::size_t>(HtileMetadataBytes({256, 256})) / 4u, 0xffffffffu);
+    DepthTarget retiredTarget{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    retiredTarget.htileAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(htileWords.data()));
+    const auto retiredView = DepthSurfaceView(owned, retiredTarget);
+    const auto retiredImage = lastImage;
+    RetireDepthSurfaces(owned.device, base, stride);
+    NoteHtileDepthClear(retiredTarget.htileAddress, htileWords.size() * sizeof(std::uint32_t));
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(owned);
+        recorder.Activate();
+        const auto planeWords = tsharp({base, FormatR32Float, 256, 256, TileDepth64KB});
+        const auto covering = StorageTexture::Create(owned, detiler, DecodeTextureResource(planeWords), 0);
+        forget();
+        Require(DepthSurfaceStoreBack(owned, *covering), "a storage image covering the plane of a retired depth surface that no live surface owns must be stored back");
+        Require(touches(retiredImage), "a covering store-back with no live plane owner must write the retired surface that will be bound again");
+    }
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    clearedImages.clear();
+    Require(DepthSurfaceView(owned, retiredTarget) == retiredView, "rebinding a retired depth surface must reuse its view");
+    Require(std::ranges::find(clearedImages, retiredImage) == clearedImages.end(), "a storage write over a retired depth plane must supersede a depth clear noted on it before");
+    ClearDepthSurfaces(owned.device);
+
+    const auto storeCovering = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(owned);
+        recorder.Activate();
+        const auto planeWords = tsharp({base, FormatR32Float, 256, 256, TileDepth64KB});
+        const auto covering = StorageTexture::Create(owned, detiler, DecodeTextureResource(planeWords), 0);
+        forget();
+        return DepthSurfaceStoreBack(owned, *covering, true);
+    };
+    const auto htileAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(htileWords.data()));
+    const auto htileBytes = htileWords.size() * sizeof(std::uint32_t);
+    DepthTarget pairingA{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    pairingA.htileAddress = htileAddress;
+    DepthTarget pairingB{base, base + 3u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    pairingB.htileAddress = htileAddress;
+    for (const bool newerFirst : {false, true}) {
+        const std::string which = newerFirst ? "newer" : "older";
+        const auto viewA = DepthSurfaceView(owned, pairingA);
+        const auto imageA = lastImage;
+        const auto viewB = DepthSurfaceView(owned, pairingB);
+        const auto imageB = lastImage;
+        Require(DepthSurfaceView(owned, pairingA) == viewA, "rebinding the first of two pairings over one depth plane and HTILE must reuse its view");
+        RetireDepthSurfaces(owned.device, base, stride);
+        NoteHtileDepthClear(htileAddress, htileBytes);
+        Require(storeCovering(), "a storage image covering a depth plane that two retired pairings share must be stored back");
+        Require(touches(imageB) && touches(imageA), "a proven whole-plane store-back must write both retired pairings");
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        Require(DepthSurfaceView(owned, newerFirst ? pairingB : pairingA) == (newerFirst ? viewB : viewA), "rebinding the " + which + " of two retired pairings first must reuse its surface");
+        Require(std::ranges::find(clearedImages, newerFirst ? imageB : imageA) == clearedImages.end(), "the proven whole-plane write must supersede the clear on the " + which + " pairing");
+        ClearDepthSurfaces(owned.device);
+    }
+
+    DepthTarget retiredBeside{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    retiredBeside.htileAddress = htileAddress;
+    const auto retiredBesideView = DepthSurfaceView(owned, retiredBeside);
+    const auto besideImage = lastImage;
+    DepthSurfaceView(owned, {base, base + 3u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0});
+    const auto liveImage = lastImage;
+    Require(liveImage != besideImage, "a pairing that takes the depth plane of a stencil-less surface must create its own surface");
+    NoteHtileDepthClear(htileAddress, htileBytes);
+    Require(storeCovering(), "a storage image covering a depth plane with a live owner must be stored back");
+    Require(touches(liveImage) && touches(besideImage), "a proven whole-plane store-back must write the live owner and the retired covering surface");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    clearedImages.clear();
+    Require(DepthSurfaceView(owned, retiredBeside) == retiredBesideView, "rebinding a retired surface beside a covering plane owner must reuse it");
+    Require(std::ranges::find(clearedImages, besideImage) == clearedImages.end(), "the proven whole-plane write must supersede the clear on the retired surface");
+    ClearDepthSurfaces(owned.device);
+
+    const auto rebindKeepsWrite = [&](const DepthTarget& target, VkImageView view, VkImage image, const std::string& what) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        Require(DepthSurfaceView(owned, target) == view, "rebinding " + what + " must reuse its surface");
+        Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "a storage write over a depth plane must supersede a depth clear noted before it on " + what);
+        ClearDepthSurfaces(owned.device);
+    };
+
+    DepthTarget keeper{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    keeper.htileAddress = htileAddress;
+    const auto keeperView = DepthSurfaceView(owned, keeper);
+    const auto keeperImage = lastImage;
+    DepthSurfaceView(owned, {base, 0, {256, 256}, VK_FORMAT_D16_UNORM, 1.0f, 0});
+    const auto keeperAlias = lastImage;
+    Require(keeperAlias != keeperImage, "a D16 surface over the depth plane of a D32S8 pairing must create its own surface");
+    NoteHtileDepthClear(htileAddress, htileBytes);
+    Require(storeCovering(), "a storage image covering the depth plane of a pairing displaced by a D16 surface but keeping its stencil plane must be stored back");
+    Require(touches(keeperImage) && !touches(keeperAlias), "a covering store-back must write a live pairing displaced from the depth plane by a D16 surface");
+    rebindKeepsWrite(keeper, keeperView, keeperImage, "a live D32S8 pairing displaced from its depth plane by a D16 surface");
+
+    DepthTarget shadowed{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    shadowed.htileAddress = htileAddress;
+    const auto shadowedView = DepthSurfaceView(owned, shadowed);
+    const auto shadowedImage = lastImage;
+    DepthSurfaceView(owned, {base + stride, base, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0});
+    const auto stencilOwnerImage = lastImage;
+    Require(stencilOwnerImage != shadowedImage, "a pairing whose stencil plane is a D32 surface's depth plane must create its own surface");
+    NoteHtileDepthClear(htileAddress, htileBytes);
+    Require(storeCovering(), "a storage image covering a depth plane whose newer stencil owner does not cover it must be stored back");
+    Require(touches(shadowedImage) && !touches(stencilOwnerImage), "a covering store-back must write the live depth owner of a plane that a newer pairing binds as stencil, and not that pairing");
+    rebindKeepsWrite(shadowed, shadowedView, shadowedImage, "a live D32 depth owner whose plane a newer pairing binds as stencil");
+
+    const auto storeThroughOwner = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(owned);
+        recorder.Activate();
+        const auto planeWords = tsharp({base, FormatR32Float, 256, 256, TileDepth64KB});
+        const auto storage = DepthSurfaceStorage(owned, planeWords, DecodeTextureResource(planeWords), 0);
+        Require(storage != nullptr, "a storage view of a depth plane with a live owner must take the owner's plane storage");
+        forget();
+        return DepthSurfaceStoreBack(owned, *storage);
+    };
+    for (const bool throughOwner : {false, true}) {
+        const std::string path = throughOwner ? " through the owner's plane storage" : "";
+        const DepthTarget olderCover{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+        const auto olderCoverView = DepthSurfaceView(owned, olderCover);
+        const auto olderCoverImage = lastImage;
+        DepthTarget newerRetired{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        newerRetired.htileAddress = htileAddress;
+        const auto newerRetiredView = DepthSurfaceView(owned, newerRetired);
+        const auto newerRetiredImage = lastImage;
+        Require(DepthSurfaceView(owned, olderCover) == olderCoverView, "the older covering surface did not reuse its view");
+        Require(DepthSurfaceAt(base), "rebinding the older D32S8 pairing must give the depth plane a live owner");
+        NoteHtileDepthClear(htileAddress, htileBytes);
+        Require(throughOwner ? storeThroughOwner() : storeCovering(), "a storage write covering a depth plane with a rebound covering owner must be stored back" + path);
+        Require(touches(olderCoverImage), "a covering store-back" + path + " must write the rebound owner");
+        Require(touches(newerRetiredImage) != throughOwner, throughOwner ? "a store-back through the owner's plane storage must not write a retired D32 surface with a pending clear" : "an independent covering store-back must write the newest retired D32 surface that covers the plane");
+        if (!throughOwner) {
+            rebindKeepsWrite(newerRetired, newerRetiredView, newerRetiredImage, "a retired D32 surface created after the D32S8 pairing that took its plane back, written");
+            continue;
+        }
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        Require(DepthSurfaceView(owned, newerRetired) == newerRetiredView, "rebinding a retired D32 surface beside an owner written through its plane storage must reuse it");
+        Require(std::ranges::find(clearedImages, newerRetiredImage) != clearedImages.end(), "a store-back through the owner's plane storage, which may store nothing, must keep a depth clear noted on a retired D32 surface");
+        ClearDepthSurfaces(owned.device);
+    }
+
+    DepthTarget unclearedCover{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    unclearedCover.htileAddress = htileAddress;
+    const auto unclearedView = DepthSurfaceView(owned, unclearedCover);
+    const auto unclearedImage = lastImage;
+    const DepthTarget storageOwner{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    DepthSurfaceView(owned, storageOwner);
+    Require(lastImage != unclearedImage, "a D32S8 pairing over the plane of a D32 surface must create its own surface");
+    Require(storeThroughOwner(), "a storage write through the owner's plane storage must be stored back");
+    Require(touches(unclearedImage), "a store-back through the owner's plane storage must still write a retired D32 surface with no pending clear");
+    rebindKeepsWrite(unclearedCover, unclearedView, unclearedImage, "a retired D32 surface with no pending clear, written through the owner's plane storage");
+
+    const DepthTarget planeOwner{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    DepthSurfaceView(owned, planeOwner);
+    DepthTarget sameFormat{base, base + 3u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    sameFormat.htileAddress = htileAddress;
+    const auto sameFormatView = DepthSurfaceView(owned, sameFormat);
+    const auto sameFormatImage = lastImage;
+    DepthSurfaceView(owned, planeOwner);
+    NoteHtileDepthClear(htileAddress, htileBytes);
+    Require(storeCovering(), "a storage image covering a depth plane that two D32S8 pairings share must be stored back");
+    Require(touches(sameFormatImage), "a covering store-back must write a D32S8 pairing of the owner's format that covers the plane without owning it");
+    DepthSurfaceView(owned, {base, 0, {256, 256}, VK_FORMAT_D16_UNORM, 1.0f, 0});
+    rebindKeepsWrite(sameFormat, sameFormatView, sameFormatImage, "a D32S8 pairing of the plane owner's format, after a D16 surface took the plane from that owner");
+
+    DepthTarget metadataReplaced{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    metadataReplaced.htileAddress = htileAddress;
+    const auto metadataReplacedView = DepthSurfaceView(owned, metadataReplaced);
+    RetireDepthSurfaces(owned.device, base, stride);
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+    Require(DepthSurfaceView(owned, metadataReplaced) == metadataReplacedView, "binding a retired depth surface again after only its HTILE memory was replaced must reuse it");
+    ClearDepthSurfaces(owned.device);
+
+    for (const bool newClear : {false, true}) {
+        const std::string what = newClear ? "with clear metadata" : "with metadata that is not a clear";
+        std::ranges::fill(htileWords, 0xffffffffu);
+        const auto queuedView = DepthSurfaceView(owned, metadataReplaced);
+        const auto queuedImage = lastImage;
+        RetireDepthSurfaces(owned.device, base, stride);
+        NoteHtileDepthClear(htileAddress, htileBytes);
+        if (newClear) std::ranges::fill(htileWords, 0xfffffff0u);
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        Require(DepthSurfaceView(owned, metadataReplaced) == queuedView, "binding a retired depth surface again after only its HTILE memory was replaced " + what + " must reuse it");
+        Require((std::ranges::find(clearedImages, queuedImage) != clearedImages.end()) == newClear, newClear ? "a retired depth surface whose HTILE memory was replaced with clear metadata must fast-clear when bound again" : "a depth clear queued on a retired surface must not survive the replacement of its HTILE memory with metadata that is not a clear");
+        ClearDepthSurfaces(owned.device);
+    }
+    std::ranges::fill(htileWords, 0xffffffffu);
+    const auto laterClearView = DepthSurfaceView(owned, metadataReplaced);
+    const auto laterClearImage = lastImage;
+    RetireDepthSurfaces(owned.device, base, stride);
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+    NoteHtileDepthClear(htileAddress, htileBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    clearedImages.clear();
+    Require(DepthSurfaceView(owned, metadataReplaced) == laterClearView && std::ranges::find(clearedImages, laterClearImage) != clearedImages.end(), "a depth clear noted on a retired surface after only its HTILE memory was replaced must fast-clear it when bound again");
+    ClearDepthSurfaces(owned.device);
+
+    const auto displacedByNonCovering = [&](const DepthTarget& alias, const std::string& what) {
+        DepthTarget displaced{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        displaced.htileAddress = htileAddress;
+        const auto displacedView = DepthSurfaceView(owned, displaced);
+        const auto displacedImage = lastImage;
+        DepthSurfaceView(owned, alias);
+        const auto aliasImage = lastImage;
+        Require(aliasImage != displacedImage, what + " must create its own surface");
+        NoteHtileDepthClear(htileAddress, htileBytes);
+        Require(storeCovering(), "a storage image covering a depth plane whose live owner is " + what + " must be stored back");
+        Require(touches(displacedImage) && !touches(aliasImage), "a covering store-back whose live plane owner is " + what + " must write the retired surface that covers the plane");
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        Require(DepthSurfaceView(owned, displaced) == displacedView, "rebinding a depth surface displaced by " + what + " must reuse it");
+        Require(std::ranges::find(clearedImages, displacedImage) == clearedImages.end(), "a storage write over a depth plane whose live owner is " + what + " must supersede a depth clear noted before it on the retired surface");
+        ClearDepthSurfaces(owned.device);
+    };
+    displacedByNonCovering({base, 0, {256, 256}, VK_FORMAT_D16_UNORM, 1.0f, 0}, "a D16 surface");
+    displacedByNonCovering({base, 0, {128, 128}, VK_FORMAT_D32_SFLOAT, 1.0f, 0}, "a 128x128 D32 surface");
+
+    for (const bool retiredFirst : {false, true}) {
+        const std::string what = retiredFirst ? "a depth surface retired before its memory was replaced" : "a depth surface whose memory was replaced";
+        const DepthTarget replacedTarget{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        DepthSurfaceView(owned, replacedTarget);
+        const auto replacedImage = lastImage;
+        if (retiredFirst) RetireDepthSurfaces(owned.device, base, stride);
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(stride));
+        Require(!storeCovering(), "a covering store-back must not take " + what);
+        Require(!touches(replacedImage), "a covering store-back must not write " + what);
+        DepthSurfaceView(owned, replacedTarget);
+        Require(lastImage != replacedImage, "binding the target of " + what + " again must create a new surface");
+        ClearDepthSurfaces(owned.device);
+    }
+}
+
 void RunDepthSurfaceReuseTests() {
+    std::vector<int> order(1024);
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(order.size() - i) / 2;
+    std::stable_sort(order.begin(), order.end());
+    Require(std::is_sorted(order.begin(), order.end()), "a stable sort through the temporary buffer left its input unsorted");
     static int deviceTag = 0;
     Context context{};
     context.device = reinterpret_cast<VkDevice>(&deviceTag);
     context.deviceProc = deviceProc;
     context.formatProperties = formatProperties;
     context.memory.memoryTypeCount = 1;
-    context.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    context.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     context.limits.maxFramebufferWidth = 16384;
     context.limits.maxFramebufferHeight = 16384;
     context.limits.maxFramebufferLayers = 1;
+    context.limits.maxImageArrayLayers = 2048;
+    context.limits.maxStorageBufferRange = 1u << 30u;
+    context.limits.minStorageBufferOffsetAlignment = 4;
+    context.limits.maxComputeWorkGroupCount[0] = 65535;
+    context.limits.maxComputeWorkGroupCount[1] = 65535;
+    context.limits.maxComputeWorkGroupCount[2] = 65535;
+    context.limits.maxComputeWorkGroupInvocations = 128;
+    context.limits.maxComputeWorkGroupSize[0] = 128;
+    context.limits.maxComputeWorkGroupSize[1] = 128;
+    context.limits.maxComputeWorkGroupSize[2] = 64;
     TestD16StencilFallback(context);
+    TestD16DepthConvertEdgeCases(context);
+    TestCoveringStorageOverRetiredSurfaces(context);
     TestCopiedHtileProvesNoClear(context);
     TestFilledHtileAfterCopyClears(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
+    TestRetiredMultisampleHtileReplacement(context);
     TestStencilUnormView(context);
     TestUntrackedHtileScan(context);
     TestUntrackedHtileStencilScan(context);
     TestUntrackedHtileDriverStore(context);
+    TestReplacedInteriorHtilePage(context);
+    TestReplacedStencilPlane(context);
+    TestDepthFootprintEnds(context);
+    TestReplacedDeferredHtileClear(context);
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
     TestRetireStaleSurfaceWithoutWrittenUnits(context);
@@ -1013,6 +1713,15 @@ void* operator new(std::size_t bytes) {
     throw std::bad_alloc();
 }
 
+void* operator new(std::size_t bytes, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(bytes);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 void operator delete(void* allocation) noexcept { std::free(allocation); }
 void operator delete(void* allocation, std::size_t) noexcept { std::free(allocation); }
+void operator delete(void* allocation, const std::nothrow_t&) noexcept { std::free(allocation); }
 #endif
