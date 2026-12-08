@@ -18,9 +18,6 @@
 #include <utility>
 #include <vector>
 
-extern "C" void* APS5_VABI _ZN8Gigacage6mallocENS_4KindEm(std::uint32_t, std::size_t size);
-extern "C" void APS5_VABI _ZN8Gigacage4freeENS_4KindEPv(std::uint32_t, void* ptr);
-
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
