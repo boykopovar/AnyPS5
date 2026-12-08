@@ -66,10 +66,10 @@ function renderSelection() {
   $("app-list").hidden = !multi;
 }
 
-const isMissingIconWarning = ({ key }) => key === "warnIconMissing";
+const isWindowsIconWarning = ({ key }) => key === "warnIconMissing" || key === "warnSceSysMissing";
 
 function warningsFor(target) {
-  return target === "windows" ? inspectionWarnings : inspectionWarnings.filter(warning => !isMissingIconWarning(warning));
+  return target === "windows" ? inspectionWarnings : inspectionWarnings.filter(warning => !isWindowsIconWarning(warning));
 }
 
 function renderWarnings(target = document.querySelector('input[name="target"]:checked').value) {
@@ -482,7 +482,7 @@ for (const id of ["save", "acknowledge"]) $(id).addEventListener("change", updat
 $("target").addEventListener("change", () => {
   if (inspectionComplete) {
     const target = document.querySelector('input[name="target"]:checked').value;
-    if (target === "windows" && inspectionWarnings.some(isMissingIconWarning)) $("acknowledge").checked = false;
+    if (target === "windows" && inspectionWarnings.some(isWindowsIconWarning)) $("acknowledge").checked = false;
     renderWarnings(target);
   }
   update();

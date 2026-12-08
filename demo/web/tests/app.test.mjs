@@ -73,7 +73,7 @@ async function setup(t, name, overrides = {}) {
   return { get, workers };
 }
 
-async function inspect(worker, count, warnings = [{ key: "warnSceSysMissing" }]) {
+async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]) {
   for (let index = 0; index < count; index++) {
     await worker.onmessage({ data: {
       type: "inspected", index,
@@ -1110,9 +1110,14 @@ test("the live log and failure details keep the last 150 lines across worker mes
   assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected));
 });
 
-for (const otherWarnings of [false, true]) {
-  test("missing icon warnings apply only to Windows" + (otherWarnings ? " alongside other warnings" : ""), async t => {
-    const { get, workers } = await setup(t, "windows-icon-warning-" + otherWarnings);
+for (const [key, otherWarnings] of [
+  ["warnIconMissing", false],
+  ["warnIconMissing", true],
+  ["warnSceSysMissing", false],
+  ["warnSceSysMissing", true]
+]) {
+  test(key + " applies only to Windows" + (otherWarnings ? " alongside other warnings" : ""), async t => {
+    const { get, workers } = await setup(t, "windows-icon-warning-" + key + "-" + otherWarnings);
     let target = "windows";
     document.querySelector = () => ({ value: target });
     const setTarget = value => {
@@ -1123,7 +1128,7 @@ for (const otherWarnings of [false, true]) {
       get("acknowledge").checked = true;
       get("acknowledge").listeners.get("change")();
     };
-    const warnings = [{ key: "warnIconMissing" }];
+    const warnings = [{ key }];
     if (otherWarnings) warnings.push({ key: "warnModulesMissing" });
     const shownWarnings = () => get("warning-list").children.map(item => item.textContent);
     const translated = items => items.map(({ key }) => translate("en", key));
