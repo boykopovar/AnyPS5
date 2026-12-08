@@ -573,6 +573,48 @@ void TestUnwindEdgeCases(const std::size_t originalSize, const Codegen::AddressM
     PatchLength(crossingFrame, crossingFde.Start);
     RequireFailure([&] { Codegen::FixupEhFrame(crossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "CFI row spanning the cut was accepted");
 
+    Bytes setLocCrossingFrame;
+    const auto setLocCrossingCie = AppendCie(setLocCrossingFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocCrossingFde = AppendFde(setLocCrossingFrame, setLocCrossingCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(setLocCrossingFrame, 0x01);
+    AppendPointer(setLocCrossingFrame, kFrameAddress + setLocCrossingFrame.size(), kEncodePcRelSdata4, 0x100A);
+    AppendByte(setLocCrossingFrame, 0x46);
+    PatchLength(setLocCrossingFrame, setLocCrossingFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(setLocCrossingFrame, kFrameAddress, code, map); }, "CFI location crosses", "CFI row spanning the cut after a set_loc was accepted");
+
+    Bytes setLocStableFrame;
+    const auto setLocStableCie = AppendCie(setLocStableFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocStableFde = AppendFde(setLocStableFrame, setLocStableCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(setLocStableFrame, 0x01);
+    const auto setLocStableField = setLocStableFrame.size();
+    AppendPointer(setLocStableFrame, kFrameAddress + setLocStableField, kEncodePcRelSdata4, 0x100A);
+    AppendByte(setLocStableFrame, 0x0E);
+    AppendByte(setLocStableFrame, 0x10);
+    PatchLength(setLocStableFrame, setLocStableFde.Start);
+    Codegen::FixupEhFrame(setLocStableFrame, kFrameAddress, code, map);
+    Require(Read<std::uint32_t>(setLocStableFrame, setLocStableFde.RangeField) == 0x0C, "FDE with a set_loc before the cut did not grow its pc_range");
+    Require(ReadEncodedAddress(setLocStableFrame, setLocStableField, kFrameAddress, kEncodePcRelSdata4) == 0x100A, "set_loc before the cut moved");
+
+    Bytes setLocShiftedFrame;
+    const auto setLocShiftedCie = AppendCie(setLocShiftedFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocShiftedFde = AppendFde(setLocShiftedFrame, setLocShiftedCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x07, std::nullopt);
+    AppendByte(setLocShiftedFrame, 0x01);
+    const auto setLocShiftedField = setLocShiftedFrame.size();
+    AppendPointer(setLocShiftedFrame, kFrameAddress + setLocShiftedField, kEncodePcRelSdata4, 0x1012);
+    AppendByte(setLocShiftedFrame, 0x42);
+    PatchLength(setLocShiftedFrame, setLocShiftedFde.Start);
+    Codegen::FixupEhFrame(setLocShiftedFrame, kFrameAddress, code, map);
+    Require(ReadEncodedAddress(setLocShiftedFrame, setLocShiftedFde.BeginField, kFrameAddress, kEncodePcRelSdata4) == 0x1014, "FDE with a set_loc after the cut did not move its pc_begin");
+    Require(ReadEncodedAddress(setLocShiftedFrame, setLocShiftedField, kFrameAddress, kEncodePcRelSdata4) == 0x1016, "set_loc into shifted code did not move");
+
+    Bytes setLocOutsideFrame;
+    const auto setLocOutsideCie = AppendCie(setLocOutsideFrame, kEncodePcRelSdata4, kEncodeOmit, kFrameAddress);
+    const auto setLocOutsideFde = AppendFde(setLocOutsideFrame, setLocOutsideCie, kEncodePcRelSdata4, kFrameAddress, 0x1008, 0x08, std::nullopt);
+    AppendByte(setLocOutsideFrame, 0x01);
+    AppendPointer(setLocOutsideFrame, kFrameAddress + setLocOutsideFrame.size(), kEncodePcRelSdata4, 0x1000);
+    PatchLength(setLocOutsideFrame, setLocOutsideFde.Start);
+    RequireFailure([&] { Codegen::FixupEhFrame(setLocOutsideFrame, kFrameAddress, code, map); }, "outside its FDE", "set_loc before its FDE was accepted");
+
     Bytes indirectLsdaFrame;
     const auto indirectLsdaCie = AppendCie(indirectLsdaFrame, kEncodePcRelSdata4, kEncodePcRelIndirectSdata4, kFrameAddress);
     (void)AppendFde(indirectLsdaFrame, indirectLsdaCie, kEncodePcRelSdata4, kFrameAddress, 0x1010, 0x04, LsdaPointer{kEncodePcRelIndirectSdata4, 0x9000});

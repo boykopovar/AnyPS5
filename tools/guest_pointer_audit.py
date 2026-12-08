@@ -23,7 +23,7 @@ RAW_CALLS = {
     "strspn": (0, 1), "strcspn": (0, 1), "strtoll": (0, 1),
     "snprintf": (0, 2), "sprintf": (0, 1), "copy": (0, 1, 2), "copy_n": (0, 2), "fill": (0, 1), "fill_n": (0,),
 }
-PARAMETER = re.compile(r"([A-Za-z_][\w:<>,\s]*?(?:[*&]+\s*(?:const\b\s*)?)+)\s*(\w+)\s*$")
+PARAMETER = re.compile(r"([A-Za-z_][\w:<>,\s]*?(?:[*&]+\s*(?:(?:const|volatile|__restrict__|__restrict|restrict)\b\s*)*)+)\s*(\w+)\s*$")
 ARRAY_PARAMETER = re.compile(r"[A-Za-z_][\w:<>,\s*]*[\s*](\w+)\s*\[[^\]]*\]$")
 RAW_CALL = re.compile(rf"\b(?:std::|::)?({'|'.join(RAW_CALLS)})\s*\(")
 QUIET_CALL = re.compile(rf"\b({'|'.join((*SAFE, *UNEVALUATED))})\s*\(")
@@ -43,12 +43,12 @@ _OPERAND = rf"(?<![.>:])(?:\b(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\
 _ACCESS_PATTERNS = (
     ("member", re.compile(rf"{_OPERAND}\s*->")),
     ("index", re.compile(rf"{_OPERAND}\s*\[")),
-    ("dereference", re.compile(rf"(?:^|[=(),;{{}}!&|?:+\-]|\breturn)\s*\*\s*{_OPERAND}(?!\s*(?:->|\[))")),
+    ("dereference", re.compile(rf"(?:^|[=(),;{{}}!&|?:+\-<>\[*/%^~]|\breturn|\belse|\bdo)\s*\*\s*{_OPERAND}(?!\s*(?:->|\[))")),
 )
 _SIMPLE_ACCESS_PATTERNS = (
     ("member", "->", re.compile(r"(?<![.>:])\b(?P<direct>\w+)\b\s*->")),
     ("index", "[", re.compile(r"(?<![.>:])\b(?P<direct>\w+)\b\s*\[")),
-    ("dereference", "*", re.compile(r"(?:^|[=(),;{}!&|?:+\-]|\breturn)\s*\*\s*(?<![.>:])\b(?P<direct>\w+)\b(?!\s*(?:->|\[))")),
+    ("dereference", "*", re.compile(r"(?:^|[=(),;{}!&|?:+\-<>\[*/%^~]|\breturn|\belse|\bdo)\s*\*\s*(?<![.>:])\b(?P<direct>\w+)\b(?!\s*(?:->|\[))")),
 )
 _DEREF_PATTERN = _ACCESS_PATTERNS[2][1]
 _SIMPLE_DEREF_PATTERN = _SIMPLE_ACCESS_PATTERNS[2][2]

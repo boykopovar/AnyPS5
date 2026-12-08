@@ -77,7 +77,7 @@ async function inspect(worker, count) {
   for (let index = 0; index < count; index++) {
     await worker.onmessage({ data: {
       type: "inspected", index,
-      summary: { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024, warnings: ["Test warning"] }
+      summary: { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024, warnings: [{ key: "warnSceSysMissing" }] }
     } });
   }
   await worker.onmessage({ data: { type: "inspection-complete" } });
@@ -1108,4 +1108,28 @@ test("the live log and failure details keep the last 150 lines across worker mes
   await send({ type: "error", message: "conversion failed" });
   const report = get("error").children[1].children[1].textContent;
   assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected));
+});
+
+test("inspection warnings follow the selected language without losing their app label", async t => {
+  const { get, workers } = await setup(t, "locale-inspection-warnings");
+  get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  const summary = { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024,
+    warnings: [{ key: "warnSelfModuleSkipped", values: { names: "sce_module/example.prx" } }] };
+  await worker.onmessage({ data: { type: "inspected", index: 0, summary } });
+  await worker.onmessage({ data: { type: "inspected", index: 1, summary: { ...summary, warnings: [] } } });
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+  const expected = locale => translate(locale, "warningPrefixed", { name: "first.zip",
+    message: translate(locale, "warnSelfModuleSkipped", { names: "sce_module/example.prx" }) });
+  assert.equal(get("warning-list").children[0].textContent, expected("en"));
+  get("acknowledge").checked = true;
+  get("locale").onclick();
+  assert.equal(get("warning-list").children[0].textContent, expected("de"));
+  assert.equal(get("acknowledge").checked, true);
+  await get("convert").onclick();
+  await worker.onmessage({ data: { type: "complete", mode: "memory", outputName: "anyps5-apps", size: 5, release: "v1-test", apps: 2 } });
+  assert.equal(get("done").hidden, false);
+  get("locale").onclick();
+  assert.equal(get("warning-list").children[0].textContent, expected("ar"));
 });
