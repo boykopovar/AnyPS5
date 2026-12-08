@@ -85,10 +85,23 @@ std::uint64_t MostHeldAtOnce(CompileBudget& budget, const std::vector<std::uint6
 }
 
 void CheckBuildCountLimit() {
-    CompileBudget budget(MemoryWith(3, [] { return std::optional<std::uint64_t>{}; }));
+    CompileBudget budget(MemoryWith(3, [] { return std::optional<std::uint64_t>{100 * GiB}; }));
     const auto most = MostHeldAtOnce(budget, std::vector<std::uint64_t>(8, 1));
     Require(most <= 3 && budget.PeakBuilds() <= 3, "eight builds under a three-build limit ran " + std::to_string(budget.PeakBuilds()) + " at once");
-    Require(budget.PeakBuilds() >= 2, "eight builds under a three-build limit never overlapped while the free memory could not be read");
+    Require(budget.PeakBuilds() >= 2, "eight builds under a three-build limit never overlapped");
+}
+
+void CheckUnreadableHeadroomUsesByteLimit() {
+    auto memory = MemoryWith(8, [] { return std::optional<std::uint64_t>{}; });
+    memory.unreadableLimit = 8 * MiB;
+    CompileBudget budget(memory);
+    const auto most = MostHeldAtOnce(budget, std::vector<std::uint64_t>(6, 3 * MiB));
+    Require(most <= 8 * MiB && budget.PeakBuilds() <= 2, "with the free memory unreadable, six 3 MiB builds under an 8 MiB limit ran " + std::to_string(budget.PeakBuilds()) + " at once");
+    Require(budget.PeakBuilds() == 2, "with the free memory unreadable, two 3 MiB builds never ran together under an 8 MiB limit");
+    CompileBudget oversized(memory);
+    const auto alone = MostHeldAtOnce(oversized, {12 * MiB, 1, 1, 1});
+    Require(alone == 12 * MiB, "with the free memory unreadable, a 12 MiB build ran beside others under an 8 MiB limit");
+    Require(BackgroundCompileMemoryFor(32, 64 * GiB).unreadableLimit == 8 * MiB, "the host-sized budget does not fall back to 8 MiB when the free memory is unreadable");
 }
 
 void CheckLargeModuleDoesNotRunAlone() {
@@ -353,6 +366,7 @@ int main() {
         CheckCgroupHeadroom();
         CheckCgroupMount();
         CheckBuildCountLimit();
+        CheckUnreadableHeadroomUsesByteLimit();
         CheckLargeModuleDoesNotRunAlone();
         CheckNoHeadroomStillProgresses();
         CheckHeadroomBoundsBuilds();

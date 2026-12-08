@@ -25,6 +25,7 @@ public:
         std::uint64_t reserve = 0;
         std::uint64_t buildBytes = 0;
         std::uint64_t bytesPerSpirvByte = 0;
+        std::uint64_t unreadableLimit = 0;
         std::function<std::optional<std::uint64_t>()> headroom;
     };
 
@@ -122,7 +123,8 @@ private:
         if (running == 0) return true;
         if (running >= memory.builds) return false;
         const auto headroom = memory.headroom ? memory.headroom() : std::nullopt;
-        return !headroom.has_value() || *headroom >= memory.reserve + charged + self->cost;
+        if (!headroom.has_value()) return held + self->bytes <= memory.unreadableLimit;
+        return *headroom >= memory.reserve + charged + self->cost;
     }
 
     mutable std::mutex mutex;
@@ -152,6 +154,7 @@ inline CompileBudget::Memory BackgroundCompileMemoryFor(unsigned hardwareThreads
     memory.reserve = installed / 8u;
     memory.buildBytes = std::uint64_t{128} << 20u;
     memory.bytesPerSpirvByte = 576;
+    memory.unreadableLimit = DefaultBackgroundCompileKiB * 1024u;
     return memory;
 }
 
