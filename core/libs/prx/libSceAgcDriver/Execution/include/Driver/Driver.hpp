@@ -148,6 +148,7 @@ public:
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
     static void SetCaptureCheckHook(void (*hook)());
+    void HotReloadShaders();
     static void SetDispatchItemHook(void (*hook)(std::span<const Graphics::GuestMemorySnapshot>));
 
 private:
@@ -162,6 +163,7 @@ private:
     friend struct PendingView;
     friend struct PacketTimer;
     friend struct DriverTestAccess;
+    void checkShaderHotReload();
     void stop();
     Driver();
     void rethrowFailure() const;
@@ -190,6 +192,13 @@ private:
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
     std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
+    static void noteCensusCommands(Submission& submission);
+    static QueueCensusSegment censusSegment(const Submission& submission);
+    static void censusFailureReport() noexcept;
+    void startQueueCensus();
+    void runQueueCensus();
+    void stopQueueCensus();
+    void reportQueueCensus(const char* reason, bool failing);
     void reserveOutputs(Submission& submission);
     void executeRewindTail(const Submission& stalled);
     void enqueue(Submission submission);
@@ -601,6 +610,11 @@ private:
     std::atomic<std::uint32_t> flipHolders{0};
     std::shared_ptr<FlipWork> lastFlipWork;
     std::atomic<bool> queue0AwaitsTitle{false};
+    std::once_flag censusStarted;
+    std::thread censusThread;
+    std::mutex censusMutex;
+    std::condition_variable censusChanged;
+    bool censusStopping = false;
 
     std::atomic<std::uint64_t> evidenceReads{0};
     std::atomic<std::uint64_t> evidenceValidations{0};
