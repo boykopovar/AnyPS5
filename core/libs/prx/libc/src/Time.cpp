@@ -567,7 +567,9 @@ char** HostZoneNames() {
     _tzset();
     return _tzname;
 #else
+    const int savedErrno = errno;
     ::tzset();
+    errno = savedErrno;
     return ::tzname;
 #endif
 }
@@ -663,6 +665,12 @@ int64_t APS5_VABI time_nid_postfix(int64_t* timer) {
 int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
     std::int64_t micros{};
     ReadRealtimeMicroseconds(micros);
+    return micros;
+}
+
+std::int64_t APS5_VABI _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix() {
+    std::int64_t micros{};
+    if (!ReadRealtimeMicroseconds(micros)) throw std::runtime_error("steady_clock::now_v1_compat: host realtime read failed");
     return micros;
 }
 

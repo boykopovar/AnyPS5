@@ -10,7 +10,7 @@
 
 ## change [sceAvControlSetHdrMetadata, sceAvControlSetVideoOutSource, sceAvSettingAddCallbacks]
 
-- [sceAvControlSetVideoOutSource, sceAvSettingAddCallbacks](../../../core/libs/prx/libSceAvSetting/Export.cpp) - names and NIDs match the [PS5 3.20 inventory](https://github.com/DNNDHH/PS5-3.20_Libs/blob/b2a77c09cd71c01f34c790cfbe98c751a13262ad/libSceAvSetting.c); signatures and behavior are unverified. No-parameter declarations resolve imports and throw through `NotImplemented_nid_no_patch` when called.
+- [sceAvSettingAddCallbacks](../../../core/libs/prx/libSceAvSetting/Export.cpp) - name and NID match the [PS5 3.20 inventory](https://github.com/DNNDHH/PS5-3.20_Libs/blob/b2a77c09cd71c01f34c790cfbe98c751a13262ad/libSceAvSetting.c); signature and behavior are unverified. The no-parameter declaration resolves imports and throws through `NotImplemented_nid_no_patch` when called.
 
 ## change [sceAvSettingChangeProcessAttribute, sceAvSettingCheckCallback, sceAvSettingDebugAddCallbacks, sceAvSettingDebugClearDiagCommand]
 

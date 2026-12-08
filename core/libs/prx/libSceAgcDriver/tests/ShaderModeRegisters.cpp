@@ -352,19 +352,54 @@ void verifyUnmodelledDirectedRounding() {
     for (std::uint32_t directed = 1; directed < 4; ++directed) {
         const std::array<std::uint32_t, 3> f32{roundMode(directed), vAddF32, endProgram};
         expectRejected(f32, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
-        const std::array<std::uint32_t, 3> f16{roundMode(directed << 2u), vAddF16, endProgram};
-        expectRejected(f16, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
     }
 }
 
 void verifyDirectedF16Conversion() {
-    for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
-        const std::array<std::uint32_t, 3> runtime{roundMode(rounding << 2u), vCvtF16F32, endProgram};
-        const std::array<std::uint32_t, 2> declared{vCvtF16F32, endProgram};
-        const auto converted = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
-        require(converted == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f16 rounding does not match the declared rounding");
-        const auto flushed = opcodeSequence(translate(runtime, ShaderFloatMode{0x00}));
-        require(flushed == opcodeSequence(translate(declared, ShaderFloatMode{rounding << 2u})), "runtime f16 rounding with flushed denormals does not match the declared rounding");
+    for (const auto instruction : {vCvtF16F32, vAddF16}) {
+        for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
+            const std::array<std::uint32_t, 3> runtime{roundMode(rounding << 2u), instruction, endProgram};
+            const std::array<std::uint32_t, 2> declared{instruction, endProgram};
+            const auto converted = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
+            require(converted == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f16 rounding does not match the declared rounding");
+            require(converted != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f16 rounding did not change the translation");
+            const auto flushed = opcodeSequence(translate(runtime, ShaderFloatMode{0x00}));
+            require(flushed == opcodeSequence(translate(declared, ShaderFloatMode{rounding << 2u})), "runtime f16 rounding with flushed denormals does not match the declared rounding");
+        }
+    }
+}
+
+void expectF64Rounding(const IrProgram& program, std::uint32_t expected) {
+    std::uint32_t found = 0;
+    for (const auto& block : program.Blocks()) {
+        for (const auto* instruction : block->Instructions()) {
+            const auto opcode = instruction->Opcode();
+            if (opcode != IrOpcode::FPAddRound64 && opcode != IrOpcode::FPMulRound64 && opcode != IrOpcode::FPFmaRound64) continue;
+            const auto* rounding = instruction->Argument(instruction->ArgumentCount() - 1u);
+            require(rounding->HasImmediate() && rounding->ImmediateU32() == expected, "runtime f64 rounding did not reach the rounded operation as mode " + std::to_string(expected));
+            ++found;
+        }
+    }
+    require(found != 0u, "runtime f64 rounding did not emit a rounded operation");
+}
+
+void verifyDirectedF64Arithmetic() {
+    struct Form {
+        std::uint32_t first;
+        std::uint32_t second;
+        RdnaOpcode opcode;
+    };
+    for (const Form& form : {Form{0xd564000au, 0x00020d04u, RdnaOpcode::VAddF64}, Form{0xd565000au, 0x00020d04u, RdnaOpcode::VMulF64}, Form{0xd54c000au, 0x04220d04u, RdnaOpcode::VFmaF64}}) {
+        requireOpcode(form.first, form.opcode);
+        for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
+            const std::array<std::uint32_t, 4> runtime{roundMode(rounding << 2u), form.first, form.second, endProgram};
+            const std::array<std::uint32_t, 3> declared{form.first, form.second, endProgram};
+            const auto program = translate(runtime, ShaderFloatMode{0xc0});
+            expectF64Rounding(program, rounding);
+            const auto rounded = opcodeSequence(program);
+            require(rounded == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f64 rounding does not match the declared rounding");
+            require(rounded != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f64 rounding did not change the arithmetic");
+        }
     }
 }
 
@@ -449,6 +484,20 @@ void verifyOutputModifierRounding() {
         requireOpcode(0xd4000000u | (form.opcode << 16u), form.op);
         static_cast<void>(translate(diamond(12, 0, form, 1), flushed));
     }
+    constexpr std::array<Form, 7> tracked64{{
+        {0x166, RdnaOpcode::VMinF64, binary}, {0x167, RdnaOpcode::VMaxF64, binary}, {0x19a, RdnaOpcode::VFloorF64, unary},
+        {0x198, RdnaOpcode::VCeilF64, unary}, {0x197, RdnaOpcode::VTruncF64, unary}, {0x199, RdnaOpcode::VRndneF64, unary}, {0x16e, RdnaOpcode::VDivScaleF64, ternary},
+    }};
+    for (const auto& form : tracked64) {
+        requireOpcode(0xd4000000u | (form.opcode << 16u), form.op);
+        expectRejected(diamond(12, 0, form, 1), flushed, "reads MODE bits", 16);
+        expectRejected(diamond(12, 0, form, 2), flushed, "reads MODE bits", 16);
+        static_cast<void>(translate(diamond(12, 0, form, 3), flushed));
+        static_cast<void>(translate(diamond(12, 12, form, 1), flushed));
+        static_cast<void>(translate(diamond(12, 0, form, 0), flushed));
+        static_cast<void>(translate(diamond(12, 0, form, 1), ShaderFloatMode{0x40u, true, true, false}));
+        static_cast<void>(translate(diamond(12, 0, form, 1), ShaderFloatMode{0xc0u, true, false, false}));
+    }
 }
 
 void verifyRecompilePropagation() {
@@ -481,22 +530,40 @@ void verifyRecompilePropagation() {
 
 }
 
+void verifyDebugIdentityRegisters() {
+    constexpr std::uint32_t endProgram = 0xbf810000u;
+    const auto read = [](std::uint32_t hardwareRegister, std::uint32_t offset, std::uint32_t size) {
+        return 0xb9140000u | ((size - 1u) << 11u) | (offset << 6u) | hardwareRegister;
+    };
+    for (const std::uint32_t hardwareRegister : {23u, 24u}) {
+        const std::array<std::uint32_t, 2> code{read(hardwareRegister, 18u, 2u), endProgram};
+        expectRegister(translate(code, std::nullopt), 20u, 0u);
+        const std::array<std::uint32_t, 2> whole{read(hardwareRegister, 0u, 32u), endProgram};
+        expectRegister(translate(whole, std::nullopt), 20u, 0u);
+        const std::array<std::uint32_t, 2> pastRegister{read(hardwareRegister, 31u, 2u), endProgram};
+        expectRejected(pastRegister, std::nullopt, "past the 32-bit register", 0);
+    }
+    const std::array<std::uint32_t, 2> other{read(4u, 0u, 8u), endProgram};
+    expectRejected(other, std::nullopt, "only the MODE round, denormal and status fields are modeled", 0);
+}
+
 int main() {
     struct Check {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<Check, 23> checks{{
+    constexpr std::array<Check, 25> checks{{
         {"encodings", verifyEncodings}, {"reads", verifyReads}, {"dynamicWrites", verifyDynamicWrites},
         {"partialOverwrite", verifyDynamicWriteSurvivesPartialOverwrite}, {"immediateWrites", verifyImmediateWrites},
         {"denormalImmediateWrites", verifyDenormalImmediateWrites}, {"roundInstruction", verifyRoundInstruction},
         {"denormInstruction", verifyDenormInstruction}, {"unsupportedReads", verifyUnsupportedReads}, {"branch", verifyBranch},
         {"diamond", verifyDiamond}, {"directed32", verifyRoundingBeforeDirected32Use}, {"restored", verifyRoundingRestoredBeforeUse},
-        {"untouchedFields", verifyUntouchedFieldsStayAccepted}, {"unmodelled", verifyUnmodelledDirectedRounding},
+        {"untouchedFields", verifyUntouchedFieldsStayAccepted}, {"unmodelled", verifyUnmodelledDirectedRounding}, {"directed64", verifyDirectedF64Arithmetic},
         {"directedF16", verifyDirectedF16Conversion}, {"denormBeforeUse", verifyDenormBeforeUse}, {"denormDiamond", verifyDenormDiamond},
         {"loop", verifyRoundingInLoop}, {"propagation", verifyRecompilePropagation}, {"denormalAfterRounding", verifyDenormalReadsAfterRoundingWrites},
         {"outputModifierRounding", verifyOutputModifierRounding},
         {"statusBitfields", verifyStatusBitfieldReads},
+        {"debugIdentityRegisters", verifyDebugIdentityRegisters},
     }};
     int failures = 0;
     for (const auto& check : checks) {
