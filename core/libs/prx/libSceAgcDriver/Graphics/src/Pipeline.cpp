@@ -1126,7 +1126,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             for (std::uint32_t index = 0; index < state.colors.size(); ++index) {
                 if (state.colors[index].partialWriteMask == 0u) colorSlots.at(state.colors[index].exportIndex) = index;
             }
-            this->attachmentLayout = attachmentLayout;
         }
         VkRenderPassCreateInfo passInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         passInfo.attachmentCount = static_cast<std::uint32_t>(colors.size());
@@ -1427,7 +1426,7 @@ std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImag
     return framebuffer;
 }
 
-void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents) const {
+void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout) const {
     const auto commands = recording.Commands();
     if (dynamicRendering) {
         const auto views = framebuffer.Views();
@@ -1438,7 +1437,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         for (std::size_t slot = 0; slot < colorSlots.size(); ++slot) {
             if (colorSlots[slot] == ~0u) continue;
             colors[slot].imageView = views[colorSlots[slot]];
-            colors[slot].imageLayout = attachmentLayout;
+            colors[slot].imageLayout = colorLayout;
             colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
@@ -1637,7 +1636,8 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     const auto capacity = 512 + sizeof(State) + sizeof(Context) + shaders.size() * 64 + input.bindings.size() * sizeof(VkVertexInputBindingDescription) + input.attributes.size() * sizeof(VkVertexInputAttributeDescription) + resources.mainKey.size_bytes() + resources.fragmentKey.size_bytes() + state.blends.size() * sizeof(VkPipelineColorBlendAttachmentState) + state.colors.size() * 64;
     KeyWriter key(storage, capacity);
     append(key, context.device);
-    append(key, attachmentLayout);
+    append(key, context.graphicsPipelineLibrary ? VK_IMAGE_LAYOUT_UNDEFINED : attachmentLayout);
+    append(key, context.graphicsPipelineLibrary && context.pipelineLinkTimeOptimization);
     append(key, shaders.size());
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
@@ -2018,6 +2018,26 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     if (created != nullptr) *created = true;
     if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
     return pipeline;
+}
+
+std::shared_ptr<Pipeline> PrebuildCachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
+    static const bool disabled = std::getenv("APS5_NO_PIPELINE_CACHE") != nullptr;
+    if (disabled) return {};
+    struct PrebuildKeyStorage {};
+    auto& storage = HostThreadLocal<std::vector<std::byte>, PrebuildKeyStorage>();
+    const auto length = pipelineKey(storage, context, state, vertexInput, resources, shaders, attachmentLayout, narrowLibraryKeysNow());
+    if (length == 0) return {};
+    const std::span<const std::byte> key(storage.data(), length);
+    auto& store = Pipelines();
+    {
+        std::lock_guard lock(store.mutex);
+        const auto found = store.index.find(hashKey(key));
+        if (found != store.index.end()) {
+            if (!std::ranges::equal(found->second->key, key)) return {};
+            if (alive(*found->second, context)) return found->second->pipeline;
+        }
+    }
+    return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout);
 }
 
 std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint64_t hash, const std::weak_ptr<Pipeline>& expected) {

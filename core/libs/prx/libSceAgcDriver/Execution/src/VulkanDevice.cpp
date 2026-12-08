@@ -5623,6 +5623,11 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     return built;
 }
 
+std::shared_ptr<Graphics::Pipeline> VulkanDevice::PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
+    if (!state->contextReady) return {};
+    return Graphics::PrebuildDrawPipeline(graphicsContext(), graphics, shaders);
+}
+
 Graphics::PreparedDrawPtr VulkanDevice::PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const {
     if (!state->contextReady) return nullptr;
     return Graphics::PrepareDraw(state->context, graphics, draw, shaders, plan);
