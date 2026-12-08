@@ -14,6 +14,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderUtils.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -416,7 +417,9 @@ int APS5_VABI sceAgcGetFusedShaderSize_0080(SizeAlign* dst, const Shader* front,
     if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     if (GeometryHalves(&frontHeader)) ComputeGeometryLayout("sceAgcGetFusedShaderSize_0080", &frontHeader, &backHeader);
     const SizeAlign answer{std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister), 4};
-    if (!GuestCopyOut_nid_no_patch(dst, &answer, sizeof(answer))) APS5_INVALID_ARG_EX;
+    const GuestArena::HostWrite guard(dst, sizeof(answer));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, sizeof(answer))) APS5_INVALID_ARG_EX;
+    std::memcpy(dst, &answer, sizeof(answer));
     return 0;
 }
 
@@ -429,8 +432,10 @@ int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, cons
     if (dst == nullptr) APS5_INVALID_ARG_EX;
     const std::uint64_t size = std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister);
     const std::uint32_t align = 4;
-    if (!GuestCopyOut_nid_no_patch(&dst->m_size, &size, sizeof(size)) ||
-        !GuestCopyOut_nid_no_patch(&dst->m_align, &align, sizeof(align))) APS5_INVALID_ARG_EX;
+    const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, offsetof(SizeAlign, m_align) + sizeof(align))) APS5_INVALID_ARG_EX;
+    std::memcpy(&dst->m_size, &size, sizeof(size));
+    std::memcpy(&dst->m_align, &align, sizeof(align));
     return 0;
 }
 
