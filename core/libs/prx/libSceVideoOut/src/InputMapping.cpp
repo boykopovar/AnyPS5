@@ -314,7 +314,6 @@ int parseTurboRate(std::string_view value) {
 double parseMouseSensitivity(const std::string& value) {
     double parsed = 0.0;
     const auto error = DecimalFloat::ParseTerminated(value, parsed);
-    DecimalFloat::ThrowIfSetupFailed(error);
     if (error != std::errc{} || !(parsed > 0.0) || parsed > Pad::MaxMouseSensitivity) {
         throw std::runtime_error("mouse sensitivity must be a number greater than 0 and at most 10");
     }
@@ -330,7 +329,6 @@ std::string formatNumber(double value) {
 double parseNumber(const std::string& value, std::string_view name, double minimum, double maximum) {
     double parsed = 0.0;
     const auto error = DecimalFloat::ParseTerminated(value, parsed);
-    DecimalFloat::ThrowIfSetupFailed(error);
     if (error != std::errc{} || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
         throw std::runtime_error(std::string(name) + " must be a number from " + formatNumber(minimum) + " to " + formatNumber(maximum));
     }
@@ -386,12 +384,8 @@ std::filesystem::path configuredPath() {
 #endif
 }
 
-std::string inputMappingLocation(std::string_view source, std::size_t line) {
-    return std::string(source) + ":" + std::to_string(line) + ": ";
-}
-
 [[noreturn]] void invalidLine(std::string_view source, std::size_t line, const std::string& reason) {
-    throw std::runtime_error("Pad: invalid input mapping " + inputMappingLocation(source, line) + reason);
+    throw std::runtime_error("Pad: invalid input mapping " + std::string(source) + ":" + std::to_string(line) + ": " + reason);
 }
 
 std::filesystem::path defaultConfigPath() {
@@ -453,8 +447,6 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
                 line.erase(offset + value.size());
                 line.erase(0, offset);
                 applySetting(configuration.settings, setting->setting, line);
-            } catch (const DecimalFloat::SetupFailure& error) {
-                throw DecimalFloat::SetupFailure("Pad: input mapping " + inputMappingLocation(source, lineNumber) + error.what());
             } catch (const std::runtime_error& error) {
                 invalidLine(source, lineNumber, error.what());
             }
@@ -523,7 +515,7 @@ Pad::InputMappingStamp Pad::InputMappingFileStamp(std::string_view titleId) {
 Pad::InputMappingWatch::InputMappingWatch(InputMappingStamp applied) : applied(applied), candidate(applied) {}
 
 bool Pad::InputMappingWatch::Poll(const InputMappingStamp& current) {
-    if (current == applied && !retry) {
+    if (current == applied) {
         candidate = current;
         return false;
     }
@@ -532,16 +524,7 @@ bool Pad::InputMappingWatch::Poll(const InputMappingStamp& current) {
         return false;
     }
     applied = current;
-    retry = false;
     return true;
-}
-
-void Pad::InputMappingWatch::RetryLast() {
-    retry = true;
-}
-
-void Pad::InputMappingWatch::CompleteRetry(const InputMappingStamp& reloaded) {
-    if (applied == reloaded) retry = false;
 }
 
 Pad::InputMappingStore::InputMappingStore(InputConfiguration initial) : current(std::make_shared<const InputConfiguration>(std::move(initial))) {}
@@ -563,17 +546,14 @@ void Pad::InputMappingStore::Publish(InputConfiguration configuration) {
     ++generation;
 }
 
-Pad::InputMappingLoadResult Pad::TryLoadInputMapping(std::string_view titleId, InputConfiguration& configuration, std::string& error) {
+bool Pad::TryLoadInputMapping(std::string_view titleId, InputConfiguration& configuration, std::string& error) {
     try {
         configuration = LoadInputMapping(titleId);
-    } catch (const DecimalFloat::SetupFailure& failure) {
-        error = failure.what();
-        return InputMappingLoadResult::SetupFailed;
     } catch (const std::runtime_error& failure) {
         error = failure.what();
-        return InputMappingLoadResult::Rejected;
+        return false;
     }
-    return InputMappingLoadResult::Loaded;
+    return true;
 }
 
 std::array<std::uint8_t, 2> Pad::StickWithDeadzone(std::int16_t x, std::int16_t y, int deadzonePercent) {
@@ -598,12 +578,8 @@ std::string Pad::InputProfileName(std::string_view titleId) {
     return valid ? "anyps5-input." + std::string(titleId) + ".ini" : std::string();
 }
 
-Pad::InputConfiguration Pad::DefaultInputConfiguration() {
-    return {{InputMapping.begin(), InputMapping.end()}, {}};
-}
-
 Pad::InputConfiguration Pad::LoadInputMapping(std::string_view titleId) {
-    auto configuration = DefaultInputConfiguration();
+    InputConfiguration configuration{{InputMapping.begin(), InputMapping.end()}, {}};
     const auto configured = configuredPath();
     const bool explicitPath = !configured.empty();
     const std::filesystem::path path = explicitPath ? configured : defaultConfigPath();

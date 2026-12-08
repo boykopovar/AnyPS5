@@ -99,13 +99,10 @@ inline constexpr std::array InputMapping{
     InputBinding{SDL_SCANCODE_UNKNOWN, MouseButton::None, InputControl::Button, PadButton::Down, -1}
 };
 
-InputConfiguration DefaultInputConfiguration();
 InputConfiguration LoadInputMapping(std::string_view titleId = {});
 void ApplyInputMapping(InputConfiguration& configuration, std::istream& input, std::string_view source);
 std::string InputProfileName(std::string_view titleId);
-enum class InputMappingLoadResult { Loaded, Rejected, SetupFailed };
-
-InputMappingLoadResult TryLoadInputMapping(std::string_view titleId, InputConfiguration& configuration, std::string& error);
+bool TryLoadInputMapping(std::string_view titleId, InputConfiguration& configuration, std::string& error);
 struct InputFileStamp {
     bool present = false;
     std::filesystem::file_time_type modified{};
@@ -125,13 +122,10 @@ class InputMappingWatch {
 public:
     explicit InputMappingWatch(InputMappingStamp applied);
     bool Poll(const InputMappingStamp& current);
-    void RetryLast();
-    void CompleteRetry(const InputMappingStamp& reloaded);
 
 private:
     InputMappingStamp applied;
     InputMappingStamp candidate;
-    bool retry = false;
 };
 
 class InputMappingStore {

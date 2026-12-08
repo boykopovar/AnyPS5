@@ -38,33 +38,26 @@ struct NumericEnvironment {
 };
 
 #ifndef __APPLE__
-struct LocaleSetupFailure {};
-
 inline locale_t CLocale() {
-    try {
-        static const std::unique_ptr<std::remove_pointer_t<locale_t>, decltype(&freelocale)> locale([] {
-            const auto created = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-            if (!created) throw LocaleSetupFailure{};
-            return created;
-        }(), freelocale);
-        return locale.get();
-    } catch (const LocaleSetupFailure&) {
-        return nullptr;
-    }
+    static const std::unique_ptr<std::remove_pointer_t<locale_t>, decltype(&freelocale)> locale([] {
+        const auto created = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+        if (!created) throw std::runtime_error("DecimalFloat: could not prepare the C numeric locale");
+        return created;
+    }(), freelocale);
+    return locale.get();
 }
 #endif
 
 template <typename T>
 std::errc ParseFallback(std::string_view text, T& value) {
     const NumericEnvironment environment;
-    if (!environment.valid) return std::errc::not_supported;
+    if (!environment.valid || std::fesetenv(FE_DFL_ENV) != 0)
+        throw std::runtime_error("DecimalFloat: could not prepare the floating-point environment");
 #ifdef __APPLE__
     const auto locale = LC_C_LOCALE;
 #else
     const auto locale = CLocale();
-    if (!locale) return std::errc::not_supported;
 #endif
-    if (std::fesetenv(FE_DFL_ENV) != 0) return std::errc::not_supported;
 
     char* end = nullptr;
     T parsed;
@@ -105,15 +98,6 @@ std::errc ParseTerminatedView(std::string_view text, T& value) {
     }
 }
 
-}
-
-struct SetupFailure : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-inline void ThrowIfSetupFailed(std::errc error) {
-    if (error == std::errc::not_supported)
-        throw SetupFailure("DecimalFloat: could not prepare the C numeric locale and floating-point environment");
 }
 
 template <typename T>
