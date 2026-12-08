@@ -1313,6 +1313,59 @@ void sceDynlibDataOffsets() {
                           "PT_SCE_DYNLIBDATA segment out of bounds",
                           "PT_SCE_DYNLIBDATA extending beyond file was accepted");
 
+    auto relaAtSceEnd = bytes;
+    write<std::uint64_t>(relaAtSceEnd, 264, 0x418);
+    write<std::uint64_t>(relaAtSceEnd, 272, 0x418);
+    require(Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(relaAtSceEnd)->TargetOfSlot(0x2040) == 0x1010,
+            "SCE RELA ending exactly at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto relaPastSceEnd = bytes;
+    write<std::uint64_t>(relaPastSceEnd, 264, 0x417);
+    write<std::uint64_t>(relaPastSceEnd, 272, 0x417);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(relaPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "SCE RELA extending past PT_SCE_DYNLIBDATA into file bytes was accepted");
+
+    auto emptyRelaAtSceEnd = bytes;
+    write<std::uint64_t>(emptyRelaAtSceEnd, 264, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 272, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 0x318, 0);
+    require(!Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyRelaAtSceEnd)->TargetOfSlot(0x2040),
+            "Empty SCE RELA at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto emptyRelaPastSceEnd = emptyRelaAtSceEnd;
+    write<std::uint64_t>(emptyRelaPastSceEnd, 0x308, 0x401);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyRelaPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "Empty SCE RELA past PT_SCE_DYNLIBDATA inside file was accepted");
+
+    auto jmprelAtSceEnd = jmprel;
+    write<std::uint64_t>(jmprelAtSceEnd, 0x338, 0x430);
+    write<std::uint64_t>(jmprelAtSceEnd, 264, 0x448);
+    write<std::uint64_t>(jmprelAtSceEnd, 272, 0x448);
+    require(Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(jmprelAtSceEnd)->TargetOfSlot(0x2050) == 0x1010,
+            "SCE JMPREL ending exactly at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto jmprelPastSceEnd = jmprelAtSceEnd;
+    write<std::uint64_t>(jmprelPastSceEnd, 264, 0x447);
+    write<std::uint64_t>(jmprelPastSceEnd, 272, 0x447);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(jmprelPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "SCE JMPREL extending past PT_SCE_DYNLIBDATA into file bytes was accepted");
+
+    auto emptyJmprelAtSceEnd = jmprelAtSceEnd;
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 264, 0x430);
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 272, 0x430);
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 0x348, 0);
+    require(!Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyJmprelAtSceEnd)->TargetOfSlot(0x2050),
+            "Empty SCE JMPREL at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto emptyJmprelPastSceEnd = emptyJmprelAtSceEnd;
+    write<std::uint64_t>(emptyJmprelPastSceEnd, 0x338, 0x431);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyJmprelPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "Empty SCE JMPREL past PT_SCE_DYNLIBDATA inside file was accepted");
+
     auto strictRel = bytes;
     write<std::int64_t>(strictRel, 0x320, 17);
     write<std::uint64_t>(strictRel, 0x328, 0);
@@ -1747,6 +1800,32 @@ void gnuHashSymbolBounds() {
     const std::vector<Relinker::NidReference> references = {{"dead", {}, 6, 0x900, 0x2000, 0}};
     require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, bytes, input.Text, input.TextVaddr).size() == 1,
             "Valid GNU hash table was rejected by strict filter");
+
+    auto emptyHash = bytes;
+    write<std::uint32_t>(emptyHash, 0x378, 0);
+    write<std::uint64_t>(emptyHash, 40, 0x800);
+    write<std::uint16_t>(emptyHash, 58, 64);
+    write<std::uint16_t>(emptyHash, 60, 4);
+    write<std::uint32_t>(emptyHash, 0x844, 1);
+    write<std::uint64_t>(emptyHash, 0x858, 0x200);
+    write<std::uint64_t>(emptyHash, 0x860, input.Text.size());
+    write<std::uint32_t>(emptyHash, 0x884, 11);
+    write<std::uint64_t>(emptyHash, 0x898, 0x600);
+    write<std::uint64_t>(emptyHash, 0x8A0, 48);
+    write<std::uint32_t>(emptyHash, 0x8A8, 3);
+    write<std::uint32_t>(emptyHash, 0x8AC, 1);
+    write<std::uint64_t>(emptyHash, 0x8B8, 24);
+    write<std::uint32_t>(emptyHash, 0x8C4, 3);
+    write<std::uint64_t>(emptyHash, 0x8D8, 0x630);
+    write<std::uint64_t>(emptyHash, 0x8E0, 1);
+    const auto filter = Relinker::MakeStrictUnusedNidFilter(testProgress);
+    require(filter->Filter(references, emptyHash, input.Text, input.TextVaddr).size() == 1,
+            "Empty GNU hash lost the import reached through a dynamic symbol");
+
+    write<std::uint64_t>(emptyHash, 40, emptyHash.size());
+    requireFailureMessage([&] {
+        filter->Filter(references, emptyHash, input.Text, input.TextVaddr);
+    }, "Section header table out of bounds", "Empty GNU hash accepted a truncated section table");
 
     auto badHeader = bytes;
     write<std::uint32_t>(badHeader, 0x360, 0);
