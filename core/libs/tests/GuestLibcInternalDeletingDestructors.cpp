@@ -11,11 +11,6 @@
 #include <cstdlib>
 #include <stdexcept>
 
-extern "C" {
-void APS5_VABI sceLibcInternalUnknown6_112_6yplvTHbxpE_nid_no_patch(void* self);
-void APS5_VABI sceLibcInternalUnknown6_119_xFva4yxsVW8_nid_no_patch(GuestLocale::NumpunctFacet* self);
-}
-
 namespace {
 
 unsigned releases = 0;
@@ -44,7 +39,7 @@ int APS5_VABI TestPosixAlign(void** pointer, std::size_t, std::size_t size) {
 
 void CheckNumpunctDestructors() {
     using Destructor = void (APS5_VABI*)(GuestLocale::NumpunctFacet*);
-    for (const Destructor destroy : {libSceLibcInternalInventory_167_nid_no_patch, sceLibcInternalUnknown6_119_xFva4yxsVW8_nid_no_patch}) {
+    for (const Destructor destroy : {libSceLibcInternalInventory_167_nid_no_patch, _ZNSt8numpunctIcED2Ev_nid_postfix}) {
         GuestLocale::NumpunctFacet facet{};
         NumpunctConstruct_nid_no_patch(&facet, 0);
         const GuestLocale::NumpunctFacet before = facet;
@@ -87,7 +82,7 @@ int main() {
 
     using Destructor = void (APS5_VABI*)(void*);
     const Destructor destructors[] = {
-        sceLibcInternalUnknown6_112_6yplvTHbxpE_nid_no_patch,
+        _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix,
         _ZNSt7codecvtIwc9_MbstatetED0Ev_nid_postfix,
         _ZNSt8messagesIwED0Ev_nid_postfix,
         _ZNSt24_Iostream_error_categoryD0Ev_nid_postfix,
