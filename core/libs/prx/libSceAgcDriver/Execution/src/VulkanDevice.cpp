@@ -606,8 +606,8 @@ Graphics::PipelineIdText ComputePipelineIdOf(const ComputePipelineKey& key) noex
     return Graphics::ComputePipelineId(key.identity.high, key.identity.low, key.pushConstants);
 }
 
-const char* ComputeFirstUse(std::set<ComputePipelineKey>& used, const ComputePipelineKey& key, const char* outcome) noexcept {
-    if (!Graphics::PipelineIdsTraced() || key.identity.Empty() || buildingAhead) return nullptr;
+const char* ComputeFirstUse(std::set<ComputePipelineKey>& used, bool probing, const ComputePipelineKey& key, const char* outcome) noexcept {
+    if (probing || !Graphics::PipelineIdsTraced() || key.identity.Empty() || buildingAhead) return nullptr;
     try {
         return used.insert(key).second ? outcome : nullptr;
     } catch (...) {
@@ -3493,7 +3493,7 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
         else if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
         else if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) ahead = PipelineAhead::Building;
         else state->computePipelinesQueued.insert(key);
-        if (demand == AheadDemand::Dispatch) firstUse = ComputeFirstUse(state->computeFirstUses, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
+        if (demand == AheadDemand::Dispatch) firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
     }
     TraceComputeFirstUse(key, firstUse);
     return ahead;
@@ -7318,7 +7318,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
                 state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead});
                 create = true;
             }
-            firstUse = ComputeFirstUse(state->computeFirstUses, pipelineKey, resident != nullptr ? "hit" : create ? "create" : "wait");
+            firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, resident != nullptr ? "hit" : create ? "create" : "wait");
         }
         TraceComputeFirstUse(pipelineKey, firstUse);
         if (resident != nullptr) return resident;
@@ -7412,7 +7412,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
             std::lock_guard pipelines(state->computePipelinesMutex);
             if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) {
                 objects = found->second;
-                firstUse = ComputeFirstUse(state->computeFirstUses, pipelineKey, "hit");
+                firstUse = ComputeFirstUse(state->computeFirstUses, state->probingFloatControls, pipelineKey, "hit");
             }
         }
         TraceComputeFirstUse(pipelineKey, firstUse);
