@@ -175,6 +175,37 @@ class DebtSplitTests(unittest.TestCase):
             expected,
         )
 
+    def test_relink_keeps_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+
+        for title in ('"t"', "'t'", "(t)"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
+
+    def test_relink_keeps_link_titles_with_escaped_delimiters(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for title in (r'"a \"quote\""', r"'it\'s'", r"(a \(b\))"):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    debt_split.relink(f"[a](../../core/x.cpp {title})", source, destination),
+                    f"[a](../../../core/x.cpp {title})",
+                )
+
+    def test_relink_keeps_whitespace_after_link_titles(self):
+        source = "docs/dev/TechnicalDebt.md"
+        destination = "docs/dev/debt/example.md"
+        for link in ('../../core/x.cpp "t" ', "<../../core/x.cpp> 't'	", "../../core/x.cpp (t)  "):
+            with self.subTest(link=link):
+                self.assertEqual(
+                    debt_split.relink(f"[a]({link})", source, destination),
+                    f"[a]({link.replace('../../', '../../../')})",
+                )
 
     def test_split_preserves_root_relative_links(self):
         targets = ("/AnyPS5/guide.html#usage", "/images/example.png", "/")
@@ -284,6 +315,17 @@ class DebtSplitTests(unittest.TestCase):
         stub = A_STUB.replace("../../", "../../../")
         self.assertEqual(self.read("docs/dev/debt/libSceA.md"), moved.replace(stub, stub + "\n" + extra.replace("../../", "../../../")))
         self.assertEqual(self.read(INDEX).count("[debt](debt/)"), 1)
+
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
+    def test_split_runs_in_a_checkout_whose_path_ends_in_a_space(self):
+        self.root = Path(self.directory.name) / "checkout "
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.write(INDEX, ORIGINAL)
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("docs/dev/debt/libSceA.md", result.stdout.split())
+        self.assertNotIn(A_STUB.split(" - ")[0], self.read(INDEX))
 
     def rebase(self, stubs, functional):
         self.commit("docs: record technical debt")

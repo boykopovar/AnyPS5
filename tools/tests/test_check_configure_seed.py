@@ -40,7 +40,9 @@ class Tests(unittest.TestCase):
     def test_invalid_cache_and_empty_seed(self):
         cache, seed = self.root / "cache", self.root / "seed"
         cache.write_bytes(b"\xff")
-        self.assertEqual(self.run_tool(cache, seed).returncode, 2)
+        result = self.run_tool(cache, seed)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(cache), result.stderr)
         self.assertFalse(seed.exists())
         cache.write_text("OPT:BOOL=ON\n", encoding="utf-8")
         seed.write_bytes(b"")
@@ -68,6 +70,16 @@ class Tests(unittest.TestCase):
     def test_missing_cache_is_usage_error(self):
         result = self.run_tool(self.root / "nocache", self.root / "seed")
         self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+
+    @unittest.skipUnless(os.path.exists("/dev/null"), "requires a character device")
+    def test_rejects_nonregular_seed(self):
+        cache = self.root / "cache"
+        cache.write_bytes(b"OPT:BOOL=ON\n")
+        result = self.run_tool(cache, "/dev/null")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("/dev/null", result.stderr)
+        self.assertIn("regular file", result.stderr)
         self.assertEqual(result.stdout, "")
 
 
