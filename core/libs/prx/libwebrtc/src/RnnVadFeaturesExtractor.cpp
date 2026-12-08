@@ -69,6 +69,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <array>
@@ -279,8 +280,13 @@ void APS5_VABI _ZN6webrtc7rnn_vad17FeaturesExtractorC1ERKNS_20AvailableCpuFeatur
     WebRtcAvailableCpuFeatures features{};
     if (!GuestPtr<const WebRtcAvailableCpuFeatures>(cpuFeatures).CopyIn(features))
         throw std::invalid_argument("FeaturesExtractor constructor requires CPU features");
-    if (!extractor || !GuestWritable_nid_no_patch(extractor, sizeof(*extractor)))
+    if (!extractor)
         throw std::invalid_argument("FeaturesExtractor constructor requires a writable object");
+    {
+        const GuestArena::HostWrite hostWrite(extractor, sizeof(*extractor));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(extractor, sizeof(*extractor)))
+            throw std::invalid_argument("FeaturesExtractor constructor requires a writable object");
+    }
 
     GuestAllocTracker tracker;
     WebRtcRnnVadFeaturesExtractor object{};

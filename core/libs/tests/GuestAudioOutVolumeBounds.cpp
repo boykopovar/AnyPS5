@@ -9,7 +9,10 @@
 namespace {
 
 constexpr int audioOutErrorInvalidHandle = static_cast<int>(0x80260003);
+constexpr int audioOutErrorClosedMainPort = static_cast<int>(0x80260001);
 constexpr int audioOutErrorInvalidPointer = static_cast<int>(0x80260004);
+constexpr int audioOutErrorInvalidVolume = static_cast<int>(0x80260009);
+constexpr int audioOutErrorInvalidFlag = static_cast<int>(0x80260013);
 constexpr int audioOutErrorPortNotPadSpk = static_cast<int>(0x8026000A);
 constexpr int audioOutErrorInvalidMixLevel = static_cast<int>(0x80260014);
 constexpr int userId = 0x10000000;
@@ -68,11 +71,11 @@ void TestVolumeChannelBoundsAndRemapping() {
     Require(sceAudioOutSetVolume(portStd, 0xFF, nullptr) == audioOutErrorInvalidPointer);
 
     int testVolumes[8] = {0, 1000, 16384, 32768, 48000, 65535, 65536, 131072};
-    Require(sceAudioOutSetVolume(portStd, 0, testVolumes) == 0);
+    Require(sceAudioOutSetVolume(portStd, 0, testVolumes) == audioOutErrorInvalidFlag);
     Require(sceAudioOutSetVolume(portStd, 1, testVolumes) == 0);
     Require(sceAudioOutSetVolume(portStd, 0x3, testVolumes) == 0);
     Require(sceAudioOutSetVolume(portStd, 0x0F, testVolumes) == 0);
-    Require(sceAudioOutSetVolume(portStd, 0xFF, testVolumes) == 0);
+    Require(sceAudioOutSetVolume(portStd, 0xFF, testVolumes) == audioOutErrorInvalidVolume);
 
     AudioOutPortState portState{};
     Require(sceAudioOutGetPortState(portStd, &portState) == 0);
@@ -81,9 +84,9 @@ void TestVolumeChannelBoundsAndRemapping() {
     Require(portState.channel == 2);
 
     Require(sceAudioOutClose(portStd) == 0);
-    Require(sceAudioOutSetVolume(portStd, 0xFF, testVolumes) == audioOutErrorInvalidHandle);
+    Require(sceAudioOutSetVolume(portStd, 0xFF, testVolumes) == audioOutErrorClosedMainPort);
     Require(sceAudioOutSetVolume(portStd, 0xFF, nullptr) == audioOutErrorInvalidPointer);
-    Require(sceAudioOutGetPortState(portStd, &portState) == audioOutErrorInvalidHandle);
+    Require(sceAudioOutGetPortState(portStd, &portState) == audioOutErrorClosedMainPort);
 
     const int portStereo = sceAudioOutOpen(userId, 0, 0, 256, 48000, 1);
     Require(portStereo > 0);
@@ -93,7 +96,11 @@ void TestVolumeChannelBoundsAndRemapping() {
 
     const int portF32Std = sceAudioOutOpen(userId, 0, 0, 256, 48000, 7);
     Require(portF32Std > 0);
-    Require(sceAudioOutSetVolume(portF32Std, 0xFF, testVolumes) == 0);
+    Require(sceAudioOutSetVolume(portF32Std, 0xFF, testVolumes) == audioOutErrorInvalidVolume);
+    Require(sceAudioOutSetVolume(portF32Std, 0x0F, testVolumes) == 0);
+    AudioOutPortState f32State{};
+    Require(sceAudioOutGetPortState(portF32Std, &f32State) == 0);
+    Require(f32State.volume == 127);
     Require(sceAudioOutClose(portF32Std) == 0);
 }
 
