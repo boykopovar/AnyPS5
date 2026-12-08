@@ -1093,6 +1093,26 @@ class ScriptClassSelectionTests(unittest.TestCase):
                     "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
                     "tools/tests/test_a.py": script}), expected)
 
+    def test_method_alias_also_needs_selection(self):
+        script = self.CASES.replace(
+            "class BTests",
+            "    def other_case(self):\n        pass\n\n    test_alias = other_case\n"
+            "    test_count = -1\n    test_cases = [\"alpha\", \"beta\"]\n"
+            "    import testsupport\n    values = [test_item for test_item in range(2)]\n"
+            "    test_values = [item for item in range(2)]\n"
+            "    test_set = {item for item in range(2)}\n"
+            "    test_dict = {item: item for item in range(2)}\n"
+            "    test_generator = (item for item in range(2))\n\nclass BTests",
+        )
+        for selectors, expected in (
+            ("ATests.test_a BTests", {"tools/tests/test_a.py": ["ATests"]}),
+            ("ATests.test_a ATests.test_alias BTests", {}),
+        ):
+            with self.subTest(selectors=selectors):
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
+                    "tools/tests/test_a.py": script}), expected)
+
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests)\n"

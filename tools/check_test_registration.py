@@ -674,11 +674,27 @@ def unittest_classes(path):
         pending = list(body)
         while pending:
             item = pending.pop()
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if item.name.startswith("test"):
-                    yield item.name
-            elif not isinstance(item, ast.ClassDef):
-                pending.extend(ast.iter_child_nodes(item))
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = item.name
+            elif isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                name = item.id
+            elif isinstance(item, ast.alias):
+                name = item.asname or item.name
+            else:
+                if isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                    if all(isinstance(target, ast.Name) for target in targets):
+                        value = item.value
+                        if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub)):
+                            value = value.operand
+                        if value is None or isinstance(value, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set,
+                                                               ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                            continue
+                if not isinstance(item, (ast.Import, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    pending.extend(ast.iter_child_nodes(item))
+                continue
+            if name.startswith("test"):
+                yield name
 
     suites = {}
     for name in classes:
