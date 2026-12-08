@@ -294,6 +294,8 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
         bool copied = false;
         try {
             copied = GuestCopyOut_nid_no_patch(resolved, result.c_str(), result.size() + 1);
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (const std::exception&) {
             copied = false;
         }
