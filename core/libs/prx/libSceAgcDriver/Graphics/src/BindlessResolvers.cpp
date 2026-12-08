@@ -8,6 +8,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
@@ -85,6 +87,23 @@ std::uint64_t GuestBindlessMemory::MappingSerial() {
 
 bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
+}
+
+std::size_t GuestBindlessMemory::Arm(std::uint64_t address, std::size_t bytes) {
+    return GuestWriteWatch::GuestWriteWatchArmWrites_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+}
+
+bool GuestBindlessMemory::Armed(std::uint64_t address, std::size_t bytes) {
+    if (GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return true;
+#ifdef _WIN32
+    return GuestArena::GuestArenaSharedWritesArmed_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+#else
+    return false;
+#endif
+}
+
+bool GuestBindlessMemory::Watched(std::uint64_t address, std::size_t bytes) {
+    return GuestMemory::Watched(address, bytes);
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
@@ -179,6 +198,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.generation = prepared.generation;
     resolution.dcc = state->resource.dccAddress != 0u;
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
+    resolution.follows = texture->ViewsStorageImage() && !resolution.perUse ? static_cast<const void*>(texture->StorageSource()) : nullptr;
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;
         const bool integerBorder = !table && state->integerBorder;

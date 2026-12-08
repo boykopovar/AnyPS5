@@ -1006,9 +1006,16 @@ extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes)
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
-            (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+            (memory.Protect & PAGE_GUARD) != 0) return false;
+        constexpr DWORD Writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        if ((memory.Protect & Writable) == 0) {
+            std::uint32_t logical = memory.Protect;
+            if (!GuestArena::GuestArenaProtection_nid_postfix(address, &logical) || (logical & Writable) == 0) return false;
+            address = std::min<std::uintptr_t>(regionEnd, (address | 0xfffu) + 1u);
+            continue;
+        }
+        address = regionEnd;
 #elif defined(__linux__)
         const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
         if (!mapping || !mapping->writable) return false;

@@ -4,6 +4,7 @@
 #include "prx/libc/include/CallTrace.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
 #include "prx/libc/include/RuntimeThrowHandoff.hpp"
@@ -492,7 +493,11 @@ bool HandleClzero(EXCEPTION_POINTERS* info) {
     if (clzero::Emulate(bytes, copied, *context)) return true;
     const auto line = clzero::Line(bytes, copied, *context);
     if (line == 0 || clzero::LineWritable(line)) return false;
-    if (!GuestArena::GuestArenaHandleWrite_nid_postfix(line)) return false;
+    if (!GuestArena::GuestArenaHandleWrite_nid_postfix(line)) {
+        std::uint32_t protection = PAGE_READONLY;
+        if (!GuestArena::GuestArenaProtection_nid_postfix(line, &protection) || (protection & 0xffu) != PAGE_READWRITE) return false;
+        GuestWriteWatch::GuestWriteWatchOpenWriteTraps_nid_postfix(line, clzero::kLineMask + 1);
+    }
     return clzero::Emulate(bytes, copied, *context);
 }
 

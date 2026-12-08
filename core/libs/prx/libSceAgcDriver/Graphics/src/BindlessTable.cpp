@@ -185,6 +185,10 @@ void BindlessTable::Publish(Recorder& recorder) {
             }
             std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
             ringBatch = batch;
+            {
+                std::lock_guard ringLock(rings->mutex);
+                rings->batches[ring.get()] = batch;
+            }
             ++totals.rings;
             recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
             recorder.OweHostRead();
@@ -221,6 +225,10 @@ void BindlessTable::drain(const std::shared_ptr<Rings>& rings, const std::shared
     const auto decoded = DecodeDeviceImageRing(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(bytes.data()), RingWords(rings->capacity)), rings->capacity);
     std::lock_guard lock(rings->mutex);
     ++rings->drained;
+    if (const auto found = rings->batches.find(drained.get()); found != rings->batches.end()) {
+        if (found->second <= rings->presentedThrough) rings->lateMisses += decoded.written;
+        rings->batches.erase(found);
+    }
     if (decoded.dropped != 0u) rings->clearSeen = true;
     rings->written += decoded.written;
     rings->dropped += decoded.dropped;
@@ -252,6 +260,11 @@ std::shared_ptr<void> BindlessTable::HoldRing() {
     return std::shared_ptr<void>(held.get(), [shared = rings, held](void*) { release(shared, held); });
 }
 
+void BindlessTable::MarkPresented(std::uint64_t through) {
+    std::lock_guard lock(rings->mutex);
+    rings->presentedThrough = std::max(rings->presentedThrough, through);
+}
+
 void BindlessTable::ForgetReportedMisses() {
     std::lock_guard lock(rings->mutex);
     rings->clearSeen = true;
@@ -271,6 +284,7 @@ BindlessTable::Counts BindlessTable::Totals() const {
         counts.drained = rings->drained;
         counts.misses = rings->written;
         counts.dropped = rings->dropped;
+        counts.lateMisses = rings->lateMisses;
     }
     counts.entries = keys.Entries();
     counts.buckets = keys.Buckets();

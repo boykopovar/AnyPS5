@@ -67,6 +67,7 @@ struct BindlessResolution {
     std::uint64_t generation = 0;
     bool perUse = false;
     bool dcc = false;
+    const void* follows = nullptr;
 };
 
 class BindlessResolver {
@@ -89,11 +90,29 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
+    virtual std::size_t Arm(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return 0;
+    }
+    virtual bool Armed(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return false;
+    }
+    virtual bool Watched(std::uint64_t address, std::size_t bytes) {
+        static_cast<void>(address);
+        static_cast<void>(bytes);
+        return false;
+    }
 };
+
+enum class HeapNotice : std::uint32_t { Title, Host, Cpu, Driver, Device, Release, Mapping, Shared, Count };
 
 class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
+    static constexpr std::uint64_t NoticeBlockBytes = 65536u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
 
     struct Options {
@@ -104,6 +123,10 @@ public:
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
         std::size_t maxIdleTables = 4096u;
+        bool lateBinding = false;
+        bool sweepWatched = false;
+        bool lateLines = false;
+        std::uint64_t lateLinePeriodNanoseconds = 10'000'000'000ull;
     };
 
     struct Counts {
@@ -158,6 +181,28 @@ public:
         std::uint64_t earlyPrepared = 0;
         std::uint64_t earlyUsed = 0;
         std::uint64_t earlyDropped = 0;
+        std::uint64_t followEntries = 0;
+        std::uint64_t snapshotEntries = 0;
+        std::uint64_t sweptEntries = 0;
+        std::uint64_t oldEntries = 0;
+        std::uint64_t oldPerUse = 0;
+        std::uint64_t oldShared = 0;
+        std::uint64_t oldOther = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(HeapNotice::Count)> notices{};
+        std::uint64_t noticesDirtied = 0;
+        std::uint64_t noticesFollowed = 0;
+        std::uint64_t dirtyBlocks = 0;
+        std::uint64_t noticesFiltered = 0;
+        std::uint64_t reproved = 0;
+        std::uint64_t reproveNanoseconds = 0;
+        std::uint64_t oldChecked = 0;
+        std::uint64_t armed = 0;
+        std::uint64_t armNanoseconds = 0;
+        std::uint64_t sweeps = 0;
+        std::uint64_t sweepNanoseconds = 0;
+        std::uint64_t maxServeNanoseconds = 0;
+        std::uint64_t unwaitedPresents = 0;
+        std::uint64_t lateLines = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -166,6 +211,22 @@ public:
     TextureService& operator=(const TextureService&) = delete;
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
+    static void PushNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image = nullptr);
+    static void NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image);
+    static std::uint64_t ReprovedTotal();
+    static const TextureService* NoticeOwner();
+    void ReleaseNotices();
+    bool LateBinding() const { return options.lateBinding; }
+    class StoreBack {
+    public:
+        explicit StoreBack(const void* image);
+        ~StoreBack();
+        StoreBack(const StoreBack&) = delete;
+        StoreBack& operator=(const StoreBack&) = delete;
+
+    private:
+        const void* previous;
+    };
 
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
@@ -186,6 +247,8 @@ public:
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
+    std::optional<std::string> TakeLateBindingLine(std::uint64_t nowNanoseconds);
+    void NotePresent(Recorder& recorder);
 
 private:
     enum class TableState { Queued, Reading, Prepared, Done };
@@ -210,10 +273,14 @@ private:
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
     };
+    enum class Binding : std::uint8_t { Old, Follows, Snapshot };
     struct Entry {
         DeviceImageValue value;
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
+        Binding binding = Binding::Old;
+        bool swept = false;
+        bool dirty = false;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -257,6 +324,16 @@ private:
     void checkMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
+    Binding classify(const BindlessResolution& resolution, bool& swept);
+    void armFor(std::uint64_t address, std::uint64_t bytes);
+    void index(const DeviceImageKeys::Key& key, const Entry& entry);
+    void unindex(const DeviceImageKeys::Key& key, const Entry& entry);
+    void countBinding(const Entry& entry, bool add);
+    void rebind(const DeviceImageKeys::Key& key, Entry& entry);
+    void drainNotices();
+    void applyNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image);
+    void reproveDirty(Recorder& recorder, Lock& lock);
+    void sweep(Lock& lock);
     void hostBytes(Counts& counts) const;
 
     BindlessTable& table;
@@ -300,6 +377,14 @@ private:
     std::uint64_t earlyMapping = 0;
     bool stopping = false;
     bool takingMisses = false;
+    std::unordered_map<std::uint64_t, std::vector<const DeviceImageKeys::Key*>> byBlock;
+    std::vector<DeviceImageKeys::Key> dirtyKeys;
+    std::multimap<std::uint64_t, std::uint64_t> sweptSet;
+    std::uint64_t lastSweepBumps = ~std::uint64_t{0};
+    std::uint64_t lateLineAt = 0;
+    Counts lateReported;
+    std::array<std::uint64_t, 5> trapReported{};
+    std::uint64_t lateMissesReported = 0;
     std::thread worker;
 };
 
