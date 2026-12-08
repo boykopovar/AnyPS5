@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -594,9 +595,7 @@ void requireCmaskCodes(std::uint32_t codes) {
     Require((codes & 1u) == 0, "a CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys, was recorded");
 }
 
-CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::vector<std::uint32_t>& cleared) {
-    const auto address = color.cmaskAddress;
-    const auto bytes = layout.Bytes();
+std::vector<std::byte> readCmaskBytes(std::uint64_t address, std::size_t bytes, std::size_t alignment) {
     const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
     auto* recorder = Recorder::Active();
     if (locked && recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
@@ -612,7 +611,12 @@ CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::v
         }
     }
     std::vector<std::byte> mask(bytes);
-    GuestMemory::Read(address, mask, CmaskLayout::Alignment);
+    GuestMemory::Read(address, mask, alignment);
+    return mask;
+}
+
+CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::vector<std::uint32_t>& cleared) {
+    const auto mask = readCmaskBytes(color.cmaskAddress, layout.Bytes(), CmaskLayout::Alignment);
     const auto uniform = [&](std::byte value) { return std::all_of(mask.begin(), mask.end(), [&](std::byte entry) { return entry == value; }); };
     if (color.coverageSamples > color.samples) {
         for (std::uint32_t tileY = 0; tileY < layout.TilesY(); ++tileY) {
@@ -676,8 +680,52 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     proveCmask(address, bytes, GuestMemory::MarkWritten(address, bytes));
 }
 
+bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
+    constexpr std::size_t cmaskAlignment = 128;
+    const auto bytes = color.cmaskBytes;
+    if (cmaskProved(color.cmaskAddress, bytes)) return false;
+    const auto collected = GuestMemory::CollectWrites(color.cmaskAddress, bytes);
+    const auto mask = readCmaskBytes(color.cmaskAddress, bytes, cmaskAlignment);
+    const bool oneFragment = color.coverageSamples > color.samples;
+    std::size_t clearedTiles = 0;
+    for (const auto entry : mask) {
+        for (const auto shift : {0u, 4u}) {
+            const auto code = (std::to_integer<std::uint32_t>(entry) >> shift) & 0xfu;
+            if (code == 0u) {
+                ++clearedTiles;
+            } else if (oneFragment && (code >> 2u) != 3u) {
+                char text[128];
+                std::snprintf(text, sizeof(text), "AGC graphics: CMASK code 0x%x of a one-fragment GCN color target is not implemented", code);
+                throw std::runtime_error(text);
+            }
+        }
+    }
+    if (clearedTiles == 0) {
+        proveCmask(color.cmaskAddress, bytes, collected);
+        return false;
+    }
+    Require(clearedTiles == mask.size() * 2u, "a GCN CMASK that fast clears only some tiles of its color target is not implemented (the GCN CMASK tile order is not modeled)");
+    const auto texel = clearTexel(color, DccKeys::ClearRegister);
+    const char* refusal = nullptr;
+    const bool filled = color.mipCount == 1 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
+    if (!filled) {
+        StorageTexture::FlushPending(color.address, color.bytes, nullptr, "fast-clear materialization");
+        const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes);
+        Require(surface.Bytes() == color.bytes && color.bytes % color.elementBytes == 0, "CMASK fast clear over a color target whose layout differs from its surface");
+        std::vector<std::byte> texels(color.bytes);
+        for (std::size_t offset = 0; offset < texels.size(); offset += color.elementBytes) std::memcpy(texels.data() + offset, texel.data(), color.elementBytes);
+        GuestMemory::Write(color.address, texels, surface.Alignment());
+        if (resident != nullptr) resident->Refresh();
+    }
+    const std::vector<std::byte> expanded(bytes, std::byte{0xff});
+    GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
+    proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+    return filled;
+}
+
 bool materializeCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     if (color.cmaskAddress == 0) return false;
+    if (ColorTileModeIsGcn(color.tileMode)) return materializeGcnCmaskClear(color, resident);
     if (context.detiler != nullptr) requireCmaskCodes(context.detiler->CmaskErrors());
     const CmaskLayout layout(color.extent.width, color.extent.height);
     const auto bytes = layout.Bytes();
@@ -882,6 +930,7 @@ struct DrawProfile {
     std::array<std::uint64_t, static_cast<std::size_t>(DrawSkip::Count)> skips{};
     std::array<double, static_cast<std::size_t>(DrawSkip::Count)> skipUs{};
     AddressDrawReuseCounts addressSeen{};
+    std::uint64_t rebasesSeen = 0;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 constexpr std::array<const char*, static_cast<std::size_t>(DrawSkip::Count)> DrawSkipNames{"nothing to draw", "prechecked", "thrown"};
@@ -899,6 +948,18 @@ void countAddressDrawReuse(AddressDrawReuse outcome) {
 std::atomic<std::uint64_t>& addressDrawReuseVerifications() {
     static std::atomic<std::uint64_t> verifications{0};
     return verifications;
+}
+
+std::atomic<std::uint64_t>& addressDrawRebases() {
+    static std::atomic<std::uint64_t> rebases{0};
+    return rebases;
+}
+
+bool rebaseSpace(ShaderResources& resources) {
+    static const bool disabled = std::getenv("APS5_NO_SPACE_REBASE") != nullptr;
+    if (disabled || !resources.RebaseSpace()) return false;
+    addressDrawRebases().fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 void completeSnapshotWrites(std::span<const GuestMemorySnapshot> snapshots) {
@@ -1030,7 +1091,9 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
     if (address != profile.addressSeen) {
         char reuse[512];
         const auto seen = [&](AddressDrawReuse outcome) { return static_cast<unsigned long long>(address[static_cast<std::size_t>(outcome)] - profile.addressSeen[static_cast<std::size_t>(outcome)]); };
-        int at = std::snprintf(reuse, sizeof(reuse), "[rescache] address-based draws (10 s): reused %llu, built %llu; refused:", seen(AddressDrawReuse::Reused), seen(AddressDrawReuse::Built));
+        const auto rebases = AddressDrawRebases();
+        int at = std::snprintf(reuse, sizeof(reuse), "[rescache] address-based draws (10 s): reused %llu (rebased onto a new address space %llu), built %llu; refused:", seen(AddressDrawReuse::Reused), static_cast<unsigned long long>(rebases - profile.rebasesSeen), seen(AddressDrawReuse::Built));
+        profile.rebasesSeen = rebases;
         for (auto outcome = static_cast<std::size_t>(AddressDrawReuse::NotReadOnly); outcome < address.size() && at > 0 && static_cast<std::size_t>(at) < sizeof(reuse); ++outcome) {
             at += std::snprintf(reuse + at, sizeof(reuse) - static_cast<std::size_t>(at), "%s %s %llu", outcome == static_cast<std::size_t>(AddressDrawReuse::NotReadOnly) ? "" : ",", AddressDrawReuseNames[outcome], seen(static_cast<AddressDrawReuse>(outcome)));
         }
@@ -2755,7 +2818,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
                 if (cached->SpaceHeld()) {
                     inUse = true;
                     reuse = AddressDrawReuse::InUse;
-                } else if (!cached->RetakeSpace()) {
+                } else if (!cached->RetakeSpace() && !rebaseSpace(*cached)) {
                     reuse = AddressDrawReuse::SpaceChanged;
                 } else {
                     heldSpace.reset(cached.get());
@@ -4700,7 +4763,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 }
             }
             // A fast-cleared DCC target holds its clear value wherever the draw does not write.
-            if (color.dccAddress != 0) {
+            if (color.dccAddress != 0 && !CurrentRenderOverride().disableDcc) {
                 const auto keys = CurrentDccKeys(color.dccAddress, colorLayout.Bytes());
                 if (IsDccClear(keys)) {
                     const auto pixels = binding.gpuTiling ? binding.tiled->Bytes() : binding.transfer->Bytes();
@@ -4981,7 +5044,9 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         Require(lean && binding.resident != nullptr && !binding.proxied, "a partial write of a packed color target is merged into its resident image by a recorded draw only");
         Require(storesIntoResident(*resources, *binding.resident), "the partial write of a packed color target does not store into the target's resident image");
     }
-    if (!lean && (!resolved.moved.empty() || resolved.resources->HasStagedCopies())) {
+    const bool rebasedTemplate = !lean && resolved.resources->TakeSpaceRebased();
+    if (!lean && (!resolved.moved.empty() || resolved.resources->HasStagedCopies() || rebasedTemplate)) {
+        if (rebasedTemplate && contentKey != nullptr) SharedResourceCache().Remove(*contentKey, resolved.resources.get());
         if (resolved.resources->SpaceReuse()) static_cast<void>(resolved.resources->ReleaseSpace());
         resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots);
         resolved.moved.clear();
@@ -4998,7 +5063,20 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
         masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
     }
-    const State& pipelineState = masked.has_value() ? *masked : state;
+    const auto renderOverride = CurrentRenderOverride();
+    const State& baseState = masked.has_value() ? *masked : state;
+    std::optional<State> overriddenState;
+    const State* pipelineSource = &baseState;
+    if (renderOverride.ChangesDrawState()) {
+        overriddenState = baseState;
+        if (renderOverride.disableCull) overriddenState->cullMode = VK_CULL_MODE_NONE;
+        if (renderOverride.disableDepthTest) overriddenState->depthTest = false;
+        if (renderOverride.disableBlend) {
+            for (auto& blend : overriddenState->blends) blend.blendEnable = VK_FALSE;
+        }
+        pipelineSource = &*overriddenState;
+    }
+    const State& pipelineState = *pipelineSource;
     static const bool verifySetLayouts = std::getenv("APS5_VERIFY_SET_LAYOUTS") != nullptr;
     if (verifySetLayouts && context.descriptorCache != nullptr) {
         const auto described = DescribeSetLayouts(context, shaders);
@@ -6019,6 +6097,10 @@ std::uint64_t TargetMemoHitNanosecondsForTest(const Context& context, const Stat
         if (repeatColors(context, state, proof, targets, views)) ++hits;
     }
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+std::uint64_t AddressDrawRebases() {
+    return addressDrawRebases().load(std::memory_order_relaxed);
 }
 
 std::uint64_t AddressDrawReuseVerifications() {

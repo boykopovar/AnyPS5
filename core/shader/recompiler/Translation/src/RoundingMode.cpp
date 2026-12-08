@@ -96,6 +96,7 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     switch (opcode) {
     case RdnaOpcode::VCvtF32I32:
     case RdnaOpcode::VCvtF32U32:
+    case RdnaOpcode::VCubemaF32:
         return {round32, RoundingUseKind::Directed32};
     case RdnaOpcode::VCvtPkU8F32:
         return {round32 | denorm32In, RoundingUseKind::Directed32};
@@ -116,6 +117,7 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::VLdexpF16:
     case RdnaOpcode::VAddF64:
     case RdnaOpcode::VMulF64:
+    case RdnaOpcode::VFmaF64:
     case RdnaOpcode::VAddF16:
     case RdnaOpcode::VSubF16:
     case RdnaOpcode::VSubrevF16:
@@ -157,7 +159,6 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::VMadLegacyF32:
     case RdnaOpcode::VMacLegacyF32:
     case RdnaOpcode::VDivFmasF32:
-    case RdnaOpcode::VCubemaF32:
     case RdnaOpcode::VDot2F32F16:
     case RdnaOpcode::VDot2cF32F16:
     case RdnaOpcode::VInterpP1F32:
@@ -165,8 +166,6 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
         return {round32, RoundingUseKind::Unmodelled};
     case RdnaOpcode::VCvtF32F64:
         return {round32 | denorm32Out | denorm1664In, RoundingUseKind::Directed32};
-    case RdnaOpcode::VFmaF64:
-        return {round1664 | denorm1664, RoundingUseKind::Unmodelled};
     case RdnaOpcode::VDivFmasF64:
         return {round1664 | denorm1664Out, RoundingUseKind::Unmodelled};
     case RdnaOpcode::VCmpLtF64:
@@ -405,6 +404,23 @@ void TranslationContext::checkRoundingUse(const RdnaInstruction& inst) const {
     case RdnaOpcode::VTruncF16:
     case RdnaOpcode::VRndneF16:
         if (inst.destination.omod != 0u && outputModifierApplies(6u)) use.fields |= ModeRound1664Bits;
+        break;
+    case RdnaOpcode::VMinF64:
+    case RdnaOpcode::VMaxF64:
+    case RdnaOpcode::VFloorF64:
+    case RdnaOpcode::VCeilF64:
+    case RdnaOpcode::VTruncF64:
+    case RdnaOpcode::VRndneF64:
+    case RdnaOpcode::VFrexpMantF64:
+    case RdnaOpcode::VRcpF64:
+    case RdnaOpcode::VRsqF64:
+    case RdnaOpcode::VSqrtF64:
+    case RdnaOpcode::VTrigPreopF64:
+    case RdnaOpcode::VDivScaleF64:
+    case RdnaOpcode::VCvtF64F32:
+    case RdnaOpcode::VCvtF64I32:
+    case RdnaOpcode::VCvtF64U32:
+        if ((inst.destination.omod == 1u || inst.destination.omod == 2u) && outputModifierApplies(6u)) use = {use.fields | ModeRound1664Bits, RoundingUseKind::Denormal};
         break;
     default:
         break;
