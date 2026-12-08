@@ -657,7 +657,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         Require(!layerRows || (descriptor.baseArray < geometry.imageLayers && rowLayers <= context.limits.maxImageDimension2D / 2u), "a 1D array past maxImageArrayLayers whose viewed slices need more than maxImageDimension2D rows is not implemented");
         const bool ordinary2D = (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray)
             && !srgbExpand && !residentSnapshot && clear == nullptr && !depthCompare && !IsRepackedTextureFormat(descriptor.format);
-        const auto firstLevel = ordinary2D ? 0u : descriptor.baseLevel;
+        static const bool baseLevelTrim = std::getenv("APS5_NO_BASE_LEVEL_TRIM") == nullptr;
+        const auto firstLevel = ordinary2D && !baseLevelTrim ? 0u : descriptor.baseLevel;
         const auto lastLevel = std::min(descriptor.lastLevel, descriptor.mipCount - 1u);
         Require(descriptor.baseLevel <= lastLevel, "a guest texture view whose base level is past its last level is not implemented");
         const auto levelCount = lastLevel - firstLevel + 1u;
