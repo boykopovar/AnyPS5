@@ -536,6 +536,54 @@ class RunReportTriageTests(unittest.TestCase):
                     self.assertIn(diagnostic, result.stderr)
                     self.assertNotIn(str(directory), result.stderr)
 
+    def test_multiple_reports_without_triage_are_a_usage_error(self):
+        report = self.fixtures / "stop-none.json"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/run_report_summary.py"), str(report), str(report)],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("error: multiple report paths require --triage", result.stderr)
+
+    def test_triage_rejects_reports_that_contradict_their_coverage(self):
+        valid = self.fixtures / "stop-none.json"
+        with tempfile.TemporaryDirectory() as directory:
+            stage = self.write_report(directory, "stage.json", coverage={"milestones": False})
+            functions = self.write_report(directory, "functions.json", coverage={"missing": False})
+            for other, diagnostic in (
+                (stage, "report 2: report contains a recorded stage with coverage.milestones off"),
+                (functions, "report 2: report contains missing function data with coverage.missing off"),
+            ):
+                with self.subTest(input=other.name):
+                    result = self.triage(valid, other)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(diagnostic, result.stderr)
+
+    def test_triage_requires_missing_functions_and_a_valid_build_record(self):
+        valid = self.fixtures / "stop-none.json"
+        base = json.loads((self.fixtures / "stop-missing-function.json").read_text(encoding="utf-8"))
+        without_functions = json.loads(json.dumps(base))
+        del without_functions["missing"]["functions"]
+        build_not_object = json.loads(json.dumps(base))
+        build_not_object["anyps5"] = "v1.0"
+        modified_not_boolean = json.loads(json.dumps(base))
+        modified_not_boolean["anyps5"]["modified"] = "yes"
+        with tempfile.TemporaryDirectory() as directory:
+            for name, report, diagnostic in (
+                ("functions.json", without_functions, "report 2: report field 'missing.functions' is required"),
+                ("build.json", build_not_object, "report 2: report field 'anyps5' must be an object"),
+                ("modified.json", modified_not_boolean, "report 2: invalid report field 'anyps5.modified'"),
+            ):
+                with self.subTest(input=name):
+                    path = Path(directory) / name
+                    path.write_text(json.dumps(report), encoding="utf-8")
+                    result = self.triage(valid, path)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(diagnostic, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

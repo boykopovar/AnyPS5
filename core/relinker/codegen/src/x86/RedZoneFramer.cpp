@@ -1,4 +1,5 @@
 #include <codegen/x86/RedZoneFramer.hpp>
+#include <codegen/CodegenException.hpp>
 #include <codegen/IInstructionScanner.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <algorithm>
@@ -55,6 +56,10 @@ bool pushesOrPops(const std::uint8_t* code, const Insn& insn) {
     if (info.IsTwoByteOpcode) return info.Opcode == 0xa0 || info.Opcode == 0xa1 || info.Opcode == 0xa8 || info.Opcode == 0xa9;
     const auto reg = static_cast<std::uint8_t>((info.ModRmByte >> 3) & 7);
     return (info.Opcode >= 0x50 && info.Opcode <= 0x5f) || info.Opcode == 0x68 || info.Opcode == 0x6a || info.Opcode == 0x9c || info.Opcode == 0x9d || (info.Opcode == 0x8f && info.HasModRm && reg == 0) || (info.Opcode == 0xff && info.HasModRm && reg == 6);
+}
+
+bool segmentAccess(const DecodedInstructionInfo& info) {
+    return info.HasMemoryOperand && (info.SegmentPrefix == 0x64 || info.SegmentPrefix == 0x65);
 }
 
 std::optional<std::int64_t> rspAdjustment(const std::uint8_t* code, const Insn& insn) {
@@ -325,6 +330,7 @@ void frameSegment(
     const std::vector<std::uint8_t>& fileBytes,
     const Domain::ProgramHeader& ph,
     const std::vector<RedZoneFunction>& functions,
+    const std::vector<Domain::CodeRange>& data,
     const std::vector<TrampolineSite>& existing,
     std::vector<TrampolineSite>& sites,
     std::vector<RedZoneDisplacement>& displacements,
@@ -337,20 +343,74 @@ void frameSegment(
     const auto scanner = MakeInstructionScanner();
     const X64InstructionDecoder decoder;
 
-    std::set<std::size_t> targets;
-    for (const auto& match : scanner->ScanCodeSection(seg, 0, seg.size())) {
-        const auto info = decoder.DecodeInstruction(seg.data() + match.Offset, match.Length);
-        if (!info.HasBranchTarget || info.HasRipRelativeDisp || info.FlowKind == ControlFlowKind::Call) continue;
-        const auto target = static_cast<std::int64_t>(match.Offset + match.Length) + info.BranchDisp;
-        if (target >= 0 && static_cast<std::size_t>(target) < seg.size()) targets.insert(static_cast<std::size_t>(target));
+    const auto inSegment = [&](const std::uint64_t begin, const std::uint64_t end) -> std::optional<Domain::CodeRange> {
+        if (end <= begin || end <= ph.MappedAddress || (begin >= ph.MappedAddress && begin - ph.MappedAddress >= segSize)) return std::nullopt;
+        return Domain::CodeRange{std::max(begin, ph.MappedAddress) - ph.MappedAddress, std::min<std::uint64_t>(end - ph.MappedAddress, segSize)};
+    };
+    std::vector<Domain::CodeRange> functionRanges;
+    for (const auto& function : functions)
+        if (const auto range = inSegment(function.Begin, function.End)) functionRanges.push_back(*range);
+    functionRanges = MergeCodeRanges(std::move(functionRanges));
+    std::vector<Domain::CodeRange> dataRanges;
+    for (const auto& range : data)
+        if (const auto inside = inSegment(range.Begin, range.End)) dataRanges.push_back(*inside);
+    dataRanges = MergeCodeRanges(std::move(dataRanges));
+    const auto byBegin = [](const std::uint64_t offset, const Domain::CodeRange& range) { return offset < range.Begin; };
+    const auto byEnd = [](const std::uint64_t offset, const Domain::CodeRange& range) { return offset < range.End; };
+    std::vector<Domain::CodeRange> codeRanges;
+    for (const auto& range : functionRanges) {
+        auto begin = range.Begin;
+        for (auto table = std::upper_bound(dataRanges.begin(), dataRanges.end(), begin, byEnd); table != dataRanges.end() && table->Begin < range.End; ++table) {
+            if (begin < table->Begin) codeRanges.push_back({begin, table->Begin});
+            begin = std::max(begin, table->End);
+        }
+        if (begin < range.End) codeRanges.push_back({begin, range.End});
     }
+    if (codeRanges.empty()) return;
+    const auto inFunction = [&](const std::size_t offset) {
+        const auto range = std::upper_bound(functionRanges.begin(), functionRanges.end(), offset, byBegin);
+        return range != functionRanges.begin() && offset < std::prev(range)->End;
+    };
+
+    std::set<std::size_t> targets;
+    const auto addTarget = [&](const std::size_t at, const DecodedInstructionInfo& info) {
+        if (!info.HasBranchTarget || info.HasRipRelativeDisp || info.FlowKind == ControlFlowKind::Call) return;
+        const auto target = static_cast<std::int64_t>(at + info.Length) + info.BranchDisp;
+        if (target >= 0 && static_cast<std::size_t>(target) < seg.size() && inFunction(static_cast<std::size_t>(target))) targets.insert(static_cast<std::size_t>(target));
+    };
+    std::size_t decodedTo = 0;
+    std::set<std::size_t> decodedGaps;
+    const auto decodeEveryOffset = [&](const std::size_t from) {
+        const auto next = std::upper_bound(codeRanges.begin(), codeRanges.end(), from, byBegin);
+        const auto gap = next == codeRanges.begin() ? std::size_t{0} : static_cast<std::size_t>(std::prev(next)->End);
+        if (!decodedGaps.insert(gap).second) return;
+        const auto gapEnd = next == codeRanges.end() ? seg.size() : static_cast<std::size_t>(next->Begin);
+        for (auto at = gap; at < gapEnd; ++at) {
+            try {
+                addTarget(at, decoder.DecodeInstruction(seg.data() + at, seg.size() - at));
+            } catch (const CodegenException&) {
+            }
+        }
+    };
+    MakeInstructionScanner({}, codeRanges)->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) {
+        const auto at = static_cast<std::size_t>(match.Offset);
+        if (at > decodedTo) decodeEveryOffset(decodedTo);
+        addTarget(at, decoder.DecodeInstruction(seg.data() + at, match.Length));
+        decodedTo = at + match.Length;
+    });
+    if (decodedTo < seg.size()) decodeEveryOffset(decodedTo);
+    for (const auto& range : dataRanges) decodeEveryOffset(static_cast<std::size_t>(range.Begin));
+    const auto dataStart = [&](const std::size_t begin, const std::size_t end) {
+        const auto table = std::upper_bound(dataRanges.begin(), dataRanges.end(), begin, byEnd);
+        return table == dataRanges.end() || table->Begin >= end ? end : static_cast<std::size_t>(std::max<std::uint64_t>(table->Begin, begin));
+    };
     std::vector<std::pair<std::size_t, std::size_t>> taken;
     for (const auto& site : existing) {
-        if (site.Address < ph.MappedAddress || site.Address >= ph.MappedAddress + segSize) continue;
+        if (site.Address < ph.MappedAddress || site.Address - ph.MappedAddress >= segSize) continue;
         const auto at = static_cast<std::size_t>(site.Address - ph.MappedAddress);
         taken.emplace_back(at, at + site.Length);
     }
-    const auto overlapsTrampoline = [&](const std::size_t begin, const std::size_t end) {
+    const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
         return std::any_of(taken.begin(), taken.end(), [&](const auto& range) { return begin < range.second && range.first < end; });
     };
     const auto targetInside = [&](const std::size_t begin, const std::size_t end) {
@@ -360,31 +420,19 @@ void frameSegment(
     for (const auto& function : functions) {
         if (function.Begin < ph.MappedAddress || function.End <= function.Begin || function.End - ph.MappedAddress > segSize) continue;
         const auto start = static_cast<std::size_t>(function.Begin - ph.MappedAddress);
-        const auto limit = static_cast<std::size_t>(function.End - ph.MappedAddress);
+        const auto fdeEnd = static_cast<std::size_t>(function.End - ph.MappedAddress);
+        const auto limit = dataStart(start, fdeEnd);
         ++report.Functions;
         const auto skip = [&](const char* reason) { ++report.Skipped[reason]; };
 
         const std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(limit));
         std::vector<Insn> body;
-        std::vector<std::pair<std::size_t, std::size_t>> segmentAccesses;
         const auto matches = scanner->ScanCodeSection(code, 0, code.size());
         const auto int3 = [&](const auto& match) { return code[match.Offset] == 0xcc && match.Length == 1; };
         for (std::size_t m = 0; m < matches.size(); ++m) {
             if (int3(matches[m]) && std::all_of(matches.begin() + static_cast<std::ptrdiff_t>(m), matches.end(), int3)) break;
             body.push_back({start + static_cast<std::size_t>(matches[m].Offset), matches[m].Length, decoder.DecodeInstruction(code.data() + matches[m].Offset, matches[m].Length)});
-            const auto& insn = body.back();
-            if (insn.Info.HasMemoryOperand && (insn.Info.SegmentPrefix == 0x64 || insn.Info.SegmentPrefix == 0x65))
-                segmentAccesses.emplace_back(insn.Offset, insn.Offset + insn.Length);
         }
-        constexpr auto segmentAccessOverlap = "overlaps an FS/GS memory access";
-        const auto overlapsSegmentAccess = [&](const std::size_t begin, const std::size_t end) {
-            return std::any_of(segmentAccesses.begin(), segmentAccesses.end(),
-                [&](const auto& range) { return begin < range.second && range.first < end; });
-        };
-        const auto overlapReason = [&](const std::size_t begin, const std::size_t end) -> const char* {
-            if (overlapsTrampoline(begin, end)) return "overlaps another stub";
-            return overlapsSegmentAccess(begin, end) ? segmentAccessOverlap : nullptr;
-        };
         if (body.size() < 3) continue;
         const auto at = [&](const std::size_t k) { return seg.data() + body[k].Offset; };
         const bool rbpPrologue = body[0].Length == 1 && at(0)[0] == 0x55 && body[1].Length == 3 && std::memcmp(at(1), "\x48\x89\xe5", 3) == 0;
@@ -447,9 +495,11 @@ void frameSegment(
                 if (use.RegisterRsp) { reason = "other use of rsp"; continue; }
                 if (use.RspBased) {
                     if (code[insn.Info.OpcodeOffset] == 0x62) { reason = "rsp operand that cannot move with rsp"; continue; }
-                    if (const auto* overlap = overlapReason(insn.Offset, insn.Offset + insn.Length)) { reason = overlap; continue; }
-                    if (auto moved = movedDisplacement(use, shift)) moves.emplace(k, std::pair{insn.Offset + use.DispOffset, std::move(*moved)});
-                    else stubbed.push_back(k);
+                    if (overlapsExisting(insn.Offset, insn.Offset + insn.Length)) { reason = "overlaps another stub"; continue; }
+                    if (auto moved = movedDisplacement(use, shift)) {
+                        if (segmentAccess(insn.Info)) { reason = "overlaps an FS/GS memory access"; continue; }
+                        moves.emplace(k, std::pair{insn.Offset + use.DispOffset, std::move(*moved)});
+                    } else stubbed.push_back(k);
                 }
             }
             if (flow == ControlFlowKind::IndirectJump) { reason = "indirect jump"; continue; }
@@ -470,7 +520,7 @@ void frameSegment(
                 while (exit.End - exit.Begin < kJumpBytes && exit.First > p) {
                     const auto j = exit.First - 1;
                     const auto& prior = body[j];
-                    if (prior.Offset + prior.Length != exit.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || prior.Info.HasRipRelativeDisp || frees.contains(j) || pushesOrPops(at(j), prior)) break;
+                    if (prior.Offset + prior.Length != exit.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || prior.Info.HasRipRelativeDisp || frees.contains(j) || pushesOrPops(at(j), prior) || segmentAccess(prior.Info)) break;
                     const auto priorUse = memoryUse(at(j), prior);
                     const auto bytes = priorUse.RspBased ? withDisplacement(at(j), prior, priorUse, priorUse.RspDisp + shift) : std::vector<std::uint8_t>(at(j), at(j) + prior.Length);
                     if (!bytes) break;
@@ -486,6 +536,7 @@ void frameSegment(
         }
         if (!leaf || !redZone) continue;
         ++report.RedZoneFunctions;
+        if (reason == nullptr && limit != fdeEnd) reason = "data inside the function";
         const auto prologueEnd = p > 0 ? body[p - 1].Offset + body[p - 1].Length : start;
         if (reason == nullptr && std::any_of(stackMoves.begin(), stackMoves.end(), [&](const std::size_t k) { return std::none_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return exit.Begin <= body[k].Offset && body[k].Offset < exit.End; }); })) reason = "push or pop inside the body";
         auto entryEnd = prologueEnd;
@@ -494,7 +545,7 @@ void frameSegment(
         std::size_t entryOperands = 0;
         while (entryEnd - start < kJumpBytes && entryLast < body.size()) {
             const auto& covered = body[entryLast];
-            if (covered.Offset != entryEnd || covered.Info.FlowKind != ControlFlowKind::Sequential || covered.Info.HasRipRelativeDisp || frees.contains(entryLast) || pushesOrPops(at(entryLast), covered)) break;
+            if (covered.Offset != entryEnd || covered.Info.FlowKind != ControlFlowKind::Sequential || covered.Info.HasRipRelativeDisp || frees.contains(entryLast) || pushesOrPops(at(entryLast), covered) || segmentAccess(covered.Info)) break;
             if (std::any_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return covered.Offset < exit.End && exit.Begin < covered.Offset + covered.Length; })) break;
             const auto use = memoryUse(at(entryLast), covered);
             const auto bytes = use.RspBased ? withDisplacement(at(entryLast), covered, use, use.RspDisp + shift) : std::vector<std::uint8_t>(at(entryLast), at(entryLast) + covered.Length);
@@ -509,13 +560,7 @@ void frameSegment(
         if (reason == nullptr && entryEnd != prologueEnd && targets.contains(start)) reason = "branch to the start of a widened prologue";
         if (reason == nullptr && exits.empty()) reason = "no ret exit";
         if (reason == nullptr && std::any_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return exit.Begin < entryEnd; })) reason = "prologue shorter than a jump";
-        if (reason == nullptr) {
-            reason = overlapReason(start, entryEnd);
-            for (const auto& exit : exits) {
-                if (reason != nullptr) break;
-                reason = overlapReason(exit.Begin, exit.End);
-            }
-        }
+        if (reason == nullptr && (overlapsExisting(start, entryEnd) || std::any_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return overlapsExisting(exit.Begin, exit.End); }))) reason = "overlaps another stub";
         const auto carried = [&](const std::size_t k) {
             moves.erase(k);
             stubbed.erase(std::remove(stubbed.begin(), stubbed.end(), k), stubbed.end());
@@ -536,7 +581,7 @@ void frameSegment(
                 OperandStub stub{k, k, body[k].Offset, body[k].Offset, {}};
                 while (stub.Last < body.size() && stub.End - stub.Begin < kJumpBytes) {
                     const auto& covered = body[stub.Last];
-                    if (covered.Offset != stub.End || covered.Info.FlowKind != ControlFlowKind::Sequential || (covered.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(stub.Last)) break;
+                    if (covered.Offset != stub.End || covered.Info.FlowKind != ControlFlowKind::Sequential || (covered.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(stub.Last) || segmentAccess(covered.Info)) break;
                     const auto use = memoryUse(at(stub.Last), covered);
                     const auto bytes = use.RspBased ? withDisplacement(at(stub.Last), covered, use, use.RspDisp + shift) : std::vector<std::uint8_t>(at(stub.Last), at(stub.Last) + covered.Length);
                     if (!bytes) break;
@@ -548,7 +593,7 @@ void frameSegment(
                 while (stub.End - stub.Begin < kJumpBytes && stub.First > p) {
                     const auto j = stub.First - 1;
                     const auto& prior = body[j];
-                    if (prior.Offset + prior.Length != stub.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || (prior.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(j)) break;
+                    if (prior.Offset + prior.Length != stub.Begin || prior.Info.FlowKind != ControlFlowKind::Sequential || (prior.Info.HasRipRelativeDisp && !ripRelative) || frees.contains(j) || segmentAccess(prior.Info)) break;
                     const auto use = memoryUse(at(j), prior);
                     const auto bytes = use.RspBased ? withDisplacement(at(j), prior, use, use.RspDisp + shift) : std::vector<std::uint8_t>(at(j), at(j) + prior.Length);
                     if (!bytes) break;
@@ -559,18 +604,14 @@ void frameSegment(
                 }
                 return stub;
             };
-            const auto stubFailure = [&](const OperandStub& stub) -> const char* {
-                if (stub.End - stub.Begin < kJumpBytes || targetInside(stub.Begin, stub.End) || overlapsSite(stub.Begin, stub.End) || overlapsTrampoline(stub.Begin, stub.End))
-                    return "rsp operand that cannot move and has no room for a stub";
-                return overlapsSegmentAccess(stub.Begin, stub.End) ? segmentAccessOverlap : nullptr;
+            const auto fits = [&](const OperandStub& stub) {
+                return stub.First <= k && stub.Last > k && stub.End - stub.Begin >= kJumpBytes && !targetInside(stub.Begin, stub.End) && !overlapsSite(stub.Begin, stub.End) && !overlapsExisting(stub.Begin, stub.End);
             };
             auto stub = grow(false);
-            if (const auto* firstFailure = stubFailure(stub)) {
-                stub = grow(true);
-                if (const auto* secondFailure = stubFailure(stub)) {
-                    reason = firstFailure == segmentAccessOverlap ? firstFailure : secondFailure;
-                    continue;
-                }
+            if (!fits(stub)) stub = grow(true);
+            if (!fits(stub)) {
+                reason = "rsp operand that cannot move and has no room for a stub";
+                continue;
             }
             std::size_t position = 0;
             for (auto j = stub.First; j < stub.Last; ++j) {
@@ -643,10 +684,11 @@ std::vector<TrampolineSite> FrameRedZoneFunctions(
     const std::vector<RedZoneFunction>& functions,
     const std::vector<TrampolineSite>& existing,
     RedZoneFrameReport& report,
-    std::vector<RedZoneDisplacement>& displacements
+    std::vector<RedZoneDisplacement>& displacements,
+    const std::vector<Domain::CodeRange>& data
 ) {
     std::vector<TrampolineSite> sites;
-    for (const auto& ph : codeSegments) frameSegment(fileBytes, ph, functions, existing, sites, displacements, report);
+    for (const auto& ph : codeSegments) frameSegment(fileBytes, ph, functions, data, existing, sites, displacements, report);
     return sites;
 }
 
