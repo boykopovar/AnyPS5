@@ -2,6 +2,8 @@
 
 #include "SceTypes.hpp"
 
+struct NpAllocator;
+
 using NpStateCallback = void (APS5_VABI *)(int userId, uint32_t state, NpId* npId, void* userdata);
 
 using NpStateCallbackA = void (APS5_VABI *)(int userId, uint32_t state, void* userdata);
@@ -276,6 +278,11 @@ int APS5_VABI sceNpInGameMessageTerminate(std::int32_t libCtxId);
 int APS5_VABI sceNpSnsFacebookCreateRequest();
 int APS5_VABI sceNpSnsFacebookDeleteRequest();
 int APS5_VABI sceNpSnsFacebookGetAccessToken();
+int APS5_VABI sceNpTpipAbortRequest();
+int APS5_VABI sceNpTpipCheckPlus();
+int APS5_VABI sceNpTpipCheckPremium();
+int APS5_VABI sceNpTpipCreateRequest();
+int APS5_VABI sceNpTpipDeleteRequest();
 
 int APS5_VABI _ZN3sce2np10NpOnlineId13GetNpOnlineIdERKNS0_4UserEP13SceNpOnlineId(const UserObject* user, SceNpOnlineId* out);
 int APS5_VABI _ZN3sce2np10NpOnlineId13GetNpOnlineIdERKNS0_4UserEPS1_(const UserObject* user, NpOnlineIdObject* out);
@@ -380,20 +387,20 @@ int APS5_VABI _ZThn16_N3sce2np11NpHttpTransD0Ev(void);
 int APS5_VABI _ZThn16_N3sce2np11NpHttpTransD1Ev(void);
 int APS5_VABI _ZThn8_N3sce2np11NpHttpTransD0Ev(void);
 int APS5_VABI _ZThn8_N3sce2np11NpHttpTransD1Ev(void);
-int APS5_VABI _sceNpIpcCreateMemoryFromKernel(void);
-int APS5_VABI _sceNpIpcCreateMemoryFromPool(void);
-int APS5_VABI _sceNpIpcDestroyMemory(void);
-int APS5_VABI _sceNpIpcFreeImpl(void);
-int APS5_VABI _sceNpIpcGetNpMemAllocator(void);
-int APS5_VABI _sceNpIpcMallocImpl(void);
-int APS5_VABI _sceNpIpcReallocImpl(void);
-int APS5_VABI _sceNpManagerCreateMemoryFromKernel(void);
-int APS5_VABI _sceNpManagerCreateMemoryFromPool(void);
-int APS5_VABI _sceNpManagerDestroyMemory(void);
-int APS5_VABI _sceNpManagerFreeImpl(void);
-int APS5_VABI _sceNpManagerGetNpMemAllocator(void);
-int APS5_VABI _sceNpManagerMallocImpl(void);
-int APS5_VABI _sceNpManagerReallocImpl(void);
+int APS5_VABI _sceNpIpcCreateMemoryFromKernel(std::uint64_t size, const char* name);
+int APS5_VABI _sceNpIpcCreateMemoryFromPool(std::uint64_t size, void* base, const char* name);
+int APS5_VABI _sceNpIpcDestroyMemory();
+void APS5_VABI _sceNpIpcFreeImpl(void* pointer, void* context);
+NpAllocator* APS5_VABI _sceNpIpcGetNpMemAllocator();
+void* APS5_VABI _sceNpIpcMallocImpl(std::size_t size, void* context);
+void* APS5_VABI _sceNpIpcReallocImpl(void* pointer, std::size_t size, void* context);
+int APS5_VABI _sceNpManagerCreateMemoryFromKernel(std::uint64_t size, const char* name);
+int APS5_VABI _sceNpManagerCreateMemoryFromPool(std::uint64_t size, void* base, const char* name);
+int APS5_VABI _sceNpManagerDestroyMemory();
+void APS5_VABI _sceNpManagerFreeImpl(void* pointer, void* context);
+NpAllocator* APS5_VABI _sceNpManagerGetNpMemAllocator();
+void* APS5_VABI _sceNpManagerMallocImpl(std::size_t size, void* context);
+void* APS5_VABI _sceNpManagerReallocImpl(void* pointer, std::size_t size, void* context);
 int APS5_VABI sceNpManagerIntGetOnlineIdByAccountId(std::uint64_t accountId, NpOnlineId* onlineId);
 int APS5_VABI sceNpManagerIntLoginGetAccessTokenViaImplicitFlow(void);
 int APS5_VABI sceNpManagerIntLoginGetAccountId(void);
