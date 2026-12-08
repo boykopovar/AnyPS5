@@ -287,26 +287,6 @@ std::size_t MatchedPrefix(std::string_view first, std::string_view second, std::
     }
 }
 
-bool GlobMatch(std::string_view glob, std::string_view text) {
-    while (!glob.empty()) {
-        const char c = glob.front();
-        glob.remove_prefix(1);
-        if (c == '*') {
-            if (glob.empty()) return true;
-            if (glob.find('*') == std::string_view::npos) {
-                if (text.size() < glob.size()) return false;
-                text.remove_prefix(text.size() - glob.size());
-            }
-            for (; !text.empty(); text.remove_prefix(1))
-                if (GlobMatch(glob, text)) return true;
-            return false;
-        }
-        if (text.empty() || (c != '?' && text.front() != c)) return false;
-        text.remove_prefix(1);
-    }
-    return text.empty();
-}
-
 FcLangResult CompareLanguages(std::string_view first, std::string_view second) {
     const auto at = [](std::string_view value, std::size_t index) {
         return index < value.size() ? Lower(static_cast<unsigned char>(value[index])) : 0;
@@ -755,7 +735,7 @@ double Compare(Matcher matcher, const PatternValue& first, const PatternValue& s
         best = PatternValue(second);
         if (first.text == second.text) return 0.0;
         if (CompareIgnoringCase(first.text, second.text) == 0) return 1.0;
-        return GlobMatch(first.text, second.text) ? 2.0 : 3.0;
+        return FontconfigGlobMatch_nid_no_patch(first.text, second.text) ? 2.0 : 3.0;
     case Matcher::None: break;
     }
     NotImplemented_nid_no_patch(__func__);
@@ -1225,4 +1205,34 @@ std::string FontconfigDowncase_nid_no_patch(std::string_view text) {
     std::string result;
     while (const auto c = walker.Next()) result.push_back(static_cast<char>(c));
     return result;
+}
+
+bool FontconfigGlobMatch_nid_no_patch(std::string_view glob, std::string_view text) {
+    std::size_t gi = 0, ti = 0, star = std::string_view::npos, match = 0;
+    while (ti < text.size()) {
+        if (gi < glob.size() && glob[gi] == '*') {
+            star = gi++;
+            match = ti;
+        } else if (gi < glob.size() && (glob[gi] == '?' || glob[gi] == text[ti])) {
+            ++gi;
+            ++ti;
+        } else if (star != std::string_view::npos) {
+            gi = star + 1;
+            ti = ++match;
+        } else {
+            return false;
+        }
+    }
+    while (gi < glob.size() && glob[gi] == '*') ++gi;
+    return gi == glob.size();
+}
+
+std::vector<FcValue> FontconfigPatternValues_nid_no_patch(const FcPattern* pattern, std::string_view object) {
+    const auto& validated = RequirePattern(pattern, __func__);
+    const auto entry = FindObject(validated.objects, object);
+    std::vector<FcValue> values;
+    if (entry == validated.objects.end()) return values;
+    values.reserve(entry->second.size());
+    for (const auto& item : entry->second) values.push_back(item.View());
+    return values;
 }

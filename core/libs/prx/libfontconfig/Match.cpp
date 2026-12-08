@@ -169,26 +169,6 @@ std::size_t MatchedPrefixWithDelims(std::string_view first, std::string_view sec
     }
 }
 
-bool GlobMatch(std::string_view glob, std::string_view text) {
-    std::size_t gi = 0, ti = 0, star = std::string_view::npos, match = 0;
-    while (ti < text.size()) {
-        if (gi < glob.size() && (glob[gi] == '?' || glob[gi] == text[ti])) {
-            ++gi;
-            ++ti;
-        } else if (gi < glob.size() && glob[gi] == '*') {
-            star = gi++;
-            match = ti;
-        } else if (star != std::string_view::npos) {
-            gi = star + 1;
-            ti = ++match;
-        } else {
-            return false;
-        }
-    }
-    while (gi < glob.size() && glob[gi] == '*') ++gi;
-    return gi == glob.size();
-}
-
 FcLangResult CompareLangTags(std::string_view first, std::string_view second) {
     const auto at = [](std::string_view value, std::size_t index) {
         return index < value.size() ? Lower(static_cast<unsigned char>(value[index])) : static_cast<unsigned char>(0);
@@ -316,22 +296,12 @@ double CompareValues(MatcherKind kind, const FcValue& first, const FcValue& seco
         const auto s2 = StringView(second.u.s);
         if (s1 == s2) return 0.0;
         if (CompareIgnoringCase(s1, s2) == 0) return 1.0;
-        return GlobMatch(s1, s2) ? 2.0 : 3.0;
+        return FontconfigGlobMatch_nid_no_patch(s1, s2) ? 2.0 : 3.0;
     }
     case MatcherKind::Family:
         return -1.0;
     }
     return -1.0;
-}
-
-std::vector<FcValue> ReadObjectValues(const FcPattern* pattern, const char* object) {
-    std::vector<FcValue> values;
-    for (int id = 0;; ++id) {
-        FcValue value{};
-        if (FcPatternGet_nid_postfix(pattern, object, id, &value) != FcResultMatch) break;
-        values.push_back(value);
-    }
-    return values;
 }
 
 std::vector<FcPattern*> ReadFontSets(FcFontSet** sets, int nsets, const char* caller) {
@@ -364,7 +334,7 @@ struct CompareContext {
 CompareContext BuildCompareContext(const FcPattern* pattern) {
     CompareContext ctx;
     for (const auto& entry : MatcherTable) {
-        auto values = ReadObjectValues(pattern, entry.object);
+        auto values = FontconfigPatternValues_nid_no_patch(pattern, entry.object);
         if (values.empty()) continue;
         if (entry.kind == MatcherKind::Family) {
             for (std::size_t i = 0; i < values.size(); ++i) {
@@ -381,7 +351,7 @@ CompareContext BuildCompareContext(const FcPattern* pattern) {
 bool ScoreFont(const CompareContext& ctx, const FcPattern* font, std::array<double, PriEnd>& score) {
     score.fill(0.0);
     for (const auto& prop : ctx.properties) {
-        const auto fontValues = ReadObjectValues(font, prop.matcher->object);
+        const auto fontValues = FontconfigPatternValues_nid_no_patch(font, prop.matcher->object);
         if (fontValues.empty()) continue;
         if (prop.matcher->kind == MatcherKind::Family) {
             double strongValue = 1e99;

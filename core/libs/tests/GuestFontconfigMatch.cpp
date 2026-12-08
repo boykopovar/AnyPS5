@@ -338,16 +338,41 @@ static void TestGlobAndNonStringFamily() {
     const std::string matchFile = mismatchFile + 'b';
 
     auto* fMismatch = MakeFont("GlobFont", "NoMatch", 80, 0, 100, "en", {'a'}, mismatchFile.c_str());
-    auto* fMatch = MakeFont("GlobFont", "Match", 80, 0, 100, "en", {'a'}, matchFile.c_str());
-    CHECK(FcFontSetAdd(set, fMismatch) && FcFontSetAdd(set, fMatch));
+    FcFontSet* soleSets[] = {set};
+    CHECK(FcFontSetAdd(set, fMismatch));
     FcPatternDestroy_nid_postfix(fMismatch);
-    FcPatternDestroy_nid_postfix(fMatch);
 
     auto* query = FcPatternCreate();
     CHECK(query != nullptr && FcPatternAddString(query, "file", Text(pathologicalGlob.c_str())));
-    FcFontSet* sets[] = {set};
     FcResult result = FcResultNoMatch;
-    auto* matched = FcFontSetMatch(nullptr, sets, 1, query, &result);
+    auto* matched = FcFontSetMatch(nullptr, soleSets, 1, query, &result);
+    CHECK(matched != nullptr && result == FcResultMatch && StringIs(matched, "style", 0, "NoMatch"));
+    FcPatternDestroy_nid_postfix(matched);
+
+    auto* fMatch = MakeFont("GlobFont", "Match", 80, 0, 100, "en", {'a'}, matchFile.c_str());
+    CHECK(FcFontSetAdd(set, fMatch));
+    FcPatternDestroy_nid_postfix(fMatch);
+
+    result = FcResultNoMatch;
+    matched = FcFontSetMatch(nullptr, soleSets, 1, query, &result);
+    CHECK(matched != nullptr && result == FcResultMatch && StringIs(matched, "style", 0, "Match"));
+    FcPatternDestroy_nid_postfix(matched);
+    FcPatternDestroy_nid_postfix(query);
+    FcFontSetDestroy(set);
+
+    set = FcFontSetCreate();
+    CHECK(set != nullptr);
+    auto* fLiteralStarMismatch = MakeFont("StarFont", "NoMatch", 80, 0, 100, "en", {'a'}, "*b");
+    auto* fLiteralStarMatch = MakeFont("StarFont", "Match", 80, 0, 100, "en", {'a'}, "*ba");
+    CHECK(FcFontSetAdd(set, fLiteralStarMismatch) && FcFontSetAdd(set, fLiteralStarMatch));
+    FcPatternDestroy_nid_postfix(fLiteralStarMismatch);
+    FcPatternDestroy_nid_postfix(fLiteralStarMatch);
+
+    query = FcPatternCreate();
+    CHECK(query != nullptr && FcPatternAddString(query, "file", Text("*a")));
+    FcFontSet* starSets[] = {set};
+    result = FcResultNoMatch;
+    matched = FcFontSetMatch(nullptr, starSets, 1, query, &result);
     CHECK(matched != nullptr && result == FcResultMatch && StringIs(matched, "style", 0, "Match"));
     FcPatternDestroy_nid_postfix(matched);
     FcPatternDestroy_nid_postfix(query);
