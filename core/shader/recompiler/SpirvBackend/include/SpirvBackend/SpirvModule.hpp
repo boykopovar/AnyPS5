@@ -66,6 +66,7 @@ public:
     void BeginCapture();
     [[nodiscard]] std::vector<std::uint32_t> EndCapture();
     [[nodiscard]] bool Capturing() const { return capturing; }
+    [[nodiscard]] std::span<const std::uint32_t> ExtInstImportWords() const { return extInstImports; }
     void AppendCaptured(std::span<const std::uint32_t> words);
     void AbandonCapture() noexcept;
     void AppendHelperFunction(std::span<const std::uint32_t> words);

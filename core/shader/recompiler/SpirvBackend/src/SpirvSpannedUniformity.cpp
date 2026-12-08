@@ -108,9 +108,9 @@ bool Inlinable(const Function& function) {
 }
 
 template<typename TVisitor>
-void VisitIds(Instruction& instruction, const TVisitor& visit) {
+void VisitIds(const IdOnlyExtInstImports& imports, Instruction& instruction, const TVisitor& visit) {
     std::unordered_set<std::size_t> indices;
-    VisitIdOperands(instruction, 1u, [&](std::size_t index) { indices.insert(index); });
+    if (!VisitIdOperands(instruction, 1u, imports, [&](std::size_t index) { indices.insert(index); })) throw std::runtime_error("an outlined SPIR-V function holds an instruction whose id operands are not known");
     bool hasResult = false;
     bool hasType = false;
     spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
@@ -149,7 +149,7 @@ bool InlineInto(Module& module, Function& caller, const std::unordered_map<std::
                 if (index != 0u) blocks.push_back({rename.at(function.blocks[index].label), {}});
                 for (const auto& body : function.blocks[index].body) {
                     auto copy = body;
-                    VisitIds(copy, [&](std::uint32_t& id) {
+                    VisitIds(module.extInstImports, copy, [&](std::uint32_t& id) {
                         if (const auto found = rename.find(id); found != rename.end()) id = found->second;
                     });
                     if (Opcode(copy) == spv::OpReturn) continue;

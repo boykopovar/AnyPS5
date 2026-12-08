@@ -326,6 +326,7 @@ void SpirvModule::ApplyFunctionReplacements() {
         for (const auto id : functionReplacements[index].removed) owners.emplace(id, index);
     }
     std::vector<bool> kept(functionReplacements.size(), true);
+    const auto imports = SpirvInstructions::ExtInstImportsOf(extInstImports);
     const auto scan = [&](const std::vector<std::uint32_t>& stream, bool entry) {
         std::size_t next = 0;
         for (std::size_t offset = 0; offset < stream.size();) {
@@ -337,10 +338,13 @@ void SpirvModule::ApplyFunctionReplacements() {
             const auto count = stream[offset] >> spv::WordCountShift;
             if (count == 0u || count > stream.size() - offset) throw std::runtime_error("SpirvModule malformed instruction while checking replacements");
             const std::span<const std::uint32_t> instruction(stream.data() + offset, count);
-            SpirvInstructions::VisitIdOperands(instruction, 1u, [&](std::size_t operand) {
+            const auto use = [&](std::size_t operand) {
                 if (operand >= instruction.size()) return;
                 if (const auto found = owners.find(instruction[operand]); found != owners.end()) kept[found->second] = false;
-            });
+            };
+            if (!SpirvInstructions::VisitIdOperands(instruction, 1u, imports, use)) {
+                for (std::size_t operand = 1u; operand < instruction.size(); ++operand) use(operand);
+            }
             offset += count;
         }
     };

@@ -12,6 +12,8 @@
 namespace ShaderRecompiler {
 namespace {
 
+using SpirvInstructions::ExtInstImportsOf;
+using SpirvInstructions::IdOnlyExtInstImports;
 using SpirvInstructions::Opcode;
 using SpirvInstructions::Result;
 using SpirvInstructions::VisitIdOperands;
@@ -167,21 +169,23 @@ std::optional<std::size_t> ResultIndex(std::span<const std::uint32_t> instructio
 }
 
 template<typename TVisitor>
-void VisitIds(std::span<const std::uint32_t> instruction, const TVisitor& visit) {
+bool VisitIds(std::span<const std::uint32_t> instruction, const IdOnlyExtInstImports& imports, const TVisitor& visit) {
     bool hasResult = false;
     bool hasType = false;
     spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
     const auto result = ResultIndex(instruction);
     bool typeVisited = !hasType;
     bool resultVisited = !result.has_value();
-    VisitIdOperands(instruction, 1u, [&](std::size_t index) {
+    const bool known = VisitIdOperands(instruction, 1u, imports, [&](std::size_t index) {
         if (index >= instruction.size()) return;
         typeVisited = typeVisited || index == 1u;
         resultVisited = resultVisited || index == *result;
         visit(index);
     });
+    if (!known) return false;
     if (!typeVisited && 1u < instruction.size()) visit(1u);
     if (!resultVisited && *result < instruction.size() && (*result != 1u || !hasType)) visit(*result);
+    return true;
 }
 
 }
@@ -210,12 +214,13 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     const std::span<const std::uint32_t> words(captured);
     const auto instructions = Parse(words);
     if (instructions.empty()) return keepInline();
+    const auto imports = ExtInstImportsOf(state.module.ExtInstImportWords());
     std::unordered_set<std::uint32_t> defined;
     defined.reserve(instructions.size());
     std::size_t resultDefinitions = 0;
     for (const auto& instruction : instructions) {
         const auto body = At(words, instruction);
-        if (!Outlinable(Opcode(body))) return keepInline();
+        if (!Outlinable(Opcode(body)) || !VisitIds(body, imports, [](std::size_t) {})) return keepInline();
         if (const auto index = ResultIndex(body)) {
             if (!defined.insert(body[*index]).second) return keepInline();
             if (body[*index] == result) ++resultDefinitions;
@@ -229,7 +234,7 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     std::unordered_set<std::uint32_t> candidates;
     for (const auto& instruction : instructions) {
         const auto body = At(words, instruction);
-        VisitIds(body, [&](std::size_t index) {
+        VisitIds(body, imports, [&](std::size_t index) {
             const auto id = body[index];
             if (id == 0u || defined.contains(id) || id == label || global(id)) return;
             if (candidates.insert(id).second) order.push_back(id);
@@ -262,7 +267,7 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
         const auto body = At(words, instruction);
         const auto start = key.size();
         key.insert(key.end(), body.begin(), body.end());
-        VisitIds(body, [&](std::size_t index) {
+        VisitIds(body, imports, [&](std::size_t index) {
             auto& word = key[start + index];
             if (word != 0u && !global(word)) word = number(word);
         });
@@ -314,7 +319,7 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
             const auto body = At(words, instruction);
             const auto start = helper.size();
             helper.insert(helper.end(), body.begin(), body.end());
-            VisitIds(body, [&](std::size_t index) {
+            VisitIds(body, imports, [&](std::size_t index) {
                 const auto found = rename.find(helper[start + index]);
                 if (found != rename.end()) helper[start + index] = found->second;
             });
