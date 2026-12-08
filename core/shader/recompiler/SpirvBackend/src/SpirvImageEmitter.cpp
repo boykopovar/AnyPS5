@@ -658,6 +658,36 @@ std::uint32_t MirroredUnnormalizedCoord(SpirvValueEmitContext& ctx, const Sample
     return result;
 }
 
+std::uint32_t HalfBorderUnnormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes) {
+    auto& state = ctx.state;
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto components = setup.dimensionInfo.spatialComponents;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, LoadSampledImageDescriptor(state, access.mem.resource), ConstantU32(state, 0u));
+    std::array<std::uint32_t, 2> values{};
+    for (std::uint32_t index = 0; index < components; ++index) {
+        auto x = coord;
+        auto extent = size;
+        if (components != 1u) {
+            x = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, f32, x, coord, index);
+            extent = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, extent, size, index);
+        }
+        const auto clamped = state.module.AllocateId();
+        state.module.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state), GLSLstd450FClamp, x, ConstantF32(state, 0u), Unary(state, spv::OpConvertUToF, f32, extent));
+        const auto halfBorder = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, axes, ConstantU32(state, 1u << index)), ConstantU32(state, 0u));
+        values[index] = Select(state, f32, halfBorder, clamped, x);
+    }
+    if (components == 1u) return values[0];
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), result, values[0], values[1]);
+    return result;
+}
+
 std::uint32_t HorizontalOffsets(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
     const auto components = RdnaImageDimensionInfoFor(access.image.dimension).spatialComponents;
@@ -1757,9 +1787,81 @@ void EmitPackedByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
     });
 }
 
+void EmitByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    const auto elements = access.mem.imageByElements;
+    const auto components = elements != 0u ? access.mem.dataDwords / elements : 0u;
+    if (access.image.dimension != RdnaImageDimension::Dim2D || components == 0u || components * elements != access.mem.dataDwords || access.mem.dataDwords > 4u || access.mem.dataBits != 32u) {
+        ctx.Fail(access.inst, "is a MIMG BY2/BY4 store outside the measured 2D, 32-bit data subset");
+    }
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto condition = ctx.Arg(access.inst, 3);
+    EmitIfCondition(state, condition, [&]() {
+        const auto image = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
+        const auto x = AddressU32(ctx, access, 0);
+        const auto y = AddressU32(ctx, access, 1);
+        const auto lod = LodU32(ctx, access);
+        const auto shiftLod = Select(state, TypeU32(state), Binary(state, spv::OpUGreaterThan, TypeBool(state), lod, ConstantU32(state, 31u)), ConstantU32(state, 31u), lod);
+        const auto size = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageQuerySize, ImageViewSizeType(state, access.image.dimension), size, image);
+        const auto levelExtent = [&](std::uint32_t axis) {
+            const auto base = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), base, size, axis);
+            const auto shifted = Binary(state, spv::OpShiftRightLogical, TypeU32(state), base, shiftLod);
+            return Select(state, TypeU32(state), Binary(state, spv::OpUGreaterThan, TypeBool(state), shifted, ConstantU32(state, 1)), shifted, ConstantU32(state, 1));
+        };
+        const auto width = levelExtent(0u);
+        const auto height = levelExtent(1u);
+        auto inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), x, width), Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), Binary(state, spv::OpISub, TypeU32(state), width, x), ConstantU32(state, elements)));
+        inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), y, height));
+        if (access.image.mipMode == ImageMipMode::DynamicStorage) {
+            const auto count = state.registrationModules ? RuntimeMipCount(state, access.mem.resource) : state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MipCountBase + access.mem.resource, access.image.mipCount);
+            inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), lod, count));
+        }
+        const auto u32 = TypeU32(state);
+        const auto boolean = TypeBool(state);
+        const auto texelBytes = access.image.byTexelBytes;
+        if (texelBytes == 0u || texelBytes * elements > 4u) ctx.Fail(access.inst, "is a MIMG BY2/BY4 store outside the measured byte-sized formats");
+        const auto groupTexels = ConstantU32(state, 4u / texelBytes);
+        const auto lane = Binary(state, spv::OpBitwiseAnd, u32, x, ConstantU32(state, 4u / texelBytes - 1u));
+        const auto data = ctx.Arg(access.inst, 2);
+        MemoryInfo texelMemory = access.mem;
+        texelMemory.dmask = (1u << components) - 1u;
+        texelMemory.dataDwords = components;
+        texelMemory.componentCount = components;
+        const ImageEmitAccess texelAccess{access.inst, texelMemory, access.image, access.address};
+        const bool uintImage = access.image.numericClass == IrTextureNumericClass::Uint;
+        const auto mipLod = access.image.mipMode == ImageMipMode::DynamicStorage ? lod : 0u;
+        for (std::uint32_t element = 0; element < elements; ++element) {
+            const auto enabled = Binary(state, spv::OpLogicalAnd, boolean, inside, Binary(state, spv::OpULessThan, boolean, Binary(state, spv::OpIAdd, u32, lane, ConstantU32(state, element)), groupTexels));
+            EmitIfCondition(state, enabled, [&]() {
+                const auto column = Binary(state, spv::OpIAdd, u32, x, ConstantU32(state, element));
+                const auto coord = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, column, y);
+                std::uint32_t lanes[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
+                for (std::uint32_t component = 0; component < components; ++component) {
+                    const auto value = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, data, element * components + component);
+                    lanes[component] = value;
+                }
+                const auto source = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), source, lanes[0], lanes[1], lanes[2], lanes[3]);
+                auto texel = StoreTexel(ctx, texelAccess, source, uintImage);
+                if (!uintImage && !access.mem.imagePacked && !access.image.atomic && access.image.table == NoTable && !state.registrationModules && access.image.conversionFormat == IrBufferFormat::Invalid) texel = QuantizeStoreTexel(state, access.mem.resource, texel);
+                EmitStorageImageWrite(state, access.mem.resource, mipLod, coord, texel, ImageSampleIndex(ctx, access));
+            });
+        }
+    });
+}
+
 void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (access.mem.imagePacked && access.mem.imageByElements != 0u) {
         EmitPackedByStoreOp(ctx, access);
+        return;
+    }
+    if (access.mem.imageByElements != 0u) {
+        EmitByStoreOp(ctx, access);
         return;
     }
     auto& state = ctx.state;
@@ -2509,9 +2611,10 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     const auto emitSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
         if (!mirrors) return emitDirectSample(coord, mask, arguments, sampleOpcode);
         const auto axes = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u);
-        const auto mirrored = Binary(state, spv::OpINotEqual, TypeBool(state), axes, ConstantU32(state, 0u));
-        return EmitValueIfElse(state, mirrored, resultType, [&] {
-            return emitDirectSample(MirroredUnnormalizedCoord(ctx, setup, coord, axes), mask, arguments, sampleOpcode);
+        const auto halfBorderAxes = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::HalfBorderUnnormalizedBase + mem.sampler, 0u);
+        const auto addressed = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseOr, TypeU32(state), axes, halfBorderAxes), ConstantU32(state, 0u));
+        return EmitValueIfElse(state, addressed, resultType, [&] {
+            return emitDirectSample(HalfBorderUnnormalizedCoord(ctx, access, setup, MirroredUnnormalizedCoord(ctx, setup, coord, axes), halfBorderAxes), mask, arguments, sampleOpcode);
         }, [&] {
             return emitDirectSample(coord, mask, arguments, sampleOpcode);
         });
@@ -3939,7 +4042,7 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
         return a.conversionFormat == b.conversionFormat && (a.conversionFormat == IrBufferFormat::Invalid || a.shaderSwizzle == b.shaderSwizzle);
     }
     if (opcode == IrOpcode::ImageWrite) {
-        if (a.mipMode != b.mipMode) {
+        if (a.mipMode != b.mipMode || (memory.imageByElements != 0u && a.byTexelBytes != b.byTexelBytes)) {
             return false;
         }
         if (memory.imagePacked) {
