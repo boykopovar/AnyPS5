@@ -2687,6 +2687,7 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
 #else
                 Require(mprotect(pointer, bytes, PROT_NONE) == 0, "cannot protect the released stencil plane");
 #endif
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
             }
             ~Released() {
 #ifdef _WIN32
@@ -2695,6 +2696,7 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
 #else
                 mprotect(pointer, bytes, PROT_READ | PROT_WRITE);
 #endif
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
             }
         };
         RetireUnmappedDepth_nid_no_patch(stencil.Address(), stencilBytes);
