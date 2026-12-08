@@ -209,6 +209,31 @@ class MainTests(unittest.TestCase):
         self.run_main(api)
         self.assertFalse([call for call in api.calls if "close" in call])
 
+    def test_failed_pull_requests_are_reported_and_the_rest_are_still_checked(self):
+        api = Api([node(number=7), node(number=8), node(number=9)])
+        real = api.__call__
+
+        def flaky(*args):
+            if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/7/comments":
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 502\n")
+            if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/8/comments":
+                return "many"
+            return real(*args)
+        code, out, err = self.run_main(flaky)
+        self.assertEqual(code, "2 pull requests not checked: #7, #8")
+        self.assertIn("cannot check #7: HTTP 502\n", err)
+        self.assertIn("cannot read #8: invalid literal for int() with base 10: 'many'\n", err)
+        self.assertIn("changed #9: +already in main", out)
+        self.assertIn("commented on #9", out)
+
+    def test_gh_failure_while_reading_pull_requests_is_a_usage_error(self):
+        def failing(*args):
+            raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 401: Bad credentials\n")
+        code, out, err = self.run_main(failing)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("error: HTTP 401: Bad credentials\n", err)
+
     def test_graphql_errors_are_reported(self):
         def fake(*args):
             return json.dumps({"errors": [{"message": "boom"}]})
@@ -249,6 +274,58 @@ class MainTests(unittest.TestCase):
             head, prs = pr_unchanged.fetch("o/r")
         self.assertEqual([pr["number"] for pr in prs], [1, 2])
         self.assertEqual(head, MAIN)
+
+    def test_main_change_restarts_listing_before_writing(self):
+        api = Api([])
+        api.pages = [page([node()], True, "next"), page([node(number=8)]),
+                     page([node(number=9, base=OLD)], True, "next"), page([node(number=10, base=OLD)])]
+        for data in api.pages[1:]:
+            data["data"]["repository"]["defaultBranchRef"]["target"]["oid"] = OLD
+        queries = []
+
+        def fake(*args):
+            if args[:2] == ("api", "graphql"):
+                queries.append(next((part for part in args if part.startswith("after=")), None))
+            elif args[:2] == ("pr", "edit") or args[:3] == ("api", "-X", "POST"):
+                self.assertEqual(api.pages, [])
+            return api(*args)
+
+        code, out, err = self.run_main(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(queries, [None, "after=next", None, "after=next"])
+        self.assertEqual([call[2] for call in api.calls if call[:2] == ("pr", "edit")], ["9", "10"])
+        self.assertIn("changed #9: +already in main", out)
+        self.assertIn("retrying once", err)
+
+    def test_repeated_main_changes_fail_without_writing(self):
+        api = Api([])
+        api.pages = [page([node()], True, "next"), page([node(number=8)]),
+                     page([node(number=9)], True, "next"), page([node(number=10)])]
+        for index in (1, 3):
+            api.pages[index]["data"]["repository"]["defaultBranchRef"]["target"]["oid"] = OLD
+        code, out, err = self.run_main(api)
+        self.assertEqual(code, 2)
+        self.assertEqual(api.pages, [])
+        self.assertEqual(api.calls, [])
+        self.assertEqual(out, "")
+        self.assertEqual(err.count("retrying once"), 1)
+        self.assertIn("cannot read pull requests: main changed", err)
+
+    def test_invalid_pagination_is_not_retried(self):
+        cases = [([page([node()], True)], "no cursor"),
+                 ([page([node()], True, "next"), page([node()])], "appeared more than once"),
+                 ([page([node()], True, "next"), page([node(number=8)], True, "next")], "did not advance")]
+        for pages, message in cases:
+            with self.subTest(message=message):
+                api = Api([])
+                api.pages = pages + [page([])]
+                code, out, err = self.run_main(api)
+                self.assertEqual(code, 2)
+                self.assertEqual(len(api.pages), 1)
+                self.assertEqual(api.calls, [])
+                self.assertEqual(out, "")
+                self.assertIn(message, err)
+                self.assertNotIn("retrying", err)
 
 
 class PaginationTests(unittest.TestCase):
