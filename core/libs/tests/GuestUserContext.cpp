@@ -675,10 +675,83 @@ int ExitFromContext() {
 
 }
 
+
+std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+std::uint8_t* AllocatePages(std::size_t bytes) {
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr, "allocate pages");
+#else
+    void* pages = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(pages != MAP_FAILED, "allocate pages");
+#endif
+    return static_cast<std::uint8_t*>(pages);
+}
+
+void ProtectPages(std::uint8_t* pages, std::size_t bytes, bool readable) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages, bytes, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0, "protect pages");
+#else
+    Require(mprotect(pages, bytes, readable ? PROT_READ : PROT_NONE) == 0, "protect pages");
+#endif
+}
+
+template <typename Action>
+bool Faults(Action action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void CheckMakecontextPointers() {
+    const std::size_t page = PageBytes();
+    UserUcontext captured{};
+    Require(getcontext_nid_postfix(&captured) == 0, "capture a context for the pointer checks");
+    captured.stackPointer = g_contextStack.bytes;
+    captured.stackSize = StackBytes;
+
+    std::uint8_t* const unreadable = AllocatePages(page * 2);
+    ProtectPages(unreadable + page, page, false);
+    auto* const missing = reinterpret_cast<UserUcontext*>(unreadable + page);
+    Require(Faults([&] { makecontext_nid_postfix(missing, &EntryThunk, 0); }), "makecontext faults on an unreadable context");
+    auto* const straddling = reinterpret_cast<UserUcontext*>(unreadable + page - sizeof(UserUcontext) / 2);
+    Require(Faults([&] { makecontext_nid_postfix(straddling, &EntryThunk, 0); }), "makecontext faults on a context that runs into an unreadable page");
+
+    std::uint8_t* const readOnly = AllocatePages(page);
+    std::memcpy(readOnly, &captured, sizeof(captured));
+    ProtectPages(readOnly, page, true);
+    auto* const frozen = reinterpret_cast<UserUcontext*>(readOnly);
+    Require(Faults([&] { makecontext_nid_postfix(frozen, &EntryThunk, 0); }), "makecontext faults on a context it cannot write");
+    Require(std::memcmp(readOnly, &captured, sizeof(captured)) == 0, "a context that cannot be written stays as it was");
+
+    std::uint8_t* const frozenStack = AllocatePages(page);
+    ProtectPages(frozenStack, page, true);
+    UserUcontext context = captured;
+    context.stackPointer = frozenStack;
+    context.stackSize = page;
+    Require(Faults([&] { makecontext_nid_postfix(&context, &EntryThunk, 0); }), "makecontext faults on a stack it cannot write");
+    Require(context.mcontext.rip == captured.mcontext.rip && context.mcontext.len == captured.mcontext.len,
+        "a context whose stack cannot be written stays as it was");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "exit-on-return") == 0) return ExitFromContext();
     CheckErrors();
     CheckCapture();
+    CheckMakecontextPointers();
     CheckRestore();
     CheckSignalMask();
     std::thread([] {
