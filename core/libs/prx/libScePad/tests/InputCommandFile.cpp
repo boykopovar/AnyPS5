@@ -11,9 +11,58 @@
 #include <string_view>
 #include <thread>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <new>
+#include <utility>
+
+static thread_local bool failNextAllocation = false;
+
+void* operator new(std::size_t size) {
+    if (std::exchange(failNextAllocation, false)) throw std::bad_alloc();
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+#endif
+
 void Check(bool condition) {
     if (!condition) throw std::runtime_error("input command assertion failed");
 }
+
+#ifndef _WIN32
+void CheckReadAllocationFailure(const std::filesystem::path& path) {
+    std::ofstream(path) << "1 0 300\n";
+    Pad::InputCommandFile input(path);
+    std::ofstream(path) << "APS5_PAD_TIMELINE 1 2 1\n0 300 16384\n";
+    std::FILE* probe = Pad::Detail::OpenInputCommandFile(path);
+    Check(probe != nullptr);
+    const int descriptor = fileno(probe);
+    Check(std::fclose(probe) == 0 && descriptor >= 0);
+
+    bool threw = false;
+    failNextAllocation = true;
+    try {
+        input.Poll(0);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    failNextAllocation = false;
+    Check(threw);
+    if (fcntl(descriptor, F_GETFD) != -1 || errno != EBADF)
+        throw std::runtime_error("command file descriptor leaked after buffering threw");
+    Check(input.Buttons(100000) == 16384);
+}
+#endif
 
 int main() {
     const auto path = std::filesystem::temp_directory_path() /
@@ -216,6 +265,9 @@ int main() {
             Check(queue.Read(1) == std::array<std::uint8_t, 2>{22, 66});
             Check(queue.Read(capacity) == std::array<std::uint8_t, 2>{33, 77});
         }
+#ifndef _WIN32
+        CheckReadAllocationFailure(path);
+#endif
         std::filesystem::remove(path);
         std::cout << "Controller timeline runtime cases passed\n";
         return 0;
