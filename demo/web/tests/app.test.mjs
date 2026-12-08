@@ -1069,6 +1069,32 @@ test("an existing output folder permits retrying with the same inspected input",
   assert.equal(current.messages.at(-1).mode, "disk");
 });
 
+for (const target of ["windows", "linux"]) {
+  test(`${target} batch ZIP results show platform-specific instructions`, async t => {
+    const { get, workers } = await setup(t, `batch-result-note-${target}`);
+    document.querySelector = () => ({ value: target });
+    get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+    get("file").onchange();
+    const worker = workers[0];
+    await inspect(worker, 2);
+    get("acknowledge").checked = true;
+    get("acknowledge").listeners.get("change")();
+    await get("convert").onclick();
+    assert.equal(worker.messages.at(-1).target, target);
+    await worker.onmessage({ data: {
+      type: "complete", mode: "memory", blob: new Blob(["zip"]),
+      outputName: "anyps5-apps", size: 3, release: "v1-test", apps: 2
+    } });
+    assert.equal(get("done").hidden, false);
+    assert.match(get("result-note").textContent, /Extract the ZIP/u);
+    assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
+
+    document.querySelector = () => ({ value: target === "linux" ? "windows" : "linux" });
+    get("locale").onclick();
+    assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
+  });
+}
+
 test("failure to start conversion still aborts the prepared output", async t => {
   let aborted = 0;
   const { get, workers } = await setup(t, "failed-convert-message", {

@@ -390,7 +390,9 @@ function renderResult() {
     if (target === "linux") info += translate(locale, "resultLinuxChmod", { name: outputName });
   }
   $("result-info").textContent = info;
-  $("result-note").textContent = translate(locale, apps > 1 ? "resultNoteBatch" : "resultNoteSingle");
+  let note = translate(locale, apps > 1 ? "resultNoteBatch" : "resultNoteSingle");
+  if (apps > 1 && target === "linux") note += " " + translate(locale, "resultNoteBatchLinux");
+  $("result-note").textContent = note;
   $("result-note").hidden = mode === "disk";
 }
 
