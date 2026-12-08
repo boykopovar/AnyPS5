@@ -176,6 +176,18 @@ if(BUILD_TESTING)
             -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/pipeline-identity-tests
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineIdentityClamp.cmake)
     set_tests_properties(agc_pipeline_identity_clamp PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_pipeline_identity_deferred_clamp COMMAND ${CMAKE_COMMAND}
+            -DFIXTURE=$<TARGET_FILE:agc_driver_graphics_tests>
+            -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/pipeline-identity-tests
+            -DMODE=deferred
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineIdentityClamp.cmake)
+    set_tests_properties(agc_pipeline_identity_deferred_clamp PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" ENVIRONMENT "APS5_ASYNC_PIPELINE_WORDS=1")
+    add_test(NAME agc_pipeline_identity_replay_wait COMMAND ${CMAKE_COMMAND}
+            -DFIXTURE=$<TARGET_FILE:agc_driver_graphics_tests>
+            -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/pipeline-identity-tests
+            -DMODE=replay-wait
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineIdentityClamp.cmake)
+    set_tests_properties(agc_pipeline_identity_replay_wait PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_pipeline_deferred_build COMMAND agc_driver_graphics_tests --pipeline-deferred-build)
     set_tests_properties(agc_pipeline_deferred_build PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" ENVIRONMENT "APS5_ASYNC_PIPELINE_WORDS=1")
     add_test(NAME agc_pipeline_deferred_build_cache_off COMMAND agc_driver_graphics_tests --pipeline-deferred-build-cache-off)
@@ -198,7 +210,7 @@ if(BUILD_TESTING)
         add_test(NAME agc_pipeline_journal_extended_paths COMMAND agc_driver_graphics_tests --pipeline-journal-extended-paths)
         set_tests_properties(agc_pipeline_journal_extended_paths PROPERTIES TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
         set_tests_properties(agc_pipeline_journal_long_paths agc_pipeline_journal_extended_paths PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        set_tests_properties(agc_pipeline_journal agc_pipeline_journal_private_graphics agc_pipeline_identity_clamp agc_pipeline_library_clear_waits_for_build agc_pipeline_library_narrow_keys agc_pipeline_store_lazy_buffer_pool agc_pipeline_store_touch agc_pipeline_deferred_build agc_pipeline_deferred_build_cache_off agc_pipeline_library_path_failure agc_pipeline_store_growth agc_pipeline_store_fixed_bound agc_pipeline_store_replay_growth agc_pipeline_journal_replay_priority PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_pipeline_journal agc_pipeline_journal_private_graphics agc_pipeline_identity_clamp agc_pipeline_identity_deferred_clamp agc_pipeline_identity_replay_wait agc_pipeline_library_clear_waits_for_build agc_pipeline_library_narrow_keys agc_pipeline_store_lazy_buffer_pool agc_pipeline_store_touch agc_pipeline_deferred_build agc_pipeline_deferred_build_cache_off agc_pipeline_library_path_failure agc_pipeline_store_growth agc_pipeline_store_fixed_bound agc_pipeline_store_replay_growth agc_pipeline_journal_replay_priority PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     if(WIN32)
         set_tests_properties(agc_sparse_buffer_holes PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

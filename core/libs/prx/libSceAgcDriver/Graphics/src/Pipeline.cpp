@@ -1826,11 +1826,15 @@ struct PipelineStore {
         PipelineIdText id{};
         bool firstUseTraced = false;
     };
+    struct BuildClaim {
+        std::mutex mutex;
+        PipelineIdText id{};
+    };
     AgcDriver::Mutex mutex;
     // Least recently used first.
     std::list<Entry> entries;
     std::unordered_map<std::uint64_t, std::list<Entry>::iterator> index;
-    std::unordered_map<std::vector<std::byte>, std::weak_ptr<std::mutex>, KeyHash> builds;
+    std::unordered_map<std::vector<std::byte>, std::weak_ptr<BuildClaim>, KeyHash> builds;
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
     std::uint64_t uncached = 0;
@@ -2038,7 +2042,9 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     std::shared_ptr<Pipeline> privateBuild;
     double privateMilliseconds = 0.0;
     std::vector<std::byte> buildKey;
-    std::shared_ptr<std::mutex> buildMutex;
+    std::shared_ptr<PipelineStore::BuildClaim> buildClaim;
+    PipelineIdText joinedId{};
+    bool joined = false;
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
@@ -2058,10 +2064,14 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             privateMilliseconds = since(started);
         } else {
             buildKey.assign(key.begin(), key.end());
-            if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
-            if (!buildMutex) {
-                buildMutex = std::make_shared<std::mutex>();
-                store.builds.insert_or_assign(buildKey, buildMutex);
+            if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildClaim = found->second.lock();
+            joined = buildClaim != nullptr;
+            if (joined) {
+                joinedId = buildClaim->id;
+            } else {
+                buildClaim = std::make_shared<PipelineStore::BuildClaim>();
+                if (PipelineIdsTraced()) buildClaim->id = recipeId();
+                store.builds.insert_or_assign(buildKey, buildClaim);
             }
         }
     }
@@ -2078,14 +2088,18 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     struct PipelineBuild {
         PipelineStore& store;
         const std::vector<std::byte>& key;
-        std::shared_ptr<std::mutex> mutex;
+        std::shared_ptr<PipelineStore::BuildClaim> claim;
         std::unique_lock<std::mutex> lock;
         ~PipelineBuild() {
             std::lock_guard guard(store.mutex);
-            if (mutex.use_count() == 1) store.builds.erase(key);
+            if (claim.use_count() == 1) store.builds.erase(key);
         }
-    } build{store, buildKey, std::move(buildMutex), {}};
-    build.lock = std::unique_lock(*build.mutex);
+    } build{store, buildKey, std::move(buildClaim), {}};
+    if (joined && traced && !deferredBuildWorker) {
+        const auto waited = joinedId[0] != '\0' ? joinedId : recipeId();
+        if (waited[0] != '\0') traceFirstGraphicsUse(waited, "wait");
+    }
+    build.lock = std::unique_lock(build.claim->mutex);
     {
         std::lock_guard lock(store.mutex);
         bool collision = false;
@@ -2225,7 +2239,7 @@ struct DeferredPipelineBuilds {
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<std::unique_ptr<DeferredPipelineBuild>> queue;
-    std::unordered_set<std::uint64_t> pending;
+    std::unordered_map<std::uint64_t, PipelineIdText> pending;
     std::unordered_set<std::uint64_t> failed;
     unsigned running = 0;
     bool started = false;
@@ -2332,19 +2346,25 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         const auto found = store.index.find(hash);
         synchronous = found != store.index.end() && (found->second->key.size() != key.size() || std::memcmp(found->second->key.data(), key.data(), key.size()) != 0 || alive(*found->second, context));
     }
-    const auto traceDeferredUse = [&](const char* result) noexcept {
-        if (!PipelineIdsTraced() || PipelineJournalReplaying() || deferredBuildWorker) return;
+    const bool tracedDeferred = PipelineIdsTraced() && !PipelineJournalReplaying() && !deferredBuildWorker;
+    const auto requestedId = [&]() noexcept {
         try {
-            const auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout);
-            traceFirstGraphicsUse(GraphicsPipelineId(recipe), result);
+            return GraphicsPipelineId(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout));
         } catch (...) {
+            return PipelineIdText{};
         }
+    };
+    const auto traceDeferredUse = [&](const PipelineIdText& id, const char* result) noexcept {
+        if (tracedDeferred && id[0] != '\0') traceFirstGraphicsUse(id, result);
+    };
+    const auto traceQueuedWait = [&](const PipelineIdText& queued) noexcept {
+        if (tracedDeferred) traceDeferredUse(queued[0] != '\0' ? queued : requestedId(), "wait");
     };
     auto& builds = deferredBuilds();
     if (!synchronous) {
         std::lock_guard lock(builds.mutex);
-        if (builds.pending.contains(hash)) {
-            traceDeferredUse("wait");
+        if (const auto queued = builds.pending.find(hash); queued != builds.pending.end()) {
+            traceQueuedWait(queued->second);
             return nullptr;
         }
         synchronous = builds.failed.erase(hash) != 0;
@@ -2367,14 +2387,15 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         if (shader.registeredImageViews != nullptr) copy.registeredImageViews = &job->views.emplace_back(*shader.registeredImageViews);
         job->shaders.push_back(copy);
     }
+    const auto queuedId = PipelineIdsTraced() ? requestedId() : PipelineIdText{};
     {
         std::lock_guard lock(builds.mutex);
-        if (!builds.pending.insert(hash).second) {
-            traceDeferredUse("wait");
+        if (const auto [queued, inserted] = builds.pending.try_emplace(hash, queuedId); !inserted) {
+            traceQueuedWait(queued->second);
             return nullptr;
         }
         builds.queue.push_back(std::move(job));
-        traceDeferredUse("create");
+        traceDeferredUse(queuedId, "create");
         if (!builds.started) {
             builds.started = true;
             const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
