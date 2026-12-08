@@ -26,6 +26,15 @@ static bool WaitFor(const std::atomic<bool>& flag, milliseconds limit) {
     return true;
 }
 
+static bool WaitUntilTrue(const std::function<bool()>& ready, milliseconds limit) {
+    const auto start = Clock::now();
+    while (!ready()) {
+        if (Since(start) >= limit) return false;
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+    return true;
+}
+
 enum class Outcome { Held, Released, StartedLate };
 
 struct Sleeper {
@@ -154,19 +163,16 @@ static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
 
 static void* const CANCELED = reinterpret_cast<void*>(std::uintptr_t{1});
 static std::atomic<bool> cancelSleepStarted{false};
-static std::atomic<bool> cancelSleepReturned{false};
 
 static void* APS5_VABI HeldSleepWorker(void*) {
     cancelSleepStarted.store(true);
     const KernelTimespec request{0, 600000000};
     nanosleep_nid_postfix(&request, nullptr);
-    cancelSleepReturned.store(true);
     return nullptr;
 }
 
 static void CancelEndsAHeldSleep() {
     cancelSleepStarted.store(false);
-    cancelSleepReturned.store(false);
     const auto stall = KernelBeginHostStall_nid_no_patch();
     std::atomic<bool> joined{false};
     std::atomic<bool> stallEnded{false};
@@ -178,8 +184,7 @@ static void CancelEndsAHeldSleep() {
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, HeldSleepWorker, nullptr, "sleep_hold_cancel") == 0);
     Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
-    std::this_thread::sleep_for(milliseconds(1000));
-    const bool heldPastDeadline = !cancelSleepReturned.load();
+    const bool heldPastDeadline = WaitUntilTrue([] { return HoldingGuestSleepsForTesting() == 1; }, milliseconds(5000));
     const auto cancelled = Clock::now();
     Require(scePthreadCancel(thread) == 0);
     void* result = nullptr;
@@ -193,16 +198,14 @@ static void CancelEndsAHeldSleep() {
 
 static void CancelEndsASleepTheChainHolds() {
     cancelSleepStarted.store(false);
-    cancelSleepReturned.store(false);
     const auto first = KernelBeginHostStall_nid_no_patch();
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, HeldSleepWorker, nullptr, "sleep_chain_cancel") == 0);
     Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
-    std::this_thread::sleep_for(milliseconds(1000));
+    const bool heldPastDeadline = WaitUntilTrue([] { return HoldingGuestSleepsForTesting() == 1; }, milliseconds(5000));
     const auto later = KernelBeginHostStall_nid_no_patch();
     KernelEndHostStall_nid_no_patch(first);
     std::this_thread::sleep_for(milliseconds(300));
-    const bool heldPastDeadline = !cancelSleepReturned.load();
     const auto cancelled = Clock::now();
     Require(scePthreadCancel(thread) == 0);
     void* result = nullptr;
