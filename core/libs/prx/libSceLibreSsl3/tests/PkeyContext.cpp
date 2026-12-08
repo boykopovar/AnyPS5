@@ -1852,6 +1852,49 @@ bool CompareFaults(const LibreSsl3EvpPkey* first, const LibreSsl3EvpPkey* second
     return false;
 }
 
+void PartialRsaInCheck() {
+    bool faulted = false;
+    try {
+        RSA_check_key_nid_postfix(nullptr);
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted);
+    auto* key = NewSigningKey(true, true, true);
+    const auto* rsa = static_cast<const LibreSsl3Rsa*>(key->key);
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const std::size_t pageBytes = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD previous {};
+    Require(VirtualProtect(pages + pageBytes, pageBytes, PAGE_NOACCESS, &previous) != 0);
+#else
+    const auto pageBytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, 2 * pageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* pages = static_cast<unsigned char*>(mapped);
+    Require(mprotect(pages + pageBytes, pageBytes, PROT_NONE) == 0);
+#endif
+    auto* const withoutCrt = pages + pageBytes - offsetof(LibreSsl3Rsa, dmq1);
+    std::memcpy(withoutCrt, rsa, offsetof(LibreSsl3Rsa, dmq1));
+    reinterpret_cast<LibreSsl3Rsa*>(withoutCrt)->dmp1 = nullptr;
+    Require(RSA_check_key_nid_postfix(reinterpret_cast<const LibreSsl3Rsa*>(withoutCrt)) == 1);
+    ExpectErrors({});
+    auto* const withoutPrime = pages + pageBytes - offsetof(LibreSsl3Rsa, q);
+    std::memcpy(withoutPrime, rsa, offsetof(LibreSsl3Rsa, q));
+    reinterpret_cast<LibreSsl3Rsa*>(withoutPrime)->p = nullptr;
+    Require(RSA_check_key_nid_postfix(reinterpret_cast<const LibreSsl3Rsa*>(withoutPrime)) == 0);
+    ExpectErrors({RsaCode(147)});
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 2 * pageBytes);
+#endif
+    ReleaseKey(key);
+}
+
 void UnreadableRsaInCompare() {
     const std::vector<unsigned char> modulus(std::begin(KeyModulus), std::end(KeyModulus));
     const std::vector<unsigned char> exponent(std::begin(PublicExponent), std::end(PublicExponent));
@@ -2742,6 +2785,7 @@ int main() {
     KeyConsistency();
     NativeKeyQueries();
     UnreadableRsaInCompare();
+    PartialRsaInCheck();
     DigestSignatures();
     SignFinalVerifyFinal();
     RsaPaddingDigestList();

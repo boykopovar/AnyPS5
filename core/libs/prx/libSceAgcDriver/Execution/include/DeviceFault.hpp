@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -437,6 +438,55 @@ struct DeviceFaultResidencyProbe {
     std::uint64_t evictedAtSerial = 0;
 };
 
+using DeviceFaultGuestWordsReader = bool (*)(std::uint64_t address, std::uint32_t* words, std::uint32_t count) noexcept;
+enum class DeviceFaultCheckedWords : std::uint8_t {
+    none,
+    read,
+    deviceLocal,
+    released,
+};
+using DeviceFaultCheckedWordsReader = DeviceFaultCheckedWords (*)(FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept;
+inline std::atomic<DeviceFaultGuestWordsReader> deviceFaultGuestWords{nullptr};
+inline std::atomic<DeviceFaultCheckedWordsReader> deviceFaultCheckedWords{nullptr};
+
+inline std::string DeviceFaultIndirectNowLine(FaultToken token, const FaultTokenEntry& found) noexcept {
+    try {
+        constexpr std::uint32_t groupWords = 3;
+        const auto guest = deviceFaultGuestWords.load(std::memory_order_acquire);
+        if (guest == nullptr || found.argBuffer == 0 || static_cast<FaultStage>(found.stage) != FaultStage::compute) return {};
+        const std::uint64_t address = found.argBuffer + found.argOffset;
+        char now[224];
+        int used = std::snprintf(now, sizeof(now), "[device-fault] indirect token %u now: guest 0x%llx", static_cast<unsigned>(token), static_cast<unsigned long long>(address));
+        const auto append = [&](const char* text) {
+            if (used > 0 && static_cast<std::size_t>(used) < sizeof(now)) used += std::snprintf(now + used, sizeof(now) - static_cast<std::size_t>(used), "%s", text);
+        };
+        const auto appendWords = [&](const std::uint32_t* words) {
+            for (std::uint32_t i = 0; i < groupWords && used > 0 && static_cast<std::size_t>(used) < sizeof(now) - 10; ++i) {
+                used += std::snprintf(now + used, sizeof(now) - static_cast<std::size_t>(used), " %08x", static_cast<unsigned>(words[i]));
+            }
+        };
+        std::uint32_t words[groupWords] = {};
+        if (guest(address, words, groupWords)) appendWords(words);
+        else append(" unreadable");
+        if (const auto checked = deviceFaultCheckedWords.load(std::memory_order_acquire); checked != nullptr) {
+            std::uint32_t stored[groupWords] = {};
+            switch (checked(token, stored, groupWords)) {
+            case DeviceFaultCheckedWords::read:
+                append("; checked");
+                appendWords(stored);
+                break;
+            case DeviceFaultCheckedWords::deviceLocal: append("; checked: unavailable (device-local)"); break;
+            case DeviceFaultCheckedWords::released: append("; checked: unavailable (released)"); break;
+            case DeviceFaultCheckedWords::none:
+            default: break;
+            }
+        }
+        return now;
+    } catch (...) {
+        return {};
+    }
+}
+
 inline std::string DeviceFaultIndirectLine(FaultToken token, const FaultTokenEntry& found) noexcept {
     try {
         const std::uint32_t words = found.argCount < DeviceFaultMaxIndirectWords ? found.argCount : DeviceFaultMaxIndirectWords;
@@ -652,7 +702,10 @@ inline std::vector<std::string> DeviceFaultBracketLines(const SubmitBracket& bra
             } else if (descLength == 0) std::snprintf(line, sizeof(line), "[device-fault] token %u in batch %llu queue 0x%llx: program 0x%llx variant %llu stage %s", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage);
             else std::snprintf(line, sizeof(line), "[device-fault] token %u in batch %llu queue 0x%llx: program 0x%llx variant %llu stage %s %.*s", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage, static_cast<int>(descLength), found->desc);
             lines.emplace_back(line);
-            if (found->argBuffer != 0) lines.emplace_back(DeviceFaultIndirectLine(token, *found));
+            if (found->argBuffer != 0) {
+                lines.emplace_back(DeviceFaultIndirectLine(token, *found));
+                if (auto now = DeviceFaultIndirectNowLine(token, *found); !now.empty()) lines.emplace_back(std::move(now));
+            }
         }
         if (tokens > listed) {
             std::snprintf(line, sizeof(line), "[device-fault] %llu more bracket tokens", static_cast<unsigned long long>(tokens - listed));
@@ -711,6 +764,7 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
                         DeviceFaultAppendStage(checkpoint, sizeof(checkpoint), point.stage);
                         lines.emplace_back(checkpoint);
                         lines.emplace_back(DeviceFaultIndirectLine(token, *found));
+                        if (auto now = DeviceFaultIndirectNowLine(token, *found); !now.empty()) lines.emplace_back(std::move(now));
                         continue;
                     }
                 }
