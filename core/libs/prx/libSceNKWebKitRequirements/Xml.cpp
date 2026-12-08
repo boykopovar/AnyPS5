@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKitRequirements/include/GuestXml.hpp"
 #include "prx/libSceNKWebKitRequirements/include/Identified.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <libxml/parser.h>
 #include <libxml/parserInternals.h>
@@ -18,17 +19,18 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
 
 struct XmlBinding {
     NKWebKit::GuestParserCtxt guest_ctxt{};
     xmlParserCtxtPtr host_ctxt = nullptr;
-    NKWebKit::GuestSAXHandler* guest_sax = nullptr;
+    std::optional<NKWebKit::GuestSAXHandler> guest_sax;
     xmlSAXHandler host_sax{};
     NKWebKit::GuestXmlError guest_error{};
     std::string error_message;
@@ -37,12 +39,102 @@ struct XmlBinding {
     NKWebKit::GuestParserInput guest_input{};
 };
 
+template <typename KeyPtr, typename Value>
+class FlatPtrMap {
+public:
+    struct Slot {
+        KeyPtr key = nullptr;
+        Value value{};
+    };
+
+    Value* Find(KeyPtr key) {
+        if (!key || slots_.empty()) return nullptr;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        while (slots_[index].key != nullptr) {
+            if (slots_[index].key == key) return &slots_[index].value;
+            index = (index + 1) & mask;
+        }
+        return nullptr;
+    }
+
+    Value& GetOrInsert(KeyPtr key) {
+        if ((count_ + 1) * 10 > slots_.size() * 7) Rehash(slots_.empty() ? 16 : slots_.size() * 2);
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        while (slots_[index].key != nullptr) {
+            if (slots_[index].key == key) return slots_[index].value;
+            index = (index + 1) & mask;
+        }
+        slots_[index].key = key;
+        ++count_;
+        return slots_[index].value;
+    }
+
+    bool Erase(KeyPtr key, Value* extracted = nullptr) {
+        if (!key || slots_.empty()) return false;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        while (slots_[index].key != nullptr && slots_[index].key != key) {
+            index = (index + 1) & mask;
+        }
+        if (slots_[index].key == nullptr) return false;
+        if (extracted) *extracted = std::move(slots_[index].value);
+        std::size_t hole = index;
+        while (true) {
+            index = (index + 1) & mask;
+            if (slots_[index].key == nullptr) {
+                slots_[hole].key = nullptr;
+                slots_[hole].value = Value{};
+                --count_;
+                return true;
+            }
+            const std::size_t ideal = Hash(slots_[index].key) & mask;
+            if (((hole - ideal) & mask) < ((index - ideal) & mask)) {
+                slots_[hole] = std::move(slots_[index]);
+                hole = index;
+            }
+        }
+    }
+
+    template <typename Fn>
+    void ForEachValue(Fn&& fn) {
+        for (auto& slot : slots_) {
+            if (slot.key != nullptr) fn(slot.value);
+        }
+    }
+
+private:
+    static std::size_t Hash(KeyPtr key) {
+        std::uint64_t x = reinterpret_cast<std::uintptr_t>(key);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccduLL;
+        x ^= x >> 33;
+        return static_cast<std::size_t>(x);
+    }
+
+    void Rehash(std::size_t newCap) {
+        std::vector<Slot> next(newCap);
+        const std::size_t mask = newCap - 1;
+        for (auto& slot : slots_) {
+            if (slot.key == nullptr) continue;
+            std::size_t index = Hash(slot.key) & mask;
+            while (next[index].key != nullptr) index = (index + 1) & mask;
+            next[index] = std::move(slot);
+        }
+        slots_ = std::move(next);
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t count_ = 0;
+};
+
 static std::mutex g_xmlMutex;
-static std::unordered_map<NKWebKit::GuestParserCtxt*, std::unique_ptr<XmlBinding>> g_xmlBindings;
-static std::unordered_map<const NKWebKit::GuestDoc*, xmlDocPtr> g_docMap;
-static std::unordered_map<xmlDocPtr, std::unique_ptr<NKWebKit::GuestDoc>> g_guestDocs;
-static std::unordered_map<xmlEntityPtr, std::unique_ptr<NKWebKit::GuestEntity>> g_globalEntities;
-static std::unordered_map<xmlDocPtr, std::unordered_map<xmlEntityPtr, std::unique_ptr<NKWebKit::GuestEntity>>> g_docEntities;
+static FlatPtrMap<NKWebKit::GuestParserCtxt*, std::unique_ptr<XmlBinding>> g_xmlBindings;
+static FlatPtrMap<const NKWebKit::GuestDoc*, xmlDocPtr> g_docMap;
+static FlatPtrMap<xmlDocPtr, std::unique_ptr<NKWebKit::GuestDoc>> g_guestDocs;
+static FlatPtrMap<xmlEntityPtr, std::unique_ptr<NKWebKit::GuestEntity>> g_globalEntities;
+static FlatPtrMap<xmlDocPtr, FlatPtrMap<xmlEntityPtr, std::unique_ptr<NKWebKit::GuestEntity>>> g_docEntities;
 
 constexpr std::size_t XmlInputSlotCount = 15;
 constexpr std::size_t XmlOutputSlotCount = 15;
@@ -70,11 +162,8 @@ static std::size_t g_outputSlotsUsed = 0;
 static XmlBinding* FindBinding(NKWebKit::GuestParserCtxt* ctxt) {
     if (!ctxt) return nullptr;
     std::lock_guard<std::mutex> lock(g_xmlMutex);
-    auto it = g_xmlBindings.find(ctxt);
-    if (it != g_xmlBindings.end()) {
-        return it->second.get();
-    }
-    return nullptr;
+    auto* found = g_xmlBindings.Find(ctxt);
+    return found ? found->get() : nullptr;
 }
 
 static XmlBinding* RequireBinding(void* ctx, const char* function) {
@@ -114,7 +203,13 @@ static void SyncHostErrorToGuest(xmlErrorPtr h, NKWebKit::GuestXmlError* g, XmlB
     }
 }
 
-static void SyncHostDocToGuest(xmlDocPtr h, NKWebKit::GuestDoc* g) {
+static NKWebKit::GuestDoc* GuestDocForLocked(xmlDocPtr h) {
+    auto& doc = g_guestDocs.GetOrInsert(h);
+    if (!doc) doc = std::make_unique<NKWebKit::GuestDoc>();
+    return doc.get();
+}
+
+static void SyncHostDocToGuestLocked(xmlDocPtr h, NKWebKit::GuestDoc* g) {
     if (!h || !g) return;
     g->_private = h->_private;
     g->type = static_cast<int32_t>(h->type);
@@ -141,15 +236,7 @@ static void SyncHostDocToGuest(xmlDocPtr h, NKWebKit::GuestDoc* g) {
     g->parseFlags = h->parseFlags;
     g->properties = h->properties;
 
-    std::lock_guard<std::mutex> lock(g_xmlMutex);
-    g_docMap[g] = h;
-}
-
-static NKWebKit::GuestDoc* GuestDocFor(xmlDocPtr h) {
-    std::lock_guard<std::mutex> lock(g_xmlMutex);
-    auto& doc = g_guestDocs[h];
-    if (!doc) doc = std::make_unique<NKWebKit::GuestDoc>();
-    return doc.get();
+    g_docMap.GetOrInsert(g) = h;
 }
 
 static void SyncHostInputToGuest(xmlParserInputPtr h, NKWebKit::GuestParserInput* g) {
@@ -201,8 +288,9 @@ static void SyncHostToGuest(XmlBinding* b) {
     g->_private = h->_private;
 
     if (h->myDoc) {
-        auto* doc = GuestDocFor(h->myDoc);
-        SyncHostDocToGuest(h->myDoc, doc);
+        std::lock_guard<std::mutex> lock(g_xmlMutex);
+        auto* doc = GuestDocForLocked(h->myDoc);
+        SyncHostDocToGuestLocked(h->myDoc, doc);
         g->myDoc = doc;
     } else {
         g->myDoc = nullptr;
@@ -249,12 +337,12 @@ static void SyncGuestToHost(XmlBinding* b) {
 static NKWebKit::GuestEntity* SyncHostEntityToGuest(xmlEntityPtr h) {
     if (!h) return nullptr;
     NKWebKit::GuestDoc* owner = nullptr;
-    if (h->doc) {
-        owner = GuestDocFor(h->doc);
-        SyncHostDocToGuest(h->doc, owner);
-    }
     std::lock_guard<std::mutex> lock(g_xmlMutex);
-    auto& mirror = h->doc ? g_docEntities[h->doc][h] : g_globalEntities[h];
+    if (h->doc) {
+        owner = GuestDocForLocked(h->doc);
+        SyncHostDocToGuestLocked(h->doc, owner);
+    }
+    auto& mirror = h->doc ? g_docEntities.GetOrInsert(h->doc).GetOrInsert(h) : g_globalEntities.GetOrInsert(h);
     if (!mirror) mirror = std::make_unique<NKWebKit::GuestEntity>();
     auto* g = mirror.get();
     g->_private = h->_private;
@@ -465,6 +553,29 @@ static void HostEntityDecl(void* ctx, const xmlChar* name, int type, const xmlCh
         reinterpret_cast<const uint8_t*>(content));
 }
 
+static void HostNotationDecl(void* ctx, const xmlChar* name, const xmlChar* publicId, const xmlChar* systemId) {
+    auto& b = *static_cast<XmlBinding*>(ctx);
+    if (auto callback = b.guest_sax->notationDecl) callback(b.guest_ctxt.userData, name, publicId, systemId);
+}
+
+static void HostAttributeDecl(void* ctx, const xmlChar* element, const xmlChar* name, int type, int def,
+                              const xmlChar* value, xmlEnumerationPtr tree) {
+    auto& b = *static_cast<XmlBinding*>(ctx);
+    if (auto callback = b.guest_sax->attributeDecl) callback(b.guest_ctxt.userData, element, name, type, def, value, tree);
+    else xmlFreeEnumeration(tree);
+}
+
+static void HostElementDecl(void* ctx, const xmlChar* name, int type, xmlElementContentPtr content) {
+    auto& b = *static_cast<XmlBinding*>(ctx);
+    if (auto callback = b.guest_sax->elementDecl) callback(b.guest_ctxt.userData, name, type, content);
+}
+
+static void HostUnparsedEntityDecl(void* ctx, const xmlChar* name, const xmlChar* publicId, const xmlChar* systemId,
+                                   const xmlChar* notation) {
+    auto& b = *static_cast<XmlBinding*>(ctx);
+    if (auto callback = b.guest_sax->unparsedEntityDecl) callback(b.guest_ctxt.userData, name, publicId, systemId, notation);
+}
+
 static void HostIgnorableWhitespace(void* ctx, const xmlChar* ch, int len) {
     auto* b = static_cast<XmlBinding*>(ctx);
     if (!b || !b->guest_sax || !b->guest_sax->ignorableWhitespace) return;
@@ -533,7 +644,11 @@ static void HostFatalError(void* ctx, const char* msg, ...) {
 
 static void InitHostSax(NKWebKit::GuestSAXHandler* guest_sax, xmlSAXHandler* host_sax) {
     if (!guest_sax || !host_sax) return;
-    host_sax->initialized = XML_SAX2_MAGIC;
+    host_sax->initialized = guest_sax->initialized;
+    host_sax->notationDecl = HostNotationDecl;
+    host_sax->attributeDecl = HostAttributeDecl;
+    host_sax->elementDecl = HostElementDecl;
+    host_sax->unparsedEntityDecl = HostUnparsedEntityDecl;
     if (guest_sax->startElementNs) host_sax->startElementNs = HostStartElementNs;
     if (guest_sax->endElementNs) host_sax->endElementNs = HostEndElementNs;
     if (guest_sax->characters) host_sax->characters = HostCharacters;
@@ -646,18 +761,24 @@ NKWebKit::GuestParserCtxt* APS5_VABI xmlCreateMemoryParserCtxt_nid_postfix(const
     SyncHostToGuest(b.get());
     auto* ret = &b->guest_ctxt;
     std::lock_guard<std::mutex> lock(g_xmlMutex);
-    g_xmlBindings[ret] = std::move(b);
+    g_xmlBindings.GetOrInsert(ret) = std::move(b);
     return ret;
 }
 
 NKWebKit::GuestParserCtxt* APS5_VABI xmlCreatePushParserCtxt_nid_postfix(NKWebKit::GuestSAXHandler* sax, void* user_data, const char* chunk, int size, const char* filename) {
     auto b = std::make_unique<XmlBinding>();
-    b->guest_sax = sax;
     b->guest_ctxt.userData = sax && user_data ? user_data : &b->guest_ctxt;
-    b->guest_ctxt.sax = sax;
 
     if (sax) {
-        InitHostSax(sax, &b->host_sax);
+        auto& handler = b->guest_sax.emplace();
+        constexpr auto sax1Size = offsetof(NKWebKit::GuestSAXHandler, _private);
+        if (!GuestCopyIn_nid_no_patch(&handler, sax, sax1Size)) throw std::invalid_argument("unreadable XML SAX handler");
+        if (handler.initialized == XML_SAX2_MAGIC &&
+            !GuestCopyIn_nid_no_patch(&handler._private, &sax->_private, sizeof(*sax) - sax1Size)) {
+            throw std::invalid_argument("unreadable XML SAX2 handler");
+        }
+        b->guest_ctxt.sax = &handler;
+        InitHostSax(&handler, &b->host_sax);
         b->host_ctxt = xmlCreatePushParserCtxt(&b->host_sax, b.get(), chunk, size, filename);
     } else {
         b->host_ctxt = xmlCreatePushParserCtxt(nullptr, user_data, chunk, size, filename);
@@ -671,7 +792,7 @@ NKWebKit::GuestParserCtxt* APS5_VABI xmlCreatePushParserCtxt_nid_postfix(NKWebKi
 
     auto* ret = &b->guest_ctxt;
     std::lock_guard<std::mutex> lock(g_xmlMutex);
-    g_xmlBindings[ret] = std::move(b);
+    g_xmlBindings.GetOrInsert(ret) = std::move(b);
     return ret;
 }
 
@@ -703,22 +824,15 @@ void APS5_VABI xmlFreeDoc_nid_postfix(NKWebKit::GuestDoc* cur) {
     std::unique_ptr<NKWebKit::GuestDoc> guest_doc;
     {
         std::lock_guard<std::mutex> lock(g_xmlMutex);
-        auto it = g_docMap.find(cur);
-        if (it != g_docMap.end()) {
-            host_doc = it->second;
-            g_docMap.erase(it);
-            auto owned = g_guestDocs.find(host_doc);
-            if (owned != g_guestDocs.end()) {
-                guest_doc = std::move(owned->second);
-                g_guestDocs.erase(owned);
-            }
-            g_docEntities.erase(host_doc);
-            for (auto& binding : g_xmlBindings) {
-                if (binding.second->host_ctxt && binding.second->host_ctxt->myDoc == host_doc) {
-                    binding.second->host_ctxt->myDoc = nullptr;
-                    binding.second->guest_ctxt.myDoc = nullptr;
+        if (g_docMap.Erase(cur, &host_doc)) {
+            g_guestDocs.Erase(host_doc, &guest_doc);
+            g_docEntities.Erase(host_doc);
+            g_xmlBindings.ForEachValue([host_doc](std::unique_ptr<XmlBinding>& binding) {
+                if (binding->host_ctxt && binding->host_ctxt->myDoc == host_doc) {
+                    binding->host_ctxt->myDoc = nullptr;
+                    binding->guest_ctxt.myDoc = nullptr;
                 }
-            }
+            });
         }
     }
     if (host_doc) {
@@ -731,11 +845,7 @@ void APS5_VABI xmlFreeParserCtxt_nid_postfix(NKWebKit::GuestParserCtxt* ctxt) {
     std::unique_ptr<XmlBinding> b;
     {
         std::lock_guard<std::mutex> lock(g_xmlMutex);
-        auto it = g_xmlBindings.find(ctxt);
-        if (it != g_xmlBindings.end()) {
-            b = std::move(it->second);
-            g_xmlBindings.erase(it);
-        }
+        g_xmlBindings.Erase(ctxt, &b);
     }
     if (b && b->host_ctxt) {
         xmlFreeParserCtxt(b->host_ctxt);
@@ -746,10 +856,7 @@ NKWebKit::GuestEntity* APS5_VABI xmlGetDocEntity_nid_postfix(const NKWebKit::Gue
     xmlDocPtr host_doc = nullptr;
     if (doc) {
         std::lock_guard<std::mutex> lock(g_xmlMutex);
-        auto it = g_docMap.find(doc);
-        if (it != g_docMap.end()) {
-            host_doc = it->second;
-        }
+        if (auto* found = g_docMap.Find(doc)) host_doc = *found;
     }
     xmlEntityPtr ent = xmlGetDocEntity(host_doc, reinterpret_cast<const xmlChar*>(name));
     return SyncHostEntityToGuest(ent);

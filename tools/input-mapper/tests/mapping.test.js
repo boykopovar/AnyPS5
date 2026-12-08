@@ -82,6 +82,19 @@ test('setting names and order agree with the current native parser', () => {
     assert.equal(new Set(definitions).size, definitions.length);
 });
 
+test('setting hints show the built-in values of the native settings', () => {
+    const source = readFileSync(new URL('../../../core/libs/prx/libScePad/include/InputMapping.hpp', import.meta.url), 'utf8');
+    const constants = Object.fromEntries([...source.matchAll(/inline constexpr \w+ (\w+) = ([\d.]+);/gu)].map(match => [match[1], match[2]]));
+    const fields = source.match(/struct InputSettings \{([^}]*)\}/u)[1];
+    const native = {};
+    for (const [, field, value] of fields.matchAll(/(?:int|double) (\w+) = (\w[\w.]*);/gu)) {
+        native[field[0].toUpperCase() + field.slice(1).replace(/Percent$/u, '')] = Number(constants[value] ?? value);
+    }
+    native.MouseStickTarget = /bool mouseControlsRightStick = true;/u.test(fields) ? 'Right' : 'Left';
+    const builtin = Object.fromEntries(settings.filter(setting => setting.builtin !== undefined).map(setting => [setting.name, setting.name === 'MouseStickTarget' ? setting.builtin : Number(setting.builtin)]));
+    assert.deepEqual(builtin, native);
+});
+
 test('ToggleActions values follow the current native list parser', () => {
     const source = readFileSync(new URL('../../../core/libs/prx/libSceVideoOut/src/InputMapping.cpp', import.meta.url), 'utf8');
     const parser = source.match(/std::uint32_t parseToggleActions[\s\S]*?return mask;/u)[0];
@@ -264,6 +277,34 @@ test('a setting set more than once is refused like the native parser', () => {
     assert.deepEqual(result.settings, [{name: 'MouseSensitivity', value: '1'}]);
 });
 
+test('names fold case and trim spaces in ASCII only, like the native parser', () => {
+    const lines = [
+        'Trıangle = KEY:A',
+        'ſquare = KEY:A',
+        'Cross = KEY:ſpace',
+        'Cross = MıDDLE:Left',
+        ' Cross = KEY:A',
+        'Cross = KEY:A ',
+        'Cross　= KEY:A',
+        'MouseSensitivity = 2 ',
+        'MouseStickTarget = RıGHT',
+        'ToggleActions = Cross, Circle',
+        'SDLButton:a = Cross',
+        'SDLButton:a = Croſſ'
+    ];
+    for (const line of lines) {
+        const result = parseIni(line);
+        assert.equal(result.errors.length, 1, line);
+        assert.deepEqual([result.entries, result.settings, result.controllerRemaps], [[], [], []], line);
+    }
+    assert.equal(validate([binding('Trıangle', 'KEY', 'A')]).errors.length, 1);
+    assert.equal(validateSettings([{name: 'MouseSensitivity', value: '2 '}]).errors.length, 1);
+    const imported = parseIni('\tTRIANGLE\v=\fkey: a\r\nmousesensitivity =\v2\f\n');
+    assert.deepEqual(imported.errors, []);
+    assert.deepEqual(imported.entries, [binding('Triangle', 'KEY', 'A')]);
+    assert.deepEqual(imported.settings, [{name: 'MouseSensitivity', value: '2'}]);
+});
+
 test('serialize refuses invalid settings it is handed', () => {
     for (const configuration of [[{name: 'MouseSensitivity', value: '0'}], [{name: 'MadeUp', value: '1'}], [{name: 'MouseCurve', value: '9'}], [{name: 'MouseCurve', value: '1'}, {name: 'MouseCurve', value: '2'}], null]) {
         assert.throws(() => serialize([], configuration));
@@ -297,6 +338,37 @@ test('invalid and incomplete bindings block export', () => {
     assert.ok(validate({}).errors.length);
 });
 
+test('TURBO bindings import on pad buttons, round trip and are refused elsewhere like the native parser', () => {
+    const result = parseIni('Cross = TURBO KEY:F\nCircle = turbo MOUSE:Right\nSquare = TURBO KEY:Left Alt\nTurboRateHz = 4\n');
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.entries, [{action: 'Cross', type: 'KEY', value: 'F', mode: 'TURBO'}, {action: 'Circle', type: 'MOUSE', value: 'Right', mode: 'TURBO'}, {action: 'Square', type: 'KEY', value: 'Left Alt', mode: 'TURBO'}]);
+    assert.deepEqual(result.settings, [{name: 'TurboRateHz', value: '4'}]);
+    assert.equal(serialize(result.entries, result.settings), 'Cross = TURBO KEY:F\nCircle = TURBO MOUSE:Right\nSquare = TURBO KEY:Left Alt\nTurboRateHz = 4\n');
+    assert.deepEqual(parseIni(serialize(result.entries, result.settings)).entries, result.entries);
+    const refused = parseIni('Shake=TURBO KEY:X\nToggleMouse=TURBO MOUSE:Middle\nCross=TURBO WHEEL:Up\nCross=TURBO PAD:Triangle+Circle\nCross=TOGGLE KEY:F\nCross=TURBO KEY:NoSuchKey\nCross=TURBO\n');
+    assert.deepEqual(refused.errors.map(error => error.line), [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(refused.errors[0].message, 'Shake: Turbo can only be used on a pad button.');
+    assert.equal(refused.errors[1].message, 'ToggleMouse: Turbo can only be used on a pad button.');
+    assert.equal(refused.errors[2].message, 'Cross: Turbo cannot use the mouse wheel.');
+    assert.equal(refused.errors[3].message, 'Cross: Cross cannot use PAD.');
+    assert.equal(refused.errors[5].message, 'Cross: Unknown or empty KEY value.');
+    assert.deepEqual(refused.entries, []);
+});
+
+test('TURBO and held bindings of the same key are separate bindings', () => {
+    const result = parseIni('Cross = KEY:F\nCross = TURBO KEY:F\nCross = TURBO KEY:F\n');
+    assert.deepEqual(result.entries, [binding('Cross', 'KEY', 'F'), {action: 'Cross', type: 'KEY', value: 'F', mode: 'TURBO'}]);
+    assert.equal(result.warnings.length, 1);
+});
+
+test('TurboRateHz accepts whole numbers from 1 to 30 only', () => {
+    assert.deepEqual(validateSettings([{name: 'TurboRateHz', value: '1'}, {name: 'TurboRateHz', value: '30'}]).errors, [{index: 1, message: 'TurboRateHz is set more than once.'}]);
+    for (const value of ['0', '31', '2.5', 'fast', '', '-1']) {
+        assert.equal(validateSettings([{name: 'TurboRateHz', value}]).errors.length, 1, value);
+    }
+    assert.equal(validateSettings([{name: 'TurboRateHz', value: '12'}]).settings[0].value, '12');
+});
+
 test('all exportable SDL names validate and unsafe comment names are rejected', () => {
     for (const key of exportableKeys) assert.equal(validate([binding('Cross', 'KEY', key)]).errors.length, 0, key);
     for (const key of [';', '#', 'Keypad #']) assert.ok(validate([binding('Cross', 'KEY', key)]).errors.length, key);
@@ -306,7 +378,7 @@ test('all exportable SDL names validate and unsafe comment names are rejected', 
 test('mouse values and action restrictions match the current INI format', () => {
     for (const action of actions) {
         for (const value of mouseValues) {
-            assert.equal(validate([binding(action, 'MOUSE', value)]).errors.length === 0, !['ToggleFullscreen', 'TogglePerformanceOverlay', 'Screenshot', 'ShowPadStatus', 'VolumeUp', 'VolumeDown', 'ToggleMute', 'ReloadInputMapping'].includes(action));
+            assert.equal(validate([binding(action, 'MOUSE', value)]).errors.length === 0, !['ToggleFullscreen', 'ToggleBorderless', 'TogglePerformanceOverlay', 'Screenshot', 'ShowPadStatus', 'VolumeUp', 'VolumeDown', 'ToggleMute', 'ReloadInputMapping'].includes(action));
         }
     }
     assert.ok(validate([binding('Cross', 'MOUSE', 'Button1')]).errors.length);
