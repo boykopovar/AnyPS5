@@ -213,12 +213,17 @@ PendingSignals& Pending() {
     return *state;
 }
 
-void MarkPending(int guest, std::int32_t code, std::int64_t value = 0) {
+bool MarkPending(int guest, std::int32_t code, std::int64_t value = 0) {
     auto& pending = Pending();
     {
         // under the same lock the waits check the set with: without it a signal raised
         // between the check and the wait is lost and the wait never returns
         std::lock_guard lock(pending.lock);
+        if (code == GuestSiQueue) {
+            std::size_t count = 0;
+            for (const auto& entries : pending.queued) count += entries.size();
+            if (count >= MaxSigqueuePending) return false;
+        }
         auto& queued = pending.queued[guest];
         const bool merged = code == GuestSiKernel && std::find_if(queued.begin(), queued.end(), [](const QueuedSignal& entry) { return entry.code == GuestSiKernel; }) != queued.end();
         if (!merged && queued.size() < MaxQueuedPerSignal) {
@@ -228,14 +233,7 @@ void MarkPending(int guest, std::int32_t code, std::int64_t value = 0) {
         pending.words[SignalWord(guest)].fetch_or(SignalBit(guest), std::memory_order_relaxed);
     }
     pending.changed.NotifyAll();
-}
-
-bool SigqueueFull() {
-    auto& pending = Pending();
-    std::lock_guard lock(pending.lock);
-    std::size_t count = 0;
-    for (const auto& queued : pending.queued) count += queued.size();
-    return count >= MaxSigqueuePending;
+    return true;
 }
 
 void AcceptTimerLocked(QueuedSignal& entry) {
@@ -1202,8 +1200,7 @@ static int RaiseWithCode(int guest, std::int32_t code, std::int64_t value) {
     KqueueSignalSent(guest);
     if (action.handler == 1 || (action.handler == 0 && guest != GuestSigcont && IgnoredByDefault(guest))) return 0;
     if (SignalBlocked(guest)) {
-        if (code == GuestSiQueue && SigqueueFull()) { *__error_nid_postfix() = GuestEagain; return -1; }
-        MarkPending(guest, code, value);
+        if (!MarkPending(guest, code, value)) { *__error_nid_postfix() = GuestEagain; return -1; }
         return 0;
     }
     if (action.handler == 0 && IgnoredByDefault(guest)) return 0;
