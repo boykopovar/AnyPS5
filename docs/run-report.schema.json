@@ -75,6 +75,16 @@
         "framesPresented": { "$ref": "#/$defs/count" },
         "averageFps": { "type": ["number", "null"], "minimum": 0, "maximum": 1000000 },
         "fpsWindowSeconds": { "type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1000000000 },
+        "frameMs": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["p50", "p90", "p99"],
+          "properties": {
+            "p50": { "type": "number", "minimum": 0, "maximum": 1000000000 },
+            "p90": { "type": "number", "minimum": 0, "maximum": 1000000000 },
+            "p99": { "type": "number", "minimum": 0, "maximum": 1000000000 }
+          }
+        },
         "recovered": { "type": "boolean" },
         "incomplete": { "type": "boolean" }
       },
@@ -128,7 +138,15 @@
             "properties": {
               "library": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
               "name": { "type": "string", "pattern": "^[A-Za-z0-9_.$]{1,128}$" },
-              "calls": { "$ref": "#/$defs/positiveCount" }
+              "calls": { "$ref": "#/$defs/positiveCount" },
+              "callers": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.-]{1,64}\\+0x[0-9a-f]{1,16}$"
+                }
+              }
             }
           }
         }
@@ -142,6 +160,8 @@
         "compiled": { "$ref": "#/$defs/count" },
         "failed": { "$ref": "#/$defs/count" },
         "cacheHits": { "$ref": "#/$defs/count" },
+        "compileMs": { "type": "number", "minimum": 0, "maximum": 1000000000 },
+        "slowCompiles": { "$ref": "#/$defs/count" },
         "unsupported": {
           "type": "array",
           "maxItems": 200,

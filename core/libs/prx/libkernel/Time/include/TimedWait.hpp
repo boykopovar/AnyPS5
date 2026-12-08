@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBKERNEL_TIME_INCLUDE_TIMEDWAIT_HPP
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -17,6 +18,7 @@
 namespace TimedWait {
 
 bool Coarse();
+std::uint64_t TimerLateNanos();
 void BindThreadWaitState(std::atomic<int>* state);
 std::uint64_t NowNanos();
 std::uint64_t DeadlineNanos(std::uint64_t microseconds);
@@ -101,7 +103,10 @@ public:
             return;
         }
 #endif
+        CoarseWaiter registered{coarseWaiters};
+        const int savedErrno = errno;
         coarse.wait(lock);
+        errno = savedErrno;
     }
 
     template <class TLock>
@@ -115,7 +120,11 @@ public:
             return signaled;
         }
 #endif
-        return coarse.wait_for(lock, std::chrono::microseconds(RemainingMicros(deadlineNanos))) == std::cv_status::no_timeout;
+        CoarseWaiter registered{coarseWaiters};
+        const int savedErrno = errno;
+        const bool signaled = coarse.wait_for(lock, std::chrono::microseconds(RemainingMicros(deadlineNanos))) == std::cv_status::no_timeout;
+        errno = savedErrno;
+        return signaled;
     }
 
     template <class TLock, class TPredicate>
@@ -132,6 +141,12 @@ public:
     }
 
 private:
+    struct CoarseWaiter {
+        std::atomic<std::uint32_t>& count;
+        explicit CoarseWaiter(std::atomic<std::uint32_t>& counter) : count(counter) { count.fetch_add(1, std::memory_order_seq_cst); }
+        ~CoarseWaiter() { count.fetch_sub(1, std::memory_order_release); }
+    };
+
 #ifdef _WIN32
     Waiter* enqueue();
     void unlink(Waiter* waiter);
@@ -142,6 +157,7 @@ private:
     Waiter* head = nullptr;
     Waiter* tail = nullptr;
 #endif
+    std::atomic<std::uint32_t> coarseWaiters{0};
     std::condition_variable_any coarse;
 };
 

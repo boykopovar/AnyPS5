@@ -150,7 +150,7 @@ void padStatusBinding() {
     }
     require(padStatus == 1, "the pad status has more than one default input");
     require(onF9 == 1, "another default binding uses F9");
-    require(Pad::InputMapping.size() == 44, "the default bindings changed besides the pad status, host volume and reload keys");
+    require(Pad::InputMapping.size() == 45, "the default bindings changed besides the pad status, host volume and reload keys");
     useConfig("ShowPadStatus = KEY:F4\n");
     const auto moved = Pad::LoadInputMapping();
     require(padStatusBindingsOn(moved, SDL_SCANCODE_F4) == 1 && padStatusBindingsOn(moved, SDL_SCANCODE_F9) == 0, "the pad status key moves to another key");
@@ -228,6 +228,31 @@ void toggleMuteAction() {
     require(rejects("ToggleMute = KEY:NoSuchKey\n"), "ToggleMute refuses an unknown key name");
     require(rejects("ToggleMute =\n"), "ToggleMute refuses an empty source");
     require(rejects("ToggleMute = F2\n"), "ToggleMute refuses a source without a type");
+}
+
+void toggleBorderlessAction() {
+    useConfig("toggleborderless = KEY:F2\nToggleBorderless = KEY:F3\n");
+    const auto keys = keysFor(Pad::InputControl::ToggleBorderless);
+    require(keys.size() == 2 && hasKey(keys, SDL_SCANCODE_F2) && hasKey(keys, SDL_SCANCODE_F3), "ToggleBorderless takes a first key and an alternate, case-insensitively");
+    useConfig("ToggleBorderless = KEY:F4\nToggleBorderless = KEY:F4\n");
+    const auto duplicated = keysFor(Pad::InputControl::ToggleBorderless);
+    require(duplicated.size() == 1 && duplicated[0] == SDL_SCANCODE_F4, "a duplicate ToggleBorderless line is ignored");
+    require(rejects("ToggleBorderless = MOUSE:Left\n"), "ToggleBorderless refuses a mouse button");
+    require(rejects("ToggleBorderless = MOUSE:X1\n"), "ToggleBorderless refuses another mouse button");
+    require(rejects("ToggleBorderless = WHEEL:Up\n"), "ToggleBorderless refuses the mouse wheel");
+    require(rejects("ToggleBorderless = PAD:Options+R1\n"), "ToggleBorderless refuses a controller chord");
+    require(rejects("ToggleBorderless = KEY:NoSuchKey\n"), "ToggleBorderless refuses an unknown key name");
+    require(rejects("ToggleBorderless =\n"), "ToggleBorderless refuses an empty source");
+    require(rejects("ToggleBorderless = F2\n"), "ToggleBorderless refuses a source without a type");
+}
+
+void toggleBorderlessDefault() {
+    useConfig("Cross = KEY:F\n");
+    const auto keys = keysFor(Pad::InputControl::ToggleBorderless);
+    require(keys.size() == 1 && keys[0] == SDL_SCANCODE_F2, "F2 is the only default ToggleBorderless key");
+    useConfig("ToggleBorderless = KEY:F4\n");
+    const auto moved = keysFor(Pad::InputControl::ToggleBorderless);
+    require(moved.size() == 1 && moved[0] == SDL_SCANCODE_F4, "a ToggleBorderless line replaces the built-in key");
 }
 
 void volumeDownDefault() {
@@ -335,6 +360,63 @@ void mouseLookReject() {
     require(rejects("MouseStickTarget = Center\n"), "an invalid stick target is rejected");
     require(rejects("MouseStickTarget =\n"), "an empty mouse stick target is rejected");
     require(rejects("MouseStickTarget = Left\nMouseStickTarget = Right\n"), "a mouse stick target given twice is rejected");
+}
+
+void toggleActionsParse() {
+    useConfig("ToggleActions = R2, L1 ; sticky\nR2 = KEY:Z\n");
+    const auto configuration = Pad::LoadInputMapping();
+    const auto expected = static_cast<std::uint32_t>(Pad::PadButton::R2) | static_cast<std::uint32_t>(Pad::PadButton::L1);
+    require(configuration.toggleButtons == expected, "ToggleActions lists the pad buttons it names");
+    useConfig("toggleactions = square\n");
+    require(Pad::LoadInputMapping().toggleButtons == static_cast<std::uint32_t>(Pad::PadButton::Square), "ToggleActions is read case-insensitively");
+    useConfig("Cross = KEY:F\n");
+    require(Pad::LoadInputMapping().toggleButtons == 0, "no ToggleActions line leaves every action held");
+}
+
+void toggleActionsReject() {
+    require(rejects("ToggleActions = LeftStickUp\n"), "ToggleActions refuses a stick direction");
+    require(rejects("ToggleActions = ToggleMouse\n"), "ToggleActions refuses an emulator action");
+    require(rejects("ToggleActions = Fly\n"), "ToggleActions refuses an unknown action");
+    require(rejects("ToggleActions =\n"), "an empty ToggleActions is rejected");
+    require(rejects("ToggleActions = R2,,L1\n"), "an empty entry in ToggleActions is rejected");
+    require(rejects("ToggleActions = R2\nToggleActions = L1\n"), "ToggleActions given twice is rejected");
+}
+
+bool hasBinding(const Pad::InputConfiguration& configuration, SDL_Scancode key, Pad::PadButton button, Pad::InputMode mode) {
+    return std::any_of(configuration.bindings.begin(), configuration.bindings.end(), [&](const Pad::InputBinding& binding) {
+        return binding.key == key && binding.button == button && binding.mode == mode;
+    });
+}
+
+void turboParse() {
+    useConfig("Cross = TURBO KEY:F\nCircle = turbo MOUSE:Right\n");
+    const auto configuration = Pad::LoadInputMapping();
+    require(hasBinding(configuration, SDL_SCANCODE_F, Pad::PadButton::Cross, Pad::InputMode::Turbo), "a TURBO key binds the pad button in turbo mode");
+    require(std::any_of(configuration.bindings.begin(), configuration.bindings.end(), [](const Pad::InputBinding& binding) {
+        return binding.mouseButton == Pad::MouseButton::Right && binding.button == Pad::PadButton::Circle && binding.mode == Pad::InputMode::Turbo;
+    }), "the TURBO keyword is read case-insensitively for a mouse button");
+    useConfig("Cross = KEY:F\nCross = TURBO KEY:F\n");
+    const auto both = Pad::LoadInputMapping();
+    require(std::count_if(both.bindings.begin(), both.bindings.end(), [](const Pad::InputBinding& binding) {
+        return binding.key == SDL_SCANCODE_F && binding.button == Pad::PadButton::Cross;
+    }) == 2, "a held and a turbo binding of the same key are separate bindings");
+    useConfig("TurboRateHz = 4\n");
+    require(Pad::LoadInputMapping().settings.turboRateHz == 4, "TurboRateHz sets the turbo rate");
+    useConfig("Cross = KEY:F\n");
+    require(Pad::LoadInputMapping().settings.turboRateHz == 10, "the turbo rate defaults to 10 Hz");
+}
+
+void turboReject() {
+    require(rejects("Shake = TURBO KEY:X\n"), "TURBO refuses an action that is not a pad button");
+    require(rejects("ToggleMouse = TURBO MOUSE:Middle\n"), "TURBO refuses an emulator action");
+    require(rejects("Cross = TURBO WHEEL:Up\n"), "TURBO refuses the mouse wheel");
+    require(rejects("Cross = TURBO PAD:Triangle+Circle\n"), "TURBO refuses a PAD source");
+    require(rejects("Cross = TURBO\n"), "TURBO without a source is rejected");
+    require(rejects("Cross = TOGGLE KEY:F\n"), "TOGGLE is no longer a source mode, use ToggleActions");
+    require(rejects("TurboRateHz = 31\n"), "a turbo rate above 30 is rejected");
+    require(rejects("TurboRateHz = 0\n"), "a zero turbo rate is rejected");
+    require(rejects("TurboRateHz = 2.5\n"), "a fractional turbo rate is rejected");
+    require(rejects("TurboRateHz = 4\nturboratehz = 5\n"), "a turbo rate given twice is rejected");
 }
 
 void nonAsciiPaths() {
@@ -568,6 +650,7 @@ bool sameBinding(const Pad::InputBinding& left, const Pad::InputBinding& right) 
 }
 
 bool sameConfiguration(const Pad::InputConfiguration& left, const Pad::InputConfiguration& right) {
+    if (left.controllerButtons != right.controllerButtons) return false;
     if (left.bindings.size() != right.bindings.size()) return false;
     for (std::size_t index = 0; index < left.bindings.size(); ++index) {
         if (!sameBinding(left.bindings[index], right.bindings[index])) return false;
@@ -620,7 +703,6 @@ void reloadInputMappingAction() {
     require(moved.size() == 2 && hasKey(moved, SDL_SCANCODE_F3) && hasKey(moved, SDL_SCANCODE_F2) && !hasKey(moved, SDL_SCANCODE_F1), "a ReloadInputMapping line replaces F1 and keeps alternates");
     require(rejects("ReloadInputMapping = MOUSE:Left\n"), "ReloadInputMapping refuses a mouse button");
     require(rejects("ReloadInputMapping = WHEEL:Up\n"), "ReloadInputMapping refuses the mouse wheel");
-    require(rejects("ReloadInputMapping = PAD:L1\n"), "ReloadInputMapping refuses a pad source until chords are supported");
 }
 
 void reloadErrorNamesLine() {
@@ -633,6 +715,72 @@ void reloadErrorNamesLine() {
     require(sameConfiguration(configuration, before), "a failed reload does not touch the target configuration");
     useConfig("Cross = KEY:F\n");
     require(Pad::TryLoadInputMapping("", configuration, error) && crossOnKey(configuration, SDL_SCANCODE_F), "a valid file reloads");
+}
+
+std::uint32_t padChordOf(const Pad::InputConfiguration& configuration, Pad::InputControl control) {
+    for (const auto& binding : configuration.bindings) {
+        if (binding.control == control && binding.padButtons != 0) return binding.padButtons;
+    }
+    return 0;
+}
+
+void padChordParse() {
+    useConfig("ToggleFullscreen = PAD:Options+R1\nScreenshot = pad:l1\n");
+    const auto configuration = Pad::LoadInputMapping();
+    const auto fullscreen = static_cast<std::uint32_t>(Pad::PadButton::Options) | static_cast<std::uint32_t>(Pad::PadButton::R1);
+    require(padChordOf(configuration, Pad::InputControl::ToggleFullscreen) == fullscreen, "a pad chord is a mask of its buttons");
+    require(padChordOf(configuration, Pad::InputControl::Screenshot) == static_cast<std::uint32_t>(Pad::PadButton::L1), "a single pad button is a chord");
+    require(keysFor(Pad::InputControl::ToggleFullscreen).size() == 0, "a pad chord does not bind a key");
+    useConfig("ReloadInputMapping = PAD:L1\n");
+    require(padChordOf(Pad::LoadInputMapping(), Pad::InputControl::ReloadInputMapping) == static_cast<std::uint32_t>(Pad::PadButton::L1), "ReloadInputMapping takes a pad chord");
+    require(rejects("Cross = PAD:L1\n"), "a pad chord cannot trigger a pad button");
+    require(rejects("ToggleMouse = PAD:L1\n"), "a pad chord cannot trigger ToggleMouse");
+    require(rejects("ToggleFullscreen = PAD:Options+\n"), "a pad chord with an empty button is rejected");
+    require(rejects("ToggleFullscreen = PAD:+R1\n"), "a pad chord with a leading plus is rejected");
+    require(rejects("ToggleFullscreen = PAD:Nope\n"), "a pad chord with an unknown button is rejected");
+    require(rejects("ToggleFullscreen = PAD:\n"), "an empty pad chord is rejected");
+}
+
+void controllerButtonOverrides() {
+    auto configuration = defaultConfiguration();
+    const auto originalBindings = configuration.bindings.size();
+    const auto& buttons = configuration.controllerButtons;
+    std::string message;
+    require(!buttons[SDL_CONTROLLER_BUTTON_A], "a missing override keeps the controller default");
+    require(applyText(configuration, "sdlbutton: A = circle\nSDLButton:b = None\nSDLButton:paddle1 = R2\n", message), "SDL buttons accept PlayStation button names or None");
+    require(buttons[SDL_CONTROLLER_BUTTON_A] == Pad::PadButton::Circle, "the SDL name and destination are case-insensitive");
+    require(buttons[SDL_CONTROLLER_BUTTON_B] == Pad::PadButton::None, "None disables an SDL button");
+    require(buttons[SDL_CONTROLLER_BUTTON_PADDLE1] == Pad::PadButton::R2, "extra SDL buttons can be assigned");
+    require(configuration.bindings.size() == originalBindings, "controller overrides keep keyboard and mouse bindings");
+    require(applyText(configuration, "SDLButton:a = Cross\n", message), "a title profile can replace an SDL button override");
+    require(buttons[SDL_CONTROLLER_BUTTON_A] == Pad::PadButton::Cross && buttons[SDL_CONTROLLER_BUTTON_B] == Pad::PadButton::None, "a profile keeps other overrides");
+    require(rejects("SDLButton:a = Cross\nSDLButton:A = Circle\n"), "duplicate SDL buttons in one file are rejected");
+    require(rejects("SDLButton:leftx = Cross\n"), "controller axes are not SDL buttons");
+    require(rejects("SDLButton:a = ToggleFullscreen\n"), "controller remaps must target a guest button");
+    require(rejects("SDLButton:a = Cross+Circle\n"), "an SDL button remaps to one destination");
+}
+
+void watchStampsAndDebounce() {
+    useConfig("Cross = KEY:F\n");
+    const auto first = Pad::InputMappingFileStamp("");
+    require(first.shared.present && !first.profile.present, "the shared file has a stamp and a missing profile has none");
+    Pad::InputMappingWatch watch(first);
+    require(!watch.Poll(first), "an unchanged file is not reloaded");
+    useConfig("Cross = KEY:G\nMouseCurve = 2\n");
+    const auto changed = Pad::InputMappingFileStamp("");
+    require(changed != first, "a rewritten file changes its stamp");
+    require(!watch.Poll(changed), "a change waits one poll before it is reloaded");
+    require(watch.Poll(changed), "a settled change is reloaded once");
+    require(!watch.Poll(changed), "a reloaded change is not reloaded again");
+    useConfig("Cross = KEY:H\n");
+    const auto moving = Pad::InputMappingFileStamp("");
+    require(!watch.Poll(moving), "a file still being written is not reloaded");
+    useConfig("Cross = KEY:HH\nCircle = KEY:J\n");
+    const auto settled = Pad::InputMappingFileStamp("");
+    require(!watch.Poll(settled), "a change in the middle of a write restarts the wait");
+    require(watch.Poll(settled), "the last version is reloaded once it settles");
+    std::filesystem::remove(root / "anyps5-input.ini");
+    require(!Pad::InputMappingFileStamp("").shared.present, "a removed file has no stamp");
 }
 
 }
@@ -655,6 +803,8 @@ int main() try {
     hostVolumeActionNamesAreExact();
     volumeDownAction();
     volumeDownDefault();
+    toggleBorderlessAction();
+    toggleBorderlessDefault();
     volumeUpAction();
     volumeUpDefault();
     mouseLookDefault();
@@ -666,6 +816,10 @@ int main() try {
     profileNames();
     profileOverridesShared();
     toggleMouseDefaults();
+    toggleActionsParse();
+    toggleActionsReject();
+    turboParse();
+    turboReject();
     nonAsciiPaths();
     deadzoneOffMatchesRawSticks();
     deadzoneShapesSticks();
@@ -675,6 +829,9 @@ int main() try {
     parserPartialText();
     reloadInputMappingAction();
     reloadErrorNamesLine();
+    padChordParse();
+    controllerButtonOverrides();
+    watchStampsAndDebounce();
     std::filesystem::remove_all(root);
     std::cout << "input mapping tests passed\n";
     return 0;

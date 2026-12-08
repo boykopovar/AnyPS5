@@ -1,5 +1,8 @@
 #include <codegen/x86/RedZoneFramer.hpp>
+#include <codegen/x86/StubBodyBuilder.hpp>
+#include <algorithm>
 #include <cstdint>
+#include <span>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -267,6 +270,35 @@ void stubsOperandsAtRspWithTheInstructionsBeforeThem() {
     require(sites[2].Body == stubBody({0x48, 0x89, 0x7c, 0x24, 0x00, 0x48, 0x8b, 0x44, 0x24, 0x10}), "the store before the operand and the operand at rsp were not both moved by the shift");
 }
 
+void stubsOperandsAtRspBetweenRipRelativeInstructions() {
+    const std::vector<std::uint8_t> loadRipRelative{0x48, 0x8b, 0x05, 0x34, 0x12, 0x00, 0x00};
+    const std::vector<std::uint8_t> otherRipRelative{0x8b, 0x05, 0x78, 0x56, 0x00, 0x00};
+    std::vector<std::uint8_t> body = StoreBelowRsp;
+    append(body, otherRipRelative);
+    append(body, LoadAtRsp);
+    append(body, loadRipRelative);
+    const auto input = image({framelessLeaf(FramelessPrologue, body, FramelessExit)});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 1 && report.OperandStubs == 1 && report.StubbedOperands == 1 && sites.size() == 3 && report.Skipped.empty(), "a leaf whose operand at rsp sits between rip-relative instructions was not framed with an operand stub");
+    const auto operand = Base + 0x40 + FramelessPrologue.size() + StoreBelowRsp.size() + otherRipRelative.size();
+    const auto& stub = sites[2];
+    require(stub.Address == operand && stub.Length == LoadAtRsp.size() + loadRipRelative.size(), "the stub site does not run from the operand at rsp over the rip-relative load after it");
+    std::vector<std::uint8_t> expected{0x48, 0x8b, 0x44, 0x24, 0x10};
+    append(expected, loadRipRelative);
+    require(stub.Body == stubBody(expected) && stub.ReturnBranchOffset == expected.size(), "the operand at rsp was not moved by the shift ahead of the rip-relative load");
+    require(stub.Relocations.size() == 1, "the rip-relative load in the stub has no relocation");
+    const auto& relocation = stub.Relocations[0];
+    require(relocation.DisplacementOffset == 8 && relocation.InstructionEnd == 12 && !relocation.AddressSize32, "the relocation does not cover the displacement of the rip-relative load");
+    require(relocation.SiteTarget == static_cast<std::int64_t>(LoadAtRsp.size() + loadRipRelative.size()) + 0x1234, "the relocation does not keep the rip-relative load's original target");
+    auto relocated = stub.Body;
+    const std::uint64_t stubAddress = 0x200000;
+    Codegen::ApplyStubRelocations(std::span<std::uint8_t>(relocated.data(), stub.ReturnBranchOffset), stub.Relocations, stub.Address, stubAddress, 0);
+    const auto displacement = static_cast<std::int32_t>(static_cast<std::uint32_t>(relocated[8]) | static_cast<std::uint32_t>(relocated[9]) << 8 | static_cast<std::uint32_t>(relocated[10]) << 16 | static_cast<std::uint32_t>(relocated[11]) << 24);
+    require(stubAddress + 12 + static_cast<std::int64_t>(displacement) == stub.Address + stub.Length + 0x1234, "the relocated load in the stub does not read the address the original load read");
+}
+
 void skipsLeavesWithOperandsThatCannotMove() {
     std::vector<std::uint8_t> evex = StoreBelowRsp;
     append(evex, EvexStoreBelowRsp);
@@ -346,6 +378,42 @@ void framesLeavesWithoutPushes() {
     std::vector<std::uint8_t> exitBody{0x48, 0x8b, 0x44, 0x24, 0x00, 0x48, 0x8d, 0xa4, 0x24, 0x10, 0x00, 0x00, 0x00};
     append(exitBody, Ret);
     require(sites[1].OriginalBytes.size() == LoadBelowRsp.size() + Ret.size() && sites[1].Body == stubBody(exitBody), "the exit stub does not run the load moved by the shift, raise rsp and return");
+}
+
+void leavesSegmentRelativeAccessesInPlace() {
+    const std::vector<std::uint8_t> loadFsZero{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> loadGsZero{0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> loadFsRsp{0x64, 0x48, 0x8b, 0x04, 0x24};
+
+    std::vector<std::uint8_t> entryBody = loadFsZero;
+    append(entryBody, StoreBelowRsp);
+    append(entryBody, LoadBelowRsp);
+
+    std::vector<std::uint8_t> exitBody = StoreBelowRsp;
+    append(exitBody, loadGsZero);
+
+    std::vector<std::uint8_t> operandBody = StoreBelowRsp;
+    append(operandBody, loadFsZero);
+    append(operandBody, LoadAtRsp);
+    append(operandBody, loadGsZero);
+
+    std::vector<std::uint8_t> rspSegmentBody = StoreBelowRsp;
+    append(rspSegmentBody, loadFsRsp);
+    append(rspSegmentBody, LoadBelowRsp);
+
+    const auto input = image({
+        framelessLeaf({}, entryBody, Ret),
+        framelessLeaf(PushRbx, exitBody, PopRbxExit),
+        framelessLeaf(FramelessPrologue, operandBody, FramelessExit),
+        framelessLeaf(FramelessPrologue, rspSegmentBody, FramelessExit),
+    });
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.RedZoneFunctions == 4 && report.Framed == 0 && sites.empty() && displacements.empty(), "segment-relative accesses were moved into a red-zone stub");
+    require(report.Skipped.at("prologue shorter than a jump") == 1, "segment-relative entry guard did not prevent prologue widening");
+    require(report.Skipped.at("exit shorter than a jump") == 1, "segment-relative exit guard did not prevent exit widening");
+    require(report.Skipped.at("rsp operand that cannot move and has no room for a stub") == 2, "segment-relative operand guard did not prevent operand stubbing or drop seedless backward stub");
 }
 
 void skipsFragmentsThatPopWithoutPushing() {
@@ -459,6 +527,25 @@ void framesFramePointerLeavesThatPushInTheirBody() {
     append(entryBody, StoreBelowPushes);
     require(sites[0].Body == stubBody(entryBody), "the store through rbp was not copied unchanged after rsp is lowered by the whole red zone");
     require(sites[1].Body == stubBody({0x48, 0x01, 0xd0, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00, 0x5d, 0xc3}), "the add before pop rbp was not copied ahead of raising rsp");
+}
+
+void framesAFramePointerLeafPastAnInterruptInTheMiddle() {
+    const std::vector<std::uint8_t> framePrologue{0x55, 0x48, 0x89, 0xe5};
+    const std::vector<std::uint8_t> popRbpExit{0x5d, 0xc3};
+    for (const auto& interrupt : {std::vector<std::uint8_t>{0xcc}, std::vector<std::uint8_t>{0xcd, 0x41}}) {
+        std::vector<std::uint8_t> body = StoreBelowPushes;
+        append(body, interrupt);
+        append(body, LoadBelowPushes);
+        const auto input = image({framelessLeaf(framePrologue, body, popRbpExit)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+        require(report.Framed == 1 && report.Exits == 1 && sites.size() == 2, "a frame-pointer leaf with an interrupt in the middle was not framed up to its ret");
+        std::vector<std::uint8_t> exitBody = LoadBelowPushes;
+        append(exitBody, {0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00});
+        append(exitBody, popRbpExit);
+        require(sites[1].Body == stubBody(exitBody), "the exit after the interrupt does not raise rsp before popping rbp");
+    }
 }
 
 void skipsOpcodeEncodedRspUses() {
@@ -855,6 +942,288 @@ void leavesCodeWithoutAFunctionRange() {
     require(sites.empty() && report.Functions == 0, "code without a function range was framed");
 }
 
+void skipsModRmAndVectorRspOperands() {
+    const std::vector<std::vector<std::uint8_t>> uses{
+        {0x48, 0x63, 0x27},
+        {0x48, 0x6b, 0x27, 0x02},
+        {0x48, 0x69, 0x27, 0x34, 0x12, 0x00, 0x00},
+        {0xf3, 0x48, 0x0f, 0x2a, 0xc4},
+        {0xf2, 0x48, 0x0f, 0x2a, 0xc4},
+        {0xf3, 0x48, 0x0f, 0x2c, 0xe0},
+        {0xf2, 0x48, 0x0f, 0x2d, 0x27},
+        {0x0f, 0x50, 0xe0},
+        {0x66, 0x0f, 0x50, 0xe0},
+        {0x40, 0x0f, 0x94, 0xc4},
+        {0xf3, 0x48, 0x0f, 0xae, 0xc4},
+        {0xf3, 0x48, 0x0f, 0xae, 0xdc},
+        {0x66, 0x0f, 0xc4, 0xc4, 0x01},
+        {0x66, 0x0f, 0xc5, 0xe0, 0x01},
+        {0x48, 0x0f, 0xc7, 0xf4},
+        {0x48, 0x0f, 0xc7, 0xfc},
+        {0xf3, 0x0f, 0xc7, 0xfc},
+        {0x66, 0x0f, 0xd7, 0xe0},
+        {0x48, 0x0f, 0x02, 0x27},
+        {0x48, 0x0f, 0x03, 0xc4},
+        {0x0f, 0x00, 0xc4},
+        {0x0f, 0x01, 0xe4},
+        {0x48, 0x0f, 0x38, 0xf0, 0x27},
+        {0x48, 0x0f, 0x38, 0xf1, 0x27},
+        {0xf2, 0x0f, 0x38, 0xf0, 0x27},
+        {0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc4},
+        {0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc4},
+        {0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc4},
+        {0xf3, 0x48, 0x0f, 0x38, 0xf6, 0x27},
+        {0x66, 0x0f, 0x3a, 0x14, 0xc4, 0x00},
+        {0x66, 0x0f, 0x3a, 0x15, 0xc4, 0x00},
+        {0x66, 0x48, 0x0f, 0x3a, 0x16, 0xc4, 0x00},
+        {0x66, 0x0f, 0x3a, 0x17, 0xc4, 0x00},
+        {0x66, 0x0f, 0x3a, 0x20, 0xc4, 0x00},
+        {0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc4, 0x00},
+        {0xc5, 0xf9, 0x6e, 0xc4},
+        {0xc4, 0xe1, 0xf9, 0x6e, 0xc4},
+        {0xc5, 0xf9, 0x7e, 0xc4},
+        {0xc4, 0xe1, 0xf9, 0x7e, 0xc4},
+        {0xc4, 0xe1, 0xfb, 0x2a, 0xc4},
+        {0xc4, 0xe1, 0xfb, 0x2c, 0xe0},
+        {0xc5, 0xfc, 0x50, 0xe0},
+        {0xc5, 0xfd, 0xd7, 0xe0},
+        {0xc5, 0xf9, 0xc4, 0xc4, 0x01},
+        {0xc5, 0xf9, 0xc5, 0xe0, 0x01},
+        {0xc4, 0xe3, 0xf9, 0x16, 0xc4, 0x01},
+        {0xc4, 0xe3, 0xf9, 0x22, 0xc4, 0x01},
+        {0xc4, 0xe3, 0x79, 0x17, 0xc4, 0x01},
+        {0x62, 0xf1, 0xfd, 0x08, 0x6e, 0xc4},
+        {0x62, 0xf1, 0xfd, 0x08, 0x7e, 0xc4},
+        {0x62, 0xf3, 0xfd, 0x08, 0x16, 0xc4, 0x01},
+        {0x62, 0xf3, 0xfd, 0x08, 0x22, 0xc4, 0x01},
+        {0x62, 0xf1, 0xff, 0x08, 0x2a, 0xc4},
+        {0x62, 0xf1, 0xff, 0x08, 0x2c, 0xe0},
+        {0x62, 0xf1, 0x7d, 0x08, 0xc4, 0xc4, 0x01},
+        {0x62, 0xf1, 0x7d, 0x08, 0xc5, 0xe0, 0x01},
+        {0x62, 0xf3, 0x7d, 0x08, 0x17, 0xc4, 0x01},
+        {0x8f, 0xe9, 0x58, 0x01, 0xc8},
+        {0x8f, 0xe9, 0x78, 0x01, 0xcc},
+        {0x8f, 0xea, 0x78, 0x10, 0xe0, 0x01, 0x00, 0x00, 0x00},
+    };
+    for (std::size_t index = 0; index < uses.size(); ++index) {
+        auto framelessBody = StoreBelowRsp;
+        append(framelessBody, uses[index]);
+        auto framePointerBody = StoreBelowPushes;
+        append(framePointerBody, uses[index]);
+        const auto input = image({framelessLeaf(FramelessPrologue, framelessBody, FramelessExit), leaf(framePointerBody)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+        require(sites.empty() && displacements.empty() && report.RedZoneFunctions == 2 && report.Framed == 0 && report.Skipped.at("other use of rsp") == 2,
+                "direct rsp operand case " + std::to_string(index) + " was framed");
+    }
+}
+
+void framesModRmAndVectorNonStackOperands() {
+    const std::vector<std::vector<std::uint8_t>> uses{
+        {0x4c, 0x63, 0x27},
+        {0x4c, 0x6b, 0x27, 0x02},
+        {0x0f, 0x2a, 0xc4},
+        {0x0f, 0x2c, 0xe0},
+        {0x0f, 0x94, 0xc4},
+        {0xf3, 0x0f, 0x7e, 0xc4},
+        {0x66, 0x0f, 0xc5, 0xc4, 0x01},
+        {0x66, 0x0f, 0xd7, 0xc4},
+        {0x4c, 0x0f, 0x38, 0xf0, 0x27},
+        {0xf2, 0x0f, 0x38, 0xf0, 0xc4},
+        {0x66, 0x0f, 0x3a, 0x21, 0xc4, 0x00},
+        {0xc4, 0xc1, 0xf9, 0x6e, 0xc4},
+        {0xc5, 0xfa, 0x7e, 0xc4},
+        {0xc4, 0xe3, 0xd9, 0x22, 0xc0, 0x01},
+        {0x62, 0xd1, 0xfd, 0x08, 0x6e, 0xc4},
+        {0x62, 0xf1, 0xfe, 0x08, 0x7e, 0xc4},
+    };
+    for (std::size_t index = 0; index < uses.size(); ++index) {
+        auto body = StoreBelowRsp;
+        append(body, uses[index]);
+        const auto input = image({framelessLeaf(FramelessPrologue, body, FramelessExit)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+        require(report.Framed == 1 && sites.size() == 2 && report.Skipped.empty(),
+                "non-stack register case " + std::to_string(index) + " prevented framing");
+    }
+}
+
+const std::vector<std::uint8_t> OverlongInstruction{0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x90};
+const std::vector<std::uint8_t> SwitchWithTable{0x48, 0x8d, 0x0d, 0x15, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0xb9, 0x48, 0x01, 0xc8, 0xff, 0xe0, 0x31, 0xc0, 0xc3, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90, 0x90, 0xf4, 0xff, 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff};
+constexpr std::size_t SwitchTable = 0x1c;
+
+Image withBytes(Image input, const std::size_t at, const std::vector<std::uint8_t>& bytes) {
+    if (input.bytes.size() < at + bytes.size()) input.bytes.resize(at + bytes.size(), 0xcc);
+    std::copy(bytes.begin(), bytes.end(), input.bytes.begin() + static_cast<std::ptrdiff_t>(at));
+    input.segments = {{1, 5, 0, Base, Base, input.bytes.size(), input.bytes.size(), 16}};
+    return input;
+}
+
+bool sameFraming(const std::vector<Codegen::TrampolineSite>& left, const std::vector<Codegen::TrampolineSite>& right) {
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](const Codegen::TrampolineSite& one, const Codegen::TrampolineSite& other) {
+        return one.Offset == other.Offset && one.Address == other.Address && one.Length == other.Length && one.OriginalBytes == other.OriginalBytes && one.Body == other.Body && one.ReturnBranchOffset == other.ReturnBranchOffset && one.Relocations.empty() && other.Relocations.empty();
+    });
+}
+
+bool sameDisplacements(const std::vector<Codegen::RedZoneDisplacement>& left, const std::vector<Codegen::RedZoneDisplacement>& right) {
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](const Codegen::RedZoneDisplacement& one, const Codegen::RedZoneDisplacement& other) { return one.Offset == other.Offset && one.Bytes == other.Bytes; });
+}
+
+void framesLeavesPastUndecodableBytesOutsideTheFdes() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto plain = image({leaf(body), framelessLeaf(FramelessPrologue, StoreBelowRsp, FramelessExit)});
+    const auto input = withBytes(withBytes(plain, 0x58, OverlongInstruction), plain.bytes.size(), OverlongInstruction);
+    Codegen::RedZoneFrameReport expectedReport;
+    std::vector<Codegen::RedZoneDisplacement> expectedDisplacements;
+    const auto expected = Codegen::FrameRedZoneFunctions(plain.bytes, plain.segments, plain.functions, {}, expectedReport, expectedDisplacements);
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(expectedReport.Framed == 2 && report.Framed == 2 && report.Exits == 2 && report.Skipped.empty(), "leaves next to undecodable bytes outside every FDE were not framed");
+    require(sameFraming(sites, expected) && sameDisplacements(displacements, expectedDisplacements), "undecodable bytes outside every FDE changed the framing of the leaves");
+}
+
+void framesALeafNextToAFunctionEndingInAJumpTable() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto input = image({SwitchWithTable, leaf(body)});
+    const std::vector<Domain::CodeRange> tables{{input.functions[0].Begin + SwitchTable, input.functions[0].End}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, tables);
+    require(report.Functions == 2 && report.RedZoneFunctions == 1 && report.Framed == 1 && sites.size() == 2 && report.Skipped.empty(), "a leaf next to a function whose FDE ends in a relative jump table was not framed");
+    require(sites[0].Address == input.functions[1].Begin && sites[0].OriginalBytes == Prologue, "the leaf after the jump table was not framed from its own start");
+    for (const auto& site : sites)
+        require(std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), input.bytes.begin() + static_cast<std::ptrdiff_t>(site.Offset)), "a site's bytes do not come from the image");
+}
+
+void rejectsUndecodableBytesInsideAnFde() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto input = image({SwitchWithTable, leaf(body)});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    try {
+        static_cast<void>(Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements));
+    } catch (const std::exception& error) {
+        require(std::string(error.what()).find("Cannot decode instruction") != std::string::npos, std::string("undecodable bytes inside an FDE failed with another error: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("a jump table inside an FDE that is not given as data was decoded as code");
+}
+
+void skipsLeavesWhoseFdeHoldsData() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto code = leaf(body);
+    auto input = withBytes(image({code}), 0x40 + code.size(), {0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66});
+    input.functions[0].End += 16;
+    const std::vector<Domain::CodeRange> data{{input.functions[0].End - 16, input.functions[0].End}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, data);
+    require(sites.empty() && displacements.empty() && report.RedZoneFunctions == 1 && report.Skipped.at("data inside the function") == 1, "a leaf whose FDE range holds data was framed");
+}
+
+void skipsLeavesThatCodeAfterUndecodableBytesBranchesInto() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto plain = image({leaf(body)});
+    const auto exitPop = plain.functions[0].Begin + Prologue.size() + body.size() + 1 - Base;
+    const auto jumpEnd = plain.bytes.size() + 7;
+    const auto displacement = static_cast<std::uint32_t>(static_cast<std::int32_t>(exitPop) - static_cast<std::int32_t>(jumpEnd));
+    const std::vector<std::uint8_t> gap{0x0f, 0x78, 0xe9, static_cast<std::uint8_t>(displacement), static_cast<std::uint8_t>(displacement >> 8), static_cast<std::uint8_t>(displacement >> 16), static_cast<std::uint8_t>(displacement >> 24), 0xc3};
+    const auto input = withBytes(plain, plain.bytes.size(), gap);
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(sites.empty() && displacements.empty() && report.RedZoneFunctions == 1 && report.Skipped.at("branch into an exit") == 1, "a leaf whose exit a jmp right after undecodable bytes reaches was framed");
+}
+
+void skipsLeavesThatCodeBeforeUndecodableBytesBranchesInto() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto code = leaf(body);
+    const auto gapStart = 0x40 + code.size();
+    const auto displacement = static_cast<std::uint32_t>(static_cast<std::int32_t>(0x40 + Prologue.size() + body.size() + 1) - static_cast<std::int32_t>(gapStart + 6));
+    const std::vector<std::uint8_t> gap{0xb0, 0xe9, static_cast<std::uint8_t>(displacement), static_cast<std::uint8_t>(displacement >> 8), static_cast<std::uint8_t>(displacement >> 16), static_cast<std::uint8_t>(displacement >> 24), 0x0f, 0x78};
+    const auto input = withBytes(image({code}), gapStart, gap);
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(sites.empty() && displacements.empty() && report.Skipped.at("branch into an exit") == 1, "a leaf whose exit a jmp that the decoding before undecodable bytes runs over reaches was framed");
+}
+
+void skipsLeavesThatCodeInADataRangeInsideAnFdeBranchesInto() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto exitPop = 0x60 + Prologue.size() + body.size() + 1;
+    const auto displacement = static_cast<std::uint32_t>(static_cast<std::int32_t>(exitPop) - static_cast<std::int32_t>(0x47));
+    const std::vector<std::uint8_t> claimed{0xc3, 0xb0, 0xe9, static_cast<std::uint8_t>(displacement), static_cast<std::uint8_t>(displacement >> 8), static_cast<std::uint8_t>(displacement >> 16), static_cast<std::uint8_t>(displacement >> 24), 0xc3};
+    const auto input = image({claimed, leaf(body)});
+    require(input.functions[1].Begin == Base + 0x60, "the leaf must start at 0x60");
+    const std::vector<Domain::CodeRange> data{{Base + 0x41, Base + 0x48}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, data);
+    require(sites.empty() && displacements.empty() && report.Skipped.at("branch into an exit") == 1, "a leaf whose exit a jmp that a data range inside another FDE hides reaches was framed");
+}
+
+Image atTopOfTheAddressSpace(Image input, const std::uint64_t base) {
+    input.bytes.resize(0x90, 0xcc);
+    input.segments = {{1, 5, 0, base, base, input.bytes.size(), input.bytes.size(), 16}};
+    for (auto& function : input.functions) function = {function.Begin - Base + base, function.End - Base + base};
+    return input;
+}
+
+void framesLeavesInASegmentWhoseEndWrapsTheAddressSpace() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    constexpr std::uint64_t top = std::uint64_t{0} - 0x80;
+    const auto input = atTopOfTheAddressSpace(image({leaf(body)}), top);
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 1 && sites.size() == 2 && sites[0].Address == top + 0x40, "a leaf in a segment whose end wraps the address space was not framed");
+    Codegen::TrampolineSite other{};
+    other.Address = top + 0x40;
+    other.Length = 5;
+    Codegen::RedZoneFrameReport taken;
+    std::vector<Codegen::RedZoneDisplacement> takenDisplacements;
+    const auto refused = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {other}, taken, takenDisplacements);
+    require(refused.empty() && taken.Skipped.at("overlaps another stub") == 1, "a site over another stub in a segment whose end wraps the address space was framed");
+}
+
+void framesNextToAnExecutableSegmentWithoutFdes() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    auto input = image({leaf(body)});
+    const auto dataStart = input.bytes.size();
+    append(input.bytes, OverlongInstruction);
+    input.segments.push_back({1, 5, dataStart, Base + dataStart, Base + dataStart, OverlongInstruction.size(), OverlongInstruction.size(), 16});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 1 && sites.size() == 2, "a leaf next to an executable segment without FDEs was not framed");
+}
+
+void skipsLeavesThatCodeInADataRangeBranchesInto() {
+    std::vector<std::uint8_t> body = StoreBelowPushes;
+    append(body, LoadBelowPushes);
+    const auto code = leaf(body);
+    const auto jump = 0x40 + code.size() + 4;
+    const auto displacement = static_cast<std::uint32_t>(static_cast<std::int32_t>(0x40 + Prologue.size() + body.size() + 1) - static_cast<std::int32_t>(jump + 5));
+    const auto input = withBytes(image({code}), jump, {0xe9, static_cast<std::uint8_t>(displacement), static_cast<std::uint8_t>(displacement >> 8), static_cast<std::uint8_t>(displacement >> 16), static_cast<std::uint8_t>(displacement >> 24)});
+    const std::vector<Domain::CodeRange> data{{Base + 0x40 + code.size(), Base + jump + 8}};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, data);
+    require(sites.empty() && displacements.empty() && report.Skipped.at("branch into an exit") == 1, "a leaf whose exit a jmp inside a data range reaches was framed");
+}
+
 }
 
 int main() {
@@ -875,12 +1244,14 @@ int main() {
         stubsOperandsAtRspWithTheInstructionsAfterThem();
         stubsVexOperandsAtRsp();
         stubsOperandsAtRspWithTheInstructionsBeforeThem();
+        stubsOperandsAtRspBetweenRipRelativeInstructions();
         stubsShortOperandsAtRspBeforeABranchWithTheInstructionsBeforeThem();
         skipsShortOperandsAtRspWhoseWidenedStubCoversABranchTarget();
         skipsLeavesWithOperandsThatCannotMove();
         widensShortProloguesAndExits();
         widensAShortFramePointerPrologue();
         framesLeavesWithoutPushes();
+        leavesSegmentRelativeAccessesInPlace();
         skipsFragmentsThatPopWithoutPushing();
         skipsWideningOverBranchTargets();
         skipsBranchesIntoTheInstructionsAfterAShortPrologue();
@@ -888,6 +1259,7 @@ int main() {
         widensBothExitsOfALeafWithoutPushes();
         widensExitsOverVexOperandsAtRsp();
         framesFramePointerLeavesThatPushInTheirBody();
+        framesAFramePointerLeafPastAnInterruptInTheMiddle();
         skipsLeavesThatCopyRsp();
         skipsOpcodeEncodedRspUses();
         framesOpcodeEncodedNonStackRegisters();
@@ -899,6 +1271,18 @@ int main() {
         framesAPointerOnlyFunctionByItsOwnBounds();
         leavesCodeWithoutAFunctionRange();
         tellsPopsWithoutRexFromXop();
+        skipsModRmAndVectorRspOperands();
+        framesModRmAndVectorNonStackOperands();
+        framesLeavesPastUndecodableBytesOutsideTheFdes();
+        framesALeafNextToAFunctionEndingInAJumpTable();
+        rejectsUndecodableBytesInsideAnFde();
+        skipsLeavesWhoseFdeHoldsData();
+        skipsLeavesThatCodeAfterUndecodableBytesBranchesInto();
+        skipsLeavesThatCodeBeforeUndecodableBytesBranchesInto();
+        skipsLeavesThatCodeInADataRangeBranchesInto();
+        framesNextToAnExecutableSegmentWithoutFdes();
+        skipsLeavesThatCodeInADataRangeInsideAnFdeBranchesInto();
+        framesLeavesInASegmentWhoseEndWrapsTheAddressSpace();
         std::cout << "red-zone framer tests passed\n";
         return 0;
     } catch (const std::exception& error) {

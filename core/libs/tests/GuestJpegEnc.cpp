@@ -1,13 +1,23 @@
 #include "prx/libSceJpegEnc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "Decoder/Jpeg.hpp"
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <stdexcept>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -73,14 +83,18 @@ static std::vector<std::uint8_t> DecodeOutput(const JpegEncOutputInfo& info, std
     return decoded->pixels;
 }
 
-template<typename TFunction>
-static bool ThrowsRuntimeError(TFunction function) {
-    try {
-        function();
-    } catch (const std::runtime_error&) {
-        return true;
+static std::size_t HuffmanTableBytes(const std::uint8_t* data, std::size_t size) {
+    std::size_t total = 0;
+    for (std::size_t offset = 2; offset + 4 <= size;) {
+        Require(data[offset] == 0xFF);
+        const auto marker = data[offset + 1];
+        if (marker == 0xDA) return total;
+        const std::size_t length = (static_cast<std::size_t>(data[offset + 2]) << 8) | data[offset + 3];
+        Require(length >= 2 && length <= size - offset - 2);
+        if (marker == 0xC4) total += 2 + length;
+        offset += 2 + length;
     }
-    return false;
+    std::abort();
 }
 
 static JpegEncEncodeParam ValidEncodeParam() {
@@ -101,16 +115,80 @@ static JpegEncEncodeParam ValidEncodeParam() {
     return param;
 }
 
+static void ClobberErrno(std::uintptr_t, std::size_t) {
+    errno = 99;
+}
+
+class GuardedMemory {
+public:
+    explicit GuardedMemory(std::size_t minimum) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = static_cast<std::size_t>(info.dwPageSize);
+        alignedSize = ((std::max<std::size_t>(minimum, 1) + pageSize - 1) / pageSize) * pageSize;
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, alignedSize + pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + alignedSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long configured = sysconf(_SC_PAGESIZE);
+        Require(configured > 0);
+        pageSize = static_cast<std::size_t>(configured);
+        alignedSize = ((std::max<std::size_t>(minimum, 1) + pageSize - 1) / pageSize) * pageSize;
+        void* mapping = mmap(nullptr, alignedSize + pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+        base = static_cast<std::uint8_t*>(mapping);
+        Require(mprotect(base + alignedSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedMemory() {
+#ifdef _WIN32
+        Require(VirtualFree(base, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(base, alignedSize + pageSize) == 0);
+#endif
+    }
+
+    GuardedMemory(const GuardedMemory&) = delete;
+    GuardedMemory& operator=(const GuardedMemory&) = delete;
+
+    void Protect(bool readOnly) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, alignedSize, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0);
+#else
+        Require(mprotect(base, alignedSize, readOnly ? PROT_READ : (PROT_READ | PROT_WRITE)) == 0);
+#endif
+    }
+
+    std::uint8_t* Data() const { return base; }
+    std::uint8_t* GuardStart() const { return base + alignedSize; }
+    std::size_t Size() const { return alignedSize; }
+
+private:
+    std::uint8_t* base = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t alignedSize = 0;
+};
+
 int main() {
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
     constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80650101);
     constexpr std::int32_t invalidSize = static_cast<std::int32_t>(0x80650102);
     constexpr std::int32_t invalidParam = static_cast<std::int32_t>(0x80650103);
     constexpr std::int32_t invalidHandle = static_cast<std::int32_t>(0x80650104);
 
     JpegEncCreateParam param{sizeof(JpegEncCreateParam), 0};
+    errno = 71;
     Require(sceJpegEncQueryMemorySize(&param) == 0x800);
+    Require(errno == 71);
     Require(sceJpegEncQueryMemorySize(nullptr) == invalidAddr);
+    errno = 71;
     Require(sceJpegEncQueryMemorySize(reinterpret_cast<const JpegEncCreateParam*>(0x10)) == invalidAddr);
+    Require(errno == 71);
 
     JpegEncCreateParam badSize{sizeof(JpegEncCreateParam) - 1, 0};
     Require(sceJpegEncQueryMemorySize(&badSize) == invalidSize);
@@ -128,12 +206,20 @@ int main() {
     Require(sceJpegEncCreate(&param, nullptr, 0x800, &handle) == invalidAddr);
     Require(sceJpegEncCreate(&param, unaligned, 0x7FF, &handle) == invalidSize);
     Require(sceJpegEncCreate(&param, unaligned, 0x800, nullptr) == invalidAddr);
+    errno = 71;
     Require(sceJpegEncCreate(reinterpret_cast<const JpegEncCreateParam*>(0x10), unaligned, 0x800, &handle) == invalidAddr);
+    Require(errno == 71);
+    errno = 71;
     Require(sceJpegEncCreate(&param, unaligned, 0x800, reinterpret_cast<void**>(0x10)) == invalidAddr);
+    Require(errno == 71);
+    errno = 71;
     Require(sceJpegEncCreate(&param, reinterpret_cast<void*>(0x10), 0x800, &handle) == invalidAddr);
+    Require(errno == 71);
     Require(handle == nullptr);
 
+    errno = 71;
     Require(sceJpegEncCreate(&param, unaligned, 0x800, &handle) == 0);
+    Require(errno == 71);
     const auto address = reinterpret_cast<std::uintptr_t>(handle);
     Require(address % 32 == 0);
     Require(address >= reinterpret_cast<std::uintptr_t>(unaligned));
@@ -141,11 +227,15 @@ int main() {
 
     Require(sceJpegEncDelete(nullptr) == invalidHandle);
     Require(sceJpegEncDelete(static_cast<unsigned char*>(handle) + 1) == invalidHandle);
+    errno = 71;
     Require(sceJpegEncDelete(reinterpret_cast<void*>(0x20)) == invalidHandle);
+    Require(errno == 71);
     alignas(32) static unsigned char garbage[64] = {};
     Require(sceJpegEncDelete(garbage) == invalidHandle);
 
+    errno = 71;
     Require(sceJpegEncDelete(handle) == 0);
+    Require(errno == 71);
     Require(sceJpegEncDelete(handle) == invalidHandle);
 
     JpegEncOutputInfo info{};
@@ -156,8 +246,12 @@ int main() {
     Require(sceJpegEncCreate(&param, unaligned, 0x800, &handle) == 0);
     Require(sceJpegEncEncode(handle, nullptr, &info) == invalidAddr);
     Require(sceJpegEncEncode(reinterpret_cast<void*>(0x20), &valid, &info) == invalidHandle);
+    errno = 71;
     Require(sceJpegEncEncode(handle, reinterpret_cast<const JpegEncEncodeParam*>(0x10), &info) == invalidAddr);
+    Require(errno == 71);
+    errno = 71;
     Require(sceJpegEncEncode(handle, &valid, reinterpret_cast<JpegEncOutputInfo*>(0x10)) == invalidAddr);
+    Require(errno == 71);
 
     auto encodeWith = [&](auto change) {
         JpegEncEncodeParam changed = ValidEncodeParam();
@@ -167,9 +261,13 @@ int main() {
 
     Require(encodeWith([](JpegEncEncodeParam& p) { p.image = nullptr; }) == invalidAddr);
     Require(encodeWith([](JpegEncEncodeParam& p) { p.image = image + 1; }) == invalidAddr);
+    errno = 71;
     Require(encodeWith([](JpegEncEncodeParam& p) { p.image = reinterpret_cast<void*>(0x10); }) == invalidAddr);
+    Require(errno == 71);
     Require(encodeWith([](JpegEncEncodeParam& p) { p.jpeg = nullptr; }) == invalidAddr);
+    errno = 71;
     Require(encodeWith([](JpegEncEncodeParam& p) { p.jpeg = reinterpret_cast<void*>(0x10); }) == invalidAddr);
+    Require(errno == 71);
     Require(encodeWith([](JpegEncEncodeParam& p) { p.image_size = 0; }) == invalidSize);
     Require(encodeWith([](JpegEncEncodeParam& p) { p.jpeg_size = 0; }) == invalidSize);
     Require(encodeWith([](JpegEncEncodeParam& p) { p.image_width = 0x10000; }) == invalidParam);
@@ -281,7 +379,6 @@ int main() {
     Require(sceJpegEncEncode(handle, &tooSmall, &info) == invalidSize);
 
     Require(encodeWith([](JpegEncEncodeParam& p) { p.image_width = 0; }) == invalidParam);
-    Require(ThrowsRuntimeError([&] { encodeWith([](JpegEncEncodeParam& p) { p.encode_mode = 1; }); }));
     Require(encodeWith([](JpegEncEncodeParam& p) { p.restart_interval = -2; }) == invalidParam);
     Require(encodeWith([](JpegEncEncodeParam& p) { p.restart_interval = INT32_MIN; }) == invalidParam);
     Require(encodeWith([](JpegEncEncodeParam& p) { p.encode_mode = 1; p.restart_interval = -2; }) == invalidParam);
@@ -293,7 +390,7 @@ int main() {
     static unsigned char wideGray[wideWidth * wideHeight];
     for (std::size_t i = 0; i < sizeof(wideGray); ++i) wideGray[i] = static_cast<unsigned char>((i * 53) ^ (i / 48));
     static unsigned char restarted[8192];
-    auto encodeWide = [&](std::uint8_t sampling, std::int32_t restart, bool grayscale) {
+    auto encodeWide = [&](std::uint8_t sampling, std::int32_t restart, bool grayscale, std::uint16_t mode = 0) {
         JpegEncEncodeParam p = ValidEncodeParam();
         p.image = grayscale ? wideGray : wide;
         p.image_size = grayscale ? sizeof(wideGray) : sizeof(wide);
@@ -306,10 +403,11 @@ int main() {
         p.jpeg = restarted;
         p.jpeg_size = sizeof(restarted);
         p.restart_interval = restart;
+        p.encode_mode = mode;
         JpegEncOutputInfo out{};
         Require(sceJpegEncEncode(handle, &p, &out) == static_cast<std::int32_t>(out.size));
         Require(IsJpeg(restarted, out.size) && out.height == wideHeight);
-        const auto decoded = Decoder::Jpeg::Decode({restarted, out.size});
+        const auto decoded = Decoder::Jpeg::DecodeScaled({restarted, out.size}, 1);
         Require(decoded.has_value() && decoded->width == wideWidth && decoded->height == wideHeight);
         return std::pair{ReadRestart(restarted, out.size), decoded->pixels};
     };
@@ -336,8 +434,135 @@ int main() {
     const auto blocksGray = encodeWide(0, 0xFFFF, true);
     Require(blocksGray.first == std::pair{0xFFFF, 0});
     Require(blocksGray.second == plainGray.second);
+    Require(encodeWide(2, 2, false, 1) == blocks420);
+    Require(encodeWide(1, -1, false, 1) == rows422);
+    Require(encodeWide(0, -1, true, 1) == rowsGray);
+
+    constexpr std::array<std::uint8_t, 20> aviHeader{
+        0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'A', 'V', 'I', '1', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    for (auto p : {rgba, bgra, yuv, y8}) {
+        JpegEncOutputInfo still{};
+        Require(sceJpegEncEncode(handle, &p, &still) == static_cast<std::int32_t>(still.size));
+        Require(IsJpeg(jpeg, still.size));
+        const auto tableBytes = HuffmanTableBytes(jpeg, still.size);
+        Require(tableBytes > 0 && still.size > aviHeader.size() + tableBytes);
+        const auto stillImage = Decoder::Jpeg::DecodeScaled({jpeg, still.size}, 1);
+        Require(stillImage.has_value());
+
+        std::vector<std::uint8_t> motion(still.size, 0xA5);
+        p.jpeg = motion.data();
+        p.jpeg_size = static_cast<std::uint32_t>(still.size - tableBytes);
+        p.encode_mode = 1;
+        JpegEncOutputInfo frame{};
+        errno = 71;
+        Require(sceJpegEncEncode(handle, &p, &frame) == static_cast<std::int32_t>(p.jpeg_size) && errno == 71);
+        Require(frame.size == p.jpeg_size && frame.height == still.height);
+        Require(IsJpeg(motion.data(), frame.size));
+        Require(std::equal(aviHeader.begin(), aviHeader.end(), motion.begin()));
+        Require(HuffmanTableBytes(motion.data(), frame.size) == 0);
+        Require(std::all_of(motion.begin() + frame.size, motion.end(), [](auto value) { return value == 0xA5; }));
+        const auto frameImage = Decoder::Jpeg::DecodeScaled({motion.data(), frame.size}, 1);
+        Require(frameImage.has_value());
+        Require(frameImage->height == stillImage->height && frameImage->width == stillImage->width);
+        Require(frameImage->channels == stillImage->channels && frameImage->pixels == stillImage->pixels);
+
+        --p.jpeg_size;
+        frame = {123, 456};
+        std::fill(motion.begin(), motion.end(), 0xA5);
+        Require(sceJpegEncEncode(handle, &p, &frame) == invalidSize);
+        Require(frame.size == 123 && frame.height == 456);
+        Require(std::all_of(motion.begin(), motion.end(), [](auto value) { return value == 0xA5; }));
+    }
 
     Require(sceJpegEncDelete(handle) == 0);
 
+    GuardedMemory workMem(0x800 + 32);
+    GuardedMemory smallMem(1);
+
+    errno = 71;
+    Require(sceJpegEncQueryMemorySize(&badSize) == invalidSize && errno == 71);
+    errno = 71;
+    Require(sceJpegEncQueryMemorySize(&badAttr) == invalidParam && errno == 71);
+    errno = 71;
+    Require(sceJpegEncQueryMemorySize(reinterpret_cast<const JpegEncCreateParam*>(smallMem.GuardStart() - 4)) == invalidAddr && errno == 71);
+
+    void* guardHandle = nullptr;
+    errno = 71;
+    Require(sceJpegEncCreate(&badSize, workMem.Data(), 0x800, &guardHandle) == invalidSize && errno == 71);
+    errno = 71;
+    Require(sceJpegEncCreate(&badAttr, workMem.Data(), 0x800, &guardHandle) == invalidParam && errno == 71);
+    errno = 71;
+    Require(sceJpegEncCreate(&param, workMem.Data(), 0x7FF, &guardHandle) == invalidSize && errno == 71);
+    errno = 71;
+    Require(sceJpegEncCreate(&param, workMem.GuardStart() - 16, 0x800, &guardHandle) == invalidAddr && errno == 71);
+    workMem.Protect(true);
+    errno = 71;
+    Require(sceJpegEncCreate(&param, workMem.Data(), 0x800, &guardHandle) == invalidAddr && errno == 71);
+    workMem.Protect(false);
+    smallMem.Protect(true);
+    errno = 71;
+    Require(sceJpegEncCreate(&param, workMem.Data(), 0x800, reinterpret_cast<void**>(smallMem.Data())) == invalidAddr && errno == 71);
+    smallMem.Protect(false);
+    errno = 71;
+    Require(sceJpegEncCreate(&param, workMem.Data(), 0x800, reinterpret_cast<void**>(smallMem.GuardStart() - 4)) == invalidAddr && errno == 71);
+    Require(guardHandle == nullptr);
+
+    errno = 71;
+    Require(sceJpegEncCreate(&param, workMem.Data(), 0x800, &guardHandle) == 0 && errno == 71);
+    workMem.Protect(true);
+    errno = 71;
+    Require(sceJpegEncDelete(guardHandle) == invalidAddr && errno == 71);
+    workMem.Protect(false);
+
+    std::vector<unsigned char> sentinelJpeg(sizeof(jpeg), 0xA5);
+    JpegEncEncodeParam atomicParam = ValidEncodeParam();
+    atomicParam.jpeg = sentinelJpeg.data();
+    atomicParam.jpeg_size = static_cast<std::uint32_t>(sentinelJpeg.size());
+
+    errno = 71;
+    Require(sceJpegEncEncode(guardHandle, &atomicParam, reinterpret_cast<JpegEncOutputInfo*>(0x10)) == invalidAddr && errno == 71);
+    Require(std::all_of(sentinelJpeg.begin(), sentinelJpeg.end(), [](unsigned char b) { return b == 0xA5; }));
+
+    smallMem.Protect(true);
+    errno = 71;
+    Require(sceJpegEncEncode(guardHandle, &atomicParam, reinterpret_cast<JpegEncOutputInfo*>(smallMem.Data())) == invalidAddr && errno == 71);
+    Require(std::all_of(sentinelJpeg.begin(), sentinelJpeg.end(), [](unsigned char b) { return b == 0xA5; }));
+    smallMem.Protect(false);
+
+    std::memset(smallMem.GuardStart() - 4, 0xA5, 4);
+    errno = 71;
+    Require(sceJpegEncEncode(guardHandle, &atomicParam, reinterpret_cast<JpegEncOutputInfo*>(smallMem.GuardStart() - 4)) == invalidAddr && errno == 71);
+    Require(std::all_of(sentinelJpeg.begin(), sentinelJpeg.end(), [](unsigned char b) { return b == 0xA5; }));
+    Require(std::all_of(smallMem.GuardStart() - 4, smallMem.GuardStart(), [](std::uint8_t b) { return b == 0xA5; }));
+
+    JpegEncOutputInfo untouchedInfo{123, 456};
+    std::memset(smallMem.GuardStart() - 16, 0xA5, 16);
+    JpegEncEncodeParam guardDestParam = atomicParam;
+    guardDestParam.jpeg = smallMem.GuardStart() - 16;
+    errno = 71;
+    Require(sceJpegEncEncode(guardHandle, &guardDestParam, &untouchedInfo) == invalidAddr && errno == 71);
+    Require(untouchedInfo.size == 123 && untouchedInfo.height == 456);
+    Require(std::all_of(smallMem.GuardStart() - 16, smallMem.GuardStart(), [](std::uint8_t b) { return b == 0xA5; }));
+
+    JpegEncOutputInfo validInfo{};
+    errno = 71;
+    const std::int32_t encodedSize = sceJpegEncEncode(guardHandle, &atomicParam, &validInfo);
+    Require(errno == 71 && encodedSize > 0 && validInfo.size == static_cast<std::uint32_t>(encodedSize) && IsJpeg(sentinelJpeg.data(), validInfo.size));
+
+    atomicParam.encode_mode = 1;
+    std::fill(sentinelJpeg.begin(), sentinelJpeg.end(), 0xA5);
+    errno = 71;
+    Require(sceJpegEncEncode(guardHandle, &atomicParam, reinterpret_cast<JpegEncOutputInfo*>(0x10)) == invalidAddr && errno == 71);
+    Require(std::all_of(sentinelJpeg.begin(), sentinelJpeg.end(), [](unsigned char b) { return b == 0xA5; }));
+    Require(sceJpegEncEncode(guardHandle, &atomicParam, nullptr) > 0 && errno == 71);
+
+    errno = 71;
+    Require(sceJpegEncDelete(guardHandle) == 0 && errno == 71);
+    errno = 71;
+    Require(sceJpegEncDelete(guardHandle) == invalidHandle && errno == 71);
+
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     return 0;
 }

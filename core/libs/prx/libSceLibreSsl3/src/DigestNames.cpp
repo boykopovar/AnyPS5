@@ -1,9 +1,12 @@
+#include "prx/libSceLibreSsl3/include/ExtraDigests.hpp"
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -126,6 +129,12 @@ constexpr DigestName Names[] {
     {"ssl3-sha1", Digest::Sha1},
 };
 
+constexpr std::size_t LongestName = [] {
+    std::size_t longest = 0;
+    for (const auto& entry : Names) longest = std::max(longest, std::char_traits<char>::length(entry.name));
+    return longest;
+}();
+
 constexpr bool Sorted() {
     for (std::size_t index = 1; index < std::size(Names); ++index) {
         const char* previous = Names[index - 1].name;
@@ -140,10 +149,6 @@ constexpr bool Sorted() {
 }
 
 static_assert(Sorted());
-
-[[noreturn]] void Missing(const char* getter) {
-    NotImplemented_nid_no_patch((std::string("EVP_get_digestbyname: ") + getter).c_str());
-}
 
 const void* Resolve(Digest digest) {
     switch (digest) {
@@ -160,27 +165,27 @@ const void* Resolve(Digest digest) {
     case Digest::Sha512:
         return EVP_sha512_nid_postfix();
     case Digest::Md4:
-        Missing("EVP_md4");
+        return LibreSsl3::Md4Digest();
     case Digest::Md5Sha1:
-        Missing("EVP_md5_sha1");
+        return LibreSsl3::Md5Sha1Digest();
     case Digest::Ripemd160:
-        Missing("EVP_ripemd160");
+        return LibreSsl3::Ripemd160Digest();
     case Digest::Sha512_224:
-        Missing("EVP_sha512_224");
+        return LibreSsl3::Sha512_224Digest();
     case Digest::Sha512_256:
-        Missing("EVP_sha512_256");
+        return EVP_sha512_256_nid_postfix();
     case Digest::Sha3_224:
-        Missing("EVP_sha3_224");
+        return LibreSsl3::Sha3_224Digest();
     case Digest::Sha3_256:
-        Missing("EVP_sha3_256");
+        return LibreSsl3::Sha3_256Digest();
     case Digest::Sha3_384:
-        Missing("EVP_sha3_384");
+        return LibreSsl3::Sha3_384Digest();
     case Digest::Sha3_512:
-        Missing("EVP_sha3_512");
+        return LibreSsl3::Sha3_512Digest();
     case Digest::Sm3:
-        Missing("EVP_sm3");
+        return LibreSsl3::Sm3Digest();
     }
-    Missing("unknown digest");
+    throw std::logic_error("EVP_get_digestbyname: unknown digest");
 }
 
 } // namespace
@@ -189,6 +194,13 @@ extern "C" {
 
 const void* APS5_VABI EVP_get_digestbyname_nid_postfix(const char* name) {
     if (!name) return nullptr;
+    std::string guestName;
+    const int savedErrno = errno;
+    const int error = CopyGuestString_nid_no_patch(name, LongestName + 1, guestName);
+    errno = savedErrno;
+    if (error == 63) return nullptr;
+    if (error != 0) throw std::invalid_argument("EVP_get_digestbyname: unreadable name");
+    name = guestName.c_str();
     const auto* entry = std::lower_bound(std::begin(Names), std::end(Names), name,
         [](const DigestName& candidate, const char* key) { return std::strcmp(candidate.name, key) < 0; });
     if (entry == std::end(Names) || std::strcmp(entry->name, name) != 0) return nullptr;
