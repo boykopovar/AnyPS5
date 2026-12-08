@@ -1199,6 +1199,17 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)
+target_include_directories(agc_journal_compute_bench PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_journal_compute_bench PRIVATE libSceAgcDriver libc $<$<PLATFORM_ID:Windows>:psapi>)
+set_target_properties(agc_journal_compute_bench PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_journal_compute_bench)
+
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
         ${LIBS_INCLUDE_DIR}
