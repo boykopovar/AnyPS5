@@ -286,6 +286,7 @@ async function onMessage({ data }, currentWorker) {
     } else if (data.type === "inspected") {
       summaries[data.index] = data.summary;
     } else if (data.type === "inspection-complete") {
+      const restoreFocus = document.activeElement === $("cancel");
       progressState = null;
       inspectionComplete = true;
       working = false;
@@ -301,6 +302,7 @@ async function onMessage({ data }, currentWorker) {
       $("cancel").hidden = true;
       lock(false);
       update();
+      if (restoreFocus) $("change").focus();
     } else if (data.type === "directory" || data.type === "open-file") {
       if (!outputDirectory) throw localizedError(() => translate(locale, "noOutputFolderOpen"));
       const parts = data.name.replace(/\/$/u, "").split("/");
