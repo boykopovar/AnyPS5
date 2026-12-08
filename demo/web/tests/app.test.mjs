@@ -545,7 +545,9 @@ for (const focused of ["cancel", "locale"]) {
     } });
     assert.equal(get("cancel").hidden, true);
     assert.equal(document.activeElement, get(focused === "cancel" ? "download" : "locale"));
+    assert.match(get("result-announcement").textContent, /Ready to run/u);
     get("change").onclick();
+    assert.equal(get("result-announcement").textContent, "");
   });
 }
 
@@ -703,8 +705,6 @@ for (const outcome of ["saved", "failed"]) {
       assert.equal(document.documentElement.lang, "de");
       assert.match(get("result-info").textContent, /ZIP auf Datenträger gespeichert/u);
       assert.equal(document.activeElement, get("locale"));
-      assert.equal(get("result-announcement").textContent, "");
-      get("change").onclick();
     }
     assert.equal(get("result-announcement").textContent, "");
   });
