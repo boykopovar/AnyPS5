@@ -50,6 +50,7 @@ public:
     void FrameBoundary();
     void RewindTailFlips(std::uint64_t flips);
     void RewindReleased(std::uint32_t queue);
+    void SetSettlementWaitObserverForTest(std::function<void()> observer);
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
     std::chrono::milliseconds Stall() const { return stall; }
@@ -66,6 +67,7 @@ private:
         bool readable = false;
         bool trapped = false;
         std::uint64_t since = 0;
+        std::streamoff recordOffset = -1;
     };
 
     FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames);
@@ -78,15 +80,18 @@ private:
     FrameCall make(FrameCallKind kind);
     void record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders = {}, const std::function<void()>& accept = {});
     void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders);
-    void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt);
-    static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages);
-    void emitShaderDelta(std::span<const Shader* const> shaders);
-    void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
+    void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt, std::span<const Shader* const> shaders = {});
+    bool settle(std::optional<std::uint32_t> releasing);
+    void writeRange(Range& range);
+    static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages, const std::function<bool(const void*, void*, std::size_t)>& read);
+    void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const std::size_t> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
     void frameBoundaryLocked();
     bool triggered();
     void start();
     void finish();
-    void snapshot(const Range& range);
+    void snapshot(Range& range);
+    void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
+    void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     static void settleTrapped(Range& range);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
@@ -94,7 +99,7 @@ private:
     void stop(const char* reason);
     std::string header() const;
     std::vector<Range> committedRanges();
-    std::vector<Range> newRanges();
+    std::vector<std::size_t> newRanges();
     std::uint64_t blockSince(std::uint64_t block) const;
 
     std::filesystem::path directory;
@@ -111,6 +116,7 @@ private:
     std::vector<Range> ranges;
     std::map<std::uint64_t, std::uint64_t> shaderMarks;
     std::map<std::uint64_t, std::uint64_t> hostPageHashes;
+    std::map<std::uint64_t, std::vector<std::byte>> comparedEdges;
     std::mutex displayMutex;
     std::map<std::uint64_t, DisplayBuffer> displayBuffers;
     std::uint64_t ordinal = 0;
@@ -126,6 +132,7 @@ private:
     std::uint64_t startAttempts = 0;
     std::chrono::milliseconds stall{DefaultStallMilliseconds};
     std::atomic<std::uint64_t> unrecordedAccepts{0};
+    std::function<void()> settlementWaitObserver;
     inline static std::function<bool()> startIdleWaitForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;

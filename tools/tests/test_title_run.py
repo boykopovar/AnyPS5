@@ -1347,7 +1347,7 @@ class PreparationTests(unittest.TestCase):
     def prepare_with_relinker_report(self, report, entry=None, source=None, second=0):
         source = source or self.other_modules_package()
         build = self.root / "build"
-        (build / "core/libs/libs").mkdir(parents=True)
+        (build / "core/libs/libs").mkdir(parents=True, exist_ok=True)
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
@@ -1381,6 +1381,20 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((work / "relink.log").read_text(encoding="utf-8"),
                          "Converted modules: 1\n" + report + "Relinking with --module-dir modules\nConverted modules: 2\n")
         self.assertEqual((work / "app0/modules/libPlugin.prx").read_bytes(), b"\x7fELF" + bytes(60))
+
+    def test_prepare_leaves_out_modules_the_build_ships(self):
+        source = self.other_modules_package()
+        for name in ("extra/libShipped.prx", "modules/libshipped.sprx"):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(b"\x7fELF" + bytes(60))
+        (self.root / "build/core/libs/libs").mkdir(parents=True)
+        (self.root / "build/core/libs/libs/libShipped.prx").write_bytes(b"shipped library")
+        report = ("Needed module not converted: libShipped.prx at extra/libShipped.prx; add --module-dir extra\n"
+                  "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n")
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, source=source)
+        self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
+        self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
+        self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
@@ -1820,9 +1834,33 @@ class SessionTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "LoadExec hand-over is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
     def test_exit_code_of_the_last_process(self):
-        session = self.start("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time, sys; time.sleep(1); sys.exit(7)'])")
-        self.assertTrue(wait_until(lambda: not session.alive()))
-        self.assertEqual(session.exit_code(), 7)
+        for status in (0, 7, 259):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                parent_status = 7 if status == 0 else 0
+                launch, release, child_pid = (Path(directory) / name for name in ("launch", "release", "child-pid"))
+                child = (f"import sys, time; from pathlib import Path; release = Path({str(release)!r})\n"
+                         f"while not release.exists(): time.sleep(0.01)\nsys.exit({status})")
+                parent = (f"import subprocess, sys, time; from pathlib import Path; launch = Path({str(launch)!r})\n"
+                          "while not launch.exists(): time.sleep(0.01)\n"
+                          f"child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+                          f"Path({str(child_pid)!r}).write_text(str(child.pid)); sys.exit({parent_status})")
+                session = self.start(parent, interactive=True)
+                self.assertIn(session.process.pid, session.process_ids())
+                launch.touch()
+                self.assertTrue(wait_until(lambda: session.process.poll() == parent_status))
+                pid = int(child_pid.read_text())
+                self.assertIn(pid, session.process_ids())
+                self.assertTrue(session.alive())
+                active = title_run.wintypes.DWORD()
+                self.assertTrue(title_run.kernel32.GetExitCodeProcess(session.handles[pid], ctypes.byref(active)))
+                self.assertEqual(active.value, 259)
+                self.assertEqual(session.exit_code(), parent_status)
+                with patch.object(session, "process_ids", return_value=set()):
+                    self.assertEqual(session.exit_code(), parent_status)
+                release.touch()
+                self.assertTrue(wait_until(lambda: not session.alive()))
+                self.assertEqual(session.exit_code(), status)
+                self.assertEqual(title_run.classify(True, session.exit_code(), None, False, None), "crashed" if status else "exited")
 
     @unittest.skipUnless(os.name == "nt", "job process list is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
