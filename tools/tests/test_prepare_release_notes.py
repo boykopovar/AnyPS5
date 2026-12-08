@@ -377,6 +377,16 @@ class ReleaseBodyTests(unittest.TestCase):
                          prefix + "# Top\nkeep")
         self.assertEqual(prepare_release_notes.release_body(prefix + "## What's Changed\n* a\n"), prefix)
 
+    def test_over_limit_preserves_indented_and_tab_separated_heading(self):
+        changes = "## What's Changed\n* " + "x" * LIMIT + "\n"
+        suffix = "   ##\tNew Contributors ##\r\n* newcomer\n"
+        self.assertEqual(prepare_release_notes.release_body(changes + suffix), suffix)
+
+    def test_decorated_changes_heading_keeps_following_notes(self):
+        changes = "  ##\tWhat's Changed  ##\n* " + "x" * LIMIT + "\n"
+        suffix = "## Upgrade Notes\n* preserved\n"
+        self.assertEqual(prepare_release_notes.release_body(changes + suffix), suffix)
+
 
 class MainTests(ReleaseNotesCase):
     def run_main(self, argv):

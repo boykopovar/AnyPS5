@@ -1,10 +1,13 @@
 #include "prx/libcairo/libcairo.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "CairoFontPipelineReference.hpp"
 
 #include <array>
 #include <bit>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -283,6 +286,93 @@ void Contexts() {
     cairo_surface_destroy(surface);
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteBytes = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteBytes) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void HostWriteGuards(CairoScaledFont* font) {
+    const ScopedHostWriteHook hostWriteHook;
+    auto expectHostWrite = [](const void* address, std::size_t bytes) {
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(address);
+        g_expectedHostWriteBytes = bytes;
+        g_expectedHostWriteHits = 0;
+    };
+
+    auto* badExtents = reinterpret_cast<CairoTextExtents*>(1);
+    expectHostWrite(badExtents, sizeof(CairoTextExtents));
+    Rejects([&] { cairo_scaled_font_glyph_extents(font, nullptr, 0, badExtents); });
+    Check(g_expectedHostWriteHits == 1, "glyph extents opens HostWrite for invalid extents");
+
+    CairoTextExtents extents{};
+    expectHostWrite(&extents, sizeof(CairoTextExtents));
+    errno = EBUSY;
+    cairo_scaled_font_glyph_extents(font, nullptr, 0, &extents);
+    Check(g_expectedHostWriteHits >= 2 && errno == EBUSY,
+        "glyph extents opens HostWrite and preserves errno");
+
+    CairoGlyph* glyphs = nullptr;
+    CairoTextCluster* clusters = nullptr;
+    int glyphCount = 0;
+    int clusterCount = 0;
+    int flags = 0;
+    auto* badInt = reinterpret_cast<int*>(1);
+    auto* badGlyphs = reinterpret_cast<CairoGlyph**>(1);
+    auto* badClusters = reinterpret_cast<CairoTextCluster**>(1);
+
+    expectHostWrite(badInt, sizeof(int));
+    Rejects([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", -1,
+        &glyphs, badInt, nullptr, nullptr, nullptr); });
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid numGlyphs");
+
+    expectHostWrite(badInt, sizeof(int));
+    Rejects([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", -1,
+        nullptr, &glyphCount, nullptr, badInt, nullptr); });
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid numClusters");
+
+    expectHostWrite(badGlyphs, sizeof(CairoGlyph*));
+    Rejects([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        badGlyphs, &glyphCount, nullptr, nullptr, nullptr); });
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid glyphs");
+
+    expectHostWrite(badClusters, sizeof(CairoTextCluster*));
+    Rejects([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        &glyphs, &glyphCount, badClusters, &clusterCount, &flags); });
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid clusters");
+
+    expectHostWrite(badInt, sizeof(int));
+    Rejects([&] { cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        &glyphs, &glyphCount, &clusters, &clusterCount, badInt); });
+    Check(g_expectedHostWriteHits == 1, "text_to_glyphs opens HostWrite for invalid clusterFlags");
+
+    CairoGlyph glyphStorage{};
+    CairoTextCluster clusterStorage{};
+    glyphs = &glyphStorage;
+    clusters = &clusterStorage;
+    glyphCount = 1;
+    clusterCount = 1;
+    expectHostWrite(&glyphCount, sizeof(int));
+    errno = EBUSY;
+    Check(cairo_scaled_font_text_to_glyphs(font, 0, 0, "A", 1,
+        &glyphs, &glyphCount, &clusters, &clusterCount, &flags) == 0,
+        "text_to_glyphs succeeds with HostWrite hook");
+    Check(g_expectedHostWriteHits >= 2 && errno == EBUSY,
+        "text_to_glyphs opens HostWrite and preserves errno");
+}
+
 void Errors() {
     auto font = Create();
     int glyphCount = 99, clusterCount = 99, flags = 99;
@@ -345,6 +435,7 @@ void Errors() {
     CairoGlyph wide{std::uint64_t{1} << 32, 0, 0};
     Rejects([&] { cairo_scaled_font_glyph_extents(font.get(), &wide, 1, &empty); });
 #endif
+    HostWriteGuards(font.get());
 }
 
 }

@@ -3,6 +3,8 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -427,6 +429,117 @@ void TestRsaFreeGuestValidation() {
 #endif
 }
 
+struct HostWriteRecord {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+};
+
+std::vector<HostWriteRecord> g_hostWriteRecords;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    g_hostWriteRecords.push_back({address, bytes});
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        g_hostWriteRecords.clear();
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+bool HasHostWriteRecord(const void* address, std::size_t bytes) {
+    const auto target = reinterpret_cast<std::uintptr_t>(address);
+    for (const auto& record : g_hostWriteRecords) {
+        if (record.address == target && record.bytes == bytes) return true;
+    }
+    return false;
+}
+
+void TestRsaFreeHostWrite() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096u;
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+#else
+    const long pageResult = sysconf(_SC_PAGESIZE);
+    Require(pageResult > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(pageResult);
+    auto* page = static_cast<unsigned char*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(page != MAP_FAILED);
+#endif
+
+    auto* rsa = reinterpret_cast<LibreSsl3Rsa*>(page);
+    std::memset(rsa, 0, sizeof(*rsa));
+    rsa->references = 2;
+
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        RSA_free_nid_disambig1_nid_postfix(rsa);
+        Require(errno == EBUSY);
+        Require(rsa->references == 1);
+        Require(HasHostWriteRecord(rsa, sizeof(*rsa)));
+    }
+
+    const LibreSslRsaMethod method{};
+    rsa->method = &method;
+    rsa->references = 2;
+
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        RSA_free_nid_disambig1_nid_postfix(rsa);
+        Require(errno == EBUSY);
+        Require(rsa->references == 1);
+        Require(HasHostWriteRecord(rsa, sizeof(*rsa)));
+    }
+
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        rsa->method = nullptr;
+        rsa->references = 2;
+        const auto baseAddress = reinterpret_cast<std::uintptr_t>(page);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(baseAddress, pageSize)) {
+            RSA_free_nid_disambig1_nid_postfix(rsa);
+            Require(rsa->references == 1);
+            rsa->method = &method;
+            rsa->references = 2;
+            RSA_free_nid_disambig1_nid_postfix(rsa);
+            Require(rsa->references == 1);
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page, pageSize));
+        }
+    }
+
+    rsa->method = nullptr;
+    rsa->references = 2;
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(page, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(page, pageSize, PROT_READ) == 0);
+#endif
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        Throws([rsa] { RSA_free_nid_disambig1_nid_postfix(rsa); });
+        Require(errno == EBUSY);
+        Require(rsa->references == 2);
+        Require(HasHostWriteRecord(rsa, sizeof(*rsa)));
+    }
+
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, pageSize) == 0);
+#endif
+}
+
 void TestStructureErrors() {
     ExpectRejected("3103020101", {Asn1RWrongTag, ErrRNestedAsn1Error});
     ExpectRejected("7003020101", {Asn1RWrongTag, ErrRNestedAsn1Error});
@@ -496,5 +609,6 @@ int main() {
     TestBerHeaders();
     TestStructureErrors();
     TestRsaFreeGuestValidation();
+    TestRsaFreeHostWrite();
     return 0;
 }

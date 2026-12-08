@@ -158,7 +158,7 @@ void APS5_VABI _ZN6webrtc14SdpAudioFormatC1ENSt8__sce_v217basic_string_viewIcNS1
     CopyView(name, nameGuard.value, message);
     nameGuard.active = true;
     WebRtcStringMap cloned{};
-    CloneMap(*parameters, cloned, message);
+    CloneMap(snapshot, EndNode(*parameters), cloned, message);
     Finish(format, nameGuard, clockrateHz, numChannels, cloned);
 }
 

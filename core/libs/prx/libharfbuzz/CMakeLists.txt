@@ -1,8 +1,8 @@
 set(harfbuzzSourceDir ${CMAKE_SOURCE_DIR}/3rdparty/harfbuzz)
-add_library(harfbuzz_backend STATIC EXCLUDE_FROM_ALL ${harfbuzzSourceDir}/src/harfbuzz.cc)
+add_library(harfbuzz_backend STATIC EXCLUDE_FROM_ALL ${harfbuzzSourceDir}/src/harfbuzz.cc ${harfbuzzSourceDir}/src/hb-icu.cc)
 target_include_directories(harfbuzz_backend PUBLIC ${harfbuzzSourceDir}/src)
-target_compile_definitions(harfbuzz_backend PRIVATE HAVE_FREETYPE)
-target_link_libraries(harfbuzz_backend PRIVATE freetype)
+target_compile_definitions(harfbuzz_backend PRIVATE HAVE_FREETYPE HAVE_ICU)
+target_link_libraries(harfbuzz_backend PRIVATE freetype icu_common)
 set_target_properties(harfbuzz_backend PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CXX_VISIBILITY_PRESET hidden

@@ -11,6 +11,7 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -91,6 +92,8 @@ protected:
         }
         return result;
     }
+
+    bool hasOpenContext() const { return context && avcodec_is_open(context); }
 
     bool tryReopen(std::vector<std::uint8_t> replacement) {
         avcodec_free_context(&context);
@@ -203,7 +206,15 @@ class AacDecoder final : public FfmpegDecoder {
 public:
     AacDecoder(std::int32_t wordSize, bool adts, bool highEfficiency, std::vector<AacLayout> layouts)
         : FfmpegDecoder(AV_CODEC_ID_AAC, wordSize, layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), highEfficiency ? Sbr::Implicit : Sbr::Absent, 0)),
-          adts(adts), highEfficiency(highEfficiency), sbr(highEfficiency ? Sbr::Implicit : Sbr::Absent), layouts(std::move(layouts)) {}
+          adts(adts), highEfficiency(highEfficiency), sbr(highEfficiency ? Sbr::Implicit : Sbr::Absent), createdLayouts(layouts), layouts(std::move(layouts)) {}
+
+    void Reset() override {
+        const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
+        if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
+        layouts = createdLayouts;
+        sbr = createdSbr;
+        tryReopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
+    }
 
     DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {
         if (!adts) return decodeAccessUnit(data, size, pcm, pcmSize);
@@ -260,6 +271,7 @@ private:
     bool adts;
     bool highEfficiency;
     Sbr sbr;
+    std::vector<AacLayout> createdLayouts;
     std::vector<AacLayout> layouts;
 };
 
@@ -386,4 +398,29 @@ bool ValidAt9Config(const std::uint8_t (&config)[4]) {
     return valid;
 }
 
+DecodeResult CapacityRetry::Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
+    if (!pendingAu.empty()) {
+        if (auSize < pendingAu.size()) return {DecodeStatus::PartialInput};
+        if (!std::equal(pendingAu.begin(), pendingAu.end(), au)) return {DecodeStatus::InvalidData};
+        if (pendingPcm.size() > pcmSize) return {DecodeStatus::NotEnoughRoom};
+        pcm = std::move(pendingPcm);
+        pendingAu.clear();
+        return pendingResult;
+    }
+    auto result = decoder.Decode(au, auSize, pcm, std::numeric_limits<std::size_t>::max());
+    if (result.status != DecodeStatus::Ok || result.produced <= pcmSize) return result;
+    pendingAu.assign(au, au + result.consumed);
+    pendingPcm = std::move(pcm);
+    pendingResult = result;
+    return {DecodeStatus::NotEnoughRoom};
+}
+
+void CapacityRetry::Clear() {
+    pendingAu.clear();
+    pendingPcm.clear();
+}
+
+void CapacityRetry::ClearUnlessRetried(const std::uint8_t* au, std::size_t auSize) {
+    if (auSize < pendingAu.size() || !std::equal(pendingAu.begin(), pendingAu.end(), au)) Clear();
+}
 }

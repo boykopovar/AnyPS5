@@ -62,6 +62,7 @@ struct Instance {
     std::uint32_t channels = 0;
     std::uint32_t sampleRate = 0;
     std::uint32_t surroundChannelInterleaveOrder = 0;
+    Audiodec::CapacityRetry retry;
 };
 
 std::mutex g_mutex;
@@ -313,6 +314,7 @@ int32_t APS5_VABI sceAudiodecClearContext(int32_t handle) {
     Instance* instance = find(handle);
     if (!instance) return ERROR_INVALID_HANDLE;
     instance->decoder->Reset();
+    instance->retry.Clear();
     return 0;
 }
 
@@ -337,8 +339,10 @@ int32_t APS5_VABI sceAudiodecDecode(int32_t handle, AudiodecCtrl* ctrl) {
     }
     std::vector<std::uint8_t> pcmData;
 
-    const Audiodec::DecodeResult decoded = instance->decoder->Decode(auData.data(), static_cast<std::uint32_t>(auData.size()),
-                                                                     pcmData, pcmItem.ui_pcm_size);
+    instance->retry.ClearUnlessRetried(auData.data(), auData.size());
+    const Audiodec::DecodeResult decoded = instance->codecType == TYPE_AT9
+        ? instance->decoder->Decode(auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size)
+        : instance->retry.Decode(*instance->decoder, auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size);
     if (decoded.status == Audiodec::DecodeStatus::NotEnoughRoom) return ERROR_INVALID_PCM_SIZE;
     if (decoded.status != Audiodec::DecodeStatus::Ok) {
         if (instance->codecType == TYPE_M4AAC) {

@@ -2629,6 +2629,30 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(set(stubs), {stub, guarded})
         self.assertEqual(partial, {guarded})
 
+    def test_guarded_stub_helper_host_branches_do_not_abort_source_classification(self):
+        blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(9))
+        source = self.work.source
+        write_source(source, "libHosts",
+                     "void Fail() { NotImplemented_nid_no_patch(__func__); }\n"
+                     "int Count(int value) { return value; }\n"
+                     f"int PollDescriptors(int value) {{\n    if (value < 0) NotImplemented_nid_no_patch(\"poll\");\n{blocks}    return Count(value);\n}}\n"
+                     "int APS5_VABI scePoll(int value) { return PollDescriptors(value); }\n"
+                     "int APS5_VABI sceStub(int value) { Fail(); return value; }\n")
+        stubs, partial = import_audit.source_stub_classes(source)
+        poll, stub = (("libHosts.prx", nid_names.compute_nid(name)) for name in ("scePoll", "sceStub"))
+        self.assertEqual(set(stubs), {poll, stub})
+        self.assertEqual(partial, {poll})
+
+    def test_unmatched_if_in_a_later_helper_overload_still_fails(self):
+        source = self.work.source
+        write_source(source, "libHosts",
+                     "int Count(int value) { return value; }\n"
+                     "int PollDescriptors(int value) {\n    if (value < 0) NotImplemented_nid_no_patch(\"poll\");\n    return Count(value);\n}\n"
+                     "int PollDescriptors(long value) {\n#ifdef HOST_A\n    NotImplemented_nid_no_patch(\"poll\");\n    return Count(value);\n}\n"
+                     "int APS5_VABI scePoll(int value) { return PollDescriptors(value); }\n")
+        with self.assertRaisesRegex(import_audit.AuditError, "#if without a matching #endif"):
+            import_audit.source_stub_classes(source)
+
     def test_relevant_helper_at_the_variant_limit_remains_a_stub(self):
         blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(8))
         source = self.work.source
@@ -4017,6 +4041,24 @@ class PureHelperTests(unittest.TestCase):
     def test_module_stem_refuses_a_bare_suffix(self):
         self.assertIsNone(import_audit.module_stem(".prx", fold=False))
         self.assertIsNone(import_audit.module_stem("plain.txt", fold=False))
+
+    def test_windows_extended_path_keeps_an_already_extended_path(self):
+        path = "\\\\?\\C:\\x\\out.json"
+        self.assertEqual(import_audit.windows_extended_path(path), path)
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-length paths")
+    def test_write_json_accepts_an_already_extended_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory).resolve()
+            share = Path("\\\\localhost\\" + local.drive[0] + "$" + str(local)[2:])
+            for base in (local, share):
+                with self.subTest(base=str(base)):
+                    if not base.is_dir():
+                        self.skipTest("administrative share unavailable")
+                    output = import_audit.windows_extended_path(base / "out.json")
+                    import_audit.write_json(Path(output), {"complete": True})
+                    with open(output, encoding="utf-8") as report:
+                        self.assertEqual(json.load(report), {"complete": True})
 
     def test_macho_uleb_decodes_a_multi_byte_value(self):
         data = bytes([0xe5, 0x8e, 0x26, 0x99])

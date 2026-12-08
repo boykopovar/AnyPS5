@@ -1,6 +1,9 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "prx/libc/include/CallTrace.hpp"
+#include "prx/libc/include/ClwbEmulation.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
+#include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/LogFile.hpp"
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
 
@@ -9,8 +12,11 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -39,6 +45,15 @@ std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
 alignas(16) unsigned char g_alternateStack[64 * 1024];
+bool g_clwbTrace = false;
+std::atomic<unsigned long long> g_clwbEmulated{0};
+std::atomic<std::uint64_t> g_clwbTraceSeen[128]{};
+std::atomic<bool> g_clwbTraceFull{false};
+
+bool IsEnvironmentSet(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' && !(value[0] == '0' && value[1] == '\0');
+}
 
 class ReportLine {
 public:
@@ -170,6 +185,50 @@ bool ReadMemory(std::uint64_t address, void* destination, std::size_t bytes) {
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(bytes);
 }
 
+void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
+    bool recorded = false;
+    for (auto& slot : g_clwbTraceSeen) {
+        std::uint64_t seen = slot.load(std::memory_order_acquire);
+        if (seen == rip) return;
+        if (seen == 0 && slot.compare_exchange_strong(seen, rip, std::memory_order_acq_rel)) {
+            recorded = true;
+            break;
+        }
+        if (seen == rip) return;
+    }
+    if (!recorded) {
+        if (!g_clwbTraceFull.exchange(true, std::memory_order_acq_rel)) {
+            ReportLine line;
+            line.Text("[clwb] trace table full; suppressing further new rips").Write();
+        }
+        return;
+    }
+    ReportLine line;
+    line.Text("[clwb] #").Decimal(count).Text(" clwb (").Decimal(size).Text(" bytes) at ").Hex(rip, 16).Write();
+}
+
+bool HandleClwb(int signal, void* context) {
+    if (signal != SIGILL || context == nullptr) return false;
+    const int savedErrno = errno;
+    auto* ucontext = static_cast<ucontext_t*>(context);
+    const auto rip = static_cast<std::uint64_t>(ucontext->uc_mcontext.gregs[REG_RIP]);
+    std::uint8_t bytes[clwb::kMaxInstructionSize];
+    std::size_t available = sizeof(bytes);
+    while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
+    std::uint64_t nextRip = rip;
+    std::size_t size = 0;
+    const bool emulated = clwb::EmulateRip(bytes, available, nextRip, &size);
+    if (!emulated) {
+        errno = savedErrno;
+        return false;
+    }
+    ucontext->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
+    const auto count = ++g_clwbEmulated;
+    if (g_clwbTrace) TraceClwb(rip, size, count);
+    errno = savedErrno;
+    return true;
+}
+
 bool ReadWord(std::uint64_t address, std::uint64_t& value) {
     return ReadMemory(address, &value, sizeof(value));
 }
@@ -189,33 +248,9 @@ const char* SignalName(int signal) {
     }
 }
 
-void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
-    ReadMappings();
-    ReportLine line;
-    line.Text("[libc] fatal ").Text(SignalName(signal)).Text(" (code ").Decimal(static_cast<std::uint64_t>(static_cast<std::uint32_t>(info->si_code))).Text(") at address ");
-    line.Hex(reinterpret_cast<std::uint64_t>(info->si_addr), 16).Text(" in thread ").Decimal(static_cast<std::uint64_t>(syscall(SYS_gettid))).Write();
-    if (g_mappingsTruncated) line.Text("  mappings truncated after ").Decimal(MappingCapacity).Text(" entries").Write();
-    if (context == nullptr) return;
-    const greg_t* registers = context->uc_mcontext.gregs;
-    const auto rip = static_cast<std::uint64_t>(registers[REG_RIP]);
+void ReportRegistersAndStack(ReportLine& line, const greg_t* registers) {
     const auto rsp = static_cast<std::uint64_t>(registers[REG_RSP]);
     auto rbp = static_cast<std::uint64_t>(registers[REG_RBP]);
-    line.Text("  rip ");
-    DescribeAddress(line, rip);
-    line.Write();
-    if (signal == SIGILL) {
-        std::uint8_t bytes[8];
-        std::size_t available = sizeof(bytes);
-        while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
-        if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) line.Text("  ").Text(name).Text(" is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time").Write();
-    }
-    if (signal == SIGSEGV && info->si_code == SI_KERNEL && registers[REG_TRAPNO] == 13) {
-        std::uint8_t trap[2];
-        if (ReadMemory(rip, trap, sizeof(trap)) && trap[0] == 0xcd && registers[REG_ERR] == ((static_cast<greg_t>(trap[1]) << 3) | 2)) {
-            if (trap[1] == 0x45) line.Text("  guest abort() (int 0x45)").Write();
-            else if (trap[1] == 0x41) line.Text("  guest assert/break (int 0x41)").Write();
-        }
-    }
     static constexpr struct {
         const char* name;
         int index;
@@ -248,6 +283,36 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
         line.Write();
         ++candidates;
     }
+}
+
+void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
+    ReadMappings();
+    ReportLine line;
+    line.Text("[libc] fatal ").Text(SignalName(signal)).Text(" (code ").Decimal(static_cast<std::uint64_t>(static_cast<std::uint32_t>(info->si_code))).Text(") at address ");
+    line.Hex(reinterpret_cast<std::uint64_t>(info->si_addr), 16).Text(" in thread ").Decimal(static_cast<std::uint64_t>(syscall(SYS_gettid))).Write();
+    if (g_mappingsTruncated) line.Text("  mappings truncated after ").Decimal(MappingCapacity).Text(" entries").Write();
+    if (const char* hint = LibcCrashHint_nid_no_patch()) line.Text("  note: ").Text(hint).Write();
+    if (context == nullptr) return;
+    const greg_t* registers = context->uc_mcontext.gregs;
+    const auto rip = static_cast<std::uint64_t>(registers[REG_RIP]);
+    line.Text("  rip ");
+    DescribeAddress(line, rip);
+    line.Write();
+    if (signal == SIGILL) {
+        std::uint8_t bytes[clwb::kMaxInstructionSize];
+        std::size_t available = sizeof(bytes);
+        while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
+        if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) line.Text("  ").Text(name).Text(" is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time").Write();
+        else if (clwb::InstructionLength(bytes, available) != 0) line.Text("  CLWB is a cache-line write-back instruction this CPU lacks").Write();
+    }
+    if (signal == SIGSEGV && info->si_code == SI_KERNEL && registers[REG_TRAPNO] == 13) {
+        std::uint8_t trap[2];
+        if (ReadMemory(rip, trap, sizeof(trap)) && trap[0] == 0xcd && registers[REG_ERR] == ((static_cast<greg_t>(trap[1]) << 3) | 2)) {
+            if (trap[1] == 0x45) line.Text("  guest abort() (int 0x45)").Write();
+            else if (trap[1] == 0x41) line.Text("  guest assert/break (int 0x41)").Write();
+        }
+    }
+    ReportRegistersAndStack(line, registers);
 }
 
 void ReportCallTrace() {
@@ -283,6 +348,7 @@ void ReportCallTrace() {
 
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (GuestFaultCopy::Resume(info, context)) return;
+    if (HandleClwb(signal, context)) return;
     const int savedErrno = errno;
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
@@ -311,7 +377,208 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (info->si_code <= 0) raise(signal);
 }
 
+constexpr std::size_t HangThreadCapacity = 1024;
+constexpr long HangAnswerMs = 200;
+constexpr long HangHoldMs = 5000;
+enum : int { HangIdle, HangAsked, HangCopying, HangCaptured };
+
+std::atomic<int> g_hangState{HangIdle};
+std::atomic<std::uint64_t> g_hangTurn{0};
+std::atomic<pid_t> g_hangThread{0};
+greg_t g_hangRegisters[NGREG];
+pid_t g_hangThreads[HangThreadCapacity];
+int g_hangSignal = 0;
+std::uint64_t g_hangSeconds = 0;
+
+void SleepMs(long milliseconds) {
+    timespec pause{milliseconds / 1000, (milliseconds % 1000) * 1000000};
+    while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+}
+
+void OnHangSignal(int, siginfo_t*, void* context) {
+    const int savedErrno = errno;
+    const std::uint64_t turn = g_hangTurn.load(std::memory_order_acquire);
+    int asked = HangAsked;
+    if (g_hangThread.load(std::memory_order_acquire) == static_cast<pid_t>(syscall(SYS_gettid)) && g_hangState.compare_exchange_strong(asked, HangCopying, std::memory_order_acq_rel)) {
+        std::memcpy(g_hangRegisters, static_cast<const ucontext_t*>(context)->uc_mcontext.gregs, sizeof(g_hangRegisters));
+        g_hangState.store(HangCaptured, std::memory_order_release);
+        const timespec pause{0, 1000000};
+        for (long waited = 0; waited < HangHoldMs && g_hangTurn.load(std::memory_order_acquire) == turn; ++waited) nanosleep(&pause, nullptr);
+    }
+    errno = savedErrno;
+}
+
+std::size_t ReadSmallFile(pid_t thread, const char* leaf, char* buffer, std::size_t capacity) {
+    char path[64];
+    std::size_t length = 0;
+    for (const char* text = "/proc/self/task/"; *text != '\0'; ++text) path[length++] = *text;
+    char digits[12];
+    std::size_t count = 0;
+    auto value = static_cast<std::uint32_t>(thread);
+    do {
+        digits[count++] = static_cast<char>('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    while (count > 0) path[length++] = digits[--count];
+    path[length++] = '/';
+    while (*leaf != '\0' && length + 1 < sizeof(path)) path[length++] = *leaf++;
+    path[length] = '\0';
+    const int file = open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0) return 0;
+    const ssize_t got = read(file, buffer, capacity - 1);
+    close(file);
+    std::size_t kept = got > 0 ? static_cast<std::size_t>(got) : 0;
+    while (kept > 0 && (buffer[kept - 1] == '\n' || buffer[kept - 1] == ' ')) --kept;
+    buffer[kept] = '\0';
+    return kept;
+}
+
+std::size_t ListThreads() {
+    const int directory = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) return 0;
+    struct Entry {
+        std::uint64_t inode;
+        std::int64_t offset;
+        unsigned short length;
+        unsigned char type;
+        char name[1];
+    };
+    static char buffer[16 * 1024];
+    std::size_t count = 0;
+    for (;;) {
+        const long got = syscall(SYS_getdents64, directory, buffer, sizeof(buffer));
+        if (got <= 0) break;
+        for (long at = 0; at < got;) {
+            const auto* entry = reinterpret_cast<const Entry*>(buffer + at);
+            at += entry->length;
+            pid_t thread = 0;
+            const char* digit = entry->name;
+            for (; *digit >= '0' && *digit <= '9'; ++digit) thread = thread * 10 + (*digit - '0');
+            if (*digit == '\0' && thread != 0 && count < HangThreadCapacity) g_hangThreads[count++] = thread;
+        }
+    }
+    close(directory);
+    return count;
+}
+
+void ReportSilentThread(ReportLine& line, pid_t thread, const char* name) {
+    char text[256];
+    line.Text("thread ").Decimal(static_cast<std::uint64_t>(thread)).Text(" '").Text(name).Text("' did not answer the dump signal within ").Decimal(HangAnswerMs).Text(" ms");
+    line.Write();
+    std::size_t length = ReadSmallFile(thread, "stat", text, sizeof(text));
+    std::size_t close = length;
+    while (close > 0 && text[close - 1] != ')') --close;
+    const char state[2] = {close != 0 && close + 1 < length ? text[close + 1] : '?', '\0'};
+    line.Text("  state ").Text(state);
+    if (ReadSmallFile(thread, "wchan", text, sizeof(text)) != 0) line.Text(", waiting in ").Text(text);
+    line.Write();
+    if (ReadSmallFile(thread, "syscall", text, sizeof(text)) != 0) line.Text("  syscall ").Text(text).Write();
+}
+
+void ReportAllThreads() {
+    ReadMappings();
+    ReportLine line;
+    line.Text("[libc] timed dump after ").Decimal(g_hangSeconds).Text(" s (APS5_HANG_DUMP_SECS): every thread").Write();
+    const auto self = static_cast<pid_t>(syscall(SYS_gettid));
+    const std::size_t count = ListThreads();
+    std::size_t silent = 0;
+    for (std::size_t index = 0; index < count; ++index) {
+        const pid_t thread = g_hangThreads[index];
+        if (thread == self) continue;
+        char name[32];
+        if (ReadSmallFile(thread, "comm", name, sizeof(name)) == 0) continue;
+        g_hangThread.store(thread, std::memory_order_release);
+        g_hangState.store(HangAsked, std::memory_order_release);
+        if (syscall(SYS_tgkill, getpid(), thread, g_hangSignal) != 0) {
+            g_hangState.store(HangIdle, std::memory_order_release);
+            continue;
+        }
+        long waited = 0;
+        for (; waited < HangAnswerMs && g_hangState.load(std::memory_order_acquire) != HangCaptured; ++waited) SleepMs(1);
+        int asked = HangAsked;
+        if (g_hangState.compare_exchange_strong(asked, HangIdle, std::memory_order_acq_rel)) {
+            ReportSilentThread(line, thread, name);
+            ++silent;
+        } else {
+            for (waited = 0; waited < HangHoldMs && g_hangState.load(std::memory_order_acquire) != HangCaptured; ++waited) SleepMs(1);
+            if (g_hangState.load(std::memory_order_acquire) == HangCaptured) {
+                line.Text("thread ").Decimal(static_cast<std::uint64_t>(thread)).Text(" '").Text(name).Text("'").Write();
+                line.Text("  rip ");
+                DescribeAddress(line, static_cast<std::uint64_t>(g_hangRegisters[REG_RIP]));
+                line.Write();
+                ReportRegistersAndStack(line, g_hangRegisters);
+            }
+            g_hangState.store(HangIdle, std::memory_order_release);
+        }
+        g_hangTurn.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (count == HangThreadCapacity) line.Text("  thread list cut at ").Decimal(HangThreadCapacity).Text(" threads").Write();
+    line.Text("[libc] timed dump: ").Decimal(static_cast<std::uint64_t>(count == 0 ? 0 : count - 1)).Text(" threads, ").Decimal(silent).Text(" did not answer").Write();
+}
+
+void* HangWatchdog(void*) {
+    timespec left{static_cast<time_t>(g_hangSeconds), 0};
+    while (nanosleep(&left, &left) != 0 && errno == EINTR) {}
+    for (int waited = 0; waited < 2000 && g_reporting.exchange(true, std::memory_order_acq_rel); ++waited) SleepMs(1);
+    ReportAllThreads();
+    ReportCallTrace();
+    g_reporting.store(false, std::memory_order_release);
+    LibcRunFailureReports_nid_no_patch();
+    ReportLine line;
+    line.Text("[libc] FATAL: timed dump after ").Decimal(g_hangSeconds).Text(" s (APS5_HANG_DUMP_SECS); aborting").Write();
+    struct sigaction fallback{};
+    fallback.sa_handler = SIG_DFL;
+    sigemptyset(&fallback.sa_mask);
+    sigaction(SIGABRT, &fallback, nullptr);
+    sigset_t abortOnly;
+    sigemptyset(&abortOnly);
+    sigaddset(&abortOnly, SIGABRT);
+    pthread_sigmask(SIG_UNBLOCK, &abortOnly, nullptr);
+    syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGABRT);
+    _exit(134);
+}
+
+void StartHangWatchdog() {
+    const char* value = std::getenv("APS5_HANG_DUMP_SECS");
+    if (value == nullptr || *value == '\0') return;
+    std::uint64_t seconds = 0;
+    for (const char* digit = value; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9' || seconds > 86400) return;
+        seconds = seconds * 10 + static_cast<std::uint64_t>(*digit - '0');
+    }
+    if (seconds == 0) return;
+    ReportLine line;
+    const int signal = SIGRTMAX - 1;
+    struct sigaction previous{};
+    if (signal < SIGRTMIN || sigaction(signal, nullptr, &previous) != 0 || (previous.sa_flags & SA_SIGINFO) != 0 || previous.sa_handler != SIG_DFL) {
+        line.Text("[libc] APS5_HANG_DUMP_SECS unavailable: host signal ").Decimal(static_cast<std::uint64_t>(signal)).Text(" is already in use").Write();
+        return;
+    }
+    struct sigaction action{};
+    action.sa_sigaction = OnHangSignal;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(signal, &action, nullptr) != 0) {
+        line.Text("[libc] APS5_HANG_DUMP_SECS unavailable: cannot install the dump signal handler").Write();
+        return;
+    }
+    g_hangSignal = signal;
+    g_hangSeconds = seconds;
+    sigset_t all, creator;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &creator);
+    pthread_t thread;
+    const int created = pthread_create(&thread, nullptr, HangWatchdog, nullptr);
+    pthread_sigmask(SIG_SETMASK, &creator, nullptr);
+    if (created != 0) {
+        line.Text("[libc] APS5_HANG_DUMP_SECS unavailable: cannot start the watchdog thread").Write();
+        return;
+    }
+    pthread_detach(thread);
+}
+
 const bool g_installed = [] {
+    g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     stack_t alternate{};
     if (sigaltstack(nullptr, &alternate) != 0) {
         constexpr char message[] = "[libc] crash report: cannot query alternate signal stack\n";
@@ -341,6 +608,7 @@ const bool g_installed = [] {
             write(STDERR_FILENO, message, sizeof(message) - 1);
         }
     }
+    StartHangWatchdog();
     return true;
 }();
 

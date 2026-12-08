@@ -2,6 +2,7 @@
 #include <cerrno>
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cerrno>
 #include <cstdio>
@@ -120,7 +121,11 @@ void TestPackageBounds() {
 int main() {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-np-trophy-" + std::to_string(std::random_device{}()));
     std::filesystem::remove_all(root);
-    WritePackage(root / "app0/sce_sys/trophy/trophy00.trp", {{"TROPCONF.ESFM", "conf"}, {"ICON0.PNG", "game-icon"}, {"TROP000.PNG", "first"}, {"TROP001.PNG", "second"}});
+    WritePackage(root / "app0/sce_sys/trophy/trophy00.trp", {
+        {"TROPCONF.ESFM", "conf"}, {"ICON0.PNG", "game-icon"},
+        {"TROP000.PNG", "first"}, {"TROP001.PNG", "second"},
+        {"GR2147483647.PN", "truncated"}, {"GR2147483647.PNG", "full"},
+    });
     std::filesystem::current_path(root);
 
     int context = 0, handle = 0, missing = 0, platinum = 0;
@@ -188,6 +193,9 @@ int main() {
     Require(sceNpTrophyGetTrophyIcon(context, handle, -1, icon, &size) == InvalidTrophyId, "icon of a negative trophy id");
     Require(sceNpTrophyGetGroupIcon(context, handle, -1, icon, &size) == InvalidGroupId, "icon of a negative group id");
     Require(sceNpTrophyGetGroupIcon(context, handle, 0, icon, &size) == IconFileNotFound, "icon of a group the package lacks");
+    Require(sceNpTrophyGetGroupIcon(context, handle, NP_TROPHY_NUM_MAX - 1, icon, &size) == IconFileNotFound, "icon of the last in-range group id is absent");
+    Require(sceNpTrophyGetGroupIcon(context, handle, NP_TROPHY_NUM_MAX, icon, &size) == InvalidGroupId, "icon of a group beyond the maximum id");
+    Require(sceNpTrophyGetGroupIcon(context, handle, INT_MAX, icon, &size) == InvalidGroupId, "large group id selected a truncated icon name");
     Require(sceNpTrophyGetGameInfo(context + 100, handle, &gameDetails, nullptr) == InvalidContext, "game info for an unknown context");
     Require(sceNpTrophyGetGameInfo(context, handle + 100, &gameDetails, nullptr) == InvalidHandle, "game info for an unknown handle");
     Require(sceNpTrophyGetGameInfo(context + 100, handle + 100, &gameDetails, nullptr) == InvalidContext, "the context is checked before the handle");

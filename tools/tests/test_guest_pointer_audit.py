@@ -52,6 +52,22 @@ class AccessTests(unittest.TestCase):
             ("sceExampleNested", "table", ["dereference"]),
         ])
 
+    def test_a_dereference_after_else_or_a_relational_or_arithmetic_operator_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleElse(int* out, bool ready) { if (ready) return 0; else *out = 1; return 0; }\n"
+            "bool APS5_VABI sceExampleLess(const int* p, int n) { return n < *p; }\n"
+            "int APS5_VABI sceExampleElement(const int* p, const int* t) { return t[*p]; }\n"
+            "long APS5_VABI sceExampleScaled(const int* p, long n) { return static_cast<long>(n) * *p; }\n"
+            "bool APS5_VABI sceExampleDeclared(void* p) { int** q = nullptr; return (int*)p == *q; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleElse", "out", ["dereference"]),
+            ("sceExampleLess", "p", ["dereference"]),
+            ("sceExampleElement", "p", ["dereference"]),
+            ("sceExampleElement", "t", ["index"]),
+            ("sceExampleScaled", "p", ["dereference"]),
+        ])
+
     def test_an_asterisk_before_a_member_or_element_is_not_a_dereference_of_the_parameter(self):
         source = (
             "long APS5_VABI sceExampleProduct(const Info* info, long count) { return (count) * info->size; }\n"
@@ -134,11 +150,49 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleIn(const Info* info) { Info copy{};\n"
             "  if (!GuestCopyIn_nid_no_patch(&copy, info, sizeof(copy))) return 14; return copy.size; }\n"
             "int APS5_VABI sceExamplePath(const char* path) { std::string s; return CopyGuestPath_nid_no_patch(path, s); }\n"
+            "int APS5_VABI sceExampleMember(Info* info) { const int v = 1; return WriteGuest(&info->size, v); }\n"
+            "int APS5_VABI sceExampleMembers(Info* info) { int values[2]{}; return WriteGuestBytes(info->values, values, sizeof(values)); }\n"
+            "int APS5_VABI sceExampleRead(const Info* info) { Info copy{}; return ReadGuest(info, copy); }\n"
+            "int APS5_VABI sceExampleReadBytes(const Info* info) { Info copy{}; return ReadGuestBytes(&copy, info, sizeof(copy)); }\n"
+            "int APS5_VABI sceExampleElement(int** table) { const int v = 1; return WriteGuest(&table[0], v); }\n"
             "int APS5_VABI sceExampleCallback(void (*callback)(int), int value) { callback(value); return value * 2; }\n"
             "int APS5_VABI sceExampleReference(Info& info) { info.size = 1; return 0; }\n"
             "int APS5_VABI sceExampleNull(void* out) { return out == nullptr ? 22 : 0; }\n"
         )
         self.assertEqual(findings(source), [])
+
+    def test_addressed_members_in_conditional_branches_are_not_reported(self):
+        source = (
+            "int APS5_VABI sceExampleBranches(Info* out, bool flag) { const int v = 1;\n"
+            "  return GuestCopyOut_nid_no_patch(flag ? &out->a : &out->b, &v, sizeof(v)); }\n"
+        )
+        self.assertEqual(findings(source), [])
+
+    def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"
+            "int APS5_VABI sceExampleRead(int** table) { int v = 0; return ReadGuest(v, *table); }\n"
+            "int APS5_VABI sceExampleWriteElement(int** table) { const int v = 1; return WriteGuest(table[0], v); }\n"
+            "int APS5_VABI sceExampleReadElement(int** table) { int v = 0; return ReadGuest(v, table[0]); }\n"
+            "int APS5_VABI sceExampleNestedElement(int** table) { const int v = 1; return WriteGuest(&table[table[0][0]], v); }\n"
+            "int APS5_VABI sceExampleMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size + 1); }\n"
+            "int APS5_VABI sceExampleDirectMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size); }\n"
+            "int APS5_VABI sceExampleStringLength(const char* path) { std::size_t local = 0; return WriteGuest(&local, std::strlen(path)); }\n"
+            "int APS5_VABI sceExampleConditionalMember(Info* info) { const int v = 1; return GuestCopyOut_nid_no_patch(info->flag ? &info->a : &info->b, &v, sizeof(v)); }\n"
+            "int APS5_VABI sceExampleConditionalIndex(int** table, bool flag) { const int v = 1; return GuestCopyOut_nid_no_patch(flag ? &table[table[0][0]] : &table[1], &v, sizeof(v)); }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleWrite", "table", ["dereference"]),
+            ("sceExampleRead", "table", ["dereference"]),
+            ("sceExampleWriteElement", "table", ["index"]),
+            ("sceExampleReadElement", "table", ["index"]),
+            ("sceExampleNestedElement", "table", ["index"]),
+            ("sceExampleMemberValue", "info", ["member"]),
+            ("sceExampleDirectMemberValue", "info", ["member"]),
+            ("sceExampleStringLength", "path", ["library call"]),
+            ("sceExampleConditionalMember", "info", ["member"]),
+            ("sceExampleConditionalIndex", "table", ["index"]),
+        ])
 
     def test_qualified_members_named_like_the_parameter_are_not_reported(self):
         source = (
@@ -340,6 +394,19 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("core/libs/prx/libSceExample/Export.cpp:1: sceExampleGet: parameter out (index)", output)
         self.assertIn("1 direct guest pointer accesses in 1 exported functions", output)
 
+    def test_require_zero_fails_on_findings(self):
+        code, _ = self.run_main(["--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { *out = 1; return 0; }\n"})
+        self.assertEqual(code, 1)
+
+    def test_require_zero_passes_on_clean_library(self):
+        code, _ = self.run_main(["--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { GuestCopyOut_nid_no_patch(out, &value, sizeof(value)); return 0; }\n"})
+        self.assertEqual(code, 0)
+
+    def test_require_zero_applies_to_json(self):
+        code, output = self.run_main(["--json", "--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { *out = 1; return 0; }\n"})
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output)[0]["function"], "sceExampleGet")
+
     def test_unknown_library_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
             self.run_main(["libSceMissing"], {"libSceExample/Export.cpp": ""})
@@ -359,6 +426,12 @@ class CommandLineTests(unittest.TestCase):
                 self.assertIn("not a library under core/libs/prx:", errors.getvalue())
 
     def test_broken_pipe_exits_cleanly_without_traceback(self):
+        self.assert_closed_output(["libc"], 0)
+
+    def test_broken_pipe_preserves_require_zero_verdict(self):
+        self.assert_closed_output(["--require-zero", "libc"], 1)
+
+    def assert_closed_output(self, arguments, status):
         import os
         import subprocess
         script = Path(guest_pointer_audit.__file__).resolve()
@@ -366,7 +439,7 @@ class CommandLineTests(unittest.TestCase):
         os.close(read_fd)
         try:
             process = subprocess.Popen(
-                [sys.executable, str(script), "libc"],
+                [sys.executable, str(script), *arguments],
                 stdout=write_fd,
                 stderr=subprocess.PIPE,
             )
@@ -379,7 +452,7 @@ class CommandLineTests(unittest.TestCase):
             _, stderr_bytes = process.communicate()
             raise
         stderr = stderr_bytes.decode("utf-8", errors="replace")
-        self.assertEqual(process.returncode, 0)
+        self.assertEqual(process.returncode, status)
         self.assertEqual(stderr, "")
 
 
@@ -413,6 +486,11 @@ class PointerParameterTests(unittest.TestCase):
     def test_pointer_parameters_lists_pointer_names_only(self):
         self.assertEqual(guest_pointer_audit.pointer_parameters("int count, const char* text, uint32_t* out, int& ref"),
                          ["text", "out"])
+
+    def test_pointer_parameters_accept_qualifiers_after_the_asterisk(self):
+        self.assertEqual(guest_pointer_audit.pointer_parameters("int* __restrict p, char* __restrict__ q"), ["p", "q"])
+        self.assertEqual(guest_pointer_audit.pointer_parameters("int* restrict a, int* volatile b, int* const __restrict c"),
+                         ["a", "b", "c"])
 
     def test_pointer_parameters_ignores_defaults_and_function_pointers(self):
         self.assertEqual(guest_pointer_audit.pointer_parameters("int* fallback = nullptr, void (*callback)(int), int value"),

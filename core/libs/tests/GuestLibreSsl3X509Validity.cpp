@@ -7,6 +7,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -178,31 +179,43 @@ static void RejectsRuntime(TCall call, std::source_location location = std::sour
     Require(rejected, location);
 }
 
+template <typename TCall>
+static void RejectsFault(TCall call, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool rejected = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        rejected = errno == 71 && std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(rejected, location);
+}
+
 static void TestGuestPointers() {
     auto* badCertificate = reinterpret_cast<const LibreSsl3ValidityX509*>(std::uintptr_t{0x10});
     auto* badCertInfo = reinterpret_cast<LibreSsl3ValidityCertInfo*>(std::uintptr_t{0x10});
     auto* badValidity = reinterpret_cast<LibreSsl3X509Validity*>(std::uintptr_t{0x10});
     auto* badOut = reinterpret_cast<const void**>(std::uintptr_t{0x10});
 
-    RejectsRuntime([&] { X509_getm_notBefore_nid_postfix(badCertificate); });
-    RejectsRuntime([&] { X509_getm_notAfter_nid_postfix(badCertificate); });
-    RejectsRuntime([&] { X509_get0_notBefore_nid_postfix(badCertificate); });
-    RejectsRuntime([&] { X509_get0_notAfter_nid_postfix(badCertificate); });
+    RejectsFault([&] { X509_getm_notBefore_nid_postfix(badCertificate); });
+    RejectsFault([&] { X509_getm_notAfter_nid_postfix(badCertificate); });
+    RejectsFault([&] { X509_get0_notBefore_nid_postfix(badCertificate); });
+    RejectsFault([&] { X509_get0_notAfter_nid_postfix(badCertificate); });
 
     LibreSsl3ValidityX509 certificate{};
     certificate.certInfo = badCertInfo;
-    RejectsRuntime([&] { X509_getm_notBefore_nid_postfix(&certificate); });
-    RejectsRuntime([&] { X509_getm_notAfter_nid_postfix(&certificate); });
-    RejectsRuntime([&] { X509_get0_notBefore_nid_postfix(&certificate); });
-    RejectsRuntime([&] { X509_get0_notAfter_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_getm_notBefore_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_getm_notAfter_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_get0_notBefore_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_get0_notAfter_nid_postfix(&certificate); });
 
     LibreSsl3ValidityCertInfo info{};
     info.validity = badValidity;
     certificate.certInfo = &info;
-    RejectsRuntime([&] { X509_getm_notBefore_nid_postfix(&certificate); });
-    RejectsRuntime([&] { X509_getm_notAfter_nid_postfix(&certificate); });
-    RejectsRuntime([&] { X509_get0_notBefore_nid_postfix(&certificate); });
-    RejectsRuntime([&] { X509_get0_notAfter_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_getm_notBefore_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_getm_notAfter_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_get0_notBefore_nid_postfix(&certificate); });
+    RejectsFault([&] { X509_get0_notAfter_nid_postfix(&certificate); });
 
     int signatureBits = 0;
     int algorithmBits = 0;

@@ -1,11 +1,13 @@
 import argparse
 import codecs
 import collections
+import functools
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-CANDIDATES = ("upstream/main", "origin/main", "main")
+CANDIDATES = ("refs/remotes/upstream/main", "refs/remotes/origin/main", "refs/heads/main")
 NO_NEWLINE = "\\ No newline at end of file"
 
 
@@ -22,19 +24,19 @@ def default_onto(root, name=None):
     if name:
         return name
     for candidate in CANDIDATES:
-        if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
-                          capture_output=True).returncode == 0:
+        found = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
+                               capture_output=True, encoding="utf-8", errors="replace")
+        if found.returncode == 0:
             return candidate
+        if found.returncode != 1:
+            detail = found.stderr.strip() or f"exit status {found.returncode}"
+            raise ValueError(f"{root}: Git could not resolve the base branch: {detail}")
     raise ValueError(f"no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
 
 
 def people(root, base, tip):
-    lines = git(root, "log", "--no-merges", "--format=%an <%ae>%x1f%s", f"{base}..{tip}", "--", raw=True).split(b"\n")
+    lines = git(root, "log", "--no-merges", "--no-show-signature", "--format=%an <%ae>%x1f%s", f"{base}..{tip}", "--", raw=True).split(b"\n")
     return collections.Counter(line.decode("utf-8", "surrogateescape") for line in lines if line)
-
-
-def commits(root, base, tip):
-    return len(git(root, "rev-list", "--no-merges", f"{base}..{tip}", "--").split())
 
 
 def patch_path(header, prefix):
@@ -44,10 +46,12 @@ def patch_path(header, prefix):
     return path[len(prefix):] if path.startswith(prefix) else None
 
 
-def changed_lines(root, base, tip):
+def diff_lines(root, base, tip):
     added = collections.defaultdict(collections.Counter)
     deleted = collections.defaultdict(collections.Counter)
+    positions = collections.defaultdict(lambda: collections.defaultdict(list))
     old_path, new_path, in_hunk = None, None, False
+    old_line = 0
     diff = git(root, "diff", "-U0", "--no-renames", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv",
                "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
                "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
@@ -62,13 +66,26 @@ def changed_lines(root, base, tip):
             new_path = patch_path(line, "b/")
         elif line.startswith("@@"):
             in_hunk = True
+            header = re.match(r"@@ -(\d+)(?:,\d+)? ", line)
+            old_line = int(header.group(1)) if header else 0
         elif in_hunk and line.startswith("+") and new_path is not None:
             text = line[1:]
             if lines[index + 1:index + 2] == [NO_NEWLINE]:
                 text += "\n" + NO_NEWLINE
             added[new_path][text] += 1
+        elif in_hunk and line.startswith(" ") and old_path is not None:
+            old_line += 1
         elif in_hunk and line.startswith("-") and old_path is not None:
-            deleted[old_path][line[1:]] += 1
+            text = line[1:]
+            deleted[old_path][text] += 1
+            if old_line:
+                positions[old_path][text].append(old_line)
+            old_line += 1
+    return added, deleted, positions
+
+
+def changed_lines(root, base, tip):
+    added, deleted, _ = diff_lines(root, base, tip)
     return added, deleted
 
 
@@ -94,21 +111,33 @@ def shown(text):
     return text[:100].replace("\r", "\\r") + (" (no newline at end of file)" if unterminated else "")
 
 
-def changed_modes(root, base, tip):
-    fields = git(root, "diff", "--raw", "-z", "--no-renames", "--no-relative", "--no-ext-diff",
-                 "--ignore-submodules=none", base, tip, "--", raw=True).split(b"\0")
-    modes = {}
-    for header, path in zip(fields[::2], fields[1::2]):
-        before, after = header[1:].split(maxsplit=2)[:2]
-        if before != after:
-            modes[path] = before.decode("ascii"), after.decode("ascii")
-    return modes
+Change = collections.namedtuple("Change", "old_mode new_mode old_blob new_blob binary")
 
 
-def mode_differences(root, old_base, old, new_base, new):
-    old_modes = changed_modes(root, old_base, old)
-    new_modes = changed_modes(root, new_base, new)
-    upstream_modes = changed_modes(root, old_base, new_base) if old_modes and old_base != new_base else {}
+def changed_files(root, base, tip):
+    fields = iter(git(root, "diff", "--raw", "--numstat", "-z", "--no-abbrev", "--no-renames", "--no-relative",
+                      "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short",
+                      base, tip, "--", raw=True).split(b"\0"))
+    files = {}
+    for field in fields:
+        if field.startswith(b":"):
+            old_mode, new_mode, old_blob, new_blob = field[1:].split()[:4]
+            files[next(fields)] = Change(old_mode.decode("ascii"), new_mode.decode("ascii"), old_blob, new_blob, False)
+        elif field:
+            added, deleted, path = field.split(b"\t", 2)
+            if added == deleted == b"-":
+                files[path] = files[path]._replace(binary=True)
+    return files
+
+
+def changed_modes(files):
+    return {path: (change.old_mode, change.new_mode) for path, change in files.items() if change.old_mode != change.new_mode}
+
+
+def mode_differences(files, old_base, old, new_base, new):
+    old_modes = changed_modes(files(old_base, old))
+    new_modes = changed_modes(files(new_base, new))
+    upstream_modes = changed_modes(files(old_base, new_base)) if old_modes and old_base != new_base else {}
     problems = []
     for path in sorted(old_modes.keys() | new_modes.keys()):
         if path in old_modes:
@@ -123,37 +152,17 @@ def mode_differences(root, old_base, old, new_base, new):
     return problems
 
 
-def binary_paths(root, base, tip):
-    data = git(root, "diff", "--numstat", "-z", "--no-renames", "--no-relative", "--no-ext-diff",
-               "--no-textconv", "--ignore-submodules=none", "--submodule=short", base, tip, "--", raw=True)
-    result = set()
-    for item in data.split(b"\0"):
-        if not item:
-            continue
-        added, deleted, path = item.split(b"\t", 2)
-        if added == deleted == b"-":
-            result.add(path)
-    return result
+def changed_blobs(files):
+    return {path: (change.old_blob, change.new_blob) for path, change in files.items()}
 
 
-def changed_blobs(root, base, tip):
-    data = git(root, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative",
-               "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", base, tip, "--", raw=True)
-    fields = data.split(b"\0")
-    result = {}
-    for header, path in zip(fields[::2], fields[1::2]):
-        metadata = header[1:].split()
-        result[path] = metadata[2], metadata[3]
-    return result
-
-
-def binary_differences(root, old_base, old, new_base, new):
-    paths = binary_paths(root, old_base, old) | binary_paths(root, new_base, new)
+def binary_differences(files, old_base, old, new_base, new):
+    paths = {path for base, tip in ((old_base, old), (new_base, new)) for path, change in files(base, tip).items() if change.binary}
     if not paths:
         return []
-    original = changed_blobs(root, old_base, old)
-    rebased = changed_blobs(root, new_base, new)
-    upstream = changed_blobs(root, old_base, new_base) if old_base != new_base else {}
+    original = changed_blobs(files(old_base, old))
+    rebased = changed_blobs(files(new_base, new))
+    upstream = changed_blobs(files(old_base, new_base)) if old_base != new_base else {}
     problems = []
     for path in sorted(paths):
         name = path.decode("utf-8", "backslashreplace")
@@ -168,9 +177,9 @@ def binary_differences(root, old_base, old, new_base, new):
     return problems
 
 
-def unchanged_base_content_differences(root, old_base, old, new_base, new):
-    original = changed_blobs(root, old_base, old)
-    rebased = changed_blobs(root, new_base, new)
+def unchanged_base_content_differences(files, old_base, old, new_base, new):
+    original = changed_blobs(files(old_base, old))
+    rebased = changed_blobs(files(new_base, new))
     problems = []
     for path in sorted(original.keys() & rebased.keys()):
         before, expected = original[path]
@@ -181,30 +190,44 @@ def unchanged_base_content_differences(root, old_base, old, new_base, new):
     return problems
 
 
+def expected_deletions(deleted, positions, upstream_added, upstream_deleted, upstream_positions):
+    expected = {}
+    for path, lines in deleted.items():
+        upstream = upstream_deleted.get(path, collections.Counter()) - text_only(upstream_added.get(path, collections.Counter()))
+        branch_positions = positions.get(path, {})
+        credited_positions = upstream_positions.get(path, {})
+        remaining = collections.Counter()
+        for text, count in lines.items():
+            credits = min(count, upstream.get(text, 0),
+                          len(set(branch_positions.get(text, ())) & set(credited_positions.get(text, ()))))
+            if count > credits:
+                remaining[text] = count - credits
+        expected[path] = remaining
+    return expected
+
+
 def verify(root, old, new, onto):
     old, new, onto_commit = (git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^0").strip()
                              for ref in (old, new, onto))
     old_base = git(root, "merge-base", old, onto_commit).strip()
     new_base = git(root, "merge-base", new, onto_commit).strip()
     problems = []
-    if people(root, old_base, old) != people(root, new_base, new):
+    old_people, new_people = people(root, old_base, old), people(root, new_base, new)
+    if old_people != new_people:
         problems.append("authors or subjects differ between the old and the new commits")
-    count_old, count_new = commits(root, old_base, old), commits(root, new_base, new)
+    count_old, count_new = sum(old_people.values()), sum(new_people.values())
     if count_old != count_new:
         problems.append(f"the branch has {count_new} commits on {onto}, and had {count_old} on its old base")
-    old_added, old_deleted = changed_lines(root, old_base, old)
-    new_added, new_deleted = changed_lines(root, new_base, new)
+    old_added, old_deleted, old_positions = diff_lines(root, old_base, old)
+    new_added, new_deleted, _ = diff_lines(root, new_base, new)
     problems += differences(old_added, new_added)
-    upstream_added, upstream_deleted = changed_lines(root, old_base, new_base) if old_deleted else ({}, {})
-    expected_deleted = {
-        path: lines - (upstream_deleted.get(path, collections.Counter()) - text_only(upstream_added.get(path, collections.Counter())))
-        for path, lines in old_deleted.items()
-    }
-    problems += differences(expected_deleted, new_deleted, deleted=True)
-    problems += mode_differences(root, old_base, old, new_base, new)
-    problems += binary_differences(root, old_base, old, new_base, new)
+    upstream_added, upstream_deleted, upstream_positions = diff_lines(root, old_base, new_base) if old_deleted else ({}, {}, {})
+    problems += differences(expected_deletions(old_deleted, old_positions, upstream_added, upstream_deleted, upstream_positions), new_deleted, deleted=True)
+    files = functools.cache(functools.partial(changed_files, root))
+    problems += mode_differences(files, old_base, old, new_base, new)
+    problems += binary_differences(files, old_base, old, new_base, new)
     if not problems:
-        problems += unchanged_base_content_differences(root, old_base, old, new_base, new)
+        problems += unchanged_base_content_differences(files, old_base, old, new_base, new)
     return old_base, count_old, count_new, problems
 
 

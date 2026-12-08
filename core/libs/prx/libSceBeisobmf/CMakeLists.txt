@@ -1,0 +1,15 @@
+add_library(libSceBeisobmf SHARED EXCLUDE_FROM_ALL Export.cpp)
+target_include_directories(libSceBeisobmf PRIVATE ${LIBS_INCLUDE_DIR})
+configure_windows_unwind(libSceBeisobmf)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_beisobmf_boxes_tests ${LIBS_INCLUDE_DIR}/tests/GuestBeisobmfBoxes.cpp)
+    target_include_directories(guest_beisobmf_boxes_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_beisobmf_boxes_tests PRIVATE libSceBeisobmf libc)
+    configure_windows_unwind(guest_beisobmf_boxes_tests)
+    add_test(NAME guest_beisobmf_boxes COMMAND guest_beisobmf_boxes_tests)
+    if(WIN32)
+        set_tests_properties(guest_beisobmf_boxes PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceBeisobmf>")
+    endif()
+endif()

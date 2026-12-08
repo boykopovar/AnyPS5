@@ -1,6 +1,5 @@
 import copy
 import hashlib
-import io
 import json
 import math
 import os
@@ -11,7 +10,7 @@ import statistics
 
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
-MAX_LOG_BYTES = 32 * 1024 * 1024
+MAX_LOG_BYTES = 128 * 1024 * 1024
 MAX_TREE_BYTES = 64 * 1024 * 1024 * 1024
 MAX_TREE_FILES = 50000
 MAX_FRAMES = 1000000
@@ -39,7 +38,7 @@ HOST_SOURCES = {"redactions", "os", "cpu", "cpu_threads", "memory", "cpu_gate",
 LIMITATIONS = (
     "Replay throughput is not title FPS or a measurement of unrecorded title work.",
     "Replay times are printed to 0.001 s; per-frame each values are truncated whole milliseconds.",
-    "skipped_mib is rounded to 0.1 MiB; zero does not prove that no memory was skipped.",
+    "Legacy native replay results round skipped_mib to 0.1 MiB, so zero does not prove that no memory was skipped.",
     "Host format 1 does not identify a physical-device UUID or the compiled dirty state.",
     "Final display-buffer comparisons do not establish every-frame or temporal correctness.",
     "Descriptive observations do not establish statistical significance or a trusted speedup.",
@@ -84,6 +83,14 @@ def load_replay_json(data, max_bytes=MAX_JSON_BYTES):
         raise ValueError(f"invalid replay JSON: {error}") from error
 
 
+def _replay_lines(text, start, end):
+    while start < end:
+        stop = text.find("\n", start, end)
+        stop = end if stop < 0 else stop + 1
+        yield text[start:stop]
+        start = stop
+
+
 def parse_replay_host_report(stderr, expected_commit=None):
     if not isinstance(stderr, str) or len(stderr.encode("utf-8")) > MAX_LOG_BYTES:
         raise ValueError("host report log is not bounded UTF-8 text")
@@ -100,16 +107,17 @@ def parse_replay_host_report(stderr, expected_commit=None):
         if marker.group(1) != "1":
             raise ValueError("unsupported invocation host report format")
         end = markers[index + 1].start() if index + 1 < len(markers) else len(stderr)
-        portion = stderr[marker.start():end]
-        source_lines = io.StringIO(portion, newline="\n").readlines()
-        lines = [line.rstrip("\r\n") for line in source_lines[1:]]
-        if not lines or not lines[0].startswith("commit: "):
+        source_lines = _replay_lines(stderr, marker.start(), end)
+        header = next(source_lines)
+        first = next(source_lines, "")
+        if not first.startswith("commit: "):
             raise ValueError("host report commit is missing")
-        report = {"commit": lines[0][8:], "unavailable": []}
-        raw_end = len(source_lines[0]) + len(source_lines[1])
+        report = {"commit": first.rstrip("\r\n")[8:], "unavailable": []}
+        raw_end = len(header) + len(first)
         section = None
         sections = []
-        for line, source_line in zip(lines[1:], source_lines[2:]):
+        for source_line in source_lines:
+            line = source_line.rstrip("\r\n")
             if line.startswith("[") and line.endswith("]"):
                 name = line[1:-1]
                 if name not in (*HOST_KEYS, "vulkan", "environment", "unavailable"):
@@ -164,7 +172,7 @@ def parse_replay_host_report(stderr, expected_commit=None):
         if reports and report != reports[0]:
             raise ValueError("contradictory invocation host reports")
         reports.append(report)
-        raw_blocks.append(portion[:raw_end])
+        raw_blocks.append(stderr[marker.start():marker.start() + raw_end])
     host = reports[0]
     host["raw"] = "".join(raw_blocks)
     host["sha256"] = hashlib.sha256(host["raw"].encode("utf-8")).hexdigest()
@@ -189,6 +197,15 @@ def parse_replay_host_report(stderr, expected_commit=None):
     if len(reports) > 1:
         host["unknowns"].append("identical host reports were emitted more than once; emitter PID is not recorded")
     return host
+
+
+def _record_skipped_memory(native, issues):
+    skipped_bytes = native.get("skipped_bytes", 0)
+    if type(skipped_bytes) is not int or not 0 <= skipped_bytes <= (1 << 64) - 1:
+        raise ValueError("native replay skipped_bytes must be a nonnegative integer")
+    issue = "native replay skipped memory ranges"
+    if (skipped_bytes or native.get("skipped_mib")) and issue not in issues:
+        issues.append(issue)
 
 
 def parse_replay_result(stdout, stderr="", expected_commit=None):
@@ -246,6 +263,7 @@ def parse_replay_result(stdout, stderr="", expected_commit=None):
                     raise ValueError(f"pass.{key} must be a finite nonnegative number")
         if len(passes) == 1 and (passes[0]["frames"] != native["frames"] or len(each) != max(0, native["frames"] - 1)):
             raise ValueError("native replay pass/frame counts disagree")
+        _record_skipped_memory(native, result["issues"])
         result["native"] = native
         for key in ("stale_registrations", "failed_registrations", "pace_timeouts", "of_them_synthesized", "unfinished"):
             if native[key]:
@@ -259,8 +277,6 @@ def parse_replay_result(stdout, stderr="", expected_commit=None):
             result["issues"].append("native replay duration is not positive")
         if native["fps"] == 0:
             result["issues"].append("native replay throughput is not positive")
-        if native["skipped_mib"]:
-            result["issues"].append("native replay skipped memory ranges")
         if native["frames_compared"] == 0:
             result["unknowns"].append("no display reference was compared; pixel fidelity is unavailable")
             result["issues"].append("native replay has no compared display reference")
@@ -422,7 +438,7 @@ def comparison_metric(native, key):
         value = frame_ms.get("p50") if isinstance(frame_ms, dict) else None
     else:
         value = native.get(key)
-    return value if type(value) in (int, float) and 0 < value <= MAX_REPLAY_MEASUREMENT else None
+    return value if type(value) in (int, float) and 0 <= value <= MAX_REPLAY_MEASUREMENT else None
 
 
 def replay_comparison_report(report, markdown=False):
@@ -449,6 +465,9 @@ def replay_comparison_report(report, markdown=False):
             raise ValueError("comparison run assessment is malformed")
         if any(not isinstance(item, str) for key in ("issues", "unknowns") for item in assessment[key]):
             raise ValueError("comparison assessment diagnostics must be text")
+        native = assessment.get("native")
+        if isinstance(native, dict):
+            _record_skipped_memory(native, assessment["issues"])
     observations = {}
     healthy = {}
     for arm in ("baseline", "candidate"):
@@ -503,7 +522,7 @@ def replay_comparison_report(report, markdown=False):
                 values = [comparison_metric(members[arm]["assessment"]["native"], key)
                           for arm in ("baseline", "candidate")]
                 before, after = values
-                percentage = (after / before - 1) * 100 if not pair["issues"] and None not in values else None
+                percentage = (after / before - 1) * 100 if not pair["issues"] and None not in values and before > 0 and after > 0 else None
                 if percentage is not None and not math.isfinite(percentage):
                     percentage = None
                 pair["metrics"][key] = {"baseline": before, "candidate": after,

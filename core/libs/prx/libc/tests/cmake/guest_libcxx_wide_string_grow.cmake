@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_libcxx_wide_string_grow_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxWideStringGrow.cpp)
+    target_include_directories(guest_libcxx_wide_string_grow_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libcxx_wide_string_grow_tests PRIVATE libc)
+    configure_windows_unwind(guest_libcxx_wide_string_grow_tests)
+    add_test(NAME guest_libcxx_wide_string_grow COMMAND guest_libcxx_wide_string_grow_tests)
+    set_tests_properties(guest_libcxx_wide_string_grow PROPERTIES TIMEOUT 15 ENVIRONMENT "APS5_PIN_WAIT_MS=1")
+    if(WIN32)
+        set_tests_properties(guest_libcxx_wide_string_grow PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

@@ -1,0 +1,19 @@
+# libSceVideoOut
+
+## change [sceVideoOutAddVrrStatusFlagsPrivilege]
+
+- [sceVideoOutAddVrrStatusFlagsPrivilege](../../../core/libs/prx/libSceVideoOut/src/Output.cpp) returns 0 and does nothing: the host output has no VRR state to report. The name comes from an assert message in a title that requires `SCE_VIDEO_OUT_OK`; the NID hashes to it, the arguments are unknown (it is called without any). A title reaches it, so it cannot throw. Its sibling `sceVideoOutDebugAddVrrPrivilege` throws. Closes when: a console measurement gives its arguments and what it changes, or VRR is modelled (see `sceVideoOutVrrPegToFixedRate`)
+
+## change [Firmware 13.42 answers]
+
+- [Firmware 13.42 answers](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - `sceVideoOutSysModeIsVr` returns bit 1 of the dword at offset 0x20 of its argument, as firmware 13.42's libSceVideoOut does: read to the return, disassembly only, not measured on a console. The layout of the structure is unknown apart from that dword. The module reads that dword without checking the pointer, so a null argument faults on the console as it does here. The six exports that return a constant are under Silent stubs
+
+## add Silent stubs
+
+- [sceVideoOutAddBufferHdrPrivilege, sceVideoOutSysUpdateRenderingMode](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - return 0 without reading anything, as firmware 13.42's libSceVideoOut does (disassembly only, not measured on a console), so the console does nothing here either; what is unmeasured is their parameter lists, declared as none. By their names the first grants the HDR buffer privilege and the second applies a rendering mode, for system software. The siblings `sceVideoOutAddBufferYccPrivilege`, `sceVideoOutAddBuffer4k2kPrivilege` and `sceVideoOutSysUpdatePrivilege` throw because no answer of theirs is known. Nothing here shows whether a title imports these two, so the console's answer is kept instead of a throw. Closes when: a title or console measurement gives their arguments
+
+- [sceVideoOutRazorRecallCallbacks](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - returns 0, as firmware 13.42's libSceVideoOut does (disassembly only, not measured on a console). By its name it recalls the callbacks registered with `sceVideoOutRazorAddCallback`, a Razor debugging hook; that export and `sceVideoOutRazorRemoveCallback` throw, so no callback can be registered and there is nothing to recall. Its parameter list is declared as none and unverified. Closes when: `sceVideoOutRazorAddCallback` is implemented
+
+- [sceVideoOutCurveSamplePointsCalc_, sceVideoOutDriverGetLatestEopHandle](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - return an error, not success: 0x8029001C for the first, as firmware 13.42's libSceVideoOut does whatever it is given (disassembly only, not measured on a console), and 0x802900FF, the firmware's device-failure code, for the second, because no host video device exists to read the latest end-of-pipe handle from (the same device `sceVideoOutGetPipelineStatus` reads). A caller sees a failure, so neither pretends to work; the scanner lists them as constant returns. Parameter lists are declared as none and unverified. Closes when: a console measurement gives the curve signature, and a host display pipeline device model answers the handle read
+
+- [sceVideoOutSysGetMonitorInfo_](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - returns -1 without filling anything, as firmware 13.42's libSceVideoOut does (disassembly only, not measured on a console); the caller is told there is no monitor information. It is a separate export from `sceVideoOutSysGetMonitorInfo`, which throws. Its parameter list is declared as none and unverified. Closes when: a console measurement gives its arguments and the monitor information it can return

@@ -94,6 +94,7 @@ bool ThreadAttr(SceFiosOpAttr& attr);
 std::int64_t ReadFully(int descriptor, void* buffer, std::uint64_t length, std::int64_t offset, bool positioned);
 std::int64_t WriteFully(int descriptor, const void* buffer, std::uint64_t length, std::int64_t offset, bool positioned);
 std::int32_t StatPath(const std::string& path, SceFiosStat& stat);
+std::string ResolveOverlay(const std::string& path, std::int32_t flag);
 std::int32_t StatDescriptor(int descriptor, SceFiosStat& stat);
 
 }

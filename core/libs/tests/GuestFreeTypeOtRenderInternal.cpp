@@ -1,4 +1,5 @@
 #include "FreeTypeFontFixture.hpp"
+#include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libSceFreeTypeOt/libSceFreeTypeOt.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -74,6 +75,11 @@ int main() {
         Require(Throws([&] { FT_Render_Glyph_Internal_nid_postfix(other, slot, mode); }), "foreign library throws");
         Require(Throws([&] { FT_Render_Glyph_Internal_nid_postfix(nullptr, slot, mode); }), "null library throws");
         Require(Throws([&] { FT_Render_Glyph_Internal_nid_postfix(library, nullptr, mode); }), "null slot throws");
+        Require(Throws([&] { FT_Render_Glyph_Internal_nid_postfix(reinterpret_cast<GuestLibrary*>(0x10), slot, mode); }), "bad library throws");
+        Require(Throws([&] { FT_Render_Glyph_Internal_nid_postfix(library, reinterpret_cast<GuestGlyphSlotRec*>(0x10), mode); }), "bad slot throws");
+        GuestLibrary fakeLibrary{};
+        fakeLibrary.host = library->host;
+        Require(Throws([&] { FT_Render_Glyph_Internal_nid_postfix(&fakeLibrary, slot, mode); }), "unregistered library throws");
         GuestGlyphSlotRec copy = *slot;
         Require(Throws([&] { FT_Render_Glyph_Internal_nid_postfix(library, &copy, mode); }), "unregistered slot throws");
         Close(face);

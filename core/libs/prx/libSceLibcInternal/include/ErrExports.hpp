@@ -7,18 +7,6 @@
 
 extern "C" {
 
-int APS5_VABI _ZNKSt7_MpunctIcE16do_negative_signEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIcE16do_positive_signEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIcE16do_thousands_sepEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE11do_groupingEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE13do_neg_formatEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE13do_pos_formatEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE14do_curr_symbolEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE14do_frac_digitsEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE16do_decimal_pointEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE16do_negative_signEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE16do_positive_signEv_nid_postfix();
-int APS5_VABI _ZNKSt7_MpunctIwE16do_thousands_sepEv_nid_postfix();
 GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERd_nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, double* value);
 GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, long double* value);
 GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERf_nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, float* value);
@@ -66,7 +54,7 @@ char* APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_F
 int APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_FputES3_RSt8ios_basewPKcm_nid_postfix();
 int APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_FputES3_RSt8ios_basewPKcmmmm_nid_postfix();
 char* APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_IfmtEPcPKcNSt5_IosbIiE9_FmtflagsE_nid_postfix(const void* self, char* format, const char* specifier, std::int32_t flags);
-int APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_IputES3_RSt8ios_basewPcm_nid_postfix();
+GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_IputES3_RSt8ios_basewPcm_nid_postfix(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, char* digits, std::size_t count);
 int APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewPKv_nid_postfix();
 int APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewb_nid_postfix();
 int APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewd_nid_postfix();

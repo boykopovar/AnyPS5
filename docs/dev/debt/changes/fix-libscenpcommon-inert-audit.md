@@ -1,0 +1,15 @@
+# libSceNpCommon
+
+## change sceNpUtilGetNpDebug, sceNpUtilGetNpTestPatch
+
+- [sceNpUtilGetDbgCommerce, sceNpUtilGetSystemLanguage, sceNpUtilGetEnv and sceNpUtilGetWebApi2FakeRateLimitTarget](../../../core/libs/prx/libSceNpCommon/PendingExports.cpp) each take an output pointer and read a registry key through libSceRegMgr in the 13.60 module (`0x28080`, `0x28150`, `0x27f40`, `0x284b0`, see The 13.60 libSceNpCommon module); they still throw because their prototypes are not wired.
+
+## add Functional
+
+- [The 13.60 libSceNpCommon module](../../../core/libs/prx/libSceNpCommon/PendingExports.cpp) (libSceNpCommon) - the decisions that cite it come from own disassembly of firmware 13.60 `system/common/lib/libSceNpCommon.sprx`, 411,164 bytes, SHA-256 `ab696280caf5cf465c62e00d1785fb4348b59a7e376d7c6802453419e5765cd0`, with each export found by its NID in the dynamic symbol table; the addresses given are its entry points. No bytes of the module are in the repository; not measured on a console.
+
+- [The non-deleting destructors, RingBuf::dtor and RingBufMemory::ctor](../../../core/libs/prx/libSceNpCommon/Runtime.cpp) (libSceNpCommon) - correct as they are: in the 13.60 module (see The 13.60 libSceNpCommon module) each is a single `ret`: `RefObject` `D1`/`D2` `0x18760`, `RingBuf::dtor` `0x18800`, `RingBufMemory::ctor` `0x19520`, `NpCommId` `0x19740`, `NpTitleId` `0x1a350`, `NpTitleSecret` `0x1a950`, `MemoryStreamReader` `0x1bca0` and `MemoryStreamWriter` `0x1bd30`. Only the deleting `D0` destructors free the object.
+
+- [sceNpUtilGetNpDebug, sceNpUtilGetNpTestPatch, sceNpUtilGetTrcNotify, sceNpUtilGetIgnoreNpTitleId, sceNpUtilGetFakeDisplayNameMode, sceNpUtilGetWebTraceSetting, sceNpUtilGetWebApi2FakeRateLimit and sceNpUtilGetDateSetAuto](../../../core/libs/prx/libSceNpCommon/PendingExports.cpp) (libSceNpCommon) - read one libSceRegMgr key each (`0x28020`, `0x28220`, `0x280f0`, `0x282e0`, `0x28390`, `0x283f0`, `0x28450`, `0x281c0`, see The 13.60 libSceNpCommon module) and answer 1 when the read succeeds with a nonzero value, otherwise 0. `sceNpUtilGetDateSetAuto` reads option `0x05050000` through `sceRegMgrGetInt`, the others a 64-bit key through `sceRegMgrNonSysGetInt`. None takes a pointer, so none checks one. A key is set here only if a title or library wrote it; whether a retail console holds any of these keys was not measured.
+
+- [sceNpUtilGetFakeRateLimit, sceNpUtilGetShareTitleCheck, sceNpUtilGetSandboxMode and sceNpGetSandboxMode](../../../core/libs/prx/libSceNpCommon/PendingExports.cpp) (libSceNpCommon) - `sceNpUtilGetFakeRateLimit` (`0x28280`) answers its key's value, or 100 when the read fails. `sceNpUtilGetShareTitleCheck` (`0x28340`) answers the value of option `0x37810000`, or 0 when the read fails; the value is returned as it is, not as a flag. `sceNpUtilGetSandboxMode` (`0x27ef0`) reads its key until a read succeeds: a failed read answers 0 and the next call reads again, a successful one is kept and answered by every later call, even if the key changes. `sceNpGetSandboxMode` (`0x20a10`) answers whether that is not 0. See The 13.60 libSceNpCommon module.

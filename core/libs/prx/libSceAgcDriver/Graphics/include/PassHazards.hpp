@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -73,6 +74,7 @@ public:
     void Add(const PassAccess& access);
     void BeginPass() { ++pass; }
     void SealWriteOnly();
+    bool HasWriteOnly() const { return !writeOnly.Empty(); }
     void Clear();
     bool Empty() const;
 
@@ -89,8 +91,8 @@ private:
     GuestRangeSet reads;
     GuestRangeSet writes;
     GuestRangeSet writeOnly;
-    std::vector<std::pair<VkImage, bool>> images;
-    std::vector<Attachment> attachments;
+    std::unordered_map<VkImage, bool> images;
+    std::unordered_map<VkImage, std::vector<Attachment>> attachments;
     std::uint64_t pass = 0;
     bool anyReads = false;
     bool anyWrites = false;

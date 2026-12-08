@@ -96,7 +96,10 @@ def _sweep_markdown(cases):
              f"The cases share the same staged capture and baseline recipe at `{baseline_commit}`.", "",
              "| Case | Candidate commit | Candidate runtime bytes vs. baseline | Changed environment keys | Baseline healthy / attempted | Candidate healthy / attempted | Candidate trial outcomes | Comparison state |",
              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
-    lines.extend("| " + " | ".join(map(_markdown_cell, row)) + " |" for row in rows)
+    for label, *cells in rows:
+        escaped_label = re.sub(r"([*_~])", r"\\\1", _markdown_cell(label))
+        escaped_label = re.sub(r" {2,}", lambda spaces: " " + "&nbsp;" * (len(spaces[0]) - 1), escaped_label)
+        lines.append("| " + " | ".join([escaped_label, *map(_markdown_cell, cells)]) + " |")
     lines.extend(["", "The individual reports retain the trial logs and observed host and GPU context."])
     return "\n".join(lines) + "\n"
 
@@ -113,9 +116,9 @@ def main(argv=None):
                         help="label a comparison bundle, once for each case")
     args = parser.parse_args(argv)
     labels = [label for label, _ in args.case]
-    if (len(labels) < 2 or len(set(labels)) != len(labels)
-            or any(not label.strip() or not label.isprintable() for label in labels)):
-        parser.error("supply at least two cases with distinct, printable labels")
+    trimmed = {label.strip() for label in labels}
+    if len(labels) < 2 or len(trimmed) != len(labels) or "" in trimmed or any(not label.isprintable() for label in labels):
+        parser.error("supply at least two printable case labels that are distinct after trimming edge whitespace")
     try:
         cases = [(label, Path(bundle).absolute()) for label, bundle in args.case]
         if len({bundle.resolve() for _, bundle in cases}) != len(cases):

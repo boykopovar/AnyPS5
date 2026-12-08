@@ -242,6 +242,51 @@ static void CheckStyleError(FontLibrary library, FontHandle font) {
     }
 }
 
+static FontRenderOutput RenderAt(FontHandle font) {
+    std::vector<unsigned char> pixels(128 * 128);
+    FontRenderSurface surface{};
+    sceFontRenderSurfaceInit(&surface, pixels.data(), 128, 1, 128, 128);
+    FontGlyphMetrics metrics{};
+    FontRenderOutput output{};
+    Require(sceFontRenderCharGlyphImage(font, 'A', &surface, 4.0f, 4.0f, &metrics, &output) == SCE_FONT_OK);
+    return output;
+}
+
+static void RequireSamePlacement(const FontRenderOutput& output, const FontRenderOutput& expected) {
+    Require(std::memcmp(&output.UpdateRect, &expected.UpdateRect, sizeof(output.UpdateRect)) == 0);
+    Require(std::memcmp(&output.ImageMetrics, &expected.ImageMetrics, sizeof(output.ImageMetrics)) == 0);
+}
+
+static void CheckBindUsesTheNewScale(FontLibrary library, FontRenderer renderer, const std::vector<unsigned char>& bytes) {
+    FontHandle fresh = nullptr;
+    Require(sceFontOpenFontMemory(library, bytes.data(), static_cast<std::uint32_t>(bytes.size()), nullptr, &fresh) == SCE_FONT_OK);
+    Require(sceFontSetScalePixel(fresh, 64.0f, 64.0f) == SCE_FONT_OK);
+    Require(sceFontBindRenderer(fresh, renderer) == SCE_FONT_OK);
+    const FontRenderOutput expected = RenderAt(fresh);
+    Require(sceFontUnbindRenderer(fresh) == SCE_FONT_OK);
+    Require(sceFontCloseFont(fresh) == SCE_FONT_OK);
+
+    FontHandle font = nullptr;
+    Require(sceFontOpenFontMemory(library, bytes.data(), static_cast<std::uint32_t>(bytes.size()), nullptr, &font) == SCE_FONT_OK);
+    Require(sceFontSetScalePixel(font, 16.0f, 16.0f) == SCE_FONT_OK);
+    Require(sceFontBindRenderer(font, renderer) == SCE_FONT_OK);
+    const FontRenderOutput small = RenderAt(font);
+    Require(small.UpdateRect.h < expected.UpdateRect.h);
+    Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
+    Require(sceFontSetScalePixel(font, 64.0f, 64.0f) == SCE_FONT_OK);
+    Require(sceFontBindRenderer(font, renderer) == SCE_FONT_OK);
+    RequireSamePlacement(RenderAt(font), expected);
+
+    Require(sceFontSetScalePixel(font, 16.0f, 16.0f) == SCE_FONT_OK);
+    Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
+    RequireSamePlacement(RenderAt(font), small);
+    Require(sceFontSetScalePixel(font, 64.0f, 64.0f) == SCE_FONT_OK);
+    Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
+    RequireSamePlacement(RenderAt(font), expected);
+    Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+}
+
 int main() {
     CheckGuestSurfaces();
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
@@ -274,6 +319,7 @@ int main() {
         }
         CheckErrors(render, font);
     }
+    CheckBindUsesTheNewScale(library, renderer, bytes);
     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontCloseFont(font) == SCE_FONT_OK);

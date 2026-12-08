@@ -18,7 +18,7 @@ endif()
 install(FILES ${CMAKE_SOURCE_DIR}/3rdparty/quickjs/LICENSE DESTINATION licenses/quickjs)
 
 file(GLOB nkWebKitSources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)
-add_library(libSceNKWebKit SHARED EXCLUDE_FROM_ALL Export.cpp DateParsing.cpp CharactersToNumber.cpp ${nkWebKitSources})
+add_library(libSceNKWebKit SHARED EXCLUDE_FROM_ALL Export.cpp DateParsing.cpp CharactersToNumber.cpp ../libkernel/Time/TimedWait.cpp ${nkWebKitSources})
 target_include_directories(libSceNKWebKit PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libSceNKWebKit PUBLIC libSceJsc libSceIcu PRIVATE qjs libc libkernel libkernel_sys icu_common libSceLibreSsl libcairo libScePosixForWebKit libSceNKWebKitRequirements)
 include(${CMAKE_SOURCE_DIR}/cmake/LibPsl.cmake)
@@ -87,10 +87,29 @@ if(BUILD_TESTING)
                 set_tests_properties(nkwebkit_${testName}_us_zone nkwebkit_${testName}_eu_zone PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
             endif()
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+                EXISTS "/usr/share/zoneinfo/America/New_York" AND EXISTS "/usr/share/zoneinfo/Europe/Rome")
+                add_test(NAME nkwebkit_${testName}_posix_new_york COMMAND nkwebkit_${testName}_tests America/New_York)
+                set_tests_properties(nkwebkit_${testName}_posix_new_york PROPERTIES SKIP_RETURN_CODE 77)
+                add_test(NAME nkwebkit_${testName}_posix_rome COMMAND nkwebkit_${testName}_tests Europe/Rome)
+                set_tests_properties(nkwebkit_${testName}_posix_rome PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
         endif()
     endforeach()
 
     target_compile_definitions(nkwebkit_graphemeclusters_tests PRIVATE ANYPS5_GRAPHEME_BREAK_TEST="${ICU_SOURCE_DIR}/test/testdata/GraphemeBreakTest.txt")
+
+    add_test_executable(nkwebkit_jsc_clear_array_memset_full_range_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation/JscClearArrayMemsetFullRange.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PureJsc.cpp)
+    target_include_directories(nkwebkit_jsc_clear_array_memset_full_range_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(nkwebkit_jsc_clear_array_memset_full_range_tests PRIVATE libc)
+    configure_windows_unwind(nkwebkit_jsc_clear_array_memset_full_range_tests)
+    add_test(NAME nkwebkit_jsc_clear_array_memset_full_range COMMAND nkwebkit_jsc_clear_array_memset_full_range_tests)
+    set_tests_properties(nkwebkit_jsc_clear_array_memset_full_range PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(nkwebkit_jsc_clear_array_memset_full_range PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 
     add_test_executable(nkwebkit_wtftext_allocation_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation/WtfTextAllocation.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/StringBuilder.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfString.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/WtfNumberFormat.cpp

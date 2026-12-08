@@ -209,6 +209,11 @@ static void TestFx(Family family, std::uint32_t event, unsigned order, bool comm
         const auto expectedFlags = ending && grain >= 2 ? 0u : !replace && event == SCE_NGS2_VOICE_EVENT_PLAY && grain == 1 ? 1u :
             paused && grain >= 2 && grain <= 4 ? (sampler && grain >= 3 ? 7u : 5u) : 3u;
         Require(Flags(target) == expectedFlags);
+        if (family == Family::Legacy || family == Family::Mixer) {
+            Ngs2SubmixerVoiceState state{};
+            Require(sceNgs2VoiceGetState(target, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+            Require(state.voice_state.state_flags == expectedFlags);
+        }
         if (remove && grain >= 2) Require(original.count == 2 && replacement.count == 0);
         else if (family != Family::Mixer && family != Family::Master) {
             const bool replaced = replace && !fx2 && grain >= 2;

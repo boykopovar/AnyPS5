@@ -2023,6 +2023,17 @@ bool GuestTextLength(const char* text, std::size_t& length) {
     }
 }
 
+bool GuestBufferReadable(const void* address, std::size_t size) {
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto current = reinterpret_cast<std::uintptr_t>(address) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - current % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, static_cast<const char*>(address) + offset, step)) return false;
+        offset += step;
+    }
+    return true;
+}
+
 struct ScopedString {
     String string{};
     explicit ScopedString(std::string_view text) { Construct(string, text); }
@@ -2920,7 +2931,11 @@ Object* _ZN3sce4Json5Value12s_nullobjectE = nullptr;
 std::size_t _ZN3sce4Json6String4nposE = static_cast<std::size_t>(-1);
 
 void APS5_VABI _ZN3sce4Json6StringC1Ev(String* self) { Construct(*self, std::string_view{}); }
-void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) { Construct(*self, text ? text : ""); }
+void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) {
+    std::size_t length = 0;
+    if (text && !GuestTextLength(text, length)) text = nullptr;
+    Construct(*self, text ? std::string_view{text, length} : std::string_view{""});
+}
 void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) { Construct(*self, *other); }
 void APS5_VABI _ZN3sce4Json6StringD1Ev(String* self) { Destroy(*self); }
 String* APS5_VABI _ZN3sce4Json6StringaSERKS1_(String* self, const String* other) {
@@ -2932,7 +2947,10 @@ bool APS5_VABI _ZNK3sce4Json6String5emptyEv(const String* self) { return View(*s
 std::size_t APS5_VABI _ZNK3sce4Json6String6lengthEv(const String* self) { return View(*self).size(); }
 std::size_t APS5_VABI _ZNK3sce4Json6String4sizeEv(const String* self) { return View(*self).size(); }
 std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) { return self->text ? self->text->capacity : 0; }
-bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) { return text != nullptr && CompareText(Characters(*self), text) == 0; }
+bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
+    std::size_t length = 0;
+    return text != nullptr && GuestTextLength(text, length) && CompareText(Characters(*self), text) == 0;
+}
 bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* other) { return other != nullptr && CompareText(Characters(*self), Characters(*other)) == 0; }
 void APS5_VABI _ZN3sce4Json6String5clearEv(String* self) { ClearText(*self); }
 void APS5_VABI _ZN3sce4Json6String6resizeEm(String* self, std::size_t count) {
@@ -2953,11 +2971,15 @@ String* APS5_VABI _ZN3sce4Json6String6appendERKS1_(String* self, const String* o
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKc(String* self, const char* text) {
     if (!text) throw std::invalid_argument("sce::Json::String::append: null text");
-    AppendText(*self, text);
+    std::size_t length = 0;
+    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::append: unreadable text");
+    AppendText(*self, std::string_view{text, length});
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKcm(String* self, const char* text, std::size_t length) {
     if (!text && length) throw std::invalid_argument("sce::Json::String::append: null text");
+    if (length && !GuestBufferReadable(text, length))
+        throw std::invalid_argument("sce::Json::String::append: unreadable text");
     AppendText(*self, {text ? text : "", length});
     return self;
 }
@@ -2977,16 +2999,32 @@ String* APS5_VABI _ZNK3sce4Json6String6substrEmm(String* result, const String* s
 char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) {
     return !self->text ? 0 : index < self->text->length ? self->text->characters[index] : emptyCharacters[0];
 }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) { return FindText(*self, needle, position, needle ? std::strlen(needle) : 0); }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) { return FindText(*self, needle, position, count); }
+std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) {
+    std::size_t count = 0;
+    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    return FindText(*self, needle, position, count);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
+    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    return FindText(*self, needle, position, count);
+}
 std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const String* needle, std::size_t position) { return FindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) { return ReverseFindText(*self, needle, position, needle ? std::strlen(needle) : 0); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) { return ReverseFindText(*self, needle, position, count); }
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) {
+    std::size_t count = 0;
+    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    return ReverseFindText(*self, needle, position, count);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
+    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    return ReverseFindText(*self, needle, position, count);
+}
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindERKS1_m(const String* self, const String* needle, std::size_t position) { return ReverseFindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEcm(const String* self, char character, std::size_t position) { return FindText(*self, &character, position, 1); }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEcm(const String* self, char character, std::size_t position) { return ReverseFindText(*self, &character, position, 1); }
 int APS5_VABI _ZNK3sce4Json6String7compareEPKc(const String* self, const char* text) {
     if (!text) throw std::invalid_argument("sce::Json::String::compare: null text");
+    std::size_t length = 0;
+    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
     return CompareText(Characters(*self), text);
 }
 int APS5_VABI _ZNK3sce4Json6String7compareERKS1_(const String* self, const String* other) {
@@ -3003,8 +3041,9 @@ void APS5_VABI _ZN3sce4Json5ArrayC1Ev(Array* self) {
 void APS5_VABI _ZN3sce4Json5ArrayC1ERKS1_(Array* self, const Array* other) {
     const auto source = LoadGuest<Array>(other, __func__);
     RequireGuestWritable<Array>(self, __func__);
-    if (GuestRangesOverlap(self, sizeof(Array), other, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
+    const bool aliased = GuestRangesOverlap(self, sizeof(Array), other, sizeof(Array));
     StoreGuest(self, Array{}, __func__);
+    if (aliased) return;
     if (!source.items) return;
     Array local{};
     Construct(local, self, __func__);
@@ -3057,7 +3096,6 @@ struct ScopedArrayIteratorState {
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array6insertERKNS1_8iteratorERKNS0_5ValueE(ArrayIterator* result, Array* self, const ArrayIterator* position, const Value* value) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
     if (!array.items) {
         ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
         if (out.state) out.state->position = nullptr;
@@ -3071,11 +3109,6 @@ ArrayIterator* APS5_VABI _ZN3sce4Json5Array6insertERKNS1_8iteratorERKNS0_5ValueE
     if (!hasPosState || !posState.position || !array.items->head) NotImplemented_nid_no_patch(__func__);
     Value item{};
     if (!GuestCopyIn_nid_no_patch(&item, value, sizeof(item))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), position, sizeof(ArrayIterator)) ||
-        GuestRangesOverlap(result, sizeof(ArrayIterator), pos.state, sizeof(ArrayIteratorState)) ||
-        GuestRangesOverlap(result, sizeof(ArrayIterator), value, sizeof(Value))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = nullptr;
     ArrayLink* inserted;
@@ -3105,7 +3138,11 @@ void APS5_VABI _ZN3sce4Json5Array9push_backERKNS0_5ValueE(Array* self, const Val
 ArrayIterator* APS5_VABI _ZNK3sce4Json5Array5beginEv(ArrayIterator* result, const Array* self) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
+    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) {
+        const ScopedArrayIteratorState discarded{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        StoreGuest(result, ArrayIterator{}, __func__);
+        return result;
+    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = array.items && array.items->head ? array.items->head->next : nullptr;
     if (array.items && (!array.items->head || !array.items->head->next)) out.Reset();
@@ -3115,7 +3152,11 @@ ArrayIterator* APS5_VABI _ZNK3sce4Json5Array5beginEv(ArrayIterator* result, cons
 ArrayIterator* APS5_VABI _ZNK3sce4Json5Array3endEv(ArrayIterator* result, const Array* self) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
+    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) {
+        const ScopedArrayIteratorState discarded{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        StoreGuest(result, ArrayIterator{}, __func__);
+        return result;
+    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = array.items ? array.items->head : nullptr;
     if (array.items && !array.items->head) out.Reset();
@@ -3155,7 +3196,6 @@ void APS5_VABI _ZN3sce4Json5Array8pop_backEv(Array* self) {
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array5eraseERKNS1_8iteratorE(ArrayIterator* result, Array* self, const ArrayIterator* position) {
     const auto array = LoadGuest<Array>(self, __func__);
     RequireGuestWritable<ArrayIterator>(result, __func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) NotImplemented_nid_no_patch(__func__);
     if (!array.items) {
         ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
         if (out.state) out.state->position = nullptr;
@@ -3167,10 +3207,6 @@ ArrayIterator* APS5_VABI _ZN3sce4Json5Array5eraseERKNS1_8iteratorE(ArrayIterator
     ArrayIteratorState posState{};
     const bool hasPosState = hasPos && pos.state && GuestCopyIn_nid_no_patch(&posState, pos.state, sizeof(posState));
     if (!hasPosState || !posState.position || posState.position == array.items->head) NotImplemented_nid_no_patch(__func__);
-    if (GuestRangesOverlap(result, sizeof(ArrayIterator), position, sizeof(ArrayIterator)) ||
-        GuestRangesOverlap(result, sizeof(ArrayIterator), pos.state, sizeof(ArrayIteratorState))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
     ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
     if (out.state) out.state->position = nullptr;
     auto* link = posState.position;
@@ -3237,7 +3273,8 @@ void APS5_VABI _ZN3sce4Json5Array8iteratorC1ERKS2_(ArrayIterator* self, const Ar
     RequireGuestWritable<ArrayIterator>(self, __func__);
     if (GuestRangesOverlap(self, sizeof(ArrayIterator), other, sizeof(ArrayIterator)) ||
         (source.state && GuestRangesOverlap(self, sizeof(ArrayIterator), source.state, sizeof(ArrayIteratorState)))) {
-        NotImplemented_nid_no_patch(__func__);
+        StoreGuest(self, ArrayIterator{}, __func__);
+        return;
     }
     ScopedArrayIteratorState out{source.state ? static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState))) : nullptr};
     if (out.state) *out.state = sourceState;

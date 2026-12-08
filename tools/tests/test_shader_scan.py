@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -291,6 +292,33 @@ class ScanTests(unittest.TestCase):
             sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Lower.cpp", 1), ("Ir/Lower.cpp", 6), ("Ir/Lower.cpp", 7), ("Top.cpp", 1)])
         self.assertEqual(sites[0]["message"], "Unsupported image type")
+
+    def test_unsupported_throws_match_digit_separators(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text("void a() {}\n"
+                            "void b() { throw std::runtime_error(\"unsupported \" + std::to_string(1'024)); }\n",
+                            encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 2)])
+
+    def test_unsupported_throws_keep_digit_separators_apart_from_character_literals(self):
+        for call in ("make_error(1'024, ';', \"unsupported\")", "make_error(0xFF'FF, u8';', L';', \"unsupported\")",
+                     "make_error(u8'a', 'b', \"unsupported;\")"):
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"void b() {{ throw {call}; }}\n", encoding="utf-8")
+                sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+                self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Separator.cpp", 1)])
+
+    def test_throw_scan_of_unterminated_digit_runs_finishes_quickly(self):
+        for text in ("throw " + " ".join("0" * 40), "throw " + " ".join(["12'34"] * 40), "throw " + " ".join(["0x1F"] * 40)):
+            with self.subTest(text=text[:16]):
+                start = time.perf_counter()
+                self.assertIsNone(shader_scan.THROW.search(text))
+                self.assertLess(time.perf_counter() - start, 1)
 
     def test_a_missing_opcode_table_stops_the_scan_naming_it(self):
         with tempfile.TemporaryDirectory() as directory:

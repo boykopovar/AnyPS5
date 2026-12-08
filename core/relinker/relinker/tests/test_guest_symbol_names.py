@@ -306,6 +306,25 @@ def main():
                 assert len(imports) == 1 and imports < provider_symbols and expected not in imports, (exported, imports)
             else:
                 assert imports == {expected}, (exported, imports)
+
+        for flags, name in (((), "output.elf"), (("--windows",), "output.exe"), (("--macos",), "output")):
+            for offset in (0, 16):
+                case = work / f"null-symbol-name-{name}-{offset}"
+                (case / "sce_module").mkdir(parents=True)
+                (case / "input.elf").write_bytes(importing_executable([]))
+                image = guest_module([("AAAAAAAAAAA#A#A", True), ("EEEEEEEEEEE", True)])
+                tags = dynamic_tags(image)
+                assert image[file_offset(image, tags[5]) + offset] == 0
+                struct.pack_into("<I", image, file_offset(image, tags[6]), offset)
+                module = case / "sce_module" / "libc.prx"
+                module.write_bytes(image)
+                result = subprocess.run([str(relinker), *flags, str(case / "input.elf"), str(case / name)],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=30)
+                if offset == 0:
+                    assert result.returncode == 0, (flags, result.stdout, result.stderr)
+                    continue
+                assert result.returncode == 2 and f"{module}: Invalid null symbol\n" in result.stderr, (flags, result.stdout, result.stderr)
+                assert not (case / name).exists()
     print("Guest symbol name tests passed")
 
 

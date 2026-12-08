@@ -1,4 +1,5 @@
 #include "prx/libSceNetCtl/include/NetCtl.hpp"
+#include "prx/libSceNetCtl/include/InventoryExports.hpp"
 #include <cerrno>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -51,6 +52,7 @@ extern "C" {
 std::size_t NetCtlDefaultRoutes_nid_no_patch(const char*, std::size_t, NetCtlDefaultRoute*, std::size_t);
 #endif
 void NetCtlSetStunServers_nid_no_patch(const sockaddr_in*, std::size_t, int);
+unsigned int NetCtlInitCalls_nid_no_patch();
 
 }
 
@@ -107,6 +109,9 @@ void APS5_VABI UnregisterSelf(int event, void* arg) {
 }
 
 void CheckCallbacks() {
+    const unsigned int initCalls = NetCtlInitCalls_nid_no_patch();
+    Require(sceInetStatInit() == 0);
+    Require(NetCtlInitCalls_nid_no_patch() == initCalls + 1);
     int state = -1;
     Require(sceNetCtlGetState(&state) == 0);
     const int event = state == kStateIpObtained ? kEventIpObtained : kEventDisconnected;

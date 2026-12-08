@@ -131,6 +131,18 @@ int NativeBoolean(int option) {
     }
 }
 
+bool KeptAsBit(int option, int type) {
+#ifdef _WIN32
+    if (type == 1) return option == GuestBroadcast;
+    if (type == 2) return option == GuestKeepAlive || option == GuestOobInline;
+    return false;
+#else
+    static_cast<void>(option);
+    static_cast<void>(type);
+    return false;
+#endif
+}
+
 void EnsureBuffers(SocketOptionState& state, int family, int type) {
     if (state.sendBuffer != 0) return;
     if (family == GuestUnix) {
@@ -273,6 +285,10 @@ int SetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
             return 0;
         }
         const int enabled = number != 0 ? 1 : 0;
+        if (KeptAsBit(option, type)) {
+            state.keptFlags = enabled != 0 ? state.keptFlags | option : state.keptFlags & ~option;
+            return 0;
+        }
         if (::setsockopt(handle, SOL_SOCKET, NativeBoolean(option), reinterpret_cast<NativeOptionValue>(&enabled), sizeof(enabled))) return HostError();
         return 0;
     }
@@ -338,7 +354,9 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         return Copy(value, length, &time, sizeof(time));
     }
     int number = 0;
-    if (const int nativeOption = NativeBoolean(option); nativeOption != -1) {
+    if (KeptAsBit(option, type)) {
+        number = state.keptFlags & option;
+    } else if (const int nativeOption = NativeBoolean(option); nativeOption != -1) {
         int enabled = 0;
         socklen_t size = sizeof(enabled);
         if (::getsockopt(handle, SOL_SOCKET, nativeOption, reinterpret_cast<NativeOptionOutput>(&enabled), &size)) return HostError();

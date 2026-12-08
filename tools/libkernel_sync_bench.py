@@ -1,0 +1,63 @@
+import argparse
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run(executable, affinity, scale, select):
+    command = [str(executable), "--bench", f"--scale={scale}"]
+    if affinity:
+        command.append(f"--affinity={affinity}")
+    if select:
+        command.append(f"--filter={select}")
+    completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    if completed.returncode or "guest_kernel_sync_contention: ok" not in completed.stdout:
+        raise RuntimeError(f"{command}: {completed.returncode}\n{completed.stdout}\n{completed.stderr}")
+    rows = {}
+    for line in completed.stdout.splitlines():
+        words = line.split()
+        if len(words) < 2 or "=" not in words[1]:
+            continue
+        rows[words[0]] = {key: float(value) for key, value in (word.split("=", 1) for word in words[1:])}
+    return rows
+
+
+def spread(values):
+    middle = statistics.median(values)
+    return (max(values) - min(values)) / middle * 100 if middle else 0.0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Interleave two builds of guest_kernel_sync_contention_tests and compare medians")
+    parser.add_argument("--base", required=True, type=Path)
+    parser.add_argument("--change", required=True, type=Path)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--affinity", default="")
+    parser.add_argument("--scale", type=int, default=1)
+    parser.add_argument("--filter", default="")
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("use at least one run")
+    samples = {"base": [], "change": []}
+    for pair in range(args.runs):
+        arms = ("base", "change") if pair % 2 == 0 else ("change", "base")
+        for arm in arms:
+            samples[arm].append(run(getattr(args, arm).resolve(), args.affinity, args.scale, args.filter))
+            print(f"run {pair + 1}/{args.runs} {arm} done", file=sys.stderr, flush=True)
+    names = list(samples["base"][0])
+    cpu = next(key for key in samples["base"][0][names[0]] if key.startswith("cpu_"))
+    print(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}")
+    for name in names:
+        for metric in ("wall_ns", cpu, "late_us_p50"):
+            if metric not in samples["base"][0][name]:
+                continue
+            before = [run[name][metric] for run in samples["base"]]
+            after = [run[name][metric] for run in samples["change"]]
+            ratios = [b and a / b for a, b in zip(after, before)]
+            print(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
+                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {statistics.median(ratios):11.3f}")
+
+
+if __name__ == "__main__":
+    main()

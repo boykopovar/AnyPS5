@@ -1,6 +1,11 @@
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <array>
+#include <cerrno>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -307,11 +312,59 @@ public:
     }
     double* Data() const { return static_cast<double*>(page); }
     const Words& Value() const { return *static_cast<const Words*>(page); }
+    std::size_t Size() const { return size; }
 
 private:
     void* page = nullptr;
     std::size_t size = 0;
 };
+
+class WritablePage {
+public:
+    explicit WritablePage(const Words& words) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        page = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(page != nullptr, "allocate a writable page");
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0, "query the page size");
+        size = static_cast<std::size_t>(pageSize);
+        page = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED, "allocate a writable page");
+#endif
+        *static_cast<Words*>(page) = words;
+    }
+    WritablePage(const WritablePage&) = delete;
+    WritablePage& operator=(const WritablePage&) = delete;
+    ~WritablePage() {
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, size);
+#endif
+    }
+    double* Data() const { return static_cast<double*>(page); }
+    const Words& Value() const { return *static_cast<const Words*>(page); }
+    std::size_t Size() const { return size; }
+
+private:
+    void* page = nullptr;
+    std::size_t size = 0;
+};
+
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+std::size_t g_hostWriteTotal = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    ++g_hostWriteTotal;
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
 
 template<typename TCall>
 void RequireUnsafeRejected(TCall call, const char* message) {
@@ -357,11 +410,47 @@ void CheckGuestPointers() {
     Require(_Xp_getw_nid_postfix(unmapped, 0) == 0.0, "no words reads nothing");
 
     const ReadOnlyPage page(Words{std::numeric_limits<double>::infinity(), Sentinel, 0.0, 0.0});
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(page.Data());
+    g_hostWriteBytes = sizeof(Words);
+    g_hostWriteHits = 0;
+    g_hostWriteTotal = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
     Require(_Xp_getw_nid_postfix(page.Data(), 4) == std::numeric_limits<double>::infinity(), "_Xp_getw reads read-only words");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hostWriteTotal == 0, "_Xp_getw opens no HostWrite guard for read-only words");
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
     RequireUnsafeRejected([&] { _Xp_addh_nid_postfix(page.Data(), 4, -std::numeric_limits<double>::infinity()); },
         "_Xp_addh rejects read-only words before raising invalid");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hostWriteHits == 1 && errno == 71, "_Xp_addh guards read-only write check with HostWrite and preserves errno");
     RequireUnsafeRejected([&] { _Xp_ldexpx_nid_postfix(page.Data(), 4, 1); }, "_Xp_ldexpx rejects read-only words");
     Require(page.Value()[1] == Sentinel, "rejected calls leave read-only words alone");
+
+    WritablePage writable(Words{1.0, 0.0, 0.0, 0.0});
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(writable.Data());
+    g_hostWriteBytes = sizeof(Words);
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+    errno = EINVAL;
+    _Xp_addh_nid_postfix(writable.Data(), 4, 2.0);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(errno == EINVAL && g_hostWriteHits == 2 && Same(writable.Value(), Words{3.0, 0.0, 0.0, 0.0}),
+        "_Xp_addh guards writable words with HostWrite and preserves errno");
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(writable.Data(), writable.Size());
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(writable.Data()), writable.Size())) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writable.Data()), writable.Size(), ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writable.Data()), writable.Size(), ignore, nullptr);
+            _Xp_addh_nid_postfix(writable.Data(), 4, 4.0);
+            Require(Same(writable.Value(), Words{7.0, 0.0, 0.0, 0.0}), "_Xp_addh writes through a write-watched page");
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writable.Data(), writable.Size());
+    }
+#endif
 }
 
 void CheckAliasedWords() {

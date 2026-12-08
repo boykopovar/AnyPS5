@@ -362,6 +362,18 @@ class SymbolizeSamplesTests(unittest.TestCase):
                     self.assertIn("--top must be positive", errors.getvalue())
                     self.assertEqual(output.getvalue(), "")
 
+    def test_failed_stack_export_does_not_print_a_json_report(self):
+        capture = self.root / "samples.txt"
+        capture.write_text("libSceAgcDriver.prx+0x1011 7\n", encoding="utf-8")
+        output = self.root / "missing" / "named.txt"
+        result = subprocess.run([sys.executable, symbolize_samples.__file__, str(capture),
+                                 "--libs", str(self.libs), "--json", "--out", str(output)],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(output.name, result.stderr)
+        self.assertFalse(output.exists())
+
     def test_distinct_output_preserves_sample_captures(self):
         record = f"# module libSceAgcDriver.prx {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
         later, earlier, output = (self.root / name for name in ("later.txt", "earlier.txt", "named.txt"))
@@ -947,6 +959,21 @@ class SymbolizeSamplesTests(unittest.TestCase):
         lines, errors = self.run_main(later, "--since", earlier, "--libs", self.libs)
         self.assertIn("libSceAgcDriver.prx+0x1011", "\n".join(lines))
         self.assertIn("timestamp", errors)
+
+    def test_matching_window_ignores_unmapped_placeholder_frames(self):
+        record = "# module AnyPS5.exe 0x1000 0x2\n"
+        captures = {
+            "collapsed": (record + "AnyPS5.exe+0x10;?+0x7ff612340000 4\n", record + "AnyPS5.exe+0x10;?+0x7ff612340000 9\n"),
+            "address": (record + "# 4 samples\nAnyPS5.exe 0x10 0 4\n? 0x7ff612340000 4 4\n", record + "# 9 samples\nAnyPS5.exe 0x10 0 9\n? 0x7ff612340000 9 9\n"),
+        }
+        for kind, (early_text, late_text) in captures.items():
+            with self.subTest(kind=kind):
+                earlier = self.root / "early.txt"
+                later = self.root / "late.txt"
+                earlier.write_text(early_text, encoding="utf-8")
+                later.write_text(late_text, encoding="utf-8")
+                lines, _ = self.run_main(later, "--since", earlier, "--libs", self.libs, "--require-matching-window")
+                self.assertEqual(lines[0], "5 samples")
 
     def test_malformed_lines_are_rejected_with_their_line_number(self):
         bad = self.root / "bad.collapsed.txt"

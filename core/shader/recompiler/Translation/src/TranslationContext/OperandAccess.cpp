@@ -424,10 +424,10 @@ IrValue* TranslationContext::propagatedNanResultF32(std::initializer_list<IrValu
     return &ir.BitCastF32(ir.Select(isNan(bits), *nan, bits));
 }
 
-IrValue& TranslationContext::invalidProductF32(IrValue* lhs, IrValue* rhs) {
+IrValue& TranslationContext::invalidProductF32(IrValue* lhs, IrValue* rhs, bool flushInputs) {
     IrValue& lhsMagnitude = ir.BitwiseAnd(ir.BitCastU32(*lhs), ir.Constant(0x7fffffffu));
     IrValue& rhsMagnitude = ir.BitwiseAnd(ir.BitCastU32(*rhs), ir.Constant(0x7fffffffu));
-    const auto zero = [&](IrValue& magnitude) -> IrValue& { return (f32DenormalFlush & 4u) != 0u ? ir.ULessThan(magnitude, ir.Constant(0x00800000u)) : ir.IEqual(magnitude, ir.Constant(0u)); };
+    const auto zero = [&](IrValue& magnitude) -> IrValue& { return flushInputs || (f32DenormalFlush & 4u) != 0u ? ir.ULessThan(magnitude, ir.Constant(0x00800000u)) : ir.IEqual(magnitude, ir.Constant(0u)); };
     const auto infZero = [&](IrValue& inf, IrValue& factor) -> IrValue& { return ir.LogicalAnd(ir.IEqual(inf, ir.Constant(0x7f800000u)), zero(factor)); };
     return ir.LogicalOr(infZero(lhsMagnitude, rhsMagnitude), infZero(rhsMagnitude, lhsMagnitude));
 }
@@ -460,6 +460,21 @@ IrValue& TranslationContext::WaveAny(IrValue& flag) {
 
 IrU32 TranslationContext::quietNan16(IrU32 bits) {
     return ieeeMode ? IrU32(ir.BitwiseOr(bits.Value(), ir.Constant(0x0200u))) : bits;
+}
+
+IrU32 TranslationContext::nanResultF16(IrU32 result, std::initializer_list<IrU32> sources) {
+    const auto isNan = [&](const IrU32& bits) { return IrU1(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u))); };
+    if (nanFast) {
+        noteNan(isNan(result).Value(), result.Value(), NanCheckLowHalf);
+        return result;
+    }
+    ++program.Metadata().nanSpeculationRepairedOps;
+    IrU32 nan(ir.Constant(0xfe00u));
+    for (auto index = sources.size(); index-- > 0u;) {
+        const IrU32& source = sources.begin()[index];
+        nan = IrU32(ir.Select(isNan(source).Value(), quietNan16(source).Value(), nan.Value()));
+    }
+    return IrU32(ir.Select(isNan(result).Value(), nan.Value(), result.Value()));
 }
 
 std::array<IrU32, 2> TranslationContext::quietNan64(const std::array<IrU32, 2>& bits) {

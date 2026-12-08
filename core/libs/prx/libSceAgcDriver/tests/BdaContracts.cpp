@@ -1,4 +1,5 @@
 #include "BdaShader.hpp"
+#include "BindlessImageAbi.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
@@ -140,8 +141,33 @@ void RunFaultReportScanTests() {
     }), "fault scan: the fault buffer handed to a function was not followed");
 }
 
+void HeapHeaderStore(ScanWords& m, std::uint32_t binding, bool headerHigh) {
+    const auto header = IdBody + 1u;
+    m.Op(spv::OpDecorate, {header, spv::DecorationDescriptorSet, ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet});
+    m.Op(spv::OpDecorate, {header, spv::DecorationBinding, binding});
+    m.Op(spv::OpVariable, {IdPointerFunction, header, spv::StorageClassStorageBuffer});
+    m.Op(spv::OpAccessChain, {IdPointerFunction, IdBody + 2u, header, IdOne});
+    m.Op(spv::OpLoad, {IdUint, IdBody + 3u, IdBody + 2u});
+    m.Op(spv::OpAccessChain, {IdPointerFunction, IdBody + 4u, header, IdOne});
+    m.Op(spv::OpLoad, {IdUint, IdBody + 5u, IdBody + 4u});
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 6u, IdBody + 3u});
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 7u, IdBody + 5u});
+    m.Op(spv::OpShiftLeftLogical, {IdUlong, IdBody + 8u, headerHigh ? IdBody + 7u : IdAddress, IdOne});
+    m.Op(spv::OpBitwiseOr, {IdUlong, IdBody + 9u, IdBody + 6u, IdBody + 8u});
+    m.Op(spv::OpIAdd, {IdUlong, IdBody + 10u, IdBody + 9u, IdBody + 6u});
+    m.Op(spv::OpConvertUToPtr, {IdUintPointer, IdBody + 11u, IdBody + 10u});
+    m.Op(spv::OpStore, {IdBody + 11u, IdOne});
+}
+
 void RunAddressStoreScanTests() {
     using AgcDriver::Graphics::Require;
+    Require(!ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, true); }), "store scan: a store into the heap's miss ring, through the address in its header, was taken for a guest store");
+    Require(ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding + 1u, true); }), "store scan: a store through an address read from another binding was taken for a heap header store");
+    Require(ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, false); }), "store scan: a store whose high address word is not from the heap header was taken for a heap header store");
+    Require(ScanStores([](ScanWords& m) {
+        HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, true);
+        m.Op(spv::OpStore, {IdPointer, IdOne});
+    }), "store scan: a guest store next to a heap header store was missed");
     Require(!ScanStores([](ScanWords& m) { m.Op(spv::OpLoad, {IdUint, IdBody, IdPointer}); }), "store scan: a load through a physical pointer was taken for a store");
     Require(!ScanStores([](ScanWords& m) { m.Op(spv::OpAtomicLoad, {IdUint, IdBody, IdPointer, IdDeviceScope, IdNoSemantics}); }), "store scan: an atomic load was taken for a store");
     Require(ScanStores([](ScanWords& m) { m.Op(spv::OpStore, {IdPointer, IdOne}); }), "store scan: a store was missed");
@@ -350,13 +376,15 @@ void RunBdaContractTests() {
         const auto [byteLoops, rolled] = LoopsKeptRolled(shader, "write_bda_bytes");
         AgcDriver::Graphics::Require(byteLoops == 1u && rolled == 1u, "the byte loop of write_bda_bytes may be unrolled, which copies its write lookup once per byte");
     }
-    for (const bool coherent : {false, true}) {
-        const auto shader = MakeBdaDwordReadTestShader(0x1000, 4, coherent, false);
-        const std::string span = coherent ? "read_bda_span_coherent" : "read_bda_span";
-        const std::string loader = coherent ? "load_bda_span_coherent" : "load_bda_span";
-        const auto nesting = CallNesting(shader, span.c_str(), loader.c_str());
-        AgcDriver::Graphics::Require(nesting.has_value(), "a four-dword BDA read has no call from " + span + " to " + loader);
-        AgcDriver::Graphics::Require(*nesting == 0u, span + " calls " + loader + " inside a selection or loop; NVIDIA's Blackwell driver then gives the lanes that take the dword path the results of other lanes");
+    for (const bool stops : {false, true}) {
+        for (const bool coherent : {false, true}) {
+            const auto shader = MakeBdaDwordReadTestShader(0x1000, 4, coherent, stops);
+            const std::string span = std::string("read_bda_span") + (stops ? "_stop" : "") + (coherent ? "_coherent" : "");
+            const std::string loader = coherent ? "load_bda_span_coherent" : "load_bda_span";
+            const auto nesting = CallNesting(shader, span.c_str(), loader.c_str());
+            AgcDriver::Graphics::Require(nesting.has_value(), "a four-dword BDA read has no call from " + span + " to " + loader);
+            AgcDriver::Graphics::Require(*nesting == 0u, span + " calls " + loader + " inside a selection or loop; NVIDIA's Blackwell driver then gives the lanes that take the dword path the results of other lanes");
+        }
     }
     const std::array<std::uint32_t, 4> dwordValues{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
     for (const std::uint32_t dwords : {2u, 3u, 4u}) {

@@ -1,6 +1,8 @@
 #pragma once
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/include/StringPiece.hpp"
+#include "prx/libSceIcu/include/StringPieceInline.hpp"
+#include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"
 #include "TerminateBuffer.hpp"
 #include "Mutex.hpp"
@@ -23,6 +25,7 @@
 #include "prx/libSceIcu/include/Availability.hpp"
 #include "prx/libSceIcu/include/CollatorAvailability.hpp"
 #include "prx/libSceIcu/include/DataSwap.hpp"
+#include "prx/libSceIcu/include/ResourceTracer.hpp"
 #include "prx/libSceIcu/include/InvariantChars.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "Space.hpp"
@@ -30,6 +33,7 @@
 #include "Unescape.hpp"
 #include "Properties.hpp"
 #include "CodePointTrie.hpp"
+#include "UTrie2.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"
@@ -53,6 +57,7 @@
 #include "Character.hpp"
 #include "Configuration.hpp"
 #include "DataInfo.hpp"
+#include "DataSwapper.hpp"
 
 #include "ConverterHelpers.hpp"
 #include "Utf16Search.hpp"

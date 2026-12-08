@@ -190,6 +190,24 @@ class MeasurementStabilityTests(unittest.TestCase):
         self.assertEqual(result["median_fps"], 60.0)
         self.assertAlmostEqual(result["spread_pct"], 200 / 60)
 
+    def test_accepts_decimal_spread_at_the_limit(self):
+        cases = (((39.4, 40.0, 40.6), 40.0), ((39.4, 40.6), 40.0),
+                 ((10.49025, 10.6, 10.7, 10.80975), 10.65))
+        for values, median in cases:
+            with self.subTest(values=values):
+                samples = [{"fps": value, "identity": IDENTITY} for value in values]
+                result = performance_bisect.summarize(samples, 3.0)
+                self.assertAlmostEqual(result["median_fps"], median)
+                self.assertAlmostEqual(result["spread_pct"], 3.0)
+                with self.assertRaisesRegex(ValueError, "exceeds"):
+                    performance_bisect.summarize(samples, math.nextafter(3.0, 0.0))
+
+    def test_rejects_decimal_spread_just_above_the_limit(self):
+        samples = [{"fps": value, "identity": IDENTITY}
+                   for value in (39.4, 40.0, math.nextafter(40.6, math.inf))]
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            performance_bisect.summarize(samples, 3.0)
+
     def test_rejects_noisy_samples_and_identity_drift(self):
         for samples, limit in (([], 5), ([{"fps": value, "identity": IDENTITY} for value in (50, 60, 70)], 5),
                                ([{"fps": 60, "identity": IDENTITY}, {"fps": 60, "identity": dict(IDENTITY, gpu="Other")}], 5)):

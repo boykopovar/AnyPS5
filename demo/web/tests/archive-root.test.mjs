@@ -28,7 +28,7 @@ for (const moduleDirectories of [["sce_modules"], ["prx"], ["sce_module", "prx"]
       const summary = await archive.inspect(() => {});
       assert.equal(summary.root, "title/");
       assert.equal(summary.modules, moduleDirectories.length);
-      assert.equal(summary.warnings.some(warning => warning.includes("module folder")), false);
+      assert.equal(summary.warnings.some(warning => warning.key === "warnModulesMissing"), false);
       const input = await archive.conversionInput("linux", false, () => {});
       assert.deepEqual(input.modules.map(module => module.name).sort(), moduleDirectories.map((name, index) => `${name}/module${index}.prx`).sort());
       const written = [];
@@ -55,7 +55,7 @@ for (const directory of ["Media/Modules", "Media/Plugins"]) {
       try {
         const summary = await archive.inspect(() => {});
         assert.equal(summary.modules, 1);
-        assert(!summary.warnings.some(warning => warning.includes("module folder")));
+        assert(!summary.warnings.some(warning => warning.key === "warnModulesMissing"));
         const input = await archive.conversionInput("linux", false, () => {});
         assert.deepEqual(input.modules, [{ name: `${directory}/provider.${suffix}`, bytes: header }]);
       } finally { await archive.close(); }
@@ -74,7 +74,8 @@ for (const directory of ["Media/Modules", "Media/Plugins"]) {
     const summary = await archive.inspect(() => {});
     assert.equal(summary.root, "title/");
     assert.equal(summary.modules, 0);
-    assert(summary.warnings.some(warning => warning.includes(`${directory}/encrypted.prx`) && warning.includes("SELF container")));
+    assert.deepEqual(summary.warnings.find(warning => warning.key === "warnSelfModuleSkipped"),
+      { key: "warnSelfModuleSkipped", values: { names: `${directory}/encrypted.prx` } });
   } finally { await archive.close(); }
 }
 for (const entries of [
