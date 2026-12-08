@@ -3,6 +3,7 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -19,9 +20,15 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -1111,6 +1118,18 @@ void ObservationsTest() {
     collector.NoteShader(1);
     collector.NoteShader(2);
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x2000");
+    for (int index = 0; index < 8; ++index) {
+        collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "Invalid Guest" + std::to_string(index) + "+0x1000");
+    }
+    collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "KnownGuest+0x112c");
+    for (int index = 0; index < 10; ++index) {
+        collector.NoteMissingFunction(
+            "libTest", "fnCallerCap", "",
+            "Guest" + std::to_string(index) + "+0x1000");
+    }
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.NoteMissingFunction("", "legacyCaller", "");
     collector.NoteUnsupportedInstruction("VOP3", "V_CVT_PK_U8_F32", 256, "core/shader/recompiler/Translator/src/Vop3.cpp:812");
@@ -1119,6 +1138,22 @@ void ObservationsTest() {
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto callerReport = Read(collector.ReportPath());
+    Require(Contains(callerReport, "KnownGuest+0x112c"),
+        "eight invalid callers consumed the caller limit before the valid caller was recorded");
+    Require(Contains(callerReport, "eboot.bin+0x1000") && Contains(callerReport, "eboot.bin+0x2000"),
+        "distinct caller offsets were not retained");
+    const auto firstCaller = callerReport.find("eboot.bin+0x1000");
+    Require(callerReport.find("eboot.bin+0x1000", firstCaller + 1) == std::string::npos,
+        "a duplicate caller was serialized more than once");
+
+    for (int index = 0; index < 8; ++index) {
+        const auto caller = "Guest" + std::to_string(index) + "+0x1000";
+        Require(Contains(callerReport, caller), "one of the first eight callers was omitted: " + caller);
+    }
+    Require(!Contains(callerReport, "Guest8+0x1000") &&
+            !Contains(callerReport, "Guest9+0x1000"),
+        "the caller list exceeded its eight-entry limit");
     const auto text = Read(collector.ReportPath());
     for (const char* part : {"\"stage\": \"presents\"", "\"loaded\":", "\"started\":", "\"firstDraw\":", "\"firstPresent\":", "\"framesPresented\": 5", "\"compiled\": 3", "\"failed\": 1", "\"cacheHits\": 1",
                              "\"library\": \"libSceNpTrophy\",\n        \"name\": \"sceNpTrophyCreateContext\",\n        \"calls\": 2", "\"library\": null,\n        \"name\": \"legacyCaller\"",
@@ -1286,19 +1321,52 @@ void RecipeRedactionTest() {
 void RecipeEnvironmentTest() {
     Require(RunReport::RecipeVariableAllowed("ANYPS5_GPU"), "an ANYPS5 variable is kept");
     Require(!RunReport::RecipeVariableAllowed("PATH"), "a variable outside ANYPS5_ is not recorded");
-    Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "the prefix is case sensitive");
+#ifdef _WIN32
+    Require(RunReport::RecipeVariableAllowed("anyps5_gpu"), "Windows ANYPS5 names are case insensitive");
+#else
+    Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "Linux ANYPS5 names are case sensitive");
+#endif
     for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
     const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}};
     const auto kept = RunReport::RecipeEnvironment(all);
     Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}}), "the recipe keeps sorted ANYPS5 variables only");
+    const RunReport::EnvironmentVariables mixed{{"anyps5_gpu", "GPU"}, {"AnYpS5_ApI_ToKeN", "hidden"}};
+#ifdef _WIN32
+    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}}),
+            "Windows recipe keeps mixed-case settings with their original names and rejects secrets");
+#else
+    Require(RunReport::RecipeEnvironment(mixed).empty(), "Linux recipe requires exact-case prefixes");
+#endif
     for (const auto& [name, value] : RunReport::ProcessEnvironment()) {
         Require(RunReport::RecipeVariableAllowed(name), "the captured environment holds a name the recipe may not record: " + name);
     }
+#ifdef _WIN32
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
+    const auto process = RunReport::ProcessEnvironment();
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", nullptr);
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_CaSe_TeSt", "2"}) != process.end(),
+            "the Windows process recipe missed a mixed-case ANYPS5 variable");
+    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "AnYpS5_ReCiPe_Api_ToKeN"; }),
+            "the Windows process recipe included a mixed-case secret");
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
+            "the Windows process recipe lost a UTF-8 value");
+#endif
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", "/home/a/pad/input.json"}, {"ANYPS5_GPU", "x"}}) == std::vector<std::string>({"input.json"}),
             "only the input config is recorded, by file name");
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", ""}}).empty(), "an empty config path names no file");
+#ifdef _WIN32
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}) == std::vector<std::string>({"input.json"}),
+            "a mixed-case Windows input config is recorded by file name");
+#else
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}).empty(),
+            "Linux input config names are case sensitive");
+#endif
 }
 
 void RecipeSerializeTest() {
