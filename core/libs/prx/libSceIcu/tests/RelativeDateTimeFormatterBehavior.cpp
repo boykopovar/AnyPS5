@@ -431,6 +431,12 @@ void TestEnglishAndFrenchFormatting() {
     len = ureldatefmt_format_nid_postfix(en, -1.0, DayUnit, nullptr, 0, &status);
     Require(len == 9 && status == BufferOverflow, "preflight returns length 9 with buffer overflow status");
 
+    char16_t smallBuf[2]{0x5a5a, 0x5a5a};
+    status = 0;
+    len = ureldatefmt_format_nid_postfix(en, -1.0, DayUnit, smallBuf, 2, &status);
+    Require(len == 9 && status == BufferOverflow && smallBuf[0] == 0 && smallBuf[1] == 0,
+            "small-buffer overflow does not copy uninitialized stack bytes");
+
     status = 0;
     Require(ureldatefmt_format_nid_postfix(en, 2.0, 99, buf, 64, &status) == 0 && status == IllegalArgument,
             "invalid unit returns IllegalArgument");

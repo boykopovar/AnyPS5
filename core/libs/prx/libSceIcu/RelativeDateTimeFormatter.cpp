@@ -133,7 +133,7 @@ std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std
         outgoing = incoming;
         return fn(nullptr, 0, &outgoing);
     }
-    char16_t stackBuffer[StackBufferCapacity];
+    char16_t stackBuffer[StackBufferCapacity]{};
     const std::int32_t probeCapacity = std::min(capacity, StackBufferCapacity);
     std::int32_t probeStatus = incoming;
     const std::int32_t len = fn(stackBuffer, probeCapacity, &probeStatus);
