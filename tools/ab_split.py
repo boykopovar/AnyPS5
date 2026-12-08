@@ -245,7 +245,7 @@ def split_report(lines, programs, classes):
                 mean_a, mean_b = finite_sum(a) / len(a), finite_sum(b) / len(b)
                 row = {"metric": name, "a": mean_a, "b": mean_b, "change": mean_b - mean_a,
                        "change_pct": (mean_b / mean_a - 1) * 100 if mean_a else None, "noise": noise(values, phases, arm, cycle)}
-                if len(arms) > 1:
+                if arm != "B" or len(arms) > 1 or (cycle is not None and cycle > 2):
                     row["metric"], row["arm"] = f"{name} [{arm}]", arm
                 rows.append(row)
     return {"config": config,
