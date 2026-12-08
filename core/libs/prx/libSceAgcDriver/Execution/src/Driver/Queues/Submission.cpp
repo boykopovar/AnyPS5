@@ -234,12 +234,19 @@ void Driver::copyCommands(Submission& submission, const std::uint32_t* guest, st
     submission.scanAll = false;
     submission.indirectSegments.clear();
     std::size_t budget = std::size_t{1} << 26u;
-    if (words <= budget) submission.commands.reserve(std::min<std::size_t>(words, std::size_t{1} << 14u));
-    copySegment(submission, guest, words, budget, 0);
+    require(words <= budget, "command buffer jumps exceed the copy limit (a jump loop?)");
+    budget -= words;
+    if (words != 0) {
+        const auto bytes = words * sizeof(std::uint32_t);
+        GuestMemory::CheckRange(guest, bytes, alignof(std::uint32_t));
+        GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(guest), bytes);
+    }
+    submission.commands.reserve(std::min<std::size_t>(words, std::size_t{1} << 14u));
+    copySegment(submission, guest, words, budget, 0, nullptr, false);
     std::ranges::sort(submission.indirectSegments, {}, &Submission::IndirectSegment::start);
 }
 
-bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t* origin) {
+bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t* origin, bool chargeBudget) {
     require(depth < MaximumSegmentDepth, "command buffer jumps nest too deeply (a jump loop?)");
     const std::uint32_t* markGuest = guest;
     std::size_t markWords = words;
@@ -248,11 +255,12 @@ bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std
     for (;;) {
         const std::uint32_t* chained = nullptr;
         std::size_t chainedWords = 0;
-        if (copyLink(submission, guest, words, budget, depth, chained, chainedWords, origin)) return true;
+        if (copyLink(submission, guest, words, budget, depth, chained, chainedWords, origin, chargeBudget)) return true;
         if (chained == nullptr) return false;
         guest = chained;
         words = chainedWords;
         origin = nullptr;
+        chargeBudget = true;
         require(guest != markGuest || words != markWords, "a chained indirect buffer leads back to a buffer of its own chain (a jump loop)");
         if (++sinceMark == markSpan) {
             markGuest = guest;
@@ -263,9 +271,11 @@ bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std
     }
 }
 
-bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords, const std::uint32_t* origin) {
-    require(words <= budget, "command buffer jumps exceed the copy limit (a jump loop?)");
-    budget -= words;
+bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords, const std::uint32_t* origin, bool chargeBudget) {
+    if (chargeBudget) {
+        require(words <= budget, "command buffer jumps exceed the copy limit (a jump loop?)");
+        budget -= words;
+    }
     std::vector<std::pair<std::size_t, std::size_t>> guarded;
     const auto noteScanned = [&](std::size_t index, std::uint32_t header, std::uint32_t opcode) {
         if (!ScannedPacket(header, opcode)) return;
@@ -980,7 +990,6 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (descriptor.dw_num != 0) {
         require(descriptor.dw_num <= std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t), "command size overflow");
-        GuestMemory::CheckRange(descriptor.addr, static_cast<std::size_t>(descriptor.dw_num) * sizeof(std::uint32_t), alignof(std::uint32_t));
         copyCommands(submission, descriptor.addr, descriptor.dw_num);
     }
     const auto copied = profile ? std::chrono::steady_clock::now() : start;
