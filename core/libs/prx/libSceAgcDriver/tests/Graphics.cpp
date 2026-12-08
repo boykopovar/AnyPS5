@@ -15861,10 +15861,12 @@ void pipelineIdentityReplayWaitTests() {
     _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
     _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
     _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "");
 #else
     setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
     setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
     setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    unsetenv("APS5_NO_PIPELINE_JOURNAL");
 #endif
     Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
     mock = MockVulkan{};
