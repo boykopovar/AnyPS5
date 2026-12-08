@@ -192,6 +192,7 @@ if(BUILD_TESTING)
         add_test_executable(guest_resolver_system_errors_tests
             ${LIBS_INCLUDE_DIR}/tests/ResolverSystemErrors.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Resolver.cpp
+            ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/../libc/src/HostErrno.cpp)
         target_include_directories(guest_resolver_system_errors_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_compile_options(guest_resolver_system_errors_tests PRIVATE -ffunction-sections -fdata-sections)
