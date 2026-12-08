@@ -999,6 +999,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
 
 thread_local bool buildingRequest = false;
 thread_local const void* requestClaim = nullptr;
+std::atomic<void (*)()> handoverRunningHookForTest{nullptr};
 std::atomic<std::uint64_t> pipelinesConstructed{0};
 std::atomic<std::uint64_t> pipelinesConstructedForRequests{0};
 
@@ -1979,6 +1980,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     const auto hash = hashKey(key);
     std::shared_ptr<PipelineStore::Build> claim;
     std::shared_future<std::shared_ptr<Pipeline>> joined;
+    bool prebuilt = false;
     // The store's entry of the key, or nullptr with `found` telling a miss (the key is new) from a
     // collision (another configuration owns the hash, so this one stays private).
     const auto lookup = [&](bool& collision) -> std::shared_ptr<Pipeline> {
@@ -2057,11 +2059,12 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         } else if (std::ranges::equal(found->second->key, key)) {
             if (buildingRequest && found->second.get() == requestClaim) {
                 claim = found->second;
-                ++store.handover.prebuilt;
+                prebuilt = true;
             } else if (found->second->queued) {
                 claim = found->second;
                 claim->queued = false;
-                ++(buildingRequest ? store.handover.prebuilt : store.handover.takenOver);
+                if (buildingRequest) prebuilt = true;
+                else ++store.handover.takenOver;
             } else {
                 joined = found->second->result;
                 ++store.handover.joined;
@@ -2069,6 +2072,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         }
     }
     if (joined.valid()) {
+        build.lock.unlock();
         auto pipeline = joined.get();
         if (storeHash != nullptr) *storeHash = hash;
         return pipeline;
@@ -2087,6 +2091,11 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     const bool replaying = PipelineJournalReplaying();
     {
         std::lock_guard lock(store.mutex);
+        if (buildingRequest && store.retired.contains(context.device)) {
+            settleBuild(store, hash, claim, nullptr, std::make_exception_ptr(std::runtime_error("AGC graphics: the device of a handed-over pipeline build was retired during the build")));
+            return nullptr;
+        }
+        if (prebuilt) ++store.handover.prebuilt;
         if (!buildingRequest) ++store.handover.createdAtUse;
         if (GuestMemory::GpuMutex().HeldByThisThread()) ++store.handover.createdLocked;
         if (pipeline->NarrowLibraryKeys() != narrowLibraryKeys) {
@@ -2407,6 +2416,7 @@ void buildRequested(RequestedPipeline& job) {
             store.requestsSettled.notify_all();
         }
     } running{store, job, claim, claim->device};
+    if (const auto hook = handoverRunningHookForTest.load(std::memory_order_acquire)) hook();
     struct Scope {
         explicit Scope(const void* claim) {
             buildingRequest = true;
@@ -2507,6 +2517,10 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
     if (submit([job] { buildRequested(*job); })) return true;
     dropRequest(store, hash, claim);
     return false;
+}
+
+void SetHandoverRunningHookForTest(void (*hook)()) {
+    handoverRunningHookForTest.store(hook, std::memory_order_release);
 }
 
 void NoteHandoverRefusal(HandoverRefusal reason) {
