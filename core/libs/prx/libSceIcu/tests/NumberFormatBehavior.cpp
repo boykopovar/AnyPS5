@@ -262,6 +262,12 @@ void TestEnglishAndPatternBehavior() {
     len = unum_getSymbol_nid_postfix(dec, 0, buf, 64, &status);
     Require(status <= 0 && EqualsU16(buf, len, u"."), "unum_getSymbol returns decimal separator");
 
+    char16_t smallNanBuf[2]{0x5a5a, 0x5a5a};
+    status = 0;
+    len = unum_getSymbol_nid_postfix(dec, 15, smallNanBuf, 2, &status);
+    Require(len == 3 && status == 15 && smallNanBuf[0] == 0 && smallNanBuf[1] == 0,
+            "unum_getSymbol small-buffer overflow does not expose uninitialized stack bytes");
+
     status = 0;
     auto* iter = ufieldpositer_open_nid_postfix(&status);
     Require(iter != nullptr && status <= 0, "ufieldpositer_open succeeds");
