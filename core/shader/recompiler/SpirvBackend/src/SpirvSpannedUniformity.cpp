@@ -11,6 +11,8 @@ namespace ShaderRecompiler {
 namespace {
 
 using Instruction = std::vector<std::uint32_t>;
+using SpirvInstructions::IdOnlyExtInstImports;
+using SpirvInstructions::InstructionWordCount;
 using SpirvInstructions::Opcode;
 using SpirvInstructions::Result;
 using SpirvInstructions::VisitIdOperands;
@@ -27,6 +29,7 @@ struct Function {
 };
 
 struct Module {
+    IdOnlyExtInstImports extInstImports;
     std::unordered_map<std::uint32_t, std::uint32_t> builtins;
     std::unordered_map<std::uint32_t, std::uint32_t> storageClasses;
     std::unordered_map<std::uint32_t, std::uint32_t> pointerClasses;
@@ -42,11 +45,13 @@ Module Parse(std::span<const std::uint32_t> words) {
     Function* function = nullptr;
     Block* block = nullptr;
     for (std::size_t cursor = 5u; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
-        if (count == 0u || cursor + count > words.size()) throw std::runtime_error("SPIR-V instruction runs past the module");
+        const auto count = InstructionWordCount(words, cursor);
         Instruction instruction(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
         cursor += count;
         switch (Opcode(instruction)) {
+        case spv::OpExtInstImport:
+            module.extInstImports.Add(instruction);
+            break;
         case spv::OpDecorate:
             if (instruction.size() >= 4u && instruction[2] == spv::DecorationBuiltIn) module.builtins[instruction[1]] = instruction[3];
             if (instruction.size() >= 3u && instruction[2] == spv::DecorationNonWritable) module.nonWritable.insert(instruction[1]);
@@ -589,7 +594,12 @@ private:
                         varying = true;
                         root = "a read of an image the shader writes";
                     }
-                    if (!varying) VisitIdOperands(instruction, 1u, [&](std::size_t operand) { inherit(instruction[operand]); });
+                    if (!varying) {
+                        const auto use = [&](std::size_t operand) { inherit(instruction[operand]); };
+                        if (!VisitIdOperands(instruction, 1u, module.extInstImports, use)) {
+                            for (std::size_t operand = 1u; operand < instruction.size(); ++operand) use(operand);
+                        }
+                    }
                     break;
                 }
                 if (!varying) continue;
@@ -625,7 +635,11 @@ bool SpannedSnapshotLoadsEnabled(const char* optOut) {
 
 std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits) {
     bool barrier = false;
-    for (std::size_t cursor = 5u; !barrier && cursor < words.size(); cursor += std::max(words[cursor] >> 16u, 1u)) barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
+    for (std::size_t cursor = 5u; !barrier && cursor < words.size();) {
+        const auto count = InstructionWordCount(words, cursor);
+        barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
+        cursor += count;
+    }
     if (!barrier) return std::nullopt;
     const auto module = Parse(words);
     return Analysis(module, snapshotVariables, unreachableExits).Run();
