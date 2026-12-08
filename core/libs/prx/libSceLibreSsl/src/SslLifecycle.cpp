@@ -632,22 +632,24 @@ void APS5_VABI SSL_free_nid_postfix(LibreSslSsl* ssl) {
 
 LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl* ssl, LibreSslCtx* ctx) {
     if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
-    if (ssl->ctx == ctx) return ctx;
-    if (!ctx) ctx = static_cast<LibreSslCtx*>(ssl->initialCtx);
+    LibreSslSsl& connection = ValidatedGuest(ssl, __func__);
+    if (connection.ctx == ctx) return ctx;
+    if (!ctx) ctx = static_cast<LibreSslCtx*>(connection.initialCtx);
     if (!ctx) throw std::invalid_argument(std::string(__func__) + ": connection without an initial context");
-    const auto* source = static_cast<const Certificate*>(InternalOf(*ctx, __func__).cert);
+    LibreSslCtx& target = ValidatedGuest(ctx, __func__);
+    const auto* source = static_cast<const Certificate*>(CopyGuestRecord(&InternalOf(target, __func__), __func__).cert);
     if (!source) throw std::invalid_argument(std::string(__func__) + ": context without a certificate");
-    auto* previous = static_cast<Certificate*>(ssl->cert);
+    auto* previous = static_cast<Certificate*>(connection.cert);
     auto* certificate = DuplicateCertificate(*source);
-    ssl->cert = certificate;
+    connection.cert = certificate;
     if (previous) {
         if (certificate)
             for (std::size_t i = 0; i < std::size(certificate->keys); ++i) certificate->keys[i].digest = previous->keys[i].digest;
         FreeCertificate(previous);
     }
-    std::atomic_ref<int>(ctx->references).fetch_add(1);
-    SSL_CTX_free_nid_postfix(static_cast<LibreSslCtx*>(ssl->ctx));
-    ssl->ctx = ctx;
+    std::atomic_ref<int>(target.references).fetch_add(1);
+    SSL_CTX_free_nid_postfix(static_cast<LibreSslCtx*>(connection.ctx));
+    connection.ctx = ctx;
     return ctx;
 }
 
@@ -665,7 +667,7 @@ int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd) {
 
 void APS5_VABI SSL_set_bio_nid_postfix(LibreSslSsl* ssl, void* rbio, void* wbio) {
     if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
-    SetBio(*ssl, static_cast<LibreSsl::Bio*>(rbio), static_cast<LibreSsl::Bio*>(wbio));
+    SetBio(ValidatedGuest(ssl, __func__), static_cast<LibreSsl::Bio*>(rbio), static_cast<LibreSsl::Bio*>(wbio));
 }
 
 int APS5_VABI SSL_get_fd_nid_postfix(const LibreSslSsl* ssl) {

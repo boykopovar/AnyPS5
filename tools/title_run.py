@@ -814,8 +814,14 @@ def path_locations(path):
 
 
 def linked_path(path):
-    return path.is_symlink() or (os.name == "nt" and path.exists() and
-                                 path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    if path.is_symlink():
+        return True
+    if os.name != "nt" or not path.exists():
+        return False
+    try:
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except FileNotFoundError:
+        return False
 
 
 class PathChecks:
@@ -965,7 +971,11 @@ def validate_layout(args, found, ids, titles, source, platform, packages=None):
         protected_directories.add(identity)
         if package:
             package_directories.add(identity)
-        with os.scandir(tree) as entries:
+        try:
+            listing = os.scandir(tree)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with listing as entries:
             for entry in entries:
                 path = tree / entry.name
                 directory = entry.is_dir()
@@ -1087,6 +1097,8 @@ if os.name == "nt":
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     kernel32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE, *(ctypes.POINTER(ctypes.c_ulonglong),) * 4)
     kernel32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
@@ -1143,7 +1155,7 @@ class Session:
     def process_ids(self):
         ids = self.job_process_ids()
         for pid in ids - self.handles.keys():
-            self.handles[pid] = kernel32.OpenProcess(0x1000, False, pid)
+            self.handles[pid] = kernel32.OpenProcess(0x101000, False, pid)
             self.images[pid] = self.image_path(self.handles[pid]) if self.handles[pid] else ""
         return ids
 
@@ -1214,7 +1226,7 @@ class Session:
             last = None
             for pid, handle in self.handles.items():
                 code, times = wintypes.DWORD(), [ctypes.c_ulonglong() for _ in range(4)]
-                if (handle and self.images[pid].startswith(self.owned) and kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259
+                if (handle and self.images[pid].startswith(self.owned) and kernel32.WaitForSingleObject(handle, 0) == 0 and kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
                         and kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)) and (last is None or times[0].value >= last[0])):
                     last = (times[0].value, code.value)
             if last:
@@ -1473,7 +1485,7 @@ def source_root(build):
 
 def git(root, *args):
     try:
-        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as error:
         raise SystemExit(f"cannot run git {' '.join(args)} in {root}: {error}")
     if done.returncode:

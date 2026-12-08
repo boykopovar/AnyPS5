@@ -420,7 +420,9 @@ def plan(build, graph, picked):
     run = {i: t["name"] for i, t in enumerate(listed, 1) if t["name"] in names}
     if any(not t.get("command") for t in listed if t["name"] in names):
         return run, build.leaves(), len(listed)
-    keep = {build.output(a) for t in listed if t["name"] in names for a in paths(t.get("command") or [])}
+    kept_tests = [t for t in listed if t["name"] in names]
+    keep = {build.target(t) for t in kept_tests}
+    keep.update(build.output(a) for t in kept_tests for a in paths(t.get("command") or []))
     skip = {build.target(t) for t in listed if t["name"] not in names} - keep - {None}
     targets = [t for t in build.leaves() if t not in skip]
     return run, targets + build.outputs(sorted(keep - set(targets) - {None})), len(listed)
