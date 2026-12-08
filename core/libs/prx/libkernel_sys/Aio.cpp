@@ -357,7 +357,7 @@ int Queue(GuestAiocb* user, int opcode) {
     job->notify = notify;
     job->signo = request.sigevent.signo;
     job->value = request.sigevent.value;
-    job->submitter = scePthreadGetthreadid();
+    job->submitter = scePthreadGetthreadid_nid_no_patch();
     job->thread = notify == SigevThreadId ? static_cast<std::int32_t>(request.sigevent.extra[0]) : job->submitter;
     job->socket = type == TypeSocket;
     aio.all.push_back(job);

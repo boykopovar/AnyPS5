@@ -332,17 +332,17 @@ void* Map(void* address, std::size_t length, int protection,
 extern "C" {
 
 void* APS5_VABI mmap_nid_no_patch(void* address, std::size_t length, int protection,
-                                int flags, int descriptor, std::int64_t offset) noexcept {
+                                int flags, int descriptor, std::int64_t offset) {
     int error = 0;
     void* mapped = Map(address, length, protection, flags, descriptor, offset, error);
     if (error != 0) SetError(error);
     return mapped;
 }
-void* APS5_VABI mmap_nid_postfix(void* address, std::size_t length, int protection, int flags, int descriptor, std::int64_t offset) noexcept {
+void* APS5_VABI mmap_nid_postfix(void* address, std::size_t length, int protection, int flags, int descriptor, std::int64_t offset) {
     return mmap_nid_no_patch(address, length, protection, flags, descriptor, offset);
 }
 
-int APS5_VABI munmap_nid_no_patch(void* address, std::size_t length) noexcept {
+int APS5_VABI munmap_nid_no_patch(void* address, std::size_t length) {
     const auto failed = [](int error) {
         SetError(error);
         return -1;
@@ -363,12 +363,12 @@ int APS5_VABI munmap_nid_no_patch(void* address, std::size_t length) noexcept {
         return failed(GuestInvalid);
     }
 }
-int APS5_VABI munmap_nid_postfix(void* address, std::size_t length) noexcept {
+int APS5_VABI munmap_nid_postfix(void* address, std::size_t length) {
     return munmap_nid_no_patch(address, length);
 }
 
 
-int APS5_VABI mprotect_nid_no_patch(void* address, std::size_t length, int protection) noexcept {
+int APS5_VABI mprotect_nid_no_patch(void* address, std::size_t length, int protection) {
     const auto failed = [](int error) {
         SetError(error);
         return -1;
@@ -393,7 +393,7 @@ int APS5_VABI mprotect_nid_no_patch(void* address, std::size_t length, int prote
         return failed(GuestInvalid);
     }
 }
-int APS5_VABI mprotect_nid_postfix(void* address, std::size_t length, int protection) noexcept {
+int APS5_VABI mprotect_nid_postfix(void* address, std::size_t length, int protection) {
     return mprotect_nid_no_patch(address, length, protection);
 }
 

@@ -43,7 +43,7 @@ int APS5_VABI __freeze_nid_postfix() {
 }
 
 std::uint64_t APS5_VABI __sceKernelGetGPI_nid_postfix() {
-    return sceKernelGetGPI();
+    return sceKernelGetGPI_nid_no_patch();
 }
 
 int APS5_VABI __sys_debug_init_nid_postfix() {
@@ -179,7 +179,7 @@ int GuestRandomizedPath_nid_no_patch(const char* set, char* get, std::size_t* le
         return -1;
     }
 
-    const char* const path = sceKernelGetFsSandboxRandomWord();
+    const char* const path = sceKernelGetFsSandboxRandomWord_nid_no_patch();
     const std::size_t pathLength = std::strlen(path);
     if (!GuestCopyOut_nid_no_patch(length, &pathLength, sizeof(pathLength))) {
         *__error_nid_no_patch() = GuestEfault;
