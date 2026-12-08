@@ -51,6 +51,14 @@ namespace {
 
 using namespace AgcDriver::Graphics;
 
+void SetProcessEnvVar(const char* name, const char* value) {
+#ifdef _WIN32
+    if (_putenv_s(name, value) != 0) throw std::runtime_error(std::string("cannot set ") + name);
+#else
+    if ((*value == '\0' ? unsetenv(name) : setenv(name, value, 1)) != 0) throw std::runtime_error(std::string("cannot set ") + name);
+#endif
+}
+
 struct GuestBlock {
     std::vector<std::byte> storage;
     std::byte* registered;
@@ -294,10 +302,17 @@ void CheckDraw(AgcDriver::VulkanDevice& device, bool recorded, std::uint32_t lay
         recorder.emplace(context);
         recorder->Activate();
     }
+    const auto passBefore = DrawPassTotals();
+    const auto recordedBefore = passBefore[0].draws + passBefore[1].draws;
     DrawTarget(context, device, color);
+    const auto passAfter = DrawPassTotals();
+    const auto recordedAfter = passAfter[0].draws + passAfter[1].draws;
     if (recorded) {
         Require(recorder->Recording(), "extra-mip draw did not leave recorded GPU work");
+        Require(recordedAfter == recordedBefore + 1u, "extra-mip recorded mode did not take the recorded draw path");
         recorder->Sync();
+    } else {
+        Require(recordedAfter == recordedBefore, "extra-mip immediate mode fell back to the recorded draw path");
     }
     StorageTexture::FlushAllPending("idle");
     if (recorded) recorder->Sync();
@@ -714,6 +729,10 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
         Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror" || mode == "--layer-borrow", "unknown extra-mip fixture mode");
+        if (mode == "--recorded" || mode == "--immediate") {
+            SetProcessEnvVar("APS5_PROFILE_DRAW", "1");
+            SetProcessEnvVar("APS5_SYNC_DRAWS", mode == "--immediate" ? "1" : "");
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (mode == "--layer-borrow") { CheckLayerBorrow(*device); return 0; }
