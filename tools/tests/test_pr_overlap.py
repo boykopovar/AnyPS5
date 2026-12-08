@@ -382,7 +382,7 @@ class ConflictTests(unittest.TestCase):
         report = pr_overlap.report({2: found}, "https://example.invalid/blob/base")
         self.assertIn(r"| [PR 2](https://example.invalid/pull/2) | `  spaced.cpp  `<br>`pipe\|name.cpp`<br>`split\nname.cpp` |", report.splitlines()[-1])
 
-    @unittest.skipIf(os.name == "nt", "POSIX filenames containing invalid UTF-8")
+    @unittest.skipIf(os.name == "nt" or sys.platform == "darwin", "filenames containing invalid UTF-8")
     def test_base_conflict_report_distinguishes_invalid_utf8_paths(self):
         names = ("raw\udcfe.cpp", "raw\udcff.cpp", r"raw\xff.cpp")
         prs = self.real_pull_requests(
