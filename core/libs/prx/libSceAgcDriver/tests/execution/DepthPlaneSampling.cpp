@@ -870,6 +870,11 @@ void ParallelAtlasCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", "0");
+#else
+    setenv("APS5_TEMPLATE_AUDIT_MS", "0", 0);
+#endif
     try {
         const std::vector<std::string> arguments(argv + 1, argv + argc);
         const bool evicting = std::find(arguments.begin(), arguments.end(), "--evicting") != arguments.end();
