@@ -144,6 +144,13 @@ struct HostStall {
     std::uint64_t next = 1;
     std::map<std::uint64_t, std::uint64_t> open;
     std::uint64_t held = 0;
+    std::uint64_t holding = 0;
+};
+
+struct HoldingSleep {
+    std::uint64_t& count;
+    explicit HoldingSleep(std::uint64_t& value) : count(value) { ++count; }
+    ~HoldingSleep() { --count; }
 };
 
 HostStall& Stall() {
@@ -461,6 +468,7 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
     bool waited = false;
     while (!stall.open.empty() && stall.open.begin()->second <= deadline) {
         waited = true;
+        const HoldingSleep holding(stall.holding);
         if (!cancellable) {
             stall.ended.Wait(lock);
             continue;
@@ -704,6 +712,12 @@ std::uint64_t HeldGuestSleepsForTesting() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
     return stall.held;
+}
+
+std::uint64_t HoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.holding;
 }
 #endif
 
