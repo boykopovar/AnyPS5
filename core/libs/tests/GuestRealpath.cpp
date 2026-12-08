@@ -135,6 +135,9 @@ int main() {
     Require(realpath_nid_postfix((guest + "/file.txt").c_str(), guardedOutput) == nullptr &&
         *__error_nid_postfix() == 14 && guardedOutput[0] == 'x');
     *__error_nid_postfix() = 0;
+    Require(realpath_nid_postfix(".", guardedOutput) == nullptr &&
+        *__error_nid_postfix() == 14 && guardedOutput[0] == 'x');
+    *__error_nid_postfix() = 0;
     Require(realpath_nid_postfix((guest + "/missing").c_str(), guardedOutput) == nullptr &&
         *__error_nid_postfix() == 2 && guardedOutput[0] == 'x');
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);

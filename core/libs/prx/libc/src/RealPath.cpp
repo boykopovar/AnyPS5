@@ -147,12 +147,20 @@ bool ResolveGuest(const char* path, std::string& result, int& error) {
         left.erase(0, 1);
     } else {
         char current[PathMax];
-        if (getcwd_nid_postfix(current, sizeof(current)) == nullptr) {
+        const char* directory = nullptr;
+        try {
+            directory = getcwd_nid_postfix(current, sizeof(current));
+        } catch (const std::exception&) {
+            error = 14;
+            result = ".";
+            return false;
+        }
+        if (directory == nullptr) {
             result = ".";
             error = errno;
             return false;
         }
-        result = current;
+        result = directory;
     }
     if (left.size() >= PathMax || result.size() >= PathMax) {
         error = NameTooLong;
