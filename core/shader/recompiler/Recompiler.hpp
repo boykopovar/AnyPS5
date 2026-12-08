@@ -465,6 +465,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     std::optional<DescriptorTargetLimits> descriptorLimits;
+    bool twoLaneSpanReadInline = false;
 };
 
 struct BindingLayout {

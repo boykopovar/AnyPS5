@@ -123,6 +123,7 @@ struct SpirvEmitterState {
     bool narrowReadFirstLaneExchange = false;
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
+    bool bdaSpanReadInline = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
