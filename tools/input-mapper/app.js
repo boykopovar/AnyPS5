@@ -11,8 +11,11 @@ let settings = [];
 let controllerRemaps = [];
 const configurationText = () => serialize(entries, settings, controllerRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
+const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
 const mappingSnapshot = () => JSON.stringify([
-    entries, settingDefinitions.map(({name}) => settingValue(name)), controllerRemaps
+    entries,
+    settingDefinitions.map(({name}) => settingValue(name)),
+    sdlControllerButtons.map(controllerRemapValue)
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -295,7 +298,7 @@ function renderControllerRemaps() {
             option.value = destination;
             select.append(option);
         }
-        select.value = controllerRemaps.find(remap => remap.button === button)?.destination || '';
+        select.value = controllerRemapValue(button);
         select.addEventListener('change', () => {
             const destination = select.value;
             const remap = controllerRemaps.find(item => item.button === button);
