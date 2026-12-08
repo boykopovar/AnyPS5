@@ -332,6 +332,8 @@ def is_hex(value):
 MODULE_HEADER_PREFIX = re.compile(r"^[ \t]*#[ \t]+module(?=[ \t]|$)")
 MODULE_HEADER = re.compile(r"(.*\S)[ \t]+(\S+)[ \t]+(\S+)[ \t]*", re.ASCII)
 SAMPLE_ADDRESS = re.compile(r"(.*\S)[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)[ \t]*", re.ASCII)
+SAMPLE_OFFSET = re.compile(r"0x[0-9a-fA-F]+")
+COLLAPSED_FRAME_SUFFIX = re.compile(r".\+0x[0-9a-fA-F]+\Z")
 
 
 def read_headers(lines, path=None):
@@ -371,6 +373,7 @@ def load(path, thread=None):
     samples = Samples()
     samples.headers = read_headers(lines, path)
     current = None
+    address_header_seen = False
 
     def record_format(kind, number):
         if samples.capture_format is not None and samples.capture_format != kind:
@@ -383,6 +386,7 @@ def load(path, thread=None):
             if not is_ascii_digits(parts[1]):
                 raise ValueError(f"{path}:{number}: expected '# <n> samples'")
             samples.total["samples"] += int(parts[1])
+            address_header_seen = True
             continue
         if line.startswith("#") or not line.strip():
             continue
@@ -402,8 +406,12 @@ def load(path, thread=None):
             record = line[2:]
         address = SAMPLE_ADDRESS.fullmatch(record)
         fields = address.groups() if address is not None else ()
-        if len(fields) == 4 and ((fields[2].isdigit() and fields[3].isdigit()) or re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is not None):
-            if re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is None:
+        address_offset = len(fields) == 4 and SAMPLE_OFFSET.fullmatch(fields[1]) is not None
+        address_counts = len(fields) == 4 and fields[2].isdigit() and fields[3].isdigit()
+        address_context = (samples.capture_format == "address"
+                           or (samples.capture_format is None and address_header_seen))
+        if address_counts or (address_offset and (address_context or not COLLAPSED_FRAME_SUFFIX.search(fields[2]))):
+            if not address_offset:
                 raise ValueError(f"{path}:{number}: expected a hexadecimal offset after the module name")
             if not (is_ascii_digits(fields[2]) and is_ascii_digits(fields[3])):
                 raise ValueError(f"{path}:{number}: expected 'frame;...;frame count', 'module offset self inclusive' or 'thread <id> samples <n>'")

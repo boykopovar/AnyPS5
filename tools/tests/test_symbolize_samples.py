@@ -749,11 +749,23 @@ class SymbolizeSamplesTests(unittest.TestCase):
 
     def test_collapsed_stack_with_spaced_numeric_module_name_keeps_its_count(self):
         samples = self.root / "worker.collapsed.txt"
-        stack = "ntdll.dll+0x10;My 2 Game.exe+0x1011"
-        samples.write_text(f"# samples=5 depth=64 truncated=0\n{stack} 5\n", encoding="utf-8")
-        capture = symbolize_samples.load(samples)
-        self.assertEqual(capture.stacks, {stack: 5})
-        self.assertEqual(capture.self_counts, {})
+        stacks = (
+            "ntdll.dll+0x10;My 2 Game.exe+0x1011",
+            "ntdll.dll+0x10;module 0x1 last\u00a0part.exe+0x1011",
+            "module 0x1 last\u00a0part.exe+0x1011",
+        )
+        prefixes = (
+            ("", {}),
+            ("# samples=5 depth=64 truncated=0\n", {}),
+            ("# 10 samples\nouter;inner 5\n", {"outer;inner": 5}),
+        )
+        for prefix, preceding_stacks in prefixes:
+            for stack in stacks:
+                with self.subTest(prefix=prefix, stack=stack):
+                    samples.write_text(f"{prefix}{stack} 5\n", encoding="utf-8")
+                    capture = symbolize_samples.load(samples)
+                    self.assertEqual(capture.stacks, {**preceding_stacks, stack: 5})
+                    self.assertEqual(capture.self_counts, {})
 
     def test_collapsed_stack_rejects_empty_frames(self):
         samples = self.root / "worker.collapsed.txt"
@@ -1008,6 +1020,10 @@ class SymbolizeSamplesTests(unittest.TestCase):
             ("module-size-arabic-hex", "# 5 samples\nlibSceAgcDriver.prx 0x1011 5 5\n# module libSceAgcDriver.prx \u0663\u0660\u0660\u0660 0x6ad92ac4\n", 3),
             ("module-size-prefixed-arabic", "# 5 samples\nlibSceAgcDriver.prx 0x1011 5 5\n# module libSceAgcDriver.prx 0x\u0663000 0x6ad92ac4\n", 3),
             ("module-missing-timestamp", "# 5 samples\nlibSceAgcDriver.prx 0x1011 5 5\n# module libSceAgcDriver.prx 0x3000\n", 3),
+            ("address-self-incomplete-frame", "# 9 samples\nlibSceAgcDriver.prx 0x1011 many+0xNOTHEX 9\n", 2),
+            ("address-self-offset-only", "# 9 samples\nlibSceAgcDriver.prx 0x1011 +0x10 9\n", 2),
+            ("worker-self-frame-suffix", "# 9 samples\nlibSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
+            ("thread-self-frame-suffix", "thread 7 samples 9\n  libSceAgcDriver.prx 0x1011 many+0x10 9\n", 2),
         ]
         for label, text, line_number in cases:
             with self.subTest(case=label):
