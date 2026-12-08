@@ -576,7 +576,7 @@ int APS5_VABI setlogin_nid_postfix(const char* name) {
 }
 
 int APS5_VABI sceKernelFlock(int d, int operation) {
-    return flock_nid_postfix(d, operation) == 0 ? 0 : SceKernelError(*__error_nid_postfix());
+    return flock_nid_no_patch(d, operation) == 0 ? 0 : SceKernelError(*__error_nid_no_patch());
 }
 
 int APS5_VABI fstatfs_nid_postfix(int d, KernelStatfs* buf) {

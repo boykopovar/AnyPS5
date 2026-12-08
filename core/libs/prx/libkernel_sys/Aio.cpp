@@ -193,18 +193,18 @@ void Worker() {
 
 bool SocketReady(int descriptor, bool write) {
     GuestPollDescriptor entry{descriptor, write ? PollOut : PollIn, 0};
-    return poll_nid_postfix(&entry, 1, 0) > 0;
+    return poll_nid_no_patch(&entry, 1, 0) > 0;
 }
 
 bool Blocking(int descriptor) {
-    const int flags = fcntl_nid_postfix(descriptor, GetFlags);
+    const int flags = fcntl_nid_no_patch(descriptor, GetFlags);
     return flags >= 0 && (flags & Nonblocking) == 0;
 }
 
 bool NoSigpipeSet(int descriptor) {
     int value = 0;
     std::uint32_t length = sizeof(value);
-    return getsockopt_nid_postfix(descriptor, SocketLevel, NoSigpipe, &value, &length) == 0 && value != 0;
+    return getsockopt_nid_no_patch(descriptor, SocketLevel, NoSigpipe, &value, &length) == 0 && value != 0;
 }
 
 void RunSocketJob(Aio& aio, std::unique_lock<std::mutex>& lock, SocketQueue& queue) {
@@ -223,9 +223,9 @@ void RunSocketJob(Aio& aio, std::unique_lock<std::mutex>& lock, SocketQueue& que
     for (;;) {
         auto* buffer = static_cast<char*>(job->buffer) + job->done;
         const std::uint64_t left = job->bytes - job->done;
-        const std::int64_t moved = queue.write ? send_nid_postfix(job->descriptor, buffer, left, MessageDontWait | MessageNoSignal)
-                                               : recv_nid_postfix(job->descriptor, buffer, left, MessageDontWait);
-        error = moved < 0 ? *__error_nid_postfix() : 0;
+        const std::int64_t moved = queue.write ? send_nid_no_patch(job->descriptor, buffer, left, MessageDontWait | MessageNoSignal)
+                                               : recv_nid_no_patch(job->descriptor, buffer, left, MessageDontWait);
+        error = moved < 0 ? *__error_nid_no_patch() : 0;
         if (moved > 0) job->done += static_cast<std::uint64_t>(moved);
         if (queue.write && error == GuestEpipe && !NoSigpipeSet(job->descriptor)) SendSignal(Sigpipe, SiKernel, 0, job->submitter, false);
         wouldBlock = error == GuestEagain || (queue.write && error == 0 && job->done != job->bytes);
@@ -254,7 +254,7 @@ void SocketWorker(std::list<SocketQueue>::iterator queue) {
     while (!queue->jobs.empty()) {
         GuestPollDescriptor entry{queue->descriptor, queue->write ? PollOut : PollIn, 0};
         lock.unlock();
-        const int ready = poll_nid_postfix(&entry, 1, SocketPollMilliseconds);
+        const int ready = poll_nid_no_patch(&entry, 1, SocketPollMilliseconds);
         lock.lock();
         if (ready > 0 && !queue->jobs.empty()) RunSocketJob(aio, lock, *queue);
     }

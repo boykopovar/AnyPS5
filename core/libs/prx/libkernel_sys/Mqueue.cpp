@@ -219,7 +219,7 @@ int CheckName(const char* path, QueueName& name) {
 
 std::uint64_t MonotonicDeadline(const GuestTimespec* abstime) {
     KernelTimespec realtime{};
-    clock_gettime_nid_postfix(GuestClockRealtime, &realtime);
+    clock_gettime_nid_no_patch(GuestClockRealtime, &realtime);
     return MqueueWait::MonotonicDeadline(abstime->seconds, abstime->nanoseconds, realtime.tv_sec, realtime.tv_nsec,
                                          TimedWait::NowNanos());
 }

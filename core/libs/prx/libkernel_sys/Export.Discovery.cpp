@@ -238,7 +238,7 @@ int APS5_VABI pthread_get_specificarray_np_nid_postfix(PthreadKey key, int total
     if (bytes > UINTPTR_MAX - start) return GuestEfault;
     void* values[MaxKeys];
     for (int i = 0; i < total; ++i) {
-        values[i] = scePthreadGetspecific(key + i);
+        values[i] = scePthreadGetspecific_nid_no_patch(key + i);
     }
     const int savedErrno = errno;
     bool writable = false;
@@ -1757,7 +1757,7 @@ int APS5_VABI scePthreadGetconcurrency(void) {
 }
 
 int APS5_VABI scePthreadGetcpuclockid(Pthread thread, int* clockId) {
-    const int error = pthread_getcpuclockid_nid_postfix(thread, clockId);
+    const int error = pthread_getcpuclockid_nid_no_patch(thread, clockId);
     if (error != 0) return SceResult(error);
     constexpr int ClockThreadCpuTimeId = 14;
     return CopyOutBytes(clockId, &ClockThreadCpuTimeId, sizeof(ClockThreadCpuTimeId)) ? 0 : SceKernelError(14);}

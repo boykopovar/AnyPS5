@@ -175,14 +175,14 @@ int GuestRandomizedPath_nid_no_patch(const char* set, char* get, std::size_t* le
     constexpr int GuestEfault = 14;
     std::size_t capacity = 0;
     if (!GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) {
-        *__error_nid_postfix() = GuestEfault;
+        *__error_nid_no_patch() = GuestEfault;
         return -1;
     }
 
     const char* const path = sceKernelGetFsSandboxRandomWord();
     const std::size_t pathLength = std::strlen(path);
     if (!GuestCopyOut_nid_no_patch(length, &pathLength, sizeof(pathLength))) {
-        *__error_nid_postfix() = GuestEfault;
+        *__error_nid_no_patch() = GuestEfault;
         return -1;
     }
     if (capacity == 0 || pathLength == 0) return 0;
@@ -193,7 +193,7 @@ int GuestRandomizedPath_nid_no_patch(const char* set, char* get, std::size_t* le
     const GuestArena::HostWrite guard(get, output.size());
     if (!guard.Open() || !GuestWritable_nid_no_patch(get, output.size()) ||
         !GuestCopyOut_nid_no_patch(get, output.data(), output.size())) {
-        *__error_nid_postfix() = GuestEfault;
+        *__error_nid_no_patch() = GuestEfault;
         return -1;
     }
     return 0;
@@ -204,10 +204,10 @@ int APS5_VABI __sys_randomized_path_nid_postfix(const char* set, char* get, std:
 }
 
 int GuestRdup_nid_no_patch(int pid, int fd) {
-    if (pid != 0 && pid != getpid_nid_postfix()) {
+    if (pid != 0 && pid != getpid_nid_no_patch()) {
         NotImplemented_nid_no_patch("sys_rdup: a pid other than the caller's and 0");
     }
-    return dup_nid_postfix(fd);
+    return dup_nid_no_patch(fd);
 }
 
 int APS5_VABI __sys_rdup_nid_postfix(int pid, int fd) {
@@ -231,7 +231,7 @@ int APS5_VABI __sys_set_uevt_nid_postfix() {
 }
 
 int GuestSocketClose_nid_no_patch(int s) {
-    return close_nid_postfix(s);
+    return close_nid_no_patch(s);
 }
 
 int APS5_VABI __sys_socketclose_nid_postfix(int s) {
@@ -596,7 +596,7 @@ APS5_EXPORT("2wKjID0iGVM", libkernel_sysUnknown_2wKjID0iGVM_nid_no_patch);
 int APS5_VABI libkernel_sysUnknown_2xg4JXvaJ6k_nid_no_patch(KernelModule handle, const void* address) {
     ModuleInfo info{};
     info.st_size = sizeof(info);
-    if (sceKernelGetModuleInfo(handle, &info) != 0) return 0;
+    if (sceKernelGetModuleInfo_nid_no_patch(handle, &info) != 0) return 0;
     const auto value = reinterpret_cast<std::uintptr_t>(address);
     const ModuleSegmentInfo* code = nullptr;
     for (std::uint32_t index = 0; index < info.segment_count; ++index) {

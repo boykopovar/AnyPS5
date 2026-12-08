@@ -45,7 +45,7 @@ std::uint64_t UuidTime() {
 
 std::uint64_t UnixMilliseconds() {
     KernelTimespec now{};
-    if (clock_gettime_nid_postfix(GuestClockRealtime, &now) != 0) throw std::runtime_error("sceKernelCreateUuidV7: clock_gettime(CLOCK_REALTIME) failed");
+    if (clock_gettime_nid_no_patch(GuestClockRealtime, &now) != 0) throw std::runtime_error("sceKernelCreateUuidV7: clock_gettime(CLOCK_REALTIME) failed");
     return static_cast<std::uint64_t>(now.tv_sec) * 1000ULL + static_cast<std::uint64_t>(now.tv_nsec) / 1000000ULL;
 }
 
