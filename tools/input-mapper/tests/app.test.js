@@ -220,6 +220,29 @@ test('cancelling replacement keeps the previous import report hidden and preserv
     assert.equal(app.get('preview').value, '');
 });
 
+test('a failed file read clears an earlier import report and preserves the mapping', async t => {
+    const app = await setup(t, 'import-read-error-report');
+    const original = 'Cross = KEY:F7\n';
+    await app.importFile('original.ini', original.repeat(2));
+    const report = app.get('import-report');
+    assert.equal(report.hidden, false);
+    assert.equal(report.children[0].textContent, 'Import read successfully');
+
+    const file = app.get('file');
+    file.files = [{name: 'utf16.ini', size: 2, async arrayBuffer() { return Uint8Array.of(0xff, 0xfe).buffer; }}];
+    file.dispatchEvent(new Event('change'));
+    await setImmediate();
+
+    assert.equal(app.get('status').textContent, 'Import failed: The file must be valid UTF-8 text.');
+    assert.equal(app.get('preview').value, original);
+    assert.equal(report.hidden, true);
+
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'fr';
+    select.dispatchEvent(new Event('change'));
+    assert.equal(report.hidden, true);
+});
+
 test('the import report is named by its translated heading', async t => {
     const app = await setup(t, 'report-name');
     const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
