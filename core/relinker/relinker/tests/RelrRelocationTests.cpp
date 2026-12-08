@@ -78,11 +78,18 @@ int main() try {
     Require(fixture.Read().size() == 2 && fixture.Read().at(0x400) == 0xd00);
     fixture.SetWords({0x800, 0x202});
     Require(fixture.Read().size() == 2 && fixture.Read().at(0x202) == 0x0b08000000000000ull);
+    fixture.SetWords({0x800, 0x204});
+    Require(fixture.Read().size() == 2 && fixture.Read().at(0x204) == 0x00000b0800000000ull);
+    fixture.SetWords({0x800, 0x206});
+    Require(fixture.Read().size() == 2 && fixture.Read().at(0x206) == 0x000000000b080000ull);
     fixture.SetWords({0x2000});
     Require(fixture.Read().at(0x2000) == 0);
     fixture.SetWords({0x1ffc});
     Io::WriteU32(fixture.Bytes, 0x1ffc, 0x12345678);
     Require(fixture.Read().at(0x1ffc) == 0x12345678);
+    fixture.SetWords({});
+    Require(fixture.Read().empty());
+    fixture.Tags[0].Value = 0;
     fixture.SetWords({});
     Require(fixture.Read().empty());
     fixture.Tags.clear();
@@ -100,6 +107,7 @@ int main() try {
     for (std::size_t index = 0; index < 3; ++index) {
         Reject([&](auto& input) { auto tag = input.Tags[index]; ++tag.Value; input.Tags.push_back(tag); }, "Conflicting duplicate");
     }
+    Reject([](auto& input) { input.Tags[0].Value = 0; }, "DT_RELR address is zero");
     Reject([](auto& input) { input.SetWords({3}); }, "bitmap precedes address");
     Reject([](auto& input) { input.SetWords({0x200, 0x200}); }, "Overlapping RELR targets");
     Reject([](auto& input) { input.SetWords({0x200, 0x206}); }, "Overlapping RELR targets");
