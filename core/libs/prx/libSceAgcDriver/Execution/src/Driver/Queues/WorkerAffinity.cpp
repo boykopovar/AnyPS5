@@ -43,6 +43,8 @@ void NameDriverThread(const char* name) {
 #ifdef _WIN32
     const HRESULT nameResult = ThreadName::SetCurrent(name);
     if (FAILED(nameResult)) std::fprintf(stderr, "[thread-name] could not name %s (0x%08lx)\n", name, static_cast<unsigned long>(nameResult));
+#elif defined(__linux__)
+    if (const int error = ThreadName::SetCurrent(name); error != 0) std::fprintf(stderr, "[thread-name] could not name %s (errno %d)\n", name, error);
 #elif defined(__APPLE__)
     const int nameResult = pthread_setname_np(name);
     if (nameResult != 0) std::fprintf(stderr, "[thread-name] could not name %s (%s)\n", name, std::strerror(nameResult));
@@ -134,6 +136,14 @@ std::vector<CpuTopology::CpuSet> SystemCpuSets() {
     }
     return sets;
 }
+
+bool SelectCpuSets(HANDLE thread, const CpuTopology::CpuSet& set, const std::vector<std::uint32_t>& allowed) {
+    using SetCpuSets = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+    static const auto setSelected = ThreadName::Resolve<SetCpuSets>("SetThreadSelectedCpuSets");
+    if (setSelected == nullptr) return false;
+    const std::vector<ULONG> ids = allowed.empty() ? std::vector<ULONG>(1, set.id) : std::vector<ULONG>(allowed.begin(), allowed.end());
+    return setSelected(thread, ids.data(), static_cast<ULONG>(ids.size())) != 0;
+}
 #else
 std::vector<CpuTopology::CpuSet> SystemCpuSets() {
     const auto& layout = CpuTopology::Get();
@@ -184,8 +194,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     if (own.has_value()) {
 #ifdef _WIN32
         own->thread = GetCurrentThreadId();
-        const ULONG id = own->set.id;
-        const bool selected = setSelected(GetCurrentThread(), &id, 1) != 0;
+        const bool selected = SelectCpuSets(GetCurrentThread(), own->set, own->allowed);
 #else
         own->thread = CurrentThread();
         const bool selected = PinTo(0, own->allowed.empty() ? std::vector<std::uint32_t>{own->set.id} : own->allowed);
@@ -208,11 +217,25 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     }
     std::size_t moved = 0;
 #ifdef _WIN32
-    own = Reservation{reservation->chosen, GetCurrentThreadId()};
+    own = Reservation{reservation->chosen, GetCurrentThreadId(), slot == FinisherSlot ? CpuTopology::ReservedThreadCpus(sets, *reservation) : std::vector<std::uint32_t>{}};
     const std::vector<ULONG> others(reservation->others.begin(), reservation->others.end());
-    const ULONG id = reservation->chosen.id;
     const bool process = setDefault(GetCurrentProcess(), others.data(), static_cast<ULONG>(others.size())) != 0;
-    const bool thread = setSelected(GetCurrentThread(), &id, 1) != 0;
+    const bool thread = SelectCpuSets(GetCurrentThread(), own->set, own->allowed);
+    for (auto& other : reservations) {
+        if (!other.has_value() || &other == &own || other->allowed.empty()) continue;
+        const auto before = other->allowed.size();
+        std::erase_if(other->allowed, [&](std::uint32_t cpu) {
+            for (const auto& set : sets) {
+                if (set.id == cpu) return set.group == reservation->chosen.group && set.core == reservation->chosen.core;
+            }
+            return false;
+        });
+        if (other->allowed.size() == before) continue;
+        if (const HANDLE holder = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, other->thread); holder != nullptr) {
+            static_cast<void>(SelectCpuSets(holder, other->set, other->allowed));
+            CloseHandle(holder);
+        }
+    }
     if (const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); snapshot != INVALID_HANDLE_VALUE) {
         THREADENTRY32 entry{};
         entry.dwSize = sizeof(entry);

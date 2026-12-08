@@ -28,9 +28,9 @@ struct Filebuf;
 
 struct FilebufMethods {
     void* beforeSync[6]{};
-    int (APS5_VABI* sync)(Filebuf*){};
+    int (APS5_VABI* sync)(void*){};
     void* beforeOverflow[6]{};
-    int (APS5_VABI* overflow)(Filebuf*, int){};
+    int (APS5_VABI* overflow)(void*, int){};
 };
 
 struct CodecvtMethods {
@@ -91,7 +91,8 @@ static_assert(offsetof(Filebuf, file) == 0x78);
 static_assert(offsetof(Filebuf, currentMode) == 0x18c);
 static_assert(offsetof(Filebuf, noConversion) == 0x192);
 
-int APS5_VABI Overflow(Filebuf* buffer, int character) {
+int APS5_VABI Overflow(void* self, int character) {
+    auto* const buffer = static_cast<Filebuf*>(self);
     Require(character == EOF, "sync must request an EOF overflow");
     Require(buffer->conversion.back() == std::byte{}, "pending output must precede unshift");
     const auto bytes = static_cast<std::size_t>(buffer->putCurrent - buffer->putBegin);
@@ -100,7 +101,7 @@ int APS5_VABI Overflow(Filebuf* buffer, int character) {
     return 0;
 }
 
-int APS5_VABI OverflowFailure(Filebuf*, int) {
+int APS5_VABI OverflowFailure(void*, int) {
     return EOF;
 }
 
@@ -187,7 +188,7 @@ constexpr auto Setbuf = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEP
 const FilebufMethods Methods{.overflow = Overflow};
 const CodecvtMethods ConversionMethods{.out = ConvertOut, .unshift = Unshift, .encoding = Encoding, .length = Length};
 
-int APS5_VABI ActualOverflow(Filebuf* buffer, int character) {
+int APS5_VABI ActualOverflow(void* buffer, int character) {
     return WriteOverflow(buffer, character);
 }
 
@@ -254,16 +255,17 @@ void CheckPutbackAfterRefill(const char* path) {
     Require(fclose_nid_postfix(file) == 0, "close the refill putback fixture");
 }
 
-int APS5_VABI SyncSeek(Filebuf* buffer) {
+int APS5_VABI SyncSeek(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
     buffer->conversion.back() = std::byte{0x51};
     return 0;
 }
 
-int APS5_VABI FailSeekSync(Filebuf*) {
+int APS5_VABI FailSeekSync(void*) {
     return -1;
 }
 
-int APS5_VABI SyncSeekFromInput(Filebuf* buffer) {
+int APS5_VABI SyncSeekFromInput(void* buffer) {
     return Sync(buffer);
 }
 
@@ -720,7 +722,8 @@ void CheckSyncWithOverflow(const char* path) {
     RequireBytes(file, "ABxy");
 }
 
-int APS5_VABI FailedImbueSync(Filebuf* buffer) {
+int APS5_VABI FailedImbueSync(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
     buffer->conversion.back() = std::byte{0x64};
     return -1;
 }
@@ -791,14 +794,16 @@ void CheckImbue() {
         Setbuf(&owned, nullptr, 0);
     }
 
-    buffer.externalSize = std::numeric_limits<std::size_t>::max();
+    const auto failedCapacity = std::numeric_limits<std::size_t>::max();
+    buffer.externalSize = failedCapacity;
     bool failed = false;
     try {
         imbue(&buffer, &converted);
     } catch (const std::bad_alloc&) {
         failed = true;
     }
-    Require(failed && buffer.external == borrowed && !buffer.internal && !buffer.ownsExternal &&
+    Require(failed && buffer.external == borrowed && buffer.externalSize == failedCapacity &&
+            !buffer.internal && !buffer.ownsExternal &&
             buffer.noConversion && buffer.codecvt == reinterpret_cast<const Codecvt*>(classicFacet),
             "allocation failure keeps the previous buffers and facet");
     _ZNSt3__16localeD1Ev_nid_postfix(&converted);

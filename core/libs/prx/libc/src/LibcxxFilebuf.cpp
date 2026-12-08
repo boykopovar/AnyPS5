@@ -183,7 +183,7 @@ int SyncOutput(Filebuf* buffer, Filebuf state);
 int SyncInput(Filebuf* buffer, const Filebuf& state);
 
 bool ReadArea(Filebuf* buffer, Filebuf& state, BufferArea& area) {
-    if (state.currentMode & In) {
+    if ((state.currentMode & In) && state.get.begin != nullptr) {
         area = state.get;
         return true;
     }
@@ -359,6 +359,9 @@ int SyncOutput(Filebuf* buffer, Filebuf state) {
         (!state.alwaysNoconv && state.externalWindow.current != state.externalWindow.end)) {
         const auto overflow = Callable(Read(state.vtable).overflow);
         if (overflow(buffer, EOF) == EOF) return -1;
+        state = Read(buffer);
+        if (state.file != file)
+            throw std::invalid_argument("libc++ filebuf: file changed during synchronization");
     }
     if (!state.alwaysNoconv) {
         int result;
@@ -500,10 +503,14 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfa
     auto* const previous = reinterpret_cast<unsigned char*>(current - 1);
     if (character != EOF) {
         const auto byte = static_cast<unsigned char>(character);
-        if (!(state.openMode & Out) && Read(previous) != byte) return EOF;
-        if (!GuestWritable_nid_no_patch(&buffer->get.current, sizeof(buffer->get.current)))
-            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
-        Write(previous, byte);
+        const bool same = Read(previous) == byte;
+        if (!(state.openMode & Out) && !same) return EOF;
+        if (!same) {
+            const GuestArena::HostWrite cursorWrite(&buffer->get.current, sizeof(buffer->get.current));
+            if (!cursorWrite.Open() || !GuestWritable_nid_no_patch(&buffer->get.current, sizeof(buffer->get.current)))
+                throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+            Write(previous, byte);
+        }
     }
     Write(&buffer->get.current, reinterpret_cast<char*>(previous));
     return character == EOF ? 0 : character;

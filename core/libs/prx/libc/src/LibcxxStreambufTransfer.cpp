@@ -58,10 +58,11 @@ int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_post
         return result;
     const auto stream = ReadGuest(self);
     unsigned char value{};
-    if (BufferedBytes(stream.getCurrent, stream.getEnd, 1) == 0 ||
-        !GuestPtr<const unsigned char>(stream.getCurrent).CopyIn(value) ||
-        !GuestPtr<char*>(&self->getCurrent).CopyOut(stream.getCurrent + 1))
+    if (BufferedBytes(stream.getCurrent, stream.getEnd, 1) == 0)
         return result;
+    if (!GuestPtr<const unsigned char>(stream.getCurrent).CopyIn(value) ||
+        !GuestPtr<char*>(&self->getCurrent).CopyOut(stream.getCurrent + 1))
+        return GuestEof;
     return value;
 }
 
