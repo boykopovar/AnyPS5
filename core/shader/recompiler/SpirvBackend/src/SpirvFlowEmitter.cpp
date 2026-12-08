@@ -1,3 +1,4 @@
+#include "SpirvBackend/SpirvImageEmitter.hpp"
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "PipelineSpecialization.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
@@ -402,6 +403,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::FPAdd16x2: return Invoke(EmitFPAdd16x2, ctx, inst);
         case IrOpcode::FPMul16x2: return Invoke(EmitFPMul16x2, ctx, inst);
         case IrOpcode::FPFma16x2: return Invoke(EmitFPFma16x2, ctx, inst);
+        case IrOpcode::SplatLowU16x2: return Invoke(EmitSplatLowU16x2, ctx, inst);
         case IrOpcode::IAdd16x2: return Invoke(EmitIAdd16x2, ctx, inst);
         case IrOpcode::ISub16x2: return Invoke(EmitISub16x2, ctx, inst);
         case IrOpcode::IMul16x2: return Invoke(EmitIMul16x2, ctx, inst);
@@ -516,6 +518,8 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::FPFract32: return Invoke(EmitFPFract32, ctx, inst);
         case IrOpcode::FPAdd64: return Invoke(EmitFPAdd64, ctx, inst);
         case IrOpcode::FPMul64: return Invoke(EmitFPMul64, ctx, inst);
+        case IrOpcode::FPAddRound64: return Invoke(EmitFPAddRound64, ctx, inst);
+        case IrOpcode::FPMulRound64: return Invoke(EmitFPMulRound64, ctx, inst);
         case IrOpcode::FPFma64: return Invoke(EmitFPFma64, ctx, inst);
         case IrOpcode::FPFmaScale64: return Invoke(EmitFPFmaScale64, ctx, inst);
         case IrOpcode::FPFmaScale32: return Invoke(EmitFPFmaScale32, ctx, inst);
@@ -1334,7 +1338,9 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         }
         state.laneHalf = 0;
         state.laneValueShared = false;
+        if (WritesGuestState(inst->Opcode()) || inst->Opcode() == IrOpcode::Barrier) state.bindlessBlockProbes.clear();
     }
+    EmitBindlessEntryProbes(ctx);
 }
 
 void PatchStructuredPhis(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState) {
@@ -1491,12 +1497,6 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     const auto bits = Unary(state, spv::OpBitcast, u32, result);
     const auto resultNan = isNan(bits);
     if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), bits));
-    const auto entry = state.currentLabel;
-    const auto propagate = state.module.AllocateId();
-    const auto merge = state.module.AllocateId();
-    state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlDontFlattenMask);
-    state.module.AddFunction(spv::OpBranchConditional, resultNan, propagate, merge);
-    EmitLabel(state, propagate);
     auto propagated = ConstantU32(state, 0xffc00000u);
     const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
     const auto repeatsEarlier = [&](std::uint32_t index) {
@@ -1514,12 +1514,7 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
         propagated = Select(state, u32, selected, sourceBits, propagated);
     }
     if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
-    const auto propagateExit = state.currentLabel;
-    state.module.AddFunction(spv::OpBranch, merge);
-    EmitLabel(state, merge);
-    const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, u32, value, propagated, propagateExit, bits, entry);
-    return Unary(state, spv::OpBitcast, TypeF32(state), value);
+    return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, propagated, bits));
 }
 
 void EmitDescriptorFault(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t condition, std::uint32_t low, std::uint32_t high, std::uint32_t programCounter) {

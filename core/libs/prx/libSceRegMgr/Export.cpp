@@ -32,13 +32,22 @@ enum EntryType {
 };
 
 struct RegEntry {
-    EntryType type;
+    EntryType type = TypeInt;
     int32_t intVal = 0;
     std::string strVal;
     std::vector<uint8_t> binVal;
+    uint8_t changedMask = 0;
+    bool present = false;
 };
 
 constexpr std::size_t SCE_REG_MGR_MAX_BINARY_SIZE = 1024 * 1024;
+
+bool CopyOutReg(void* out, const void* src, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(out, src, size);
+    errno = savedErrno;
+    return copied;
+}
 
 class RegistryStore {
 public:
@@ -47,56 +56,45 @@ public:
     int getInt(int64_t key, int32_t* out) {
         if (out == nullptr) return SCE_REG_MGR_ERROR_INVALID_PARAM;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = entries_.find(key);
-        if (it == entries_.end()) return SCE_REG_MGR_ERROR_NOT_FOUND;
+        const auto it = entries_.find(key);
+        if (it == entries_.end() || !it->second.present) return SCE_REG_MGR_ERROR_NOT_FOUND;
         if (it->second.type != TypeInt) return SCE_REG_MGR_ERROR_INVALID_TYPE;
         const int32_t val = it->second.intVal;
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(out, &val, sizeof(val));
-        errno = savedErrno;
-        if (!copied) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        return 0;
+        return CopyOutReg(out, &val, sizeof(val)) ? 0 : SCE_REG_MGR_ERROR_INVALID_PARAM;
     }
 
     int getStr(int64_t key, char* out, int len) {
         if (out == nullptr || len < 0) return SCE_REG_MGR_ERROR_INVALID_PARAM;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = entries_.find(key);
-        if (it == entries_.end()) return SCE_REG_MGR_ERROR_NOT_FOUND;
+        const auto it = entries_.find(key);
+        if (it == entries_.end() || !it->second.present) return SCE_REG_MGR_ERROR_NOT_FOUND;
         if (it->second.type != TypeStr) return SCE_REG_MGR_ERROR_INVALID_TYPE;
         if (static_cast<size_t>(len) <= it->second.strVal.size()) return SCE_REG_MGR_ERROR_BUFFER_TOO_SMALL;
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(out, it->second.strVal.c_str(), it->second.strVal.size() + 1);
-        errno = savedErrno;
-        if (!copied) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        return 0;
+        return CopyOutReg(out, it->second.strVal.c_str(), it->second.strVal.size() + 1) ? 0 : SCE_REG_MGR_ERROR_INVALID_PARAM;
     }
 
     int getBin(int64_t key, void* out, int size) {
         if (out == nullptr || size < 0) return SCE_REG_MGR_ERROR_INVALID_PARAM;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = entries_.find(key);
-        if (it == entries_.end()) return SCE_REG_MGR_ERROR_NOT_FOUND;
+        const auto it = entries_.find(key);
+        if (it == entries_.end() || !it->second.present) return SCE_REG_MGR_ERROR_NOT_FOUND;
         if (it->second.type != TypeBin) return SCE_REG_MGR_ERROR_INVALID_TYPE;
         if (static_cast<size_t>(size) < it->second.binVal.size()) return SCE_REG_MGR_ERROR_BUFFER_TOO_SMALL;
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(out, it->second.binVal.data(), it->second.binVal.size());
-        errno = savedErrno;
-        if (!copied) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        return 0;
+        return CopyOutReg(out, it->second.binVal.data(), it->second.binVal.size()) ? 0 : SCE_REG_MGR_ERROR_INVALID_PARAM;
     }
 
     int setInt(int64_t key, int32_t value) {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = entries_.find(key);
-        if (it != entries_.end() && it->second.type != TypeInt) return SCE_REG_MGR_ERROR_INVALID_TYPE;
-        const bool changed = it == entries_.end() || it->second.intVal != value;
-        RegEntry& entry = entries_[key];
+        auto [it, inserted] = entries_.try_emplace(key);
+        RegEntry& entry = it->second;
+        if (!inserted && entry.present && entry.type != TypeInt) return SCE_REG_MGR_ERROR_INVALID_TYPE;
+        const bool changed = inserted || !entry.present || entry.intVal != value;
         entry.type = TypeInt;
         entry.intVal = value;
         entry.strVal.clear();
         entry.binVal.clear();
-        if (changed) changed_[key] = 0xff;
+        entry.present = true;
+        if (changed) entry.changedMask = 0xff;
         return 0;
     }
 
@@ -104,8 +102,8 @@ public:
         if (value == nullptr) return SCE_REG_MGR_ERROR_INVALID_PARAM;
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = entries_.find(key);
-        if (it != entries_.end() && it->second.type != TypeStr) return SCE_REG_MGR_ERROR_INVALID_TYPE;
-        std::array<char, 256> bytes{};
+        if (it != entries_.end() && it->second.present && it->second.type != TypeStr) return SCE_REG_MGR_ERROR_INVALID_TYPE;
+        std::array<char, 256> bytes;
         std::string text;
         const int savedErrno = errno;
         const auto address = reinterpret_cast<std::uintptr_t>(value);
@@ -144,13 +142,25 @@ public:
         }
         errno = savedErrno;
         if (text.size() > SCE_REG_MGR_MAX_STRING_SIZE) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        const bool changed = it == entries_.end() || it->second.strVal != text;
-        RegEntry& entry = entries_[key];
+        if (it == entries_.end()) {
+            RegEntry entry;
+            entry.type = TypeStr;
+            entry.strVal = std::move(text);
+            entry.changedMask = 0xff;
+            entry.present = true;
+            entries_.emplace(key, std::move(entry));
+            return 0;
+        }
+        RegEntry& entry = it->second;
+        const bool changed = !entry.present || entry.strVal != text;
         entry.type = TypeStr;
         entry.intVal = 0;
-        entry.strVal = std::move(text);
+        if (changed) {
+            entry.strVal = std::move(text);
+            entry.changedMask = 0xff;
+        }
         entry.binVal.clear();
-        if (changed) changed_[key] = 0xff;
+        entry.present = true;
         return 0;
     }
 
@@ -158,27 +168,53 @@ public:
         if (value == nullptr) return SCE_REG_MGR_ERROR_INVALID_PARAM;
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = entries_.find(key);
-        if (it != entries_.end() && it->second.type != TypeBin) return SCE_REG_MGR_ERROR_INVALID_TYPE;
+        if (it != entries_.end() && it->second.present && it->second.type != TypeBin) return SCE_REG_MGR_ERROR_INVALID_TYPE;
         if (size > SCE_REG_MGR_MAX_BINARY_SIZE) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        std::vector<std::uint8_t> bytes(size);
+        std::array<std::uint8_t, 256> stackBytes;
+        std::vector<std::uint8_t> heapBytes;
+        std::uint8_t* data = stackBytes.data();
+        if (size > stackBytes.size()) {
+            heapBytes.resize(size);
+            data = heapBytes.data();
+        }
         const int savedErrno = errno;
-        const bool copied = GuestCopyIn_nid_no_patch(bytes.data(), value, size);
+        const bool copied = GuestCopyIn_nid_no_patch(data, value, size);
         errno = savedErrno;
         if (!copied) return SCE_REG_MGR_ERROR_INVALID_PARAM;
-        const bool changed = it == entries_.end() || it->second.binVal.size() != size ||
-                             (size != 0 && std::memcmp(it->second.binVal.data(), bytes.data(), size) != 0);
-        RegEntry& entry = entries_[key];
+        if (it == entries_.end()) {
+            RegEntry entry;
+            entry.type = TypeBin;
+            if (!heapBytes.empty()) entry.binVal = std::move(heapBytes);
+            else entry.binVal.assign(data, data + size);
+            entry.changedMask = 0xff;
+            entry.present = true;
+            entries_.emplace(key, std::move(entry));
+            return 0;
+        }
+        RegEntry& entry = it->second;
+        const bool changed = !entry.present || entry.binVal.size() != size ||
+                             (size != 0 && std::memcmp(entry.binVal.data(), data, size) != 0);
         entry.type = TypeBin;
         entry.intVal = 0;
         entry.strVal.clear();
-        entry.binVal = std::move(bytes);
-        if (changed) changed_[key] = 0xff;
+        if (changed) {
+            if (!heapBytes.empty()) entry.binVal = std::move(heapBytes);
+            else entry.binVal.assign(data, data + size);
+            entry.changedMask = 0xff;
+        }
+        entry.present = true;
         return 0;
     }
 
     int resetVal(uint32_t key) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (entries_.erase(key) != 0) changed_[key] = 0xff;
+        const auto it = entries_.find(key);
+        if (it != entries_.end() && it->second.present) {
+            it->second.present = false;
+            std::string().swap(it->second.strVal);
+            std::vector<uint8_t>().swap(it->second.binVal);
+            it->second.changedMask = 0xff;
+        }
         return 0;
     }
 
@@ -187,18 +223,17 @@ public:
         const bool known = (index < 32u && (((0x8000808bu >> index) & 1u) != 0u)) || consumer == 0x0d890080u;
         if (!known) return 0;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = changed_.find(key);
-        if (it == changed_.end()) return 0;
+        auto it = entries_.find(key);
+        if (it == entries_.end()) return 0;
         const auto mask = static_cast<uint8_t>(consumer);
-        const bool changed = (it->second & mask) != 0;
-        it->second &= static_cast<uint8_t>(~mask);
+        const bool changed = (it->second.changedMask & mask) != 0;
+        it->second.changedMask &= static_cast<uint8_t>(~mask);
         return changed ? 1 : 0;
     }
 
 private:
     std::mutex mutex_;
     std::unordered_map<int64_t, RegEntry> entries_;
-    std::unordered_map<int64_t, uint8_t> changed_;
 };
 
 RegistryStore gStore;
@@ -261,8 +296,7 @@ int APS5_VABI sceRegMgrGetStrInitVal(void) {
 }
 
 int APS5_VABI sceRegMgrGetVersion(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x01140001);
 }
 
 int APS5_VABI sceRegMgrIsChange(std::uint32_t optionId, std::uint32_t consumer) {
@@ -457,14 +491,95 @@ int APS5_VABI sceRegMgrEvtGetRegIdForPS4(void) {
     return 0;
 }
 
-int APS5_VABI sceRegMgrStrncpy(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+char* APS5_VABI sceRegMgrStrncpy(char* destination, const char* source, std::size_t size) {
+    if (destination == nullptr || source == nullptr)
+        return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+    if (size == 0) return destination;
+    const int savedErrno = errno;
+    const auto dstAddress = reinterpret_cast<std::uintptr_t>(destination);
+    const auto srcAddress = reinterpret_cast<std::uintptr_t>(source);
+    std::array<char, 4096> chunk{};
+    bool terminated = false;
+    std::size_t offset = 0;
+    while (offset < size && !terminated) {
+        if (offset > UINTPTR_MAX - srcAddress || offset > UINTPTR_MAX - dstAddress) {
+            errno = savedErrno;
+            return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+        }
+        const std::size_t count = std::min(size - offset, chunk.size());
+        const auto currentSrc = srcAddress + offset;
+        std::size_t readCount = count;
+        if (count - 1 <= UINTPTR_MAX - currentSrc &&
+            GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(currentSrc), count)) {
+            const auto end = std::find(chunk.begin(), chunk.begin() + count, '\0');
+            if (end != chunk.begin() + count) {
+                readCount = static_cast<std::size_t>(end - chunk.begin()) + 1;
+                terminated = true;
+            }
+        } else {
+            readCount = 0;
+            for (std::size_t index = 0; index < count; ++index) {
+                char character = 0;
+                if (index > UINTPTR_MAX - currentSrc ||
+                    !GuestCopyIn_nid_no_patch(&character, reinterpret_cast<const void*>(currentSrc + index), 1)) {
+                    errno = savedErrno;
+                    return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+                }
+                chunk[index] = character;
+                ++readCount;
+                if (character == '\0') {
+                    terminated = true;
+                    break;
+                }
+            }
+        }
+        if (readCount - 1 > UINTPTR_MAX - (dstAddress + offset) ||
+            !GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(dstAddress + offset), chunk.data(), readCount)) {
+            errno = savedErrno;
+            return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+        }
+        offset += readCount;
+    }
+    if (offset < size) {
+        chunk.fill('\0');
+        while (offset < size) {
+            if (offset > UINTPTR_MAX - dstAddress) {
+                errno = savedErrno;
+                return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+            }
+            const std::size_t count = std::min(size - offset, chunk.size());
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(dstAddress + offset), chunk.data(), count)) {
+                errno = savedErrno;
+                return reinterpret_cast<char*>(static_cast<std::uintptr_t>(1));
+            }
+            offset += count;
+        }
+    }
+    errno = savedErrno;
+    return destination;
 }
 
-int APS5_VABI sceRegMgrMemset(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void* APS5_VABI sceRegMgrMemset(void* destination, int value, std::size_t size) {
+    if (destination == nullptr) return reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    if (size == 0) return destination;
+    std::array<std::uint8_t, 4096> fill{};
+    fill.fill(static_cast<std::uint8_t>(value));
+    const int savedErrno = errno;
+    const auto base = reinterpret_cast<std::uintptr_t>(destination);
+    for (std::size_t offset = 0; offset < size;) {
+        if (offset > UINTPTR_MAX - base) {
+            errno = savedErrno;
+            return reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+        }
+        const std::size_t count = std::min(size - offset, fill.size());
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + offset), fill.data(), count)) {
+            errno = savedErrno;
+            return reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+        }
+        offset += count;
+    }
+    errno = savedErrno;
+    return destination;
 }
 
 int APS5_VABI sceRegMgrSetbin(void) {
