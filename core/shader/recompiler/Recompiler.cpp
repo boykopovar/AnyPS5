@@ -459,7 +459,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     if (request.target.runtimeBufferDescriptors) {
         for (const IrBlock* block : program.BlockOrder()) {
             for (const IrValue* value : block->Instructions()) {
-                if (value->Opcode() == IrOpcode::GetAttribute) throw std::runtime_error("run-time buffer descriptors: a vertex attribute is fetched through the host vertex input state, which reads its V# outside the shader");
+                if (value->Opcode() == IrOpcode::GetAttribute && value->Flags<std::uint32_t>() == 1u) throw std::runtime_error("run-time buffer descriptors: a vertex attribute is fetched through the host vertex input state, which reads its V# outside the shader");
             }
         }
     }
