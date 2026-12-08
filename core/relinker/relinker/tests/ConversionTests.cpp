@@ -791,6 +791,17 @@ void sceTableBoundsInCodeInstructionCollector() {
         const auto [bytes, headers] = makeImage({{0x61000039, 0x89}, {0x6100003f, 0}}, 0x2400, 0x88);
         expectRejection(bytes, headers, "SCE table exceeds PT_SCE_DYNLIBDATA", "Empty DT_SCE_SYMTAB past PT_SCE_DYNLIBDATA was accepted");
     }
+    {
+        auto [bytes, headers] = makeImage({{0x61000039, 0x2400}, {0x6100003f, 0}, {0x6100002f, 0x2450}, {0x61000031, 0}, {0x61000029, 0x2470}, {0x6100002d, 0}}, 0x2400, 0x88);
+        headers.pop_back();
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(bytes, headers);
+        require(std::binary_search(instructions.begin(), instructions.end(), 0x1000), "Empty SCE tables without PT_SCE_DYNLIBDATA were rejected");
+    }
+    {
+        auto [bytes, headers] = makeImage(fullTags, 0x2400, 0x88);
+        headers.pop_back();
+        expectRejection(bytes, headers, "invalid SCE table", "Non-empty SCE tables without PT_SCE_DYNLIBDATA were accepted");
+    }
 }
 
 void windowsToIntelKeepsSegmentAccesses() {

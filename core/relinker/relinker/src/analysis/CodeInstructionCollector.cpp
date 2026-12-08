@@ -492,7 +492,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 if (!functionSymbolRoots) addFunction(address, Io::ReadU64(bytes, offset + 16), true);
             }
         }
-    } else if (tags.contains(0x61000039)) {
+    } else if (sceSegment != nullptr && tags.contains(0x61000039)) {
         (void)table(6, 0x61000039, 0);
     }
     CodePointers pointers;
@@ -501,12 +501,12 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     const auto relocationRange = [&](std::uint64_t addressTag, std::uint64_t sceAddressTag, std::uint64_t sizeTag, std::uint64_t sceSizeTag) -> std::pair<std::uint64_t, std::uint64_t> {
         const auto size = value(sizeTag, sceSizeTag);
         if (!size) {
-            if (tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
             return {0, 0};
         }
         if (*size % 24 != 0) throw Domain::RelinkerException("Code analysis: invalid relocation table size");
         if (*size == 0) {
-            if (tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
             return {0, 0};
         }
         return {table(addressTag, sceAddressTag, *size), *size};
