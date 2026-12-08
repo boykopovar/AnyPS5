@@ -287,7 +287,7 @@ std::int32_t writeImage(const Decoder::Jpeg::Header& header, std::span<const std
                 const std::uint32_t red = in[0];
                 const std::uint32_t green = in[image->channels == 1 ? 0 : 1];
                 const std::uint32_t blue = in[image->channels == 1 ? 0 : 2];
-                rowBuffer[x] = static_cast<std::uint8_t>((77 * red + 150 * green + 29 * blue) >> 8);
+                rowBuffer[x] = static_cast<std::uint8_t>((77 * red + 150 * green + 29 * blue + 128) >> 8);
                 continue;
             }
             std::uint8_t* pixel = rowBuffer.data() + x * BYTES_PER_PIXEL;
