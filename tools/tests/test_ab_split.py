@@ -79,6 +79,21 @@ class AbSplitTests(unittest.TestCase):
                     self.assertIn("phase A 3 settled does not match active phase B 3", run.stderr)
                     self.assertNotIn("Traceback", run.stderr)
 
+    def test_cli_rejects_a_report_when_the_native_profile_writer_dropped_chunks(self):
+        notice = "[profile-output] dropped 1 chunks because the diagnostic writer fell behind\n"
+        partial, separator, _ = gputime(400.0, 40.0, 8.0).partition("by program:")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile-loss.log"
+            for prefix in ("", partial + separator):
+                path.write_text("".join(log()) + prefix + notice, encoding="utf-8")
+                for script, flags in (("ab_split.py", []), ("ab_split.py", ["--json"]), ("ab_split_csv.py", [])):
+                    with self.subTest(appended=bool(prefix), script=script, flags=flags):
+                        run = subprocess.run([sys.executable, str(Path(ab_split.__file__).with_name(script)), str(path), *flags],
+                                             capture_output=True, text=True, encoding="utf-8", timeout=5)
+                        self.assertEqual(run.returncode, 2)
+                        self.assertEqual(run.stdout, "")
+                        self.assertIn("profiling output dropped chunks", run.stderr)
+
     def test_noise_uses_only_consecutive_phase_indices(self):
         for indices, expected in (((0, 1, 2), 30.0), ((0, 3, 4), 20.0),
                                   ((0, 1, 4), 40.0), ((0, 3, 6), None),
