@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "prx/libSceAudio3d/include/Audio3d.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include "Mixer.hpp"
 #include "SceTypes.hpp"
@@ -968,13 +970,21 @@ int APS5_VABI sceAudio3dAudioOutOpen(uint32_t port_id, int user_id, std::int32_t
         std::uint64_t generation = 0;
         const int handle = AudioOutOpen_nid_no_patch(type, len, freq, param, &generation);
         if (handle < 0) return handle;
+        bool registered = false;
         try {
             std::lock_guard lock(g_mutex);
-            g_port.audio_out_ports.insert_or_assign(handle, Audio3dAudioOut{generation, AudioOutBufferBytes(len, param)});
-            g_closed_port_audio_outs.erase(handle);
+            if (PortIsOpen(port_id)) {
+                g_port.audio_out_ports.insert_or_assign(handle, Audio3dAudioOut{generation, AudioOutBufferBytes(len, param)});
+                g_closed_port_audio_outs.erase(handle);
+                registered = true;
+            }
         } catch (...) {
             AudioOutClose_nid_no_patch(handle, generation);
             throw;
+        }
+        if (!registered) {
+            AudioOutClose_nid_no_patch(handle, generation);
+            return AUDIO3D_ERROR_INVALID_PORT;
         }
         return handle;
     }();
