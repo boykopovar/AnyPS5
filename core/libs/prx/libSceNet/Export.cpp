@@ -287,6 +287,9 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
     std::atomic<int> sendTimeout{0};
     std::atomic<int> connectTimeout{0};
     std::atomic<bool> connectExpired{false};
+#ifdef __APPLE__
+    std::atomic<bool> syntheticConnectExpiry{false};
+#endif
     NativeSocketHandle(NativeSocket socket, bool stream) : value(socket), stream(stream) {
 #ifdef _WIN32
         transfer = &TransferSocketForKernel;
@@ -1553,6 +1556,9 @@ static bool PeerConnected(const Sock& socket) {
 }
 
 static int ExpiredConnectError(const Sock& socket) {
+#ifdef __APPLE__
+    if (socket.native->syntheticConnectExpiry.load()) return NET_EADDRINUSE;
+#endif
     const auto value = socket.native->value;
 #ifdef _WIN32
     fd_set writable;
@@ -1871,7 +1877,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
                 (void)connect_within(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length, connectTimeout);
                 std::this_thread::sleep_for(std::chrono::microseconds(connectTimeout));
                 NoteGuestListenerConnect(holder.descriptor);
-                socket.native->connectExpired = 1;
+                socket.native->syntheticConnectExpiry = true;
+                socket.native->connectExpired = true;
                 return fail(NET_EAGAIN);
             }
         }
