@@ -5,6 +5,7 @@
 #include "FontFixture.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeTypeOt/libSceFreeTypeOt.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
@@ -23,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -94,6 +96,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "libSceFreeTypeOt: %s\n", message);
     std::exit(1);
+}
+
+void ValidatorRun(decltype(&ft_validator_run_nid_postfix) run) {
+    std::array<std::uint8_t, 120> validator;
+    validator.fill(0xA5);
+    const auto original = validator;
+    Require(run(validator.data()) == -1, "validator run returns failure");
+    Require(validator == original, "validator run leaves its argument unchanged");
+    Require(run(nullptr) == -1, "validator run ignores a null argument");
+    Require(run(reinterpret_cast<void*>(1)) == -1, "validator run ignores an inaccessible argument");
 }
 
 struct ForwardedExports {
@@ -640,6 +652,18 @@ void CharVariantIndex(decltype(&FT_Face_GetCharVariantIndex_nid_postfix) query) 
     Require(forwarded.finish(guestLibrary) == 0 && FT_Done_FreeType(nativeLibrary) == 0, "release selector libraries");
 }
 
+void FontFormat(decltype(&FT_Get_Font_Format_nid_postfix) getFormat) {
+    Require(getFormat(nullptr) == nullptr, "null face font format");
+    FreeType::GuestLibrary* library = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    Require(forwarded.init(&library) == 0, "init font format library");
+    const auto font = SquareGlyphFont('A', 800);
+    Require(forwarded.newMemoryFace(library, font.data(), font.size(), 0, &face) == 0, "open font format face");
+    const char* format = getFormat(face);
+    Require(format && std::strcmp(format, "TrueType") == 0, "font format TrueType");
+    Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release font format face and library");
+}
+
 void Outlines() {
     std::vector<GuestVector> points{{0, 0}, {640, 0}, {640, 640}, {0, 640}, {64, 64}, {320, 576}, {576, 64}, {320, 32}, {200, 100}};
     std::vector<unsigned char> tags{FT_CURVE_TAG_ON, FT_CURVE_TAG_ON, FT_CURVE_TAG_CONIC, FT_CURVE_TAG_ON,
@@ -667,7 +691,8 @@ void Outlines() {
     std::vector<GuestVector> copiedPoints(points.size());
     std::vector<unsigned char> copiedTags(tags.size());
     std::vector<std::uint16_t> copiedContours(contours.size());
-    GuestOutline copy{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER};
+    auto copyPtr = std::make_unique<GuestOutline>(GuestOutline{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER});
+    auto& copy = *copyPtr;
     Require(ot.copy(&outline, &copy) == FT_Err_Ok, "copy");
     for (std::size_t index = 0; index < points.size(); ++index) {
         Require(copiedPoints[index].x == points[index].x && copiedPoints[index].y == points[index].y && copiedTags[index] == tags[index], "copied points");
@@ -870,7 +895,7 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    void* library = LoadLibraryA(argv[1]);
+    void* library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) std::fprintf(stderr, "%s\n", dlerror());
@@ -987,6 +1012,13 @@ int main(int argc, char** argv) {
     Resolve(getVariantsOfChar, library, patched, "mGMeRKWGTL4", "FT_Face_GetVariantsOfChar_nid_postfix");
 #endif
     VariantSelectors(getCharsOfVariant, getVariantSelectors, getVariantsOfChar);
+    decltype(&FT_Get_Font_Format_nid_postfix) fontFormat = nullptr;
+#ifdef _WIN32
+    Resolve(fontFormat, library, patched, "N1S26TrBLLk", "FT_Get_Font_FormatForward_nid_no_patch");
+#else
+    Resolve(fontFormat, library, patched, "N1S26TrBLLk", "FT_Get_Font_Format_nid_postfix");
+#endif
+    FontFormat(fontFormat);
     Resolve(ot.decompose, library, patched, "++lgV9pRsO4", "FT_Outline_Decompose_nid_postfix");
     decltype(&FT_Face_GetCharVariantIsDefault_nid_postfix) charVariantIsDefault = nullptr;
 #ifdef _WIN32
@@ -1009,6 +1041,9 @@ int main(int argc, char** argv) {
     Trigonometry();
     Outlines();
     if (forwards) Strokers();
+    decltype(&ft_validator_run_nid_postfix) runValidator = nullptr;
+    Resolve(runValidator, library, patched, "5DQUuOYK190", "ft_validator_run_nid_postfix");
+    ValidatorRun(runValidator);
     std::puts("libSceFreeTypeOt: trigonometry, outline helpers and forwarded exports match FreeType");
     return 0;
 }
