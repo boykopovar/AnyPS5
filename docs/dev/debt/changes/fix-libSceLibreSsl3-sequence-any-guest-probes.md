@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## change [d2i_ASN1_SEQUENCE_ANY]
+
+- [d2i_ASN1_SEQUENCE_ANY](../../../core/libs/prx/libSceLibreSsl3/src/Asn1SequenceAny.cpp) (libSceLibreSsl3) - nothing is checked on the console. A null input pointer, null input with non-zero length and a supplied stack that counts elements without an element array throw where LibreSSL dereferences them. Cursor slot, output slot, DER bytes and advanced cursor go through the guest copy helpers with `errno` preserved; inaccessible slots or ranges throw instead of faulting and console behavior on faulted pointers is unverified. The content of a supplied stack still reads raw after its slot probe. The buffer that collects a constructed string is host memory, so its allocation failures are not reproduced. Decoding follows LibreSSL 4.0.0 `tasn_dec.c` and its converters, including the quirk that a definite-length constructed string collects to the end of the enclosing content; its PC build matched results and errors on 1,200,000 encodings. Closes when: compared with the console.
