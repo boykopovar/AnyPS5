@@ -565,7 +565,7 @@ private:
     }
 
     bool takeVideo(AvPlayerFrameInfoEx& info) {
-        if (!started || video.stream < 0 || speed < 0) return false;
+        if (!started || video.stream < 0 || speed < 0 || (reposition && reposition->announce)) return false;
         if (speed != NormalSpeed) dropLateAudio();
         auto& frames = video.frames;
         const bool synced = syncMode == SyncModeDefault;
@@ -594,7 +594,7 @@ private:
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
-        if (!started || paused || audio.stream < 0 || speed != NormalSpeed) return false;
+        if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
         auto& frames = audio.frames;
         while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
         if (frames.empty()) {
@@ -852,7 +852,8 @@ private:
                 seek(requested->target);
                 {
                     std::lock_guard lock(mutex);
-                    if (reposition == requested) reposition.reset();
+                    if (reposition != requested) continue;
+                    reposition.reset();
                     presentationClock.Rebase(static_cast<double>(requested->target));
                     ++demuxEpoch;
                     minEpoch = demuxEpoch;
