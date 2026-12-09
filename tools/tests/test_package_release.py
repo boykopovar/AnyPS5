@@ -793,6 +793,31 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [published])
         self.assertEqual(published.read_bytes(), b"previous release")
 
+    def test_curl_and_http2_archives_keep_the_installed_notices(self):
+        for module, notices in (
+            ("libcurl", ("curl", "nghttp2")),
+            ("libSceHttp2", ("nghttp2",)),
+        ):
+            with self.subTest(module=module):
+                source = self.source / "core/libs/prx" / module
+                source.mkdir()
+                (self.library.parent / (module + ".prx")).write_bytes(b"patched library")
+                (self.unpatched.parent / (module + ".prx")).write_bytes(b"original library")
+                expected = {}
+                for name in notices:
+                    notice = self.source / "3rdparty" / name / "COPYING"
+                    notice.parent.mkdir(parents=True, exist_ok=True)
+                    content = (name + " copyright notice\n").encode("utf-8")
+                    notice.write_bytes(content)
+                    expected["libs/licenses/" + name + ".txt"] = content
+                package_release.package("linux", self.build, self.output, "v1")
+                for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    with zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                        self.assertEqual({name: archive.read(name) for name in expected}, expected)
+                    with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                        self.assertEqual({name: archive.extractfile(name).read() for name in expected}, expected)
+            source.rmdir()
+
     def test_quickjs_license_in_webkit_archives(self):
         (self.source / "core/libs/prx/libSceNKWebKit").mkdir()
         (self.library.parent / "libSceNKWebKit.prx").write_bytes(b"patched WebKit library")
@@ -859,6 +884,19 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertEqual(archive.read("libs/licenses/vgmstream.txt"), b"decoder license")
         with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
             self.assertEqual(archive.extractfile("libs/licenses/vgmstream.txt").read(), b"decoder license")
+
+    def test_jemspace_allocator_license_in_archives(self):
+        (self.source / "core/libs/prx/libSceJemspace").mkdir()
+        (self.unpatched.parent / "libSceJemspace.prx").write_bytes(b"unpatched allocator")
+        (self.build / "core/libs/libs/libSceJemspace.prx").write_bytes(b"allocator")
+        license_file = self.source / "3rdparty/jemalloc/COPYING"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"allocator license")
+        package_release.package("linux", self.build, self.output, "v1")
+        with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
+            self.assertEqual(archive.read("libs/licenses/jemalloc.txt"), b"allocator license")
+        with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("libs/licenses/jemalloc.txt").read(), b"allocator license")
 
     def test_vorbis_decoder_licenses_in_archives(self):
         (self.source / "core/libs/prx/libSceVorbisDec").mkdir()
