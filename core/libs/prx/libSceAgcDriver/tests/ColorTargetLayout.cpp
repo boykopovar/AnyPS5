@@ -42,6 +42,7 @@ void RunColorTargetLayoutTests() {
     Require(DecodeColorTileMode(0x09058000) == ColorTileMode::D4KBX, "a SW_4KB_D_X color descriptor without an FMASK swizzle was rejected");
     reject([] { DecodeColorTileMode(0x0d458000); });
     reject([] { ColorTargetLayout(0, 1, ColorTileMode::RenderTarget); });
+    reject([] { ColorTargetLayout(1, 0, ColorTileMode::RenderTarget); });
     const ColorTargetLayout padded(63, 2, ColorTileMode::Linear);
     Require(padded.Bytes() == 512 && padded.LinearBytes() == 504 && padded.Offset(0, 1) == 256, "linear rows are not padded to 256 bytes");
     const ColorTargetLayout screen(3840, 2160, ColorTileMode::RenderTarget);
@@ -263,4 +264,17 @@ void RunColorTargetLayoutTests() {
     readback.fill(std::byte{0});
     ReadColorTarget(target, readback);
     Require(readback == pixels && guest[0] == std::byte{0x6b}, "display XOR guest color transfer lost pixels or wrote the untagged block origin");
+
+    for (const auto mode : {ColorTileMode::Linear, ColorTileMode::GcnLinear, ColorTileMode::Standard4KB, ColorTileMode::Standard64KB, ColorTileMode::S4KBX, ColorTileMode::D4KBX, ColorTileMode::Z64KBX, ColorTileMode::D64KBX, ColorTileMode::RenderTarget, ColorTileMode::GcnThin1D, ColorTileMode::GcnDisplay1D, ColorTileMode::GcnDisplay2D, ColorTileMode::GcnThin2D}) {
+        for (const std::uint32_t bpe : {1u, 2u, 4u, 8u, 16u}) {
+            const auto bankXor = mode == ColorTileMode::S4KBX || mode == ColorTileMode::D4KBX ? 0x0a00u : mode == ColorTileMode::RenderTarget || mode == ColorTileMode::D64KBX || mode == ColorTileMode::Z64KBX ? 0x4600u : mode == ColorTileMode::GcnDisplay2D || mode == ColorTileMode::GcnThin2D ? GcnLayerBankXor(GcnTiling(ColorTextureTileMode(mode), bpe), 1u) : 0u;
+            for (const auto [w, h] : {std::pair{1u, 1u}, std::pair{517u, 1u}, std::pair{1u, 263u}, std::pair{517u, 263u}}) {
+                const ColorTargetLayout layout(w, h, mode, bpe, bankXor);
+                const auto axes = layout.AxisOffsets();
+                for (std::uint32_t y = 0; y < h; ++y) {
+                    for (std::uint32_t x = 0; x < w; ++x) Require(axes.Offset(x, y) == layout.Offset(x, y), "a color layout's per-axis offsets differ from its texel offset");
+                }
+            }
+        }
+    }
 }

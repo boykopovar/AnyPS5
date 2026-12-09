@@ -13,6 +13,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/RemoveTree.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
@@ -1193,6 +1194,10 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(fchdir_nid_postfix(target) == 0 && readMarker(-100) == 'o');
     Require(chdir_nid_postfix(previous) == 0);
     Require(mkdirat_nid_postfix(target, "created", 0755) == 0);
+#ifndef _WIN32
+    Require(mkfifoat_nid_postfix(-100, (moved / "pipe").string().c_str(), 0600) == 0 && std::filesystem::is_fifo(moved / "pipe"));
+    Require(std::filesystem::remove(moved / "pipe"));
+#endif
     Require(std::filesystem::is_directory(moved / "created") && !std::filesystem::exists(original / "created"));
     Require(unlinkat_nid_postfix(duplicate, "created", 0x800) == 0);
     Require(sceKernelRename(moved.string().c_str(), twice.string().c_str()) == 0);
@@ -1501,6 +1506,18 @@ void CheckRawGetcwdPathLimit() {
         length += component.size() + 1;
         ++depth;
     }
+
+    Require(getcwd_nid_postfix(current.data(), current.size()) == current.data());
+    std::string climb;
+    for (std::size_t level = 0; level < depth + 4; ++level) climb += "../";
+    const std::string inside = std::string(current.data() + 1) + "/" + std::string(1023 - climb.size() - length, 'e');
+    std::error_code hostError;
+    const auto host = NativeVerbatimPath_nid_no_patch(inside, hostError);
+    Require(!hostError);
+    Require(mkdirat_nid_postfix(-100, (climb + inside).c_str(), 0755) == 0);
+    Require(std::filesystem::is_directory(host));
+    Require(unlinkat_nid_postfix(-100, ("/../../" + inside).c_str(), 0x800) == 0);
+    Require(!std::filesystem::exists(host));
 
     std::array<char, 4096> buffer;
     for (const std::size_t target : {std::size_t{1023}, std::size_t{1024}}) {
