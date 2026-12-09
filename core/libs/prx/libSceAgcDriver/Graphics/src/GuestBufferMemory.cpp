@@ -122,6 +122,7 @@ struct ImageMirror {
     bool sparse = false;
     std::uint64_t reserved = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
     std::vector<std::uint64_t> generations;
     std::weak_ptr<const GuestAllocations::Range> range;
     std::shared_ptr<Buffer> buffer;
@@ -1853,8 +1854,12 @@ bool importStaysWatched(const Context& context, HostImports& state, const Import
 #endif
 }
 
+bool sameAccess(const GuestAllocations::Range& before, const GuestAllocations::Range& after) {
+    return before.HostReadable() && after.HostReadable() && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
+}
+
 bool continuesRun(const GuestAllocations::Range& before, const GuestAllocations::Range& after) {
-    return before.address + before.bytes == after.address && before.HostReadable() && after.HostReadable() && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
+    return before.address + before.bytes == after.address && sameAccess(before, after);
 }
 
 std::size_t leasedIndexContaining(const GuestAllocations::Lease& lease, std::uint64_t address) {
@@ -4099,14 +4104,61 @@ void forgetCommitChanges(ImageMirror& mirror, const Pieces& pieces) {
     }
 }
 
+Pieces piecesWithin(const Pieces& pieces, const Pieces& spans) {
+    Pieces result;
+    std::size_t at = 0;
+    for (const auto& [first, last] : pieces) {
+        while (at < spans.size() && spans[at].second <= first) ++at;
+        for (auto next = at; next < spans.size() && spans[next].first < last; ++next) result.emplace_back(std::max(first, spans[next].first), std::min(last, spans[next].second));
+    }
+    return result;
+}
+
+Pieces committedPieces(std::uint64_t base, std::uint64_t reserved, const Pieces& spans) {
+    auto pieces = GuestMemory::DescribeCommitted(base, static_cast<std::size_t>(reserved)).ranges;
+    return spans.empty() ? pieces : piecesWithin(pieces, spans);
+}
+
+bool mirrorWatched(const ImageMirror& mirror) {
+    if (mirror.spans.empty()) return GuestMemory::Watched(mirror.base, static_cast<std::size_t>(mirror.bytes));
+    const auto end = mirror.base + mirror.bytes;
+    return std::all_of(mirror.spans.begin(), mirror.spans.end(), [&](const auto& span) { return span.first >= end || GuestMemory::Watched(span.first, static_cast<std::size_t>(std::min(span.second, end) - span.first)); });
+}
+
+void changedMirrorBlocks(const ImageMirror& mirror, std::vector<std::uint8_t>& changed) {
+    changed.assign(mirror.generations.size(), GuestMemory::BlockUnchanged);
+    if (mirror.spans.empty()) {
+        GuestMemory::ChangedBlocks(mirror.base, static_cast<std::size_t>(mirror.bytes), mirror.generations, changed);
+        return;
+    }
+    constexpr std::uint64_t block = 65536;
+    const auto origin = mirror.base / block;
+    const auto end = mirror.base + mirror.bytes;
+    for (std::size_t at = 0; at < changed.size(); ++at) {
+        if (mirror.generations[at] == 0) changed[at] = GuestMemory::BlockWritten;
+    }
+    thread_local std::vector<std::uint8_t>* partSlot = nullptr;
+    auto& part = ShaderRecompiler::ThreadOwned(partSlot);
+    for (const auto& [first, last] : mirror.spans) {
+        const auto stop = std::min(last, end);
+        if (first >= stop) continue;
+        const auto from = static_cast<std::size_t>(first / block - origin);
+        const auto count = static_cast<std::size_t>((stop - 1) / block - origin) + 1 - from;
+        part.assign(count, GuestMemory::BlockUnchanged);
+        GuestMemory::ChangedBlocks(first, static_cast<std::size_t>(stop - first), std::span<const std::uint64_t>(mirror.generations).subspan(from, count), part);
+        for (std::size_t index = 0; index < count; ++index) {
+            if (part[index] != GuestMemory::BlockUnchanged) changed[from + index] = GuestMemory::BlockWritten;
+        }
+    }
+}
+
 void appendSparseBlocks(ImageMirror& mirror, Pieces pieces, std::uint64_t generation, std::vector<RefreshBlock>& blocks) {
     constexpr std::uint64_t block = 65536;
     thread_local std::vector<std::uint8_t>* changedSlot = nullptr;
     auto& changed = ShaderRecompiler::ThreadOwned(changedSlot);
     forgetCommitChanges(mirror, pieces);
     ++Mirrors().heapChecks;
-    changed.assign(mirror.generations.size(), 0);
-    GuestMemory::ChangedBlocks(mirror.base, static_cast<std::size_t>(mirror.bytes), mirror.generations, changed);
+    changedMirrorBlocks(mirror, changed);
     const auto aligned = mirror.base / block * block;
     const auto end = mirror.base + mirror.bytes;
     bool refilled = false;
@@ -4141,7 +4193,7 @@ Pieces clipPieces(const Pieces& pieces, std::uint64_t begin, std::uint64_t end) 
 }
 
 bool refreshSparseMirror(ImageMirror& mirror, std::vector<RefreshBlock>& blocks) {
-    auto pieces = GuestMemory::DescribeCommitted(mirror.base, static_cast<std::size_t>(mirror.reserved)).ranges;
+    auto pieces = committedPieces(mirror.base, mirror.reserved, mirror.spans);
     if (!pieces.empty() && pieces.back().second > mirror.base + mirror.bytes) return false;
     ImageMirror* const heap[1]{&mirror};
     syncHeapRange(mirror.base, mirror.bytes, heap);
@@ -4192,7 +4244,7 @@ std::vector<std::pair<std::size_t, std::uint64_t>> refreshHeapRuns(const GuestBu
 bool heapMirrorWatched(ImageMirror& mirror) {
     const auto serial = GuestMemory::UnwatchSerial();
     if (mirror.watchedSerial.load(std::memory_order_relaxed) == serial) return true;
-    if (!GuestMemory::Watched(mirror.base, static_cast<std::size_t>(mirror.bytes))) return false;
+    if (!mirrorWatched(mirror)) return false;
     mirror.watchedSerial.store(serial, std::memory_order_relaxed);
     return true;
 }
@@ -4212,7 +4264,7 @@ const char* heapCopyReason(bool overBudget, bool watched) {
 // The mirror for a leased image range: the existing one, or a new one when none exists or the
 // registered Range object changed (a protection change). Null when the range cannot be mirrored. An
 // existing writable mirror's blocks are appended to `blocks` for the caller's one compare of every
-std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false) {
+std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false, const Pieces& spans = {}) {
     auto selected = *range;
     if (bytes != 0) {
         Require(begin >= range->address && bytes <= range->bytes && begin - range->address <= range->bytes - bytes, "heap mirror selection exceeds its registered range");
@@ -4243,9 +4295,9 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         if (refreshSparseMirror(*mirror, blocks)) return mirror;
     }
     Pieces pieces;
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(selected.address), selected.bytes, range->HostWritable() && !heap)) {
+    if (!spans.empty() || !GuestMemory::Accessible(reinterpret_cast<const void*>(selected.address), selected.bytes, range->HostWritable() && !heap)) {
         if (!heap || !sparseMirrorsEnabled()) return nullptr;
-        pieces = GuestMemory::DescribeCommitted(selected.address, selected.bytes).ranges;
+        pieces = committedPieces(selected.address, selected.bytes, spans);
         if (pieces.empty()) return nullptr;
     }
     const bool sparse = !pieces.empty();
@@ -4257,6 +4309,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
     mirror->writable = range->HostWritable();
     mirror->heap = heap;
     mirror->joinedHeap = joinedHeap;
+    mirror->spans = spans;
     mirror->range = range;
     GuestRuns backed;
     if (heap) {
@@ -4264,7 +4317,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         const auto serial = GuestMemory::UnwatchSerial();
         if (sparse) {
             syncRange(mirror->base, mirror->bytes);
-            if (GuestMemory::Watched(mirror->base, static_cast<std::size_t>(mirror->bytes))) generation = collectPieces(pieces);
+            if (mirrorWatched(*mirror)) generation = collectPieces(pieces);
         } else {
             prepareRefresh(*mirror, selected.address, selected.bytes);
             generation = GuestMemory::CollectWrites(selected.address, selected.bytes);
@@ -6511,21 +6564,46 @@ bool GuestBufferMemory::sparseHeapCandidate(const Region& region) {
 }
 
 ImportRun wholeReleasableRun(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
-    auto run = crossedRun(lease, begin, end);
-    if (run.ranges.empty()) return run;
     auto first = leasedIndexContaining(lease, begin);
-    auto last = first + run.ranges.size() - 1;
-    while (first > 0 && lease[first - 1]->releasable && continuesRun(*lease[first - 1], *lease[first])) --first;
-    while (last + 1 < lease.size() && lease[last + 1]->releasable && continuesRun(*lease[last], *lease[last + 1])) ++last;
+    if (first == lease.size()) return {};
+    auto low = lease[first]->allocationAddress;
+    auto high = low + lease[first]->allocationBytes;
+    const auto continues = [&](const GuestAllocations::Range& before, const GuestAllocations::Range& after) {
+        if (continuesRun(before, after)) return true;
+        if (!sameAccess(before, after)) return false;
+        for (const auto* range : {&before, &after}) {
+            const auto from = range->allocationAddress;
+            const auto to = from + range->allocationBytes;
+            if (from <= low && high <= to) {
+                low = from;
+                high = to;
+            }
+        }
+        return low <= before.address && after.address + after.bytes <= high;
+    };
+    auto last = first;
+    while (lease[last]->address + lease[last]->bytes < end) {
+        if (last + 1 == lease.size() || !continues(*lease[last], *lease[last + 1])) return {};
+        ++last;
+    }
+    if (first == last) return {};
+    while (first > 0 && lease[first - 1]->releasable && continues(*lease[first - 1], *lease[first])) --first;
+    while (last + 1 < lease.size() && lease[last + 1]->releasable && continues(*lease[last], *lease[last + 1])) ++last;
+    ImportRun run;
     run.base = lease[first]->address;
     run.bytes = lease[last]->address + lease[last]->bytes - run.base;
     run.ranges.assign(lease.begin() + static_cast<std::ptrdiff_t>(first), lease.begin() + static_cast<std::ptrdiff_t>(last) + 1);
     return run;
 }
 
-std::shared_ptr<const GuestAllocations::Range> joinedHeapRange(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
+std::shared_ptr<const GuestAllocations::Range> joinedHeapRange(const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end, Pieces& spans) {
     const auto run = wholeReleasableRun(lease, begin, end);
     if (run.ranges.size() < 2 || std::any_of(run.ranges.begin(), run.ranges.end(), [](const auto& range) { return !range->releasable; })) return nullptr;
+    for (const auto& range : run.ranges) {
+        if (!spans.empty() && spans.back().second == range->address) spans.back().second += range->bytes;
+        else spans.emplace_back(range->address, range->address + range->bytes);
+    }
+    if (spans.size() == 1) spans.clear();
     releaseExpiredJoinedHeaps();
     std::vector<std::shared_ptr<const GuestAllocations::Range>> superseded;
     std::shared_ptr<const GuestAllocations::Range> owner;
@@ -6564,22 +6642,31 @@ bool GuestBufferMemory::bindSparseMirror(Region& region, const GuestAllocations:
     const auto neededEnd = std::min(region.end, std::max(backedEnd, std::max(region.lastView, region.begin) + 4u));
     std::shared_ptr<const GuestAllocations::Range> owner;
     bool joined = false;
+    Pieces spans;
     if (const auto* range = containingRange(lease, region.begin, neededEnd); range != nullptr) {
         if (!range->releasable) return false;
         owner = leasedRangeOwner(lease, range->address);
     } else {
         joined = true;
-        owner = joinedHeapRange(lease, region.begin, neededEnd);
+        owner = joinedHeapRange(lease, region.begin, neededEnd, spans);
         if (owner == nullptr) return false;
     }
     std::vector<RefreshBlock> blocks;
     std::shared_ptr<ImageMirror> mirror;
+    static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
+    const auto rebuildsBefore = traceBig && joined ? MirrorCounters().rebuilds : 0;
+    const auto began = std::chrono::steady_clock::now();
     try {
-        mirror = acquireMirror(context, owner, blocks, true, 0, 0, joined);
+        mirror = acquireMirror(context, owner, blocks, true, 0, 0, joined, spans);
     } catch (const std::runtime_error& error) {
         static std::atomic<int> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[gpu] %s; copying the sparse heap instead\n", error.what());
         return false;
+    }
+    if (traceBig && joined) {
+        const auto milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        const bool rebuilt = MirrorCounters().rebuilds != rebuildsBefore;
+        if (rebuilt || mirror == nullptr || milliseconds >= 1.0) std::fprintf(stderr, "[bigbuf] joined sparse heap 0x%llx+0x%llx in %zu piece(s): %s in %.1f ms\n", static_cast<unsigned long long>(owner->address), static_cast<unsigned long long>(owner->bytes), spans.empty() ? std::size_t{1} : spans.size(), mirror == nullptr ? "not mirrored" : rebuilt ? "mirror built" : "mirror reused", milliseconds);
     }
     if (mirror != nullptr && mirror->heap && !mirror->sparse) {
         std::vector<ImageMirror*> whole{mirror.get()};
@@ -9236,8 +9323,10 @@ void storeSparse(ImageMirror& mirror, std::uint64_t address, std::span<const std
         if (from >= to || std::memcmp(current.data() + at, original.data() + at, static_cast<std::size_t>(to - from)) == 0) return;
         for (auto index = from / block - mirror.base / block; index <= (to - 1) / block - mirror.base / block; ++index) mirror.generations[static_cast<std::size_t>(index)] = 0;
     };
+    auto pieces = GuestMemory::DescribeCommitted(address, current.size(), true).ranges;
+    if (!mirror.spans.empty()) pieces = piecesWithin(pieces, mirror.spans);
     auto cursor = address;
-    for (const auto& [first, last] : GuestMemory::DescribeCommitted(address, current.size(), true).ranges) {
+    for (const auto& [first, last] : pieces) {
         forget(cursor, first);
         const auto at = static_cast<std::size_t>(first - address);
         const auto length = static_cast<std::size_t>(last - first);
