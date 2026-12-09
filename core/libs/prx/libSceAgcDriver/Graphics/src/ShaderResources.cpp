@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
@@ -3389,6 +3390,7 @@ DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const C
     result.layouts.split = split;
     result.layouts.main = context.descriptorCache->Layout(result.mainKey, descriptions[0], updateAfterBind, bindingFlags[0]);
     if (split) result.layouts.fragment = context.descriptorCache->Layout(result.fragmentKey, descriptions[1], updateAfterBind, bindingFlags[1]);
+    result.mainFlags = std::move(bindingFlags[0]);
     return result;
 }
 
@@ -3416,6 +3418,7 @@ ShaderRecompiler::PipelineIdentity DescribedPipelineIdentity(const ShaderRecompi
 }
 
 void ShaderResources::buildComplete() {
+    const HostStall::Scope stall;
     PerformanceTimer frameTiming("Resources.Complete");
     BuildLookups lookups;
     Require(!completed, "cannot update a published descriptor heap");
@@ -6085,12 +6088,21 @@ VkDescriptorSetLayout DescriptorCache::Layout(std::span<const std::uint32_t> key
     ++stats.layoutMisses;
     const auto layout = CreateSetLayout(context, bindings, updateAfterBind, flags);
     try {
+        layoutFlags.emplace(layout, std::vector<VkDescriptorBindingFlags>(flags.begin(), flags.end()));
         layouts.emplace(std::move(keyCopy), layout);
     } catch (...) {
+        layoutFlags.erase(layout);
         destroyLayout(context.device, layout, nullptr);
         throw;
     }
     return layout;
+}
+
+std::optional<std::vector<VkDescriptorBindingFlags>> DescriptorCache::BindingFlags(VkDescriptorSetLayout layout) const {
+    std::lock_guard lock(mutex);
+    const auto found = layoutFlags.find(layout);
+    if (found == layoutFlags.end()) return std::nullopt;
+    return found->second;
 }
 
 namespace {

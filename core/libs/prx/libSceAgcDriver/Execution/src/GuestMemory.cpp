@@ -4530,6 +4530,10 @@ void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes)
     compareMappedHook = hook;
 }
 
+void NoteCompareMapped(std::uint64_t address, std::size_t bytes) {
+    if (compareMappedHookArmed()) compareMappedHook(address, bytes);
+}
+
 Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return Compare::Equal;
     if (address == 0 || bytes.size() > std::numeric_limits<std::uintptr_t>::max() - address) return Compare::Unmapped;
