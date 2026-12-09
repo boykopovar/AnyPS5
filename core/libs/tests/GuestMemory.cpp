@@ -1906,6 +1906,7 @@ static void CheckNoOverwriteReservationRefusesAMappingMadeDuringTheLeaseWait() {
     void* range = nullptr;
     Require(sceKernelReserveVirtualRange(&range, page * 2, 0, 0) == 0);
     auto* base = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
     reservationGap = base + page;
     reservationGapClaimed = false;
     reservationPin = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
@@ -1923,7 +1924,7 @@ static void CheckNoOverwriteReservationRefusesAMappingMadeDuringTheLeaseWait() {
     Require(reservationGapClaimed && !threw && result == SCE_KERNEL_ERROR_ENOMEM);
     VirtualQueryInfo kept{};
     Require(sceKernelVirtualQuery(reservationGap, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && reservationGap[0] == 0x47);
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(reservationGap), page) == 0);
 }
 
 static void CheckHintInsideReservation() {
