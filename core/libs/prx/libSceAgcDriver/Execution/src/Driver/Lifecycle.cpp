@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "ShaderDiskCache.hpp"
@@ -169,6 +170,7 @@ Driver::~Driver() {
 
 void Driver::Shutdown() {
     stop();
+    raiseIndirectFault();
     std::lock_guard lock(mutex);
     rethrowFailure();
 }
@@ -233,6 +235,7 @@ void Driver::stop() {
     require(!onWorkerThread(), "worker cannot stop itself");
     std::lock_guard shutdownLock(shutdownMutex);
     if (stopped) return;
+    stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     if (!GuestMemory::StopHostWrites(1000)) std::fprintf(stderr, "[driver] a host write was still inside the driver's hook 1 s into the shutdown; stopping without waiting for it\n");
     LibcRequestShutdown_nid_postfix();
@@ -300,7 +303,8 @@ Driver::Driver() {
             try {
                 const auto current = Driver::Get().device.Load();
                 if (current == nullptr || current->ImportGuestMemory(ranges, generation, false)) return;
-                std::lock_guard lock(GuestMemory::GpuMutex());
+                std::unique_lock lock(GuestMemory::GpuMutex(), std::try_to_lock);
+                if (!lock.owns_lock()) return;
                 if (Driver::Get().device.Load() == current) current->ImportGuestMemory(ranges, generation, true);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[gpu] import of GPU memory at its mapping failed: %s\n", error.what());
@@ -349,6 +353,9 @@ void Driver::WaitIdle() {
         ReportFailure(waitFailure);
         std::rethrow_exception(waitFailure);
     }
+    raiseIndirectFault();
+    std::lock_guard lock(mutex);
+    rethrowFailure();
 }
 
 void Driver::WaitDeviceIdle() {
@@ -425,6 +432,24 @@ bool Driver::WaitSettledFor(std::chrono::milliseconds timeout) {
     return done;
 }
 
+bool Driver::WaitSettledAtReleasedRewindFor(std::uint32_t queue, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        {
+            std::lock_guard lock(mutex);
+            rethrowFailure();
+            checkStopping();
+            captureHold.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (parkedOnTitle(queue)) return true;
+            captureHold.store(false, std::memory_order_relaxed);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (queue == 0 && completionsPending()) reapCompletionLabels();
+        PollSleep();
+    }
+}
+
 bool Driver::SettledHeld() {
     std::lock_guard lock(mutex);
     return captureHold.load(std::memory_order_relaxed);
@@ -470,12 +495,32 @@ void Driver::WaitForPipelineJournal() {
     localDevice->WaitForPipelineJournalReplay();
 }
 
+void Driver::ResetReplayQueueState() {
+    std::lock_guard lock(mutex);
+    require(completed == accepted, "cannot reset replay queue state with submissions in flight");
+    queues.clear();
+    resetGraphics = false;
+}
+
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
     return {accepted, completed};
 }
 
+void Driver::raiseIndirectFault() {
+    const auto fault = Graphics::Recorder::IndirectFault();
+    if (fault.empty()) return;
+    ReportFailure(std::make_exception_ptr(std::runtime_error(fault)));
+    static_cast<void>(Graphics::Recorder::TakeIndirectFault());
+}
+
+std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
+    std::lock_guard lock(mutex);
+    return {completed + completedOutOfOrder.size(), packetsDone.load(std::memory_order_relaxed)};
+}
+
 void Driver::CheckFailure() {
+    raiseIndirectFault();
     if (failed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
         rethrowFailure();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/GuestUuid.hpp"
 #include "SceTypes.hpp"
 
 struct GuestAiocb {
@@ -40,15 +41,6 @@ struct KernelAuthInfo {
 };
 static_assert(sizeof(KernelAuthInfo) == 0x88);
 
-struct GuestUuid {
-    std::uint32_t timeLow;
-    std::uint16_t timeMid;
-    std::uint16_t timeHiAndVersion;
-    std::uint8_t clockSeqHiAndReserved;
-    std::uint8_t clockSeqLow;
-    std::uint8_t node[6];
-};
-
 extern "C" {
 
 int APS5_VABI aio_read_nid_postfix(GuestAiocb* aiocb);
@@ -79,6 +71,7 @@ int APS5_VABI chroot_nid_postfix(const char* path);
 int APS5_VABI symlink_nid_postfix(const char* target, const char* created);
 int APS5_VABI openat_nid_postfix(int fd, const char* path, int flags, ...);
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode);
+int APS5_VABI mkfifoat_nid_postfix(int fd, const char* path, std::uint16_t mode);
 int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag);
 int APS5_VABI lchmod_nid_postfix(const char* path, std::uint16_t mode);
 int APS5_VABI lchflags_nid_postfix(const char* path, std::uint64_t flags);
