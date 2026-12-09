@@ -225,7 +225,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedMultiprecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexTanh.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexArctangent.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexInverseTrig.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPrefix.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostAddressWait.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostEntropy.cpp
@@ -828,7 +828,7 @@ if(BUILD_TESTING)
         add_test(NAME windows_guest_main_stack COMMAND windows_guest_main_stack_tests)
         set_tests_properties(windows_guest_main_stack PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        if(Python3_Interpreter_FOUND)
+        if(Python3_Interpreter_FOUND AND ANYPS5_RELINKER_CLI)
             add_test(NAME windows_guest_main_stack_entry COMMAND ${Python3_EXECUTABLE}
                 ${LIBS_INCLUDE_DIR}/tests/test_windows_guest_main_stack.py $<TARGET_FILE:relinker> $<TARGET_FILE_DIR:libc>)
             set(relinkerTestTemp ${CMAKE_BINARY_DIR}/core/relinker/test-temp)

@@ -1310,9 +1310,9 @@ int APS5_VABI scePthreadCondattrGetclock(const PthreadCondattr* attr, KernelCloc
     if (!attr) return SCE_KERNEL_ERROR_EINVAL;
     PthreadCondattr localAttr{};
     if (!GuestCopyIn_nid_no_patch(&localAttr, attr, sizeof(localAttr)) || !localAttr) return SCE_KERNEL_ERROR_EINVAL;
-    if (!clockId) throw std::invalid_argument("scePthreadCondattrGetclock: null clock id");
+    if (!clockId) GuestFault_nid_no_patch(__func__);
     const auto val = localAttr->_clockid;
-    if (!GuestCopyOut_nid_no_patch(clockId, &val, sizeof(val))) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(clockId, &val, sizeof(val))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
