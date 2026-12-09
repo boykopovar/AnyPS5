@@ -319,7 +319,8 @@ void testStatEvent() {
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto& [path, value, text] = expected[i];
         const auto& property = converted.properties[i];
-        check(property.path == path && property.value == value && property.text == text, "a stat event property has the wrong path, value or text");
+        check(property.path == path && property.value == value && property.text == text && property.scalar == (path != "list"),
+              "a stat event property has the wrong path, value, text or scalar flag");
     }
 }
 
