@@ -28,6 +28,7 @@ std::array<Stripe, StripeCount>& StripeLocks() {
 alignas(64) std::atomic<std::uint32_t> fastPublishers{0};
 alignas(64) std::atomic<std::uint32_t> activeImports{0};
 alignas(64) std::atomic<std::uint32_t> waitingPublishers{0};
+alignas(64) std::atomic<std::uint32_t> waitingImports{0};
 std::atomic<std::uint32_t> drainingImports{0};
 std::atomic<std::uint64_t> fastPublications{0};
 std::atomic<std::uint64_t> stripedPublications{0};
@@ -210,7 +211,11 @@ ImportHold::ImportHold(const Stripes& stripes) : held(stripes) {
     }
     auto& locks = StripeLocks();
     for (std::uint32_t index = 0; index < StripeCount; ++index) {
-        if (held[index]) locks[index].mutex.lock();
+        if (!held[index]) continue;
+        if (locks[index].mutex.try_lock()) continue;
+        waitingImports.fetch_add(1, std::memory_order_acq_rel);
+        locks[index].mutex.lock();
+        waitingImports.fetch_sub(1, std::memory_order_acq_rel);
     }
     importHolds.fetch_add(1, std::memory_order_relaxed);
 }
@@ -241,6 +246,10 @@ Counters CountersForTest() {
 
 std::uint32_t WaitingPublishersForTest() {
     return waitingPublishers.load(std::memory_order_acquire);
+}
+
+std::uint32_t WaitingImportsForTest() {
+    return waitingImports.load(std::memory_order_acquire);
 }
 
 std::uint32_t DrainingImportsForTest() {

@@ -497,12 +497,10 @@ if(BUILD_TESTING)
     add_test_executable(red_zone_framer_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/RedZoneFramerTests.cpp)
     target_link_libraries(red_zone_framer_tests PRIVATE relinker_core)
     add_test(NAME red_zone_framer COMMAND red_zone_framer_tests)
-    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32) AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-        add_test_executable(red_zone_framer_execution_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/RedZoneFramerExecutionTests.cpp)
-        target_link_libraries(red_zone_framer_execution_tests PRIVATE relinker_core)
-        add_test(NAME red_zone_framer_execution COMMAND red_zone_framer_execution_tests)
-        set_tests_properties(red_zone_framer_execution PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
-    endif()
+    add_test_executable(red_zone_framer_execution_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/RedZoneFramerExecutionTests.cpp)
+    target_link_libraries(red_zone_framer_execution_tests PRIVATE relinker_core)
+    add_test(NAME red_zone_framer_execution COMMAND red_zone_framer_execution_tests)
+    set_tests_properties(red_zone_framer_execution PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
     add_test_executable(cli_args_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/cli/tests/CliArgsTests.cpp
@@ -828,6 +826,12 @@ if(BUILD_TESTING)
         add_test(NAME guest_own_tls_relocations COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_own_tls_relocations.py $<TARGET_FILE:relinker>)
         set_tests_properties(guest_own_tls_relocations PROPERTIES TIMEOUT 30)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
+           AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            add_test(NAME guest_tlsdesc COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_tlsdesc.py $<TARGET_FILE:relinker> ${CMAKE_CXX_COMPILER})
+            set_tests_properties(guest_tlsdesc PROPERTIES TIMEOUT 30)
+        endif()
         add_test(NAME optional_plt COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_optional_plt.py $<TARGET_FILE:relinker>)
         add_test(NAME optional_rela COMMAND ${Python3_EXECUTABLE}
@@ -1434,6 +1438,6 @@ if(BUILD_TESTING)
     set(relinkerTestTemp ${CMAKE_CURRENT_BINARY_DIR}/test-temp)
     file(MAKE_DIRECTORY ${relinkerTestTemp})
     get_property(relinkerTests DIRECTORY PROPERTY TESTS)
-    set_property(TEST ${relinkerTests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
-        "TMPDIR=set:${relinkerTestTemp};TEMP=set:${relinkerTestTemp};TMP=set:${relinkerTestTemp};PYTHONUTF8=set:1")
+    set_property(TEST ${relinkerTests} APPEND PROPERTY ENVIRONMENT
+        "TMPDIR=${relinkerTestTemp};TEMP=${relinkerTestTemp};TMP=${relinkerTestTemp};PYTHONUTF8=1")
 endif()
