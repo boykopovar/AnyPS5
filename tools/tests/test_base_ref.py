@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import base_ref
@@ -68,7 +69,7 @@ class BaseRefTests(unittest.TestCase):
         outside = self.repo / "outside"
         outside.mkdir()
         (outside / ".git").write_text("invalid gitdir\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+        with patch.dict(os.environ, {"LC_ALL": "C"}), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
             base_ref.resolve(outside)
 
     def test_no_base_branch_names_every_candidate(self):

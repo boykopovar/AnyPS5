@@ -616,7 +616,7 @@ class CountHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".git").write_text("invalid gitdir\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+            with patch.dict(os.environ, {"LC_ALL": "C"}), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
                 rebase_verify.default_onto(root)
 
     def test_default_onto_names_the_onto_option_when_no_base_branch_exists(self):
