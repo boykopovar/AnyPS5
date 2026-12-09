@@ -76,7 +76,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
             const auto localDevice = device.Load();
             recordDeferredLabels(localDevice.get(), submission.queue);
-            bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+            bool workOpen = Graphics::Recorder::WorkSinceSubmit();
             int reason = localDevice != nullptr ? 0 : 1;
             if (label.has_value()) {
                 const auto bytes = label->Bytes();
@@ -355,7 +355,8 @@ bool Driver::enqueueSampleDumpPacket(std::span<const std::uint32_t> packet, std:
             if (const auto localDevice = device.Load()) {
                 recordDeferredLabels(localDevice.get(), queue);
                 wrote = localDevice->DumpSamplesOnGpu(address, blocks);
-                if (!wrote) localDevice->WaitIdle();
+                if (wrote) Graphics::Recorder::NoteCommittedWork();
+                else localDevice->WaitIdle();
             }
         }
         if (!wrote) dumpSampleCounters(address, blocks);
@@ -569,7 +570,7 @@ void Driver::commitLabel(std::uint32_t queue, std::uint64_t address, std::span<c
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
-    bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+    bool workOpen = Graphics::Recorder::WorkSinceSubmit();
     int reason = localDevice != nullptr ? 0 : 1;
     if (!bytes.empty()) {
         const auto stamp = ++eventSerial;
