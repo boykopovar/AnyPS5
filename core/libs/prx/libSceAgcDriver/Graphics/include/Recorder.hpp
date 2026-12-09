@@ -30,6 +30,10 @@
 
 namespace AgcDriver::Graphics {
 
+inline bool QueryBatchesNeedFence(VkDriverId driver) {
+    return driver == VK_DRIVER_ID_MOLTENVK;
+}
+
 class Buffer;
 class DeviceBuffer;
 
@@ -1083,6 +1087,7 @@ private:
     }
     VkResult fenceStatus(VkFence fence) const { return function(getFenceStatus, "vkGetFenceStatus")(context.device, fence); }
     bool gpuDone(const Batch& batch) const;
+    VkFence takeFence();
     std::uint64_t readTimeline() const;
     void recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
     // Opens a batch when none is open, without closing a store run (Commands() does both).
