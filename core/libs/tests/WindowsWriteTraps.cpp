@@ -150,8 +150,33 @@ void CheckImport() {
         const GuestArena::HostImportAccess access(region.base, 2 * Page);
         Require(Protection(region.base) == PAGE_READWRITE && Protection(region.base + Page) == PAGE_READWRITE, "a host import scope did not open armed pages");
         Require(notices.load() == 1u && noticeLog[0].reason == GuestWriteTrapHost, "a host import scope over armed pages did not push a host notice");
+        Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 0u && Protection(region.base) == PAGE_READWRITE, "a page inside an open host import scope was armed");
     }
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 1u, "a page was not armed after its host import scope ended");
+    GuestWriteWatchDisarmWrites_nid_postfix(region.Address(), Page);
     Require(!GuestWriteWatchWritesArmed_nid_postfix(region.Address(), Page), "pages opened for an import still read as armed");
+}
+
+void CheckReadArmRace() {
+    Region region(Page);
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t, std::uintptr_t) {}), "no read trap resolver");
+    std::atomic<bool> done{false};
+    std::thread armer([&] {
+        while (!done.load(std::memory_order_relaxed)) GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page);
+    });
+    int taken = 0;
+    int stale = 0;
+    for (int round = 0; round < 20000; ++round) {
+        if (GuestWriteWatchTrapReads_nid_postfix(region.Address(), Page)) {
+            ++taken;
+            GuestWriteWatchReleaseReads_nid_postfix(region.Address(), Page);
+        }
+        if (GuestWriteWatchWritesArmed_nid_postfix(region.Address(), Page) && Protection(region.base) != PAGE_READONLY) ++stale;
+    }
+    done.store(true, std::memory_order_relaxed);
+    armer.join();
+    Require(stale == 0, "a write-trap run stayed armed over a writable page after a read trap took it, in " + std::to_string(stale) + " of 20000 rounds");
+    std::printf("read and arm race: %d read traps taken while another thread armed the page, no armed run left over a writable page\n", taken);
 }
 
 void CheckReadTrap() {
@@ -357,6 +382,7 @@ int main(int argc, char** argv) {
         else if (mode == "overlap") CheckOverlap();
         else if (mode == "host") CheckHostWrite();
         else if (mode == "readtrap") CheckReadTrap();
+        else if (mode == "readarmrace") CheckReadArmRace();
         else if (mode == "import") CheckImport();
         else if (mode == "reset") CheckReset();
         else if (mode == "refused") CheckRefused();

@@ -1285,12 +1285,15 @@ bool GuestArenaTryBeginHostWrite_nid_no_patch(void* pointer, std::size_t bytes) 
 
 #ifdef _WIN32
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
-    GuestWriteWatch::GuestWriteWatchOpenWriteTraps_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
-    return WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
+    GuestWriteWatch::GuestWriteWatchHoldWriteTraps_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes, true);
+    if (WindowsMappings::Get().BeginHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false)) return true;
+    GuestWriteWatch::GuestWriteWatchHoldWriteTraps_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
+    return false;
 }
 
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
+    GuestWriteWatch::GuestWriteWatchHoldWriteTraps_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
 }
 #endif
 

@@ -1931,6 +1931,7 @@ const bool g_opened = (Watch::Get(), true);
 constexpr std::uintptr_t PageBytes = 4096;
 
 void OpenWriteTraps(std::uintptr_t begin, std::uintptr_t end);
+void DropWriteTraps(std::uintptr_t begin, std::uintptr_t end);
 
 class TrapLock {
 public:
@@ -2013,10 +2014,10 @@ public:
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
         if (!readWrite(first, last)) return false;
-        if (!protect(first, last, PAGE_NOACCESS)) {
-            protect(first, last, PAGE_READWRITE);
-            return false;
-        }
+        const bool taken = protect(first, last, PAGE_NOACCESS);
+        if (!taken) protect(first, last, PAGE_READWRITE);
+        DropWriteTraps(first, last);
+        if (!taken) return false;
         _traps.push_back(std::move(trap));
         _trapping.store(true, std::memory_order_release);
         return true;
@@ -2440,6 +2441,37 @@ public:
         return true;
     }
 
+    void Drop(std::uintptr_t first, std::uintptr_t last) {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> dropped;
+        {
+            const std::lock_guard lock(_lock);
+            auto run = _armed.upper_bound(first);
+            if (run != _armed.begin()) --run;
+            while (run != _armed.end() && run->first < last) {
+                const auto runBegin = run->first;
+                const auto [runEnd, wasOpen] = run->second;
+                if (runEnd <= first) {
+                    ++run;
+                    continue;
+                }
+                run = _armed.erase(run);
+                const auto from = std::max(first, runBegin);
+                const auto to = std::min(last, runEnd);
+                if (runBegin < from) _armed.emplace(runBegin, Run{from, wasOpen});
+                if (to < runEnd) run = _armed.emplace(to, Run{runEnd, wasOpen}).first;
+                if (wasOpen) continue;
+                _pages.fetch_sub((to - from) / PageBytes, std::memory_order_relaxed);
+                _changes.fetch_add(1, std::memory_order_acq_rel);
+                dropped.emplace_back(from, to);
+            }
+        }
+        const auto sink = _sink.load(std::memory_order_acquire);
+        for (const auto& [runBegin, runEnd] : dropped) {
+            _hostOpened.fetch_add((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
+            if (sink != nullptr) sink(runBegin, runEnd, GuestWriteTrapHost);
+        }
+    }
+
     void Disarm(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
@@ -2605,6 +2637,10 @@ private:
 
 void OpenWriteTraps(std::uintptr_t begin, std::uintptr_t end) {
     WriteTraps::Get().OpenForHost(begin, end, GuestWriteTrapHost);
+}
+
+void DropWriteTraps(std::uintptr_t begin, std::uintptr_t end) {
+    WriteTraps::Get().Drop(begin, end);
 }
 #endif
 
@@ -3020,6 +3056,18 @@ void GuestWriteWatchOpenWriteTraps_nid_postfix(std::uintptr_t address, std::size
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
+#endif
+}
+
+void GuestWriteWatchHoldWriteTraps_nid_postfix(std::uintptr_t address, std::size_t bytes, bool hold) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    if (bytes == 0 || address + bytes <= address) return;
+    if (hold) WriteTraps::Get().BeginHostWrite(address, address + bytes);
+    else WriteTraps::Get().EndHostWrite(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    static_cast<void>(hold);
 #endif
 }
 
