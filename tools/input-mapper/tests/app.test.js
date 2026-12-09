@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {setImmediate} from 'node:timers/promises';
+import {translate} from '../i18n.js';
 import {settings as settingDefinitions} from '../validation.js';
 
 class MockElement extends EventTarget {
@@ -71,6 +72,7 @@ class MockElement extends EventTarget {
 function matches(node, selector) {
     if (selector.startsWith('.')) return node.className.split(/\s+/u).includes(selector.slice(1));
     if (selector === '[aria-invalid="true"]') return node.getAttribute('aria-invalid') === 'true';
+    if (selector === '[data-view]') return Object.hasOwn(node.dataset, 'view');
     const attr = /^\[data-action="([^"]+)"\]$/u.exec(selector);
     if (attr) return node.dataset.action === attr[1];
     return node.tagName === selector.toUpperCase();
@@ -87,6 +89,11 @@ async function setup(t, name) {
     };
     const root = new MockElement('body');
     for (const node of elements.values()) root.append(node);
+    for (const [, view] of html.matchAll(/<a\b[^>]*\bdata-view="([^"]+)"[^>]*>/gu)) {
+        const link = new MockElement('a');
+        link.dataset.view = view;
+        root.append(link);
+    }
     let dialogDecision = 'cancel';
     let dialogOpens = 0;
     const replaceDialog = get('replace-dialog');
@@ -104,7 +111,7 @@ async function setup(t, name) {
             getElementById: get,
             createElement: tag => new MockElement(tag),
             querySelector: selector => root.querySelector(selector),
-            querySelectorAll: selector => selector.startsWith('[data-i18n') || selector === '[data-view]' ? [] : root.querySelectorAll(selector)
+            querySelectorAll: selector => selector.startsWith('[data-i18n') ? [] : root.querySelectorAll(selector)
         },
         window: Object.assign(new EventTarget(), {scrollTo() {}}),
         navigator: {clipboard: {}},
@@ -143,6 +150,61 @@ async function setup(t, name) {
         }
     };
 }
+
+function viewLink(view) {
+    return document.querySelectorAll('[data-view]').find(link => link.dataset.view === view);
+}
+
+function viewClick(properties = {}) {
+    return Object.assign(new Event('click', {cancelable: true}), {button: 0}, properties);
+}
+
+test('view links handle an ordinary primary click in the current tab', async t => {
+    const app = await setup(t, 'view-link-primary');
+    const link = viewLink('configuration');
+    const click = viewClick();
+
+    assert.equal(app.get('configuration').hidden, true);
+    link.dispatchEvent(click);
+
+    assert.equal(click.defaultPrevented, true);
+    assert.equal(app.get('configuration').hidden, false);
+    assert.equal(app.get('mappings').hidden, true);
+    assert.equal(link.getAttribute('aria-current'), 'page');
+});
+
+for (const [name, properties] of [
+    ['Alt-click', {altKey: true}],
+    ['Ctrl-click', {ctrlKey: true}],
+    ['Command-click', {metaKey: true}],
+    ['Shift-click', {shiftKey: true}],
+    ['middle click', {button: 1}],
+    ['secondary click', {button: 2}]
+]) {
+    test('view links leave ' + name + ' to the browser', async t => {
+        const app = await setup(t, 'view-link-' + name);
+        const click = viewClick(properties);
+
+        viewLink('help').dispatchEvent(click);
+
+        assert.equal(click.defaultPrevented, false);
+        assert.equal(app.get('help').hidden, true);
+        assert.equal(app.get('mappings').hidden, false);
+    });
+}
+
+test('view links leave an already cancelled click alone', async t => {
+    const app = await setup(t, 'view-link-cancelled');
+    const click = viewClick();
+    click.preventDefault();
+    const preventDefault = t.mock.method(click, 'preventDefault');
+
+    viewLink('help').dispatchEvent(click);
+
+    assert.equal(preventDefault.mock.callCount(), 0);
+    assert.equal(app.get('help').hidden, true);
+    assert.equal(app.get('mappings').hidden, false);
+});
 
 for (const outcome of ['valid', 'invalid', 'failed']) {
     test(`a late ${outcome} read cannot affect a newer import`, async t => {
@@ -218,6 +280,29 @@ test('cancelling replacement keeps the previous import report hidden and preserv
     assert.equal(app.get('import-report').children.length, 0);
     assert.equal(app.get('status').textContent, '');
     assert.equal(app.get('preview').value, '');
+});
+
+test('a failed file read clears an earlier import report and preserves the mapping', async t => {
+    const app = await setup(t, 'import-read-error-report');
+    const original = 'Cross = KEY:F7\n';
+    await app.importFile('original.ini', original.repeat(2));
+    const report = app.get('import-report');
+    assert.equal(report.hidden, false);
+    assert.equal(report.children[0].textContent, 'Import read successfully');
+
+    const file = app.get('file');
+    file.files = [{name: 'utf16.ini', size: 2, async arrayBuffer() { return Uint8Array.of(0xff, 0xfe).buffer; }}];
+    file.dispatchEvent(new Event('change'));
+    await setImmediate();
+
+    assert.equal(app.get('status').textContent, 'Import failed: The file must be valid UTF-8 text.');
+    assert.equal(app.get('preview').value, original);
+    assert.equal(report.hidden, true);
+
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'fr';
+    select.dispatchEvent(new Event('change'));
+    assert.equal(report.hidden, true);
 });
 
 test('the import report is named by its translated heading', async t => {
@@ -494,6 +579,23 @@ test('a chord search result stays visible while changing its buttons in the open
     assert.equal(document.activeElement, search);
 });
 
+test('imported Turbo bindings show their mode and offer only compatible types', async t => {
+    const app = await setup(t, 'import-turbo');
+    await app.importFile('anyps5-input.ini', 'Cross = KEY:F\nCross = TURBO KEY:F\n');
+    const [held, turbo] = app.get('mappings').querySelector('[data-action="Cross"]').querySelectorAll('.binding');
+    const [type, value] = turbo.querySelectorAll('select');
+    assert.deepEqual(type.children.slice(1).map(option => [option.value, option.textContent]),
+        [['KEY', 'TURBO KEY'], ['MOUSE', 'TURBO MOUSE']]);
+    assert.equal(turbo.querySelector('.dropdown-value').textContent, 'TURBO KEY');
+    assert.equal(held.querySelector('.dropdown-value').textContent, 'KEY');
+    assert.ok(held.querySelector('select').children.some(option => option.value === 'WHEEL'));
+
+    value.value = 'Z';
+    value.dispatchEvent(new Event('change'));
+    assert.equal(app.get('download').disabled, false);
+    assert.equal(app.get('preview').value, 'Cross = KEY:F\nCross = TURBO KEY:Z\n');
+});
+
 test('controller overrides can be added, edited, disabled and inherited alongside imported settings', async t => {
     const app = await setup(t, 'controller-remaps');
     const control = name => {
@@ -522,6 +624,25 @@ test('controller overrides can be added, edited, disabled and inherited alongsid
     app.get('reset').click();
     await setImmediate();
     assert.equal(control('a').value, '');
+    assert.equal(app.get('preview').value, '');
+});
+
+test('restoring an imported controller override clears the discard prompt', async t => {
+    const app = await setup(t, 'restored-controller-remap');
+    await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:b = Cross\n');
+    const rows = app.get('controller-remaps').children;
+    const override = rows.find(row => row.querySelector('span').textContent === 'SDLButton:a').querySelector('select');
+
+    override.value = '';
+    override.dispatchEvent(new Event('change'));
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    override.value = 'Circle';
+    override.dispatchEvent(new Event('change'));
+    app.get('reset').click();
+    await setImmediate();
+
+    assert.equal(app.dialogOpens(), 0);
     assert.equal(app.get('preview').value, '');
 });
 
@@ -582,6 +703,30 @@ test('settings preserve imported spellings and keep edits across locale changes'
     app.get('copy').click();
     await setImmediate();
     assert.equal(copied, expected);
+});
+
+test('numeric edits accept the editor language decimal separator', async t => {
+    const app = await setup(t, 'localized-decimal-settings');
+    editInputSetting(app, 'MouseSensitivity', '1,5');
+    assert.equal(app.get('download').disabled, true);
+
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'fr';
+    select.dispatchEvent(new Event('change'));
+    editInputSetting(app, 'MouseSensitivity', '1,5');
+    const expected = 'MouseSensitivity = 1.5\n';
+    assert.equal(app.get('preview').value, expected);
+    assert.equal(app.get('download').disabled, false);
+
+    await app.importFile('localized.ini', 'MouseSensitivity = 1,5\n');
+    assert.equal(app.get('import-report').children[0].textContent, translate('fr', 'importRejected'));
+    assert.equal(app.get('preview').value, expected);
+
+    for (const value of ['1,5.0', '11,1']) {
+        editInputSetting(app, 'MouseSensitivity', value);
+        assert.equal(inputSetting(app, 'MouseSensitivity').getAttribute('aria-invalid'), 'true');
+        assert.equal(app.get('download').disabled, true);
+    }
 });
 
 test('setting hints give the accepted range and built-in value in the interface language', async t => {

@@ -100,7 +100,7 @@ void execution() {
         for (const auto width : kWidths) {
             for (const Bytes tail : {Bytes{0x06}, Bytes{0x46, 0x10}, Bytes{0x84, 0x24, 0x40, 0, 0, 0}, Bytes{0x84, 0x24, 0xF8, 0xFF, 0xFF, 0xFF}, Bytes{0x04, 0xCA}, Bytes{0x85, 0x10, 0, 0, 0}, Bytes{0x05, 0, 0, 0, 0}}) {
                 for (std::uint8_t reg = 0; reg < 16; ++reg) {
-                    if (reg == 4 || reg == 6 || reg == 1 || reg == 2 || reg == 5) continue;
+                    if (reg == 6 || reg == 1 || reg == 2 || reg == 5) continue;
                     for (const auto value : values) {
                         const auto bytes = site(store, width, reg, tail);
                         const auto operands = *Codegen::DecodeMovbe(bytes.data(), bytes.size());
@@ -134,17 +134,17 @@ void execution() {
                             }
                             if ((trial.Flags & (LoweringExecution::kFlagMask | 0x14u)) != (flags & (LoweringExecution::kFlagMask | 0x14u)))
                                 throw std::runtime_error(describe + ": flags changed");
-                            if (store && !redZoneMemory) {
+                            if (!redZoneMemory) {
                                 std::uint64_t memory = 0;
                                 if (stackMemory) memory = trial.StackSlot;
                                 else std::memcpy(&memory, execution.Memory(), sizeof(memory));
-                                const auto wanted = stored(width, initial, value);
+                                const auto wanted = store ? stored(width, initial, trial.Input[reg]) : initial;
                                 if (memory != wanted)
                                     throw std::runtime_error(describe + ": memory is " + std::to_string(memory) + ", wanted " + std::to_string(wanted));
                             }
                             for (std::size_t index = 0; index < trial.RedZone.size(); ++index) {
                                 const auto wanted = store && redZoneMemory && index + 1 == trial.RedZone.size()
-                                    ? stored(width, LoweringExecution::kSentinel, value)
+                                    ? stored(width, LoweringExecution::kSentinel, trial.Input[reg])
                                     : LoweringExecution::kSentinel;
                                 require(trial.RedZone[index] == wanted, "MOVBE changed unexpected stack memory");
                             }
