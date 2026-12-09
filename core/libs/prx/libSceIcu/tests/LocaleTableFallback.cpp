@@ -353,6 +353,14 @@ void CheckLineOrientation() {
             uloc_getLineOrientation(std::string_view(id) == "i-default@currency=EUR" ? "de@currency=EUR" : moduleDefault, &hostStatus);
             Require(guestStatus == static_cast<std::int32_t>(hostStatus), "i-default status matches the module default's");
         }
+        for (const char* tag : {"i-default", "i-default-extra"}) {
+            std::int32_t guestStatus = 0;
+            const std::int32_t guest = uloc_getLineOrientation_nid_postfix(tag, &guestStatus);
+            UErrorCode hostStatus = U_ZERO_ERROR;
+            const std::int32_t host = uloc_getLineOrientation(tag, &hostStatus);
+            Require(guest == ULOC_LAYOUT_BTT && guest == host, "an i-default language tag is the English private use locale");
+            Require(guestStatus == static_cast<std::int32_t>(hostStatus), "an i-default language tag status matches native ICU");
+        }
     }
     std::int32_t resetStatus = 0;
     uloc_setDefault_nid_postfix(nullptr, &resetStatus);

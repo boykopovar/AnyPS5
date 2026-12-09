@@ -258,15 +258,12 @@ std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId,
     if (localeId && !CopyInCString(localeId, copiedLocale)) GuestFault_nid_no_patch(__func__);
     UErrorCode local = static_cast<UErrorCode>(incoming);
     std::int32_t result = ULOC_LAYOUT_UNKNOWN;
-    std::string requested = localeId ? copiedLocale : std::string(Icu::DefaultLocaleName());
-    if (localeId && requested != "i-default" && Icu::DefaultLocaleId(requested.c_str())) {
-        std::string replacement = Icu::DefaultLocaleName();
-        if (const auto at = requested.find('@'); at != std::string::npos)
-            replacement = replacement.substr(0, replacement.find('@')) + requested.substr(at);
-        requested = std::move(replacement);
-    }
+    std::int32_t resolveStatus = incoming;
+    const std::string requested = localeId ? Icu::ResolveDefaultLocaleId(copiedLocale.c_str(), &resolveStatus)
+                                           : std::string(Icu::DefaultLocaleName());
+    if (resolveStatus > 0) local = static_cast<UErrorCode>(resolveStatus);
     std::array<char, ULOC_FULLNAME_CAPACITY + 1> canonical{};
-    uloc_canonicalize(requested.c_str(), canonical.data(), ULOC_FULLNAME_CAPACITY, &local);
+    if (U_SUCCESS(local)) uloc_canonicalize(requested.c_str(), canonical.data(), ULOC_FULLNAME_CAPACITY, &local);
     if (U_SUCCESS(local)) {
         std::int32_t length = 0;
         const UChar* value = uloc_getTableStringWithFallback(nullptr, canonical.data(), "layout", nullptr, "lines", &length, &local);
