@@ -49,6 +49,8 @@ python3 tools/frame_timing_report.py "/path/to/title working directory/frame-tim
 ```
 
 
+Use `--from` and `--to` for inclusive offsets in seconds from the first logged flip. Exit status 1 means the
+window contains no logged flips. A window with flips can still report no stages if `--match` filters them all out.
 The match is a case-sensitive substring of the stage name and limits the displayed stages. The denominator for
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
