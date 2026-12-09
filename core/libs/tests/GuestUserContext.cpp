@@ -728,6 +728,7 @@ void CheckMakecontextPointers() {
     auto* const missing = reinterpret_cast<UserUcontext*>(unreadable + page);
     Require(Faults([&] { makecontext_nid_postfix(missing, &EntryThunk, 0); }), "makecontext faults on an unreadable context");
     auto* const straddling = reinterpret_cast<UserUcontext*>(unreadable + page - sizeof(UserUcontext) / 2);
+    std::memcpy(straddling, &captured, sizeof(UserUcontext) / 2);
     Require(Faults([&] { makecontext_nid_postfix(straddling, &EntryThunk, 0); }), "makecontext faults on a context that runs into an unreadable page");
 
     std::uint8_t* const readOnly = AllocatePages(page);
@@ -767,6 +768,17 @@ void CheckMakecontextPointers() {
         "makecontext sets the registers of a context whose fpstate is read-only");
     Require(std::memcmp(beforeFpstate->mcontext.fpstate, captured.mcontext.fpstate, sizeof(captured.mcontext.fpstate)) == 0,
         "makecontext leaves the fpstate of the context as it was");
+
+    std::uint8_t* const readThrough = AllocatePages(page * 2);
+    constexpr std::size_t consumed = offsetof(UserUcontext, stackSize) + sizeof(captured.stackSize);
+    UserUcontext* const endsAtStackSize = reinterpret_cast<UserUcontext*>(readThrough + page - consumed);
+    std::memcpy(endsAtStackSize, &captured, consumed);
+    ProtectPages(readThrough + page, page, false);
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtStackSize, &EntryThunk, 0); }),
+        "makecontext reads only mc_len, the stack pointer and the stack size, so a context that is unreadable after them still works");
+    Require(endsAtStackSize->mcontext.rdi == reinterpret_cast<std::uint64_t>(endsAtStackSize) && endsAtStackSize->mcontext.rip != captured.mcontext.rip &&
+            endsAtStackSize->mcontext.rsp == endsAtStackSize->mcontext.rbx && endsAtStackSize->mcontext.rbp == 0,
+        "makecontext sets the registers of a context that is unreadable after the stack size");
 
     std::uint8_t* const frozenStack = AllocatePages(page);
     ProtectPages(frozenStack, page, true);
