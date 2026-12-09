@@ -324,24 +324,6 @@ endif()
 
 include(prx/libSceFreeType/PostScriptInfo.cmake)
 
-if(APS5_ENABLE_TRACY)
-    set_target_properties(TracyClient PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-            LIBRARY_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-            ARCHIVE_OUTPUT_DIRECTORY ${IMPLIB_DIR}
-    )
-    set(TRACY_CLIENT_COPIED ${CMAKE_CURRENT_BINARY_DIR}/TracyClient.copied)
-    add_custom_command(
-            OUTPUT ${TRACY_CLIENT_COPIED}
-            COMMAND ${CMAKE_COMMAND} -E make_directory ${PATCHED_DIR}
-            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:TracyClient> ${PATCHED_DIR}
-            COMMAND ${CMAKE_COMMAND} -E touch ${TRACY_CLIENT_COPIED}
-            DEPENDS TracyClient
-            COMMENT "Copying the Tracy client next to the patched libraries"
-    )
-    list(APPEND PATCHED_OUTPUTS ${TRACY_CLIENT_COPIED})
-endif()
-
 if(TARGET mimalloc AND WIN32)
     add_executable(pe_import_first ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirstMain.cpp ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirst.cpp)
     target_compile_features(pe_import_first PRIVATE cxx_std_20)
@@ -378,6 +360,23 @@ include(prx/libSceFreeType/BuildInfo.cmake)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PatchedRuntimeTargets.cmake)
 add_patched_runtime_targets(libs ${PATCHED_OUTPUTS})
+
+if(APS5_ENABLE_TRACY)
+    set_target_properties(TracyClient PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
+            LIBRARY_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
+            ARCHIVE_OUTPUT_DIRECTORY ${IMPLIB_DIR}
+    )
+    add_custom_target(libs_TracyClient
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${PATCHED_DIR}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:TracyClient>" "${PATCHED_DIR}"
+            DEPENDS TracyClient
+            COMMENT "Checking the Tracy client next to the patched libraries"
+            VERBATIM
+    )
+    add_dependencies(libs libs_TracyClient)
+endif()
+
 include(prx/libSceLibreSsl/ErrorQueue.cmake)
 include(prx/libSceLibreSsl/MemoryBio.cmake)
 include(prx/libSceLibreSsl/Cmac.cmake)
