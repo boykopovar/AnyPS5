@@ -28,6 +28,8 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -2617,9 +2619,56 @@ void RunPointerArmTests(AgcDriver::VulkanDevice& device, bool copies) {
 
 enum class PointerMask { LaneAnd, High, HighSecond, HighSecondLane, LaneNot };
 
-void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
+using PointerRecords = std::array<std::array<std::uint32_t, 64>, 2>;
+
+class FarPointerRecords {
+public:
+    explicit FarPointerRecords(std::uint64_t above) {
+        for (std::uint64_t hint = 0x7a0000000000ull; hint >= 0x100000000000ull && block == nullptr; hint -= 0x80000000000ull) {
+#ifdef _WIN32
+            block = VirtualAlloc(reinterpret_cast<void*>(hint), Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+            block = mmap(reinterpret_cast<void*>(hint), Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (block == MAP_FAILED) block = nullptr;
+#endif
+            if (block != nullptr && (reinterpret_cast<std::uintptr_t>(block) >> 32u) <= above) release();
+        }
+        Require(block != nullptr, "pointer table with far records: cannot map the records at an address whose high word exceeds the table");
+        records = new (block) PointerRecords{};
+    }
+
+    ~FarPointerRecords() { release(); }
+
+    FarPointerRecords(const FarPointerRecords&) = delete;
+    FarPointerRecords& operator=(const FarPointerRecords&) = delete;
+
+    PointerRecords& Records() { return *records; }
+
+private:
+    static constexpr std::size_t Bytes = 65536;
+
+    void release() {
+        if (block == nullptr) return;
+#ifdef _WIN32
+        VirtualFree(block, 0, MEM_RELEASE);
+#else
+        munmap(block, Bytes);
+#endif
+        block = nullptr;
+    }
+
+    void* block = nullptr;
+    PointerRecords* records = nullptr;
+};
+
+void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape, bool farRecords = false) {
     Fill();
-    alignas(256) std::array<std::array<std::uint32_t, 64>, 2> records{};
+    constexpr std::uint32_t TableBytes = 64u;
+    constexpr std::uint32_t FarTableBytes = 48u;
+    alignas(256) PointerRecords localRecords{};
+    std::optional<FarPointerRecords> farBlock;
+    if (farRecords) farBlock.emplace(FarTableBytes);
+    PointerRecords& records = farRecords ? farBlock->Records() : localRecords;
     alignas(256) std::array<std::uint32_t, 16> second{};
     Table = {};
     Keys = {};
@@ -2634,9 +2683,9 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
     const auto secondBuffer = Buffer(second.data() + 8u, 32u);
     std::copy(secondBuffer.begin(), secondBuffer.end(), second.begin());
     std::span<const std::uint32_t> code = shape == PointerMask::LaneAnd ? std::span<const std::uint32_t>(PointerLaneAndCode) : shape == PointerMask::High ? std::span<const std::uint32_t>(PointerHighCode) : shape == PointerMask::LaneNot ? std::span<const std::uint32_t>(PointerLaneNotCode) : shape == PointerMask::HighSecondLane ? std::span<const std::uint32_t>(PointerHighSecondLaneCode) : std::span<const std::uint32_t>(PointerHighSecondCode);
-    const std::string name = shape == PointerMask::LaneAnd ? "pointer table with lane-mask ANDs" : shape == PointerMask::High ? "pointer table with a high-word Phi" : shape == PointerMask::LaneNot ? "pointer table with a lane bit cleared from a lane mask" : shape == PointerMask::HighSecondLane ? "pointer table with a second-buffer high word under a lane-mask low word" : "pointer table with a high word from a second buffer";
+    const std::string name = farRecords ? "pointer table with a high-word Phi over far records" : shape == PointerMask::LaneAnd ? "pointer table with lane-mask ANDs" : shape == PointerMask::High ? "pointer table with a high-word Phi" : shape == PointerMask::LaneNot ? "pointer table with a lane bit cleared from a lane mask" : shape == PointerMask::HighSecondLane ? "pointer table with a second-buffer high word under a lane-mask low word" : "pointer table with a high word from a second buffer";
     const auto run = [&] {
-        const auto table = Buffer(Table.data(), 64u);
+        const auto table = Buffer(Table.data(), farRecords ? FarTableBytes : TableBytes);
         const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
         const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
         const auto secondAddress = reinterpret_cast<std::uintptr_t>(second.data());
@@ -2677,6 +2726,14 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
     const auto taken = run();
     Require(!Faulted(taken), name + ": the record's pointer faulted:\n" + taken.log);
     for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(taken, group, Lanes, sampled(group), name + ": the T# read through the record's pointer in a waterfall loop");
+    if (farRecords) {
+        Keys[3] = 2u;
+        const auto again = run();
+        Keys[3] = 0u;
+        Require(!Faulted(again) && again.words == taken.words, name + ": a second read of the same record's high word changed the result:\n" + again.log);
+        std::puts((name + ": a T# through a record pointer whose high word is larger than the table checked").c_str());
+        return;
+    }
     const bool recordsBelow4GiB = (reinterpret_cast<std::uintptr_t>(records.data()) >> 32u) == 0u;
     const auto outside = [&](std::uint32_t selector, std::uint32_t arm, std::uint32_t variant, const std::string& what) {
         Keys[selector] = arm;
@@ -4450,6 +4507,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high") == 0) {
             RunPointerMaskTests(*device, PointerMask::High);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high-far") == 0) {
+            RunPointerMaskTests(*device, PointerMask::High, true);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high-second-lane") == 0) {
