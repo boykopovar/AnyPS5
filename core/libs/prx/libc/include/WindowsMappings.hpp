@@ -1441,24 +1441,42 @@ private:
         const auto run = std::prev(residentRuns.upper_bound(address));
         if (observed) run->second.writeObserved = true;
         forgetClean(run->first, run->second.end);
-        auto first = views.lower_bound(run->first);
-        while (first != views.end() && first->first < run->second.end) {
-            const auto begin = first->first;
-            auto end = begin;
-            const auto protection = first->second.protection;
-            auto next = first;
-            bool armed = false;
-            do {
-                armed = armed || next->second.armed != 0;
-                end = std::min(next->first + pageBytes, run->second.end);
-                ++next;
-            } while (next != views.end() && next->first == end && end < run->second.end && next->second.protection == protection);
-            if (armed) {
-                DWORD previous;
-                if (!VirtualProtect(reinterpret_cast<void*>(begin), end - begin, protection, &previous)) fail("resume resident guest writes");
+        std::uintptr_t spanBegin = 0;
+        std::uintptr_t spanEnd = 0;
+        DWORD spanProtection = 0;
+        const auto flush = [&] {
+            if (spanBegin == spanEnd) return;
+            DWORD previous;
+            if (!VirtualProtect(reinterpret_cast<void*>(spanBegin), spanEnd - spanBegin, spanProtection, &previous)) fail("resume resident guest writes");
+            spanBegin = spanEnd = 0;
+        };
+        for (auto it = views.lower_bound(run->first); it != views.end() && it->first < run->second.end; ++it) {
+            const std::uint8_t armedMask = it->second.armed;
+            it->second.armed = 0;
+            if (armedMask == 0) {
+                flush();
+                continue;
             }
-            for (; first != next; ++first) first->second.armed = 0;
+            const auto protection = it->second.protection;
+            for (std::size_t sub = 0; sub < subpages; ++sub) {
+                const std::uintptr_t subAddr = it->first + sub * subpageBytes;
+                if (subAddr >= run->second.end) break;
+                const std::uintptr_t subEnd = std::min(subAddr + subpageBytes, run->second.end);
+                if ((armedMask & (1u << sub)) != 0) {
+                    if (spanBegin != spanEnd && spanEnd == subAddr && spanProtection == protection) {
+                        spanEnd = subEnd;
+                    } else {
+                        flush();
+                        spanBegin = subAddr;
+                        spanEnd = subEnd;
+                        spanProtection = protection;
+                    }
+                } else {
+                    flush();
+                }
+            }
         }
+        flush();
     }
 
     static bool committedPrivate(std::uintptr_t address, std::uintptr_t end) {
