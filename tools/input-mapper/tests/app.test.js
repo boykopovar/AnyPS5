@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {setImmediate} from 'node:timers/promises';
+import {translate} from '../i18n.js';
 import {settings as settingDefinitions} from '../validation.js';
 
 class MockElement extends EventTarget {
@@ -679,6 +680,30 @@ test('settings preserve imported spellings and keep edits across locale changes'
     app.get('copy').click();
     await setImmediate();
     assert.equal(copied, expected);
+});
+
+test('numeric edits accept the editor language decimal separator', async t => {
+    const app = await setup(t, 'localized-decimal-settings');
+    editInputSetting(app, 'MouseSensitivity', '1,5');
+    assert.equal(app.get('download').disabled, true);
+
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'fr';
+    select.dispatchEvent(new Event('change'));
+    editInputSetting(app, 'MouseSensitivity', '1,5');
+    const expected = 'MouseSensitivity = 1.5\n';
+    assert.equal(app.get('preview').value, expected);
+    assert.equal(app.get('download').disabled, false);
+
+    await app.importFile('localized.ini', 'MouseSensitivity = 1,5\n');
+    assert.equal(app.get('import-report').children[0].textContent, translate('fr', 'importRejected'));
+    assert.equal(app.get('preview').value, expected);
+
+    for (const value of ['1,5.0', '11,1']) {
+        editInputSetting(app, 'MouseSensitivity', value);
+        assert.equal(inputSetting(app, 'MouseSensitivity').getAttribute('aria-invalid'), 'true');
+        assert.equal(app.get('download').disabled, true);
+    }
 });
 
 test('setting hints give the accepted range and built-in value in the interface language', async t => {
