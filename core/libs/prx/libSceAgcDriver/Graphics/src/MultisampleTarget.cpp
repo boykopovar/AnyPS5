@@ -2065,6 +2065,7 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
     RequireNoResidentDepthRead_nid_no_patch(target.address, static_cast<std::size_t>(bytes), std::nullopt, true, DepthReadCause::Attachment);
     SynchronizeMultisampleTargetRead_nid_no_patch(target.address, static_cast<std::size_t>(bytes));
     requireUnowned();
+    GuestMemory::MaterializeKnownZero(target.address, static_cast<std::size_t>(bytes));
     std::vector<std::byte> snapshot(static_cast<std::size_t>(bytes));
     GuestMemory::Read(target.address, snapshot);
     requireUnowned();
