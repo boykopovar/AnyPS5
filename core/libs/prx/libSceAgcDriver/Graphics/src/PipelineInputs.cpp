@@ -23,7 +23,7 @@ struct TargetFlag {
     bool ShaderRecompiler::SpirvTarget::*member;
 };
 
-constexpr std::array<TargetFlag, 13> targetFlags{{
+constexpr std::array<TargetFlag, 14> targetFlags{{
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
@@ -37,6 +37,7 @@ constexpr std::array<TargetFlag, 13> targetFlags{{
     {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
     {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
+    {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
@@ -452,7 +453,7 @@ PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request) {
 PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarget& target) {
     PipelineInputTarget fields;
     for (const auto& flag : targetFlags) fields.emplace_back(flag.name, target.*flag.member ? 1u : 0u);
-    fields.emplace_back(BindlessImagesName, 0u);
+    fields.emplace_back(BindlessImagesName, target.bindlessImages ? 1u : 0u);
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) fields.emplace_back(storageReadFormatNames[index], target.storageReadFormats[index]);
     fields.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
     return fields;
