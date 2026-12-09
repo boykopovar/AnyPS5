@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -262,11 +263,17 @@ public:
         if (clamped) ++clampedCases;
     }
 
-    void RequireSpecialized() const {
-        Require(sides[Specialized].modules.size() > 1u, std::string("buffer descriptor differential: every V# of ") + current->name + " compiled to one specialized module, so the specialized side did not specialize");
+    void RequireSpecialized() {
+        const bool runtimeWords = ShaderRecompiler::PipelineSpecialization::RuntimeBufferStride(true) && ShaderRecompiler::PipelineSpecialization::RuntimeBufferFormat(true, !current->formatted);
+        const bool runtimeAlignment = ShaderRecompiler::PipelineSpecialization::RuntimeBufferAlignment(true, !current->store);
+        const auto modules = sides[Specialized].modules.size();
+        if (!runtimeWords) Require(modules > 1u, std::string("buffer descriptor differential: every V# of ") + current->name + " compiled to one specialized module, although the specialized side folds V# dword 1 or dword 3 into specialization constants, so the specialized side did not specialize");
+        if (runtimeWords && runtimeAlignment) Require(modules == 1u, std::string("buffer descriptor differential: the specialized side reads every V# field of ") + current->name + " at run time, yet built " + std::to_string(modules) + " modules");
+        if (runtimeWords) ++runtimeFieldPrograms;
     }
 
     std::uint64_t Cases() const { return cases; }
+    std::uint64_t RuntimeFieldPrograms() const { return runtimeFieldPrograms; }
     std::uint64_t Clamped() const { return clampedCases; }
     std::uint64_t Refusals() const { return refusals; }
     std::uint64_t Stops() const { return stops; }
@@ -339,6 +346,7 @@ private:
     std::array<Side, SideCount> sides;
     std::uint64_t runtimePipelines = 0;
     std::uint64_t cases = 0;
+    std::uint64_t runtimeFieldPrograms = 0;
     std::uint64_t clampedCases = 0;
     std::uint64_t refusals = 0;
     std::uint64_t stops = 0;
@@ -524,6 +532,7 @@ int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        device->WaitForPipelineJournalReplay();
         GuestBlock guest;
         std::uint32_t state = 0x2545f491u;
         const auto next = [&state] {
@@ -551,7 +560,7 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "type") TypeMatrix(differential, guest);
         if (only.empty() || only == "reserved") ReservedSelectorMatrix(differential, guest);
         if (only.empty() || only == "vertex") VertexAttributeRefusal(*device, guest);
-        std::printf("buffer descriptor differential: %llu cases, %llu words written by the specialized side; against the specialized side, %llu comparisons clamped to the specialized binding, %llu refused by the specialized side and stopped at run time, %llu FORMAT 0 loads stopped at run time; %llu differ\n", static_cast<unsigned long long>(differential.Cases()), static_cast<unsigned long long>(differential.Written()), static_cast<unsigned long long>(differential.Clamped()), static_cast<unsigned long long>(differential.Refusals()), static_cast<unsigned long long>(differential.Stops()), static_cast<unsigned long long>(differential.DifferenceCount()));
+        std::printf("buffer descriptor differential: %llu cases, %llu words written by the specialized side; against the specialized side, %llu comparisons clamped to the specialized binding, %llu refused by the specialized side and stopped at run time, %llu FORMAT 0 loads stopped at run time; %llu program matrices whose specialized side reads V# dwords 1 and 3 at run time; %llu differ\n", static_cast<unsigned long long>(differential.Cases()), static_cast<unsigned long long>(differential.Written()), static_cast<unsigned long long>(differential.Clamped()), static_cast<unsigned long long>(differential.Refusals()), static_cast<unsigned long long>(differential.Stops()), static_cast<unsigned long long>(differential.RuntimeFieldPrograms()), static_cast<unsigned long long>(differential.DifferenceCount()));
         for (const auto& difference : differential.Differences()) std::printf("difference: %s\n", difference.c_str());
         return differential.DifferenceCount() == 0u ? 0 : 1;
     } catch (const std::exception& error) {
