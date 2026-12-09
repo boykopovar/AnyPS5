@@ -64,6 +64,8 @@ struct ColorTarget {
     bool dccPipeAligned = false;
     std::uint64_t cmaskAddress = 0;
     std::size_t cmaskBytes = 0;
+    std::uint32_t cmaskSlice = 0;
+    std::size_t cmaskSliceBytes = 0;
     bool cmaskFastClear = false;
     bool fmaskCompression = false;
     std::uint32_t eqaaFragments = 0;
@@ -311,6 +313,7 @@ std::size_t CmaskBytes(std::uint32_t width, std::uint32_t height);
 std::uint32_t ColorWriteMask(const Registers& context);
 VkFormat ColorTargetDccClearFormat(const ColorTarget& color);
 GuestTextureResource SurfaceForTarget(const ColorTarget& color);
+std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice);
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color);
 
 struct ColorMetadataPass {
