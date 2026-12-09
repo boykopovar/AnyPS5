@@ -18,7 +18,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -227,7 +227,9 @@ constexpr unsigned char Sha256Message0[] {
 
 constexpr unsigned char PublicExponent[] {1, 0, 1};
 
-std::unordered_set<void*> live;
+std::unordered_map<void*, std::size_t> live;
+constexpr std::size_t GuardBytes = 256;
+constexpr unsigned char GuardValue = 0xa5;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -285,26 +287,42 @@ public:
     unsigned char* bytes = nullptr;
 };
 
-void* APS5_VABI HeapAllocate(std::size_t size) {
-    void* pointer = std::malloc(size == 0 ? 1 : size);
-    if (pointer) live.insert(pointer);
+void* Track(void* pointer, std::size_t size) {
+    if (!pointer) return nullptr;
+    std::memset(static_cast<unsigned char*>(pointer) + size, GuardValue, GuardBytes);
+    live.emplace(pointer, size);
     return pointer;
+}
+std::size_t Untrack(void* pointer) {
+    const auto found = live.find(pointer);
+    Require(found != live.end());
+    const std::size_t size = found->second;
+    const auto* guard = static_cast<const unsigned char*>(pointer) + size;
+    Require(std::all_of(guard, guard + GuardBytes, [](unsigned char value) { return value == GuardValue; }));
+    live.erase(found);
+    return size;
+}
+
+void* APS5_VABI HeapAllocate(std::size_t size) {
+    return Track(std::malloc(size + GuardBytes), size);
 }
 void APS5_VABI HeapRelease(void* pointer) {
     if (!pointer) return;
-    Require(live.erase(pointer) == 1);
+    Untrack(pointer);
     std::free(pointer);
 }
 void* APS5_VABI HeapCallocate(std::size_t count, std::size_t size) {
-    void* pointer = std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
-    if (pointer) live.insert(pointer);
-    return pointer;
+    Require(size == 0 || count <= (std::numeric_limits<std::size_t>::max() - GuardBytes) / size);
+    return Track(std::calloc(1, count * size + GuardBytes), count * size);
 }
 void* APS5_VABI HeapReallocate(void* pointer, std::size_t size) {
-    if (pointer) Require(live.erase(pointer) == 1);
-    void* moved = std::realloc(pointer, size == 0 ? 1 : size);
-    if (moved) live.insert(moved);
-    return moved;
+    const std::size_t previous = pointer ? Untrack(pointer) : 0;
+    void* moved = std::realloc(pointer, size + GuardBytes);
+    if (!moved) {
+        if (pointer) Track(pointer, previous);
+        return nullptr;
+    }
+    return Track(moved, size);
 }
 void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
 void* APS5_VABI UnexpectedRealign(void*, std::size_t, std::size_t) { std::abort(); }
@@ -635,6 +653,82 @@ void PssArguments() {
     RSA_free_nid_disambig1_nid_postfix(rsa);
 }
 
+LibreSsl3PkeyContext* OaepContext(LibreSsl3EvpPkey* key, bool encrypt) {
+    auto* context = EVP_PKEY_CTX_new_nid_postfix(key, nullptr);
+    Require(context != nullptr);
+    Require((encrypt ? EVP_PKEY_encrypt_init_nid_postfix(context) : EVP_PKEY_decrypt_init_nid_postfix(context)) == 1);
+    Require(EVP_PKEY_CTX_ctrl_nid_postfix(context, LibreSsl3PkeyRsa, -1, LibreSsl3PkeyControlRsaPadding,
+        LibreSsl3RsaPaddingOaep, nullptr) == 1);
+    return context;
+}
+
+void SetDigest(LibreSsl3PkeyContext* context, const void* digest) {
+    Require(EVP_PKEY_CTX_ctrl_nid_postfix(context, LibreSsl3PkeyRsa, -1, LibreSsl3PkeyControlMessageDigest, 0,
+        Pointer(digest)) == 1);
+}
+
+void SetPadding(LibreSsl3PkeyContext* context, int padding) {
+    Require(EVP_PKEY_CTX_ctrl_nid_postfix(context, LibreSsl3PkeyRsa, -1, LibreSsl3PkeyControlRsaPadding, padding,
+        nullptr) == 1);
+}
+
+void OaepRoundTrip(LibreSsl3PkeyContext* encrypter, LibreSsl3PkeyContext* decrypter, int modulusBytes) {
+    constexpr unsigned char message[] {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67};
+    Block cipher {};
+    std::size_t cipherLength = cipher.size();
+    Require(EVP_PKEY_encrypt_nid_postfix(encrypter, cipher.data(), &cipherLength, message, sizeof(message)) == 1);
+    Require(cipherLength == static_cast<std::size_t>(modulusBytes));
+    Block plain {};
+    std::size_t plainLength = plain.size();
+    Require(EVP_PKEY_decrypt_nid_postfix(decrypter, plain.data(), &plainLength, cipher.data(), cipherLength) == 1);
+    Require(plainLength == sizeof(message));
+    Require(std::memcmp(plain.data(), message, sizeof(message)) == 0);
+}
+
+void KeyGrowth() {
+    auto* rsa = NewRsa(SmallModulus, sizeof(SmallModulus), SmallPrivateExponent, sizeof(SmallPrivateExponent));
+    auto* key = NewPkey(rsa);
+    auto* signer = X931Context(key, true, EVP_sha256_nid_postfix());
+    auto* verifier = X931Context(key, false, EVP_sha256_nid_postfix());
+    auto* encrypter = OaepContext(key, true);
+    auto* decrypter = OaepContext(key, false);
+    std::array<unsigned char, 64> digest {};
+    for (std::size_t i = 0; i < digest.size(); ++i) digest[i] = static_cast<unsigned char>(i * 3 + 1);
+    Block signature {};
+    std::size_t length = signature.size();
+    Require(EVP_PKEY_sign_nid_postfix(signer, signature.data(), &length, digest.data(), 32) == 1);
+    Require(length == sizeof(SmallModulus));
+    Require(EVP_PKEY_verify_nid_postfix(verifier, signature.data(), length, digest.data(), 32) == 1);
+    OaepRoundTrip(encrypter, decrypter, sizeof(SmallModulus));
+
+    auto* n = LibreSsl3::NewRsaBignum_nid_no_patch(KeyModulus, sizeof(KeyModulus));
+    auto* e = LibreSsl3::NewRsaBignum_nid_no_patch(PublicExponent, sizeof(PublicExponent));
+    auto* d = LibreSsl3::NewRsaBignum_nid_no_patch(KeyPrivateExponent, sizeof(KeyPrivateExponent));
+    Require(n != nullptr && e != nullptr && d != nullptr);
+    Require(RSA_set0_key_nid_postfix(rsa, n, e, d) == 1);
+
+    SetDigest(signer, EVP_sha512_nid_postfix());
+    SetDigest(verifier, EVP_sha512_nid_postfix());
+    length = signature.size();
+    Require(EVP_PKEY_sign_nid_postfix(signer, signature.data(), &length, digest.data(), digest.size()) == 1);
+    Require(length == KeyBytes);
+    Require(EVP_PKEY_verify_nid_postfix(verifier, signature.data(), length, digest.data(), digest.size()) == 1);
+    Require(EVP_PKEY_verify_nid_postfix(verifier, NoPaddingSignature, KeyBytes, digest.data(), digest.size()) == 0);
+    ExpectErrors({RsaCode(100)});
+
+    SetPadding(signer, LibreSsl3RsaPaddingPss);
+    SetPadding(verifier, LibreSsl3RsaPaddingPss);
+    length = signature.size();
+    Require(EVP_PKEY_sign_nid_postfix(signer, signature.data(), &length, digest.data(), digest.size()) == 1);
+    Require(length == KeyBytes);
+    Require(EVP_PKEY_verify_nid_postfix(verifier, signature.data(), length, digest.data(), digest.size()) == 1);
+    OaepRoundTrip(encrypter, decrypter, KeyBytes);
+    ExpectErrors({});
+
+    for (auto* context : {signer, verifier, encrypter, decrypter}) EVP_PKEY_CTX_free_nid_postfix(context);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+}
+
 }
 
 int main() {
@@ -653,6 +747,7 @@ int main() {
     DigestRestrictions();
     HashIdentifiers();
     PssArguments();
+    KeyGrowth();
     Require(live.empty());
     std::puts("LibreSSL3 RSA X9.31 tests passed");
     return 0;

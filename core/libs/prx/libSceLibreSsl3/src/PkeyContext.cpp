@@ -551,7 +551,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -790,17 +792,32 @@ bool CheckPaddingDigest(const DigestMethod* digest, int padding) {
     }
 }
 
+std::mutex temporaryBufferMutex;
+std::unordered_map<const LibreSsl3RsaKeyContext*, std::size_t> temporaryBufferSizes;
+
 bool SetupTemporaryBuffer(LibreSsl3RsaKeyContext* keyContext, const LibreSsl3Rsa* rsa) {
-    if (keyContext->temporaryBuffer) return true;
     const int size = LibreSsl3::RsaByteCount_nid_no_patch(rsa);
     if (size <= 0) return false;
-    auto* buffer = static_cast<unsigned char*>(calloc_nid_postfix(1, static_cast<std::size_t>(size)));
+    const auto needed = static_cast<std::size_t>(size);
+    std::lock_guard lock(temporaryBufferMutex);
+    const auto found = temporaryBufferSizes.find(keyContext);
+    if (keyContext->temporaryBuffer && found != temporaryBufferSizes.end() && found->second >= needed) return true;
+    auto* buffer = static_cast<unsigned char*>(calloc_nid_postfix(1, needed));
     if (!buffer) {
         QueueRsaError(AllocationFailure);
         return false;
     }
+    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
     keyContext->temporaryBuffer = buffer;
+    temporaryBufferSizes[keyContext] = needed;
     return true;
+}
+
+void ReleaseTemporaryBuffer(LibreSsl3RsaKeyContext* keyContext) {
+    std::lock_guard lock(temporaryBufferMutex);
+    temporaryBufferSizes.erase(keyContext);
+    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
+    keyContext->temporaryBuffer = nullptr;
 }
 
 std::optional<int> CheckAutomaticLength(LibreSsl3PkeyContext* context, const LibreSsl3PkeyMethod* method,
@@ -1053,7 +1070,7 @@ void APS5_VABI RsaContextClear(LibreSsl3PkeyContext* context) {
     auto* keyContext = static_cast<LibreSsl3RsaKeyContext*>(context->data);
     if (!keyContext) return;
     if (keyContext->publicExponent) BN_clear_free_nid_postfix(keyContext->publicExponent);
-    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
+    ReleaseTemporaryBuffer(keyContext);
     if (keyContext->oaepLabel) free_nid_postfix(keyContext->oaepLabel);
     free_nid_postfix(keyContext);
     context->data = nullptr;
