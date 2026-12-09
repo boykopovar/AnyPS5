@@ -577,6 +577,22 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("changed.cpp:1:1: error: no", result.stderr)
 
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
+    def test_automatic_selection_keeps_a_trailing_space_in_the_checkout(self):
+        root = self.root.with_name(self.root.name + " ")
+        self.root.rename(root)
+        self.addCleanup(root.rename, self.root)
+        self.root, self.build = root, root / "build"
+        self.failing("changed.cpp", "changed.cpp: error: selected source checked\n")
+        subprocess.run(["git", "add", "changed.cpp"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "add"], cwd=root, check=True)
+        self.source("changed.cpp", "int updated;\n")
+
+        result = self.tool("--base", "HEAD")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("changed.cpp: error: selected source checked", result.stderr)
+
     def test_files_changed_only_on_the_base_since_the_branch_point_are_not_checked(self):
         script = self.compiler("import sys\nsys.stderr.write(sys.argv[-1] + ': error: no\\n')\nsys.exit(1)\n")
         self.manifest([self.entry(name, f'"{sys.executable}" "{script}" "{self.root / name}"')
