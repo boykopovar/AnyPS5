@@ -856,7 +856,9 @@ private:
         VkCommandBuffer commands = VK_NULL_HANDLE;
         CommandState graphicsState;
         VkFence fence = VK_NULL_HANDLE;
+        bool fenceUnconfirmed = false;
         std::vector<std::shared_ptr<void>> kept;
+        std::vector<std::shared_ptr<void>> keptPastFence;
         std::size_t keptBytes = 0;
         std::unique_ptr<Batch> parked;
         std::size_t parkedBytes = 0;
@@ -1133,6 +1135,7 @@ private:
     // `source` is the CountSync source the wait is attributed to.
     VkResult awaitBatch(Batch& batch, int source, const char*& failedWait);
     VkResult idleDevice() const;
+    VkResult awaitFenceAfterIdle(Batch& batch);
     void finish(bool wait, int source, bool releaseNow = false, bool publishActions = true);
     void DrainValidationFailure();
     void latchIndirectFault(const Batch& batch);
