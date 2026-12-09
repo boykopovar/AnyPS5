@@ -38,6 +38,16 @@ void Buttons() {
     Require(Fill(true, controller).buttons == 0x100 && Fill(false, controller).buttons == 0x200);
 }
 
+void FrameButtons() {
+    AgcDriverHmdController controller{};
+    controller.buttons = Hmd::ControllerFaceDown;
+    Require(Fill(true, controller).buttons == 0x8000 && Fill(true, {}, controller).buttons == 0x8000);
+    Require(Fill(false, controller).buttons == 0 && Fill(false, {}, controller).buttons == 0);
+    controller.buttons = Hmd::ControllerFaceUp;
+    Require(Fill(true, controller).buttons == 0x1000 && Fill(true, {}, controller).buttons == 0x1000);
+    Require(Fill(false, controller).buttons == 0 && Fill(false, {}, controller).buttons == 0);
+}
+
 void Analog() {
     AgcDriverHmdController controller{};
     Require(Fill(true, controller).stick[0] == 0x80 && Fill(true, controller).stick[1] == 0x80);
@@ -62,6 +72,7 @@ void Orientation() {
 
 int main() {
     Buttons();
+    FrameButtons();
     Analog();
     Orientation();
     return 0;

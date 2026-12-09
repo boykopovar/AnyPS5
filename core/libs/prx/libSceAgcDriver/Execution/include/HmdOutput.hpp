@@ -59,6 +59,8 @@ inline constexpr std::uint32_t ControllerPrimary = 1;
 inline constexpr std::uint32_t ControllerSecondary = 2;
 inline constexpr std::uint32_t ControllerStickClick = 4;
 inline constexpr std::uint32_t ControllerMenu = 8;
+inline constexpr std::uint32_t ControllerFaceUp = 32;
+inline constexpr std::uint32_t ControllerFaceDown = 64;
 inline constexpr std::uint32_t ControllerGripHeld = 128;
 inline constexpr std::uint32_t ControllerTriggerHeld = 256;
 
