@@ -39,7 +39,7 @@ int main() {
         Buffer arguments(context, 4096, usage);
         const auto commands = recorder->Commands();
         const auto before = recorder->EncoderCounts();
-        const std::array<std::uint32_t, 8> rules{};
+        const std::array<std::uint32_t, 10> rules{};
         bool recorded = false;
         {
             Recorder::EncodingWindow window(*recorder);
