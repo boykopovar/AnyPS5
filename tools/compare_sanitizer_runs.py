@@ -53,8 +53,10 @@ def load_report(path):
                     raise ValueError(f"{name}: {field} must be a string or null")
             if test["known_reason"] is not None and not test["known_reason"].strip():
                 raise ValueError(f"{name}: known_reason cannot be empty")
-            expected = test["outcome"] == "failed" and test["known_reason"] is None
-            if type(test.get("unexpected")) is not bool or test["unexpected"] != expected:
+            unexpected = test.get("unexpected")
+            failed = test["outcome"] == "failed"
+            if (type(unexpected) is not bool or (unexpected and not failed)
+                    or (failed and not unexpected and test["known_reason"] is None)):
                 raise ValueError(f"{name}: unexpected disagrees with outcome and known_reason")
             tests[name] = test
         if data["unexpected_failure"] != any(test["unexpected"] for test in tests.values()):
