@@ -135,7 +135,7 @@ def read_log(lines):
 
             elif current is not None:
                 if current["index"] != index or current["kind"] != kind:
-                    if current["settled"] is None:
+                    if current["settled"] is None or index > current["index"]:
                         unmatched_settlement = (f"phase {kind} {index} settled does not match active phase "
                                                 f"{current['kind']} {current['index']}")
                 else:
