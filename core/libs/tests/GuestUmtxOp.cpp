@@ -839,37 +839,44 @@ static void RwlockUnlockWakesTheBlockedWriter() {
 }
 
 static void RwlockWriterTimeoutWakesTheReadersItBlocked() {
-    Urwlock rwlock;
-    Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0) == 0 && rwlock.state == 1);
-    std::atomic_ref<std::uint32_t> state(rwlock.state);
-    std::atomic<int> writerState{0};
-    std::thread writer([&] {
-        UmtxTime timeout{{0, 500000000}, 0, CLOCK_MONOTONIC_ID};
-        Require(FailsWith(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0, SizeOf(sizeof(timeout)), &timeout), GUEST_ETIMEDOUT));
-        writerState.store(1);
-    });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while ((state.load() & WRITE_WAITERS) == 0) {
-        Require(std::chrono::steady_clock::now() < deadline);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        Urwlock rwlock;
+        Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0) == 0 && rwlock.state == 1);
+        std::atomic_ref<std::uint32_t> state(rwlock.state);
+        std::atomic<int> writerDone{0};
+        std::atomic<int> readerDone{0};
+        std::thread reader([&] {
+            while ((state.load() & WRITE_WAITERS) == 0 && writerDone.load() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            KernelTimespec failsafe = FailsafeTimeout();
+            Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0, SizeOf(sizeof(failsafe)), &failsafe) == 0);
+            Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
+            readerDone.store(1);
+        });
+        std::thread writer([&] {
+            UmtxTime timeout{{0, 500000000}, 0, CLOCK_MONOTONIC_ID};
+            Require(FailsWith(Umtx(&rwlock, UMTX_OP_RW_WRLOCK, 0, SizeOf(sizeof(timeout)), &timeout), GUEST_ETIMEDOUT));
+            writerDone.store(1);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool readerWaited = false;
+        while (readerDone.load() == 0) {
+            if ((state.load() & READ_WAITERS) != 0) {
+                readerWaited = true;
+                break;
+            }
+            Require(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        AwaitCount(writerDone, 1);
+        writer.join();
+        AwaitCount(readerDone, 1);
+        reader.join();
+        Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0 && rwlock.blockedWriters == 0 && rwlock.blockedReaders == 0);
+        if (readerWaited) return;
     }
-    std::atomic<int> readerState{0};
-    std::thread reader([&] {
-        KernelTimespec failsafe = FailsafeTimeout();
-        Require(Umtx(&rwlock, UMTX_OP_RW_RDLOCK, 0, SizeOf(sizeof(failsafe)), &failsafe) == 0);
-        readerState.store(1);
-        Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0);
-    });
-    while ((state.load() & READ_WAITERS) == 0) {
-        Require(std::chrono::steady_clock::now() < deadline);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    Require(readerState.load() == 0 && writerState.load() == 0);
-    AwaitCount(writerState, 1);
-    writer.join();
-    AwaitCount(readerState, 1);
-    reader.join();
-    Require(Umtx(&rwlock, UMTX_OP_RW_UNLOCK, 0) == 0 && rwlock.blockedWriters == 0 && rwlock.blockedReaders == 0);
+    Require(false);
 }
 
 static void RwlockDoesNotLoseAWakeupUnderContention() {

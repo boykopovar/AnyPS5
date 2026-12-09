@@ -943,8 +943,8 @@ int RwlockLock(UserRwlock* rwlock, bool writer, std::uint64_t operationFlags, co
             }
         }
         if (!woken) {
-            if (writer && left == 0 && (state.load() & (URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS)) == 0 &&
-                std::atomic_ref<std::uint32_t>(rwlock->blockedReaders).load() != 0) {
+            constexpr auto rwlockWaiterState = URWLOCK_WRITE_OWNER | URWLOCK_WRITE_WAITERS | URWLOCK_READ_WAITERS;
+            if (writer && left == 0 && (state.load() & rwlockWaiterState) == URWLOCK_READ_WAITERS) {
                 WakeAddress(reinterpret_cast<std::uintptr_t>(&rwlock->state), std::numeric_limits<std::int32_t>::max(), false);
             }
             return GUEST_ETIMEDOUT;
