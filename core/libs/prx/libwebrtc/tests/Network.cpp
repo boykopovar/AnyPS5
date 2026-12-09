@@ -198,6 +198,26 @@ void TestDestroysMembersInReverseOrder() {
     delete network;
 }
 
+void TestFreesLargeAddressStorage() {
+    auto* network = new WebRtcNetwork(EmptyNetwork());
+    InitSignal(network->signalTypeChanged);
+    InitSignal(network->signalNetworkPreferenceChanged);
+    constexpr std::size_t count = GuestStringStorage::LargeAllocation / sizeof(WebRtcInterfaceAddress);
+    auto* ips = static_cast<WebRtcInterfaceAddress*>(GuestStringStorage::Allocate(count * sizeof(WebRtcInterfaceAddress)));
+    void* allocation = reinterpret_cast<void* const*>(ips)[-1];
+    network->ipsBegin = ips;
+    network->ipsEnd = ips;
+    network->ipsCapacity = ips + count;
+    reinterpret_cast<void**>(ips)[-1] = nullptr;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { _ZN3rtc7NetworkD1Ev_nid_postfix(network); });
+    Require(events.empty());
+    reinterpret_cast<void**>(ips)[-1] = allocation;
+    _ZN3rtc7NetworkD1Ev_nid_postfix(network);
+    Require(events == std::vector<Event>{{EventKind::Free, allocation, nullptr}});
+    delete network;
+}
+
 void TestEmptyNetwork() {
     auto* network = new WebRtcNetwork(EmptyNetwork());
     InitSignal(network->signalTypeChanged);
@@ -375,6 +395,7 @@ int main() {
     try {
         TestDestroysMembersInReverseOrder();
         TestEmptyNetwork();
+        TestFreesLargeAddressStorage();
         TestInvalidNetworks();
         TestMalformedHeapStringsThrowFirst();
         TestReadOnlyNetworkThrowsFirst();
