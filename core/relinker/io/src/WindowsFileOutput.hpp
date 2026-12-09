@@ -152,7 +152,7 @@ inline bool ReplaceWindowsFile(std::filesystem::path target, const std::string& 
     }
     auto previous = std::filesystem::symlink_status(target, error);
     if (std::filesystem::is_symlink(previous)) {
-        target = std::filesystem::canonical(target, error);
+        target = CanonicalPath(target, error);
         if (error) return false;
         previous = std::filesystem::symlink_status(target, error);
     }
