@@ -403,6 +403,7 @@ def page(points, ref="HEAD"):
         'body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px;'
         'background:var(--history-background);color:var(--history-text)}svg{max-width:100%;height:auto}'
         'a{color:var(--history-link)}a:visited{color:var(--history-visited)}'
+        '.history-table{overflow-x:auto}'
         'table{border-collapse:collapse}th,td{border:1px solid var(--history-grid);padding:2px 8px}'
         'td+td,th+th{text-align:right}</style>',
         '</head><body class="history-theme">',
@@ -425,10 +426,12 @@ def page(points, ref="HEAD"):
         'so points within each series are comparable across days. The bars and the Functions implemented column show the net change '
         'in implemented library functions from one point to the next; the first point is n/a. Hover a day for the exact numbers. <a href="history.json">history.json</a> records the '
         'shader metric for each point. <a href="progress.html">Back to the current progress</a>.</p>',
+        '<div class="history-table" role="region" aria-label="Daily progress" tabindex="0">',
         '<table><tr><th>Date</th><th>System library functions</th><th>%</th><th>Functions implemented</th>'
         + "".join(f'<th>{escape(labels[metric])}</th><th>%</th>' for metric in metrics) + '</tr>',
         rows,
         '</table>',
+        '</div>',
         '</body></html>',
     ]) + "\n"
 
