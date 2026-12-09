@@ -1,0 +1,5 @@
+# relinker
+
+## change XSAVEC raises an illegal instruction under Rosetta and is not converted
+
+- `--to-rosetta` lowers XSAVEC only while its RFBM stays within x87, SSE and AVX; beyond them the original instruction faults. An XRSTOR [kept](../../../core/relinker/codegen/src/x86/Amd64OnlyInstructionMatcher.cpp) in place restores a compacted area by the standard MXCSR rule, wrong when the mask or XSTATE_BV lacks SSE (Rosetta runs the standard form for any XCOMP_BV; M4 Pro, macOS 26.7.3): one shorter than 5 bytes with no movable instruction after it, FS- or GS-relative on a Windows or macOS target, or RSP-relative past 2 GiB after the spill. An FS- or GS-relative XSAVEC fails the conversion there. Both [stubs](../../../core/relinker/codegen/src/x86/XsaveLowering.cpp) spill to `[rsp-0xB0, rsp-0x88)` first and corrupt an area overlapping it; fault delivery inside them is unverified. The XRSTOR stub adds no #GP check. The XSAVEC stub saves every requested component. XSAVEOPT becomes XSAVE in place.
