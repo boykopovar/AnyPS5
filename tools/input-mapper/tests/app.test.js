@@ -542,6 +542,25 @@ test('controller overrides can be added, edited, disabled and inherited alongsid
     assert.equal(app.get('preview').value, '');
 });
 
+test('restoring an imported controller override clears the discard prompt', async t => {
+    const app = await setup(t, 'restored-controller-remap');
+    await app.importFile('anyps5-input.ini', 'SDLButton:a = Circle\nSDLButton:b = Cross\n');
+    const rows = app.get('controller-remaps').children;
+    const override = rows.find(row => row.querySelector('span').textContent === 'SDLButton:a').querySelector('select');
+
+    override.value = '';
+    override.dispatchEvent(new Event('change'));
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    override.value = 'Circle';
+    override.dispatchEvent(new Event('change'));
+    app.get('reset').click();
+    await setImmediate();
+
+    assert.equal(app.dialogOpens(), 0);
+    assert.equal(app.get('preview').value, '');
+});
+
 function inputSetting(app, name) {
     const row = app.get('input-setting-values').children.find(item => item.querySelector('span').textContent === name);
     assert.ok(row, name);
