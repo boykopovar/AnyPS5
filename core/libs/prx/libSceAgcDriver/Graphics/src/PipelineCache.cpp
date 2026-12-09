@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
@@ -19,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -283,6 +285,34 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             return;
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
+    }
+
+    auto lockPath = path;
+    lockPath += ".lock";
+    std::error_code lockError;
+#ifdef _WIN32
+    lockPath = ShaderRecompiler::NativeCachePath_nid_no_patch(lockPath, lockError);
+#endif
+    if (!lockError) std::filesystem::create_directories(lockPath.parent_path(), lockError);
+    if (lockError) {
+        std::fputs("[pipeline-cache] cannot prepare the cache lock directory; deferring save\n", stderr);
+        return;
+    }
+    std::optional<CacheFileLock> fileLock(std::in_place, lockPath, false);
+    if (waitForPipelines && fileLock->Busy()) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (fileLock->Busy()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(SkippedSaveRetryMilliseconds)));
+            fileLock.emplace(lockPath, false);
+        }
+    }
+    if (!fileLock->Held()) {
+        if (!fileLock->Busy()) std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
+        else if (waitForPipelines) std::fputs("[pipeline-cache] cache file is busy; skipping this save\n", stderr);
+        else skipped();
+        return;
     }
     const auto onDisk = readHeader();
     if (liveBytes == settledBytes && onDisk == settledFile) return;
