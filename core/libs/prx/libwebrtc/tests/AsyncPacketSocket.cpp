@@ -433,6 +433,26 @@ WebRtcCallbackListCallback* CloseCallbackStorage(std::size_t count) {
     return callbacks;
 }
 
+void TestLargeCloseCallbackStorage() {
+    constexpr std::size_t count = GuestStringStorage::LargeAllocation / sizeof(WebRtcCallbackListCallback);
+    auto* socket = new WebRtcAsyncPacketSocket{};
+    InitSocket(*socket);
+    auto* callbacks = static_cast<WebRtcCallbackListCallback*>(GuestStringStorage::Allocate(count * sizeof(WebRtcCallbackListCallback)));
+    void* const allocation = reinterpret_cast<void* const*>(callbacks)[-1];
+    std::memset(callbacks, 0, count * sizeof(WebRtcCallbackListCallback));
+    callbacks[0].destroy = reinterpret_cast<void*>(&RecordDelete);
+    socket->onClose = {callbacks, callbacks + 1, callbacks + count, false};
+    reinterpret_cast<void**>(callbacks)[-1] = nullptr;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(socket); });
+    Require(events.empty());
+    reinterpret_cast<void**>(callbacks)[-1] = allocation;
+    _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(socket);
+    Require(std::count(events.begin(), events.end(), Event{EventKind::Free, allocation, nullptr, nullptr}) == 1);
+    Require(std::none_of(events.begin(), events.end(), [&](const Event& event) { return event.kind == EventKind::Free && event.first == callbacks; }));
+    delete socket;
+}
+
 void TestCloseCallbacksReadAfterPacketCallback() {
     auto* socket = new WebRtcAsyncPacketSocket{};
     InitSocket(*socket);
@@ -471,6 +491,16 @@ void TestCloseCallbacksReadAfterPacketCallback() {
     events.clear();
     RequireThrows<std::invalid_argument>([&] { _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(socket); });
     Require(events.size() == 1 && events[0].kind == EventKind::Manager);
+
+    InitSocket(*socket);
+    auto* pending = CloseCallbackStorage(1);
+    socket->onClose = {pending, pending + 1, pending + 1, false};
+    managerAction = [&] { socket->signalSentPacket.connectedSlotCount = 1; };
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(socket); });
+    Require(events.size() == 1 && events[0].kind == EventKind::Manager);
+    socket->signalSentPacket.connectedSlotCount = 0;
+    _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(socket);
     delete socket;
 }
 
@@ -679,6 +709,7 @@ int main() {
         TestDestructorOpensHostWrites();
         TestDestructorWithEmptyMembers();
         TestDestructorFailures();
+        TestLargeCloseCallbackStorage();
         TestCloseCallbacksReadAfterPacketCallback();
         TestUnreadableCloseCallbacksThrowFirst();
         TestMalformedSenderSetsThrow();

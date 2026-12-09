@@ -139,7 +139,9 @@ WebRtcCallbackListReceivers CloseCallbacks(WebRtcAsyncPacketSocket* socket) {
     const bool wellFormed = begin ? begin <= end && end <= capacity && (end - begin) % sizeof(WebRtcCallbackListCallback) == 0 &&
                                         (capacity - begin) % sizeof(WebRtcCallbackListCallback) == 0
                                   : !end && !capacity;
-    if (!wellFormed)
+    void* allocation = nullptr;
+    if (!wellFormed || (begin && capacity - begin >= GuestStringStorage::LargeAllocation &&
+                        (!GuestPtr<void* const>(reinterpret_cast<void* const*>(begin) - 1).CopyIn(allocation) || !allocation)))
         throw std::invalid_argument("rtc::AsyncPacketSocket::~AsyncPacketSocket requires well-formed close callbacks");
     for (auto callback = begin; callback != end; callback += sizeof(WebRtcCallbackListCallback))
         Read<WebRtcCallbackListCallback>(reinterpret_cast<const void*>(callback), "rtc::AsyncPacketSocket::~AsyncPacketSocket requires a readable close callback");
@@ -156,8 +158,7 @@ void DestroyCloseCallbacks(const WebRtcCallbackListReceivers& receivers) {
         if (destroy)
             reinterpret_cast<UntypedFunctionDelete>(destroy)(Field<void>(reinterpret_cast<void*>(callback), offsetof(WebRtcCallbackListCallback, function)));
     }
-    if (receivers.begin)
-        _ZdlPv_nid_postfix(receivers.begin);
+    GuestStringStorage::Deallocate(receivers.begin, reinterpret_cast<std::uintptr_t>(receivers.capacity) - begin);
 }
 
 std::uint64_t Overhead(std::int32_t family) {
@@ -200,7 +201,11 @@ void APS5_VABI _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(WebRtcAsyncPacketSocke
     WebRtcSigslotCheckHasSlots(slots);
     auto* state = Field<WebRtcAnyInvocableState>(ReceivedPacketCallback(socket), offsetof(WebRtcAnyInvocable, state));
     manager(AnyInvocableDispose, state, state);
-    DestroyCloseCallbacks(CloseCallbacks(socket));
+    const auto receivers = CloseCallbacks(socket);
+    for (const auto offset : SignalOffsets)
+        WebRtcSigslotCheckSignal(Signal(socket, offset));
+    WebRtcSigslotCheckHasSlots(slots);
+    DestroyCloseCallbacks(receivers);
     for (const auto offset : SignalOffsets)
         WebRtcSigslotDestroySignal(Signal(socket, offset));
     WebRtcSigslotDestroyHasSlots(slots);

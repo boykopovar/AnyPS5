@@ -58,6 +58,12 @@ WebRtcSigslotSignal* Signal(WebRtcNetwork* network, std::size_t offset) {
     return reinterpret_cast<WebRtcSigslotSignal*>(reinterpret_cast<std::uintptr_t>(network) + offset);
 }
 
+bool WellFormedAllocation(const void* storage, std::size_t bytes) {
+    void* allocation = nullptr;
+    return bytes < GuestStringStorage::LargeAllocation ||
+           (GuestPtr<void* const>(static_cast<void* const*>(storage) - 1).CopyIn(allocation) && allocation);
+}
+
 bool WellFormed(const WebRtcGuestString& string) {
     if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity)
         return false;
@@ -65,9 +71,7 @@ bool WellFormed(const WebRtcGuestString& string) {
         return true;
     if (!string.pointer || string.capacity == std::numeric_limits<std::uint64_t>::max())
         return false;
-    void* allocation = nullptr;
-    return string.capacity + 1 < GuestStringStorage::LargeAllocation ||
-           (GuestPtr<void* const>(reinterpret_cast<void* const*>(string.pointer) - 1).CopyIn(allocation) && allocation);
+    return WellFormedAllocation(string.pointer, string.capacity + 1);
 }
 
 void Release(const WebRtcGuestString& string) {
@@ -82,7 +86,11 @@ bool WellFormedAddresses(const WebRtcNetwork& network) {
     if (!begin)
         return !end && !capacity;
     return begin <= end && end <= capacity && (end - begin) % sizeof(WebRtcInterfaceAddress) == 0 &&
-           (capacity - begin) % sizeof(WebRtcInterfaceAddress) == 0;
+           (capacity - begin) % sizeof(WebRtcInterfaceAddress) == 0 && WellFormedAllocation(network.ipsBegin, capacity - begin);
+}
+
+std::size_t AddressBytes(const WebRtcNetwork& network) {
+    return reinterpret_cast<std::uintptr_t>(network.ipsCapacity) - reinterpret_cast<std::uintptr_t>(network.ipsBegin);
 }
 
 }
@@ -99,8 +107,7 @@ void APS5_VABI _ZN3rtc7NetworkD1Ev_nid_postfix(WebRtcNetwork* network) {
         throw std::invalid_argument("rtc::Network::~Network requires a well-formed network");
     WebRtcSigslotCheckSignal(Signal(network, offsetof(WebRtcNetwork, signalNetworkPreferenceChanged)));
     WebRtcSigslotCheckSignal(Signal(network, offsetof(WebRtcNetwork, signalTypeChanged)));
-    if (image.ipsBegin)
-        _ZdlPv_nid_postfix(image.ipsBegin);
+    GuestStringStorage::Deallocate(image.ipsBegin, AddressBytes(image));
     Release(image.key);
     Release(image.description);
     Release(image.name);
