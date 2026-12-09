@@ -221,6 +221,14 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(bundle.read("anyps5.log"),
                              b"[sce] opened ~/games/title.elf\n<host>: <ip> connected\n")
 
+    def test_bundles_utf16_log_with_code_units_that_match_the_append_prefix(self):
+        prefix = b"[log] ANYPS5_LOG_FILE: appending to this file, process "
+        title_text = (prefix + b" ").decode("utf-16-le")
+        self.log.write_text(f"{title_text}\n", encoding="utf-16")
+        out, _ = self.bundle()
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5.log"), f"{title_text}\n".encode("utf-8"))
+
     def test_refuses_mixed_powershell_and_utf8_logs_without_writing_bundle(self):
         saved = "[sce] opened /home/ana/title.elf\r\n"
         append = b"[log] ANYPS5_LOG_FILE: appending to this file, process 123\ncontinued\n"
@@ -334,6 +342,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual(preview.splitlines(), [f"{name} ({size} bytes)" for name, size in sorted(entries.items())])
         for private in (*self.identity.values(), "192.0.2.1", "Mon titre", "cinéma"):
             self.assertNotIn(private, preview)
+
+    def test_preview_gives_recapture_guidance_for_mixed_log(self):
+        private_log = self.root / "serverfestivo-ana.log"
+        private_log.write_bytes(
+            codecs.BOM_UTF16_LE + "opened /home/ana/title.elf".encode("utf-16-le")
+            + b"[log] ANYPS5_LOG_FILE: appending to this file, process 123\n"
+        )
+        target = self.root / "bundle.zip"
+        code, out, err = self.run_main(
+            ["--report", str(self.report), "--log", str(private_log), "--out", str(target), "--preview"]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("capture a fresh log using a single encoding", err)
+        self.assertNotIn(private_log.name, err)
+        self.assertFalse(target.exists())
 
     def test_preview_failure_does_not_echo_private_input_names_or_keys(self):
         invalid = self.root / "serverfestivo-ana.json"
