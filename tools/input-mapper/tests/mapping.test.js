@@ -541,6 +541,9 @@ test('capture rejects out-of-range function keys and numpad keys', () => {
 });
 
 test('capture rejects missing identifiers, composition and unsafe punctuation', () => {
+    const enter = {code: 'Enter', key: 'Enter', isComposing: false};
+    assert.match(captureKey({...enter, keyCode: 229}).error, /Composition and dead keys are ambiguous/u);
+    assert.deepEqual(captureKey({...enter, keyCode: 13}), {value: 'Return'});
     for (const event of [{code: 'Unidentified'}, {key: 'a'}, {code: 'IntlBackslash'}, {code: 'Semicolon'}, {code: 'KeyA', isComposing: true}, {code: 'Quote', key: 'Dead'}, {code: 'KeyA', key: 'Process'}]) {
         assert.ok(captureKey(event).error);
     }
