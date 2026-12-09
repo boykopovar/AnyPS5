@@ -2511,12 +2511,20 @@ public:
         {
             std::unique_lock lock(mutex);
             if (threads != 0 && !closed) {
-                const auto sequence = ++submitted;
-                if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
-                else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
+                const auto sequence = submitted + 1;
+                const auto position = unfinished.insert(sequence).first;
+                auto owner = owned.end();
+                try {
+                    if (prepared != nullptr) owner = owned.emplace(prepared, sequence);
+                    if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
+                    else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
+                } catch (...) {
+                    if (owner != owned.end()) owned.erase(owner);
+                    unfinished.erase(position);
+                    throw;
+                }
+                submitted = sequence;
                 if (program != 0) waitingPrograms.fetch_add(1, std::memory_order_relaxed);
-                unfinished.insert(sequence);
-                if (prepared != nullptr) owned.emplace(prepared, sequence);
                 lock.unlock();
                 ready.notify_one();
                 return;
