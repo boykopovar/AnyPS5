@@ -62,14 +62,21 @@ struct GuestImage {
     bool HasFini = false;
     std::uint64_t Got = 0;
     std::set<std::size_t> PlatformTlsResolverImports;
+    bool HasTlsDescriptors = false;
     bool Symbolic = false;
     bool FunctionSymbolRoots = false;
     std::uint64_t IgnoredGlobDatAddends = 0;
     std::vector<std::size_t> NamedImports;
 };
 
+struct GuestModuleIdentity {
+    std::string Soname;
+    std::vector<std::string> ModuleNames;
+};
+
 class GuestImageReader {
 public:
+    GuestModuleIdentity ReadIdentity(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) const;
     GuestImage Read(const std::filesystem::path& path, std::vector<std::uint8_t> bytes, bool windows = false, bool functionSymbolRoots = false) const;
 };
 
