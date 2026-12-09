@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -476,7 +477,9 @@ void ValidateSampleMask(const Context& context, const State& state, std::span<co
     if (!SampleMaskAfterEarlyTests(context, state, shaders)) return;
     const auto full = (1u << state.samples) - 1u;
     Require(std::ranges::all_of(state.quadSampleMask, [&](std::uint16_t mask) { return (mask & full) == 0u || (mask & full) == full; }), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported when it removes some but not all samples of a pixel: the early tests would run the program for a pixel whose kept samples all fail them");
-    Require(!DepthStencilWrites(state), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported for this draw that writes depth or stencil: the early tests would write them for the masked pixels");
+    if (!DepthStencilWrites(state)) return;
+    const auto refusal = MaskedDepthRestoreRefusal(context, state);
+    Require(refusal.empty(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported for this draw that writes depth or stencil: the early tests write them for the masked pixels, and " + refusal);
 }
 
 void ValidateLeadingSamples(const State& state, std::span<const CompiledShader> shaders) {
@@ -966,6 +969,7 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : Pipeline(context, state, vertexInput, resources.SetLayouts(), shaders, attachmentLayout) {}
 
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : context(context), _modules(shaders.size()), attachments(state.colors.size() + (state.depth ? 1u : 0u)), colorAttachments(state.colors.size()), depthBounds(state.depth.has_value() && state.depthBoundsTest && !state.rasterizerDiscard), depthBias(state.depth.has_value() && state.depthBias), dynamicColorWriteMask(context.dynamicColorWriteMask && !AvoidsInterlockEpilog(context, shaders) && !state.rasterizerDiscard), staticDiscard(state.rasterizerDiscard), dynamicRendering(context.graphicsPipelineLibrary) {
+    const HostStall::Scope stall;
     const auto renderOverride = CurrentRenderOverride();
     overrideNoCull = renderOverride.disableCull;
     overrideNoDepthTest = renderOverride.disableDepthTest;

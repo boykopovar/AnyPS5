@@ -33,6 +33,8 @@ onto a different target. Exit status 1 lists differences to review. Status 2 mea
   and `--function-symbol-roots` pass the relinker options of the same name, for a title converted with them.
   Use a dedicated `--work` directory. The audit clears its `source/` and `output/` subdirectories before reuse.
   Save a machine-readable result with `--json` using a path outside the dump and those generated directories.
+  Exit status 1 means the audit found unresolved imports, symbol mismatches or missing dependencies. Exit status 2 means it
+  could not complete an input, staging, conversion or audit operation. Check stderr before using a saved report.
 - Run one title at a time. Titles share the GPU and the controller file. Some titles start a second process (Peace Walker's `mgspw.mgspw.elf`) that can outlive a time cap on the first: check that every process of the previous run is gone.
 
 ## Launch
@@ -187,7 +189,9 @@ When reporting a capture, distinguish the [summary's measurements](BUILD.md#perf
 
 If a performance summary file holds several captures, pass `--baseline-trace` and `--candidate-trace` to
 `tools/performance_compare.py` where needed. Use the exact `trace` value from each selected JSONL row.
-Each selector must match exactly one row.
+Each trace selector must match exactly one row. For periodic summaries with an empty `trace`, select the
+row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
+selector per input.
 
 ## External PresentMon comparisons
 

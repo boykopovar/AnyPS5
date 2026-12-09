@@ -1462,6 +1462,47 @@ class CandidateModuleTests(unittest.TestCase):
 
 
 class ThreadFilterInputTests(unittest.TestCase):
+    def test_since_rejects_snapshots_at_the_selected_thread_address_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            earlier, later = root / "earlier.txt", root / "later.txt"
+
+            def capture(path, rows, extra):
+                lines = ["# module example.exe 0x10000 0x1"]
+                for thread, count in rows:
+                    lines.append(f"thread {thread} samples {count + extra}")
+                    for index in range(count):
+                        samples = 1 + extra if index == 0 else 1
+                        lines.append(f"  example.exe {0x1000 + index:#x} {samples} {samples}")
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            capture(earlier, [(7, 40), (8, 39)], 0)
+            capture(later, [(7, 40), (8, 39)], 1)
+            command = [sys.executable, symbolize_samples.__file__, str(later),
+                       "--since", str(earlier), "--libs", str(root), "--json"]
+            for options in ([], ["--thread", "7"], ["--thread", "7", "--require-matching-window"]):
+                with self.subTest(options=options):
+                    result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("earlier snapshot", result.stderr)
+                    self.assertIn("thread 7", result.stderr)
+                    self.assertIn("40-address limit", result.stderr)
+
+            kept = subprocess.run(command + ["--thread", "8", "--require-matching-window"],
+                                  capture_output=True, text=True, timeout=5)
+            self.assertEqual(kept.returncode, 0, kept.stderr)
+            report = json.loads(kept.stdout)
+            self.assertEqual(report["samples"], 1)
+            self.assertEqual(report["self"], [{"symbol": "example.exe+0x1000", "count": 1}])
+
+            capture(earlier, [(7, 39)], 0)
+            capture(later, [(7, 40)], 0)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("later snapshot", result.stderr)
+
     def test_address_captures_without_thread_headings_reject_thread_filter(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
