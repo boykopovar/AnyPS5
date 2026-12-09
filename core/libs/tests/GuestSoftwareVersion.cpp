@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -139,7 +140,13 @@ static void CheckTitleWorkaround() {
 int main(int argc, char** argv) {
     Require(argc <= 2);
     const bool missing = argc == 2 && std::strcmp(argv[1], "missing") == 0;
-    if (missing) Require(std::getenv("ANYPS5_FIRMWARE_VERSION") == nullptr);
+    if (missing) {
+        const char* inherited = std::getenv("ANYPS5_FIRMWARE_VERSION");
+        if (inherited != nullptr && *inherited != '\0') {
+            std::fprintf(stderr, "guest_software_version_missing: ANYPS5_FIRMWARE_VERSION is set to '%s'\n", inherited);
+            std::abort();
+        }
+    }
     SetGuestFirmwareVersion("98.998.998");
     if (argc == 2 && std::strcmp(argv[1], "invalid") == 0) {
         CheckInvalidGuestFirmwareVersion();

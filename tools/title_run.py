@@ -709,9 +709,11 @@ def lock_work(path):
         else:
             import fcntl
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as error:
         handle.close()
-        return None
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise SystemExit(f"cannot acquire work lock {path}: {error}") from error
     return handle
 
 
@@ -1053,7 +1055,7 @@ def prepare(title_id, found, entry, platform, build, work):
     stage_inputs(package, entry, source)
     kept = staged_folders(source)
     shipped = {library.stem.lower() for library in (build / "core/libs/libs").glob("*.prx")}
-    others = stage_other_modules(package, entry, source, kept, shipped)
+    remaining = stage_other_modules(package, entry, source, kept, shipped)
     executable = work / (title_id + (".exe" if platform == "windows" else ""))
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
     log_path = work / "relink.log"
@@ -1062,19 +1064,29 @@ def prepare(title_id, found, entry, platform, build, work):
                                   stdout=log, stderr=subprocess.STDOUT)
     if relinked.returncode != 0:
         return None
-    needed = needed_module_dirs(log_path.read_text(encoding="utf-8", errors="replace"), others) if others else []
-    for directory, paths in others.items():
-        if directory not in needed:
-            unstage(paths, source, kept)
-    if needed:
-        flags = [argument for directory in needed for argument in ("--module-dir", directory)]
+    discovered = []
+    log_offset = 0
+    while remaining:
+        with log_path.open("rb") as log:
+            log.seek(log_offset)
+            round_log = log.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        needed = needed_module_dirs(round_log, remaining)
+        if not needed:
+            break
+        for directory in needed:
+            remaining.pop(directory)
+            discovered.append(directory)
+        flags = [argument for directory in discovered for argument in ("--module-dir", directory)]
         with log_path.open("a", encoding="utf-8") as log:
             log.write(f"Relinking with {' '.join(flags)}\n")
             log.flush()
+            log_offset = os.fstat(log.fileno()).st_size
             relinked = subprocess.run([str(relinker), *relink_args({**entry, "relink": [*flags, *entry.get("relink", [])]}, platform, host_is_intel()),
                                        str(source / "eboot.elf"), str(executable)], stdout=log, stderr=subprocess.STDOUT)
         if relinked.returncode != 0:
             return None
+    for paths in remaining.values():
+        unstage(paths, source, kept)
     link_tree(package, work / "app0", {"sce_module"})
     libs = work / "libs"
     libs.mkdir()
