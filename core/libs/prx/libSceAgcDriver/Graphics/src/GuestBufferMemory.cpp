@@ -8486,6 +8486,10 @@ struct ResidentBufferShadow {
     bool dirty = false;
     bool listed = false;
     bool readTrapped = false;
+    bool copyInDiscarded = false;
+    bool importRetired = false;
+    std::uint64_t admittedRecorder = 0;
+    std::uint64_t admittedBatch = 0;
     std::uint64_t readTrapGeneration = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     std::list<std::uint64_t>::iterator recent{};
@@ -8749,18 +8753,40 @@ struct ResidentObligation {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
 };
 
-void restoreResidentObligations(std::span<const ResidentObligation> obligations) {
+bool admittedInBatch(const ResidentBufferShadow& shadow, std::uint64_t recorder, std::uint64_t batch) {
+    return shadow.admittedRecorder == recorder && shadow.admittedBatch == batch;
+}
+
+bool forgetDiscardedResidentShadowLocked(ResidentBufferShadowRegistry& reg, ResidentBufferShadow& shadow) {
+    shadow.copyInDiscarded = true;
+    const auto it = reg.byBegin.find(shadow.begin);
+    if (it == reg.byBegin.end() || it->second.get() != &shadow) return false;
+    const bool releaseTrap = std::exchange(shadow.readTrapped, false);
+    unlinkResidentShadowLocked(reg, it);
+    return releaseTrap;
+}
+
+void restoreResidentObligations(std::span<const ResidentObligation> obligations, std::uint64_t recorder, std::uint64_t batch) {
     bool markedDirty = false;
+    std::vector<std::pair<std::uint64_t, std::size_t>> releaseTraps;
     {
         auto& reg = ResidentShadows();
         std::lock_guard lock(reg.mutex);
         for (const auto& [shadow, owed] : obligations) {
-            if (owed.empty()) continue;
+            if (owed.empty() || shadow->copyInDiscarded || admittedInBatch(*shadow, recorder, batch)) continue;
+            if (shadow->importRetired) {
+                std::fprintf(stderr, "[buffers] the discarded copy-back of resident buffer shadow 0x%llx+0x%llx cannot be owed again: its import retired\n", static_cast<unsigned long long>(shadow->begin), static_cast<unsigned long long>(shadow->end - shadow->begin));
+                continue;
+            }
             const auto it = reg.byBegin.find(shadow->begin);
             if (it == reg.byBegin.end() || it->second != shadow) {
-                if (!overlappingResidentLocked(reg, shadow->begin, shadow->end).empty()) {
+                const auto holders = overlappingResidentLocked(reg, shadow->begin, shadow->end);
+                if (std::any_of(holders.begin(), holders.end(), [&](const auto& holder) { return !admittedInBatch(*holder, recorder, batch); })) {
                     std::fprintf(stderr, "[buffers] the discarded copy-back of resident buffer shadow 0x%llx+0x%llx cannot be owed again: another shadow holds the range\n", static_cast<unsigned long long>(shadow->begin), static_cast<unsigned long long>(shadow->end - shadow->begin));
                     continue;
+                }
+                for (const auto& holder : holders) {
+                    if (forgetDiscardedResidentShadowLocked(reg, *holder)) releaseTraps.emplace_back(holder->begin, static_cast<std::size_t>(holder->end - holder->begin));
                 }
                 linkResidentShadowLocked(reg, shadow);
             }
@@ -8770,6 +8796,7 @@ void restoreResidentObligations(std::span<const ResidentObligation> obligations)
         }
         if (markedDirty) liveBufferShadowsChanged();
     }
+    for (const auto& [begin, bytes] : releaseTraps) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(begin), bytes);
     if (markedDirty) StorageTexture::BumpPendingSerial();
 }
 
@@ -8778,10 +8805,7 @@ void forgetDiscardedResidentShadow(const std::shared_ptr<ResidentBufferShadow>& 
     {
         auto& reg = ResidentShadows();
         std::lock_guard lock(reg.mutex);
-        const auto it = reg.byBegin.find(shadow->begin);
-        if (it == reg.byBegin.end() || it->second != shadow) return;
-        releaseTrap = std::exchange(shadow->readTrapped, false);
-        unlinkResidentShadowLocked(reg, it);
+        releaseTrap = forgetDiscardedResidentShadowLocked(reg, *shadow);
     }
     if (releaseTrap) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(shadow->begin), static_cast<std::size_t>(shadow->end - shadow->begin));
 }
@@ -8793,12 +8817,6 @@ std::uint64_t publishResidentShadowImmediately(const ResidentBufferShadow& shado
     if (total == 0) return 0;
     CommandBatch batch(context);
     RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    if (shadow.snapshot == nullptr) {
-        for (const auto& [from, to] : owed) CopyBuffer(context, batch.Handle(), shadow.buffer->Handle(), from - shadow.begin, shadow.importBuffer, from - shadow.importBase, to - from);
-        RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-        batch.SubmitAndWait();
-        return total;
-    }
     const auto current = std::make_shared<Buffer>(context, static_cast<std::size_t>(total), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const auto original = std::make_shared<Buffer>(context, static_cast<std::size_t>(total), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     std::uint64_t offset = 0;
@@ -8933,16 +8951,11 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
             const auto begin = shadow->begin;
             const auto end = shadow->end;
             for (const auto& [from, to] : entry->owed) {
-                if (shadow->snapshot == nullptr) {
-                    CopyBuffer(shadow->context, commands, shadow->buffer->Handle(), from - begin, shadow->importBuffer, from - shadow->importBase, to - from);
-                    recorder->Keep(shadow->buffer);
-                } else {
-                    recordStagedCopyBack(shadow->context, *recorder, commands, StagedCopyBack{shadow->buffer, shadow->snapshot, shadow->importBuffer, shadow->importBase, shadow->importAddress, begin, end}, from, to);
-                }
+                recordStagedCopyBack(shadow->context, *recorder, commands, StagedCopyBack{shadow->buffer, shadow->snapshot, shadow->importBuffer, shadow->importBase, shadow->importAddress, begin, end}, from, to);
                 copiedBytes += to - from;
                 allOwed.emplace_back(from, to);
             }
-            if (!entry->dropEntry && shadow->snapshot != nullptr) needSnapshots = true;
+            if (!entry->dropEntry) needSnapshots = true;
             if (entry->wasReadTrapped) releaseTraps.emplace_back(begin, static_cast<std::size_t>(end - begin));
         }
         if (needSnapshots) {
@@ -8950,7 +8963,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
             Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
             ++barriers;
             for (const auto* entry : recorded) {
-                if (entry->dropEntry || entry->shadow->snapshot == nullptr) continue;
+                if (entry->dropEntry) continue;
                 const auto& shadow = entry->shadow;
                 for (const auto& [from, to] : entry->owed) CopyBuffer(shadow->context, commands, shadow->buffer->Handle(), from - shadow->begin, shadow->snapshot->Handle(), from - shadow->begin, to - from);
                 recorder->Keep(shadow->snapshot);
@@ -8967,7 +8980,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
         std::vector<ResidentObligation> obligations;
         obligations.reserve(recorded.size());
         for (const auto* entry : recorded) obligations.push_back({entry->shadow, entry->owed});
-        recorder->OnDiscard([obligations = std::move(obligations)] { restoreResidentObligations(obligations); });
+        recorder->OnDiscard([obligations = std::move(obligations), id = recorder->Id(), batch = recorder->OpenBatchSerial()] { restoreResidentObligations(obligations, id, batch); });
         if (waited) recorder->Sync();
         for (const auto& [begin, bytes] : releaseTraps) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(begin), bytes);
     }
@@ -9158,6 +9171,7 @@ void RetireResidentBufferShadows(VkDevice device, const HostImport& import, cons
             auto& reg = ResidentShadows();
             std::lock_guard lock(reg.mutex);
             reg.hookHits.erase(shadow->begin);
+            shadow->importRetired = true;
         }
         const bool stillRegistered = registered(shadow->begin, shadow->end);
         if (stillRegistered && GuestMemory::GpuMutex().HeldByThisThread()) {
@@ -9686,7 +9700,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
                 countResidentAdmit(!writable ? ResidentAdmit::ReadOnly : bytes > residentBufferShadowBudget() ? ResidentAdmit::OverBudget : ResidentAdmit::Ineligible);
                 continue;
             }
-            if (changedCopyBacks(context) && region->shadowCopy == nullptr) {
+            if (region->shadowCopy == nullptr) {
                 countResidentAdmit(ResidentAdmit::NoSnapshot);
                 continue;
             }
@@ -9718,6 +9732,8 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             shadow->buffer = region->buffer;
             shadow->snapshot = std::move(region->shadowCopy);
             shadow->generation = GuestMemory::CollectWritesUncached(region->begin, bytes);
+            shadow->admittedRecorder = recorder->Id();
+            shadow->admittedBatch = recorder->OpenBatchSerial();
             region->shadowCopy = nullptr;
             region->releasedShadowCopy.reset();
             region->residentShadow = shadow;

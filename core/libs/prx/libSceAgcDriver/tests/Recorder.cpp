@@ -5904,6 +5904,65 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     Require(checkBytes(element2, 4096, 0x11u) && checkBytes(element2 + 4096, 4096, 0x66u), "the copy-back owed again after a discard must publish the GPU bytes");
     AgcDriver::GuestMemory::BumpCollectEpoch();
 
+    std::memset(reinterpret_cast<void*>(element2), 0x11, elementBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element2, elementBytes));
+    const auto beforeSameBatch = ResidentBufferShadowCounters();
+    GuestBufferMemory memSameBatch(context);
+    memSameBatch.AllowDeviceStaging();
+    memSameBatch.AllowResidentStaging();
+    memSameBatch.AddWritable(element2, elementBytes, false, true);
+    memSameBatch.Upload(false);
+    Require(ResidentBufferShadowCounters().misses == beforeSameBatch.misses + 1, "a CPU-written range should register a new resident buffer shadow");
+    std::uint32_t adjS = 0;
+    fillBuffer(memSameBatch.Descriptor(element2, elementBytes, adjS), 4096, 4096, 0x22222222u);
+    recorder.NotePendingWrites(memSameBatch.Writes());
+    memSameBatch.MarkDirectWrites();
+    memSameBatch.NoteResidentShadows(recorder);
+    Require(PublishShadow(element2, elementBytes, PublishScope::Whole, PublishReason::Label) > 0, "a label should publish the resident shadow written in the same batch");
+    failSubmit("the batch holding a resident shadow's copy-in, write and copy-back was submitted past an injected failure");
+    Require(!AnyShadowedOverlaps(element2, elementBytes), "a copy-back whose shadow's copy-in was discarded with it must not be owed again");
+    GuestBufferMemory memAfterSameBatch(context);
+    memAfterSameBatch.AllowDeviceStaging();
+    memAfterSameBatch.AllowResidentStaging();
+    memAfterSameBatch.AddWritable(element2, elementBytes, false, true);
+    memAfterSameBatch.Upload(false);
+    Require(ResidentBufferShadowCounters().hits == beforeSameBatch.hits && ResidentBufferShadowCounters().misses == beforeSameBatch.misses + 2, "a resident shadow discarded with its copy-in and copy-back must not be reused");
+    recorder.Sync();
+    Require(checkBytes(element2, elementBytes, 0x11u), "a discarded copy-back of a discarded copy-in must leave guest memory untouched");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+
+    std::memset(reinterpret_cast<void*>(element2), 0x11, elementBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element2, elementBytes));
+    GuestBufferMemory memReplaced(context);
+    memReplaced.AllowDeviceStaging();
+    memReplaced.AllowResidentStaging();
+    memReplaced.AddWritable(element2, elementBytes, false, true);
+    memReplaced.Upload(false);
+    std::uint32_t adjR = 0;
+    fillBuffer(memReplaced.Descriptor(element2, elementBytes, adjR), 4096, 4096, 0x33333333u);
+    recorder.NotePendingWrites(memReplaced.Writes());
+    memReplaced.MarkDirectWrites();
+    memReplaced.NoteResidentShadows(recorder);
+    recorder.Sync();
+    Require(AnyShadowedOverlaps(element2, elementBytes), "a completed resident shadow write should leave the shadow dirty");
+    std::memset(reinterpret_cast<void*>(element2), 0x44, 4096);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto beforeReplacement = ResidentBufferShadowCounters();
+    GuestBufferMemory memReplacement(context);
+    memReplacement.AllowDeviceStaging();
+    memReplacement.AllowResidentStaging();
+    memReplacement.AddWritable(element2, elementBytes, false, true);
+    memReplacement.Upload(false);
+    Require(ResidentBufferShadowCounters().misses == beforeReplacement.misses + 1, "a CPU write should make the next staged use replace the dirty resident shadow");
+    failSubmit("the batch publishing a dirty resident shadow and admitting its replacement was submitted past an injected failure");
+    Require(AnyShadowedOverlaps(element2, elementBytes), "the completed shadow a discarded replacement published must be owed again");
+    Require(PublishShadow(element2, elementBytes, PublishScope::Whole, PublishReason::Label) > 0, "the restored resident shadow should publish again");
+    recorder.Sync();
+    Require(checkBytes(element2, 4096, 0x44u) && checkBytes(element2 + 4096, 4096, 0x33u), "the restored resident shadow must publish its GPU bytes and keep the CPU write");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+
     struct ResetBudget {
         ~ResetBudget() { SetResidentBufferShadowBudgetForTests(0); }
     } budgetGuard;
