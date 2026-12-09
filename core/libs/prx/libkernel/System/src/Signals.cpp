@@ -8,6 +8,7 @@
 #include "prx/libkernel/Pthread/Posix/Common.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
+#include "prx/libkernel/System/include/RaiseHold.hpp"
 #include "prx/libkernel/System/include/TimerSignals.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -31,6 +32,11 @@
 #ifdef __APPLE__
 #include <new>
 #include <typeinfo>
+#endif
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 static_assert(sizeof(GuestSigaction) == 32 && offsetof(GuestSigaction, flags) == 8 && offsetof(GuestSigaction, mask) == 12);
@@ -66,11 +72,12 @@ static_assert(std::atomic<GuestHandler>::is_always_lock_free);
 struct ThreadSignals {
     std::atomic<std::uint32_t> blocked[4]{};
     std::atomic<std::uint64_t> holds[MaxSignal + 1]{};
+    std::atomic<int> raised{0};
 };
+thread_local ThreadSignals* currentSignals = nullptr;
 ThreadSignals& CurrentSignals() {
-    thread_local ThreadSignals* signals = nullptr;
-    if (signals == nullptr) signals = new ThreadSignals();
-    return *signals;
+    if (currentSignals == nullptr) currentSignals = new ThreadSignals();
+    return *currentSignals;
 }
 constexpr std::uint64_t HoldCount = 0xffffffffu;
 thread_local std::uint32_t holdReleases[MaxSignal + 1]{};
@@ -138,6 +145,14 @@ bool SignalBlocked(ThreadSignals& self, int guest) {
     return (self.blocked[SignalWord(guest)].load() & SignalBit(guest)) != 0 || HeldByHandler(self, guest);
 }
 bool SignalBlocked(int guest) { return SignalBlocked(CurrentSignals(), guest); }
+// Delivers a raise HoldRaisedException or HoldBlockedDelivery held for this thread once its mask no
+// longer blocks the signal: after a mask change, sigsuspend and the end of a handler whose mask held it.
+bool DeliverHeldRaise(ThreadSignals& self) {
+    const int raised = self.raised.load();
+    if (raised == 0 || SignalBlocked(self, raised) || self.raised.exchange(0) == 0) return false;
+    DeliverHeldException(raised);
+    return true;
+}
 
 struct SignalThreads {
     std::mutex lock;
@@ -200,8 +215,12 @@ struct PendingSignals {
     std::mutex lock;
     TimedWait::Condition changed;
     std::atomic<std::uint32_t> words[4]{};
+    std::atomic<std::uint32_t> lwp[MaxSignal + 1]{};
     std::deque<QueuedSignal> queued[MaxSignal + 1];
     TimerOverrun timers[TimerSignalSlots];
+#ifndef _WIN32
+    std::atomic<int> wakeWriter{-1};
+#endif
 };
 
 constexpr std::size_t MaxQueuedPerSignal = 1024;
@@ -211,21 +230,81 @@ PendingSignals& Pending() {
     return *state;
 }
 
+void NotePendingLwp(int guest) {
+    auto& pending = Pending();
+    auto& count = pending.lwp[guest];
+    std::uint32_t value = count.load(std::memory_order_relaxed);
+    while (value < MaxQueuedPerSignal && !count.compare_exchange_weak(value, value + 1, std::memory_order_seq_cst)) {
+    }
+    pending.words[SignalWord(guest)].fetch_or(SignalBit(guest), std::memory_order_seq_cst);
+}
+
+#ifndef _WIN32
+void RunWakeRelay(int reader) {
+    for (;;) {
+        unsigned char byte = 0;
+        const auto got = ::read(reader, &byte, 1);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return;
+        auto& pending = Pending();
+        {
+            const std::lock_guard lock(pending.lock);
+        }
+        pending.changed.NotifyAll();
+    }
+}
+
+void EnsureWakeRelay() {
+    auto& pending = Pending();
+    if (pending.wakeWriter.load(std::memory_order_acquire) >= 0) return;
+    int ends[2];
+    if (::pipe(ends) != 0) throw std::runtime_error("signal: creating the wake pipe failed with errno " + std::to_string(errno));
+    if (::fcntl(ends[0], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(ends[1], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(ends[1], F_SETFL, O_NONBLOCK) != 0) {
+        const int failure = errno;
+        ::close(ends[0]);
+        ::close(ends[1]);
+        throw std::runtime_error("signal: configuring the wake pipe failed with errno " + std::to_string(failure));
+    }
+    Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
+    pending.wakeWriter.store(ends[1], std::memory_order_release);
+}
+
+void WakeFromHandler(int guest) {
+    const int saved = errno;
+    const unsigned char byte = static_cast<unsigned char>(guest);
+    const int writer = Pending().wakeWriter.load(std::memory_order_acquire);
+    while (writer >= 0 && ::write(writer, &byte, 1) < 0 && errno == EINTR) {
+    }
+    errno = saved;
+}
+#endif
+
 void MarkPending(int guest, std::int32_t code) {
     auto& pending = Pending();
     {
         // under the same lock the waits check the set with: without it a signal raised
         // between the check and the wait is lost and the wait never returns
         std::lock_guard lock(pending.lock);
-        auto& queued = pending.queued[guest];
-        const bool merged = code == GuestSiKernel && std::find_if(queued.begin(), queued.end(), [](const QueuedSignal& entry) { return entry.code == GuestSiKernel; }) != queued.end();
-        if (!merged && queued.size() < MaxQueuedPerSignal) {
-            const auto firstOther = std::find_if(queued.begin(), queued.end(), [](const QueuedSignal& entry) { return entry.code != GuestSiLwp; });
-            queued.insert(code == GuestSiLwp ? firstOther : queued.end(), QueuedSignal{code});
+        if (code == GuestSiLwp) {
+            NotePendingLwp(guest);
+        } else {
+            auto& queued = pending.queued[guest];
+            const bool merged = code == GuestSiKernel && std::find_if(queued.begin(), queued.end(), [](const QueuedSignal& entry) { return entry.code == GuestSiKernel; }) != queued.end();
+            if (!merged && queued.size() + pending.lwp[guest].load(std::memory_order_relaxed) < MaxQueuedPerSignal) queued.push_back(QueuedSignal{code});
+            pending.words[SignalWord(guest)].fetch_or(SignalBit(guest), std::memory_order_relaxed);
         }
-        pending.words[SignalWord(guest)].fetch_or(SignalBit(guest), std::memory_order_relaxed);
     }
     pending.changed.NotifyAll();
+}
+
+void ClearPendingBitIfDrainedLocked(int guest) {
+    auto& pending = Pending();
+    auto& counted = pending.lwp[guest];
+    auto& word = pending.words[SignalWord(guest)];
+    const std::uint32_t bit = SignalBit(guest);
+    if (!pending.queued[guest].empty() || counted.load(std::memory_order_seq_cst) != 0) return;
+    word.fetch_and(~bit, std::memory_order_seq_cst);
+    if (counted.load(std::memory_order_seq_cst) != 0) word.fetch_or(bit, std::memory_order_seq_cst);
 }
 
 void AcceptTimerLocked(QueuedSignal& entry) {
@@ -239,15 +318,21 @@ void AcceptTimerLocked(QueuedSignal& entry) {
 bool TakePendingLocked(int guest, QueuedSignal* taken = nullptr) {
     auto& pending = Pending();
     auto& queued = pending.queued[guest];
+    auto& counted = pending.lwp[guest];
     auto& word = pending.words[SignalWord(guest)];
     const std::uint32_t bit = SignalBit(guest);
-    if ((word.load(std::memory_order_relaxed) & bit) == 0) return false;
+    if ((word.load(std::memory_order_acquire) & bit) == 0) return false;
     QueuedSignal entry{};
-    if (!queued.empty()) {
+    std::uint32_t lwp = counted.load(std::memory_order_relaxed);
+    while (lwp != 0 && !counted.compare_exchange_weak(lwp, lwp - 1, std::memory_order_relaxed)) {
+    }
+    if (lwp != 0) {
+        entry.code = GuestSiLwp;
+    } else if (!queued.empty()) {
         entry = queued.front();
         queued.pop_front();
     }
-    if (queued.empty()) word.fetch_and(~bit, std::memory_order_relaxed);
+    ClearPendingBitIfDrainedLocked(guest);
     if (entry.code == GuestSiTimer) AcceptTimerLocked(entry);
     if (taken != nullptr) *taken = entry;
     return true;
@@ -270,7 +355,7 @@ bool RemoveTimerLocked(int guest, int timer) {
     const auto found = std::find_if(queued.begin(), queued.end(), [timer](const QueuedSignal& entry) { return entry.code == GuestSiTimer && entry.timer == timer; });
     if (found == queued.end()) return false;
     queued.erase(found);
-    if (queued.empty()) pending.words[SignalWord(guest)].fetch_and(~SignalBit(guest), std::memory_order_relaxed);
+    ClearPendingBitIfDrainedLocked(guest);
     return true;
 }
 
@@ -279,6 +364,7 @@ void DiscardPendingIfIgnored(int guest, const GuestSigaction& action) {
     auto& pending = Pending();
     std::lock_guard lock(pending.lock);
     pending.queued[guest].clear();
+    pending.lwp[guest].store(0, std::memory_order_relaxed);
     pending.words[SignalWord(guest)].fetch_and(~SignalBit(guest), std::memory_order_relaxed);
 }
 
@@ -380,6 +466,7 @@ auto HoldDuring(int guest, int flags, Call&& call) {
         target.fetch_and(~(replaced[word] & ~before[word]));
         target.fetch_or(replaced[word] & before[word]);
     }
+    DeliverHeldRaise(self);
     return returned;
 }
 
@@ -412,7 +499,12 @@ void Dispatch(int native) {
     std::signal(native, Dispatch);
 #endif
     if (SignalBlocked(guest)) {
+#ifdef _WIN32
         MarkPending(guest, GuestSiLwp);
+#else
+        NotePendingLwp(guest);
+        WakeFromHandler(guest);
+#endif
         return;
     }
     const auto callback = handlers[guest].load();
@@ -442,6 +534,12 @@ bool Install(int guest, const GuestSigaction& action) {
     if (!native) return true;
     const auto previous = handlers[guest].exchange(Delivered(action) ? reinterpret_cast<GuestHandler>(action.handler) : nullptr);
     auto hostHandler = action.handler == 1 ? SIG_IGN : Delivered(action) ? Dispatch : SIG_DFL;
+#ifndef _WIN32
+    if (hostHandler == Dispatch) {
+        EnsureWakeRelay();
+        static_cast<void>(CurrentSignals());
+    }
+#endif
     if (std::signal(native, hostHandler) == SIG_ERR) {
         handlers[guest].store(previous);
         return false;
@@ -1050,6 +1148,22 @@ extern "C" void TakeValueSignal_nid_no_patch(int guest, std::uint64_t ticket) {
     RemoveValueSignalLocked(guest, ticket);
 }
 
+bool HoldRaisedException(std::int64_t thread, int guest) {
+    ThreadSignals* target = SignalThread(thread);
+    if (target == nullptr || !SignalBlocked(*target, guest)) return false;
+    target->raised.store(guest);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (SignalBlocked(*target, guest)) return true;
+    return target->raised.exchange(0) == 0;
+}
+
+bool HoldBlockedDelivery(int guest) {
+    ThreadSignals* self = currentSignals;
+    if (self == nullptr || !SignalBlocked(*self, guest)) return false;
+    self->raised.store(guest);
+    return true;
+}
+
 static_assert(sizeof(GuestStack) == 24 && offsetof(GuestStack, flags) == 16);
 namespace {
 constexpr std::size_t MinSignalStackSize = 2048;
@@ -1095,6 +1209,7 @@ int ChangeBlockedMask(int how, const GuestSignalSet* set, GuestSignalSet* previo
     const bool faulted = guestPrevious != nullptr && !GuestCopyOut_nid_no_patch(guestPrevious, previousSet, sizeof(*previousSet));
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (DeliverUnblockedPending() && caught != nullptr) *caught = true;
+    if (DeliverHeldRaise(self) && caught != nullptr) *caught = true;
     if (faulted) { *__error_nid_postfix() = 14; return -1; }
     return 0;
 }
@@ -1372,7 +1487,7 @@ int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
     }
     std::optional<GuestSignalSet> contextMask;
     try {
-        WaitForDeliverableSignal(&interrupted, &contextMask);
+        if (!DeliverHeldRaise(self)) WaitForDeliverableSignal(&interrupted, &contextMask);
     } catch (...) {
         std::lock_guard lock(registration);
         for (int word = 0; word < 4; ++word) self.blocked[word].store(previous.bits[word]);
