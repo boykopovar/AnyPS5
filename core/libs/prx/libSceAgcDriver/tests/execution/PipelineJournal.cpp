@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
@@ -14,6 +15,7 @@
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
+#include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -30,6 +32,7 @@
 #include <sys/resource.h>
 #endif
 #include <array>
+#include <atomic>
 #include <utility>
 #include <bit>
 #include <chrono>
@@ -39,10 +42,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <random>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -279,6 +284,26 @@ ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device
     return Recompile(request);
 }
 
+std::atomic<bool> backgroundCreateEntered{false};
+std::atomic<bool> cancelBackgroundCreate{false};
+std::uint64_t joinsBeforeBackgroundCreate = 0;
+std::chrono::steady_clock::time_point backgroundCreateDeadline;
+
+struct InjectedBackgroundCreateFailure : std::runtime_error {
+    InjectedBackgroundCreateFailure() : std::runtime_error("injected background pipeline creation failure") {}
+};
+
+void FailJoinedBackgroundCreate(bool background) {
+    if (!background) return;
+    backgroundCreateEntered.store(true, std::memory_order_release);
+    while (AgcDriver::VulkanDevice::ComputePipelineCounts().joined == joinsBeforeBackgroundCreate) {
+        if (cancelBackgroundCreate.load(std::memory_order_acquire)) throw std::runtime_error("the background creation fixture was cancelled");
+        if (std::chrono::steady_clock::now() >= backgroundCreateDeadline) throw std::runtime_error("the foreground dispatch did not join before the coordination deadline");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    throw InjectedBackgroundCreateFailure{};
+}
+
 void ExpectConstantStore(const Block& block, const char* what) {
     using namespace NarrowConstantStoreFixture;
     for (std::size_t offset = 0; offset < Threads * LaneBytes; ++offset) {
@@ -290,6 +315,46 @@ void ExpectConstantStore(const Block& block, const char* what) {
 std::array<std::uint32_t, 2> AddressWords(const Block& block) {
     const auto address = block.Address();
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+}
+
+void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::VulkanDevice;
+    Block output(BlockBytes);
+    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+    const auto code = ComputeCode(0);
+    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+    const auto before = VulkanDevice::ComputePipelineCounts();
+    joinsBeforeBackgroundCreate = before.joined;
+    backgroundCreateDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    backgroundCreateEntered.store(false, std::memory_order_relaxed);
+    cancelBackgroundCreate.store(false, std::memory_order_relaxed);
+    std::future<bool> prebuild;
+    struct ResetHook {
+        ~ResetHook() {
+            cancelBackgroundCreate.store(true, std::memory_order_release);
+            VulkanDevice::SetComputeCreateHookForTest(nullptr);
+        }
+    } reset;
+    VulkanDevice::SetComputeCreateHookForTest(&FailJoinedBackgroundCreate);
+    prebuild = std::async(std::launch::async, [&] {
+        try {
+            device.PrebuildComputePipeline(shader, address);
+        } catch (const InjectedBackgroundCreateFailure&) {
+            return true;
+        }
+        return false;
+    });
+    while (!backgroundCreateEntered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < backgroundCreateDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    device.Dispatch(shader, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    Require(prebuild.get(), "the background pipeline did not report the injected failure");
+    ExpectConstantStore(output, "the dispatch after the background create failed");
+    const auto after = VulkanDevice::ComputePipelineCounts();
+    Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
 }
 
 void KeepVulkanDriversLoaded() {
@@ -891,6 +956,72 @@ std::uint64_t PeakResidentBytes() {
 #endif
 }
 
+void ComputeBenchTests() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto code = ComputeCode(5);
+    ShaderRecompiler::RecompileResult recorded;
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device recording the benchmarked compute pipeline could not be opened");
+        device->WaitForPipelineJournalReplay();
+        recorded = CompileCompute(*device, code, words, 32);
+        device->Dispatch(recorded, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    const auto entries = AgcDriver::Graphics::ReadJournalComputePipelines(path);
+    Require(entries.size() == 1u && entries.front().identity == AgcDriver::Graphics::DescribedPipelineIdentity(recorded), "the journal reader did not find exactly the recorded compute pipeline: " + std::to_string(entries.size()) + " found");
+    const auto module = AgcDriver::Graphics::ReadJournalComputeModule(path, entries.front());
+    Require(module->spirv.Copy() == recorded.spirv.Copy() && module->specialization.size() == recorded.specialization.size() && module->bindings.size() == recorded.bindings.size(), "the journal reader's module differs from the recorded one");
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+    const auto capture = device.DescribeComputePipeline(*module, entries.front().pushConstants);
+    Require(capture.spirv == recorded.spirv.Copy() && capture.pushConstants.size() == (entries.front().pushConstants ? 1u : 0u) && capture.specialization.size() == recorded.specialization.size(), "the described pipeline does not carry the module, push constants and specialization");
+    Require(!capture.sets.empty() && !capture.sets.front().bindings.empty(), "the described pipeline has no resource bindings");
+    capture.Validate();
+    const auto replay = device.ReplayComputePipeline(capture, {}, false, false);
+    Require(replay.pipelineMilliseconds >= 0.0 && replay.totalMilliseconds >= replay.pipelineMilliseconds && replay.cache.empty(), "the described pipeline did not build without exporting its cache");
+    Require(entries.front().device == device.JournalDeviceFingerprint(), "the journal reader does not report the device that wrote the journal");
+    auto heapModule = *module;
+    heapModule.bindlessHeap = true;
+    SetEnvironment("APS5_BINDLESS_IMAGES", "1");
+    AgcDriver::VulkanDevice heapDevice(AgcDriver::VulkanDevice::CompileOnly{});
+    SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    if (heapDevice.BindlessUnsupportedReason().empty()) {
+        const auto heap = AgcDriver::ComputePipelineCapture::Decode(heapDevice.DescribeComputePipeline(heapModule, entries.front().pushConstants).Encode());
+        constexpr auto heapSet = ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet;
+        Require(heap.sets.size() == heapSet + 1u && heap.sets.back().flags == AgcDriver::Graphics::DescriptorHeap::LayoutFlags, "the described heap pipeline does not carry the descriptor heap's set: " + std::to_string(heap.sets.size()) + " sets");
+        for (std::size_t set = 1; set < heapSet; ++set) Require(heap.sets[set].bindings.empty(), "the described heap pipeline fills a set below the heap");
+        const auto expected = AgcDriver::Graphics::DescriptorHeap::Bindings({2u, 2u, 2u}, VK_SHADER_STAGE_COMPUTE_BIT);
+        Require(heap.sets.back().bindings.size() == expected.size(), "the described heap set does not list every heap binding");
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const auto& binding = heap.sets.back().bindings[index];
+            Require(binding.binding == expected[index].binding.binding && binding.type == expected[index].binding.descriptorType && binding.flags == expected[index].flags && binding.stages == VK_SHADER_STAGE_COMPUTE_BIT && binding.count >= expected[index].binding.descriptorCount, "the described heap set differs from the heap's layout at binding " + std::to_string(index));
+        }
+        const auto heapReplay = heapDevice.ReplayComputePipeline(heap, {}, false, false);
+        Require(heapReplay.totalMilliseconds >= heapReplay.pipelineMilliseconds, "the described heap pipeline did not build");
+    } else {
+        std::printf("pipeline journal compute bench heap capture skipped: %s\n", heapDevice.BindlessUnsupportedReason().c_str());
+    }
+    const auto copy = path.parent_path() / "incomplete-compute.journal";
+    std::filesystem::copy_file(path, copy);
+    {
+        std::ofstream out(copy, std::ios::binary | std::ios::app);
+        out.put('x');
+        out.close();
+        Require(static_cast<bool>(out), "could not write an incomplete journal fixture");
+    }
+    bool incompleteRejected = false;
+    try {
+        static_cast<void>(AgcDriver::Graphics::ReadJournalComputePipelines(copy));
+    } catch (const std::exception&) {
+        incompleteRejected = true;
+    }
+    Require(incompleteRejected, "the benchmark accepted an incomplete journal as a complete listing");
+}
+
 void UndecodableModuleIsNotExpanded() {
     using namespace NarrowConstantStoreFixture;
     const auto path = AgcDriver::Graphics::PipelineJournalPath();
@@ -937,6 +1068,12 @@ void UndecodableModuleIsNotExpanded() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--background-fallback") {
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            BackgroundCreateFallback(*device);
+            return 0;
+        }
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
@@ -959,6 +1096,11 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--compute-bench") {
+            ComputeBenchTests();
+            std::puts("pipeline journal compute bench passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--bindless-switch") return BindlessSwitchTests();

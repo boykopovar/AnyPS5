@@ -71,6 +71,7 @@ struct UnwindPointer {
 };
 
 struct CieEncoding {
+    std::uint64_t CodeAlignmentFactor = 1;
     std::uint8_t PointerEncoding = kFormatAbsPtr;
     std::uint8_t LsdaEncoding = kEncodingOmit;
     bool Augmented = false;
@@ -299,13 +300,13 @@ CieEncoding ReadCieEncoding(std::span<std::uint8_t> bytes, const std::size_t cie
     }
     if (version == 4 && (ReadUnwindByte(cursor) != 8 || ReadUnwindByte(cursor) != 0))
         throw CodegenException("Unsupported .eh_frame CIE address size", cieStart);
-    (void)ReadUnwindLeb(cursor, false);
+    CieEncoding encoding;
+    encoding.CodeAlignmentFactor = ReadUnwindLeb(cursor, false);
     (void)ReadUnwindLeb(cursor, true);
     if (version == 1)
         (void)ReadUnwindByte(cursor);
     else
         (void)ReadUnwindLeb(cursor, false);
-    CieEncoding encoding;
     if (augmentation.empty())
         return encoding;
     if (augmentation.front() != 'z')
@@ -373,7 +374,16 @@ void PatchCiePersonality(
     cie.PersonalityAddress = mapped;
 }
 
-void RequireCfiLocationsStable(UnwindCursor& cursor, const std::int64_t beginOffset, const AddressMap& map) {
+void RequireCfiLocationsStable(
+    UnwindCursor& cursor,
+    const CieEncoding& cie,
+    const Domain::VirtualAddress ehFrameAddress,
+    const std::uint64_t begin,
+    const std::uint64_t range,
+    const CodeExtent& code,
+    const AddressMap& map
+) {
+    const auto beginOffset = static_cast<std::int64_t>(begin - code.Address);
     std::uint64_t location = 0;
     while (cursor.Position < cursor.End) {
         const auto opcode = ReadUnwindByte(cursor);
@@ -391,9 +401,25 @@ void RequireCfiLocationsStable(UnwindCursor& cursor, const std::int64_t beginOff
             case 0x0B:
             case 0x2D:
                 break;
-            case 0x01:
-                location = ReadUnwindLeb(cursor, false);
+            case 0x01: {
+                const auto field = cursor.Position;
+                const auto fieldAddress = ehFrameAddress + field;
+                const auto target = ReadUnwindPointer(cursor, cie.PointerEncoding, fieldAddress, begin);
+                if (target.Indirect)
+                    throw CodegenException("Indirect .eh_frame pointers cannot be adjusted", field);
+                if (target.Address < begin || target.Address - begin > range)
+                    throw CodegenException(".eh_frame CFI location lies outside its FDE", field);
+                location = target.Address - begin;
+                const auto mapped = MapCodeEnd(target.Address, code, map);
+                if (mapped != target.Address) {
+                    const auto application = static_cast<std::uint8_t>(cie.PointerEncoding & kEncodingApplicationMask);
+                    const auto value = application == kApplicationPcRel
+                        ? SignedDifference(mapped, fieldAddress)
+                        : static_cast<std::int64_t>(mapped);
+                    StoreUnwindPointer(cursor.Bytes, field, cie.PointerEncoding, value);
+                }
                 break;
+            }
             case 0x02:
                 delta = ReadUnwindByte(cursor);
                 advances = true;
@@ -447,11 +473,16 @@ void RequireCfiLocationsStable(UnwindCursor& cursor, const std::int64_t beginOff
             }
         }
         if (advances) {
+            if (delta != 0 && cie.CodeAlignmentFactor > std::numeric_limits<std::uint64_t>::max() / delta)
+                throw CodegenException(".eh_frame CFI location lies outside its FDE", cursor.Position);
+            const auto scaledDelta = delta * cie.CodeAlignmentFactor;
+            if (scaledDelta > range - location)
+                throw CodegenException(".eh_frame CFI location lies outside its FDE", cursor.Position);
             const auto rowStart = beginOffset + static_cast<std::int64_t>(location);
-            const auto rowEnd = rowStart + static_cast<std::int64_t>(delta);
-            if (map.MapAddress(rowEnd) - map.MapAddress(rowStart) != static_cast<std::int64_t>(delta))
+            const auto rowEnd = rowStart + static_cast<std::int64_t>(scaledDelta);
+            if (map.MapAddress(rowEnd) - map.MapAddress(rowStart) != static_cast<std::int64_t>(scaledDelta))
                 throw CodegenException(".eh_frame CFI location crosses a rewritten instruction", cursor.Position);
-            location += delta;
+            location += scaledDelta;
         }
     }
 }
@@ -544,7 +575,7 @@ void PatchFde(
         cursor.Position = augmentationEnd;
     }
     if (beginOffset)
-        RequireCfiLocationsStable(cursor, *beginOffset, map);
+        RequireCfiLocationsStable(cursor, cie, ehFrameAddress, begin.Address, range, code, map);
 }
 
 }

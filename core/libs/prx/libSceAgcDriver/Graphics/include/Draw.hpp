@@ -38,8 +38,35 @@ enum class DrawResult { Handled, NeedsIndividualRecords };
 // `recipe`, when given, receives the DrawRecipe a recorded, cacheable, reusable, non-indirect draw
 // built for its draw-cache entry (design_cpu_final M8; null otherwise, and always under
 // APS5_NO_DRAW_RECIPE=1).
-DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const std::vector<std::uint32_t>* contentKey = nullptr);
-std::vector<std::uint32_t> DrawResourceContentKey(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders);
+struct PreparedDraw;
+struct PreparedDrawRelease {
+    void operator()(PreparedDraw* prepared) const noexcept;
+};
+using PreparedDrawPtr = std::unique_ptr<PreparedDraw, PreparedDrawRelease>;
+PreparedDrawPtr PrepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool plan);
+struct PreparedDrawCounts {
+    std::uint64_t prepared = 0;
+    std::uint64_t planned = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t planNs = 0;
+    std::uint64_t used = 0;
+    std::uint64_t otherDevice = 0;
+    std::uint64_t inlinePlans = 0;
+    std::uint64_t inlinePlanNs = 0;
+};
+PreparedDrawCounts TakePreparedDrawCounts();
+struct DrawPlanVerifyCounts {
+    std::uint64_t selectedPrepared = 0;
+    std::uint64_t selectedInline = 0;
+    std::uint64_t takenPrepared = 0;
+    std::uint64_t takenInline = 0;
+    std::uint64_t afterRecordWorkPrepared = 0;
+    std::uint64_t afterRecordWorkInline = 0;
+};
+DrawPlanVerifyCounts ReadDrawPlanVerifyCounts();
+
+DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const PreparedDraw* prepared = nullptr);
+std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 
 struct PixelFunctionLdsLayouts {
     VkDescriptorSetLayout empty = VK_NULL_HANDLE;
@@ -109,6 +136,8 @@ struct MeshArgumentRules {
     std::uint32_t maxInstances;
     std::uint32_t maxTotal;
     std::uint32_t firstIgnored;
+    std::uint32_t maxLayers;
+    std::uint32_t layerStride;
 };
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, std::uint32_t indexCount);
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& draw);
@@ -152,7 +181,7 @@ bool DrawRecipes();
 // draw index, the vertex ranges, the device features, APS5_NO_GPU_INDIRECT_DRAW) or under the device
 // lock in Draw (the memory state of the records). `readMs` is the CPU read's time (its sync);
 // `rewritten` counts a GPU-side draw whose records were copied and patched with a constant.
-enum class IndirectDrawPath : std::uint8_t { Gpu, NotFolded, FetchUnknown, NonVertexPath, IndxOffset, DrawIndex, VertexRange, FeatureGap, PendingImage, PendingLabelOrCopy, NotImported, Disabled, IndexRange, IndexLimitUnknown, Settled, QuadList, Count };
+enum class IndirectDrawPath : std::uint8_t { Gpu, NotFolded, FetchUnknown, NonVertexPath, IndxOffset, DrawIndex, VertexRange, FeatureGap, PendingImage, PendingLabelOrCopy, NotImported, Disabled, IndexRange, IndexLimitUnknown, Settled, StripPatches, QuadList, Count };
 void CountIndirectDraw(IndirectDrawPath path, double readMs, bool rewritten = false);
 std::array<std::uint64_t, static_cast<std::size_t>(IndirectDrawPath::Count)> IndirectDrawCounts();
 void CountEmptyIndirectDraw(double readMs);
@@ -167,6 +196,12 @@ struct DrawPassCounts {
 };
 std::array<DrawPassCounts, 2> DrawPassTotals();
 std::array<std::uint64_t, PassBreakCount> DrawPassBreaks();
+
+enum class DirectCensusReason : std::uint8_t { Qualifies, Indirect, Address, Image, Writes, Fetch, QuadList, Restart, Mesh, Count };
+constexpr std::size_t DirectCensusReasonCount = static_cast<std::size_t>(DirectCensusReason::Count);
+constexpr std::array<const char*, DirectCensusReasonCount> DirectCensusScopeNames{"Graphics.DirectCensus.qualifies", "Graphics.DirectCensus.indirect", "Graphics.DirectCensus.address", "Graphics.DirectCensus.image", "Graphics.DirectCensus.writes", "Graphics.DirectCensus.fetch", "Graphics.DirectCensus.quad-list", "Graphics.DirectCensus.restart", "Graphics.DirectCensus.mesh"};
+DirectCensusReason ClassifyDirectDraw(const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool primitiveListRestart);
+void CountDirectDraw(DirectCensusReason reason);
 const char* IndirectDrawPathName(IndirectDrawPath path);
 
 // Draw packets that drew nothing, for the [draws] line: Nothing (an empty count, or no color writes
@@ -205,6 +240,7 @@ using AddressDrawReuseCounts = std::array<std::uint64_t, static_cast<std::size_t
 AddressDrawReuseCounts AddressDrawReuseCounters();
 const char* AddressDrawReuseName(AddressDrawReuse outcome);
 std::uint64_t AddressDrawReuseVerifications();
+std::uint64_t AddressDrawRebases();
 struct VertexPlanScratchState {
     bool busy = false;
     std::size_t resting = 0;
@@ -214,6 +250,10 @@ VertexPlanScratchState ThreadVertexPlanScratch();
 enum class DrawStopForTest { None = 0, ReturnAfterResolve = 1, ThrowAfterResolve = 2 };
 void SetSpaceKeepFailuresForTest(std::uint32_t count);
 void SetDrawStopAfterResolveForTest(DrawStopForTest stop);
+void SetPreparedDrawDeviceForTest(PreparedDraw& prepared, VkDevice device);
+void SetPreparedDrawContentKeyForTest(PreparedDraw& prepared, std::vector<std::uint32_t> key);
+const std::vector<std::uint32_t>* PreparedDrawContentKeyForTest(const PreparedDraw& prepared);
+std::vector<std::uint32_t> CommitterContentKeyForTest(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders);
 enum class TargetMemoEvent : std::uint8_t {
     Lookup, Hit, OverlapCached, OverlapComputed, Accept, AcceptWithDepthMiss, DepthHit, AvoidedRefreshLookups,
     Invalid, ThreadChanged, Descriptor, ResidentGone, ResidentEvicted, DepthOverlap, Metadata,

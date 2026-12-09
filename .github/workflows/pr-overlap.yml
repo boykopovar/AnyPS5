@@ -32,6 +32,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
           out=$RUNNER_TEMP/overlap
           state=$RUNNER_TEMP/overlap-state.json
@@ -40,7 +41,7 @@ jobs:
           record() { jq --arg pr "$1" --arg h "$2" '.[$pr] = $h' "$state" > "$state.new" && mv "$state.new" "$state"; }
           shopt -s nullglob
           marker='<!-- pr-overlap -->'
-          unpinned() { sed -E 's#/blob/[0-9a-f]{40}/#/blob/main/#g'; }
+          unpinned() { sed -E 's#(\[L[0-9]+(-[0-9]+)?\]\(https://github\.com/[[:alnum:]_.-]+/[[:alnum:]_.-]+/blob/)[0-9a-f]{40}/#\1main/#g'; }
           retry() {
             local attempts=3 delay=1 n=1
             while :; do
@@ -60,7 +61,7 @@ jobs:
             [ "$(jq -r --arg pr "$pr" '.[$pr] // empty' "$state")" = "$hash" ] && continue
             prev=$pr
             comment=$(retry gh api "repos/$GH_REPO/issues/$pr/comments" --paginate \
-              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | [.id, .body] | @json" | head -n1)
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | [.id, .body] | @json" | awk 'NR==1')
             id=$(jq -r '.[0] // empty' <<< "${comment:-null}")
             if [ -s "$file" ]; then
               [ "$(jq -r '.[1]' <<< "${comment:-null}" | unpinned)" = "$(unpinned < "$file")" ] && continue

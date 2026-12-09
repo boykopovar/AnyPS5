@@ -201,7 +201,9 @@ std::string_view FrameCallName(FrameCallKind kind) {
     throw std::runtime_error("frame capture: unknown call kind " + std::to_string(static_cast<std::uint32_t>(kind)));
 }
 
-FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level) : directory(directory), level(level) {
+FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level, std::uint32_t callsFormat) : directory(directory), level(level) {
+    requireCapture(callsFormat == 2 || callsFormat == CallsVersionResumed, "calls format " + std::to_string(callsFormat) + " cannot be written");
+    const auto callsMagic = callsFormat == CallsVersionResumed ? CallsMagicResumed : CallsMagic;
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     requireCapture(!error && std::filesystem::is_directory(directory), "cannot create the directory " + directory.string());
@@ -209,7 +211,7 @@ FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, i
     calls.open(directory / CallsName, std::ios::binary | std::ios::trunc);
     memory.open(directory / MemoryName, std::ios::binary | std::ios::trunc);
     requireCapture(calls.is_open() && memory.is_open(), "cannot create the capture files in " + directory.string());
-    calls.write(CallsMagic.data(), static_cast<std::streamsize>(CallsMagic.size()));
+    calls.write(callsMagic.data(), static_cast<std::streamsize>(callsMagic.size()));
     memory.write(MemoryMagic.data(), static_cast<std::streamsize>(MemoryMagic.size()));
     requireCapture(calls.good() && memory.good(), "cannot write the capture files in " + directory.string());
 }
@@ -228,7 +230,7 @@ void FrameCaptureWriter::WriteCall(const FrameCall& call) {
     requireCapture(calls.good(), "cannot write " + (directory / CallsName).string());
 }
 
-void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access) {
+std::streamoff FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace) {
     FrameMemoryChunk chunk;
     chunk.kind = FrameMemoryKind::Range;
     chunk.rangeKind = kind;
@@ -237,7 +239,11 @@ void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, 
     chunk.address = address;
     chunk.bytes = bytes;
     std::lock_guard lock(mutex);
+    if (replace >= 0) memory.seekp(replace);
+    const std::streamoff offset = memory.tellp();
     writeChunk(chunk, {});
+    if (replace >= 0) memory.seekp(0, std::ios::end);
+    return offset;
 }
 
 std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -377,8 +383,9 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
     const auto callsPath = directory / FrameCaptureWriter::CallsName;
     const auto callBytes = readFile(callsPath);
     if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV1)) version = 1;
+    else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicResumed)) version = FrameCaptureWriter::CallsVersionResumed;
     else requireMagic(callBytes, FrameCaptureWriter::CallsMagic, callsPath);
-    std::size_t at = (version == 1 ? FrameCaptureWriter::CallsMagicV1 : FrameCaptureWriter::CallsMagic).size();
+    std::size_t at = FrameCaptureWriter::CallsMagic.size();
     while (at < callBytes.size()) {
         if (callBytes.size() - at < 8) {
             truncated = true;
