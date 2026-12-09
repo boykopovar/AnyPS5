@@ -358,8 +358,21 @@ static void CheckCheckedRanges() {
 
     auto* writableStraddlingSlot = MapWritableStraddlingSlot(text);
     std::memset(state, 0, sizeof(state));
-    Require(mbsrtowcs_nid_postfix(wide, writableStraddlingSlot, 4, state) == 2 && *writableStraddlingSlot == nullptr,
+    Require(mbsrtowcs_nid_postfix(wide, writableStraddlingSlot, 4, state) == 2,
         "mbsrtowcs writes a source slot that straddles two writable pages");
+    const char* straddlingValue = nullptr;
+    std::memcpy(&straddlingValue, writableStraddlingSlot, sizeof(straddlingValue));
+    Require(straddlingValue == nullptr, "mbsrtowcs publishes the slot across the page boundary");
+
+    std::uint32_t supplementary = 0;
+    std::memset(state, 0, sizeof(state));
+    Require(mbrtoc32_nid_postfix(&supplementary, "\xf0\x90", 2, state) == Incomplete,
+        "mbrtoc32 keeps a split supplementary form pending");
+    const char* splitRemainder = "\x80\x80" "a";
+    const char* splitCursor = splitRemainder;
+    std::memset(wide, 0xcc, sizeof(wide));
+    Require(mbsrtowcs_nid_postfix(wide, &splitCursor, 4, state) == 2 && splitCursor == nullptr && wide[1] == 'a',
+        "mbsrtowcs continues past a split supplementary value");
 
     ReleasePage(inaccessible);
     ReleasePage(readOnlyWide);
