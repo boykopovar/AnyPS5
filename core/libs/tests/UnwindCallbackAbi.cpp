@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/exceptions/Unwind.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -86,14 +87,27 @@ void CheckDeleteException() {
     CheckCleanup(exception);
 }
 
+struct ThrownException {
+    void* adjusted;
+    _Unwind_Exception exception;
+};
+static_assert(offsetof(ThrownException, exception) == sizeof(void*));
+
 void CheckEndCatch(std::uint64_t exceptionClass, Cleanup function) {
-    _Unwind_Exception exception {};
-    exception.exception_class = exceptionClass;
-    exception.exception_cleanup = function;
-    __cxa_begin_catch_nid_postfix(&exception);
+    int object = 0;
+    ThrownException thrown {&object, {}};
+    thrown.exception.exception_class = exceptionClass;
+    thrown.exception.exception_cleanup = function;
+    void* caught = __cxa_begin_catch_nid_postfix(&thrown.exception);
+#if defined(__linux__)
+    void* expected = exceptionClass == GnuClass ? static_cast<void*>(&object) : static_cast<void*>(&thrown.exception + 1);
+#else
+    void* expected = &thrown.exception + 1;
+#endif
+    Require(caught == expected, "__cxa_begin_catch returns the object of the caught exception");
     __cxa_end_catch_nid_postfix();
 
-    CheckCleanup(exception);
+    CheckCleanup(thrown.exception);
 }
 
 }
