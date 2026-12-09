@@ -108,18 +108,29 @@ void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* s
     std::uint64_t length = 0;
     load(&length, registers + offsetof(UserMcontext, len), sizeof(length));
     if (length != sizeof(UserMcontext)) return;
+    const auto invalidate = [&] {
+        const std::uint64_t invalid = 0;
+        if (!GuestCopyOut_nid_no_patch(&context->mcontext.len, &invalid, sizeof(invalid))) GuestFault_nid_no_patch(__func__);
+    };
+    if (count < 0 || count > MaximumArguments) {
+        invalidate();
+        return;
+    }
     void* stackPointer = nullptr;
-    std::uint64_t stackSize = 0;
     load(&stackPointer, reinterpret_cast<std::uintptr_t>(context) + offsetof(UserUcontext, stackPointer), sizeof(stackPointer));
+    if (stackPointer == nullptr) {
+        invalidate();
+        return;
+    }
+    std::uint64_t stackSize = 0;
     load(&stackSize, reinterpret_cast<std::uintptr_t>(context) + offsetof(UserUcontext, stackSize), sizeof(stackSize));
+    if (stackSize < MinimumStackSize) {
+        invalidate();
+        return;
+    }
     const auto store = [&](std::uint64_t* destination, std::uint64_t value) {
         if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     };
-    if (count < 0 || count > MaximumArguments || stackPointer == nullptr || stackSize < MinimumStackSize) {
-        const std::uint64_t invalid = 0;
-        if (!GuestCopyOut_nid_no_patch(&context->mcontext.len, &invalid, sizeof(invalid))) GuestFault_nid_no_patch(__func__);
-        return;
-    }
     const auto top = (reinterpret_cast<std::uintptr_t>(stackPointer) + stackSize) & ~static_cast<std::uintptr_t>(15);
     auto* arguments = reinterpret_cast<std::uint64_t*>(top) - MaximumArguments;
     auto* stack = arguments - 1;
