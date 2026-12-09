@@ -47,16 +47,78 @@ long long APS5_VABI strtonum_nid_postfix(const char* text, long long minimum, lo
 
 char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     if (buffer == nullptr) throw std::invalid_argument("basename_r: null buffer");
-    std::string_view name = path && *path ? path : ".";
-    while (name.size() > 1 && name.back() == '/') name.remove_suffix(1);
-    if (name != "/") {
-        const auto separator = name.find_last_of('/');
-        if (separator != std::string_view::npos) name.remove_prefix(separator + 1);
+    const int savedError = errno;
+    std::string component;
+    std::string previous;
+    bool componentTooLong = false;
+    bool previousTooLong = false;
+    bool sawByte = false;
+    bool sawNonSlash = false;
+    const auto finishComponent = [&] {
+        if (component.empty() && !componentTooLong) return;
+        previous = std::move(component);
+        previousTooLong = componentTooLong;
+        component.clear();
+        componentTooLong = false;
+    };
+    const auto consume = [&](char value) {
+        if (value == '\0') return true;
+        sawByte = true;
+        if (value == '/') {
+            finishComponent();
+            return false;
+        }
+        sawNonSlash = true;
+        if (!componentTooLong) {
+            if (component.size() == 1023) componentTooLong = true;
+            else component.push_back(value);
+        }
+        return false;
+    };
+    const auto copyIn = [](void* destination, const void* source, std::size_t bytes) {
+        try {
+            return GuestCopyIn_nid_no_patch(destination, source, bytes);
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    std::string_view name = ".";
+    if (path != nullptr) {
+        const auto start = reinterpret_cast<std::uintptr_t>(path);
+        std::size_t offset = 0;
+        bool complete = false;
+        while (!complete) {
+            if (start > UINTPTR_MAX - offset) { errno = 14; return nullptr; }
+            const auto address = start + offset;
+            char value = 0;
+            if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+                errno = 14;
+                return nullptr;
+            }
+            complete = consume(value);
+            ++offset;
+        }
+        if (!sawByte) name = ".";
+        else if (!sawNonSlash) name = "/";
+        else if (!component.empty() || componentTooLong) {
+            if (componentTooLong) { errno = 63; return nullptr; }
+            name = component;
+        } else {
+            if (previousTooLong) { errno = 63; return nullptr; }
+            name = previous;
+        }
     }
     if (name.size() >= 1024) { errno = 63; return nullptr; }
     const std::string text(name);
-    if (!GuestCopyOut_nid_no_patch(buffer, text.c_str(), text.size() + 1)) { errno = 14; return nullptr; }
-    return buffer;
+    const auto bytes = text.size() + 1;
+    bool copied = false;
+    try {
+        copied = GuestWritable_nid_no_patch(buffer, bytes) && GuestCopyOut_nid_no_patch(buffer, text.c_str(), bytes);
+    } catch (const std::exception&) {
+        copied = false;
+    }
+    errno = copied ? savedError : 14;
+    return copied ? buffer : nullptr;
 }
 
 char* APS5_VABI basename_nid_postfix(const char* path) {
