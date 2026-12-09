@@ -59,9 +59,9 @@ int TrappedPagesPassTheDriverChecks() {
 
     const auto* trappedPointer = reinterpret_cast<const void*>(trapped);
     AgcDriver::GuestMemory::CheckRange(trappedPointer, trappedBytes, page, true);
-    Require(AgcDriver::GuestMemory::Accessible(trappedPointer, trappedBytes, true), "a trapped range is not accessible to the driver");
+    Require(!AgcDriver::GuestMemory::Accessible(trappedPointer, trappedBytes, true), "a trapped range passes the gate of host imports and pins");
     AgcDriver::GuestMemory::CheckRange(memory, Bytes, page, true);
-    Require(AgcDriver::GuestMemory::Accessible(memory, Bytes, true), "a range around trapped pages is not accessible to the driver");
+    Require(!AgcDriver::GuestMemory::Accessible(memory, Bytes, true), "a range around trapped pages passes the gate of host imports and pins");
     Require(resolves.load(std::memory_order_acquire) == 0u, "checking a trapped range ran its resolver");
 
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped, trappedBytes);
