@@ -287,6 +287,41 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
         self.assertFalse(report["summary"]["paired_observations_complete"])
         self.assertFalse(report["summary"]["execution_coverage_complete"])
 
+    def test_cases_nested_in_metadata_remain_unknown_observations(self):
+        case = b'<testcase name="embedded"><system-out>retained output</system-out></testcase>'
+        for wrapped in (
+            b'<properties><property name="example">' + case + b'</property></properties>',
+            b'<system-out>' + case + b'</system-out>',
+            b'<system-err>' + case + b'</system-err>',
+            b'<properties><testsuite>' + case + b'</testsuite></properties>',
+            b'<testsuites><testsuite>' + case + b'</testsuite></testsuites>',
+        ):
+            raw = b'<testsuite tests="1">' + wrapped + b'</testsuite>'
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertTrue(parsed["counts_consistent"])
+                self.assertEqual(parsed["cases"]["embedded"]["state"], "unknown")
+                self.assertEqual(parsed["cases"]["embedded"]["system_out"], ["retained output"])
+                self.assertTrue(any(gap["code"] == "unknown_case_state" and gap["test"] == "embedded"
+                                    for gap in parsed["gaps"]))
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertFalse(report["summary"]["paired_observations_complete"])
+                self.assertFalse(report["summary"]["observed_execution_complete"])
+
+    def test_supported_nested_suites_keep_complete_observations(self):
+        case = b'<testcase name="observed" status="run"/>'
+        for raw in (
+            b'<testsuite><testsuite>' + case + b'</testsuite></testsuite>',
+            b'<testsuites><testsuites><testsuite>' + case + b'</testsuite></testsuites></testsuites>',
+        ):
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertEqual(parsed["cases"]["observed"]["state"], "passed")
+                self.assertEqual(parsed["gaps"], [])
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertTrue(report["summary"]["paired_observations_complete"])
+                self.assertTrue(report["summary"]["observed_execution_complete"])
+
     def test_empty_valid_suite_is_a_coverage_gap(self):
         parsed = subject.parse_bundle_junit(b'<testsuite tests="20"/>')
         self.assertEqual(parsed["cases"], {})
@@ -463,6 +498,33 @@ class FingerprintTests(BundleFixture, unittest.TestCase):
         self.assertNotEqual(first["sha256"], second["sha256"])
         self.assertEqual(first["cases"]["a"]["fingerprints"]["case_sha256"],
                          second["cases"]["a"]["fingerprints"]["case_sha256"])
+
+    def test_case_fingerprints_ignore_whitespace_after_testcases(self):
+        left = b'<testsuite><testcase name="a"/><testcase name="b"/></testsuite>'
+        for right in (left.replace(b'/><testcase', b'/>\n  <testcase'),
+                      left.replace(b'/></testsuite>', b'/>\n</testsuite>'),
+                      b'<testsuite><testcase name="b"/>\n  <testcase name="a"/></testsuite>'):
+            with self.subTest(right=right):
+                report = self.compare(self.bundle(raw=left), self.bundle(raw=right))
+                self.assertNotEqual(report["baseline"]["reports"]["junit"]["actual_sha256"],
+                                    report["candidate"]["reports"]["junit"]["actual_sha256"])
+                for case in report["cases"].values():
+                    self.assertTrue(case["case_equal"])
+                    self.assertTrue(case["diagnostics_equal"])
+                    self.assertTrue(case["output_equal"])
+
+    def test_case_fingerprints_retain_internal_text_and_descendant_tails(self):
+        left = (b'<testsuite><testcase name="a">\n<properties>'
+                b'<property name="key" value="value"/>\n</properties>\n</testcase></testsuite>')
+        for before, after in ((b'>\n<properties>', b'> <properties>'),
+                              (b'/>\n</properties>', b'/> </properties>'),
+                              (b'</properties>\n', b'</properties> ')):
+            with self.subTest(before=before):
+                right = left.replace(before, after)
+                case = self.compare(self.bundle(raw=left), self.bundle(raw=right))["cases"]["a"]
+                self.assertFalse(case["case_equal"])
+                self.assertTrue(case["diagnostics_equal"])
+                self.assertTrue(case["output_equal"])
 
 
 class CliTests(BundleFixture, unittest.TestCase):

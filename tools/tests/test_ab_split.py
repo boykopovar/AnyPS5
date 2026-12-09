@@ -1,4 +1,5 @@
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ab_split
@@ -114,6 +116,20 @@ class AbSplitTests(unittest.TestCase):
                     else:
                         self.assertRegex(run.stdout, r"GPU busy ms/frame +105\.00 +130\.00 +\+25\.00 +\+23\.8% +-")
                         self.assertNotIn("(n 1)", run.stdout)
+
+    def test_missing_phase_boundary_omits_unverified_present_rate(self):
+        lines = log()
+        missing_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase B 1 begins"))
+        next_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase A 2 begins"))
+        complete = ab_split.split(lines)["phases"]
+        incomplete = ab_split.split(lines[:missing_begin] + lines[next_begin:])["phases"]
+
+        self.assertEqual(complete[0]["end_present"], 140)
+        self.assertIsNone(incomplete[0]["end_present"])
+        self.assertNotIn("presents/10s", incomplete[0]["metrics"])
+        self.assertNotIn("frame ms", incomplete[0]["metrics"])
+        self.assertEqual(incomplete[0]["metrics"]["GPU busy ms/frame"], complete[0]["metrics"]["GPU busy ms/frame"])
+        self.assertEqual(incomplete[1], complete[2])
 
     def test_concatenated_runs_cannot_mix_phase_statistics(self):
         lines = log() + log()
@@ -534,6 +550,14 @@ class TextReportTests(unittest.TestCase):
         self.assertTrue(text.startswith("[ab] configuration line missing"))
         self.assertIn("unfinished", text)
 class ReadLogRefusalTests(unittest.TestCase):
+    def test_encoding_check_and_log_read_use_the_same_open_stream(self):
+        first = io.BufferedReader(io.BytesIO(b"\xef\xbb\xbf[ab] original\n"))
+        with patch.object(Path, "open", side_effect=[first, io.StringIO("[ab] replacement\n")]) as opened:
+            with ab_split.open_log("run.log") as stream:
+                self.assertEqual(stream.read(), "[ab] original\n")
+        opened.assert_called_once_with("rb")
+        self.assertTrue(first.closed)
+
     def test_read_log_refuses_two_runs_in_one_log(self):
         with self.assertRaisesRegex(ValueError, 'multiple A/B runs in one log'):
             ab_split.read_log(['[ab] in-run A/B: first', '[ab] in-run A/B: second'])
@@ -597,6 +621,28 @@ class AbRotationTests(unittest.TestCase):
         self.assertAlmostEqual(busy["noise"]["mean"], 10.0)
         self.assertEqual(busy["noise"]["n"], 4)
         self.assertNotIn("arm", busy)
+
+    def test_cli_names_the_only_non_default_arm(self):
+        rotated = plan_log(["A", "X"], True, 2, {"X": 10.0})
+        partial = plan_log(["A", "B", "X"], False, 1, {"B": 10.0})
+        partial = partial[:next(index for index, line in enumerate(partial)
+                                if line.startswith("[ab] phase X "))]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            for lines, arm in ((rotated, "X"), (partial, "B")):
+                with self.subTest(arm=arm):
+                    path.write_text("".join(lines), encoding="utf-8")
+                    command = [sys.executable, ab_split.__file__, str(path)]
+                    completed = subprocess.run([*command, "--json"], capture_output=True, text=True, check=True)
+                    rows = json.loads(completed.stdout)["metrics"]
+                    busy, = (row for row in rows if row["metric"].startswith("GPU busy ms/frame"))
+                    self.assertEqual(busy["metric"], f"GPU busy ms/frame [{arm}]")
+                    self.assertEqual(busy["arm"], arm)
+                    rendered = subprocess.run(command, capture_output=True, text=True, check=True)
+                    self.assertIn(f"GPU busy ms/frame [{arm}]", rendered.stdout)
+                    csv_tool = Path(ab_split.__file__).with_name("ab_split_csv.py")
+                    csv_result = subprocess.run([sys.executable, csv_tool, path], capture_output=True, text=True, check=True)
+                    self.assertIn(f"GPU busy ms/frame [{arm}]", csv_result.stdout)
 
     def test_two_arms_with_rotation_pair_b_only_with_the_a_of_its_cycle(self):
         phases = [{"kind": kind, "index": index} for index, kind in enumerate("ABBAABBA")]

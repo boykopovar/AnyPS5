@@ -11,6 +11,7 @@ let releaseVersion = 0;
 let worker;
 let selectedInputs = [];
 let summaries = [];
+let inspectionWarnings = [];
 let inspectionComplete = false;
 let working = false;
 let failing = false;
@@ -63,6 +64,17 @@ function renderSelection() {
     return item;
   }));
   $("app-list").hidden = !multi;
+}
+
+function renderWarnings() {
+  const items = inspectionWarnings.map(({ name, key, values }) => {
+    const item = document.createElement("li");
+    const message = translate(locale, key, values);
+    item.textContent = name === null ? message : translate(locale, "warningPrefixed", { name, message });
+    return item;
+  });
+  $("warning-list").replaceChildren(...items);
+  $("warnings").hidden = items.length === 0;
 }
 
 function update() {
@@ -134,11 +146,15 @@ function update() {
   renderError();
 }
 
+function progressPhase({ phaseKey, phase, stage, appCount, appIndex }) {
+  const text = phaseKey ? translate(locale, phaseKey) : phase ?? translate(locale, `stage${stage}`);
+  return appCount > 1 ? translate(locale, "appProgress", { index: appIndex + 1, count: appCount, phase: text }) : text;
+}
+
 function renderProgress() {
   if (!progressState) return;
-  const { phaseKey, phase, stage, appCount, appIndex, fileKey, fileValues } = progressState;
-  const text = phaseKey ? translate(locale, phaseKey) : phase ?? translate(locale, `stage${stage}`);
-  $("phase").textContent = appCount > 1 ? translate(locale, "appProgress", { index: appIndex + 1, count: appCount, phase: text }) : text;
+  const { fileKey, fileValues } = progressState;
+  $("phase").textContent = progressPhase(progressState);
   if (fileKey) $("current-file").textContent = translate(locale, fileKey, fileValues);
 }
 
@@ -164,7 +180,10 @@ function renderError() {
   const error = $("error");
   if (!errorState || error.hidden || errorState.renderedLocale === locale) return;
   const message = [messageText(errorState.message), ...errorState.appended].join("\n");
-  const report = failureReport({ ...errorState.context, message, locale });
+  const { context, progress } = errorState;
+  const phase = progress ? progressPhase(progress) : context.phase;
+  const input = progress?.fileKey ? translate(locale, progress.fileKey, progress.fileValues) : context.input;
+  const report = failureReport({ ...context, phase, input, message, locale });
   if (!errorState.view) {
     const headline = document.createTextNode(message);
     const view = { headline };
@@ -190,10 +209,10 @@ function renderError() {
 async function fail(value, { keepInspection = false } = {}) {
   if (failing) return;
   failing = true;
-  progressState = null;
   errorState = {
     message: value,
     appended: [],
+    progress: progressState,
     context: {
       phase: $("phase").textContent,
       input: $("current-file").textContent,
@@ -202,6 +221,7 @@ async function fail(value, { keepInspection = false } = {}) {
       log: logs
     }
   };
+  progressState = null;
   if (keepInspection) {
     $("error").hidden = false;
     $("cancel").hidden = true;
@@ -224,6 +244,9 @@ async function fail(value, { keepInspection = false } = {}) {
   outputDirectory = null;
   if (transaction) {
     $("status").hidden = false;
+    $("current-file").textContent = "";
+    $("percent").textContent = "";
+    $("progress").removeAttribute("value");
     progressState = { phaseKey: "removingOutputFolder" };
     renderProgress();
   }
@@ -277,16 +300,11 @@ async function onMessage({ data }, currentWorker) {
       $("selection").hidden = false;
       $("drop").hidden = true;
       renderSelection();
-      const warningItems = [];
-      for (let index = 0; index < summaries.length; index++) {
-        for (const message of summaries[index].warnings) {
-          const item = document.createElement("li");
-          item.textContent = selectedInputs.length > 1 ? translate(locale, "warningPrefixed", { name: selectedInputs[index].name, message }) : message;
-          warningItems.push(item);
-        }
-      }
-      $("warning-list").replaceChildren(...warningItems);
-      $("warnings").hidden = warningItems.length === 0;
+      inspectionWarnings = summaries.flatMap((summary, index) => {
+        const name = selectedInputs.length > 1 ? selectedInputs[index].name : null;
+        return summary.warnings.map(warning => ({ ...warning, name }));
+      });
+      renderWarnings();
       $("status").hidden = true;
       $("cancel").hidden = true;
       lock(false);
@@ -542,6 +560,7 @@ $("locale").onclick = () => {
   setLocale(locale);
   updateLocaleButton();
   if (inspectionComplete && selectedInputs.length > 1) renderSelection();
+  if (!$("warnings").hidden) renderWarnings();
   renderResult();
   update();
 };

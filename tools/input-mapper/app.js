@@ -11,9 +11,13 @@ let settings = [];
 let controllerRemaps = [];
 const configurationText = () => serialize(entries, settings, controllerRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
-const snapshot = () => JSON.stringify([
+const mappingSnapshot = () => JSON.stringify([
     entries, settingDefinitions.map(({name}) => settingValue(name)), controllerRemaps
 ]);
+const snapshot = () => ({
+    mapping: mappingSnapshot(),
+    titleId: byId('profile-title-id').value
+});
 let savedConfiguration = snapshot();
 let replacementRequest = 0;
 let captureTarget;
@@ -124,12 +128,13 @@ function element(tag, text, className) {
     return node;
 }
 
-function isDirty() {
-    return snapshot() !== savedConfiguration;
+function isDirty(includeTitleId = true) {
+    return mappingSnapshot() !== savedConfiguration.mapping ||
+        (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
 }
 
-async function confirmReplacement() {
-    if (!isDirty()) return true;
+async function confirmReplacement(dirty) {
+    if (!dirty) return true;
     const confirmation = byId('replace-dialog');
     confirmation.returnValue = 'cancel';
     return new Promise(resolve => {
@@ -246,7 +251,11 @@ function renderBindingValue(entry, label) {
 function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
-    const type = selectControl(t('typeLabel', {binding: label}), typesForAction(entry.action), entry.type);
+    const types = typesForAction(entry.action);
+    const typeChoices = entry.mode === 'TURBO'
+        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
+        : types;
+    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
@@ -500,15 +509,15 @@ byId('search').addEventListener('input', filterActions);
 byId('profile-title-id').addEventListener('input', updateOutput);
 byId('reset').addEventListener('click', async () => {
     const request = ++replacementRequest;
-    if (!await confirmReplacement() || request !== replacementRequest) return;
+    if (!await confirmReplacement(isDirty()) || request !== replacementRequest) return;
     entries = [];
     settings = [];
     controllerRemaps = [];
+    byId('profile-title-id').value = '';
     savedConfiguration = snapshot();
     importReport = undefined;
     saveRequest++;
     byId('import-report').hidden = true;
-    byId('profile-title-id').value = '';
     renderControllerRemaps();
     renderInputSettings();
     render();
@@ -534,16 +543,18 @@ byId('file').addEventListener('change', async event => {
             report.focus();
             return;
         }
-        if (!await confirmReplacement() || request !== replacementRequest) return;
+        const titleId = inputTitleId(file.name);
+        const replacesTitleId = titleId !== undefined && titleId !== byId('profile-title-id').value;
+        if (!await confirmReplacement(isDirty(replacesTitleId)) || request !== replacementRequest) return;
         importReport = result;
         saveRequest++;
         renderImportReport();
-        const titleId = inputTitleId(file.name);
         if (titleId !== undefined) byId('profile-title-id').value = titleId;
         entries = result.entries;
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
-        savedConfiguration = snapshot();
+        savedConfiguration.mapping = mappingSnapshot();
+        if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
         renderInputSettings();
         render();
@@ -577,10 +588,10 @@ byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
     try {
         const content = configurationText();
-        const copiedConfiguration = snapshot();
+        const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
-        savedConfiguration = copiedConfiguration;
+        savedConfiguration.mapping = copiedMapping;
         setStatus('copied');
     } catch {
         if (request !== saveRequest) return;
