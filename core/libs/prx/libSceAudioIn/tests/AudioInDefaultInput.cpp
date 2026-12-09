@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,6 +23,11 @@ bool haveSamples = false;
 int openAttempts = 0;
 int opened = 0;
 int closed = 0;
+bool stallNextOpen = false;
+std::latch stallEntered{1};
+std::latch releaseStall{1};
+std::latch abandonedClosed{1};
+constexpr SDL_AudioDeviceID AbandonedDevice = 99;
 
 void Require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -34,6 +40,7 @@ extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 1; }
 extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Headset microphone"; }
 extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec, int capture) {
     Require(capture == 1 && spec != nullptr, "the default input was not queried as a capture device");
+    if (!defaultName) return -1;
     const auto bytes = std::strlen(defaultName) + 1;
     *name = static_cast<char*>(std::malloc(bytes));
     std::memcpy(*name, defaultName, bytes);
@@ -43,6 +50,12 @@ extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
     Require(capture == 1 && name != nullptr && std::string_view(name) == defaultName, "the port was not opened on the default input by name");
     ++openAttempts;
+    if (stallNextOpen) {
+        stallNextOpen = false;
+        stallEntered.count_down();
+        releaseStall.wait();
+        return AbandonedDevice;
+    }
     if (failNextOpen) {
         failNextOpen = false;
         return 0;
@@ -56,6 +69,10 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
 }
 extern "C" void SDLCALL SDL_PauseAudioDevice(SDL_AudioDeviceID, int) {}
 extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
+    if (id == AbandonedDevice) {
+        abandonedClosed.count_down();
+        return;
+    }
     Require(id == device, "the wrong input was closed");
     ++closed;
     device = 0;
@@ -100,7 +117,25 @@ int main() {
             openedName == "Replacement microphone" && sceAudioInGetSilentState(port) == 0 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
             "the same port did not capture PCM after the default input recovered");
-        Require(sceAudioInClose(port) == 0 && closed == 4, "the recovered input was not closed with its port");
+        unplugged = true;
+        stallNextOpen = true;
+        Require(sceAudioInInput(port, block.data()) == 256, "the stalled reopen did not return a grain");
+        stallEntered.wait();
+        defaultName = nullptr;
+        const int deferredPort = sceAudioInOpen(2, 0, 0, 256, 48000, 2);
+        releaseStall.count_down();
+        abandonedClosed.wait();
+        Require(deferredPort > 0 && deferredPort != port && openAttempts == 6 &&
+            sceAudioInGetSilentState(deferredPort) == 1,
+            "the new default port did not stay silent while the worker was outstanding");
+        Require(sceAudioInClose(port) == 0 && closed == 4, "closing the original port closed a device twice");
+        defaultName = "Restored microphone";
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 7 &&
+            sceAudioInGetSilentState(deferredPort) == 0 &&
+            std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the deferred default port did not capture PCM after the worker settled");
+        Require(sceAudioInClose(deferredPort) == 0 && closed == 5, "the deferred port did not close its acquired microphone");
         std::puts("AudioIn default input tests passed");
         return 0;
     } catch (const std::exception& error) {
