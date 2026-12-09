@@ -234,8 +234,6 @@ constexpr std::uint32_t ObjectTag = 6;
 constexpr std::uint32_t SequenceTag = 16;
 constexpr std::int32_t NamedCurveFlag = 1;
 
-constexpr std::pair<int, int> LibreSslCurves[] = {{409, 415}, {704, 716}, {739, 742}, {745, 745}, {922, 936}};
-
 void PutError(int reason) {
     LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, reason);
 }
@@ -377,9 +375,7 @@ std::optional<Parameters> DecodeParameters(std::span<const unsigned char> input)
 EcGroup* NamedCurveGroup(std::span<const unsigned char> object) {
     const LibreSslAsn1Object decoded{nullptr, nullptr, 0, static_cast<std::int32_t>(object.size()), object.data(), 0};
     const int nid = LibreSsl3::ObjectNid(&decoded);
-    for (const auto& [first, last] : LibreSslCurves) {
-        if (nid >= first && nid <= last) return EC_GROUP_new_by_curve_name_nid_postfix(nid);
-    }
+    if (LibreSsl3::IsNamedCurve(nid)) return EC_GROUP_new_by_curve_name_nid_postfix(nid);
     if (nid > 0) PutError(UnknownGroup);
     return nullptr;
 }

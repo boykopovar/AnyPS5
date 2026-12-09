@@ -1,6 +1,7 @@
 #include "prx/libSceVideoOut/include/KeyboardInput.hpp"
 #include "prx/libSceKeyboard/include/KeyboardState.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 
 #include "SDL_keyboard.h"
 
@@ -10,7 +11,7 @@ void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
         case SDL_KEYDOWN:
         case SDL_KEYUP:
             if (event.key.windowID != windowId || !focused) return;
-            if (ModalDialogCapturesInput_nid_postfix()) {
+            if (ModalDialogCapturesInput_nid_postfix() || ImeCapturesHostText_nid_postfix()) {
                 if (suspended) return;
                 suspended = true;
                 input.resetKeys = true;

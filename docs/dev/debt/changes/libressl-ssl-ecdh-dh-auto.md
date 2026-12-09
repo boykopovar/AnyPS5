@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change SSL_CTX_ctrl, SSL_CTX_callback_ctrl, SSL_CTX_set_msg_callback, SSL_CTX_set_verify, SSL_CTX_set_session_id_context
+
+- [SSL_CTX_ctrl, SSL_CTX_callback_ctrl, SSL_CTX_set_msg_callback, SSL_CTX_set_verify, SSL_CTX_set_session_id_context](../../../core/libs/prx/libSceLibreSsl/src/SslCtx.cpp) (libSceLibreSsl) - nothing is checked on the console. The internal layout, commands and results follow [LibreSSL 2.5.4](https://github.com/libressl/openbsd/tree/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl) `ssl_locl.h`, `ssl_lib.c` and `s3_lib.c`, the version in the [firmware 13.40 measurements](https://github.com/boykopovar/AnyPS5/discussions/8981#discussioncomment-19111214). Commands 94 and 118 set the certificate's automatic ECDH or DH flag and return 1; a null or unwritable certificate faults. Commands 3, 4, 14, 20, 83, 91 and 92 and callback commands 6 and 7 throw, as no export builds the session table, temporary key, stack or group state they use. Unknown commands return 0. A null context, a null internal state, a null output for command 82 and a null session ID context with a nonzero length throw

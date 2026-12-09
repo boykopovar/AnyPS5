@@ -261,6 +261,8 @@ int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer) {
     generation->writable = true;
     generation->alive = true;
     generation->tree = std::make_unique<WritableTree>();
+    generation->allocator = parameter->allocator;
+    generation->userData = parameter->userData;
     auto ref = std::make_unique<DocumentRef>(DocumentRef{std::move(generation), parameter->allocator, parameter->userData});
     void* impl = parameter->allocator->vtable->allocate(parameter->allocator, ImplSize, parameter->userData);
     if (impl == nullptr) return ErrorNoMemory;
@@ -364,6 +366,8 @@ XmlNodeId* DocumentSetWritable(XmlNodeId* result, XmlHandle* document) {
     writable->alive = true;
     writable->status = 0;
     writable->tree = WritableTree::FromBuffers(ref->generation->buffers);
+    writable->allocator = ref->generation->allocator != nullptr ? ref->generation->allocator : ref->allocator;
+    writable->userData = ref->generation->allocator != nullptr ? ref->generation->userData : ref->userData;
     WriteGuestWritableNode(result, writable.get(), writable->tree->DocRoot(), fn);
     ref->generation = std::move(writable);
     return result;
@@ -1080,6 +1084,74 @@ XmlNodeId NodeListFindByName(const XmlHandle* list, const std::string& name) {
         if (itemName != nullptr && name == itemName) return item;
     }
     return XmlNodeId{nullptr, nullptr, 0};
+}
+
+XmlNodeId GenerationAppendChild(Generation& generation, XmlNodeId parent, XmlNodeId child) {
+    if (!generation.writable || generation.tree == nullptr) {
+        generation.status = ErrorReadOnly;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    DomNode* parentNode = ResolveWritable(generation, parent);
+    DomNode* childNode = ResolveWritable(generation, child);
+    int status = 0;
+    if (!generation.tree->AppendChild(parentNode, childNode, status)) {
+        generation.status = status;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    generation.status = 0;
+    return MakeWritableNode(&generation, childNode);
+}
+
+XmlNodeId GenerationRemoveChild(Generation& generation, XmlNodeId parent, XmlNodeId child) {
+    if (!generation.writable || generation.tree == nullptr) {
+        generation.status = ErrorReadOnly;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    DomNode* parentNode = ResolveWritable(generation, parent);
+    DomNode* childNode = ResolveWritable(generation, child);
+    int status = 0;
+    if (!generation.tree->RemoveChild(childNode, parentNode, status)) {
+        generation.status = status;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    generation.status = 0;
+    return MakeWritableNode(&generation, childNode);
+}
+
+XmlNodeId GenerationInsertBefore(Generation& generation, XmlNodeId parent, XmlNodeId newChild, XmlNodeId refChild) {
+    if (!generation.writable || generation.tree == nullptr) {
+        generation.status = ErrorReadOnly;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    DomNode* parentNode = ResolveWritable(generation, parent);
+    DomNode* childNode = ResolveWritable(generation, newChild);
+    DomNode* refNode = nullptr;
+    if (!IsNullNodeId(refChild)) {
+        refNode = ResolveWritable(generation, refChild);
+        if (refNode == nullptr) {
+            generation.status = StatusNodeNotFound;
+            return XmlNodeId{nullptr, nullptr, 0};
+        }
+    }
+    int status = 0;
+    if (!generation.tree->InsertBefore(parentNode, refNode, childNode, status)) {
+        generation.status = status;
+        return XmlNodeId{nullptr, nullptr, 0};
+    }
+    generation.status = 0;
+    return MakeWritableNode(&generation, childNode);
+}
+
+void GenerationOwnerDocument(Generation& generation, XmlHandle* result) {
+    if (result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Node::getOwnerDocument: null result");
+    XmlHandle local{nullptr};
+    if (generation.allocator != nullptr) {
+        DocumentCreate(&local, generation.allocator, generation.userData, generation.shared_from_this());
+    }
+    if (!CopyOutGuest(result, local)) {
+        if (local.impl != nullptr) DocumentDestroy(&local);
+        throw std::logic_error("sce::Xml::Dom::Node::getOwnerDocument: unwritable result");
+    }
 }
 
 }

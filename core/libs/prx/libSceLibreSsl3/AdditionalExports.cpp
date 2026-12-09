@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libSceLibreSsl3/include/LibTls.hpp"
 #include "prx/libc/include/General.hpp"
 
 extern "C" {
@@ -18,28 +19,28 @@ int APS5_VABI SSL_set_accept_state_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_read_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length) {
+    return TlsTransportRead_nid_no_patch(context, buffer, length);
 }
 
-int APS5_VABI tls_write_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI tls_write_nid_postfix(TlsContext* context, const void* buffer, std::size_t length) {
+    return TlsTransportWrite_nid_no_patch(context, buffer, length);
 }
 
 int APS5_VABI X509_NAME_add_entry_by_txt_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_handshake_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI tls_handshake_nid_postfix(TlsContext* context) {
+    return TlsTransportHandshake_nid_no_patch(context);
 }
 
 int APS5_VABI X509_set_pubkey_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_accept_socket_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI tls_accept_socket_nid_postfix(TlsContext* context, TlsContext** cctx, int socket) {
+    return TlsTransportAccept_nid_no_patch(context, cctx, socket);
 }
 
 int APS5_VABI SSL_CTX_set_max_early_data_nid_postfix(void* ctx, std::uint32_t maxEarlyData) {
@@ -74,8 +75,8 @@ int APS5_VABI X509_set_issuer_name_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_connect_socket_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI tls_connect_socket_nid_postfix(TlsContext* context, int socket, const char* servername) {
+    return TlsTransportConnect_nid_no_patch(context, socket, servername);
 }
 
 int APS5_VABI SSL_process_quic_post_handshake_nid_postfix(void* ssl) {
@@ -106,14 +107,6 @@ void APS5_VABI SSL_CTX_set_post_handshake_auth_nid_postfix(void* ctx, int value)
 }
 
 int APS5_VABI OBJ_obj2txt_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI SSL_set_quic_transport_params_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI SSL_is_quic_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

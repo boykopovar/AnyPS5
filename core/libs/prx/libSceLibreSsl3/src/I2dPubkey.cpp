@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -97,7 +98,6 @@ constexpr int AnyFunction = 0xfff;
 
 constexpr int ErrRMallocFailure = 65;
 constexpr int ErrREcLib = 16;
-constexpr int ErrRPassedNullParameter = 67;
 constexpr int Asn1RTooLong = 155;
 constexpr int EcRInvalidForm = 104;
 constexpr int EcRMissingParameters = 124;
@@ -108,13 +108,9 @@ constexpr int X509RMethodNotSupported = 124;
 constexpr int RsaType = 6;
 constexpr int HmacType = 855;
 constexpr int EcType = 408;
-constexpr int Secp256r1 = 415;
-constexpr int Secp384r1 = 715;
 
 constexpr std::array<unsigned char, 9> RsaOid{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01};
 constexpr std::array<unsigned char, 7> EcPublicKeyOid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
-constexpr std::array<unsigned char, 8> P256Oid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
-constexpr std::array<unsigned char, 5> P384Oid{0x2b, 0x81, 0x04, 0x00, 0x22};
 
 void PutError(int library, int reason) {
     LibreSslPutError_nid_no_patch(library, AnyFunction, reason);
@@ -218,12 +214,10 @@ bool EncodeEc(const EcKey* ec, std::vector<unsigned char>& output) {
     if (!CopyIn(group, namedCurve))
         throw std::invalid_argument("i2d_PUBKEY: unreadable EC group");
     const int curve = namedCurve.nid;
-    if (curve != Secp256r1 && curve != Secp384r1)
-        NotImplemented_nid_no_patch("i2d_PUBKEY of an EC key on a curve other than secp256r1 or secp384r1");
-    if (!publicKey) {
-        PutError(ErrLibEc, ErrRPassedNullParameter);
-        return false;
-    }
+    const LibreSslAsn1Object* curveObject = LibreSsl3::IsNamedCurve(curve) ? LibreSsl3::ObjectByNid(curve) : nullptr;
+    if (!curveObject || curveObject->length <= 0 || !curveObject->data)
+        NotImplemented_nid_no_patch("i2d_PUBKEY of an EC group without a LibreSSL curve name");
+    if (!publicKey) GuestFault_nid_no_patch("i2d_PUBKEY");
     const std::size_t length = EC_POINT_point2oct_nid_postfix(
         group, publicKey, conversionForm, nullptr, 0, nullptr);
     if (length == 0) {
@@ -237,8 +231,7 @@ bool EncodeEc(const EcKey* ec, std::vector<unsigned char>& output) {
         PutError(ErrLibEc, ErrREcLib);
         return false;
     }
-    const std::span<const unsigned char> curveOid =
-        curve == Secp256r1 ? std::span<const unsigned char>(P256Oid) : std::span<const unsigned char>(P384Oid);
+    const std::span<const unsigned char> curveOid(curveObject->data, static_cast<std::size_t>(curveObject->length));
     std::vector<unsigned char> algorithm;
     Append(algorithm, Wrap(0x06, EcPublicKeyOid));
     Append(algorithm, Wrap(0x06, curveOid));

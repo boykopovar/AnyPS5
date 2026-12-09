@@ -708,7 +708,7 @@ long double LogNearUnitMagnitude(long double a, long double b) {
     constexpr long double Epsilon = std::numeric_limits<long double>::epsilon();
     if (a == 1.0L) {
         if (b <= Epsilon) return (b * 0.5L) * b;
-        return 0.5L * std::log1p(b * b);
+        return 0.5L * log1pl_nid_postfix(b * b);
     }
     if (b < Epsilon * Epsilon) return std::log(a);
     const int rounding = std::fegetround();
@@ -725,7 +725,7 @@ long double LogNearUnitMagnitude(long double a, long double b) {
     const ExtendedPair total = AddExact(high.hi, high.lo + low.hi);
     volatile long double head = total.hi, tail = low.lo + total.lo;
     if (rounding != FE_TONEAREST) std::fesetround(rounding);
-    return 0.5L * std::log1p(head + tail);
+    return 0.5L * log1pl_nid_postfix(head + tail);
 }
 
 long double ComplexLogMagnitude(long double x, long double y) {
@@ -736,7 +736,7 @@ long double ComplexLogMagnitude(long double x, long double y) {
     const long double logA = std::log(a);
     if (b == 0.0L || std::ilogb(a) - std::ilogb(b) > std::numeric_limits<long double>::digits) return logA;
     const long double ratio = b / a;
-    return logA + 0.5L * std::log1p(ratio * ratio);
+    return logA + 0.5L * log1pl_nid_postfix(ratio * ratio);
 }
 
 long double FmaProductDominates(long double x, long double y, long double z, int rounding) {

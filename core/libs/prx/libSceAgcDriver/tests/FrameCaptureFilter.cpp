@@ -199,6 +199,22 @@ void testReferenceChunk(const std::filesystem::path& root) {
 }
 
 
+void testResumedCallsFormat(const std::filesystem::path& root) {
+    const auto source = root / "resumed-source";
+    const auto output = root / "resumed-output";
+    {
+        AgcDriver::FrameCaptureWriter writer(source, 1, AgcDriver::FrameCaptureWriter::CallsVersionResumed);
+        AgcDriver::FrameCall resumed;
+        resumed.kind = AgcDriver::FrameCallKind::Submit;
+        writer.WriteCall(resumed);
+        writer.Finish("{}\n");
+    }
+    AgcDriverTools::FilterFrameCapture(source, output, {});
+    const AgcDriver::FrameCaptureReader filtered(output);
+    check(filtered.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed && filtered.Calls().size() == 1, "filtering a calls format 5 capture wrote calls format " + std::to_string(filtered.Version()) + ", which a replay does not resume on every pass");
+}
+
+
 void testSharedMemoryGroup(const std::filesystem::path& root) {
     const auto source = root / "shared-source";
     const auto output = root / "shared-output";
@@ -325,6 +341,7 @@ int main() {
     testParentDestination(root);
     testEmptyPlan(root);
     testReferenceChunk(root);
+    testResumedCallsFormat(root);
     testSharedMemoryGroup(root);
     testAllMemoryGroupCallsRemoved(root);
     testMalformedPlanHeader(root);

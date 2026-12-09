@@ -12,7 +12,7 @@ The tool needs an extracted game package, a working AnyPS5 build recipe, and a m
 
 ## Prepare a recipe
 
-Create a JSON recipe outside the checkout so it stays available while the bisector checks out older revisions. Build commands are argument arrays and run without a shell. They may use `{worktree}`, `{build_dir}`, `{result_dir}`, and `{commit}` placeholders. Use the same compiler, build type, and meaningful build options for every revision. The bisector leaves submodule setup to these commands. Build the patched runtime libraries with the relinker so the title runner can stage them.
+Create a JSON recipe outside the checkout so it stays available while the bisector checks out older revisions. Build commands are argument arrays and run without a shell, from the temporary worktree for the selected revision. Relative file arguments are interpreted by the child process from that worktree. Executable lookup follows platform rules. Use an absolute executable path, such as `{worktree}/tools/helper.exe` for a helper in the selected worktree. The commands may use `{worktree}`, `{build_dir}`, `{result_dir}`, and `{commit}` placeholders. Use the same compiler, build type, and meaningful build options for every revision. The bisector leaves submodule setup to these commands. Build the patched runtime libraries with the relinker so the title runner can stage them.
 
 ```json
 {

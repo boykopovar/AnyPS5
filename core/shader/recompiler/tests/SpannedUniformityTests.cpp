@@ -5,6 +5,7 @@
 #include <functional>
 #include <initializer_list>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,18 @@ void expect(const char* name, const Module& module, bool rejected, std::span<con
     const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots, unreachableExits);
     if (reason.has_value() == rejected) return;
     std::fprintf(stderr, "%s: expected %s, got %s\n", name, rejected ? "a rejection" : "no rejection", reason ? reason->c_str() : "none");
+    failed = true;
+}
+
+void expectMalformedInstruction(std::uint32_t count) {
+    Module module;
+    module.words.push_back((count << 16u) | spv::OpNop);
+    try {
+        static_cast<void>(ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, {}));
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    std::fprintf(stderr, "expected the barrier pre-scan to reject an instruction with word count %u\n", count);
     failed = true;
 }
 
@@ -294,6 +307,8 @@ void laneSplit(Module& module, std::uint32_t merge) {
 }
 
 int main() {
+    expectMalformedInstruction(0u);
+    expectMalformedInstruction(2u);
     expect("a barrier under a lane comparison", selection(true), true);
     expectReason("a barrier under a lane comparison names the built-in", selection(true), "the branch at the end of block %100 on %102 decides it, and %102 comes from a load of the LocalInvocationIndex built-in");
     expectReason("a barrier under a phi joining a per-lane selection names the phi", joined([](Module& module) {

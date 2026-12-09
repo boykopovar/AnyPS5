@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [CMASK fast clears](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp)
+
+- [CMASK fast clears](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp) (libSceAgcDriver) - a fast-cleared tile (code 0) is written as `CB_COLOR_CLEAR_WORD` into its 8x8 texels at the first draw or at its eliminate or DCC decompress pass, and the CMASK is then stored expanded (0xF): a read of the target before the title's eliminate sees the clear value in tiles no draw wrote, where the console keeps the old bytes. Unverified on hardware: the pipe-aligned SW_64KB_Z_X CMASK address for 16 pipes, one CMASK block per slice, the slice XORed into nibble bits 12 to 9 (Addrlib `Gfx10Lib::HwlComputeCmaskAddrFromCoord`, Mesa 25.2.0; PPSA34063 uses a uniform CMASK), mip 0 of a mipmapped 2D target, and a code other than 0 and 0xF on a single-sample target (PPSA18391 leaves 1 and 10; such a tile keeps its texels). Throws: other CMASK swizzle modes, a cleared DCC tile, a 3D target, a slice or array of a mipmapped one, a mipmapped 8 or 16 bpp one. `viewMip > 0` skips CMASK decoding.

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -62,11 +63,15 @@ VkDeviceSize reclaimAsked = 0;
 VkDeviceSize reclaimReturns = 0;
 VkDeviceSize reclaimUsageAfter = 0;
 bool reclaimNewImage = false;
+int reclaimCalls = 0;
+std::chrono::steady_clock::time_point reclaimReturned;
 
 VkDeviceSize mockReclaim(VkDeviceSize bytes, bool newImage) {
+    ++reclaimCalls;
     reclaimAsked = bytes;
     reclaimNewImage = newImage;
     reportedUsage = reclaimUsageAfter;
+    reclaimReturned = std::chrono::steady_clock::now();
     return reclaimReturns;
 }
 
@@ -91,6 +96,34 @@ void ReclaimTests() {
     choose("a partial release that the budget then shows", 3000 * MiB, 2990 * MiB, 32 * MiB, 2900 * MiB, DeviceType, 64 * MiB);
     choose("a partial release the budget does not show", 3000 * MiB, 2990 * MiB, 32 * MiB, 2990 * MiB, HostType, 64 * MiB);
     choose("caches release nothing", 3000 * MiB, 2990 * MiB, 0, 2990 * MiB, HostType, 64 * MiB);
+}
+
+void FruitlessReclaimPauseTests() {
+    const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+    const auto choose = [&](Context& context, const char* what, VkDeviceSize returns, std::uint32_t expected, int calls) {
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 2990 * MiB;
+        reclaimReturns = returns;
+        reclaimUsageAfter = 2990 * MiB;
+        reclaimCalls = 0;
+        const auto type = context.DeviceMemoryType(both, 64 * MiB, "test");
+        Expect(type == expected, std::string(what) + ": chose memory type " + std::to_string(type) + ", expected " + std::to_string(expected));
+        Expect(reclaimCalls == calls, std::string(what) + ": asked the caches " + std::to_string(reclaimCalls) + " times, expected " + std::to_string(calls));
+    };
+    Context paused = mockContext(true);
+    paused.cacheReclaim = mockReclaim;
+    choose(paused, "a fruitless reclaim", 0, HostType, 1);
+    Expect(paused.reclaimPausedUntil->load() >= (reclaimReturned + Context::FruitlessReclaimPause).time_since_epoch().count(), "the cooldown started before the reclaim returned");
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::max().count());
+    choose(paused, "an allocation during the cooldown", 0, HostType, 0);
+    Context other = mockContext(true);
+    other.cacheReclaim = mockReclaim;
+    choose(other, "another context after a fruitless reclaim elsewhere", 0, HostType, 1);
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count());
+    choose(paused, "an allocation after the pause", 64 * MiB, DeviceType, 1);
+    choose(paused, "an allocation after a reclaim that freed enough", 64 * MiB, DeviceType, 1);
+    choose(paused, "an allocation after a partial release", 32 * MiB, HostType, 1);
+    choose(paused, "an allocation after a partial release, again", 0, HostType, 1);
 }
 
 void RefusedFallbackTests() {
@@ -204,6 +237,7 @@ int main() {
         BufferPlacementTests();
         RefusedFallbackTests();
         ReclaimTests();
+        FruitlessReclaimPauseTests();
         HeadroomTests();
         SecondHeapHeadroomTests();
     } catch (const std::exception& error) {

@@ -311,6 +311,9 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
     replay("", capture / "replay output.json");
     if (pipelines) {
         check(std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr, "the pipeline cache switch was not inherited");
+        const auto seedLog = readFile(capture / "replay output.json.log");
+        const std::string seeded(reinterpret_cast<const char*>(seedLog.data()), seedLog.size());
+        if (const auto refused = seeded.find("[pipeline-cache] not saving to "); refused != std::string::npos) throw Inconclusive("the device does not return a pipeline cache that a later run can load: " + seeded.substr(refused, seeded.find_first_of("\r\n", refused) - refused));
         const auto warm = capture / "warm output.json";
         replay("", warm);
         const auto warmLog = readFile(warm.string() + ".log");

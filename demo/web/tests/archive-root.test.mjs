@@ -325,6 +325,24 @@ const folder = new Archive([{ path: "outer/inner/title/main.elf", file: new Blob
 try { assert.equal((await folder.inspect(() => {})).root, "outer/inner/title/"); }
 finally { await folder.close(); }
 
+const reservedEntries = [["prx/eboot.bin", false], ["prx/sce_module/provider.prx", false]];
+const pickedReserved = new Archive(reservedEntries.map(([name]) => ({ path: name, file: new Blob([header]) })));
+try {
+  const summary = await pickedReserved.inspect(() => {});
+  assert.equal(summary.root, "prx/");
+  assert.equal(summary.name, "eboot.bin");
+  assert.equal(summary.modules, 1);
+  assert(summary.warnings.some(warning => warning.key === "warnSceSysMissing"));
+} finally { await pickedReserved.close(); }
+
+const reservedZip = new Archive(await zipped(reservedEntries));
+try { await assert.rejects(reservedZip.inspect(() => {}), /This doesn't look like a PS5 app/); }
+finally { await reservedZip.close(); }
+
+const modulesOnly = new Archive([{ path: "prx/provider.prx", file: new Blob([header]) }]);
+try { await assert.rejects(modulesOnly.inspect(() => {}), /This doesn't look like a PS5 app/); }
+finally { await modulesOnly.close(); }
+
 const emptySiblings = new Archive(await zipped([
   ["empty/", true], ["outer/", true], ["outer/empty/child/", true],
   ["outer/title/main.elf", false], ["outer/title/sce_module/", true], ["outer/title/assets/", true]

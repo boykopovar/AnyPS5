@@ -8,8 +8,6 @@
 
 [**محوّل الويب**](https://boykopovar.github.io/AnyPS5/) - تبقى الملفات على جهازك.
 
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
-
 يتضمن [relinker](../../core/relinker) يحوّل الملف التنفيذي إلى الصيغة الأصلية للنظام الهدف، وتطبيقات لمكتبات [system prx](../../core/libs/prx) المناسبة للربط الديناميكي. لا محاكاة ولا عملية runtime منفصلة.
 
 [**Discord**](https://discord.gg/x9naWVzC6A)، [الاستخدام](USAGE.md)، [تعليمات البناء](../dev/BUILD.md)، [البنية](../dev/ARCHITECTURE.md)، [الدين التقني للمشروع](../dev/TechnicalDebt.md)، [اصطلاحات نمط الكود](../dev/CONVENTIONS.md)، [المساهمة](../../CONTRIBUTING.md)

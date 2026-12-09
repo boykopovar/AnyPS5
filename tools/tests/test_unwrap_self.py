@@ -2,11 +2,13 @@ import contextlib
 import errno
 import io
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -1416,6 +1418,23 @@ class UnwrapTest(unittest.TestCase):
         records = [(0x2804, 0x800, len(first)), (0x402804, offset, plain_size)]
         payloads = {0x800: first, offset: pattern(9, plain_size)}
         return self.convert(build_container(segments, records, payloads))
+
+    def convert_code_and_data(self, code):
+        data = zlib.compress(random.Random(1).randbytes(0x40000), 9)
+        offset = 0x800 + len(code)
+        segments = [(PT_LOAD, 5, 0x1234, 0x0, len(code), PAGE), (PT_LOAD, 6, 0x1500, 0x40000, len(data), PAGE)]
+        records = [(0x2804, 0x800, len(code)), (0x102804, offset, len(data))]
+        return self.convert(build_container(segments, records, {0x800: code, offset: data}))
+
+    def test_a_compressed_data_load_beside_small_plain_code_is_accepted(self):
+        result, output = self.convert_code_and_data(bytes([1, 2, 3, 4]) * 0x800)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_compressed_data_load_beside_small_high_entropy_code_is_refused(self):
+        result, output = self.convert_code_and_data(random.Random(2).randbytes(0x2000))
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(output.exists())
 
     def test_a_load_of_exactly_the_large_size_that_looks_encrypted_is_refused(self):
         result, output = self.convert_pair(bytes(range(256)) * 0x10)

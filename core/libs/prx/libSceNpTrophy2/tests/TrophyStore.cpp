@@ -325,6 +325,30 @@ void testPostedUnlockRules() {
     check(seenIds == std::vector<std::int32_t>{1, 3, 2, 0}, "the listener did not see the posted, statistic and platinum unlocks once, in order");
 }
 
+void testRegisterContextLoadsTrophies() {
+    constexpr const char* package = "app0/sce_sys/trophy2/trophy05.ucp";
+    write(package, ucp({{"tropconf.json", R"({"defaultLanguage":"en-US","trophies":[{"id":"0","grade":"B"},{"id":"1","grade":"G"}]})"},
+                        {"tropmeta_en-US.json", R"({"metadata":{"titleMetadata":{"name":"Registration"},"trophyMetadata":[]}})"}}));
+    int context = 0;
+    int handle = 0;
+    check(sceNpTrophy2CreateContext(&context, InitialUser, 5, 0) == 0, "context creation failed");
+    check(sceNpTrophy2CreateHandle(&handle) == 0, "handle creation failed");
+    check(sceNpTrophy2RegisterContext(context, -1, 0) == 0, "registration rejected an unknown handle");
+    check(sceNpTrophy2RegisterContext(context, handle, 1) == 0, "registration rejected nonzero options");
+    check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "context registration failed");
+    check(std::filesystem::remove(package), "the trophy package could not be removed");
+
+    NpTrophy2GameData data{};
+    check(sceNpTrophy2GetGameInfo(context, handle, nullptr, &data) == 0 && data.unlocked_trophies == 0,
+          "the registered context failed to read game data");
+    NpTrophy2GameDetails details{};
+    check(sceNpTrophy2GetGameInfo(context, handle, &details, nullptr) == 0 && details.num_trophies == 2,
+          "registration did not cache the title's trophy package before the first query");
+    check(sceNpTrophy2DestroyContext(context) == 0, "context destruction failed");
+    check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "registration rejected a destroyed context");
+    check(sceNpTrophy2DestroyHandle(handle) == 0, "handle destruction failed");
+}
+
 }
 
 template <typename TAction>
@@ -377,6 +401,7 @@ int main() {
     testLocaleIndependentRecords();
     testQueries();
     testPostedUnlockRules();
+    testRegisterContextLoadsTrophies();
     testUnwritableOutputs();
     testListenerRemovalWaitsForItsCallback();
     std::filesystem::current_path(previous);

@@ -220,7 +220,7 @@ void gcnThickTilingTests() {
             for (std::uint32_t y = 0; y < 8u; ++y) {
                 for (std::uint32_t x = 0; x < 8u; ++x) {
                     const auto offset = address(x, y, z);
-                    Require(offset % bytes == 0 && offset / bytes < 256u && seen[offset / bytes]++ == 0, what + ": two elements share an address or one leaves the micro tile");
+                    if (offset % bytes != 0 || offset / bytes >= 256u || seen[offset / bytes]++ != 0) Require(false, what + ": two elements share an address or one leaves the micro tile");
                 }
             }
         }
@@ -313,8 +313,8 @@ void gcnThickMacroTilingTests() {
                     std::uint32_t offset = 0;
                     for (std::uint32_t index = 0; index < 16u; ++index) offset |= static_cast<std::uint32_t>(std::popcount((x & geometry.equation[index] & 0xfffu) ^ ((y << 12u) & geometry.equation[index] & 0xfff000u) ^ ((z << 24u) & geometry.equation[index] & 0xff000000u)) & 1) << index;
                     const std::uint64_t address = static_cast<std::uint64_t>(z / 4u) * slabBytes + (static_cast<std::uint64_t>(y / macroHeight) * (pitch / macroPitch) + x / macroPitch) * geometry.blockBytes + (offset ^ GcnLayerBankXor(geometry, z));
-                    Require(address == expected, what + ": element (" + std::to_string(x) + ", " + std::to_string(y) + ", " + std::to_string(z) + ") is at " + std::to_string(address) + " instead of addrlib's " + std::to_string(expected));
-                    Require(address % bytes == 0 && address / bytes < seen.size() && seen[address / bytes]++ == 0, what + ": two elements share an address or one leaves the surface");
+                    if (address != expected) Require(false, what + ": element (" + std::to_string(x) + ", " + std::to_string(y) + ", " + std::to_string(z) + ") is at " + std::to_string(address) + " instead of addrlib's " + std::to_string(expected));
+                    if (address % bytes != 0 || address / bytes >= seen.size() || seen[address / bytes]++ != 0) Require(false, what + ": two elements share an address or one leaves the surface");
                 }
             }
         }
@@ -372,7 +372,7 @@ void gcnTilingTests() {
                     for (std::uint32_t bit = 0; bit < 4u; ++bit) split |= static_cast<std::uint32_t>(std::popcount((x & geometry.splitMasks[bit] & 0xfffu) ^ ((y << 12u) & geometry.splitMasks[bit] & 0xfff000u)) & 1) << bit;
                     const auto address = block * geometry.blockBytes + inBlock + static_cast<std::uint64_t>(split) * splitStride;
                     if (address != referenceGcnAddress(mode, bytes, pitch, height, x, y)) Require(false, what + ": element " + std::to_string(x) + "," + std::to_string(y) + " is at " + std::to_string(address) + ", addrlib places it at " + std::to_string(referenceGcnAddress(mode, bytes, pitch, height, x, y)));
-                    Require(address % bytes == 0 && address / bytes < seen.size() && seen[address / bytes]++ == 0, what + ": two elements share an address or one leaves the surface");
+                    if (address % bytes != 0 || address / bytes >= seen.size() || seen[address / bytes]++ != 0) Require(false, what + ": two elements share an address or one leaves the surface");
                 }
             }
         }
@@ -721,7 +721,7 @@ void gcnMultisampleTilingTests() {
                             const auto address = block * geometry.blockBytes + inBlock + static_cast<std::uint64_t>(slice) * splitStride;
                             const auto expected = referenceGcnAddress(mode, bytes, pitch, height, x, y, 0u, samples, sample);
                             if (address != expected) Require(false, what + ": sample " + std::to_string(sample) + " of element " + std::to_string(x) + "," + std::to_string(y) + " is at " + std::to_string(address) + ", addrlib places it at " + std::to_string(expected));
-                            Require(address % bytes == 0 && address / bytes < seen.size() && seen[address / bytes]++ == 0, what + ": two samples share an address or one leaves the surface");
+                            if (address % bytes != 0 || address / bytes >= seen.size() || seen[address / bytes]++ != 0) Require(false, what + ": two samples share an address or one leaves the surface");
                         }
                     }
                 }
@@ -780,6 +780,70 @@ void gcnMultisampleTilingTests() {
     reject([&] { ComputeGcnMipLayout(kGcnDepth2D64, 20u, 1792u, 1800u, 1792u, false, 2u, false, 1u, false, 2u); }, "one level and one slice in a depth tile mode or a 2D color tile mode");
 }
 
+void gcnMultisampleLayoutTests() {
+    using enum TextureTileMode;
+    std::uint32_t compared = 0;
+    for (const auto mode : {kGcnDepth2D64, kGcnDepth2D128, kGcnDepth2D256, kGcnDepth2D512, kGcnDepth2D1K, kGcnDepthPrt256, kGcnDepthPrt1K}) {
+        for (std::uint32_t bytes = 1u; bytes <= 4u; bytes <<= 1u) {
+            for (std::uint32_t samples = 2u; samples <= 8u; samples <<= 1u) {
+                const auto split = mode == kGcnDepthPrt256 ? 256u : mode == kGcnDepthPrt1K ? 1024u : 64u << (static_cast<std::uint32_t>(mode) - static_cast<std::uint32_t>(kGcnDepth2D64));
+                if (64u * bytes * samples / std::min(split, 64u * bytes * samples) > 16u) continue;
+                const auto what = "the PS4 multisampled depth layout of tile mode " + std::to_string(static_cast<int>(mode)) + " at " + std::to_string(bytes) + " bytes and " + std::to_string(samples) + " samples";
+                const auto geometry = GcnTiling(mode, bytes, samples);
+                const auto pitch = geometry.blockWidth * 2u;
+                const auto rows = geometry.blockHeight * 2u - 8u;
+                const auto padded = geometry.blockHeight * 2u;
+                const GcnMultisampleTextureLayout layout(mode, bytes, samples, pitch, rows);
+                Require(layout.Bytes() == static_cast<std::uint64_t>(pitch) * padded * bytes * samples, what + ": its size is not the pitch x padded height x bytes x samples");
+                Require(layout.LinearBytes() == static_cast<std::uint64_t>(pitch) * rows * bytes * samples, what + ": its linear size is not the pitch x rows x bytes x samples");
+                for (std::uint32_t y = 0; y < rows; ++y) {
+                    for (std::uint32_t x = 0; x < pitch; ++x) {
+                        for (std::uint32_t sample = 0; sample < samples; ++sample) {
+                            const auto expected = referenceGcnAddress(mode, bytes, pitch, padded, x, y, 0u, samples, sample);
+                            if (layout.Offset(x, y, sample) != expected) Require(false, what + ": sample " + std::to_string(sample) + " of element " + std::to_string(x) + "," + std::to_string(y) + " is at " + std::to_string(layout.Offset(x, y, sample)) + ", addrlib places it at " + std::to_string(expected));
+                        }
+                    }
+                }
+                ++compared;
+            }
+        }
+    }
+    Require(compared == 62u, "the PS4 multisampled depth layout sweep compared " + std::to_string(compared) + " layouts, not 62");
+
+    const GcnMultisampleTextureLayout depth(kGcnDepth2D128, 4u, 2u, 1792u, 1920u);
+    const GcnMultisampleTextureLayout stencil(kGcnDepth2D128, 1u, 2u, 1792u, 1920u);
+    Require(depth.Bytes() == 1792u * 1920u * 4u * 2u && stencil.Bytes() == 1792u * 1920u * 2u, "a 2-sample D32 S8 PS4 depth target of 1792 x 1920 in the 128-byte split mode holds 1792 x 1920 x 4 x 2 and 1792 x 1920 x 2 bytes");
+
+    const GcnMultisampleTextureLayout small(kGcnDepth2D128, 4u, 2u, 128u, 120u);
+    std::vector<std::byte> linear(static_cast<std::size_t>(small.LinearBytes()));
+    for (std::size_t index = 0; index < linear.size(); ++index) linear[index] = static_cast<std::byte>((index * 7u + index / 251u) & 0xffu);
+    std::vector<std::byte> tiled(static_cast<std::size_t>(small.Bytes()), std::byte{0x5a});
+    small.TileHoisted(linear, tiled);
+    std::vector<std::byte> back(linear.size());
+    small.Detile(tiled, back);
+    Require(back == linear, "PS4 multisampled depth samples changed in a tile and detile round trip");
+    std::vector<bool> written(tiled.size(), false);
+    for (std::uint32_t y = 0; y < 120u; ++y) {
+        for (std::uint32_t x = 0; x < 128u; ++x) {
+            for (std::uint32_t sample = 0; sample < 2u; ++sample) {
+                for (std::uint32_t byte = 0; byte < 4u; ++byte) written[static_cast<std::size_t>(small.Offset(x, y, sample)) + byte] = true;
+            }
+        }
+    }
+    for (std::size_t offset = 0; offset < tiled.size(); ++offset) {
+        if (!written[offset]) Require(tiled[offset] == std::byte{0x5a}, "tiling PS4 multisampled depth samples wrote a byte of the padded rows");
+    }
+    Require(std::ranges::count(written, false) == 128u * 8u * 4u * 2u, "the padded rows of a 128 x 120 PS4 multisampled depth surface are not 8 rows of both samples");
+
+    reject([&] { GcnMultisampleTextureLayout(kGcnThin2D, 4u, 2u, 128u, 128u); }, "needs a 2D or PRT depth tile mode");
+    reject([&] { GcnMultisampleTextureLayout(kGcnThin1D, 4u, 2u, 128u, 128u); }, "needs a 2D or PRT depth tile mode");
+    reject([&] { GcnMultisampleTextureLayout(kGcnDepth2D128, 4u, 1u, 128u, 128u); }, "needs a 2D or PRT depth tile mode");
+    reject([&] { GcnMultisampleTextureLayout(kGcnDepth2D128, 8u, 2u, 128u, 128u); }, "needs a 2D or PRT depth tile mode");
+    reject([&] { GcnMultisampleTextureLayout(kGcnDepth2D128, 4u, 2u, 192u, 128u); }, "pitch is not a whole number of macro tiles");
+    reject([&] { (void)depth.Offset(1792u, 0u, 0u); }, "coordinate is outside its extent");
+    reject([&] { (void)depth.Offset(0u, 0u, 2u); }, "coordinate is outside its extent");
+}
+
 }
 
 void RunTextureTilingTests() {
@@ -787,6 +851,7 @@ void RunTextureTilingTests() {
     gcnThickTilingTests();
     gcnMultisampleTilingTests();
     gcnThickMacroTilingTests();
+    gcnMultisampleLayoutTests();
     sizeOnlySurfaceTests();
     {
         const auto mips = ComputeMipLayout(TextureTileMode::kLinear, 1, 4, 4, 2);
@@ -1004,23 +1069,23 @@ void RunTextureTilingTests() {
                         for (std::uint32_t y = 0; y < mip.height; ++y) {
                             for (std::uint32_t x = 0; x < mip.width; ++x) {
                                 const auto offset = (static_cast<std::uint64_t>(y / block[2]) * mip.blocksPerRow + x / block[1]) * block[0] + equationOffset(*equation, x, y, 0);
-                                Require(offset % bytesPerElement == 0 && offset < mip.tiledSize, what + ": an element lies outside the mip");
+                                if (offset % bytesPerElement != 0 || offset >= mip.tiledSize) Require(false, what + ": an element lies outside the mip");
                                 held[static_cast<std::size_t>(offset / bytesPerElement)] += 1;
                             }
                         }
                         std::vector<bool> inCovered(static_cast<std::size_t>(mip.tiledSize / block[0]), false);
                         std::uint64_t previous = 0;
                         for (const auto& [begin, end] : covered) {
-                            Require(begin >= previous && begin < end && end <= mip.tiledSize && begin % block[0] == 0 && end % block[0] == 0, what + ": covered ranges are not ascending whole blocks");
+                            if (begin < previous || begin >= end || end > mip.tiledSize || begin % block[0] != 0 || end % block[0] != 0) Require(false, what + ": covered ranges are not ascending whole blocks");
                             previous = end;
-                            for (auto slot = begin / bytesPerElement; slot < end / bytesPerElement; ++slot) Require(held[static_cast<std::size_t>(slot)] == 1, what + ": a covered byte holds no element or several");
+                            for (auto slot = begin / bytesPerElement; slot < end / bytesPerElement; ++slot) if (held[static_cast<std::size_t>(slot)] != 1) Require(false, what + ": a covered byte holds no element or several");
                             for (auto at = begin; at < end; at += block[0]) inCovered[static_cast<std::size_t>(at / block[0])] = true;
                         }
                         for (std::size_t index = 0; index < inCovered.size(); ++index) {
                             if (inCovered[index]) continue;
                             const auto first = index * block[0] / bytesPerElement;
                             const auto last = (index + 1) * block[0] / bytesPerElement;
-                            Require(std::any_of(held.begin() + static_cast<std::ptrdiff_t>(first), held.begin() + static_cast<std::ptrdiff_t>(last), [](std::uint8_t count) { return count == 0; }), what + ": a block every byte of which holds an element is left out");
+                            if (std::none_of(held.begin() + static_cast<std::ptrdiff_t>(first), held.begin() + static_cast<std::ptrdiff_t>(last), [](std::uint8_t count) { return count == 0; })) Require(false, what + ": a block every byte of which holds an element is left out");
                         }
                     }
                 }

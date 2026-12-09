@@ -1,13 +1,9 @@
 #include <relinker/output/CallRegistryWriter.hpp>
 #include <cstdint>
-#include <locale>
-#include <sstream>
 
 namespace Relinker {
 
-std::string EncodeJsonString(std::string_view s, std::string_view context) {
-    std::string out;
-    out.reserve(s.size() + 2);
+static void AppendJsonString(std::string& out, std::string_view s, std::string_view context) {
     out.push_back('"');
     for (std::size_t i = 0; i < s.size();) {
         const auto c = static_cast<unsigned char>(s[i]);
@@ -62,83 +58,113 @@ std::string EncodeJsonString(std::string_view s, std::string_view context) {
         i += count + 1;
     }
     out.push_back('"');
+}
+
+std::string EncodeJsonString(std::string_view s, std::string_view context) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    AppendJsonString(out, s, context);
     return out;
 }
 
-static std::string _jsonString(std::string_view value) {
-    return EncodeJsonString(value, "call registry string");
+static void _appendJsonString(std::string& out, std::string_view value) {
+    AppendJsonString(out, value, "call registry string");
 }
 
-static std::string _hexOffset(FileByteOffset v) {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << "\"0x" << std::hex << std::uppercase << v << "\"";
-    return oss.str();
+static void _appendHexOffset(std::string& out, FileByteOffset v) {
+    out += "\"0x";
+    if (v == 0) {
+        out += "0\"";
+        return;
+    }
+    constexpr char digits[] = "0123456789ABCDEF";
+    char buf[16];
+    std::size_t pos = sizeof(buf);
+    while (v != 0) {
+        buf[--pos] = digits[v & 0xF];
+        v >>= 4;
+    }
+    out.append(buf + pos, sizeof(buf) - pos);
+    out.push_back('"');
 }
 
 std::string CallRegistryWriter::WriteCallRegistry(const std::vector<CallRegistryEntry>& entries) {
-    std::ostringstream out;
-    out << "[\n";
+    std::size_t totalCallSites = 0;
+    for (const auto& e : entries)
+        totalCallSites += e.CallSites.size();
+    std::string out;
+    out.reserve(4 + entries.size() * 256 + totalCallSites * 16);
+    out += "[\n";
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const auto& e = entries[i];
-        out << "  {\n";
-        out << "    \"nid\": " << _jsonString(e.Nid) << ",\n";
-        out << "    \"library\": " << _jsonString(e.Library) << ",\n";
-        out << "    \"relocationType\": " << _jsonString(e.RelocationTypeString) << ",\n";
-        out << "    \"relocationOffset\": " << _hexOffset(e.RelocationOffset) << ",\n";
-        out << "    \"targetSection\": " << _jsonString(e.TargetSection) << ",\n";
-        out << "    \"targetOffset\": " << _hexOffset(e.TargetOffset) << ",\n";
-        out << "    \"callSites\": [";
+        out += "  {\n    \"nid\": ";
+        _appendJsonString(out, e.Nid);
+        out += ",\n    \"library\": ";
+        _appendJsonString(out, e.Library);
+        out += ",\n    \"relocationType\": ";
+        _appendJsonString(out, e.RelocationTypeString);
+        out += ",\n    \"relocationOffset\": ";
+        _appendHexOffset(out, e.RelocationOffset);
+        out += ",\n    \"targetSection\": ";
+        _appendJsonString(out, e.TargetSection);
+        out += ",\n    \"targetOffset\": ";
+        _appendHexOffset(out, e.TargetOffset);
+        out += ",\n    \"callSites\": [";
 
         for (std::size_t j = 0; j < e.CallSites.size(); ++j) {
-            if (j > 0) out << ", ";
-            out << _hexOffset(e.CallSites[j]);
+            if (j > 0) out += ", ";
+            _appendHexOffset(out, e.CallSites[j]);
         }
 
-        out << "],\n";
-        out << "    \"callSitesResolved\": " << (e.CallSitesResolved ? "true" : "false") << ",\n";
-        out << "    \"weak\": " << (e.Weak ? "true" : "false") << "\n";
-        out << "  }";
-        if (i + 1 < entries.size()) out << ",";
-        out << "\n";
+        out += "],\n    \"callSitesResolved\": ";
+        out += (e.CallSitesResolved ? "true" : "false");
+        out += ",\n    \"weak\": ";
+        out += (e.Weak ? "true" : "false");
+        out += "\n  }";
+        if (i + 1 < entries.size()) out.push_back(',');
+        out.push_back('\n');
     }
 
-    out << "]\n";
-    return out.str();
+    out += "]\n";
+    return out;
 }
 
 std::string CallRegistryWriter::WriteModuleImports(const std::vector<CallRegistryEntry>& entries) {
-    std::ostringstream out;
-    out << "[\n";
+    std::string out;
+    out.reserve(4 + entries.size() * 128);
+    out += "[\n";
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const auto& e = entries[i];
-        out << "  {\n";
-        out << "    \"nid\": " << _jsonString(e.Nid) << ",\n";
-        out << "    \"library\": " << _jsonString(e.Library) << ",\n";
-        out << "    \"targetOffset\": " << _hexOffset(e.TargetOffset);
-        if (e.Weak) out << ",\n    \"weak\": true";
-        out << "\n";
-        out << "  }";
-        if (i + 1 < entries.size()) out << ",";
-        out << "\n";
+        out += "  {\n    \"nid\": ";
+        _appendJsonString(out, e.Nid);
+        out += ",\n    \"library\": ";
+        _appendJsonString(out, e.Library);
+        out += ",\n    \"targetOffset\": ";
+        _appendHexOffset(out, e.TargetOffset);
+        if (e.Weak) out += ",\n    \"weak\": true";
+        out += "\n  }";
+        if (i + 1 < entries.size()) out.push_back(',');
+        out.push_back('\n');
     }
 
-    out << "]\n";
-    return out.str();
+    out += "]\n";
+    return out;
 }
 
 std::string CallRegistryWriter::WriteNeededLibraries(const std::vector<std::string>& libraries) {
-    std::ostringstream out;
-    out << "[\n";
+    std::string out;
+    out.reserve(4 + libraries.size() * 32);
+    out += "[\n";
     for (std::size_t index = 0; index < libraries.size(); ++index) {
-        out << "  " << _jsonString(libraries[index]);
-        if (index + 1 < libraries.size()) out << ",";
-        out << "\n";
+        out += "  ";
+        _appendJsonString(out, libraries[index]);
+        if (index + 1 < libraries.size()) out.push_back(',');
+        out.push_back('\n');
     }
-    out << "]\n";
-    return out.str();
+    out += "]\n";
+    return out;
 }
 
 }

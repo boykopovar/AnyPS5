@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURE_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -46,6 +47,30 @@ private:
 class StorageTexture;
 struct HostImportCopy;
 
+class StorageImageFormatCache {
+public:
+    bool ColorAttachment(const Context& context, VkFormat format);
+    std::optional<VkImageFormatProperties> Properties(const Context& context, const VkImageCreateInfo& image);
+
+private:
+    struct Key {
+        std::uintptr_t physical;
+        std::uintptr_t query;
+        VkFormat format;
+        VkImageType type;
+        VkImageTiling tiling;
+        VkImageUsageFlags usage;
+        VkImageCreateFlags flags;
+        std::vector<VkFormat> viewFormats;
+
+        auto operator<=>(const Key&) const = default;
+    };
+
+    AgcDriver::Mutex mutex;
+    std::map<std::tuple<std::uintptr_t, std::uintptr_t, VkFormat>, bool> colorAttachments;
+    std::map<Key, std::optional<VkImageFormatProperties>> formats;
+};
+
 bool LabelTrapBypassed();
 bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
 
@@ -70,6 +95,7 @@ struct SparseLevelBinds {
 
 std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel);
 bool ClearKeepsDenormals(const Context& context, VkFormat format);
+bool IntegerFormat(VkFormat format);
 bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<const std::uint32_t, 4> pattern, VkClearColorValue& clear);
 
 // A sampled texture's own VkImage with its memory, shared with the recorder while a recorded upload
@@ -172,7 +198,7 @@ private:
     bool refreshSrgbExpand();
     void createFirstLayerView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
     void prepareBaseLevelView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
-    void prepareSrgbView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
+    void prepareSrgbView(VkImageViewCreateInfo viewInfo);
 
     // Held by value: cached textures outlive the Context of the draw that created them.
     Context context;
@@ -665,6 +691,11 @@ public:
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
+    std::size_t HeldBaselineBytes() const {
+        std::size_t bytes = 0;
+        for (const auto& digests : baselineDigests) bytes += digests.capacity() * sizeof(std::uint64_t);
+        return bytes;
+    }
     VkDeviceSize AllocationBytes() const { return memoryBytes; }
     VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
     bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
@@ -705,6 +736,8 @@ private:
     void rebaseBeforeUnwatch(std::uint64_t address, std::size_t bytes, bool proven);
     void applyRebase(std::uint64_t ticket, std::uint32_t unit);
     void readBaseline(std::uint32_t unit);
+    bool baselineHeld() const { return !baselineDigests.empty(); }
+    bool matchesBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     void awaitRebase(std::uint32_t unit);
     bool originalHolds(std::uint64_t address, std::size_t bytes) const;
     bool guestBytesStillHeld() const;
@@ -724,7 +757,7 @@ private:
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers);
-    bool unchangedSinceBaseline(std::uint64_t from, std::uint64_t to) const;
+    bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     void forgetKeptAtUnwatch(std::uint32_t unit);
@@ -960,7 +993,7 @@ private:
     };
     mutable std::array<ComparedRange, 4> comparedRanges{};
     mutable std::uint32_t nextComparedRange = 0;
-    std::vector<std::byte> generationBaseline;
+    std::vector<std::vector<std::uint64_t>> baselineDigests;
     struct UnwatchHash {
         std::array<std::uint64_t, 2> hash{};
         std::uint64_t generation = 0;

@@ -109,14 +109,14 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode) {
     return stream->Orientation(mode);
 }
 
-static int GetCharacter(FileStream* stream, bool reportMode) {
+static int GetCharacter(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReading(reportMode)) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
+    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
     const int result = std::fgetc(native);
     const int nativeError = errno;
     stream->SyncStatus();
@@ -125,7 +125,7 @@ static int GetCharacter(FileStream* stream, bool reportMode) {
     stream->KeepDirectoryReadError(result == -1);
     return result;
 }
-int APS5_VABI fgetc_nid_postfix(FileStream* stream) { return GetCharacter(stream, false); }
+int APS5_VABI fgetc_nid_postfix(FileStream* stream) { return GetCharacter(stream); }
 std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
     if (stream == nullptr) {
         errno = 22;
@@ -141,7 +141,7 @@ std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
         stream->SetError();
         return -1;
     };
-    const int first = GetCharacter(stream, true);
+    const int first = GetCharacter(stream);
     if (first == -1) return -1;
     const unsigned char lead = static_cast<unsigned char>(first);
     if (lead < 0x80) return lead;
@@ -149,7 +149,7 @@ std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
     if (extra == 0) return invalid();
     std::uint32_t code = extra == 3 ? (lead & 0x07) : extra == 2 ? (lead & 0x0f) : (lead & 0x1f);
     for (std::size_t index = 0; index < extra; ++index) {
-        const int next = GetCharacter(stream, true);
+        const int next = GetCharacter(stream);
         if (next == -1 || (static_cast<unsigned char>(next) & 0xc0) != 0x80) return invalid();
         code = (code << 6) | (static_cast<unsigned char>(next) & 0x3f);
     }
@@ -224,7 +224,7 @@ int APS5_VABI getc_unlocked_nid_postfix(FileStream* stream) {
     stream->Orientation(-1);
     const int previousError = errno;
     errno = 0;
-    if (!stream->SwitchToReadingUnlocked(false)) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
+    if (!stream->SwitchToReadingUnlocked()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return -1; }
 #ifdef _WIN32
     const int result = _fgetc_nolock(native);
 #else
@@ -252,7 +252,7 @@ char* APS5_VABI gets_nid_postfix(char* buffer) {
     } unlock{stream};
     char* cursor = buffer;
     for (;;) {
-        const int value = GetCharacter(stream, true);
+        const int value = GetCharacter(stream);
         if (value == EOF) {
             if (cursor == buffer) return nullptr;
             *cursor = 0;
@@ -353,7 +353,7 @@ int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
     if (stream && !operation.Open()) return -1;
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
-    if (!stream->SwitchToWriting(false)) return -1;
+    if (!stream->SwitchToWriting()) return -1;
     const bool writable = stream->OpenForWriting();
     const int previousError = errno;
     errno = 0;
@@ -368,7 +368,7 @@ int APS5_VABI putc_nid_postfix(int value, FileStream* stream) { return fputc_nid
 int APS5_VABI putc_unlocked_nid_postfix(int value, FileStream* stream) {
     if (stream && !stream->IsOpen()) { errno = 9; return -1; }
     auto* native = GetNativeStream(stream);
-    if (!stream->SwitchToWritingUnlocked(false)) return -1;
+    if (!stream->SwitchToWritingUnlocked()) return -1;
     const bool writable = stream->OpenForWriting();
     const int previousError = errno;
     errno = 0;
@@ -472,7 +472,7 @@ int APS5_VABI fileno_unlocked_nid_postfix(FileStream* stream) {
     return StreamDescriptor(stream);
 }
 [[noreturn]] char* APS5_VABI fgetln_nid_postfix(FileStream*, std::size_t*) {
-    throw std::runtime_error("fgetln: the console's export is a hlt instruction, which ends the process");
+    GuestFault_nid_no_patch(__func__);
 }
 int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, std::size_t size) {
     const FileStreamOperation_nid_no_patch operation(stream);

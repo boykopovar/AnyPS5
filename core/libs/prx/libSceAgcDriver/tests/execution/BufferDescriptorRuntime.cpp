@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -29,6 +30,11 @@ alignas(256) std::array<std::uint32_t, Lanes> Output{};
 
 alignas(256) constexpr std::array<std::uint32_t, 7> Code{
     0x34020082, 0xe0301000, 0x80000201, 0xbf8c3f70, 0xe0701000, 0x80010201, 0xbf810000,
+};
+
+constexpr std::uint32_t StoreValue = 0x12345678u;
+alignas(256) constexpr std::array<std::uint32_t, 6> RawStore{
+    0x34020082u, 0x7e0402ffu, StoreValue, 0xe0701000u, 0x80000201u, 0xbf810000u,
 };
 
 struct Case {
@@ -95,10 +101,45 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
         device.WaitIdle();
         for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
             std::uint32_t expected = 0;
-            if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + test.baseOffset + lane * 4u, sizeof(expected));
+            if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + (test.baseOffset & ~3u) + lane * 4u, sizeof(expected));
             Require(Output[lane] == expected, "buffer descriptor runtime, " + mode + ", " + test.name + ": lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
         }
     }
+}
+
+void EquivalentSpecializationsSharePipeline(AgcDriver::VulkanDevice& device) {
+    std::array<std::uint32_t, 4> userData{};
+    auto request = Request(userData, device.ComputeTarget(Lanes), {});
+    request.shader.code = RawStore;
+    request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(RawStore.data());
+    const auto handle = ShaderRecompiler::PrepareShader(request);
+    const auto before = device.ComputePipelinesCreated();
+    const auto dispatch = [&](std::uint32_t tail) {
+        userData = BufferDescriptor(Output.data(), sizeof(Output) - sizeof(Output.back()) + tail);
+        userData[3] = (userData[3] & ~7u) | tail;
+        Output.fill(Fill);
+        ShaderRecompiler::SrtRuntime runtime{};
+        runtime.userData = userData;
+        const auto capture = ShaderRecompiler::CaptureResources(request, runtime, *handle);
+        const auto result = ShaderRecompiler::MaterializeShader(request, *capture, *handle);
+        device.Dispatch(*result, 1, 1, 1);
+        device.WaitIdle();
+        Require(std::all_of(Output.begin(), Output.end() - 1, [](std::uint32_t word) { return word == StoreValue; }) && Output.back() == Fill,
+                "a raw store with a " + std::to_string(tail) + "-byte tail did not write exactly the full dwords");
+        return result;
+    };
+    const bool word3 = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
+    const auto first = dispatch(1u);
+    const auto second = dispatch(2u);
+    Require(first->variantId == second->variantId && (first->specializationId == second->specializationId) == word3,
+            word3 ? "the two dispatches did not share one specialization although the slot's dword 3 is read at run time"
+                  : "the two dispatches did not specialize the same compiled variant with different inputs");
+    const auto created = device.ComputePipelinesCreated() - before;
+    Require(created == 1u, "equivalent specializations created " + std::to_string(created) + " native compute pipelines, expected one");
+    Require(first->spirv.data() == second->spirv.data() && first->Identity() == second->Identity(),
+            "equivalent specializations produced different modules or pipeline identities");
+    std::printf("both dispatches wrote the expected data and created one native compute pipeline (dword 3 %s): %s\n", word3 ? "at run time" : "a constant",
+                word3 ? "one specialization" : "two equivalent specializations");
 }
 
 void ScalarReads(AgcDriver::VulkanDevice& device) {
@@ -179,8 +220,8 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
         ShaderRecompiler::DescriptorValue descriptor{};
         std::copy(input.begin(), input.end(), descriptor.dwords.begin());
         descriptor.dwordCount = 4u;
-        const auto expectedTail = test.records == 0u ? 0u : (test.stride == 0u ? test.records : test.stride * test.records) & 3u;
-        Require(ShaderRecompiler::BufferSpecializationFields(descriptor, {}, 0u).tail == expectedTail, "scalar buffer size tail differs for stride " + std::to_string(test.stride) + " records " + std::to_string(test.records));
+        const auto expectedTail = ((test.stride == 0u ? test.records : test.stride * test.records) & 3u) != 0u ? 1u : 0u;
+        Require(ShaderRecompiler::BufferSpecializationFields(descriptor).tail == expectedTail, "scalar buffer size tail differs for stride " + std::to_string(test.stride) + " records " + std::to_string(test.records));
         device.Dispatch(result, 1, 1, 1);
         device.WaitIdle();
         const auto value = test.inBounds ? expected : 0u;
@@ -248,9 +289,8 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
 }
 
 void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
-    constexpr std::uint32_t Value = 0x12345678u;
+    constexpr auto Value = StoreValue;
     alignas(256) static constexpr std::array<std::uint32_t, 5> formattedStore{0x7e0202ffu, Value, 0xe0102000u, 0x80000100u, 0xbf810000u};
-    alignas(256) static constexpr std::array<std::uint32_t, 6> rawStore{0x34020082u, 0x7e0402ffu, Value, 0xe0701000u, 0x80000201u, 0xbf810000u};
     alignas(256) static constexpr std::array<std::uint32_t, 7> formattedLoad{0x34020082u, 0xe0002000u, 0x80000200u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u};
     alignas(256) static constexpr std::array<std::uint32_t, 4> atomicAdd{0x34020082u, 0xe0c81000u, 0x80000201u, 0xbf810000u};
     alignas(256) static constexpr std::array<std::uint32_t, 9> rawStoreX2{0x34020083u, 0x7e0402ffu, Value, 0x7e060302u, 0x7e080302u, 0x7e0a0302u, 0xe0741000u, 0x80000201u, 0xbf810000u};
@@ -289,7 +329,7 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     Require(Output == input, "raw load through a TYPE 0 32_FLOAT V# did not read the buffer");
     dispatch(formattedLoad, strided(Input.data(), 0x31014facu));
     Require(Output == input, "formatted load through a TYPE 0 32_UINT V# did not read the buffer");
-    dispatch(rawStore, raw(Output.data(), sizeof(Output), 0x31016facu));
+    dispatch(RawStore, raw(Output.data(), sizeof(Output), 0x31016facu));
     Require(all(Value), "raw store through a TYPE 0 32_FLOAT V# did not write every lane");
     dispatch(formattedStore, strided(Output.data(), 0x31016facu));
     Require(all(Value), "formatted store through a TYPE 0 32_FLOAT V# did not write every lane");
@@ -304,7 +344,7 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     dispatch(formattedStoreXyzw, raw(Output.data(), sizeof(Output), 0x3104dfacu));
     Require(all(Value), "formatted xyzw store through a TYPE 0 32_32_32_32_FLOAT V# did not write every word");
     for (const auto word3 : {0x31000facu, 0x91000facu, 0x91016facu, 0x91b00facu, 0xd1000facu, 0xd1016facu, 0x9104dfacu, 0xd104dfacu}) {
-        dispatch(rawStore, raw(Output.data(), sizeof(Output), word3));
+        dispatch(RawStore, raw(Output.data(), sizeof(Output), word3));
         Require(all(Fill), "raw store through V# word 3 " + Hex(word3) + " wrote memory");
         dispatch(formattedStore, strided(Output.data(), word3));
         Require(all(Fill), "formatted store through V# word 3 " + Hex(word3) + " wrote memory");
@@ -329,17 +369,21 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     };
     for (const auto word3 : {0x71000facu, 0x71016facu, 0xb107ffacu, 0xf107ffacu}) {
         rejects(Code, word3, "a raw load");
-        rejects(rawStore, word3, "a raw store");
+        rejects(RawStore, word3, "a raw store");
         rejects(formattedStore, word3, "a formatted store");
     }
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc > 1 && std::string(argv[1]) == "--equivalent-specializations") {
+            EquivalentSpecializationsSharePipeline(*device);
+            return 0;
+        }
         for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 41u + 3u + (index >> 3u));
         Run(*device, false);
         Run(*device, true);

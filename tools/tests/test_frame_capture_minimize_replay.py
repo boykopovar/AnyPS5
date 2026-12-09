@@ -358,7 +358,8 @@ for outcome in ('exit', 'timeout', 'interrupt'):
 
     def test_process_group_permission_failure_reaps_root_and_fails_closed(self):
         process = Mock(pid=123)
-        with patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True):
+        with (patch.object(frame_capture_minimize.sys, "platform", "linux"),
+              patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True)):
             with patch.object(frame_capture_minimize.os, "killpg", side_effect=PermissionError("not allowed"), create=True):
                 with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "not allowed"):
                     frame_capture_minimize.drain_replay_group(process)
@@ -404,6 +405,30 @@ for outcome in ('exit', 'timeout', 'interrupt'):
                 frame_capture_minimize.drain_replay_group(process)
         self.assertEqual(killpg.call_args_list, [call(123, 9), call(123, 0), call(123, 0)])
         process.wait.assert_called_once_with(timeout=1)
+
+    def test_darwin_initial_kill_permission_failure_still_checks_the_group(self):
+        for still_present in (False, True):
+            process = Mock(pid=123)
+            denied = PermissionError("not allowed")
+            final_probe = denied if still_present else ProcessLookupError()
+            with (
+                self.subTest(still_present=still_present),
+                patch.object(frame_capture_minimize.sys, "platform", "darwin"),
+                patch.object(frame_capture_minimize.signal, "SIGKILL", 9, create=True),
+                patch.object(frame_capture_minimize.os, "killpg", create=True,
+                             side_effect=[denied, denied, final_probe]) as killpg,
+                patch.object(frame_capture_minimize, "REPLAY_DRAIN_SECONDS", 1),
+                patch.object(frame_capture_minimize.time, "monotonic", side_effect=[0, 0, 0.5, 1]),
+                patch.object(frame_capture_minimize.time, "sleep"),
+            ):
+                if still_present:
+                    with self.assertRaisesRegex(frame_capture_minimize.ReplayCleanupError, "group remains"):
+                        frame_capture_minimize.drain_replay_group(process)
+                else:
+                    frame_capture_minimize.drain_replay_group(process)
+                self.assertEqual(killpg.call_args_list, [call(123, 9), call(123, 0), call(123, 0)])
+                process.kill.assert_called_once()
+                process.wait.assert_called_once_with(timeout=1)
 
 
 if __name__ == "__main__":

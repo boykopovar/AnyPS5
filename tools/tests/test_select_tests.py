@@ -437,6 +437,8 @@ class SelectArgumentTests(SelectFixture):
             graph = self.build / "relative-env-graph.json"
             self.tool("dump", self.build, graph)
             subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+            targets = self.tool("targets", self.build, "^alpha_data$").splitlines()
+            self.assertEqual([Path(target).stem for target in targets], ["alpha_tests"])
             self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
             subprocess.run(["ninja", "-C", str(self.build), "-f", "select.ninja", "selected"],
                            check=True, capture_output=True)

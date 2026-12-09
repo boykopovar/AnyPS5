@@ -15,6 +15,7 @@
 #include <string_view>
 #include <unordered_map>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
 #include <vector>
@@ -513,7 +514,11 @@ KernelModule APS5_VABI sceSysmoduleLoadModuleByNameInternal(const char* fname, s
 
 int APS5_VABI sceSysmoduleMapLibcForLibkernel(int* handle) {
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(handle, sizeof(*handle));
+    bool writable;
+    {
+        const GuestArena::HostWrite guard(handle, sizeof(*handle));
+        writable = guard.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle));
+    }
     errno = savedErrno;
     if (!writable) {
         throw std::runtime_error("sceSysmoduleMapLibcForLibkernel: invalid handle pointer");

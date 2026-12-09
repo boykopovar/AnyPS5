@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
 #include <cerrno>
@@ -8,7 +9,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 extern "C" {
 extern FileStream* __stdinp_nid_postfix;
@@ -137,6 +146,55 @@ static long APS5_VABI SumThroughCopy(int count, ...) {
     return sum;
 }
 
+static void* g_vacopyReadPage = nullptr;
+static std::size_t g_vacopyPageSize = 0;
+static unsigned g_vacopyReadHooks = 0;
+static void* g_vacopyWritePage = nullptr;
+static unsigned g_vacopyWriteHooks = 0;
+
+static void VacopyReadHook(std::uintptr_t address, std::size_t) {
+    if (g_vacopyReadPage) {
+        const auto base = reinterpret_cast<std::uintptr_t>(g_vacopyReadPage);
+        if (address >= base && address < base + g_vacopyPageSize) {
+            ++g_vacopyReadHooks;
+#ifdef _WIN32
+            DWORD previous = 0;
+            Require(VirtualProtect(g_vacopyReadPage, g_vacopyPageSize, PAGE_READWRITE, &previous) != 0, "unprotect read page");
+#else
+            Require(mprotect(g_vacopyReadPage, g_vacopyPageSize, PROT_READ | PROT_WRITE) == 0, "unprotect read page");
+#endif
+        }
+    }
+    errno = 91;
+}
+
+static void VacopyWriteHook(std::uintptr_t address, std::size_t) {
+    if (g_vacopyWritePage) {
+        const auto base = reinterpret_cast<std::uintptr_t>(g_vacopyWritePage);
+        if (address >= base && address < base + g_vacopyPageSize) {
+            ++g_vacopyWriteHooks;
+#ifdef _WIN32
+            DWORD previous = 0;
+            Require(VirtualProtect(g_vacopyWritePage, g_vacopyPageSize, PAGE_READWRITE, &previous) != 0, "unprotect write page");
+#else
+            Require(mprotect(g_vacopyWritePage, g_vacopyPageSize, PROT_READ | PROT_WRITE) == 0, "unprotect write page");
+#endif
+        }
+    }
+    errno = 92;
+}
+
+template <typename TCall>
+static bool VacopyThrowsInvalid(TCall&& call) {
+    errno = 74;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return errno == 74;
+    }
+    return false;
+}
+
 static void CheckVacopy() {
     long expected = 0;
     for (long index = 1; index <= 9; ++index) expected += index * 100 * index - index * 100;
@@ -147,6 +205,85 @@ static void CheckVacopy() {
 
     const unsigned char shifted[32] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
     Require(std::memcmp(overlap, shifted, sizeof(overlap)) == 0, "_Vacopy copies the overflow area before the offsets");
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(region != nullptr, "allocate vacopy pages");
+    DWORD previous = 0;
+    Require(VirtualProtect(region + page, page, PAGE_NOACCESS, &previous) != 0, "protect vacopy guard page");
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* region = static_cast<unsigned char*>(mmap(nullptr, page * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(region != MAP_FAILED, "allocate vacopy pages");
+    Require(mprotect(region + page, page, PROT_NONE) == 0, "protect vacopy guard page");
+#endif
+    auto* rwPage = region;
+    auto* guard = region + page;
+    auto* trappedSrc = region + page * 2;
+    auto* watchedDst = region + page * 3;
+    unsigned char validSrc[24];
+    unsigned char validDst[24];
+    for (int i = 0; i < 24; ++i) {
+        validSrc[i] = static_cast<unsigned char>(0x40 + i);
+        validDst[i] = 0xAA;
+    }
+
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(nullptr, validSrc); }), "_Vacopy rejects null destination");
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, nullptr); }), "_Vacopy rejects null source");
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, guard); }), "_Vacopy rejects guard-page source");
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(guard, validSrc); }), "_Vacopy rejects guard-page destination");
+    const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 8;
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, reinterpret_cast<const unsigned char*>(nearMax)); }), "_Vacopy rejects wrapping source");
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(reinterpret_cast<unsigned char*>(nearMax), validSrc); }), "_Vacopy rejects wrapping destination");
+
+    auto* straddlingDst = guard - 12;
+    std::memset(straddlingDst, 0x55, 12);
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(straddlingDst, validSrc); }), "_Vacopy rejects straddling destination");
+    for (int i = 0; i < 12; ++i) Require(straddlingDst[i] == 0x55, "_Vacopy leaves straddling destination untouched");
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(validDst, guard - 12); }), "_Vacopy rejects straddling source");
+
+    std::memcpy(trappedSrc, validSrc, sizeof(validSrc));
+    std::memset(watchedDst, 0x33, sizeof(validDst));
+#ifdef _WIN32
+    Require(VirtualProtect(watchedDst, page, PAGE_READONLY, &previous) != 0, "protect readonly vacopy destination");
+#else
+    Require(mprotect(watchedDst, page, PROT_READ) == 0, "protect readonly vacopy destination");
+#endif
+    Require(VacopyThrowsInvalid([&] { _Vacopy_nid_postfix(watchedDst, validSrc); }), "_Vacopy rejects genuinely read-only destination");
+    for (int i = 0; i < 24; ++i) Require(watchedDst[i] == 0x33, "_Vacopy leaves read-only destination untouched");
+
+#ifdef _WIN32
+    Require(VirtualProtect(trappedSrc, page, PAGE_NOACCESS, &previous) != 0, "arm read-trapped vacopy source");
+#else
+    Require(mprotect(trappedSrc, page, PROT_NONE) == 0, "arm read-trapped vacopy source");
+#endif
+    g_vacopyReadPage = trappedSrc;
+    g_vacopyWritePage = watchedDst;
+    g_vacopyPageSize = page;
+    g_vacopyReadHooks = 0;
+    g_vacopyWriteHooks = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(VacopyReadHook);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(VacopyWriteHook);
+    errno = 75;
+    _Vacopy_nid_postfix(watchedDst, trappedSrc);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    g_vacopyReadPage = nullptr;
+    g_vacopyWritePage = nullptr;
+    Require(errno == 75, "_Vacopy preserves errno across host read/write hooks");
+    Require(g_vacopyReadHooks == 1, "_Vacopy resolves read-trapped source once");
+    Require(g_vacopyWriteHooks >= 1, "_Vacopy reopens write-watched destination");
+    Require(std::memcmp(watchedDst, validSrc, sizeof(validSrc)) == 0, "_Vacopy copies trapped source to watched destination");
+    (void)rwPage;
+
+#ifdef _WIN32
+    Require(VirtualFree(region, 0, MEM_RELEASE) != 0, "release vacopy pages");
+#else
+    Require(munmap(region, page * 4) == 0, "release vacopy pages");
+#endif
 }
 
 static std::string Contents(FileStream& stream) {

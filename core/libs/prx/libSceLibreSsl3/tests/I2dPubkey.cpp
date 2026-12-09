@@ -13,6 +13,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -42,7 +43,6 @@ constexpr int ErrLibEc = 16;
 constexpr int ErrLibX509 = 11;
 
 constexpr int ErrREcLib = 16;
-constexpr int ErrRPassedNullParameter = 67;
 constexpr int EcRMissingParameters = 124;
 constexpr int X509RUnsupportedAlgorithm = 111;
 constexpr int X509RPublicKeyEncodeError = 126;
@@ -274,6 +274,17 @@ void TestMissingMethod() {
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
+void RequireFault(LibreSsl3EvpPkey* key) {
+    bool faulted = false;
+    try {
+        i2d_PUBKEY_nid_postfix(key, nullptr);
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted);
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
 void RequireNotImplemented(LibreSsl3EvpPkey* key) {
     bool threw = false;
     try {
@@ -450,7 +461,8 @@ void TestUnsupportedKeyTypes() {
     EcKey* secp521 = EC_KEY_new_by_curve_name_nid_postfix(Secp521r1);
     Require(secp521 != nullptr);
     Require(EVP_PKEY_assign_nid_postfix(ecKey, EcType, secp521) == 1);
-    RequireNotImplemented(ecKey);
+    ERR_clear_error_nid_postfix();
+    RequireFault(ecKey);
     EVP_PKEY_free_nid_disambig1_nid_postfix(ecKey);
 }
 
@@ -461,9 +473,7 @@ void TestEcWithoutPublicKey() {
     Require(ec != nullptr && ec->publicKey == nullptr);
     Require(EVP_PKEY_assign_nid_postfix(key, EcType, ec) == 1);
     ERR_clear_error_nid_postfix();
-    Require(i2d_PUBKEY_nid_postfix(key, nullptr) == -1);
-    ExpectError(ErrLibEc, ErrRPassedNullParameter);
-    ExpectError(ErrLibX509, X509RPublicKeyEncodeError);
+    RequireFault(key);
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 

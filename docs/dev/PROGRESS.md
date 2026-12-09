@@ -67,6 +67,8 @@ Implemented definitions are also classified as behaviourally empty when their bo
   `change_percentage_points` is the candidate percentage minus the baseline percentage.
   Each group has `presence` set to `added`, `removed` or `both` based on which snapshots contain the group.
   For example, a library absent from the candidate remains in the diff as `removed` with its removed names.
+  Generate both snapshots with the same `--module` selection, or both from the full tree. With a full baseline and
+  a filtered candidate, excluded libraries appear as removed. Reversing the inputs reports them as added.
 
 ## One library
 

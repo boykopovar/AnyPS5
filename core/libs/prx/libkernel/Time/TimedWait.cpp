@@ -672,6 +672,13 @@ std::uint64_t RemainingMicros(std::uint64_t deadlineNanos) {
     return deadlineNanos > now ? (deadlineNanos - now) / 1000ULL : 0;
 }
 
+std::uint64_t WaitMicros(std::uint64_t deadlineNanos) {
+    const std::uint64_t now = NowNanos();
+    if (deadlineNanos <= now) return 0;
+    const std::uint64_t nanos = deadlineNanos - now;
+    return nanos / 1000ULL + (nanos % 1000ULL != 0 ? 1ULL : 0ULL);
+}
+
 void SleepUntil(std::uint64_t deadlineNanos) {
 #ifdef _WIN32
     std::uint64_t now = NowNanos();

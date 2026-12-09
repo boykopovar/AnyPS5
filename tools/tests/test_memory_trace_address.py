@@ -1,10 +1,11 @@
+import errno
 import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -176,6 +177,46 @@ class SelectionTests(FeatureRequired):
 
 
 class CliTests(FeatureRequired):
+    def test_cli_exits_cleanly_when_the_output_pipe_is_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            for count in (1, 1000):
+                with self.subTest(count=count):
+                    path.write_text("[memory] map anon 0x1000+0x1000 prot=0x3 flags=0x0\n" * count,
+                                    encoding="utf-8")
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run(
+                            [sys.executable, str(TOOL), str(path), "--address", "0x1000", "--limit", str(count)],
+                            stdout=write_fd, stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=10)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+
+    def test_cli_reports_other_output_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_text("[memory] unmap 0x1000+0x1000\n", encoding="utf-8")
+            for operation in ("write", "flush"):
+                output, diagnostic = io.StringIO(), io.StringIO()
+                with self.subTest(operation=operation):
+                    with redirect_stdout(output), redirect_stderr(diagnostic):
+                        with patch.object(output, operation, side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                            with self.assertRaises(SystemExit) as result:
+                                trace.main([str(path), "--address", "0x1000"])
+                    self.assertEqual(result.exception.code, 2)
+                    self.assertIn("No space left on device", diagnostic.getvalue())
+
+    def test_cli_reports_a_broken_pipe_while_reading_the_trace(self):
+        diagnostic = io.StringIO()
+        with patch.object(Path, "open", side_effect=BrokenPipeError(errno.EPIPE, "Broken pipe")):
+            with redirect_stderr(diagnostic), self.assertRaises(SystemExit) as result:
+                trace.main(["run.log", "--address", "0x1000"])
+        self.assertEqual(result.exception.code, 2)
+        self.assertIn("Broken pipe", diagnostic.getvalue())
+
     def test_cli_streams_the_trace_when_limiting_matches(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.log"

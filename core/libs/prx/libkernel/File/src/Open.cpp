@@ -656,11 +656,28 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
     return base > std::numeric_limits<std::int64_t>::max() - offset;
 }
 
+std::int64_t LseekDescriptorError_nid_no_patch(int d) {
+    if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
+    if (File::IsArchivedFile(d)) return 0;
+#ifdef _WIN32
+    if (File::DirectoryDescriptorPath(d)) return 0;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(d);
+    if (handle == INVALID_HANDLE_VALUE) return SceIoErrorFromErrno(EBADF);
+    return GetFileType(handle) == FILE_TYPE_PIPE ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#else
+    struct stat status{};
+    if (::fstat(d, &status) != 0) return SceIoErrorFromErrno(errno);
+    return S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#endif
+}
+
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
     return File::RunKernelFileCall([&]() -> std::int64_t {
         if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
-            throw std::invalid_argument(std::string("sceKernelLseek") + ": invalid whence=" + std::to_string(whence));
+            if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return error;
+            if (whence == 3 || whence == 4) NotImplemented_nid_no_patch("sceKernelLseek: SEEK_DATA or SEEK_HOLE");
+            return SCE_KERNEL_ERROR_EINVAL;
         }
         if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
         if (const auto directory = File::SeekDirectoryDescriptor(d, offset, whence)) {
@@ -722,6 +739,27 @@ int APS5_VABI sceKernelStat(const char* path, FileStat* sb) {
         if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return SceKernelError(error);
         return StatNative(native, std::string_view(path).back() == '/', sb);
     });
+}
+
+bool GuestPathIdentity_nid_no_patch(const char* path, File::FileIdentity* identity) {
+    std::string copy;
+    if (CopyGuestPath_nid_no_patch(path, copy) != 0 || copy.empty()) return false;
+    std::filesystem::path native;
+    if (ResolvePathError_nid_no_patch(copy.c_str(), native, true, true) != 0) return false;
+    if (AppArchiveOnly_nid_no_patch(native)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(native, &node)) throw std::logic_error("GuestPathIdentity: " + native.string() + " left app0.zar while reading its identity");
+        *identity = File::FileIdentity{0, node.Handle, true};
+        return true;
+    }
+#ifdef _WIN32
+    std::error_code error;
+    const auto metadataPath = NativeMetadataPath(native, error);
+    if (error) return false;
+    return File::TryReadFileIdentity(metadataPath, identity);
+#else
+    return File::TryReadFileIdentity(native, identity);
+#endif
 }
 
 int StatInDirectory_nid_no_patch(int directory, const char* path, FileStat* sb, bool follow) {

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 #ifdef _WIN32
 #include <windows.h>
@@ -409,6 +410,8 @@ int main() {
 
     std::uint32_t batch2 = 0;
     const AcmBatchInfo* const noInfos[1] = {nullptr};
+    const AcmBatchInfo emptyInfo{};
+    const AcmBatchInfo* const emptyInfos[1] = {&emptyInfo};
     Require(sceAcmBatchStartBuffers(0, 0, nullptr, nullptr, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
     Require(sceAcmBatchStartBuffers(context2, 1, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
@@ -418,13 +421,24 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, badError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, &validError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 != 0);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 == 1);
     errno = 0;
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchWait(context2, batch2, 0) == 0);
+    std::uint32_t nextBatch = 0;
+    Require(sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, &nextBatch) == BadPointer && nextBatch == 0);
+    Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &nextBatch) == 0 && nextBatch == batch1 + 1);
+    bool unknownBatch = false;
+    try {
+        static_cast<void>(sceAcmBatchWait(context2, nextBatch, 0));
+    } catch (const std::exception&) {
+        unknownBatch = true;
+    }
+    Require(unknownBatch);
+    Require(sceAcmBatchStartBuffers(context2, 0, emptyInfos, nullptr, &batch2) == 0 && batch2 == 2);
 
     Require(sceAcm_ConvReverb_SharedInput(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr) == BadPointer);
     Require(sceAcm_FFT(nullptr, 0, 0, 0, nullptr, 0, nullptr, 0) == BadPointer);

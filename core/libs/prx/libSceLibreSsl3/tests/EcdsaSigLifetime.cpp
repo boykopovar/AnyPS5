@@ -13,6 +13,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #ifdef _WIN32
 #include <windows.h>
@@ -310,6 +311,15 @@ void TypeFree() {
     Require(allocations.empty());
 
     ASN1_TYPE_free_nid_postfix(nullptr);
+
+    bool faulted = false;
+    try {
+        ASN1_TYPE_free_nid_postfix(reinterpret_cast<Asn1Type*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted);
+    Require(allocations.empty());
 }
 
 void Pkcs7ObjectFree() {

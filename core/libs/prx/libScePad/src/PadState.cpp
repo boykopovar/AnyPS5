@@ -642,6 +642,7 @@ void Pad::ResetOrientation(int port) {
     std::lock_guard lock(stateMutex);
     slots[port].orientation = Quat{};
     slots[port].biasIntegral[0] = slots[port].biasIntegral[1] = slots[port].biasIntegral[2] = 0.0f;
+    slots[port].lastFuseTime = std::max(slots[port].lastFuseTime, static_cast<std::uint64_t>(sceKernelGetProcessTime()));
 }
 
 void Pad::SetTiltCorrection(int port, bool enabled) {

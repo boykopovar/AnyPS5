@@ -1,4 +1,5 @@
 #include "prx/libSceNetCtl/include/NetCtl.hpp"
+#include "prx/libSceNetCtl/include/InventoryExports.hpp"
 #include <cerrno>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -51,6 +52,7 @@ extern "C" {
 std::size_t NetCtlDefaultRoutes_nid_no_patch(const char*, std::size_t, NetCtlDefaultRoute*, std::size_t);
 #endif
 void NetCtlSetStunServers_nid_no_patch(const sockaddr_in*, std::size_t, int);
+unsigned int NetCtlInitCalls_nid_no_patch();
 
 }
 
@@ -107,6 +109,9 @@ void APS5_VABI UnregisterSelf(int event, void* arg) {
 }
 
 void CheckCallbacks() {
+    const unsigned int initCalls = NetCtlInitCalls_nid_no_patch();
+    Require(sceInetStatInit() == 0);
+    Require(NetCtlInitCalls_nid_no_patch() == initCalls + 1);
     int state = -1;
     Require(sceNetCtlGetState(&state) == 0);
     const int event = state == kStateIpObtained ? kEventIpObtained : kEventDisconnected;
@@ -152,19 +157,21 @@ void CheckCallbacks() {
     Require(sceNetCtlRegisterCallback(RecordSecond, &secondProbe, &second) == 0 && second == 1);
     sceNetCtlTerm();
     Require(sceNetCtlCheckCallback() == 0);
-    Require(g_first.calls == 1 && g_second.calls == 2);
+    Require(g_first.calls == 1 && g_second.calls == 1 && g_v6.calls == 1);
+    int afterTerm = -1;
+    Require(sceNetCtlRegisterCallback(RecordFirst, &firstProbe, &afterTerm) == 0 && afterTerm == 0);
+    Require(sceNetCtlUnregisterCallback(afterTerm) == 0);
     Require(sceNetCtlInit() == 0);
-    Require(sceNetCtlUnregisterCallback(first) == 0);
-    Require(sceNetCtlUnregisterCallback(second) == 0);
-    Require(sceNetCtlUnregisterCallbackV6(v6) == 0);
     Require(sceNetCtlUnregisterCallback(first) == static_cast<int>(0x80412104));
+    Require(sceNetCtlUnregisterCallback(second) == static_cast<int>(0x80412104));
+    Require(sceNetCtlUnregisterCallbackV6(v6) == 0);
     Require(sceNetCtlUnregisterCallbackV6(v6) == static_cast<int>(0x80412104));
 
     Require(sceNetCtlRegisterCallbackV6(RecordV6, &v6Probe, &v6) == 0 && v6 == 0);
     Require(sceNetCtlRegisterCallback(RecordFirst, &secondProbe, &first) == 0 && first == 0);
     Require(sceNetCtlCheckCallback() == 0);
     Require(g_first.calls == 2 && g_first.event == event && g_first.arg == &secondProbe);
-    Require(g_second.calls == 2 && g_self.calls == 1 && g_v6.calls == 2);
+    Require(g_second.calls == 1 && g_self.calls == 1 && g_v6.calls == 2);
     Require(g_v6.event == eventV6 && g_v6.arg == &v6Probe);
     Require(sceNetCtlUnregisterCallback(first) == 0);
     Require(sceNetCtlUnregisterCallbackV6(v6) == 0);

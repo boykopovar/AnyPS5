@@ -132,6 +132,7 @@ int APS5_VABI scePthreadAttrGet(Pthread thread, PthreadAttr* attr) {
     handle->_affinity = thread->affinity.load(std::memory_order_relaxed);
     handle->_affinityExplicit = true;
     handle->_scope = thread->scope;
+    handle->_guardsize = thread->guardSize;
     return SCE_OK;
 }
 

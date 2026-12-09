@@ -61,6 +61,7 @@ public:
     explicit SharedValues(std::vector<T> values) : block(values.empty() ? nullptr : std::make_shared<const Block>(std::move(values))) {}
 
     [[nodiscard]] std::size_t size() const { return block != nullptr ? block->values.size() : 0u; }
+    [[nodiscard]] std::size_t capacity() const { return block != nullptr ? block->values.capacity() : 0u; }
     [[nodiscard]] bool empty() const { return block == nullptr; }
     [[nodiscard]] const T* data() const { return block != nullptr ? block->values.data() : nullptr; }
     [[nodiscard]] const T* begin() const { return data(); }

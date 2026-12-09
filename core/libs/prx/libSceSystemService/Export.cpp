@@ -143,11 +143,12 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
 }
 
 void StartHostExecutable(HostLaunch& launch) {
+    const auto directory = HostExecutable::LaunchDirectory("sceSystemServiceLoadExec");
     LogFileRelease_nid_no_patch();
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) {
+    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, directory.c_str(), &startup, &process)) {
         throw std::runtime_error("sceSystemServiceLoadExec: CreateProcessW failed with error " + std::to_string(GetLastError()));
     }
     CloseHandle(process.hThread);
@@ -642,13 +643,6 @@ int APS5_VABI sceSystemServicePowerTick(void) {
 int APS5_VABI sceSystemServiceReceiveEvent(SystemServiceEvent* event) {
  (void)event;
  return SYSTEM_SERVICE_ERROR_NO_EVENT;
-}
-
-int APS5_VABI sceAppMessagingTryReceiveMsg(AppMessagingMessage* message) {
- if (message == nullptr) {
-  return APP_MESSAGING_ERROR_NULL_POINTER;
- }
- return APP_MESSAGING_ERROR_NO_MESSAGE;
 }
 
 int APS5_VABI sceSystemServiceReportAbnormalTermination(const void* info) {

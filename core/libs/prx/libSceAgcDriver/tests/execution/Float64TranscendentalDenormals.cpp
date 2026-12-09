@@ -56,6 +56,25 @@ constexpr std::array<std::array<std::uint64_t, 1u + Modes * Ops>, Threads> Measu
 
 constexpr const char* Names[Ops] = {"v_rcp_f64", "v_rsq_f64", "v_sqrt_f64"};
 
+constexpr std::array<std::array<std::uint64_t, 2>, 16> ExactReciprocals{{
+    {0x7fcfffffffffffffull, 0x0010000000000001ull},
+    {0xffcfffffffffffffull, 0x8010000000000001ull},
+    {0x7fd0000000000000ull, 0x0010000000000000ull},
+    {0xffd0000000000000ull, 0x8010000000000000ull},
+    {0x7fd0000000000001ull, 0x000fffffffffffffull},
+    {0xffd0000000000001ull, 0x800fffffffffffffull},
+    {0x7fd0005b5e3ca0deull, 0x000fffa4a3cd159bull},
+    {0xffd0005b5e3ca0deull, 0x800fffa4a3cd159bull},
+    {0x7fd8000000000000ull, 0x000aaaaaaaaaaaabull},
+    {0xffd8000000000000ull, 0x800aaaaaaaaaaaabull},
+    {0x7fdfffffffffffffull, 0x0008000000000000ull},
+    {0xffdfffffffffffffull, 0x8008000000000000ull},
+    {0x7fe0000000000001ull, 0x0008000000000000ull},
+    {0xffe0000000000001ull, 0x8008000000000000ull},
+    {0x7fefffffffffffffull, 0x0004000000000000ull},
+    {0xffefffffffffffffull, 0x8004000000000000ull},
+}};
+
 alignas(256) std::array<std::uint64_t, Threads> Input{};
 alignas(256) std::array<std::uint64_t, Threads * 4u> Output{};
 
@@ -93,8 +112,7 @@ bool Denormal(std::uint64_t value) {
     return (value & 0x7ff0000000000000ull) == 0u && (value & 0x000fffffffffffffull) != 0u;
 }
 
-std::uint32_t Run(AgcDriver::VulkanDevice& device, std::uint32_t mode, bool keepsDenormals) {
-    std::uint32_t skipped = 0;
+void Execute(AgcDriver::VulkanDevice& device, std::uint32_t mode) {
     std::vector<std::uint32_t> userData(8, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 8u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 8u));
@@ -112,16 +130,20 @@ std::uint32_t Run(AgcDriver::VulkanDevice& device, std::uint32_t mode, bool keep
     request.useCache = false;
     request.context.floatMode = ShaderRecompiler::ShaderFloatMode{FloatModes[mode], true, false, false};
     const auto result = ShaderRecompiler::Recompile(request);
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) Input[tid] = Measured[tid][0];
     Output.fill(0xdeadbeefdeadbeefull);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+std::uint32_t Run(AgcDriver::VulkanDevice& device, std::uint32_t mode, bool keepsDenormals) {
+    std::uint32_t skipped = 0;
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) Input[tid] = Measured[tid][0];
+    Execute(device, mode);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t op = 0; op < Ops; ++op) {
             const auto wanted = Measured[tid][1u + mode * Ops + op];
             if (wanted == Approximate) continue;
-            const bool keptInput = (FloatModes[mode] & 0x40u) != 0u && Denormal(Measured[tid][0]);
-            if (!keepsDenormals && (keptInput || Denormal(wanted))) {
+            if (!keepsDenormals && Denormal(wanted)) {
                 ++skipped;
                 continue;
             }
@@ -129,6 +151,25 @@ std::uint32_t Run(AgcDriver::VulkanDevice& device, std::uint32_t mode, bool keep
             Require(Agrees(wanted, got), std::string(Names[op]) + " of " + Hex(Measured[tid][0]) + " with FLOAT_MODE " + Hex(FloatModes[mode]) +
                                        " is " + Hex(got) + ", expected the RDNA 2 value " + Hex(wanted) + " within 4 ulp of the same class");
         }
+    }
+    return skipped;
+}
+
+std::uint32_t RunReciprocals(AgcDriver::VulkanDevice& device, std::uint32_t mode, bool keepsDenormals) {
+    std::uint32_t skipped = 0;
+    Input.fill(0x3ff0000000000000ull);
+    for (std::size_t row = 0; row < ExactReciprocals.size(); ++row) Input[row] = ExactReciprocals[row][0];
+    Execute(device, mode);
+    for (std::size_t row = 0; row < ExactReciprocals.size(); ++row) {
+        const auto exact = ExactReciprocals[row][1];
+        const auto wanted = (FloatModes[mode] & 0x80u) == 0u && Denormal(exact) ? exact & 0x8000000000000000ull : exact;
+        if (!keepsDenormals && Denormal(wanted)) {
+            ++skipped;
+            continue;
+        }
+        const auto got = Output[row * 4u];
+        Require(Agrees(wanted, got), "v_rcp_f64 of " + Hex(ExactReciprocals[row][0]) + " with FLOAT_MODE " + Hex(FloatModes[mode]) + " is " + Hex(got) +
+                                   ", expected the exactly rounded reciprocal " + Hex(wanted) + " within 4 ulp of the same class");
     }
     return skipped;
 }
@@ -145,7 +186,7 @@ int main() {
         }
         const bool keepsDenormals = device->Target().float64DenormPreserve;
         std::uint32_t skipped = 0;
-        for (std::uint32_t mode = 0; mode < Modes; ++mode) skipped += Run(*device, mode, keepsDenormals);
+        for (std::uint32_t mode = 0; mode < Modes; ++mode) skipped += Run(*device, mode, keepsDenormals) + RunReciprocals(*device, mode, keepsDenormals);
         std::printf("f64 transcendental denormal tests passed, %u device-dependent results skipped\n", skipped);
         return 0;
     } catch (const std::exception& error) {

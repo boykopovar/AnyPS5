@@ -6,8 +6,10 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace AgcDriver::DriverDetail {
 
@@ -81,6 +83,30 @@ std::array<std::uint32_t, 5> Driver::readDispatchArguments(std::uint32_t queue, 
     return Pm4::ReadDispatchArguments(arguments, initiator);
 }
 
+void Driver::stopOverLimit(QueueState& queue, const std::array<std::uint32_t, 5>& counts, std::uint64_t arguments, const Submission& submission) {
+    if (!Graphics::Recorder::CheckGpuIndirect() || resolvingAhead() || counts[1] == 0 || counts[2] == 0 || counts[3] == 0) return;
+    std::array<std::uint32_t, 3> groups{counts[1], counts[2], counts[3]};
+    if ((counts[4] & 0x20u) != 0) {
+        for (std::uint32_t axis = 0; axis < 3; ++axis) groups[axis] = ThreadDimensionGroups(groups[axis], std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u));
+    }
+    auto localDevice = device.Load();
+    if (localDevice == nullptr) {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (device == nullptr) device = std::make_shared<VulkanDevice>();
+        localDevice = device;
+    }
+    const auto* limit = localDevice->WorkGroupCountLimit();
+    if (groups[0] <= limit[0] && groups[1] <= limit[1] && groups[2] <= limit[2]) return;
+    auto& parked = resolvedAhead();
+    parked.erase(currentPacketOffset());
+    if (parked.empty()) gateOpened() = true;
+    const auto program = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
+    char text[384];
+    std::snprintf(text, sizeof(text), "Vulkan dispatch: workgroup count %ux%ux%u read on the CPU from the indirect arguments at 0x%llx (program 0x%llx, queue 0x%x, serial %llu, arguments %ux%ux%u%s) exceeds device limits %ux%ux%u", groups[0], groups[1], groups[2], static_cast<unsigned long long>(arguments), static_cast<unsigned long long>(program), submission.queue, static_cast<unsigned long long>(submission.serial), counts[1], counts[2], counts[3], (counts[4] & 0x20u) != 0 ? " threads" : "", limit[0], limit[1], limit[2]);
+    throw std::runtime_error(text);
+}
+
 Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission) {
     const auto arguments = Pm4::DispatchArgumentAddress(packet, queue);
     const auto initiator = packet.back();
@@ -119,6 +145,7 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
             }
         }
         if (empty) return IndirectDispatchResult::SkippedEmpty;
+        stopOverLimit(queue, direct, arguments, submission);
         dispatch(queue, direct, submission);
         return IndirectDispatchResult::DispatchPath;
     }

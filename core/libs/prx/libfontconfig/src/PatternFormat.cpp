@@ -1216,7 +1216,7 @@ FcPatternFormatToBuf (FcPattern     *pat,
 }
 
 extern "C" FcChar8* APS5_VABI FcPatternFormat(FcPattern* pat, const FcChar8* format) {
-    if (!format) NotImplemented_nid_no_patch(__func__);
+    if (!format) GuestFault_nid_no_patch(__func__);
     try {
         const std::string copiedFormat = FontconfigReadGuestCString_nid_no_patch(reinterpret_cast<const char*>(format), __func__);
         PatternOwner empty(pat ? nullptr : FcPatternCreate());

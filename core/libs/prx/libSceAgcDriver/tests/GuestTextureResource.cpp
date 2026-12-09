@@ -1,3 +1,4 @@
+#include "AllocationCounter.hpp"
 #include "GraphicsTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -188,7 +189,35 @@ static void RunR128TextureTests() {
     Require(DecodeTextureResource(pack(clamped)).minLod == 0u, "a MIN_LOD clamp below the base level must vanish when read from the resident levels");
 }
 
+void RunGuestTextureResourceMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    Fields linear;
+    linear.depth = 4;
+    Fields oneDArray;
+    oneDArray.typeRaw = 12;
+    oneDArray.height = 1;
+    oneDArray.depth = 3;
+    Fields volume;
+    volume.typeRaw = 10;
+    volume.height = 4;
+    volume.depth = 4;
+    Fields multisample;
+    multisample.typeRaw = 14;
+    multisample.lastLevel = 1;
+    multisample.maxMip = 1;
+    const std::array<std::array<std::uint32_t, 8>, 4> descriptors{pack(linear), pack(oneDArray), pack(volume), pack(multisample)};
+    for (const auto& words : descriptors) static_cast<void>(DecodeTextureResource(words));
+    BeginAllocationCount_nid_no_patch();
+    for (std::uint32_t pass = 0; pass < 16; ++pass) {
+        for (const auto& words : descriptors) static_cast<void>(DecodeTextureResource(words));
+    }
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0, "a guest texture descriptor that decodes must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
+#endif
+}
+
 void RunGuestTextureResourceTests() {
+    RunGuestTextureResourceMessageTests();
     Fields base;
     const auto baseWords = pack(base);
     Require(!IsNullTextureResource(baseWords), "a nonzero 2D texture was classified as null");

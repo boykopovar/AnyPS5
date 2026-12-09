@@ -24,8 +24,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -51,17 +51,180 @@ static_assert(sizeof(libusb_interface_descriptor) == 40 && offsetof(libusb_inter
 static_assert(sizeof(libusb_endpoint_descriptor) == 32 && offsetof(libusb_endpoint_descriptor, wMaxPacketSize) == 4 && offsetof(libusb_endpoint_descriptor, extra) == 16 && offsetof(libusb_endpoint_descriptor, extra_length) == 24);
 static_assert(sizeof(libusb_iso_packet_descriptor) == sizeof(UsbdIsoPacketDescriptor));
 
+inline std::size_t MixPtr(std::uintptr_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccduLL;
+    x ^= x >> 33;
+    return static_cast<std::size_t>(x);
+}
+
+template <typename K, typename V>
+class FlatPtrMap {
+public:
+    struct Slot {
+        K key = nullptr;
+        V value{};
+    };
+
+    V* Find(std::type_identity_t<K> key) noexcept {
+        if (slots.empty() || key == nullptr) return nullptr;
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            auto& slot = slots[index];
+            if (slot.key == key) return &slot.value;
+            if (slot.key == nullptr) return nullptr;
+            index = (index + 1) & mask;
+        }
+    }
+
+    const V* Find(std::type_identity_t<K> key) const noexcept {
+        if (slots.empty() || key == nullptr) return nullptr;
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            const auto& slot = slots[index];
+            if (slot.key == key) return &slot.value;
+            if (slot.key == nullptr) return nullptr;
+            index = (index + 1) & mask;
+        }
+    }
+
+    V& EmplaceOrGet(std::type_identity_t<K> key, const V& initial) {
+        if ((count + 1) * 10 >= slots.size() * 7) Reserve(slots.empty() ? 64 : slots.size() * 2);
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            auto& slot = slots[index];
+            if (slot.key == key) return slot.value;
+            if (slot.key == nullptr) {
+                slot.key = key;
+                slot.value = initial;
+                ++count;
+                return slot.value;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    bool Erase(std::type_identity_t<K> key) noexcept {
+        if (slots.empty() || key == nullptr) return false;
+        const std::size_t mask = slots.size() - 1;
+        std::size_t index = Hash(key) & mask;
+        for (;;) {
+            if (slots[index].key == nullptr) return false;
+            if (slots[index].key == key) break;
+            index = (index + 1) & mask;
+        }
+        --count;
+        std::size_t hole = index;
+        for (;;) {
+            index = (index + 1) & mask;
+            const K nextKey = slots[index].key;
+            if (nextKey == nullptr) {
+                slots[hole] = Slot{};
+                return true;
+            }
+            const std::size_t ideal = Hash(nextKey) & mask;
+            if (((hole - ideal) & mask) < ((index - ideal) & mask)) {
+                slots[hole] = slots[index];
+                hole = index;
+            }
+        }
+    }
+
+    template <typename TFunc>
+    bool AnyOf(TFunc&& func) const {
+        for (const auto& slot : slots) {
+            if (slot.key != nullptr && func(slot.key, slot.value)) return true;
+        }
+        return false;
+    }
+
+private:
+    static std::size_t Hash(K key) noexcept {
+        return MixPtr(reinterpret_cast<std::uintptr_t>(key));
+    }
+
+    void Reserve(std::size_t capacity) {
+        std::vector<Slot> grown(capacity);
+        const std::size_t mask = capacity - 1;
+        for (const auto& slot : slots) {
+            if (slot.key == nullptr) continue;
+            std::size_t index = Hash(slot.key) & mask;
+            while (grown[index].key != nullptr) index = (index + 1) & mask;
+            grown[index] = slot;
+        }
+        slots = std::move(grown);
+    }
+
+    std::vector<Slot> slots;
+    std::size_t count = 0;
+};
+
+struct HandleEntry {
+    libusb_device_handle* handle = nullptr;
+    std::uint32_t claimed = 0;
+};
+
+struct TransferEntry {
+    std::int32_t isoCapacity = 0;
+    bool allocated = false;
+    libusb_transfer* host = nullptr;
+};
+
+template <typename T>
+bool SwapEraseValue(std::vector<T>& items, const std::type_identity_t<T>& value) {
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (items[i] == value) {
+            items[i] = std::move(items.back());
+            items.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename K, typename V>
+std::pair<K, V>* FindPair(std::vector<std::pair<K, V>>& items, const std::type_identity_t<K>& key) {
+    for (auto& item : items) {
+        if (item.first == key) return &item;
+    }
+    return nullptr;
+}
+
+template <typename K, typename V>
+const std::pair<K, V>* FindPair(const std::vector<std::pair<K, V>>& items, const std::type_identity_t<K>& key) {
+    for (const auto& item : items) {
+        if (item.first == key) return &item;
+    }
+    return nullptr;
+}
+
+HandleEntry* FindHandle(std::vector<HandleEntry>& handles, libusb_device_handle* handle) {
+    for (auto& entry : handles) {
+        if (entry.handle == handle) return &entry;
+    }
+    return nullptr;
+}
+
+const HandleEntry* FindHandle(const std::vector<HandleEntry>& handles, libusb_device_handle* handle) {
+    for (const auto& entry : handles) {
+        if (entry.handle == handle) return &entry;
+    }
+    return nullptr;
+}
+
 struct UsbdState {
     std::mutex mutex;
     libusb_context* context = nullptr;
     std::uint32_t initCount = 0;
-    std::unordered_map<libusb_device*, std::uint32_t> devices;
-    std::unordered_set<libusb_device**> lists;
-    std::unordered_set<libusb_device_handle*> handles;
-    std::unordered_map<libusb_device_handle*, std::uint32_t> claimed;
-    std::unordered_set<libusb_config_descriptor*> configs;
-    std::unordered_map<UsbdTransfer*, libusb_transfer*> inFlight;
-    std::unordered_map<const UsbdTransfer*, std::int32_t> isoCapacities;
+    std::vector<std::pair<libusb_device*, std::uint32_t>> devices;
+    std::vector<libusb_device**> lists;
+    std::vector<HandleEntry> handles;
+    std::vector<libusb_config_descriptor*> configs;
+    FlatPtrMap<const UsbdTransfer*, TransferEntry> transfers;
+    std::size_t inFlightCount = 0;
 };
 
 UsbdState& State() {
@@ -90,12 +253,13 @@ std::int32_t ToGuestError(int result) {
 }
 
 std::int32_t IsoCapacity(const UsbdState& state, const UsbdTransfer* transfer) {
-    const auto found = state.isoCapacities.find(transfer);
-    return found == state.isoCapacities.end() ? 0 : found->second;
+    const auto* found = state.transfers.Find(transfer);
+    return found != nullptr && found->allocated ? found->isoCapacity : 0;
 }
 
 bool IsKnownDevice(const UsbdState& state, libusb_device* device) {
-    return state.devices.contains(device) || std::any_of(state.handles.begin(), state.handles.end(), [device](libusb_device_handle* handle) { return libusb_get_device(handle) == device; });
+    return FindPair(state.devices, device) != nullptr ||
+           std::any_of(state.handles.begin(), state.handles.end(), [device](const HandleEntry& entry) { return libusb_get_device(entry.handle) == device; });
 }
 
 libusb_device* KnownDevice(void* device, const char* function) {
@@ -108,7 +272,8 @@ libusb_device* KnownDevice(void* device, const char* function) {
 
 void RequireAllocatedTransfer(const UsbdState& state, const UsbdTransfer* transfer, const char* function) {
     if (transfer == nullptr) throw std::runtime_error(std::string(function) + ": null transfer");
-    if (!state.isoCapacities.contains(transfer)) throw std::runtime_error(UnallocatedTransfer(function));
+    const auto* found = state.transfers.Find(transfer);
+    if (found == nullptr || !found->allocated) throw std::runtime_error(UnallocatedTransfer(function));
 }
 
 void RequireAllocatedTransfer(const UsbdTransfer* transfer, const char* function) {
@@ -121,18 +286,29 @@ libusb_device_handle* KnownHandle(void* deviceHandle, const char* function) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
     auto* host = static_cast<libusb_device_handle*>(deviceHandle);
-    if (!state.handles.contains(host)) throw std::runtime_error(UnopenedHandle(function));
+    if (FindHandle(state.handles, host) == nullptr) throw std::runtime_error(UnopenedHandle(function));
     return host;
 }
 
 void AddDeviceReference(UsbdState& state, libusb_device* device) {
-    ++state.devices[device];
+    if (auto* entry = FindPair(state.devices, device)) {
+        ++entry->second;
+    } else {
+        state.devices.emplace_back(device, 1u);
+    }
 }
 
 void DropDeviceReference(UsbdState& state, libusb_device* device) {
-    const auto found = state.devices.find(device);
-    if (found == state.devices.end()) throw std::runtime_error(AbsentDevice("sceUsbdUnrefDevice"));
-    if (--found->second == 0) state.devices.erase(found);
+    for (std::size_t i = 0; i < state.devices.size(); ++i) {
+        if (state.devices[i].first == device) {
+            if (--state.devices[i].second == 0) {
+                state.devices[i] = std::move(state.devices.back());
+                state.devices.pop_back();
+            }
+            return;
+        }
+    }
+    throw std::runtime_error(AbsentDevice("sceUsbdUnrefDevice"));
 }
 
 struct UsbdEvents {
@@ -256,7 +432,11 @@ void LIBUSB_CALL CompleteTransfer(libusb_transfer* host) {
     {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        state.inFlight.erase(guest);
+        if (auto* entry = state.transfers.Find(guest); entry != nullptr && entry->host != nullptr) {
+            entry->host = nullptr;
+            --state.inFlightCount;
+            if (!entry->allocated) state.transfers.Erase(guest);
+        }
     }
     libusb_free_transfer(host);
     Events().completions.fetch_add(1);
@@ -348,9 +528,8 @@ void APS5_VABI sceUsbdExit() {
     auto& state = State();
     std::lock_guard lock(state.mutex);
     if (state.initCount == 0 || --state.initCount != 0) return;
-    if (!state.inFlight.empty()) throw std::runtime_error(std::string(__func__) + ": transfers are still in flight");
-    for (auto* handle : state.handles) libusb_close(handle);
-    state.claimed.clear();
+    if (state.inFlightCount != 0) throw std::runtime_error(std::string(__func__) + ": transfers are still in flight");
+    for (const auto& entry : state.handles) libusb_close(entry.handle);
     for (auto* config : state.configs) libusb_free_config_descriptor(config);
     for (auto* list : state.lists) libusb_free_device_list(list, 0);
     for (const auto& [device, references] : state.devices) {
@@ -383,7 +562,7 @@ std::int64_t APS5_VABI sceUsbdGetDeviceList(void*** list) {
         return SCE_USBD_ERROR_INVALID_ARG;
     }
     for (ssize_t index = 0; index < count; ++index) AddDeviceReference(state, devices[index]);
-    state.lists.insert(devices);
+    state.lists.push_back(devices);
     return count;
 }
 
@@ -392,7 +571,7 @@ void APS5_VABI sceUsbdFreeDeviceList(void** list, std::int32_t unrefDevices) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
     auto* devices = reinterpret_cast<libusb_device**>(list);
-    if (state.lists.erase(devices) == 0) throw std::runtime_error(std::string(__func__) + ": list was not returned by sceUsbdGetDeviceList");
+    if (!SwapEraseValue(state.lists, devices)) throw std::runtime_error(std::string(__func__) + ": list was not returned by sceUsbdGetDeviceList");
     if (unrefDevices != 0) {
         for (auto** device = devices; *device != nullptr; ++device) DropDeviceReference(state, *device);
     }
@@ -422,7 +601,9 @@ UsbdTransfer* APS5_VABI sceUsbdAllocTransfer(std::int32_t isoPackets) {
     transfer->numIsoPackets = isoPackets;
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    state.isoCapacities[transfer] = isoPackets;
+    auto& entry = state.transfers.EmplaceOrGet(transfer, TransferEntry{});
+    entry.isoCapacity = isoPackets;
+    entry.allocated = true;
     return transfer;
 }
 
@@ -431,8 +612,10 @@ void APS5_VABI sceUsbdFreeTransfer(UsbdTransfer* transfer) {
     {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        if (state.inFlight.contains(transfer)) throw std::runtime_error(std::string(__func__) + ": transfer is still in flight");
-        state.isoCapacities.erase(transfer);
+        if (const auto* entry = state.transfers.Find(transfer); entry != nullptr && entry->host != nullptr) {
+            throw std::runtime_error(std::string(__func__) + ": transfer is still in flight");
+        }
+        state.transfers.Erase(transfer);
     }
     std::free(transfer);
 }
@@ -561,9 +744,9 @@ std::int32_t APS5_VABI sceUsbdCancelTransfer(UsbdTransfer* transfer) {
     if (transfer == nullptr) throw std::runtime_error(std::string(__func__) + ": null transfer");
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    const auto found = state.inFlight.find(transfer);
-    if (found == state.inFlight.end()) return SCE_USBD_ERROR_NOT_FOUND;
-    return ToGuestError(libusb_cancel_transfer(found->second));
+    const auto* found = state.transfers.Find(transfer);
+    if (found == nullptr || found->host == nullptr) return SCE_USBD_ERROR_NOT_FOUND;
+    return ToGuestError(libusb_cancel_transfer(found->host));
 }
 
 std::int32_t APS5_VABI sceUsbdEventHandlingOk() {
@@ -575,7 +758,7 @@ void APS5_VABI sceUsbdFreeConfigDescriptor(void* config) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
     auto* host = static_cast<libusb_config_descriptor*>(config);
-    if (state.configs.erase(host) == 0) throw std::runtime_error(std::string(__func__) + ": descriptor was not returned by this library");
+    if (!SwapEraseValue(state.configs, host)) throw std::runtime_error(std::string(__func__) + ": descriptor was not returned by this library");
     libusb_free_config_descriptor(host);
 }
 
@@ -600,7 +783,7 @@ std::int32_t APS5_VABI sceUsbdClaimInterface(void* deviceHandle, std::int32_t in
     if (result == 0) {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        state.claimed[handle] |= 1u << interfaceNumber;
+        if (auto* entry = FindHandle(state.handles, handle)) entry->claimed |= 1u << interfaceNumber;
     }
     return ToGuestError(result);
 }
@@ -610,8 +793,16 @@ void APS5_VABI sceUsbdClose(void* deviceHandle) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
     auto* host = static_cast<libusb_device_handle*>(deviceHandle);
-    if (state.handles.erase(host) == 0) throw std::runtime_error(UnopenedHandle(__func__));
-    state.claimed.erase(host);
+    bool removed = false;
+    for (std::size_t i = 0; i < state.handles.size(); ++i) {
+        if (state.handles[i].handle == host) {
+            state.handles[i] = state.handles.back();
+            state.handles.pop_back();
+            removed = true;
+            break;
+        }
+    }
+    if (!removed) throw std::runtime_error(UnopenedHandle(__func__));
     libusb_close(host);
 }
 
@@ -641,7 +832,7 @@ std::int32_t APS5_VABI sceUsbdGetActiveConfigDescriptor(void* device, void** con
         libusb_free_config_descriptor(host);
         return SCE_USBD_ERROR_INVALID_ARG;
     }
-    state.configs.insert(host);
+    state.configs.push_back(host);
     return 0;
 }
 
@@ -664,7 +855,7 @@ std::int32_t APS5_VABI sceUsbdGetConfigDescriptor(void* device, std::uint8_t con
         libusb_free_config_descriptor(host);
         return SCE_USBD_ERROR_INVALID_ARG;
     }
-    state.configs.insert(host);
+    state.configs.push_back(host);
     return 0;
 }
 
@@ -714,7 +905,7 @@ std::int32_t APS5_VABI sceUsbdOpen(void* device, void** deviceHandle) {
         libusb_close(host);
         return SCE_USBD_ERROR_INVALID_ARG;
     }
-    state.handles.insert(host);
+    state.handles.push_back(HandleEntry{host, 0});
     return 0;
 }
 
@@ -735,7 +926,7 @@ std::int32_t APS5_VABI sceUsbdReleaseInterface(void* deviceHandle, std::int32_t 
     if (result == 0) {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        state.claimed[handle] &= ~(1u << interfaceNumber);
+        if (auto* entry = FindHandle(state.handles, handle)) entry->claimed &= ~(1u << interfaceNumber);
     }
     return ToGuestError(result);
 }
@@ -793,16 +984,23 @@ std::int32_t APS5_VABI sceUsbdSubmitTransfer(UsbdTransfer* transfer) {
     for (std::size_t packet = 0; packet < packets.size(); ++packet) host->iso_packet_desc[packet].length = packets[packet].length;
     {
         std::lock_guard lock(state.mutex);
-        if (!state.inFlight.emplace(transfer, host).second) {
+        auto& entry = state.transfers.EmplaceOrGet(transfer, TransferEntry{});
+        if (entry.host != nullptr) {
             libusb_free_transfer(host);
             return ToGuestError(LIBUSB_ERROR_BUSY);
         }
+        entry.host = host;
+        ++state.inFlightCount;
     }
     const int result = libusb_submit_transfer(host);
     if (result != 0) {
         {
             std::lock_guard lock(state.mutex);
-            state.inFlight.erase(transfer);
+            if (auto* entry = state.transfers.Find(transfer); entry != nullptr && entry->host == host) {
+                entry->host = nullptr;
+                --state.inFlightCount;
+                if (!entry->allocated) state.transfers.Erase(transfer);
+            }
         }
         libusb_free_transfer(host);
     }
@@ -849,7 +1047,7 @@ std::int32_t APS5_VABI sceUsbdGetConfigDescriptorByValue(void* device, std::uint
         libusb_free_config_descriptor(host);
         return SCE_USBD_ERROR_INVALID_ARG;
     }
-    state.configs.insert(host);
+    state.configs.push_back(host);
     return 0;
 }
 
@@ -975,7 +1173,7 @@ void* APS5_VABI sceUsbdOpenDeviceWithVidPid(std::uint16_t vendorId, std::uint16_
         }
     }
     libusb_free_device_list(devices, 1);
-    if (handle != nullptr) state.handles.insert(handle);
+    if (handle != nullptr) state.handles.push_back(HandleEntry{handle, 0});
     return handle;
 }
 
@@ -986,10 +1184,13 @@ std::int32_t APS5_VABI sceUsbdSetInterfaceAltSetting(void* deviceHandle, int int
     {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        const auto claimed = state.claimed.find(handle);
-        if (claimed == state.claimed.end() || (claimed->second & (1u << interfaceNumber)) == 0) return ToGuestError(LIBUSB_ERROR_NOT_FOUND);
-        for (const auto& [guest, host] : state.inFlight) {
-            if (host->dev_handle == handle) throw std::runtime_error(std::string(__func__) + ": the device has transfers in flight, which FreeBSD libusb cancels first");
+        const auto* entry = FindHandle(state.handles, handle);
+        if (entry == nullptr || (entry->claimed & (1u << interfaceNumber)) == 0) return ToGuestError(LIBUSB_ERROR_NOT_FOUND);
+        if (state.inFlightCount != 0 &&
+            state.transfers.AnyOf([handle](const UsbdTransfer*, const TransferEntry& transfer) {
+                return transfer.host != nullptr && transfer.host->dev_handle == handle;
+            })) {
+            throw std::runtime_error(std::string(__func__) + ": the device has transfers in flight, which FreeBSD libusb cancels first");
         }
     }
     return libusb_set_interface_alt_setting(handle, interfaceNumber, static_cast<std::uint8_t>(alternateSetting)) == 0 ? 0 : SCE_USBD_ERROR_OTHER;

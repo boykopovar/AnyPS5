@@ -645,6 +645,55 @@ bool CachePressure(Context context, Hooks& native) {
     return true;
 }
 
+void HeldSlabRanges(const Context& context) {
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.extent = {Side, Side, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    const auto create = context.Function<PFN_vkCreateImage>("vkCreateImage");
+    const auto destroy = context.Function<PFN_vkDestroyImage>("vkDestroyImage");
+    std::array<VkImage, 3> images{};
+    for (auto& image : images) Check(create(context.device, &info, nullptr, &image), "vkCreateImage held slab range");
+    const auto pool = GetBufferPool(context);
+    const auto submit = [&](Recorder& recorder) {
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(recorder.Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        recorder.Submit();
+    };
+    bool slab = false;
+    {
+        Recorder recorder(context);
+        recorder.Activate();
+        auto first = AllocateImageMemory(context, images[0], info, "held slab range", true, false);
+        slab = first.Slab();
+        if (slab) {
+            submit(recorder);
+            first.Reset();
+            Require(pool->QuarantinedImageRanges() == 1, "image memory: a slab range released while a batch was in flight was not held");
+            recorder.Sync();
+            auto second = AllocateImageMemory(context, images[1], info, "held slab range", true, false);
+            Require(pool->QuarantinedImageRanges() == 1, "image memory: a held slab range was released before the batch open at its release completed");
+            submit(recorder);
+            recorder.Sync();
+            auto third = AllocateImageMemory(context, images[2], info, "held slab range", true, false);
+            Require(pool->QuarantinedImageRanges() == 0, "image memory: a held slab range was not released once the batches open at its release completed");
+            second.Reset();
+            third.Reset();
+            Require(pool->QuarantinedImageRanges() == 2, "image memory: slab ranges released after the last completed batch were not held");
+        }
+    }
+    if (slab) Require(pool->QuarantinedImageRanges() == 0, "image memory: recorder teardown did not release the held slab ranges");
+    for (const auto image : images) destroy(context.device, image, nullptr);
+    if (slab) std::puts("image memory: slab ranges released while a batch was in flight were held until the batches open at their release completed");
+}
+
 struct TeardownFailure {};
 
 int RunImages(std::optional<Hooks>& lifetime, bool sharing, bool lifetimesOnly, bool teardownFailure, bool dedicatedImages, bool dedicatedPressure, bool& covered) {
@@ -658,6 +707,7 @@ int RunImages(std::optional<Hooks>& lifetime, bool sharing, bool lifetimesOnly, 
     context.detiler = &detiler;
     native.PreferDedicated(dedicatedImages);
     covered = SampledImages(context, detiler, native, sharing);
+    if (sharing) HeldSlabRanges(context);
     if (!lifetimesOnly) covered = StorageImages(context, detiler, native, sharing) && covered;
     native.PreferDedicated(dedicatedPressure);
     if (sharing) covered = CachePressure(context, native) && covered;

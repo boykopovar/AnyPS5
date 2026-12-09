@@ -163,8 +163,10 @@ int APS5_VABI sceAjmDecWVorbisCreateSetupPacket(WVorbisSetupPacketParameter* par
     constexpr int InvalidParameter = static_cast<int>(0x8A6E0001u);
     constexpr int InvalidSize = static_cast<int>(0x8A6E0002u);
     if (parameter == nullptr) return InvalidParameter;
-    if (parameter->size != sizeof(WVorbisSetupPacketParameter)) return InvalidSize;
-    if (parameter->channels < 0 || parameter->input == nullptr || parameter->output == nullptr) return InvalidParameter;
+    WVorbisSetupPacketParameter p{};
+    if (!GuestCopyIn_nid_no_patch(&p, parameter, sizeof(p))) return InvalidParameter;
+    if (p.size != sizeof(WVorbisSetupPacketParameter)) return InvalidSize;
+    if (p.channels < 0 || p.input == nullptr || p.output == nullptr) return InvalidParameter;
     NotImplemented_nid_no_patch(__func__);
 }
 

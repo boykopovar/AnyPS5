@@ -261,7 +261,7 @@ int APS5_VABI CMAC_Final_nid_postfix(LibreSslCmac* context, unsigned char* outpu
     const auto blockSize = context->cipherContext.cipher->blockSize;
     const std::size_t reported = static_cast<std::size_t>(blockSize);
     if (!GuestCopyOut_nid_no_patch(length, &reported, sizeof(reported)))
-        throw std::invalid_argument("CMAC_Final: unreadable output length");
+        throw std::invalid_argument("CMAC_Final: unwritable output length");
     if (output == nullptr) return 1;
     const bool full = context->lastLength == blockSize;
     if (!full) {

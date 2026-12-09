@@ -258,7 +258,7 @@ def _hardlinks_unavailable(error):
         getattr(errno, name, None)
         for name in ("EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK")
     } - {None}
-    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5)
+    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5, 50)
 
 
 @contextmanager

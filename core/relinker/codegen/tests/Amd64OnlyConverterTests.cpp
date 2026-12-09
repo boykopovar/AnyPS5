@@ -825,6 +825,27 @@ void converterClzero() {
     require(failureOffset([&] { (void)converter->Convert(segmentRelative, {segmentHeader(text.size())}); }, "FS-relative CLZERO was accepted") == 0x20A, "CLZERO operand failure does not carry the file offset");
 }
 
+void rosettaHostFeatureReporting() {
+    using Codegen::Amd64OnlyLowering;
+    const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto features = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta, true);
+    const Bytes cpuid{0x0F, 0xA2};
+    require(!rosetta->Match(cpuid.data(), cpuid.size()).has_value(), "CPUID was converted without --rosetta-report-host-features");
+    const auto match = features->Match(cpuid.data(), cpuid.size());
+    require(match.has_value() && match->Lowering == Amd64OnlyLowering::Trampoline, "CPUID was not moved to a feature-reporting stub");
+    const auto& body = match->StubBody;
+    const auto has = [&](const Bytes& bytes) { return std::search(body.begin(), body.end(), bytes.begin(), bytes.end()) != body.end(); };
+    require(has(Bytes{0x0F, 0xA2}), "the CPUID stub does not run CPUID");
+    require(has(Bytes{0x81, 0xC9, 0x00, 0x10, 0x40, 0x7C}), "the CPUID stub does not set the leaf 1 features");
+    require(has(Bytes{0x81, 0xCB, 0x28, 0x01, 0x00, 0x00}), "the CPUID stub does not set the leaf 7 features");
+    require(has(Bytes{0x83, 0xC9, 0x20}), "the CPUID stub does not set LZCNT");
+    require(has(Bytes{0x9C}) && has(Bytes{0x9D}), "the CPUID stub does not preserve the flags");
+    const Bytes rex{0x48, 0x0F, 0xA2};
+    require(features->Match(rex.data(), rex.size()).has_value(), "a REX-prefixed CPUID was not converted");
+    const Bytes segment{0x65, 0x0F, 0xA2};
+    require(!features->Match(segment.data(), segment.size()).has_value(), "a segment-prefixed CPUID was converted");
+}
+
 void rosettaSubstitutions() {
     using Codegen::Amd64OnlyLowering;
     const auto intel = Codegen::MakeAmd64OnlyInstructionMatcher();
@@ -3169,6 +3190,7 @@ int main() {
         converterInPlaceFollower();
         converterClzero();
         rosettaSubstitutions();
+        rosettaHostFeatureReporting();
         xsaveoptExecution();
         converterRosetta();
         cacheFlushSubstitutions();

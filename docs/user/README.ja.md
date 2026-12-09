@@ -8,8 +8,6 @@ relinker のみのビルドは、Apple シリコンを含む macOS で動作し�
 
 [**Web コンバーター**](https://boykopovar.github.io/AnyPS5/) - ファイルはお使いのデバイスの中にとどまります。
 
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
-
 実行ファイルを対象システムのネイティブな形式に変換する [relinker](../../core/relinker) と、動的リンクに適した[システムの prx ライブラリ](../../core/libs/prx)の実装が含まれています。エミュレーションや、別の runtime のプロセスはありません。
 
 [**Discord**](https://discord.gg/x9naWVzC6A)、[使い方](USAGE.md)、[ビルド手順](../dev/BUILD.md)、[アーキテクチャ](../dev/ARCHITECTURE.md)、[プロジェクトの技術的負債](../dev/TechnicalDebt.md)、[コードスタイルの規約](../dev/CONVENTIONS.md)、[コントリビュートの方法](../../CONTRIBUTING.md)

@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBKERNEL_TIME_INCLUDE_TIMEDWAIT_HPP
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -22,6 +23,7 @@ void BindThreadWaitState(std::atomic<int>* state);
 std::uint64_t NowNanos();
 std::uint64_t DeadlineNanos(std::uint64_t microseconds);
 std::uint64_t RemainingMicros(std::uint64_t deadlineNanos);
+std::uint64_t WaitMicros(std::uint64_t deadlineNanos);
 void SleepNanos(std::uint64_t nanos);
 void SleepUntil(std::uint64_t deadlineNanos);
 bool SleepNanosUnlessChanged(std::uint64_t nanos, const std::atomic<std::uint64_t>& counter, std::uint64_t observed);
@@ -78,7 +80,7 @@ bool AcquireUntil(const void* key, std::uint64_t deadlineNanos, TTryLock tryLock
 #endif
     static_cast<void>(key);
     static_cast<void>(tryLock);
-    return tryLockFor(RemainingMicros(deadlineNanos));
+    return tryLockFor(WaitMicros(deadlineNanos));
 }
 
 class Condition {
@@ -103,7 +105,9 @@ public:
         }
 #endif
         CoarseWaiter registered{coarseWaiters};
+        const int savedErrno = errno;
         coarse.wait(lock);
+        errno = savedErrno;
     }
 
     template <class TLock>
@@ -118,7 +122,10 @@ public:
         }
 #endif
         CoarseWaiter registered{coarseWaiters};
-        return coarse.wait_for(lock, std::chrono::microseconds(RemainingMicros(deadlineNanos))) == std::cv_status::no_timeout;
+        const int savedErrno = errno;
+        const bool signaled = coarse.wait_for(lock, std::chrono::microseconds(WaitMicros(deadlineNanos))) == std::cv_status::no_timeout;
+        errno = savedErrno;
+        return signaled;
     }
 
     template <class TLock, class TPredicate>

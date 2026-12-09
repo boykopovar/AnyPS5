@@ -1,0 +1,9 @@
+# libfontconfig
+
+## change [Faulting arguments]
+
+- [Faulting arguments](../../../core/libs/prx/libfontconfig/Objects.cpp) - a null pattern or object name in `FcPatternAdd*`, a null object name or, on a match, a null output in the typed `FcPatternGet*` calls, a null pattern in `FcDefaultSubstitute` and a null format in `FcPatternFormat` call `GuestFault_nid_no_patch`, because Fontconfig 2.15.0 dereferences them (`strlen` in `FcObjectFromName` and `FcFormatContextInit`, `p->ref` when adding, the store through the output). `FcPatternGet`, `FcPatternDel`, `FcPatternRemove` and other unsupported null arguments still throw through `NotImplemented_nid_no_patch`. `FcPatternReference(nullptr)` throws and `FcPatternDestroy(nullptr)` does nothing as host-safety choices; the firmware 13.42 disassembly in the review above dereferences both at `0x9f0` and `0x7e0`. Inaccessible non-null pointers and stale handles are not validated.
+
+## change [FcFontList, FcFontSetMatch, FcFontMatch, FcFontSort and FcConfigSubstitute]
+
+- [FcFontList, FcFontSetMatch, FcFontMatch, FcFontSort and FcConfigSubstitute](../../../core/libs/prx/libfontconfig/Export.cpp) (libfontconfig) - not measured or disassembled on a console. They follow the public prototypes and Fontconfig 2.15.0's entry sequence run against this module's `FcInitBringUptoDate` and `FcConfigReference`: null font list, `FcResultNoMatch` with a null match or sort (the coverage output untouched), false substitution. Whether the console's copies call the same `FcConfigReference` is unverified. A non-null reference throws. A null result calls `GuestFault_nid_no_patch`, because 2.15.0 stores `FcResultNoMatch` through it after asserting against it; a null set array or pattern throws, because 2.15.0 only asserts against them and whether the console module keeps its assertions is unknown

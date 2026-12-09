@@ -202,7 +202,7 @@ char* APS5_VABI initstate_nid_postfix(std::uint64_t seed, char* state, std::int6
     std::lock_guard lock(g_randomLock);
     SaveTypeWordLocked();
     if (size < MinimumStateBytes[0]) return nullptr;
-    if (state == nullptr) throw std::invalid_argument("initstate: null state");
+    if (state == nullptr) GuestFault_nid_no_patch(__func__);
     char* previous = g_random.table;
     int type = MaxTypes - 1;
     while (size < MinimumStateBytes[static_cast<std::size_t>(type)]) --type;
@@ -213,7 +213,7 @@ char* APS5_VABI initstate_nid_postfix(std::uint64_t seed, char* state, std::int6
 }
 
 char* APS5_VABI setstate_nid_postfix(char* state) {
-    if (state == nullptr) throw std::invalid_argument("setstate: null state");
+    if (state == nullptr) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(g_randomLock);
     const std::uint32_t word = LoadWord(state, 0);
     const int type = static_cast<int>(word % MaxTypes);

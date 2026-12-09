@@ -259,6 +259,19 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
             self.assertEqual(case["state"], "unknown")
             self.assertTrue(case["reason"])
 
+    def test_ctest_process_errors_are_recognized(self):
+        process_errors = ("Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
+                          "Subprocess aborted", "BAD_COMMAND")
+        cases = [failure(message, message=message) for message in process_errors]
+        mixed = failure("mixed", message="SEGFAULT")
+        mixed["details"].append({"kind": "failure", "message": "Failed"})
+        cases.extend((failure("ordinary"), mixed,
+                      failure("unrecognized", message="Exit code 0xc0000374")))
+        parsed = subject.parse_bundle_junit(junit(cases))
+        self.assertEqual({name: case["state"] for name, case in parsed["cases"].items()},
+                         {**dict.fromkeys(process_errors, "error"),
+                          "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown"})
+
     def test_duplicate_and_missing_case_names_are_invalid(self):
         for raw in (junit([{"name": "same"}, {"name": "same"}]),
                     b'<testsuite><testcase status="run"/></testsuite>',
@@ -286,6 +299,41 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
         report = self.compare(*self.paired_bundles(raw=raw))
         self.assertFalse(report["summary"]["paired_observations_complete"])
         self.assertFalse(report["summary"]["execution_coverage_complete"])
+
+    def test_cases_nested_in_metadata_remain_unknown_observations(self):
+        case = b'<testcase name="embedded"><system-out>retained output</system-out></testcase>'
+        for wrapped in (
+            b'<properties><property name="example">' + case + b'</property></properties>',
+            b'<system-out>' + case + b'</system-out>',
+            b'<system-err>' + case + b'</system-err>',
+            b'<properties><testsuite>' + case + b'</testsuite></properties>',
+            b'<testsuites><testsuite>' + case + b'</testsuite></testsuites>',
+        ):
+            raw = b'<testsuite tests="1">' + wrapped + b'</testsuite>'
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertTrue(parsed["counts_consistent"])
+                self.assertEqual(parsed["cases"]["embedded"]["state"], "unknown")
+                self.assertEqual(parsed["cases"]["embedded"]["system_out"], ["retained output"])
+                self.assertTrue(any(gap["code"] == "unknown_case_state" and gap["test"] == "embedded"
+                                    for gap in parsed["gaps"]))
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertFalse(report["summary"]["paired_observations_complete"])
+                self.assertFalse(report["summary"]["observed_execution_complete"])
+
+    def test_supported_nested_suites_keep_complete_observations(self):
+        case = b'<testcase name="observed" status="run"/>'
+        for raw in (
+            b'<testsuite><testsuite>' + case + b'</testsuite></testsuite>',
+            b'<testsuites><testsuites><testsuite>' + case + b'</testsuite></testsuites></testsuites>',
+        ):
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertEqual(parsed["cases"]["observed"]["state"], "passed")
+                self.assertEqual(parsed["gaps"], [])
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertTrue(report["summary"]["paired_observations_complete"])
+                self.assertTrue(report["summary"]["observed_execution_complete"])
 
     def test_empty_valid_suite_is_a_coverage_gap(self):
         parsed = subject.parse_bundle_junit(b'<testsuite tests="20"/>')

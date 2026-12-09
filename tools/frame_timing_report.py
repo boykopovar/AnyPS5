@@ -68,6 +68,10 @@ def main(argv=None):
     parser.add_argument('--match', default=None, help='keep stages whose name contains this text')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
+    if args.top < 0:
+        parser.error("--top must be non-negative")
+    if args.end is not None and args.end < args.start:
+        parser.error("--to must be greater than or equal to --from")
     try:
         with open(args.log, encoding='utf-8', errors='replace') as handle:
             frames, rows = summarize(handle, args.start, args.end)
