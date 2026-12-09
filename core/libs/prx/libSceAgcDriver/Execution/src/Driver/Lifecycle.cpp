@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestArenaDriverMemory.hpp"
@@ -170,6 +171,7 @@ Driver::~Driver() {
 
 void Driver::Shutdown() {
     stop();
+    raiseIndirectFault();
     std::lock_guard lock(mutex);
     rethrowFailure();
 }
@@ -234,6 +236,7 @@ void Driver::stop() {
     require(!onWorkerThread(), "worker cannot stop itself");
     std::lock_guard shutdownLock(shutdownMutex);
     if (stopped) return;
+    stopQueueCensus();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     if (!GuestMemory::StopHostWrites(1000)) std::fprintf(stderr, "[driver] a host write was still inside the driver's hook 1 s into the shutdown; stopping without waiting for it\n");
     LibcRequestShutdown_nid_postfix();
@@ -350,6 +353,9 @@ void Driver::WaitIdle() {
         ReportFailure(waitFailure);
         std::rethrow_exception(waitFailure);
     }
+    raiseIndirectFault();
+    std::lock_guard lock(mutex);
+    rethrowFailure();
 }
 
 void Driver::WaitDeviceIdle() {
@@ -489,9 +495,23 @@ void Driver::WaitForPipelineJournal() {
     localDevice->WaitForPipelineJournalReplay();
 }
 
+void Driver::ResetReplayQueueState() {
+    std::lock_guard lock(mutex);
+    require(completed == accepted, "cannot reset replay queue state with submissions in flight");
+    queues.clear();
+    resetGraphics = false;
+}
+
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     std::lock_guard lock(mutex);
     return {accepted, completed};
+}
+
+void Driver::raiseIndirectFault() {
+    const auto fault = Graphics::Recorder::IndirectFault();
+    if (fault.empty()) return;
+    ReportFailure(std::make_exception_ptr(std::runtime_error(fault)));
+    static_cast<void>(Graphics::Recorder::TakeIndirectFault());
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
@@ -500,6 +520,7 @@ std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
 }
 
 void Driver::CheckFailure() {
+    raiseIndirectFault();
     if (failed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
         rethrowFailure();

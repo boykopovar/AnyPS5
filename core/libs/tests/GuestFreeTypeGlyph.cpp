@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +19,16 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -689,7 +701,153 @@ static void GlyphBoxes() {
     std::printf("FreeType glyph control boxes: %d native comparisons, %d LP64 expectations, bitmap/outline lifetime and rounding\n", NativeBoxComparisons, WideBoxExpectations);
 }
 
+static void GuardedGuestPointers() {
+    struct GuardedPages {
+        unsigned char* base = nullptr;
+        std::size_t pageSize = 4096;
+
+        GuardedPages() {
+#ifdef _WIN32
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+            base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            Require(base != nullptr);
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
+            Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+            const long size = sysconf(_SC_PAGESIZE);
+            pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+            void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            Require(mapped != MAP_FAILED);
+            base = static_cast<unsigned char*>(mapped);
+            Require(mprotect(base, pageSize, PROT_READ) == 0);
+            Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+        }
+
+        ~GuardedPages() {
+            if (!base) return;
+#ifdef _WIN32
+            VirtualFree(base, 0, MEM_RELEASE);
+#else
+            munmap(base, pageSize * 3);
+#endif
+        }
+
+        unsigned char* ReadOnly() const { return base; }
+        unsigned char* Guard() const { return base + pageSize * 2; }
+    };
+
+    GuardedPages pages;
+    Fixture fixture;
+    fixture.Load(1, FT_LOAD_NO_BITMAP);
+
+    GuestGlyphRec* validGlyph = nullptr;
+    Require(FT_Get_Glyph_nid_postfix(fixture.face->glyph, &validGlyph) == 0);
+    Require(validGlyph != nullptr);
+
+    auto* guardSlot = reinterpret_cast<GuestGlyphSlotRec*>(pages.Guard());
+    auto* guardTarget = reinterpret_cast<GuestGlyphRec**>(pages.Guard());
+    auto* readOnlyTarget = reinterpret_cast<GuestGlyphRec**>(pages.ReadOnly());
+    auto* guardGlyph = reinterpret_cast<GuestGlyphRec*>(pages.Guard());
+    auto* guardBox = reinterpret_cast<GuestBBox*>(pages.Guard());
+    auto* readOnlyBox = reinterpret_cast<GuestBBox*>(pages.ReadOnly());
+
+    errno = 59;
+    GuestGlyphRec* outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(guardSlot, &outGlyph) == FT_Err_Invalid_Slot_Handle && outGlyph == validGlyph);
+    Require(FT_Get_Glyph_nid_postfix(fixture.face->glyph, guardTarget) == FT_Err_Invalid_Argument);
+    Require(FT_Get_Glyph_nid_postfix(fixture.face->glyph, readOnlyTarget) == FT_Err_Invalid_Argument);
+
+    GuestGlyphSlotRec badLibSlot = *fixture.face->glyph;
+    badLibSlot.library = pages.Guard();
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&badLibSlot, &outGlyph) == FT_Err_Invalid_Library_Handle && outGlyph == validGlyph);
+
+    GuestGlyphSlotRec badOutlineSlot = *fixture.face->glyph;
+    badOutlineSlot.outline.points = reinterpret_cast<GuestVector*>(pages.Guard());
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&badOutlineSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
+    GuestGlyphSlotRec nullTagsSlot = *fixture.face->glyph;
+    nullTagsSlot.outline.tags = nullptr;
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&nullTagsSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
+    GuestGlyphSlotRec nullContoursSlot = *fixture.face->glyph;
+    nullContoursSlot.outline.contours = nullptr;
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&nullContoursSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
+    GuestGlyphSlotRec invertedCountsSlot = *fixture.face->glyph;
+    invertedCountsSlot.outline.n_contours = static_cast<std::uint16_t>(invertedCountsSlot.outline.n_points + 1);
+    invertedCountsSlot.outline.tags = pages.Guard();
+    invertedCountsSlot.outline.contours = reinterpret_cast<std::uint16_t*>(pages.Guard());
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&invertedCountsSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
+    GuestGlyphSlotRec invertedValidPointersSlot = *fixture.face->glyph;
+    Require(invertedValidPointersSlot.outline.n_points > 0);
+    invertedValidPointersSlot.outline.n_contours = static_cast<std::uint16_t>(invertedValidPointersSlot.outline.n_points + 1);
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&invertedValidPointersSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
+    auto& validOutline = reinterpret_cast<GuestOutlineGlyphRec*>(validGlyph)->outline;
+    const auto savedValidContours = validOutline.n_contours;
+    validOutline.n_contours = static_cast<std::uint16_t>(validOutline.n_points + 1);
+    outGlyph = validGlyph;
+    Require(FT_Glyph_Copy_nid_postfix(validGlyph, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+    validOutline.n_contours = savedValidContours;
+
+    Fixture bitmapFixture;
+    bitmapFixture.Load(1, FT_LOAD_RENDER);
+    GuestGlyphSlotRec badInternalBitmapSlot = *bitmapFixture.face->glyph;
+    badInternalBitmapSlot.internal = pages.Guard();
+    Require(Throws([&] { FT_Get_Glyph_nid_postfix(&badInternalBitmapSlot, &outGlyph); }, "FT_Get_Glyph"));
+
+    const auto slotOffset = static_cast<std::size_t>(
+        reinterpret_cast<const unsigned char*>(bitmapFixture.face->glyph) -
+        static_cast<const unsigned char*>(bitmapFixture.face->glyph->internal));
+    Require(slotOffset + sizeof(GuestGlyphSlotRec) <= pages.pageSize);
+    auto* straddlingBitmapSlot = reinterpret_cast<GuestGlyphSlotRec*>(pages.Guard() - sizeof(GuestGlyphSlotRec));
+    *straddlingBitmapSlot = *bitmapFixture.face->glyph;
+    straddlingBitmapSlot->internal = reinterpret_cast<unsigned char*>(straddlingBitmapSlot) - slotOffset;
+    Require(Throws([&] { FT_Get_Glyph_nid_postfix(straddlingBitmapSlot, &outGlyph); }, "FT_Get_Glyph"));
+
+    alignas(16) std::array<unsigned char, 64> forgedLibraryBytes{};
+    forgedLibraryBytes.fill(0x5A);
+    GuestGlyphSlotRec forgedLibBitmapSlot = *bitmapFixture.face->glyph;
+    forgedLibBitmapSlot.library = forgedLibraryBytes.data();
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&forgedLibBitmapSlot, &outGlyph) == FT_Err_Invalid_Library_Handle && outGlyph == validGlyph);
+
+    Require(FT_Glyph_Copy_nid_postfix(guardGlyph, &outGlyph) == FT_Err_Invalid_Argument);
+    Require(FT_Glyph_Copy_nid_postfix(validGlyph, guardTarget) == FT_Err_Invalid_Argument);
+    Require(FT_Glyph_Copy_nid_postfix(validGlyph, readOnlyTarget) == FT_Err_Invalid_Argument);
+
+    alignas(GuestGlyphRec*) unsigned char unalignedSlot[2 * sizeof(GuestGlyphRec*)]{};
+    std::memcpy(unalignedSlot + 1, &validGlyph, sizeof(validGlyph));
+    auto* const unalignedTarget = reinterpret_cast<GuestGlyphRec**>(unalignedSlot + 1);
+    Require(FreeType::FreeTypeGlyphMutationToBitmapHost_nid_no_patch(unalignedTarget, 0, nullptr, 1, "FT_Glyph_To_Bitmap") ==
+            FT_Err_Invalid_Argument);
+    GuestGlyphRec* unalignedRoot = nullptr;
+    std::memcpy(&unalignedRoot, unalignedSlot + 1, sizeof(unalignedRoot));
+    Require(unalignedRoot == validGlyph);
+
+    GuestBBox box{11, 22, 33, 44};
+    FT_Glyph_Get_CBox_nid_postfix(guardGlyph, 0, &box);
+    Require(EqualBox(box, {}));
+    FT_Glyph_Get_CBox_nid_postfix(validGlyph, 0, guardBox);
+    FT_Glyph_Get_CBox_nid_postfix(validGlyph, 0, readOnlyBox);
+
+    Require(errno == 59);
+    FT_Done_Glyph_nid_postfix(validGlyph);
+}
+
 int main() {
+    GuardedGuestPointers();
     GlyphBoxes();
     OutlineOwnership();
     BitmapOwnership();

@@ -11,8 +11,11 @@ let settings = [];
 let controllerRemaps = [];
 const configurationText = () => serialize(entries, settings, controllerRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
+const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
 const mappingSnapshot = () => JSON.stringify([
-    entries, settingDefinitions.map(({name}) => settingValue(name)), controllerRemaps
+    entries,
+    settingDefinitions.map(({name}) => settingValue(name)),
+    sdlControllerButtons.map(controllerRemapValue)
 ]);
 const snapshot = () => ({
     mapping: mappingSnapshot(),
@@ -251,7 +254,11 @@ function renderBindingValue(entry, label) {
 function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
-    const type = selectControl(t('typeLabel', {binding: label}), typesForAction(entry.action), entry.type);
+    const types = typesForAction(entry.action);
+    const typeChoices = entry.mode === 'TURBO'
+        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
+        : types;
+    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
@@ -295,7 +302,7 @@ function renderControllerRemaps() {
             option.value = destination;
             select.append(option);
         }
-        select.value = controllerRemaps.find(remap => remap.button === button)?.destination || '';
+        select.value = controllerRemapValue(button);
         select.addEventListener('change', () => {
             const destination = select.value;
             const remap = controllerRemaps.find(item => item.button === button);
@@ -310,6 +317,7 @@ function renderControllerRemaps() {
 }
 
 function renderInputSettings() {
+    const decimalSeparator = new Intl.NumberFormat(locale).formatToParts(1.5).find(part => part.type === 'decimal').value;
     settingControls.clear();
     byId('input-setting-values').replaceChildren(...settingDefinitions.map(({name, kind, minimum, minimumExclusive, maximum, builtin}) => {
         const choices = kind === 'stickTarget' ? mouseStickTargets : undefined;
@@ -343,7 +351,8 @@ function renderInputSettings() {
             control.value = value;
         }
         control.addEventListener(choices ? 'change' : 'input', () => {
-            const next = asciiTrim(control.value);
+            const text = asciiTrim(control.value);
+            const next = kind === undefined ? text.replaceAll(decimalSeparator, '.') : text;
             const current = settings.findIndex(setting => setting.name === name);
             if (current === -1) {
                 if (next) settings.push({name, value: next});
@@ -557,6 +566,8 @@ byId('file').addEventListener('change', async event => {
         setStatus('imported', {name: file.name});
     } catch (error) {
         if (request !== replacementRequest) return;
+        importReport = undefined;
+        byId('import-report').hidden = true;
         saveRequest++;
         setStatus('importFailed', {message: error instanceof TypeError ? t('invalidUtf8') : diagnostic(locale, error.message)});
     }
@@ -607,6 +618,7 @@ byId('focus-search').addEventListener('click', () => {
 });
 for (const link of document.querySelectorAll('[data-view]')) {
     link.addEventListener('click', event => {
+        if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         showView(link.dataset.view);
     });
