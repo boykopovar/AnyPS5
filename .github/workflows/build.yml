@@ -44,7 +44,7 @@ env:
 jobs:
   eligibility:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
-    runs-on: ${{ fromJSON(github.event.repository.fork && '["ubuntu-latest"]' || '["self-hosted", "linux", "x64", "anyps5"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
