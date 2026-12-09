@@ -240,7 +240,7 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
     def test_recognized_states_keep_skips_and_nonexecution_distinct(self):
         cases = [{"name": "passed"}, failure(),
                  {"name": "error", "status": "error", "details": [{"kind": "error", "text": "fixture error"}]},
-                 {"name": "skip", "status": "notrun", "details": [{"kind": "skipped", "message": "fixture skip"}]},
+                 {"name": "skip", "status": "notrun", "details": [{"kind": "skipped", "message": "SKIP_RETURN_CODE=77"}]},
                  {"name": "disabled", "status": "disabled", "details": [{"kind": "skipped"}]},
                  {"name": "notrun", "status": "notrun"}, failure("timeout", message="Timeout")]
         parsed = subject.parse_bundle_junit(junit(cases))
@@ -387,13 +387,19 @@ class ObservationTests(BundleFixture, unittest.TestCase):
                 self.assertFalse(report["summary"]["paired_observations_complete"])
                 self.assertFalse(report["summary"]["execution_coverage_complete"])
 
-    def test_failed_to_passed_and_failed_to_skip_remain_distinct(self):
-        baseline = self.bundle([failure("improved"), failure("not_executed")])
-        candidate = self.bundle([{"name": "improved"}, {"name": "not_executed", "status": "notrun",
-                                                       "details": [{"kind": "skipped"}]}])
+    def test_transitions_distinguish_passes_skips_and_tests_that_never_started(self):
+        baseline = self.bundle([failure("improved"), failure("skipped"), failure("not_executed")])
+        candidate = self.bundle([
+            {"name": "improved"},
+            {"name": "skipped", "status": "notrun",
+             "details": [{"kind": "skipped", "message": "SKIP_RETURN_CODE=77"}]},
+            {"name": "not_executed", "status": "notrun",
+             "details": [{"kind": "skipped", "message": "Fixture dependency failed"}]},
+        ])
         report = self.compare(baseline, candidate)
         self.assertEqual(report["cases"]["improved"]["transition"], "failed -> passed")
-        self.assertEqual(report["cases"]["not_executed"]["transition"], "failed -> skipped")
+        self.assertEqual(report["cases"]["skipped"]["transition"], "failed -> skipped")
+        self.assertEqual(report["cases"]["not_executed"]["transition"], "failed -> notrun")
         self.assertFalse(report["summary"]["execution_coverage_complete"])
 
     def test_context_changes_and_nulls_are_reported(self):
@@ -577,7 +583,8 @@ class CliTests(BundleFixture, unittest.TestCase):
             value["ci"] = {key: None for key in value["ci"]}
             value["runner"] = {key: None for key in value["runner"]}
             value["test"].update(selection=None, repeat=None, step_outcome="success")
-        case = {"name": "not_executed", "status": "notrun", "details": [{"kind": "skipped"}]}
+        case = {"name": "not_executed", "status": "notrun",
+                "details": [{"kind": "skipped", "message": "SKIP_REGULAR_EXPRESSION_MATCHED"}]}
         baseline, candidate = self.paired_bundles([case], changes=local)
         code, out, err = self.cli(baseline, candidate, "--json")
         self.assertEqual(code, 0, err)
@@ -655,8 +662,8 @@ class CTestIntegrationTests(BundleFixture, unittest.TestCase):
         self.assertEqual(report["cases"]["failed"]["baseline"]["state"], "failed")
         self.assertEqual(report["cases"]["skip"]["baseline"]["state"], "skipped")
         self.assertEqual(report["cases"]["disabled"]["baseline"]["state"], "disabled")
-        self.assertNotEqual(report["cases"]["consumer"]["baseline"]["state"], "passed")
-        self.assertNotEqual(report["cases"]["missing"]["baseline"]["state"], "passed")
+        self.assertEqual(report["cases"]["consumer"]["baseline"]["state"], "notrun")
+        self.assertEqual(report["cases"]["missing"]["baseline"]["state"], "notrun")
         self.assertFalse(report["summary"]["execution_coverage_complete"])
         self.assertEqual((baseline.read_bytes(), candidate.read_bytes()), original)
 

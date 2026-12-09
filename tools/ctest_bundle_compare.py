@@ -19,6 +19,7 @@ MAX_XML_DEPTH = 64
 MAX_XML_NODES = 200000
 MAX_CASES = 50000
 STATES = ("passed", "failed", "error", "skipped", "disabled", "notrun", "unknown")
+CTEST_RUNTIME_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 NOTES = [
     "These are recorded observations; matching names, states or diagnostics do not establish test equivalence or causality.",
     "The bundle format records checkout provenance and configured settings, not a per-test command/environment inventory or proof of the executed binaries or hardware.",
@@ -239,6 +240,9 @@ def _case_state(status, details):
                       "skipped": (None, "run", "skipped", "notrun")}
         if status not in compatible[kind]:
             return "unknown", "JUnit status contradicts outcome element"
+        if kind == "skipped" and status == "notrun":
+            skipped = all(CTEST_RUNTIME_SKIP.fullmatch((detail["message"] or "").strip()) for detail in details)
+            return ("skipped" if skipped else "notrun"), None
         if kind == "failure" and status == "fail":
             messages = {detail["message"] for detail in details}
             if len(messages) == 1 and messages.issubset({
