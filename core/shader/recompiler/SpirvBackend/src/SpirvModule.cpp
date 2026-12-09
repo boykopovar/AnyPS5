@@ -278,14 +278,36 @@ void SpirvModule::indexAnnotations() const {
     if (resultIndex.annotationsScanned > annotations.size()) {
         resultIndex.annotationsScanned = 0;
         resultIndex.decorations.clear();
+        resultIndex.decorationWords.clear();
     }
     while (resultIndex.annotationsScanned < annotations.size()) {
         const auto offset = resultIndex.annotationsScanned;
         const auto count = annotations[offset] >> spv::WordCountShift;
         if (count == 0u || count > annotations.size() - offset) throw std::runtime_error("SpirvModule malformed annotation");
-        if ((annotations[offset] & spv::OpCodeMask) == spv::OpDecorate && count >= 3u && !droppedTargets.contains(annotations[offset + 1u])) resultIndex.decorations[annotations[offset + 1u]].push_back(annotations[offset + 2u]);
+        const auto opcode = annotations[offset] & spv::OpCodeMask;
+        if (opcode == spv::OpDecorate && count >= 3u && !droppedTargets.contains(annotations[offset + 1u])) resultIndex.decorations[annotations[offset + 1u]].push_back(annotations[offset + 2u]);
+        if ((opcode == spv::OpDecorate || opcode == spv::OpDecorateId || opcode == spv::OpDecorateString) && count >= 3u && !droppedTargets.contains(annotations[offset + 1u])) {
+            std::vector<std::uint32_t> words{opcode};
+            words.insert(words.end(), annotations.begin() + static_cast<std::ptrdiff_t>(offset + 2u), annotations.begin() + static_cast<std::ptrdiff_t>(offset + count));
+            resultIndex.decorationWords[annotations[offset + 1u]].push_back(std::move(words));
+        }
         resultIndex.annotationsScanned += count;
     }
+}
+
+std::vector<std::uint32_t> SpirvModule::DecorationKey(std::uint32_t target) const {
+    indexAnnotations();
+    const auto found = resultIndex.decorationWords.find(target);
+    if (found == resultIndex.decorationWords.end()) return {};
+    auto sorted = found->second;
+    std::ranges::sort(sorted);
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    std::vector<std::uint32_t> key;
+    for (const auto& words : sorted) {
+        key.push_back(static_cast<std::uint32_t>(words.size()));
+        key.insert(key.end(), words.begin(), words.end());
+    }
+    return key;
 }
 
 bool SpirvModule::Decorated(std::uint32_t target, std::uint32_t decoration) const {
@@ -299,6 +321,7 @@ void SpirvModule::RemoveDecorationsAndNames(const std::unordered_set<std::uint32
     for (const auto target : targets) {
         droppedTargets.insert(target);
         resultIndex.decorations.erase(target);
+        resultIndex.decorationWords.erase(target);
     }
 }
 
@@ -327,20 +350,18 @@ void SpirvModule::ApplyFunctionReplacements() {
     }
     std::vector<bool> kept(functionReplacements.size(), true);
     const auto imports = SpirvInstructions::ExtInstImportsOf(extInstImports);
-    const auto scan = [&](const std::vector<std::uint32_t>& stream, bool entry) {
-        std::size_t next = 0;
+    bool changed = false;
+    const auto scanRange = [&](std::span<const std::uint32_t> stream, std::optional<std::size_t> self) {
         for (std::size_t offset = 0; offset < stream.size();) {
-            if (entry && next < functionReplacements.size() && offset == functionReplacements[next].offset) {
-                offset += functionReplacements[next].words;
-                ++next;
-                continue;
-            }
             const auto count = stream[offset] >> spv::WordCountShift;
             if (count == 0u || count > stream.size() - offset) throw std::runtime_error("SpirvModule malformed instruction while checking replacements");
-            const std::span<const std::uint32_t> instruction(stream.data() + offset, count);
+            const auto instruction = stream.subspan(offset, count);
             const auto use = [&](std::size_t operand) {
                 if (operand >= instruction.size()) return;
-                if (const auto found = owners.find(instruction[operand]); found != owners.end()) kept[found->second] = false;
+                const auto found = owners.find(instruction[operand]);
+                if (found == owners.end() || found->second == self || !kept[found->second]) return;
+                kept[found->second] = false;
+                changed = true;
             };
             if (!SpirvInstructions::VisitIdOperands(instruction, 1u, imports, use)) {
                 for (std::size_t operand = 1u; operand < instruction.size(); ++operand) use(operand);
@@ -348,8 +369,20 @@ void SpirvModule::ApplyFunctionReplacements() {
             offset += count;
         }
     };
-    scan(functionInstructions, true);
-    scan(helperFunctionInstructions, false);
+    const std::span<const std::uint32_t> entryStream(functionInstructions);
+    do {
+        changed = false;
+        std::size_t copied = 0;
+        for (std::size_t index = 0; index < functionReplacements.size(); ++index) {
+            const auto& replacement = functionReplacements[index];
+            scanRange(entryStream.subspan(copied, replacement.offset - copied), std::nullopt);
+            if (kept[index]) scanRange(replacement.replacement, index);
+            else scanRange(entryStream.subspan(replacement.offset, replacement.words), std::nullopt);
+            copied = replacement.offset + replacement.words;
+        }
+        scanRange(entryStream.subspan(copied), std::nullopt);
+        scanRange(helperFunctionInstructions, std::nullopt);
+    } while (changed);
     std::vector<std::uint32_t> rebuilt;
     rebuilt.reserve(functionInstructions.size());
     std::size_t copied = 0;

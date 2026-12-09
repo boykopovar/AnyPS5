@@ -13849,6 +13849,11 @@ void verifyOutlinedRegions() {
         std::vector<std::uint32_t> parameters;
         std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> calls;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> stores;
+        std::vector<std::uint32_t> storeBlocks;
+        std::vector<std::uint32_t> callResults;
+        std::vector<std::uint32_t> returns;
+        std::map<std::uint32_t, std::vector<std::uint32_t>> phis;
+        std::map<std::uint32_t, std::uint32_t> caseLabels;
     };
     struct Layout {
         std::map<std::uint32_t, Function> functions;
@@ -13859,6 +13864,7 @@ void verifyOutlinedRegions() {
     const auto layout = [](std::span<const std::uint32_t> words) {
         Layout result;
         Function* function = nullptr;
+        std::uint32_t block = 0;
         for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
             const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
             const auto count = words[cursor] >> 16u;
@@ -13872,8 +13878,23 @@ void verifyOutlinedRegions() {
             }
             if (function == nullptr) continue;
             if (op == spv::OpFunctionParameter && count >= 3u) function->parameters.push_back(operands[1]);
-            if (op == spv::OpFunctionCall && count >= 4u) function->calls.emplace_back(operands[2], std::vector<std::uint32_t>(operands.begin() + 3, operands.end()));
-            if (op == spv::OpStore && count >= 3u) function->stores.emplace_back(operands[0], operands[1]);
+            if (op == spv::OpLabel && count >= 2u) block = operands[0];
+            if (op == spv::OpFunctionCall && count >= 4u) {
+                function->calls.emplace_back(operands[2], std::vector<std::uint32_t>(operands.begin() + 3, operands.end()));
+                function->callResults.push_back(operands[1]);
+            }
+            if (op == spv::OpStore && count >= 3u) {
+                function->stores.emplace_back(operands[0], operands[1]);
+                function->storeBlocks.push_back(block);
+            }
+            if (op == spv::OpReturnValue && count >= 2u) function->returns.push_back(operands[0]);
+            if (op == spv::OpPhi && count >= 5u) {
+                auto& incoming = function->phis[operands[1]];
+                for (std::size_t operand = 2u; operand + 1u < operands.size(); operand += 2u) incoming.push_back(operands[operand]);
+            }
+            if (op == spv::OpSwitch && count >= 3u) {
+                for (std::size_t operand = 2u; operand + 1u < operands.size(); operand += 2u) function->caseLabels[operands[operand]] = operands[operand + 1u];
+            }
             if (op == spv::OpFunctionEnd) function = nullptr;
         }
         return result;
@@ -13911,6 +13932,25 @@ void verifyOutlinedRegions() {
     const auto shared = build({{}, {}}, true);
     const auto sharedCensus = census(shared.words);
     require(shared.outlined == std::vector<bool>{false, true} && sharedCensus.functions == 2u && sharedCensus.calls == 2u && sharedCensus.dontInline == 1u, "outlined regions: two identical regions are not one DontInline function called twice");
+    const auto sharedLayout = layout(shared.words);
+    const auto sharedArm = [&](std::uint32_t value, spv::Op op, std::uint32_t operand) {
+        const auto found = sharedLayout.definitions.find(value);
+        return found != sharedLayout.definitions.end() && found->second[0] == static_cast<std::uint32_t>(op) && sharedLayout.constants.contains(found->second[2]) && sharedLayout.constants.at(found->second[2]) == operand;
+    };
+    const auto returning = std::ranges::find_if(sharedLayout.functions, [](const auto& entry) { return entry.second.dontInline; });
+    require(returning != sharedLayout.functions.end() && returning->second.returns.size() == 1u, "outlined regions: the shared function of two identical regions does not return one value");
+    const auto returnedPhi = returning->second.phis.find(returning->second.returns.front());
+    require(returnedPhi != returning->second.phis.end() && returnedPhi->second.size() == 2u && ((sharedArm(returnedPhi->second[0], spv::OpIAdd, 1u) && sharedArm(returnedPhi->second[1], spv::OpIMul, 3u)) || (sharedArm(returnedPhi->second[0], spv::OpIMul, 3u) && sharedArm(returnedPhi->second[1], spv::OpIAdd, 1u))), "outlined regions: the shared function does not return the phi of its two arms");
+    std::size_t storedCalls = 0;
+    for (const auto& [id, function] : sharedLayout.functions) {
+        if (id == returning->first) continue;
+        for (std::size_t index = 0; index < function.calls.size(); ++index) {
+            if (function.calls[index].first != returning->first) continue;
+            const auto called = function.callResults[index];
+            storedCalls += std::ranges::any_of(function.stores, [&](const auto& store) { return store.second == called; }) ? 1u : 0u;
+        }
+    }
+    require(storedCalls == 2u, "outlined regions: a site does not store the result of its own call to the shared function");
     validate("two identical regions", shared.words);
     const auto three = build({{}, {}, {}}, true);
     require(three.outlined == std::vector<bool>{false, true, true} && census(three.words).functions == 2u && census(three.words).calls == 3u, "outlined regions: three identical regions are not one function called three times");
@@ -13924,6 +13964,9 @@ void verifyOutlinedRegions() {
     const auto namedCensus = census(named.words);
     require(named.outlined == std::vector<bool>{false, true} && namedCensus.functions == 2u && namedCensus.evenNames == 1u && namedCensus.nonUniformDecorations == 1u, "outlined regions: the replaced first site kept a name or decoration on an id it no longer defines");
     validate("a replaced first site with names and decorations", named.words);
+    const auto decorated = build({{}, {.named = true}}, true);
+    require(decorated.outlined == std::vector<bool>{false, false} && decorated.words == build({{}, {.named = true}}, false).words, "outlined regions: two regions that differ only in a decoration on an internal result are not each emitted inline, word for word");
+    validate("regions that differ in an internal decoration", decorated.words);
     const auto fenced = build({{.barrier = true}}, true);
     const auto inlineFenced = build({{.barrier = true}}, false);
     require(fenced.outlined == std::vector<bool>{false} && fenced.words == inlineFenced.words, "outlined regions: a region the outliner refuses is not word-identical to the region emitted without it");
@@ -13951,7 +13994,17 @@ void verifyOutlinedRegions() {
         tailStores += function.stores.size();
     }
     const auto& armStores = storing->second.stores;
-    const bool bothArms = armStores.size() == 2u && armStores[0].first == armStores[1].first && ((arm(armStores[0].second, spv::OpIAdd, 1u) && arm(armStores[1].second, spv::OpIMul, 3u)) || (arm(armStores[0].second, spv::OpIMul, 3u) && arm(armStores[1].second, spv::OpIAdd, 1u)));
+    const auto& armBlocks = storing->second.storeBlocks;
+    const auto& cases = storing->second.caseLabels;
+    const auto storedIn = [&](std::uint32_t literal, spv::Op op, std::uint32_t operand) {
+        const auto label = cases.find(literal);
+        if (label == cases.end()) return false;
+        for (std::size_t index = 0; index < armStores.size(); ++index) {
+            if (armBlocks[index] == label->second && arm(armStores[index].second, op, operand)) return true;
+        }
+        return false;
+    };
+    const bool bothArms = armStores.size() == 2u && armStores[0].first == armStores[1].first && storedIn(0u, spv::OpIAdd, 1u) && storedIn(1u, spv::OpIMul, 3u);
     require(sharedCalls == 2u && tailStores == 2u && bothArms, "outlined regions: the shared write function is not called by both sites, or does not store each arm's own value");
     validate("write regions", stores.words);
     const auto helpers = build({{.helper = true}, {.helper = true}}, true);
@@ -13959,6 +14012,39 @@ void verifyOutlinedRegions() {
     validate("regions that create and call a helper function", helpers.words);
     const auto inlineHelpers = build({{.helper = true}, {.helper = true}}, false);
     validate("the same regions emitted inline", inlineHelpers.words);
+    {
+        IrProgram program;
+        program.Resources().stage = IrShaderStage::Compute;
+        SpirvEmitterState state(program, {});
+        EmitBaseHeader(state.module, program);
+        state.module.RequireVersion(0x00010500u);
+        const auto u32 = TypeU32(state);
+        const auto output = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, u32), spv::StorageClassPrivate);
+        const auto one = ConstantU32(state, 1u);
+        const auto main = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFunction, TypeVoid(state), main, spv::FunctionControlMaskNone, TypeFunction(state));
+        EmitLabel(state, state.module.AllocateId());
+        const auto first = state.module.FunctionSize();
+        const auto defined = Binary(state, spv::OpIAdd, u32, one, one);
+        const auto second = state.module.FunctionSize();
+        const auto used = Binary(state, spv::OpIAdd, u32, defined, one);
+        const auto third = state.module.FunctionSize();
+        state.module.AddFunction(spv::OpStore, output, used);
+        state.module.AddFunction(spv::OpReturn);
+        state.module.AddFunction(spv::OpFunctionEnd);
+        state.module.AddExecutionMode(main, spv::ExecutionModeLocalSize, 64u, 1u, 1u);
+        state.module.EmitEntryPoint(spv::ExecutionModelGLCompute, main, "main", {output});
+        state.module.ReplaceFunctionRange(first, second - first, {}, {defined});
+        state.module.ReplaceFunctionRange(second, third - second, {}, {used});
+        state.module.ApplyFunctionReplacements();
+        const auto words = state.module.Finalize();
+        bool definedKept = false;
+        for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+            if ((words[cursor] & 0xffffu) == spv::OpIAdd && (words[cursor] >> 16u) >= 5u && words[cursor + 2u] == defined) definedKept = true;
+        }
+        require(definedKept, "outlined regions: a replaced range removed a value that a range kept inline still uses");
+        validate("a kept range that uses a value of a replaced one", words);
+    }
 }
 
 void verifySpannedShuffleThroughMemory() {

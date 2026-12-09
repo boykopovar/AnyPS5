@@ -272,6 +272,14 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
             if (word != 0u && !global(word)) word = number(word);
         });
     }
+    for (const auto& instruction : instructions) {
+        const auto body = At(words, instruction);
+        const auto index = ResultIndex(body);
+        if (!index.has_value()) continue;
+        const auto decorations = state.module.DecorationKey(body[*index]);
+        key.push_back(static_cast<std::uint32_t>(decorations.size()));
+        key.insert(key.end(), decorations.begin(), decorations.end());
+    }
     key.push_back(result != 0u ? number(result) : 0u);
     auto& region = state.outlinedRegions.try_emplace(std::move(key)).first->second;
     if (region.function != 0u) {
