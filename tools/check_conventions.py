@@ -886,7 +886,11 @@ def heading_anchors(text):
         title = MARKDOWN_LINK.sub(r"\1", title).lower()
         base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
         count = seen.get(base, 0)
-        anchors.add(base if count == 0 else f"{base}-{count}")
+        anchor = f"{base}-{count}" if count else base
+        while anchor in anchors:
+            count += 1
+            anchor = f"{base}-{count}"
+        anchors.add(anchor)
         seen[base] = count + 1
 
     paragraph = []
