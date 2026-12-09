@@ -1,5 +1,6 @@
 #include "prx/libSceAudioIn/include/AudioIn.hpp"
 #include "SDL.h"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -16,6 +17,9 @@ const char* defaultName = "Headset microphone";
 std::string openedName;
 SDL_AudioDeviceID device = 0;
 bool unplugged = false;
+bool failNextOpen = false;
+bool haveSamples = false;
+int openAttempts = 0;
 int opened = 0;
 int closed = 0;
 
@@ -38,6 +42,11 @@ extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char** name, SDL_AudioSpec* spec,
 extern "C" void SDLCALL SDL_free(void* memory) { std::free(memory); }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
     Require(capture == 1 && name != nullptr && std::string_view(name) == defaultName, "the port was not opened on the default input by name");
+    ++openAttempts;
+    if (failNextOpen) {
+        failNextOpen = false;
+        return 0;
+    }
     openedName = name;
     ++opened;
     device = static_cast<SDL_AudioDeviceID>(20 + opened);
@@ -49,10 +58,16 @@ extern "C" void SDLCALL SDL_PauseAudioDevice(SDL_AudioDeviceID, int) {}
 extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
     Require(id == device, "the wrong input was closed");
     ++closed;
+    device = 0;
 }
 extern "C" SDL_AudioStatus SDLCALL SDL_GetAudioDeviceStatus(SDL_AudioDeviceID id) { return id == device && !unplugged ? SDL_AUDIO_PLAYING : SDL_AUDIO_STOPPED; }
-extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) { return 0; }
-extern "C" Uint32 SDLCALL SDL_DequeueAudio(SDL_AudioDeviceID, void*, Uint32) { return 0; }
+extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) { return haveSamples ? 1024 : 0; }
+extern "C" Uint32 SDLCALL SDL_DequeueAudio(SDL_AudioDeviceID id, void* dest, Uint32 length) {
+    Require(id == device && id != 0, "capture read from a closed device");
+    if (!haveSamples) return 0;
+    std::memset(dest, 0x35, length);
+    return length;
+}
 extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {}
 
 int main() {
@@ -69,7 +84,23 @@ int main() {
         unplugged = true;
         sceAudioInInput(port, block.data());
         Require(opened == 3 && closed == 2, "the port did not reopen a stopped input");
-        Require(sceAudioInClose(port) == 0 && closed == 3, "the input was not closed with its port");
+        unplugged = true;
+        failNextOpen = true;
+        block.fill(1);
+        Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 4 && closed == 3,
+            "the input did not poll the stopped device and return a full grain after the failed reopen");
+        Require(sceAudioInGetSilentState(port) == 1 && std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
+            "a failed reopen did not report silence");
+        Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 4,
+            "the port retried the failed reopen within a second");
+        defaultName = "Replacement microphone";
+        haveSamples = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 5 &&
+            openedName == "Replacement microphone" && sceAudioInGetSilentState(port) == 0 &&
+            std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the same port did not capture PCM after the default input recovered");
+        Require(sceAudioInClose(port) == 0 && closed == 4, "the recovered input was not closed with its port");
         std::puts("AudioIn default input tests passed");
         return 0;
     } catch (const std::exception& error) {

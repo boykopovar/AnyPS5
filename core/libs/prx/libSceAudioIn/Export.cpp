@@ -158,32 +158,33 @@ SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Fo
 }
 
 void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
-    if (port.device == 0 || port.defaultInput.empty()) return;
-    bool replace = SDL_GetAudioDeviceStatus(port.device) == SDL_AUDIO_STOPPED;
+    if (port.defaultInput.empty()) return;
     const auto now = Clock::now();
-    if (!replace && now >= port.nextDefaultInputCheck) {
+    if (port.device == 0) {
+        if (now < port.nextDefaultInputCheck) return;
+    } else if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED) {
+        if (now < port.nextDefaultInputCheck) return;
         port.nextDefaultInputCheck = now + DEFAULT_INPUT_CHECK;
         const auto name = defaultInputName();
-        replace = !name.empty() && name != port.defaultInput;
+        if (name.empty() || name == port.defaultInput) return;
     }
-    if (!replace) return;
     const SDL_AudioDeviceID oldDevice = port.device;
     const std::uint32_t freq = port.freq;
     const std::uint32_t samples = port.samples;
     const Format format = port.format;
     port.device = 0;
-    g_captureMuteGenerations.Forget(oldDevice);
+    if (oldDevice != 0) g_captureMuteGenerations.Forget(oldDevice);
     lock.unlock();
     std::string newDefaultInput;
     SDL_AudioDeviceID newDevice = 0;
     {
         std::lock_guard openLock(g_openMutex);
-        SDL_CloseAudioDevice(oldDevice);
+        if (oldDevice != 0) SDL_CloseAudioDevice(oldDevice);
         newDevice = openDevice(freq, samples, format, {}, newDefaultInput);
     }
     lock.lock();
     port.device = newDevice;
-    port.defaultInput = std::move(newDefaultInput);
+    if (newDevice != 0) port.defaultInput = std::move(newDefaultInput);
     port.nextDefaultInputCheck = Clock::now() + DEFAULT_INPUT_CHECK;
 }
 
