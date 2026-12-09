@@ -285,6 +285,8 @@ int main(int argc, char** argv) {
     const int tmpl = sceHttp2CreateTemplate(context, "agent", 3, 0);
     const int proxyTemplate = sceHttp2CreateTemplate(context, "agent", 3, 1);
     Require(proxyTemplate > 0 && sceHttp2DeleteTemplate(proxyTemplate) == 0);
+    const int nullAgentTemplate = sceHttp2CreateTemplate(context, nullptr, 3, 0);
+    Require(nullAgentTemplate > 0 && sceHttp2DeleteTemplate(nullAgentTemplate) == 0);
     Require(Throws([&] { sceHttp2CreateTemplate(context, "agent", 3, 2); }));
     Require(Throws([&] { sceHttp2CreateTemplate(context, "agent", 3, -1); }));
     const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", "https://localhost/", 0);
