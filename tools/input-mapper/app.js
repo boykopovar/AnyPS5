@@ -551,6 +551,8 @@ byId('file').addEventListener('change', async event => {
         if (result.errors.length) {
             importReport = result;
             saveRequest++;
+            currentStatus = undefined;
+            byId('status').textContent = '';
             renderImportReport();
             report.focus();
             return;
