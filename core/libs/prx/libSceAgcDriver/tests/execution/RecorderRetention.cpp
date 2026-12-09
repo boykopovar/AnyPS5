@@ -371,6 +371,7 @@ std::atomic<bool> missingWait{false};
 std::atomic<unsigned> failedWaits{0};
 std::atomic<unsigned> idleCalls{0};
 std::atomic<bool> idleProves{false};
+std::atomic<bool> idleSettled{false};
 std::atomic<unsigned> missingLookups{0};
 PFN_vkGetQueryPoolResults originalGetQueryPoolResults = nullptr;
 std::atomic<bool> failQueryResults{false};
@@ -415,7 +416,7 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice device, const VkSemaphore
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 waitAll, std::uint64_t timeout) {
-    if (failWaits.load()) {
+    if (failWaits.load() && !idleSettled.load()) {
         failedWaits.fetch_add(1);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
@@ -446,11 +447,16 @@ VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device) {
             return result;
         }
         if (script->proved) script->proved();
-        return script->lost ? VK_ERROR_DEVICE_LOST : result;
+        if (script->lost) return VK_ERROR_DEVICE_LOST;
+        idleSettled.store(true);
+        return result;
     }
     if (failWaits.load()) {
         idleCalls.fetch_add(1);
         if (!idleProves.load()) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        const auto result = originalDeviceWaitIdle(device);
+        if (result == VK_SUCCESS) idleSettled.store(true);
+        return result;
     }
     return originalDeviceWaitIdle(device);
 }
@@ -797,6 +803,7 @@ void FailedWait(const Graphics::Context& context, const Graphics::Context& probe
         failedWaits = 0;
         idleCalls = 0;
         missingLookups = 0;
+        idleSettled.store(false);
         (missing ? missingWait : failWaits).store(true);
         bool threw = false;
         try {
@@ -849,6 +856,7 @@ void IdleProvedWait(const Graphics::Context& probed) {
         failedWaits = 0;
         idleCalls = 0;
         idleProves.store(true);
+        idleSettled.store(false);
         failWaits.store(true);
         try {
             recorder.Sync();
@@ -1186,6 +1194,7 @@ Teardown HeldTeardown(const Graphics::Context& context, const Graphics::Context&
         }
         if (outcome.segmented) Graphics::RecorderTestAccess::SetSampleCounter(recorder, PoisonedSampleCount);
         failingThread.store(std::this_thread::get_id());
+        idleSettled.store(false);
         failWaits.store(true);
         idleScript.store(&script);
         failedQueryResults = 0;
@@ -1254,6 +1263,7 @@ void TeardownSubmittingDuringDrain(const Graphics::Context& context, const Graph
         recorder.HoldNextSubmit(hold.semaphore, 1);
         recorder.Submit();
         failingThread.store(std::this_thread::get_id());
+        idleSettled.store(false);
         failWaits.store(true);
         idleScript.store(&script);
     }
@@ -1275,6 +1285,7 @@ void TeardownWithoutIdle(const Graphics::Context& probed) {
         KeepSentinel(recorder);
         recorder.Submit();
         failingThread.store(std::this_thread::get_id());
+        idleSettled.store(false);
         failWaits.store(true);
         idleScript.store(&script);
     }

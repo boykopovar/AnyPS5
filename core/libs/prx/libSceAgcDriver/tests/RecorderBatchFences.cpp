@@ -84,6 +84,7 @@ struct MockDevice {
     VkResult submitResult = VK_SUCCESS;
     VkResult createSemaphoreResult = VK_SUCCESS;
     VkResult waitResult = VK_SUCCESS;
+    std::uint64_t waitFailures = std::numeric_limits<std::uint64_t>::max();
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
     VkResult queryResult = VK_SUCCESS;
@@ -109,6 +110,12 @@ std::mutex mockLock;
 
 bool Owner() {
     return std::this_thread::get_id() == mock.owner;
+}
+
+bool WaitFails() {
+    if (mock.waitResult == VK_SUCCESS || mock.waitFailures == 0) return false;
+    --mock.waitFailures;
+    return true;
 }
 
 void RunHandlers(Entry& entry) {
@@ -185,7 +192,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetFenceStatus(VkDevice, VkFence fence) {
 VKAPI_ATTR VkResult VKAPI_CALL mockWaitForFences(VkDevice, std::uint32_t, const VkFence* fences, VkBool32, std::uint64_t) {
     std::lock_guard lock(mockLock);
     ++mock.fenceWaits;
-    if (mock.waitResult != VK_SUCCESS) return mock.waitResult;
+    if (WaitFails()) return mock.waitResult;
     const auto fence = fences[0];
     if (!mock.signaled.at(fence)) CompleteUntil([&](const Entry& entry) { return entry.fence == fence; });
     for (auto& entry : mock.queue) {
@@ -244,7 +251,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWai
     }
     std::lock_guard lock(mockLock);
     ++mock.semaphoreWaits;
-    if (mock.waitResult != VK_SUCCESS) return mock.waitResult;
+    if (WaitFails()) return mock.waitResult;
     const auto target = info->pValues[0];
     if (mock.timelineValue < target) CompleteUntil([&](const Entry& entry) { return entry.signal >= target; });
     return mock.timelineValue >= target ? VK_SUCCESS : VK_TIMEOUT;
@@ -700,6 +707,7 @@ void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
             Batch(*recorder, index);
         }
         mock.waitResult = result;
+        mock.waitFailures = 1;
         mock.idleResult = idle;
         const bool lost = result == VK_ERROR_DEVICE_LOST;
         const bool proved = !lost && idle == VK_SUCCESS;
@@ -1265,6 +1273,82 @@ void FailedFenceWaitAfterTimeline() {
     ExpectNoLeaks(mode);
 }
 
+void ExpectQueryBatchKept(Mode mode, const std::string& what) {
+    Expect(mode, mock.signaled.size() == 1, what + ": " + Count(mock.signaled.size()) + " fences outlived the recorder, not the one of the batch whose fence wait failed");
+    Expect(mode, mock.allocatedCommands == mock.freedCommands + 1, what + ": " + Count(mock.allocatedCommands - mock.freedCommands) + " command buffers outlived the recorder, not the one of the batch whose fence wait failed");
+    Expect(mode, mock.poolsDestroyed < mock.poolsCreated, what + ": the timestamp pool of the batch whose fence wait failed was destroyed");
+    Expect(mode, mock.semaphoresCreated == mock.semaphoresDestroyed, what + ": the timeline outlived the recorder");
+}
+
+void TimestampPoolsOutliveTeardownAfterFailedSync(bool fenceFails) {
+    const auto mode = Mode::Fenceless;
+    const std::string what = fenceFails ? "a teardown after a failed sync whose fence wait after the device idle failed" : "a teardown after a failed sync, with the timeline past a batch whose completion handlers had not run";
+    Begin(mode);
+    mock.lateHandlers = true;
+    Recorder::RequestBatchStamps();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->OpenBatch();
+        recorder->DeferDispatchBarrier(1, {}, {});
+        recorder->AfterRun([](Recorder&) { throw std::runtime_error("injected failure after a dispatch run"); });
+        if (fenceFails) mock.waitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        mock.fenceWaits = 0;
+        mock.idleWaits = 0;
+    }
+    Expect(mode, mock.submitsWithFence == 1, what + ": the batch with timestamps was not submitted with a fence");
+    Expect(mode, mock.idleWaits == 1, what + " settled the device " + Count(mock.idleWaits) + " times");
+    Expect(mode, mock.fenceWaits == 1, what + " waited " + Count(mock.fenceWaits) + " times on the batch's fence after the device idle, not once");
+    Expect(mode, mock.poolsFreedEarly == 0, what + ": " + Count(mock.poolsFreedEarly) + " timestamp pools were reset or destroyed before the completion handlers of the batch that wrote them ran");
+    if (fenceFails) {
+        ExpectQueryBatchKept(mode, what);
+        return;
+    }
+    Expect(mode, mock.poolsDestroyed == mock.poolsCreated, what + ": a timestamp pool outlived the recorder");
+    ExpectNoLeaks(mode);
+}
+
+void TimestampPoolsOutliveIdleAfterFailedWait(bool fenceFails) {
+    const auto mode = Mode::Fenceless;
+    const std::string what = fenceFails ? "a sync whose fence wait failed and whose fence wait after the device idle failed too" : "a sync whose fence wait failed, with the timeline past a batch whose completion handlers had not run";
+    Begin(mode);
+    mock.lateHandlers = true;
+    Recorder::RequestBatchStamps();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        CompleteAll();
+        mock.waitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        mock.waitFailures = fenceFails ? 2 : 1;
+        mock.fenceWaits = 0;
+        bool threw = false;
+        bool named = false;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            threw = true;
+            named = std::string_view(error.what()).find("vkWaitForFences recorder after vkDeviceWaitIdle") != std::string_view::npos;
+        }
+        Expect(mode, mock.idleWaits == 1, what + " settled the device " + Count(mock.idleWaits) + " times");
+        Expect(mode, mock.fenceWaits == 2, what + " waited " + Count(mock.fenceWaits) + " times on the batch's fence, not once before the device idle and once after it");
+        if (fenceFails) Expect(mode, threw && named, what + " did not report the failed fence wait after the device idle");
+        else Expect(mode, !threw && Settled(*recorder, 0), what + " did not retire the batch once its fence signaled");
+        Expect(mode, recorder->Idle(), what + " left the batch in flight");
+        mock.waitResult = VK_SUCCESS;
+    }
+    Expect(mode, mock.submitsWithFence == 1, what + ": the batch with timestamps was not submitted with a fence");
+    Expect(mode, mock.poolsFreedEarly == 0, what + ": " + Count(mock.poolsFreedEarly) + " timestamp pools were reset or destroyed before the completion handlers of the batch that wrote them ran");
+    if (fenceFails) {
+        ExpectQueryBatchKept(mode, what);
+        return;
+    }
+    Expect(mode, mock.poolsDestroyed == mock.poolsCreated, what + ": a timestamp pool outlived the recorder");
+    ExpectNoLeaks(mode);
+}
+
 void QueryBatchesNeedNoFenceOffMoltenVk() {
     const auto mode = Mode::Fenceless;
     Begin(mode);
@@ -1323,6 +1407,10 @@ int main() {
         SampleQueryBatchesNeedNoFenceOffMoltenVk();
         TimestampPoolsOutliveLateHandlers();
         FailedFenceWaitAfterTimeline();
+        TimestampPoolsOutliveTeardownAfterFailedSync(false);
+        TimestampPoolsOutliveTeardownAfterFailedSync(true);
+        TimestampPoolsOutliveIdleAfterFailedWait(false);
+        TimestampPoolsOutliveIdleAfterFailedWait(true);
         QueryBatchesNeedNoFenceOffMoltenVk();
         ThreadExitWhileArmed();
         Recorder::RequestBatchStamps();
