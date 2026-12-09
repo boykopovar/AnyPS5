@@ -90,6 +90,7 @@ public:
     std::size_t Outstanding() const { return outstanding.load(std::memory_order_acquire); }
     bool Overlaps(std::uint64_t address, std::size_t bytes);
     bool OverlapsAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    bool OverlapsExcept(CommitKind kind, std::uint64_t address, std::size_t bytes);
     static bool CountedWatch();
     std::uint64_t CountedLookups() const { return countedLookups.load(std::memory_order_relaxed); }
     Watch WatchWrites();

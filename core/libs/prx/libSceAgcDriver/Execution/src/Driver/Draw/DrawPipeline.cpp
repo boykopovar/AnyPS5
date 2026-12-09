@@ -975,4 +975,13 @@ bool DrawPipeline::Overlaps(std::uint64_t address, std::size_t bytes) {
     return false;
 }
 
+bool DrawPipeline::OverlapsExcept(CommitKind kind, std::uint64_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return true;
+    std::lock_guard lock(mutex);
+    return std::any_of(items.begin(), items.end(), [&](const Item& item) {
+        return item.kind != kind && std::any_of(item.writes.begin(), item.writes.end(), [&](const Range& range) { return address < range.second && range.first < end; });
+    });
+}
+
 }
