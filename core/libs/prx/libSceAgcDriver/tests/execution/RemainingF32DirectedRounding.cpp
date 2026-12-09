@@ -56,7 +56,7 @@ struct LegacyCase {
     std::uint32_t c;
 };
 
-constexpr std::array<LegacyCase, 42> EdgeCases{{
+constexpr std::array<LegacyCase, 45> EdgeCases{{
     {0x3f800001u, 0x3f800001u, 0x3f800000u},
     {0xbf800001u, 0x3f800001u, 0x3f800000u},
     {0x3f7ffffeu, 0x00800001u, 0x3f800000u},
@@ -99,6 +99,9 @@ constexpr std::array<LegacyCase, 42> EdgeCases{{
     {0x7f801234u, 0x3f800000u, 0x40000000u},
     {0x3f800000u, 0x7f801234u, 0x40000000u},
     {0x00000000u, 0x7f800000u, 0x00000000u},
+    {0x00400000u, 0x3fffffffu, 0x3f800000u},
+    {0x80400000u, 0x3fffffffu, 0x3f800000u},
+    {0x00000001u, 0x4affffffu, 0x3f800000u},
 }};
 
 struct MeasuredScalarRow {
@@ -114,7 +117,7 @@ struct MeasuredScalarRow {
     std::uint32_t expected;
 };
 
-constexpr std::array<MeasuredScalarRow, 32> MeasuredScalarRows{{
+constexpr std::array<MeasuredScalarRow, 35> MeasuredScalarRows{{
     {0u, 1u, 0u, false, 0x3f800001u, 0x3f800001u, 0u, 0u, false, 0x3f800003u},
     {0u, 1u, 0u, false, 0x3f7ffffeu, 0x00800001u, 0u, 0u, false, 0x00800000u},
     {0u, 2u, 0u, false, 0x3f7ffffeu, 0x00800001u, 0u, 0u, false, 0x00000000u},
@@ -129,6 +132,9 @@ constexpr std::array<MeasuredScalarRow, 32> MeasuredScalarRows{{
     {0u, 2u, 0u, false, 0x00000000u, 0x7f800001u, 0u, 0u, false, 0x00000000u},
     {0u, 2u, 0u, false, 0x80000000u, 0xff800000u, 0u, 0u, false, 0x00000000u},
     {0u, 2u, 3u, false, 0x81000000u, 0x01000000u, 0u, 0u, false, 0x80000001u},
+    {0u, 1u, 1u, false, 0x00400000u, 0x3fffffffu, 0u, 0u, false, 0x00000000u},
+    {0u, 2u, 1u, false, 0x80400000u, 0x3fffffffu, 0u, 0u, false, 0x80000000u},
+    {0u, 1u, 1u, false, 0x00000001u, 0x4affffffu, 0u, 0u, false, 0x00000000u},
     {1u, 1u, 1u, false, 0x7f000000u, 0x40800000u, 0x00400000u, 0u, false, 0x7f800000u},
     {1u, 2u, 2u, false, 0x7f000000u, 0x40800000u, 0x00400000u, 0u, false, 0xff7fffffu},
     {1u, 1u, 1u, false, 0x3f800000u, 0x3f800000u, 0x00000000u, 0u, false, 0xff7fffffu},

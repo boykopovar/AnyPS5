@@ -178,11 +178,28 @@ IrF32 TranslationContext::flushTinyProduct(IrValue* lhs, IrValue* rhs, IrValue* 
         IrValue& flushed = ir.Emit(IrOpcode::SelectF32, IrType::F32, {tiny, &ir.BitCastF32(sign), product});
         return IrF32(ir.Emit(IrOpcode::SelectF32, IrType::F32, {smallestNormal, &ir.BitCastF32(ir.BitwiseOr(sign, ir.Constant(0x00800000u))), &flushed}));
     }
-    const auto exponent = [&](IrValue& bits) -> IrValue& { return ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&bits, &ir.Constant(23u), &ir.Constant(8u)}); };
-    const auto significand = [&](IrValue& bits) -> IrValue& { return ir.BitwiseOr(ir.BitwiseAnd(bits, ir.Constant(0x007fffffu)), ir.Constant(0x00800000u)); };
+    const bool keepsInputs = (f32DenormalFlush & 1u) == 0u;
+    const auto subnormalShift = [&](IrValue& bits) -> IrValue& {
+        return ir.ISub(ir.Constant(23u), ir.Emit(IrOpcode::FindUMsb32, IrType::U32, {&ir.BitwiseAnd(bits, ir.Constant(0x007fffffu))}));
+    };
+    const auto exponent = [&](IrValue& bits) -> IrValue& {
+        IrValue& biased = ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&bits, &ir.Constant(23u), &ir.Constant(8u)});
+        if (!keepsInputs) return biased;
+        return ir.Select(ir.IEqual(biased, ir.Constant(0u)), ir.ISub(ir.Constant(1u), subnormalShift(bits)), biased);
+    };
+    const auto significand = [&](IrValue& bits) -> IrValue& {
+        IrValue& fraction = ir.BitwiseAnd(bits, ir.Constant(0x007fffffu));
+        IrValue& normal = ir.BitwiseOr(fraction, ir.Constant(0x00800000u));
+        if (!keepsInputs) return normal;
+        return ir.Select(ir.IEqual(ir.BitwiseAnd(bits, ir.Constant(0x7f800000u)), ir.Constant(0u)), ir.ShiftLeftLogical(fraction, subnormalShift(bits)), normal);
+    };
     IrValue& lhsExponent = exponent(lhsBits);
     IrValue& rhsExponent = exponent(rhsBits);
-    const auto finiteNonZero = [&](IrValue& value) -> IrValue& { return ir.LogicalAnd(ir.INotEqual(value, ir.Constant(0u)), ir.INotEqual(value, ir.Constant(0xffu))); };
+    const auto finiteNonZeroOf = [&](IrValue& bits, IrValue& value) -> IrValue& {
+        if (!keepsInputs) return ir.LogicalAnd(ir.INotEqual(value, ir.Constant(0u)), ir.INotEqual(value, ir.Constant(0xffu)));
+        IrValue& magnitude = ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu));
+        return ir.LogicalAnd(ir.INotEqual(magnitude, ir.Constant(0u)), ir.ULessThan(magnitude, ir.Constant(0x7f800000u)));
+    };
     IrValue* carry = &ir.Constant(0u);
     IrValue* roundsUp = nullptr;
     if (!hasUnitSignificand(*lhs) && !hasUnitSignificand(*rhs)) {
@@ -193,7 +210,8 @@ IrF32 TranslationContext::flushTinyProduct(IrValue* lhs, IrValue* rhs, IrValue* 
         if (afterRounding && roundMode != 3u) roundsUp = &ir.LogicalAnd(ir.IEqual(high, ir.Constant(0x7fffu)), ir.UGreaterThan(ir.IMul(lhsSignificand, rhsSignificand), ir.Constant(0xff800000u)));
     }
     IrValue& exponentSum = ir.IAdd(ir.IAdd(lhsExponent, rhsExponent), *carry);
-    IrValue* tiny = zeroAddend(&ir.LogicalAnd(ir.LogicalAnd(finiteNonZero(lhsExponent), finiteNonZero(rhsExponent)), ir.ULessThan(exponentSum, ir.Constant(128u))));
+    IrValue& belowNormal = keepsInputs ? ir.Emit(IrOpcode::SLessThan32, IrType::U1, {&exponentSum, &ir.Constant(128u)}) : ir.ULessThan(exponentSum, ir.Constant(128u));
+    IrValue* tiny = zeroAddend(&ir.LogicalAnd(ir.LogicalAnd(finiteNonZeroOf(lhsBits, lhsExponent), finiteNonZeroOf(rhsBits, rhsExponent)), belowNormal));
     IrValue& sign = ir.BitwiseAnd(ir.BitwiseXor(lhsBits, rhsBits), ir.Constant(0x80000000u));
     IrValue* rounded = &sign;
     if (roundsUp != nullptr) {
