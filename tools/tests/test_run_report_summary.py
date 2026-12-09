@@ -154,6 +154,15 @@ class RunReportSummaryTests(unittest.TestCase):
                         self.assertEqual(result.stdout, "")
                         self.assertIn(f"{section}.{key}", result.stderr)
 
+    def test_collected_diagnostic_lists_cannot_be_missing(self):
+        for coverage, section, key in (("missing", "missing", "functions"), ("unsupported", "shaders", "unsupported")):
+            with self.subTest(field=f"{section}.{key}"):
+                report = self.report("stop-none.json")
+                report["coverage"][coverage] = True
+                report[section].pop(key)
+                with self.assertRaisesRegex(ValueError, rf"report field '{section}\.{key}' is required"):
+                    render(report)
+
     def test_summary_reports_recovery_incomplete_data_and_truncation(self):
         report = self.report("killed-recovered.json")
         report["truncated"]["functions"] = 2

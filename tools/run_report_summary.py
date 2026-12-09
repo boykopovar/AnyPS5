@@ -32,7 +32,9 @@ def count_text(value, noun):
 
 
 def diagnostic_entries(report, section, key):
-    entries = report[section].get(key, [])
+    if key not in report[section]:
+        raise ValueError(f"report field '{section}.{key}' is required")
+    entries = report[section][key]
     if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
         raise ValueError(f"report field '{section}.{key}' must be an array of objects")
     return entries
@@ -214,8 +216,6 @@ def triage_record(report):
     )
     if not report["coverage"]["milestones"] and outcome[1] != "unknown":
         raise ValueError("report contains a recorded stage with coverage.milestones off")
-    if "functions" not in report["missing"]:
-        raise ValueError("report field 'missing.functions' is required")
     functions = Counter()
     for entry in diagnostic_entries(report, "missing", "functions"):
         library = triage_text(entry, "missing.functions.library", r"[A-Za-z0-9_.-]{1,64}", nullable=True)
