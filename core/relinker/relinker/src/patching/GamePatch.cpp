@@ -478,7 +478,9 @@ std::string ModuleTargetName(const std::filesystem::path& modulePath, const std:
     return name;
 }
 
-PatchFile ParsePatchFile(const std::string_view text) {
+PatchFile ParsePatchFile(std::string_view text) {
+    constexpr std::string_view utf8Bom = "\xef\xbb\xbf";
+    if (text.starts_with(utf8Bom)) text.remove_prefix(utf8Bom.size());
     ValidateUtf8(text);
     PatchFile file;
     Table top;
@@ -601,7 +603,10 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
         for (std::size_t position = 0; position + 24 <= table.size(); position += 24) {
             std::uint64_t relocation = 0;
             for (unsigned byte = 0; byte < 8; ++byte) relocation |= static_cast<std::uint64_t>(table[position + byte]) << (8 * byte);
-            if (Overlaps(range.VirtualAddress, range.Length, relocation, 8))
+            std::uint32_t type = 0;
+            for (unsigned byte = 0; byte < 4; ++byte) type |= static_cast<std::uint32_t>(table[position + 8 + byte]) << (8 * byte);
+            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : 8;
+            if (Overlaps(range.VirtualAddress, range.Length, relocation, extent))
                 throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + name + " relocation target at va=" + HexValue(relocation), range.Offset);
         }
     };

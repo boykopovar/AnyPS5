@@ -26,7 +26,13 @@ bool CopyInPreservingErrno(void* destination, const void* source, std::size_t si
 
 bool CopyOutPreservingErrno(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, size);
+    bool copied = false;
+    {
+        const GuestArena::HostWrite guard(destination, size);
+        copied = guard.Open() &&
+            GuestWritable_nid_no_patch(destination, size) &&
+            GuestCopyOut_nid_no_patch(destination, source, size);
+    }
     errno = savedErrno;
     return copied;
 }
@@ -305,10 +311,7 @@ int APS5_VABI sceImeDialogGetPanelPositionAndForm(PositionAndForm* form) {
     PositionAndForm localForm{};
     localForm.width = 1920;
     localForm.height = 1080;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(form, &localForm, sizeof(localForm));
-    errno = savedErrno;
-    if (!copied) return ErrorInvalidAddress;
+    if (!CopyOutPreservingErrno(form, &localForm, sizeof(localForm))) return ErrorInvalidAddress;
     return 0;
 }
 
@@ -399,7 +402,8 @@ int APS5_VABI sceImeDialogGetCurrentStarState(int64_t state) {
     std::lock_guard lock(g_mutex);
     if (g_dialog.status == StatusNone) return ErrorNotInUse;
     if (state == 0) return ErrorInvalidAddress;
-    *reinterpret_cast<std::uint32_t*>(state) = 0;
+    const std::uint32_t value = 0;
+    if (!CopyOutPreservingErrno(reinterpret_cast<void*>(static_cast<std::uintptr_t>(state)), &value, sizeof(value))) return ErrorInvalidAddress;
     return 0;
 }
 

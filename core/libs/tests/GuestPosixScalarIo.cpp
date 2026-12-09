@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #else
 #include <fcntl.h>
@@ -130,20 +131,33 @@ int main() {
     RequirePosixFailure([&] { return pread_nid_postfix(-1, nullptr, 0, 0); }, EBADF);
     RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(-1, nullptr, 0, 0); }, EBADF);
 #ifdef _WIN32
+    int ends[2]{};
+    Require(::_pipe(ends, 64, _O_BINARY) == 0);
     errno = EACCES;
     bool limitDiagnosticPreserved = false;
     try {
-        write_nid_postfix(descriptor, payload, static_cast<std::int64_t>(std::numeric_limits<unsigned int>::max()) + 1);
+        write_nid_postfix(ends[1], payload, static_cast<std::int64_t>(std::numeric_limits<unsigned int>::max()) + 1);
 
     } catch (const std::runtime_error& error) {
         limitDiagnosticPreserved = std::string(error.what()).find("nbytes exceeds platform limit") != std::string::npos;
     }
     Require(limitDiagnosticPreserved && errno == EACCES);
+    Require(::_close(ends[0]) == 0 && ::_close(ends[1]) == 0);
 #endif
     char direct[1]{};
     Require(sceKernelRead(-1, direct, 1) == static_cast<std::int32_t>(0x80020009u));
     Require(sceKernelWrite(-1, direct, 1) == static_cast<std::int32_t>(0x80020009u));
     Require(sceKernelLseek(-1, 0, 0) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelLseek(-1, 0, 5) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelLseek(-1, 0, 3) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelLseek(descriptor, 0, 5) == static_cast<std::int32_t>(0x80020016u));
+    Require(sceKernelLseek(descriptor, 0, -1) == static_cast<std::int32_t>(0x80020016u));
+    RequirePosixFailure([&] { return lseek_nid_postfix(-1, 0, 5); }, EBADF);
+    const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), 2, 0600);
+    Require(shared >= 0);
+    Require(sceKernelLseek(shared, 0, 5) == static_cast<std::int32_t>(0x80020016u));
+    RequirePosixFailure([&] { return lseek_nid_postfix(shared, 0, -1); }, EINVAL);
+    Require(close_nid_postfix(shared) == 0);
     Require(sceKernelRead(descriptor, nullptr, 1) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelWrite(descriptor, nullptr, 1) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelRead(descriptor, nullptr, 0) == 0);

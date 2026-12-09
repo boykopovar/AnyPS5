@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ExecutionHelpers.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -19,6 +20,7 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 32;
+constexpr std::uint32_t RowCount = 42;
 constexpr std::uint32_t Inputs = 4;
 constexpr std::uint32_t Results = 4;
 constexpr std::uint32_t Columns = 4;
@@ -30,7 +32,7 @@ alignas(256) constexpr std::array<std::uint32_t, 15> Code{
     0x7e146b04u, 0x7e166d04u, 0x7e18c105u, 0x7e1ac305u, 0xe0781000u, 0x80010a01u, 0xbf810000u,
 };
 
-constexpr std::uint32_t Rows[Threads][4] = {
+constexpr std::uint32_t Rows[RowCount][4] = {
     {0x80800000u, 0x00008001u, 0x00000000u, 0x00000000u},
     {0x8d800000u, 0x00008400u, 0x00000000u, 0x00000000u},
     {0xb0800000u, 0x00009000u, 0x00000000u, 0x00000000u},
@@ -62,10 +64,20 @@ constexpr std::uint32_t Rows[Threads][4] = {
     {0x3fa66666u, 0x00003d33u, 0x00000000u, 0x00000000u},
     {0xc0266666u, 0x0000c133u, 0x00000000u, 0x00000000u},
     {0x41240000u, 0x00004920u, 0x00000000u, 0x00000000u},
-    {0xc2c84000u, 0x0000d642u, 0x00000000u, 0x00000000u}
+    {0xc2c84000u, 0x0000d642u, 0x00000000u, 0x00000000u},
+    {0x39800000u, 0x00000c00u, 0x00000000u, 0x00000000u},
+    {0xb9800000u, 0x00008c00u, 0x00000000u, 0x00000000u},
+    {0x39bf48b8u, 0x00000dfbu, 0x00000000u, 0x00000000u},
+    {0xb9bf48b8u, 0x00008dfbu, 0x00000000u, 0x00000000u},
+    {0x39bfffffu, 0x00000dffu, 0x00000000u, 0x00000000u},
+    {0xb9bfffffu, 0x00008dffu, 0x00000000u, 0x00000000u},
+    {0x39c00000u, 0x00000e00u, 0x00000000u, 0x00000000u},
+    {0xb9c00000u, 0x00008e00u, 0x00000000u, 0x00000000u},
+    {0x3f800bffu, 0x00000e01u, 0x00000000u, 0x00000000u},
+    {0x3e802fffu, 0x00008e01u, 0x00000000u, 0x00000000u}
 };
 
-constexpr std::uint32_t Expected[Threads][Columns] = {
+constexpr std::uint32_t Expected[RowCount][Columns] = {
     {0x81c90fd5u, 0x3f800000u, 0x00008006u, 0x00003c00u},
     {0x8ec90fd5u, 0x3f800000u, 0x00008e48u, 0x00003c00u},
     {0xb1c90fd5u, 0x3f800000u, 0x00009a48u, 0x00003c00u},
@@ -97,22 +109,33 @@ constexpr std::uint32_t Expected[Threads][Columns] = {
     {0x3f737872u, 0xbe9e3770u, 0x00003b9du, 0x0000b4edu},
     {0x3f167910u, 0xbf4f1bc3u, 0x000038b0u, 0x0000ba7cu},
     {0x3f800000u, 0x00000000u, 0x00003c00u, 0x00000000u},
-    {0xbf3504f4u, 0x3f3504f3u, 0x0000b9a8u, 0x000039a8u}
+    {0xbf3504f4u, 0x3f3504f3u, 0x0000b9a8u, 0x000039a8u},
+    {0x3ac90fd5u, 0x3f7fffecu, 0x00001648u, 0x00003c00u},
+    {0xbac90fd5u, 0x3f7fffecu, 0x00009648u, 0x00003c00u},
+    {0x3b163bedu, 0x3f7fffd3u, 0x000018b2u, 0x00003c00u},
+    {0xbb163bedu, 0x3f7fffd3u, 0x000098b2u, 0x00003c00u},
+    {0x3b16cbdfu, 0x3f7fffd3u, 0x000018b6u, 0x00003c00u},
+    {0xbb16cbdfu, 0x3f7fffd3u, 0x000098b6u, 0x00003c00u},
+    {0x3b16cbdfu, 0x3f7fffd3u, 0x000018b6u, 0x00003c00u},
+    {0xbb16cbdfu, 0x3f7fffd3u, 0x000098b6u, 0x00003c00u},
+    {0x3b16bf4eu, 0x3f7fffd3u, 0x000018b7u, 0x00003c00u},
+    {0x3f7fffd3u, 0xbb16c8bbu, 0x000098b7u, 0x00003c00u}
 };
 
 constexpr const char* Names[Columns] = {"v_sin_f32", "v_cos_f32", "v_sin_f16", "v_cos_f16"};
-constexpr std::uint32_t Tolerance[Threads] = {0u, 0u, 0u, 0u, 0u, 0u, 2u, 2u, 1u, 1u, 0u, 0u, 2u, 2u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 12u, 12u, 12u, 12u, 12u, 12u, 12u, 12u};
-
-std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(data);
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
-}
-
-std::string Hex(std::uint32_t value) {
-    char text[16];
-    std::snprintf(text, sizeof(text), "0x%08x", value);
-    return text;
-}
+constexpr std::uint32_t Tolerance[RowCount][Columns] = {
+    {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u},
+    {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, {2u, 2u, 2u, 2u}, {2u, 2u, 2u, 2u},
+    {1u, 1u, 1u, 1u}, {1u, 1u, 1u, 1u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u},
+    {2u, 2u, 2u, 2u}, {2u, 2u, 2u, 2u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u},
+    {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u},
+    {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u},
+    {12u, 12u, 12u, 12u}, {12u, 12u, 12u, 12u}, {12u, 12u, 12u, 12u}, {12u, 12u, 12u, 12u},
+    {12u, 12u, 12u, 12u}, {12u, 12u, 12u, 12u}, {12u, 12u, 12u, 12u}, {12u, 12u, 12u, 12u},
+    {0u, 6u, 0u, 0u}, {0u, 6u, 0u, 0u}, {0u, 6u, 0u, 0u}, {0u, 6u, 0u, 0u},
+    {0u, 6u, 0u, 0u}, {0u, 6u, 0u, 0u}, {6u, 6u, 1u, 0u}, {6u, 6u, 1u, 0u},
+    {2u, 6u, 1u, 0u}, {6u, 12u, 1u, 0u}
+};
 
 std::uint32_t Ordered(std::uint32_t bits, std::uint32_t width) {
     const std::uint32_t sign = 1u << (width - 1u);
@@ -131,9 +154,27 @@ bool IsPinned(std::uint32_t bits, std::uint32_t width) {
     return magnitude == 0u || magnitude >= infinity;
 }
 
-void Run(AgcDriver::VulkanDevice& device, const std::optional<ShaderRecompiler::ShaderFloatMode>& floatMode) {
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) std::copy(std::begin(Rows[tid]), std::end(Rows[tid]), &Input[tid * Inputs]);
-    Output.fill(0xdeadbeefu);
+void CheckBatch(std::uint32_t offset, std::uint32_t count) {
+    for (std::uint32_t tid = 0; tid < count; ++tid) {
+        const std::uint32_t row = offset + tid;
+        const std::uint32_t* out = &Output[tid * Results];
+        for (std::uint32_t column = 0; column < Columns; ++column) {
+            const std::uint32_t width = column < 2u ? 32u : 16u;
+            const std::uint32_t mask = width == 16u ? 0xffffu : 0xffffffffu;
+            const std::uint32_t actual = out[column] & mask;
+            const std::uint32_t expected = Expected[row][column] & mask;
+            const std::uint32_t tolerance = Tolerance[row][column];
+            const std::string name = "sin cos near zero: lane " + std::to_string(row) + " " + Names[column] + " is " + Hex(actual) + ", expected " + Hex(expected);
+            if (IsPinned(expected, width)) {
+                Require(actual == expected, name);
+                continue;
+            }
+            Require(Distance(actual, expected, width) <= tolerance, name + " (tolerance " + std::to_string(tolerance) + " ulp)");
+        }
+    }
+}
+
+void RunAndCheck(AgcDriver::VulkanDevice& device, const std::optional<ShaderRecompiler::ShaderFloatMode>& floatMode) {
     std::vector<std::uint32_t> userData(8, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
@@ -151,25 +192,14 @@ void Run(AgcDriver::VulkanDevice& device, const std::optional<ShaderRecompiler::
     request.useCache = false;
     request.context.floatMode = floatMode;
     const auto result = ShaderRecompiler::Recompile(request);
-    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-    device.WaitIdle();
-}
-
-void Check() {
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-        const std::uint32_t* out = &Output[tid * Results];
-        for (std::uint32_t column = 0; column < Columns; ++column) {
-            const std::uint32_t width = column < 2u ? 32u : 16u;
-            const std::uint32_t mask = width == 16u ? 0xffffu : 0xffffffffu;
-            const std::uint32_t actual = out[column] & mask;
-            const std::uint32_t expected = Expected[tid][column] & mask;
-            const std::string name = "sin cos near zero: lane " + std::to_string(tid) + " " + Names[column] + " is " + Hex(actual) + ", expected " + Hex(expected);
-            if (IsPinned(expected, width)) {
-                Require(actual == expected, name);
-                continue;
-            }
-            Require(Distance(actual, expected, width) <= Tolerance[tid], name + " (tolerance " + std::to_string(Tolerance[tid]) + " ulp)");
-        }
+    for (std::uint32_t offset = 0; offset < RowCount; offset += Threads) {
+        const std::uint32_t count = std::min(Threads, RowCount - offset);
+        Input.fill(0u);
+        for (std::uint32_t tid = 0; tid < count; ++tid) std::copy(std::begin(Rows[offset + tid]), std::end(Rows[offset + tid]), &Input[tid * Inputs]);
+        Output.fill(0xdeadbeefu);
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+        CheckBatch(offset, count);
     }
 }
 
@@ -179,8 +209,7 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        Run(*device, ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false});
-        Check();
+        RunAndCheck(*device, ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false});
         std::puts("sin cos near zero tests passed");
         return 0;
     } catch (const std::exception& error) {

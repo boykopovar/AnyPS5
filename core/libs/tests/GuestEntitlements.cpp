@@ -226,6 +226,26 @@ int main(int argc, char** argv) {
     std::memset(padded.padding, 0x5a, sizeof(padded.padding));
     NpEntitlementAccessAddcontEntitlementInfo paddedInfo{};
     Require(sceNpEntitlementAccessGetAddcontEntitlementInfoIndividual(1, 0, &padded, &paddedInfo) == 0);
+    for (std::int32_t userId : {1, 0x10000000, std::numeric_limits<std::int32_t>::min()}) {
+    NpEntitlementAccessAddcontEntitlementInfo individualList[3]{};
+    std::uint32_t individualHits = 0;
+    Require(sceNpEntitlementAccessGetAddcontEntitlementInfoListIndividual(userId, 0, individualList, 3, &individualHits) == 0);
+    Require(individualHits == 3);
+    Require(std::memcmp(individualList, list, sizeof(list)) == 0);
+    }
+    std::uint32_t countOnly = 0;
+    Require(sceNpEntitlementAccessGetAddcontEntitlementInfoListIndividual(1, 0, nullptr, 0, &countOnly) == 0 && countOnly == 3);
+    Require(sceNpEntitlementAccessGetAddcontEntitlementInfoListIndividual(1, 0, nullptr, 3, &countOnly) == static_cast<int>(0x80558003));
+    Require(sceNpEntitlementAccessGetAddcontEntitlementInfoListIndividual(1, 0, list, 3, nullptr) == static_cast<int>(0x80558003));
+    NpEntitlementAccessAddcontEntitlementInfo untouchedList[3];
+    std::memset(untouchedList, 0x5a, sizeof(untouchedList));
+    NpEntitlementAccessAddcontEntitlementInfo originalList[3];
+    std::memcpy(originalList, untouchedList, sizeof(untouchedList));
+    std::uint32_t untouchedHits = 0x5a5a5a5a;
+    Require(sceNpEntitlementAccessGetAddcontEntitlementInfoListIndividual(-1, 0, untouchedList, 3, &untouchedHits) == static_cast<int>(0x80558003));
+    Require(sceNpEntitlementAccessGetAddcontEntitlementInfoListIndividual(-1, 0, nullptr, 0, nullptr) == static_cast<int>(0x80558003));
+    Require(untouchedHits == 0x5a5a5a5a);
+    Require(std::memcmp(untouchedList, originalList, sizeof(originalList)) == 0);
     Require(std::memcmp(&paddedInfo, &info, sizeof(info)) == 0);
     NpEntitlementAccessEntitlementKey key{};
     Require(sceNpEntitlementAccessGetEntitlementKey(0, nullptr, &key) == static_cast<int>(0x817D0002));
@@ -238,6 +258,10 @@ int main(int argc, char** argv) {
     }
     std::int64_t consumeReq = 0;
     Require(sceNpEntitlementAccessRequestConsumeUnifiedEntitlement(1, 0, &label, nullptr, 1, &consumeReq) == static_cast<int>(0x80550006));
+    Require(sceNpEntitlementAccessRequestConsumeServiceEntitlement(1, 0,
+        reinterpret_cast<const NpServiceEntitlementLabel*>(0x10),
+        reinterpret_cast<const NpEntitlementAccessTransactionId*>(0x10), 1,
+        reinterpret_cast<std::int64_t*>(0x10)) == static_cast<int>(0x80550006));
     Require(sceNpEntitlementAccessPollConsumeEntitlement(1, nullptr, nullptr) == static_cast<int>(0x80550006));
     std::filesystem::remove_all(root);
     std::puts("Guest entitlements passed");
