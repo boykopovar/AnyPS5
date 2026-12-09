@@ -189,14 +189,19 @@ int main() {
 
         bool quietWindowObserved = false;
         bool churnMapped = true;
-        for (int round = 0; round < 40 && !quietWindowObserved; ++round) {
+        const auto quietRoundsDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        const auto quietRoundsLeft = [&] {
+            return std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>(quietRoundsDeadline - std::chrono::steady_clock::now()),
+                std::chrono::milliseconds(0), std::chrono::milliseconds(2000));
+        };
+        for (int round = 0; round < 40 && !quietWindowObserved && std::chrono::steady_clock::now() < quietRoundsDeadline; ++round) {
             if (!churnMapped) {
                 GuestAllocations::Mutation mutation;
                 mutation.Add(churn, 0x1000, true, true, false);
                 churnMapped = true;
             }
             for (auto& store : stores) submit(store);
-            if (!within([&] { return pending() && dormant(); }, std::chrono::seconds(2))) {
+            if (!within([&] { return pending() && dormant(); }, quietRoundsLeft())) {
                 check(within([&] { return !pending(); }, std::chrono::seconds(2)), "storage results submitted for the registry-churn handoff stayed pending while queue 0 was not waiting over them");
                 continue;
             }
@@ -255,7 +260,7 @@ int main() {
             check(!resumedTooEarly, "queue 0 attempted to resume the idle store before the guest allocation registry had been quiet for 50 ms");
             check(within([&] { return !pending(); }, std::chrono::seconds(2)), "the idle store did not resume after the guest allocation registry settled");
         }
-        check(quietWindowObserved, "no registry-churn round in 40 changed the registry again within the quiet period and then observed the GPU-mutex waiters continuously until the check time");
+        check(quietWindowObserved, "no registry-churn round in 40 rounds or 8 s changed the registry again within the quiet period and then observed the GPU-mutex waiters continuously until the check time");
 
         for (auto& store : stores) submit(store);
         check(within([&] { return pending() && dormant(); }, std::chrono::seconds(2)), "queue 0 did not wait over the storage results submitted for the contended store");
