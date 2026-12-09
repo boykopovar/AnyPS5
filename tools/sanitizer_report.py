@@ -66,12 +66,25 @@ def case_output(case):
     return "\n".join(case.findtext(channel) or "" for channel in ("system-out", "system-err"))
 
 
+def report_excerpt(text):
+    line = " ".join(text.split())
+    return line if len(line) <= REPORT_LENGTH else line[:REPORT_LENGTH - 3] + "..."
+
+
 def first_report(output, patterns=REPORT_LINES):
     for pattern in patterns:
         if match := pattern.search(output):
-            line = " ".join(match.group(0).split())
-            return line if len(line) <= REPORT_LENGTH else line[:REPORT_LENGTH - 3] + "..."
+            return report_excerpt(match.group(0))
     return ""
+
+
+def ctest_failure_reasons(root):
+    reasons = {}
+    for case in root.iter("testcase"):
+        for element in case:
+            if element.tag in ("failure", "error") and (message := report_excerpt(element.get("message", ""))):
+                reasons.setdefault(case.get("name"), message)
+    return reasons
 
 
 def reports(path, *, root=None):
@@ -128,17 +141,20 @@ def test_name(text):
                             for character in text) + "</code>"
 
 
-def summarize(title, found, known=None, details=None):
-    known, details = known or {}, details or {}
+def summarize(title, found, known=None, details=None, *, ctest_reasons=None):
+    known, details, ctest_reasons = known or {}, details or {}, ctest_reasons or {}
     counts = {outcome: sum(1 for value in found.values() if value == outcome) for outcome in ("passed", "skipped")}
     failed = sorted(name for name, outcome in found.items() if unexpected_failure(name, outcome, known))
     expected = sorted(name for name, outcome in found.items() if outcome == "failed" and name in known)
     tally = f"{len(failed) + len(expected)} failed" + (f" ({len(expected)} known)" if expected else "")
     lines = [f"### {title}", "",
              f"{len(found)} tests: {counts['passed']} passed, {counts['skipped']} skipped, {tally}.", ""]
-    if failed and any(name in details for name in failed):
-        lines += ["| Failed test | First sanitizer report |", "| - | - |"]
-        lines += [f"| {test_name(name)} | {detail_cell(details.get(name, ''))} |" for name in failed] + [""]
+    has_ctest_reasons = any(name in ctest_reasons and name not in details for name in failed)
+    if has_ctest_reasons or any(name in details for name in failed):
+        heading = "First sanitizer report or CTest failure" if has_ctest_reasons else "First sanitizer report"
+        lines += [f"| Failed test | {heading} |", "| - | - |"]
+        lines += [f"| {test_name(name)} | {detail_cell(details.get(name, ctest_reasons.get(name, '')))} |"
+                  for name in failed] + [""]
     elif failed:
         lines += ["| Failed test |", "| - |"] + [f"| {test_name(name)} |" for name in failed] + [""]
     if expected:
@@ -181,7 +197,7 @@ def main(argv=None):
         known = load_known(args.known, args.sanitizer) if args.known else {}
         root = ET.parse(args.junit).getroot()
         found, details = results(args.junit, root=root), reports(args.junit, root=root)
-        text, failing = summarize(args.title, found, known, details)
+        text, failing = summarize(args.title, found, known, details, ctest_reasons=ctest_failure_reasons(root))
         output = text
         if args.json:
             output = json.dumps({"title": args.title, "unexpected_failure": failing,
