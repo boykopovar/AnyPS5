@@ -4262,7 +4262,7 @@ void CheckUnevenPlaneWithoutHtile(Context context, std::uint32_t samples) {
     for (std::size_t index = 0u; index < outsideWords.size(); ++index) outside[firstOutside + index] = std::bit_cast<float>(outsideWords[index]);
     store(outside);
     const bool detiles = context.storageImageMultisample && context.storageImageWriteWithoutFormat;
-    const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT);
+    const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && MultisampleDepthCopyWorks(context, VK_FORMAT_D32_SFLOAT, samples);
     const bool draws = detiles && context.sampleRateShading;
     std::string outsideResult = "refused";
     if (!copies) {
@@ -4314,7 +4314,7 @@ UnevenPlaneImport UnevenPlaneImports(const Context& context, VkExtent2D extent, 
     const bool writes = context.storageImageMultisample && context.storageImageWriteWithoutFormat;
     const bool detiles = writes && offers(VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT, 0u);
     UnevenPlaneImport imports;
-    imports.copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, sampleFlags);
+    imports.copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, sampleFlags) && MultisampleDepthCopyWorks(context, VK_FORMAT_D32_SFLOAT_S8_UINT, samples);
     imports.depth = imports.copies || (detiles && context.sampleRateShading && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sampleFlags));
     imports.stencil = writes && context.sampleRateShading && offers(VK_FORMAT_R8_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0u) && (context.limits.framebufferStencilSampleCounts & samples) != 0u;
     return imports;

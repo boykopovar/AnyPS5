@@ -234,6 +234,7 @@ struct Context {
     bool depthClamp = false;
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
+    mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> depthSampleCopyProbes;
     bool drawInputsInPlace = true;
     std::size_t drawInputsInPlaceBelow = 0;
     bool discreteGpu = false;
