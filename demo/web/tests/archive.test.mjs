@@ -239,7 +239,7 @@ await missing.close();
 const selfModule = new Archive(await zip([["program.dat", executable],["sce_module/library.prx", new Uint8Array([84, 20, 245, 238])]]));
 const selfModuleSummary = await selfModule.inspect(() => {});
 assert.equal(selfModuleSummary.warnings.length, 2);
-assert.match(selfModuleSummary.warnings.join(" "), /SELF container/u);
+assert(selfModuleSummary.warnings.some(warning => warning.key === "warnSelfModuleSkipped"));
 await selfModule.close();
 assert(memoryEstimate(200 * 1024 ** 3, 1024, 1024, 100) > MEMORY_LIMIT);
 const invalid = native.Convert({ target: "unsupported" }, () => {});
