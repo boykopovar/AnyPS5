@@ -140,7 +140,9 @@ def summarize(samples, max_spread_pct):
         raise ValueError("no FPS samples were collected")
     median = statistics.median(values)
     spread_pct = (max(values) - min(values)) / median * 100 if median else math.inf
-    if spread_pct > max_spread_pct:
+    decimal_values = [Fraction(str(value)) for value in values]
+    spread = max(decimal_values) - min(decimal_values)
+    if not median or spread * 100 > statistics.median(decimal_values) * Fraction(str(max_spread_pct)):
         raise ValueError(f"measurement spread {spread_pct:.2f}% exceeds the {max_spread_pct:.2f}% limit")
     identity = samples[0]["identity"]
     if any(sample["identity"] != identity for sample in samples[1:]):
@@ -186,12 +188,18 @@ def format_command(command, values):
 
 def reset_build_dir(worktree, build_dir):
     root = worktree.resolve()
-    if not build_dir.resolve().is_relative_to(root):
+    resolved = build_dir.resolve()
+    if not resolved.is_relative_to(root):
         raise ValueError("recipe.build_dir resolves outside the worktree")
     relative = build_dir.relative_to(worktree).as_posix()
-    if git(worktree, "ls-files", "--", relative):
+    is_link = build_dir.is_symlink()
+    paths = [relative]
+    resolved_relative = resolved.relative_to(root).as_posix()
+    if not is_link and resolved_relative != relative:
+        paths.append(resolved_relative)
+    if git(worktree, "--literal-pathspecs", "ls-files", "--", *paths):
         raise ValueError("recipe.build_dir contains tracked source files and cannot be cleared safely")
-    if build_dir.is_symlink():
+    if is_link:
         build_dir.unlink()
     elif build_dir.exists():
         shutil.rmtree(build_dir)
@@ -250,7 +258,7 @@ def _hardlinks_unavailable(error):
         getattr(errno, name, None)
         for name in ("EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK")
     } - {None}
-    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5)
+    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5, 50)
 
 
 @contextmanager
