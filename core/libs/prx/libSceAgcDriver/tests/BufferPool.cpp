@@ -126,7 +126,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockMapMemory(VkDevice, VkDeviceMemory memory, Vk
 VKAPI_ATTR void VKAPI_CALL mockUnmapMemory(VkDevice, VkDeviceMemory) { ++mock.unmaps; }
 
 VKAPI_ATTR void VKAPI_CALL mockDestroyBuffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
-    Expect(mock.liveBuffers.erase(buffer) == 1, "an unknown buffer was destroyed");
+    if (mock.liveBuffers.erase(buffer) != 1) Expect(false, "an unknown buffer was destroyed");
     ++mock.destroyedBuffers;
 }
 
@@ -425,6 +425,82 @@ void AttachmentReclaim() {
     Expect(refuse({VK_ERROR_OUT_OF_DEVICE_MEMORY}) == 0, "an attachment was placed in host memory although reclaiming the pool made room in device memory");
     Expect(refuse({VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY}) == 1, "an attachment still refused device memory after reclaiming the pool was not placed in host memory");
     Expect(mock.liveBytes == 0, "an attachment allocation leaked memory");
+}
+
+void HostImageReuse() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        reportedBudget = 100 * MiB;
+        reportedUsage = 200 * MiB;
+        VkMemoryAllocateInfo host{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        host.allocationSize = 8 * MiB;
+        host.memoryTypeIndex = 1;
+        const auto first = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, first, host.allocationSize, 1);
+        Expect(mock.memoryBytes.contains(first), "released host-type image memory was freed instead of kept for reuse");
+        VkMemoryAllocateInfo device = host;
+        device.memoryTypeIndex = 0;
+        const auto deviceMemory = AllocateImageMemory(context, device, 3, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, deviceMemory, device.allocationSize, 0);
+        Expect(mock.memoryBytes.contains(first), "a release while the device-local heap was over its budget flushed the host-type image memory");
+        const auto attempts = mock.attempts;
+        const auto again = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        Expect(again == first && mock.attempts == attempts, "host-type image memory of the same size and type was allocated again instead of reused");
+        host.allocationSize = 4 * MiB;
+        const auto other = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        Expect(other != first && mock.memoryBytes.at(other) == 4 * MiB, "host-type image memory of another size was handed out for a 4 MiB request");
+        ReleaseImageMemory(context, other, 4 * MiB, 1);
+        ReleaseImageMemory(context, again, 8 * MiB, 1);
+        reportedBudget = 0;
+        reportedUsage = 0;
+    }
+    Expect(mock.liveBytes == 0, "host-type image memory the pool kept leaked when the pool was destroyed");
+}
+
+void HostImageBudget() {
+    mock = MockDevice{};
+    {
+        auto context = mockContext();
+        VkMemoryAllocateInfo host{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        host.memoryTypeIndex = 1;
+        host.allocationSize = 12 * MiB;
+        const auto older = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        host.allocationSize = 8 * MiB;
+        const auto newer = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, older, 12 * MiB, 1);
+        ReleaseImageMemory(context, newer, 8 * MiB, 1);
+        Expect(!mock.memoryBytes.contains(older) && mock.memoryBytes.contains(newer), "the host image pool kept more than its 16 MiB budget or evicted the newer allocation");
+        host.allocationSize = 20 * MiB;
+        const auto large = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, large, 20 * MiB, 1);
+        Expect(!mock.memoryBytes.contains(large), "host-type image memory larger than the pool's budget was kept");
+    }
+    Expect(mock.liveBytes == 0, "the host image pool leaked memory");
+}
+
+void HostImageWithoutStaging() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypeCount = 3;
+        context.memory.memoryTypes[2] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | HostVisible, 0};
+        VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        info.allocationSize = 8 * MiB;
+        info.memoryTypeIndex = 0;
+        const auto device = AllocateImageMemory(context, info, 7, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, device, info.allocationSize, 0);
+        Expect(!mock.memoryBytes.contains(device), "released device-local image memory was kept by the host image pool with the staging pool off");
+        info.memoryTypeIndex = 2;
+        const auto visible = AllocateImageMemory(context, info, 7, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, visible, info.allocationSize, 2);
+        Expect(!mock.memoryBytes.contains(visible), "released host-visible device-local image memory was kept by the host image pool");
+        info.memoryTypeIndex = 1;
+        const auto host = AllocateImageMemory(context, info, 7, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, host, info.allocationSize, 1);
+        Expect(mock.memoryBytes.contains(host), "released host-type image memory was freed with the staging pool off");
+    }
+    Expect(mock.liveBytes == 0, "the host image pool leaked memory with the staging pool off");
 }
 
 void SizeClassesAndDirections() {
@@ -1077,15 +1153,9 @@ void IdleDeviceReclaim() {
         }
         const auto next = start + std::chrono::seconds(1);
         SetAllocationFailureCountdown(0);
-        bool threw = false;
-        try {
-            pool.ReclaimIdleDevice(MiB, next);
-        } catch (const std::bad_alloc&) {
-            threw = true;
-        }
+        const auto released = pool.ReclaimIdleDevice(MiB, next);
         SetAllocationFailureCountdown(-1);
-        Expect(threw && mock.liveBuffers.contains(cold) && mock.liveBuffers.contains(nextCold), "a failed reclaim collection lost ownership of an allocation");
-        Expect(pool.ReclaimIdleDevice(MiB, next) == 2 * MiB, "reclaim did not release exactly the oldest complete idle allocation");
+        Expect(released == 2 * MiB, "reclaim did not release exactly the oldest complete idle allocation without allocating");
         Expect(!mock.liveBuffers.contains(cold) && mock.liveBuffers.contains(nextCold), "bounded reclaim released the wrong allocation or exceeded its request");
         Expect(pool.ReclaimIdleDevice(0, next) == 0, "zero pressure released a buffer");
         Expect(pool.ReclaimIdleDevice(32 * MiB, next) == 3 * MiB, "reclaim counted a hot, live, host or slab allocation as idle device memory");
@@ -1167,6 +1237,46 @@ void IdleReclaimPreservesWorkingSet() {
         }
         Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "unsupported-heap reclaim leaked an allocation");
     }
+}
+
+void IdleReclaimSelectsHeap() {
+    mock = MockDevice{};
+    auto context = reclaimContext();
+    context.memory.memoryHeaps[1].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    context.memory.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    auto& pool = *GetBufferPool(context);
+    auto other = context;
+    other.memory.memoryTypes[0].propertyFlags = 0;
+    VkBuffer offHeap;
+    VkBuffer onHeap;
+    auto retained = std::make_unique<DeviceBuffer>(other, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    offHeap = retained->Handle();
+    {
+        DeviceBuffer selected(context, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        onHeap = selected.Handle();
+        Expect(mock.memoryTypes.at(MemoryOf(onHeap)) == 0, "the selected heap fixture allocated on the other heap");
+        Expect(mock.memoryTypes.at(MemoryOf(offHeap)) == 1, "the other heap fixture allocated on the selected heap");
+        retained.reset();
+    }
+    const auto start = std::chrono::steady_clock::time_point{std::chrono::seconds(1)};
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 0, start) == 0, "observing idle slots reclaimed a device buffer");
+    const auto next = start + std::chrono::seconds(1);
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 4 * MiB, next) == 2 * MiB, "selected-heap reclaim released the wrong number of bytes");
+    Expect(!mock.liveBuffers.contains(onHeap) && mock.liveBuffers.contains(offHeap), "reclaim removed a buffer on another heap");
+    Expect(pool.ReclaimIdleDeviceOnHeap(1, 4 * MiB, next) == 2 * MiB, "the other heap was not eligible for its own reclaim");
+}
+
+void IdleReclaimRetriesLargerTarget() {
+    mock = MockDevice{};
+    auto context = reclaimContext();
+    VkBuffer oversized;
+    { DeviceBuffer buffer(context, 96 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); oversized = buffer.Handle(); }
+    auto& pool = *context.bufferPool;
+    const auto start = std::chrono::steady_clock::time_point{std::chrono::seconds(1)};
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 0, start) == 0, "observing idle slots reclaimed a device buffer");
+    const auto next = start + std::chrono::seconds(1);
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 8 * MiB, next) == 0 && mock.liveBuffers.contains(oversized), "a small request reclaimed an oversized idle buffer");
+    Expect(pool.ReclaimIdleDeviceOnHeap(0, 32 * MiB, next) == 96 * MiB && !mock.liveBuffers.contains(oversized), "the previous byte cap masked a viable larger request");
 }
 
 void SuccessfulAllocationKeepsPool() {
@@ -1338,16 +1448,16 @@ void ImageMemoryReuse() {
     const auto placed = AllocateImageMemory(context, host, 2u, "test image", &type);
     Expect(type == 1 && mock.allocations == 3, "a host-visible image allocation is made");
     ReleaseImageMemory(context, placed, 4 * MiB, 1);
-    Expect(mock.frees == 1 && context.bufferPool->RetainedImages() == 2, "a host-visible image allocation is freed when released");
+    Expect(mock.frees == 0 && context.bufferPool->RetainedImages() == 2 && mock.memoryBytes.contains(placed), "a host-visible image allocation is kept in its own tier when released");
     const auto unsized = AllocateImageMemory(context, smaller, 1u, "test image", &type);
     Expect(unsized == other && mock.allocations == 3 && context.bufferPool->RetainedImages() == 1, "an image of a retained size takes that allocation");
     ReleaseImageMemory(context, unsized, 0, 0);
-    Expect(mock.frees == 2 && context.bufferPool->RetainedImages() == 1, "an allocation of unknown size is freed");
+    Expect(mock.frees == 1 && context.bufferPool->RetainedImages() == 1, "an allocation of unknown size is freed");
     std::vector<VkDeviceMemory> many;
     for (int i = 0; i < 33; ++i) many.push_back(AllocateImageMemory(context, allocation, 1u, "test image", &type));
     Expect(many.front() == again && mock.allocations == 35, "a burst takes the retained allocation first and allocates the rest");
     for (const auto memory : many) ReleaseImageMemory(context, memory, 4 * MiB, 0);
-    Expect(context.bufferPool->RetainedImages() == 32 && mock.frees == 3 && !mock.memoryBytes.contains(many.front()) && mock.memoryBytes.contains(many.back()), "retained image memory is evicted least recently used under its budget");
+    Expect(context.bufferPool->RetainedImages() == 32 && mock.frees == 2 && !mock.memoryBytes.contains(many.front()) && mock.memoryBytes.contains(many.back()), "retained image memory is evicted least recently used under its budget");
     mock.results.push_back(VK_ERROR_OUT_OF_DEVICE_MEMORY);
     auto third = allocation;
     third.allocationSize = 3 * MiB;
@@ -1429,7 +1539,7 @@ void MemoryAccountingChecks() {
     }
     Expect(failed && MemoryAccounting::Read(context.device).allocations.size() == count, "a failed Vulkan allocation changed the live allocation count");
     ReleaseImageMemory(context, host, 4 * MiB, 1);
-    Expect(MemoryAccounting::Read(context.device).allocations.size() == 1, "host fallback memory stayed counted after release");
+    Expect(MemoryAccounting::Read(context.device).allocations.size() == 2 && find(host).retained == 4 * MiB, "released host fallback memory kept for reuse was not counted as retained");
     ReleaseImageMemory(context, reused, 4 * MiB, 0);
     context.bufferPool.reset();
     Expect(MemoryAccounting::Read(context.device).allocations.empty() && mock.liveBytes == 0, "image pool destruction left accounted memory");
@@ -1668,6 +1778,14 @@ int main(int argc, char** argv) {
             MemoryAccountingBudgetSnapshot();
             return failures == 0 ? 0 : 1;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--host-image-budget") {
+            HostImageBudget();
+            return failures == 0 ? 0 : 1;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--host-image-no-staging") {
+            HostImageWithoutStaging();
+            return failures == 0 ? 0 : 1;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--small-device-retention") {
             SmallDeviceRetention();
             if (std::getenv("APS5_STAGING_POOL_MIB") == nullptr) {
@@ -1689,6 +1807,7 @@ int main(int argc, char** argv) {
         SizeClassesAndDirections();
         LargerClass();
         ExactSizeReuse();
+        HostImageReuse();
         TableFill();
         TableLookups();
         KeptUntilFence();
@@ -1715,6 +1834,8 @@ int main(int argc, char** argv) {
         SuccessfulAllocationKeepsPool();
         IdleDeviceReclaim();
         IdleReclaimPreservesWorkingSet();
+        IdleReclaimSelectsHeap();
+        IdleReclaimRetriesLargerTarget();
         IdleReclaimPreservesImages();
         PartialSlabDoesNotRetry();
         CacheReclaimRecovery();

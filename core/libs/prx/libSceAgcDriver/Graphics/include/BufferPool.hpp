@@ -76,11 +76,21 @@ public:
     std::optional<BufferAllocation> Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, const char* category = nullptr, bool hostPlaced = false);
     void Put(const BufferAllocation& allocation) noexcept;
     VkDeviceSize ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
+    bool CanReclaimIdleDeviceOnHeap(std::uint32_t heap) const;
+    VkDeviceSize IdleDeviceRetentionHeadroom(std::uint32_t heap);
+    VkDeviceSize ReclaimIdleDeviceOnHeap(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
     static bool SlabEligible(std::size_t capacity, VkDeviceSize alignment, VkDeviceSize size, VkDeviceSize atom);
     static VkDeviceSize SlabBlockBytes(std::size_t capacity);
     SlabSlot TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable);
     VkDeviceSize PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noexcept;
     std::size_t SlabBlocks();
+    static constexpr VkDeviceSize ImageQuarantineBytes = VkDeviceSize{256} << 20u;
+    void AttachRecorder(std::uint64_t recorder) noexcept;
+    void DetachRecorder(std::uint64_t recorder) noexcept;
+    void NoteSubmitted(std::uint64_t recorder, std::uint64_t serial) noexcept;
+    void NoteFinished(std::uint64_t recorder, std::uint64_t serial) noexcept;
+    std::size_t QuarantinedImageRanges();
+    static std::uint64_t ImageQuarantineOverflows() noexcept;
 
 private:
     friend class ImageAllocation;
@@ -94,10 +104,12 @@ private:
         std::array<std::uint64_t, imageBlockUnits / 64> occupied{};
         std::uint32_t freeUnits = imageBlockUnits;
         std::uint32_t allocations = 0;
+        std::uint32_t held = 0;
         std::uint32_t hint = 0;
         ImageBlock* previous = nullptr;
         ImageBlock* next = nullptr;
         bool retained = false;
+        bool drained = false;
     };
     ImageAllocation takeImageRange(const std::shared_ptr<BufferPool>& owner, std::uint32_t memoryType, VkDeviceSize bytes, VkDeviceSize alignment);
     static std::optional<std::uint32_t> imageRange(const ImageBlock& block, std::uint32_t units, std::uint32_t alignment);
@@ -105,6 +117,18 @@ private:
     void linkImageBlock(ImageBlock& block) noexcept;
     void unlinkImageBlock(ImageBlock& block) noexcept;
     void releaseImageAllocation(const ImageAllocation& allocation) noexcept;
+    struct QuarantinedRange {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        std::uint32_t first = 0;
+        std::uint32_t units = 0;
+        std::uint64_t serial = 0;
+    };
+    ImageBlock* releaseImageRange(const QuarantinedRange& range, bool held) noexcept;
+    static void noteDrained(ImageBlock& block) noexcept;
+    void collectImageQuarantine(std::uint64_t finished, ImageBlock*& freed) noexcept;
+    VkDeviceSize collectImageQuarantine() noexcept;
+    bool releaseHeldImageRanges() noexcept;
+    VkDeviceSize freeImageBlocks(ImageBlock* freed) noexcept;
     VkDeviceSize trimImageBlocks();
     struct SlabBlock {
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -157,14 +181,19 @@ private:
     static bool DeviceTiered(VkMemoryPropertyFlags properties);
     static std::size_t NextCapacity(std::size_t capacity);
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
+    VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
+    bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const;
     VkDeviceSize trim();
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
     void evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted);
+    void evictImageSlot(std::list<Slot*>::iterator order, std::vector<BufferAllocation>& evicted);
     bool evictOldestImage(std::vector<BufferAllocation>& evicted);
     bool imagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;
-    bool heapOverBudget();
+    bool hostImagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;
+    static VkDeviceSize HostImageBudget();
+    bool heapOverBudget(std::uint32_t memoryType);
     // The retained-slot bound of each tier (APS5_BUFFER_POOL_SLOTS, default `defaultSlots`), read once.
     static std::size_t MaxSlots();
     std::size_t maxSlots;
@@ -184,8 +213,10 @@ private:
     Tier largeTier;
     Tier deviceTier;
     Tier smallDeviceTier;
+    Tier hostImageTier;
+    std::list<Slot*> hostImageOrder;
     std::chrono::steady_clock::time_point heapRead{};
-    bool heapOver = false;
+    std::uint32_t heapOver = 0;
     VkDeviceSize imageBudget = 0;
     VkDeviceSize imageBytes = 0;
     std::size_t imageSlots = 0;
@@ -197,7 +228,8 @@ private:
     std::optional<std::chrono::steady_clock::time_point> idleRead;
     std::uint64_t idleClock = 0;
     std::uint64_t reclaimBefore = 0;
-    std::uint64_t scannedIdleClock = 0;
+    std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> scannedIdleClocks{};
+    std::uint64_t scannedStorageIdleClock = 0;
     AgcDriver::Mutex slabMutex;
     std::unordered_map<std::uint64_t, Slab> slabs;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<SlabBlock>> slabBlocks;
@@ -205,6 +237,12 @@ private:
     std::unordered_map<VkDeviceMemory, std::unique_ptr<ImageBlock>> imageBlocks;
     std::array<ImageBlock*, VK_MAX_MEMORY_TYPES> imageAvailable{};
     std::atomic<VkDeviceSize> retainedImageSlabBytes{0};
+    std::deque<QuarantinedRange> imageQuarantine;
+    VkDeviceSize quarantinedImageBytes = 0;
+    std::atomic<std::size_t> quarantinedImageRanges{0};
+    std::atomic<std::uint64_t> attachedRecorder{0};
+    std::atomic<std::uint64_t> submittedSerial{0};
+    std::atomic<std::uint64_t> finishedSerial{0};
     static constexpr VkDeviceSize budget = 512ull * 1024 * 1024;
     // The small tier's own budget (slots of at most half a MiB each): pinned host memory the large
     // tier's budget does not count.

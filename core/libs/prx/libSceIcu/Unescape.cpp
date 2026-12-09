@@ -1,31 +1,151 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <unistd.h>
+#elif defined(__linux__)
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
+#include <unistd.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <unistd.h>
+#endif
 
 namespace {
 
-void CopyGuest(bool copied, int savedErrno, const char* what) {
-    errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string("u_unescape: ") + what);
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+std::size_t HostPageSize() {
+    static const std::size_t pageSize = [] {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : std::size_t{4096};
+#elif !defined(__EMSCRIPTEN__)
+        const long size = sysconf(_SC_PAGESIZE);
+        return size > 0 ? static_cast<std::size_t>(size) : std::size_t{4096};
+#else
+        return std::size_t{4096};
+#endif
+    }();
+    return pageSize;
+}
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) &&
+        GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyIn(const void* source, T& out) {
+    return CopyInBytes(&out, source, sizeof(T));
+}
+
+bool Writable(void* destination, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+}
+
+bool CopyOutBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes) &&
+        GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyOut(void* destination, const T& value) {
+    return CopyOutBytes(destination, &value, sizeof(T));
+}
+
+bool IsExecutableAddress(const void* address) {
+    if (!address) return false;
+    const ErrnoGuard savedErrno;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
+    if (info.State != MEM_COMMIT) return false;
+    if ((info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD protect = info.Protect & 0xffU;
+    return protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
+        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+#elif defined(__APPLE__)
+    const mach_vm_address_t target = reinterpret_cast<mach_vm_address_t>(address);
+    mach_vm_address_t region = target;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+            reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+        return false;
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    return target >= region && (target - region) < size && (info.protection & VM_PROT_EXECUTE) != 0;
+#elif defined(__linux__)
+    const auto mapping = HostMapping::Find(
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address)),
+        "u_unescapeAt::IsExecutableAddress");
+    return mapping && mapping->executable;
+#else
+    throw std::runtime_error("u_unescapeAt::IsExecutableAddress: no checked executable probe is available on this host");
+#endif
 }
 
 std::string ReadSource(const char* source) {
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    const std::size_t pageSize = HostPageSize();
+    std::array<char, 4096> chunk{};
     std::string text;
+    std::size_t offset = 0;
     for (;;) {
-        char chunk[0x1000];
-        const auto address = reinterpret_cast<std::uintptr_t>(source + text.size());
-        const std::size_t count = 0x1000 - address % 0x1000;
-        const int savedErrno = errno;
-        CopyGuest(GuestCopyIn_nid_no_patch(chunk, source + text.size(), count), savedErrno, "unreadable source");
-        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
-        text.append(chunk, end ? end - chunk : count);
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base)
+            throw std::invalid_argument("u_unescape: unreadable source");
+        const auto current = base + offset;
+        const std::size_t pageRemaining = pageSize - (current % pageSize);
+        const std::size_t count = std::min(pageRemaining, chunk.size());
+        if (!CopyInBytes(chunk.data(), reinterpret_cast<const void*>(current), count))
+            throw std::invalid_argument("u_unescape: unreadable source");
+        const auto* end = static_cast<const char*>(std::memchr(chunk.data(), 0, count));
+        text.append(chunk.data(), end ? static_cast<std::size_t>(end - chunk.data()) : count);
         if (end) return text;
+        if (offset > std::numeric_limits<std::size_t>::max() - count)
+            throw std::invalid_argument("u_unescape: unreadable source");
+        offset += count;
     }
 }
 
@@ -48,11 +168,19 @@ int Digit(char16_t value, int base) {
     return digit < base ? digit : -1;
 }
 
-std::int32_t Decode(Icu::UnescapeCharacterAt characterAt, std::int32_t& position, std::int32_t length, void* context) {
+void SyncOffset(std::int32_t* guestOffset, std::int32_t position) {
+    if (guestOffset && !CopyOut(guestOffset, position))
+        throw std::invalid_argument("u_unescapeAt: unusable offset");
+}
+
+std::int32_t Decode(Icu::UnescapeCharacterAt characterAt, std::int32_t& position, std::int32_t* guestOffset,
+                    std::int32_t length, void* context) {
     const auto start = position;
     if (position < 0 || position >= length) return -1;
     if (!characterAt) throw std::invalid_argument("u_unescapeAt: null callback");
-    const auto initial = characterAt(position++, context);
+    const auto initialPos = position++;
+    SyncOffset(guestOffset, position);
+    const auto initial = characterAt(initialPos, context);
     bool braces = false;
     int minimum = 0;
     int maximum = 0;
@@ -66,7 +194,10 @@ std::int32_t Decode(Icu::UnescapeCharacterAt characterAt, std::int32_t& position
         minimum = 1;
         braces = position < length && characterAt(position, context) == u'{';
         maximum = braces ? 8 : 2;
-        if (braces) ++position;
+        if (braces) {
+            ++position;
+            SyncOffset(guestOffset, position);
+        }
         break;
     default:
         if (initial >= u'0' && initial <= u'7') {
@@ -86,22 +217,28 @@ std::int32_t Decode(Icu::UnescapeCharacterAt characterAt, std::int32_t& position
             if (digit < 0) break;
             value = value * base + digit;
             ++position;
+            SyncOffset(guestOffset, position);
             ++digits;
         }
         if (digits < minimum || (braces && last != u'}') || value > 0x10ffff) {
             position = start;
+            SyncOffset(guestOffset, position);
             return -1;
         }
-        if (braces) ++position;
+        if (braces) {
+            ++position;
+            SyncOffset(guestOffset, position);
+        }
         if (IsLead(value) && position < length) {
             auto ahead = position + 1;
             std::int32_t tail = characterAt(position, context);
             if (tail == u'\\' && ahead < length) {
                 const auto limit = ahead + std::min<std::int32_t>(11, length - ahead);
-                tail = Decode(characterAt, ahead, limit, context);
+                tail = Decode(characterAt, ahead, nullptr, limit, context);
             }
             if (IsTrail(tail)) {
                 position = ahead;
+                SyncOffset(guestOffset, position);
                 return Supplementary(value, tail);
             }
         }
@@ -119,11 +256,17 @@ std::int32_t Decode(Icu::UnescapeCharacterAt characterAt, std::int32_t& position
     default: break;
     }
     const bool control = initial == u'c' && position < length;
-    std::int32_t result = control ? characterAt(position++, context) : initial;
+    std::int32_t result = initial;
+    if (control) {
+        const auto ctrlPos = position++;
+        SyncOffset(guestOffset, position);
+        result = characterAt(ctrlPos, context);
+    }
     if (IsLead(result) && position < length) {
         const auto tail = characterAt(position, context);
         if (IsTrail(tail)) {
             ++position;
+            SyncOffset(guestOffset, position);
             result = Supplementary(result, tail);
         }
     }
@@ -140,12 +283,13 @@ extern "C" {
 
 std::int32_t APS5_VABI u_unescapeAt_nid_postfix(Icu::UnescapeCharacterAt characterAt, std::int32_t* offset, std::int32_t length, void* context) {
     if (!offset) APS5_INVALID_ARG_EX;
-    std::int32_t probed = 0;
-    const int savedErrno = errno;
-    const bool usable = GuestCopyIn_nid_no_patch(&probed, offset, sizeof(probed)) && GuestCopyOut_nid_no_patch(offset, &probed, sizeof(probed));
-    errno = savedErrno;
-    if (!usable) throw std::invalid_argument("u_unescapeAt: unusable offset");
-    return Decode(characterAt, *offset, length, context);
+    std::int32_t position = 0;
+    if (!CopyIn(offset, position) || !Writable(offset, sizeof(*offset)))
+        throw std::invalid_argument("u_unescapeAt: unusable offset");
+    if (position < 0 || position >= length) return -1;
+    if (!characterAt || !IsExecutableAddress(reinterpret_cast<const void*>(characterAt)))
+        throw std::invalid_argument("u_unescapeAt: invalid callback");
+    return Decode(characterAt, position, offset, length, context);
 }
 
 std::int32_t APS5_VABI u_unescape_nid_postfix(const char* guestSource, char16_t* guestDestination, std::int32_t capacity) {
@@ -164,8 +308,8 @@ std::int32_t APS5_VABI u_unescape_nid_postfix(const char* guestSource, char16_t*
         filled = (std::max)(filled, static_cast<std::size_t>(index) + 1);
     };
     const auto flush = [&] {
-        const int savedErrno = errno;
-        CopyGuest(GuestCopyOut_nid_no_patch(guestDestination, output.data(), filled * sizeof(char16_t)), savedErrno, "unwritable destination");
+        if (filled > 0 && !CopyOutBytes(guestDestination, output.data(), filled * sizeof(char16_t)))
+            throw std::invalid_argument("u_unescape: unwritable destination");
     };
     const auto room = [&](std::int32_t used) {
         if (destination && static_cast<std::int64_t>(capacity) - used < std::numeric_limits<std::int32_t>::min())
@@ -181,7 +325,7 @@ std::int32_t APS5_VABI u_unescape_nid_postfix(const char* guestSource, char16_t*
             continue;
         }
         if (written != segment) room(segment);
-        const auto value = Decode(ByteAt, position, length, const_cast<char*>(source));
+        const auto value = Decode(ByteAt, position, nullptr, length, const_cast<char*>(source));
         if (value < 0) {
             if (destination && capacity > 0) put(0, 0);
             flush();
