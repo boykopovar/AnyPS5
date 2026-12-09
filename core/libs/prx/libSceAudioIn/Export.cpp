@@ -147,6 +147,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
             delay = std::chrono::milliseconds(milliseconds);
         }
     }
+    const auto muteGeneration = HostAudioInMuteState_nid_no_patch() >> 1;
     const auto opened = audioin::detail::openWithin(OPEN_LIMIT,
         [selectedName, desired, delay]() mutable {
             SDL_AudioSpec obtained{};
@@ -159,7 +160,10 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         [](std::uint32_t device) { SDL_CloseAudioDevice(device); },
         [] { g_openStalled.store(true, std::memory_order_release); },
         [] { g_openStalled.store(false, std::memory_order_release); });
-    if (opened.device != 0 && !named) return {opened.device, std::move(selectedName)};
+    if (opened.device != 0) {
+        g_captureMuteGenerations.Observe(opened.device, muteGeneration);
+        if (!named) return {opened.device, std::move(selectedName)};
+    }
     return {opened.device};
 }
 
