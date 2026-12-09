@@ -124,7 +124,32 @@ extern "C" _Unwind_Reason_Code APS5_VABI __gcc_personality_v0_nid_postfix(
     return _URC_CONTINUE_UNWIND;
 }
 
-#ifndef __APPLE__
+#if defined(__linux__)
+#include <dlfcn.h>
+
+using HostPersonality = _Unwind_Reason_Code (*)(int, _Unwind_Action, std::uint64_t, _Unwind_Exception*, _Unwind_Context*);
+
+static _Unwind_Reason_Code CallNextPersonality(HostPersonality next, int version, _Unwind_Action actions, std::uint64_t exceptionClass, _Unwind_Exception* exception, _Unwind_Context* context) {
+    if (!next) return (actions & _UA_SEARCH_PHASE) ? _URC_FATAL_PHASE1_ERROR : _URC_FATAL_PHASE2_ERROR;
+    return next(version, actions, exceptionClass, exception, context);
+}
+
+extern "C" _Unwind_Reason_Code __gxx_personality_v0(
+    int version, _Unwind_Action actions, std::uint64_t exceptionClass,
+    _Unwind_Exception* exception, _Unwind_Context* context
+) {
+    static const auto next = reinterpret_cast<HostPersonality>(dlsym(RTLD_NEXT, "__gxx_personality_v0"));
+    return CallNextPersonality(next, version, actions, exceptionClass, exception, context);
+}
+
+extern "C" _Unwind_Reason_Code __gcc_personality_v0(
+    int version, _Unwind_Action actions, std::uint64_t exceptionClass,
+    _Unwind_Exception* exception, _Unwind_Context* context
+) {
+    static const auto next = reinterpret_cast<HostPersonality>(dlsym(RTLD_NEXT, "__gcc_personality_v0"));
+    return CallNextPersonality(next, version, actions, exceptionClass, exception, context);
+}
+#elif !defined(__APPLE__)
 extern "C" _Unwind_Reason_Code __gxx_personality_v0(
     int version, _Unwind_Action actions, std::uint64_t exceptionClass,
     _Unwind_Exception* exception, _Unwind_Context* context
