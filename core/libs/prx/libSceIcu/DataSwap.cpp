@@ -149,11 +149,6 @@ std::int32_t SwapNormalization(const UDataSwapper* ds, const void* inData, std::
     return 0;
 }
 
-U_CAPI int32_t U_EXPORT2 utrie_swapAnyVersion(const UDataSwapper *ds, const void *inData, int32_t length, void *outData,
-    UErrorCode *pErrorCode);
-U_CAPI int32_t U_EXPORT2 ucptrie_swap(const UDataSwapper *ds, const void *inData, int32_t length, void *outData,
-    UErrorCode *pErrorCode);
-
 template<auto Function>
 std::int32_t Run(const UDataSwapper* swapper, const void* inData, std::int32_t length, void* outData, std::int32_t* status) {
     const Session session(swapper);
