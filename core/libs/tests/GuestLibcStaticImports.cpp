@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -167,6 +168,23 @@ void TestMtxTrylock() {
     }).join();
 
     _Mtx_destroy_nid_postfix(&recMutex);
+
+    alignas(8) unsigned char destroyed[128] = {};
+    void* staleHandle = destroyed;
+    Require(_Mtx_trylock_nid_postfix(&staleHandle) == 4);
+
+    void* lazyHandle = nullptr;
+    Require(_Mtx_trylock_nid_postfix(&lazyHandle) == threadSuccess && lazyHandle != nullptr);
+    Require(_Mtx_trylock_nid_postfix(&lazyHandle) == threadBusy);
+    Require(_Mtx_unlock_nid_postfix(&lazyHandle) == threadSuccess);
+    _Mtx_destroy_nid_postfix(&lazyHandle);
+
+    void* destroyedHandle = nullptr;
+    Require(_Mtx_init_nid_postfix(&destroyedHandle, mutexTryable) == threadSuccess && destroyedHandle != nullptr);
+    _Mtx_destroy_nid_postfix(&destroyedHandle);
+    Require(_Mtx_trylock_nid_postfix(&destroyedHandle) == 4);
+    _Mtx_destroy_nid_postfix(&destroyedHandle);
+    Require(_Mtx_trylock_nid_postfix(&destroyedHandle) == 4);
 }
 
 void TestLibcxxStreambufDefaults() {
@@ -257,7 +275,28 @@ static void TestLibcxxRegexDot() {
     }
 }
 
+void TestLibcxxStreambufMetadata() {
+    std::array<std::uint64_t, 8> buffer{};
+    buffer.fill(0x1020304050607080);
+    const auto original = buffer;
+    std::uint64_t locale = 0x1122334455667788;
+    _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(buffer.data(), &locale);
+    Require(buffer == original && locale == 0x1122334455667788);
+
+    const auto& type = _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix;
+    Require(std::strcmp(type.name, "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE") == 0);
+    const auto addressPoint = reinterpret_cast<std::uintptr_t>(type.vtable);
+    Require(addressPoint >= sizeof(void*));
+    const void* metatype = nullptr;
+    std::memcpy(&metatype, reinterpret_cast<const void*>(addressPoint - sizeof(metatype)), sizeof(metatype));
+    Require(metatype != nullptr);
+    LibcException::ClassTypeRecord metatypeRecord{};
+    std::memcpy(&metatypeRecord, metatype, sizeof(metatypeRecord));
+    Require(std::strcmp(metatypeRecord.name, "N10__cxxabiv117__class_type_infoE") == 0);
+}
+
 int main() {
+    TestLibcxxStreambufMetadata();
     TestLibcxxRegexDot();
     TestNearbyintf();
     TestLibcxxErrorCategory();
