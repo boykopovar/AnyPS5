@@ -8999,7 +8999,7 @@ bool StorageTexture::unitSettled(std::uint32_t unit) const {
 }
 
 bool StorageTexture::unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const {
-    if (!originalHolds(from, static_cast<std::size_t>(to - from))) return baselineHeld() && matchesBaseline(unit, from, to);
+    if (!originalHolds(from, static_cast<std::size_t>(to - from))) return baselineHeld() && !baselineDue[unit] && matchesBaseline(unit, from, to);
     if (original.size() != guestBytes) return false;
     const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
     return GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(offset, static_cast<std::size_t>(to - from)));
