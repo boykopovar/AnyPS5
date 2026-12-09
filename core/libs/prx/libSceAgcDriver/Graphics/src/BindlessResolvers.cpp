@@ -103,7 +103,13 @@ bool GuestBindlessMemory::Armed(std::uint64_t address, std::size_t bytes) {
 }
 
 bool GuestBindlessMemory::Watched(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
     return GuestMemory::Watched(address, bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {

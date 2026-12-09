@@ -325,7 +325,7 @@ void TextureService::PushNotice(std::uint64_t begin, std::uint64_t end, HeapNoti
     if (!noticesRegistered.load(std::memory_order_acquire)) return;
     if (kind == HeapNotice::Driver && storingImage != nullptr) image = storingImage;
     if ((kind == HeapNotice::Device || kind == HeapNotice::Driver) && image != nullptr) {
-        NoteDeviceWrite(begin, end, image);
+        NoteDeviceWrite(begin, end, image, kind);
         return;
     }
     if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
@@ -335,9 +335,9 @@ std::uint64_t TextureService::ReprovedTotal() {
     return reprovedTotal.load(std::memory_order_relaxed);
 }
 
-void TextureService::NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image) {
+void TextureService::NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image, HeapNotice kind) {
     if (!noticesRegistered.load(std::memory_order_acquire) || !HeldRange(begin, end)) return;
-    noticeCounts[static_cast<std::size_t>(HeapNotice::Device)].fetch_add(1u, std::memory_order_relaxed);
+    noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
     std::lock_guard lock(deviceNoticeMutex);
     deviceNotices.insert(DeviceNotice{begin, end, image});
 }
@@ -1613,13 +1613,22 @@ void TextureService::reproveDirty(Recorder& recorder, Lock& lock) {
     if (dirtyKeys.empty()) return;
     const auto started = std::chrono::steady_clock::now();
     auto keys = std::exchange(dirtyKeys, {});
-    for (const auto& key : keys) {
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        const auto& key = keys[index];
         auto found = entries.find(key);
         if (found == entries.end() || !found->second.dirty) continue;
         found->second.dirty = false;
         ++totals.reproved;
         reprovedTotal.fetch_add(1u, std::memory_order_relaxed);
-        replace(key, recorder, lock);
+        try {
+            replace(key, recorder, lock);
+        } catch (...) {
+            if (!lock.owns_lock()) lock.lock();
+            if (const auto failed = entries.find(key); failed != entries.end()) failed->second.dirty = true;
+            dirtyKeys.insert(dirtyKeys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(index), keys.end());
+            totals.reproveNanoseconds += Elapsed(started);
+            throw;
+        }
     }
     totals.reproveNanoseconds += Elapsed(started);
 }

@@ -595,6 +595,7 @@ public:
         ++commits;
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
         if (reused.contains(image)) image = (image + Remapped) % DistinctImages;
+        if (throwing.contains(image)) throw std::logic_error("the test resolver fails this commit");
         BindlessResolution resolution;
         resolution.value = DeviceImageValue{0u, prepared.key[2] & 0xffu, 0u, 0u};
         resolution.owner = owners[image];
@@ -622,6 +623,7 @@ public:
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
+    std::set<std::uint32_t> throwing;
     std::set<std::uint32_t> dcc;
     std::set<std::uint32_t> follows;
     const void* Owner(std::uint32_t image) const { return owners[image].get(); }
@@ -1714,6 +1716,24 @@ void lateBindingTests(const Device& device) {
     service.Serve(served, recorder);
     Require(service.Totals().reproved - afterMoveQuiet.reproved == perImage, "entries replaced by a re-prove that views another image were not found again by a title write over their surface");
 
+    const auto failing = 22u;
+    const auto beforeFailure = service.Totals();
+    fixture.resolver->throwing = {failing};
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(failing) + 64u, texels) && fixture.memory->TitleWrite(fixture.resolver->Surface(failing + 1u) + 64u, texels), "title writes to two armed surfaces did not fire");
+    bool failed = false;
+    try {
+        service.Serve(served, recorder);
+    } catch (const std::logic_error&) {
+        failed = true;
+    }
+    Require(failed, "a re-prove whose commit fails did not fail the serve");
+    fixture.resolver->throwing.clear();
+    service.Serve(served, recorder);
+    const auto afterRetry = service.Totals();
+    Require(afterRetry.reproved - beforeFailure.reproved == 2u * perImage + 1u, "re-proves left after a failed one were not kept for the next serve: " + std::to_string(afterRetry.reproved - beforeFailure.reproved) + " re-proves for " + std::to_string(2u * perImage) + " dirty entries and one failure");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == afterRetry.reproved, "a serve after the retried re-proves re-proved entries again");
+
     const auto beforeFollow = service.Totals();
     TextureService::NoteDeviceWrite(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, fixture.resolver->Owner(40u));
     TextureService::NoteDeviceWrite(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, fixture.resolver->Owner(42u));
@@ -1754,6 +1774,9 @@ void lateBindingTests(const Device& device) {
     service.Serve(served, recorder);
     const auto afterStore = service.Totals();
     Require(afterStore.reproved == beforeStore.reproved && afterStore.noticesFollowed - beforeStore.noticesFollowed == perImage, "a driver store-back of the image an entry views re-proved the entry");
+    const auto driverNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::Graphics::HeapNotice::Driver)]; };
+    const auto deviceNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::Graphics::HeapNotice::Device)]; };
+    Require(driverNotices(afterStore) - driverNotices(beforeStore) == 1u && deviceNotices(afterStore) == deviceNotices(beforeStore), "a driver store-back notice was not counted as a driver notice");
     fixture.memory->Touch(fixture.resolver->Surface(40u), 16u);
     TextureService::PushNotice(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::Graphics::HeapNotice::Driver);
     service.Serve(served, recorder);

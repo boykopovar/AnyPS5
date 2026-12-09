@@ -212,7 +212,7 @@ public:
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
     static void PushNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image = nullptr);
-    static void NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image);
+    static void NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image, HeapNotice kind = HeapNotice::Device);
     static std::uint64_t ReprovedTotal();
     static const TextureService* NoticeOwner();
     void ReleaseNotices();
