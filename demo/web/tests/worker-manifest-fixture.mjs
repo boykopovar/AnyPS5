@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
+import { PATCH_LIMIT } from "../batch.mjs";
 import { translate } from "../i18n.mjs";
 
 const bytes = new Uint8Array([1, 2, 3]);
@@ -34,7 +35,7 @@ async function load(release, options = {}) {
     }
   });
   await module.link(async name => {
-    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory() {}, MEMORY_LIMIT: 0 }
+    const exports = name === "./batch.mjs" ? { batchMemoryEstimate() {}, batchOutputDirectory() {}, MEMORY_LIMIT: 0, PATCH_LIMIT }
       : name === "./i18n.mjs" ? { translate }
       : { Archive: options.Archive ?? class {}, CONVERSION_LIMIT: 0, createPackageWriter() {}, packageArchive: options.packageArchive ?? (() => {}) };
     return new vm.SyntheticModule(Object.keys(exports), function() { for (const [key, value] of Object.entries(exports)) this.setExport(key, value); }, { context });
