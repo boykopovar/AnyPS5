@@ -440,7 +440,14 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
 #endif
 
     error.clear();
+#ifdef __APPLE__
+    error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
+#else
     fs::rename(source, destination, error);
+#endif
+#ifndef _WIN32
+    if (error == std::errc::file_exists) return GuestEnotempty;
+#endif
     return error ? FilesystemError(error) : 0;
 }
 }
@@ -1054,6 +1061,13 @@ int APS5_VABI _openat_nid_postfix(int fd, const char* path, int flags, ...) {
     return openat_nid_postfix(fd, path, flags, mode);
 }
 
+
+int APS5_VABI mkfifoat_nid_postfix(int fd, const char* path, std::uint16_t mode) {
+    std::string copy;
+    if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
+    if (fd == GuestAtFdcwd || copy[0] == '/') return mkfifo_nid_postfix(copy.c_str(), mode);
+    NotImplemented_nid_no_patch(__func__);
+}
 
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) {
     std::string copy;

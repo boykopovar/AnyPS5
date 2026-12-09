@@ -148,6 +148,16 @@ int main() {
     Require(sceKernelRead(-1, direct, 1) == static_cast<std::int32_t>(0x80020009u));
     Require(sceKernelWrite(-1, direct, 1) == static_cast<std::int32_t>(0x80020009u));
     Require(sceKernelLseek(-1, 0, 0) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelLseek(-1, 0, 5) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelLseek(-1, 0, 3) == static_cast<std::int32_t>(0x80020009u));
+    Require(sceKernelLseek(descriptor, 0, 5) == static_cast<std::int32_t>(0x80020016u));
+    Require(sceKernelLseek(descriptor, 0, -1) == static_cast<std::int32_t>(0x80020016u));
+    RequirePosixFailure([&] { return lseek_nid_postfix(-1, 0, 5); }, EBADF);
+    const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), 2, 0600);
+    Require(shared >= 0);
+    Require(sceKernelLseek(shared, 0, 5) == static_cast<std::int32_t>(0x80020016u));
+    RequirePosixFailure([&] { return lseek_nid_postfix(shared, 0, -1); }, EINVAL);
+    Require(close_nid_postfix(shared) == 0);
     Require(sceKernelRead(descriptor, nullptr, 1) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelWrite(descriptor, nullptr, 1) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelRead(descriptor, nullptr, 0) == 0);
