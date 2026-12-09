@@ -8482,7 +8482,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
         totalSnapshotBytes += bytes;
         CaptureTrace::Log("draw-snapshot batch=%llu address=%llx bytes=%zu", static_cast<unsigned long long>(recorder.Submissions() + 1), static_cast<unsigned long long>(begin), bytes);
     }
-    if (result == nullptr && !rebound) return {};
+    if (result == nullptr && !rebound && faultRecord == nullptr) return {};
     if (result == nullptr) result = std::make_shared<DrawBindings>();
     writeDrawSets(*result, faultRecord);
     recorder.Keep(result);
@@ -8577,7 +8577,7 @@ ShaderResources::DrawUse::~DrawUse() {
     if (ownRecord != nullptr) ownRecord->store(false, std::memory_order_release);
 }
 
-std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder& recorder) const {
+std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder& recorder, bool separateBindings) const {
     if (!spaceReuse || bda == nullptr || !faultChecks || faultDescriptors.empty()) return {};
     auto use = std::make_shared<DrawUse>();
     if (!ownRecordBusy->exchange(true, std::memory_order_acq_rel)) {
@@ -8586,9 +8586,11 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
     }
     use->record = std::make_shared<BdaResources>(context, faultReportOnly);
     use->record->NoteUse(recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max());
-    use->bindings = std::make_shared<DrawBindings>();
-    writeDrawSets(*use->bindings, use->record.get());
-    recorder.Keep(use->bindings);
+    if (separateBindings) {
+        use->bindings = std::make_shared<DrawBindings>();
+        writeDrawSets(*use->bindings, use->record.get());
+        recorder.Keep(use->bindings);
+    }
     return use;
 }
 
