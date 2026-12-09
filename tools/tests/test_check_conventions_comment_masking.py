@@ -91,6 +91,9 @@ class PythonCommentTests(unittest.TestCase):
 
 class CommentRuleTests(unittest.TestCase):
     def findings(self, after):
+        scrubbed = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")
+        saved = {name: os.environ.pop(name) for name in scrubbed if name in os.environ}
+        self.addCleanup(os.environ.update, saved)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
