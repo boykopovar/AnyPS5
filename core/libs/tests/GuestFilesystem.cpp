@@ -1059,6 +1059,10 @@ int main() {
                 Require(lseek_nid_postfix(end, -1, whence) == -1 && *__error_nid_postfix() == 29);
                 Require(sceKernelLseek(end, -100, whence) == static_cast<int>(0x8002001du));
             }
+            for (const int whence : {-1, 3, 4, 5}) {
+                Require(lseek_nid_postfix(end, 0, whence) == -1 && *__error_nid_postfix() == 29);
+                Require(sceKernelLseek(end, 0, whence) == static_cast<int>(0x8002001du));
+            }
         }
         char piped[8]{};
         Require(read_nid_postfix(unseekable[0], piped, sizeof(piped)) == 4 && std::memcmp(piped, "pipe", 4) == 0);
