@@ -72,6 +72,7 @@ struct Port {
     Clock::time_point nextDefaultInputCheck{};
     bool defaultOpenDeferred = false;
     std::optional<std::uint64_t> recoveredMuteState = std::nullopt;
+    std::optional<std::string> timedOutDefaultInput = std::nullopt;
 };
 
 bool isOpen(const Port& port) { return port.used && !port.opening; }
@@ -111,9 +112,11 @@ struct DeviceOpenResult {
     std::string defaultInput;
     bool deferred = false;
     std::uint64_t muteState = 0;
+    std::optional<std::string> timedOutDefaultInput = std::nullopt;
 };
 
-DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const Format& format, std::string_view requestedName) {
+DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const Format& format, std::string_view requestedName,
+                           std::optional<std::string> timedOutDefaultInput = std::nullopt) {
     if (!g_sdlAudio) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) return {};
         g_sdlAudio = true;
@@ -133,14 +136,16 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         selection.kind == audioin::detail::CaptureDeviceMatchKind::Ambiguous) return {};
     std::string selectedName;
     const bool named = selection.kind == audioin::detail::CaptureDeviceMatchKind::Found;
+    if (g_openStalled.load(std::memory_order_acquire)) return {0, {}, !named, 0, std::move(timedOutDefaultInput)};
     if (named) {
         const char* name = SDL_GetAudioDeviceName(selection.index, 1);
         if (!name) return {};
         selectedName = name;
     } else {
         selectedName = defaultInputName();
+        if (timedOutDefaultInput && (selectedName.empty() || selectedName == *timedOutDefaultInput))
+            return {0, {}, false, 0, std::move(timedOutDefaultInput)};
     }
-    if (g_openStalled.load(std::memory_order_acquire)) return {0, {}, !named};
     std::chrono::milliseconds delay{};
     if (const char* stall = std::getenv("ANYPS5_TEST_AUDIO_IN_OPEN_STALL_MS")) {
         const char* end = stall + std::strlen(stall);
@@ -167,6 +172,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         g_captureMuteGenerations.Observe(opened.device, muteState >> 1);
         if (!named) return {opened.device, std::move(selectedName), false, muteState};
     }
+    if (!named && opened.timedOut) return {0, {}, false, 0, std::move(selectedName)};
     return {opened.device};
 }
 
@@ -189,6 +195,7 @@ void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
     const std::uint32_t freq = port.freq;
     const std::uint32_t samples = port.samples;
     const Format format = port.format;
+    auto timedOutDefaultInput = std::move(port.timedOutDefaultInput);
     port.device = 0;
     if (oldDevice != 0) g_captureMuteGenerations.Forget(oldDevice);
     lock.unlock();
@@ -196,10 +203,11 @@ void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
     {
         std::lock_guard openLock(g_openMutex);
         if (oldDevice != 0) SDL_CloseAudioDevice(oldDevice);
-        opened = openDevice(freq, samples, format, {});
+        opened = openDevice(freq, samples, format, {}, std::move(timedOutDefaultInput));
     }
     lock.lock();
     port.device = opened.device;
+    port.timedOutDefaultInput = std::move(opened.timedOutDefaultInput);
     if (opened.device != 0) {
         port.defaultInput = std::move(opened.defaultInput);
         port.defaultOpenDeferred = false;

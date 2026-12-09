@@ -153,8 +153,7 @@ int main() {
         Require(deferredPort > 0 && deferredPort != port && openAttempts == 6 &&
             sceAudioInGetSilentState(deferredPort) == 1,
             "the new default port did not stay silent while the worker was outstanding");
-        Require(sceAudioInClose(port) == 0 && closed == 4, "closing the original port closed a device twice");
-        defaultName = "Restored microphone";
+        defaultName = "Replacement microphone";
         failNextOpen = true;
         const auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
         do {
@@ -164,27 +163,34 @@ int main() {
         Require(openAttempts == 7 && sceAudioInGetSilentState(deferredPort) == 1 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
             "the deferred port did not return silence after its first retry failed");
+        Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 7,
+            "the port retried a default input whose reopen timed out");
         Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 7,
             "the deferred port retried again within a second");
+        defaultName = "Restored microphone";
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        Require(sceAudioInInput(port, block.data()) == 256 && openAttempts == 8 &&
+            std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the timed-out port did not recover after the default input changed");
+        Require(sceAudioInClose(port) == 0 && closed == 5, "the original port did not close its replacement microphone");
         changeMuteDuringOpen = true;
-        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 8 &&
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 9 &&
             sceAudioInGetSilentState(deferredPort) == 0,
             "the deferred default port did not recover after its first retry failed");
         Require(std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
             "the reopened port delivered in-flight PCM across a mute transition");
-        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 9 &&
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 10 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
             "the deferred port did not capture fresh PCM after restarting");
         muteState = FocusReturned + 3;
-        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 9 &&
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 10 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
             "the recovered port did not stay silent while unfocused");
         ++muteState;
-        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 10 &&
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 11 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
             "the recovered port did not start a fresh stream on the next focus return");
-        Require(sceAudioInClose(deferredPort) == 0 && closed == 7, "the deferred port did not close its acquired microphone");
+        Require(sceAudioInClose(deferredPort) == 0 && closed == 8, "the deferred port did not close its acquired microphone");
         std::puts("AudioIn default input tests passed");
         return 0;
     } catch (const std::exception& error) {
