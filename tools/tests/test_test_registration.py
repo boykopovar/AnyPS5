@@ -594,6 +594,66 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 class ScriptRegistrationTests(unittest.TestCase):
+    def test_script_audit_uses_files_present_in_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            for name in ("kept.yml", "removed.yml"):
+                (workflows / name).write_text("jobs:\n  tests:\n    steps:\n      - run: python3 test_kept.py\n", encoding="utf-8")
+            (root / "test_kept.py").touch()
+            removed_test = root / "test_removed.py"
+            removed_test.touch()
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            (workflows / "removed.yml").unlink()
+            removed_test.unlink()
+
+            self.assertEqual(check_test_registration.unrun_scripts(root), (["test_kept.py"], []))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux filename bytes")
+    def test_script_audit_keeps_undecodable_path_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            test_dir = root / "non_utf8_\udcff"
+            test_dir.mkdir()
+            (test_dir / "test_unregistered.py").touch()
+
+            name = "non_utf8_\udcff/test_unregistered.py"
+            self.assertEqual(check_test_registration.unrun_scripts(root), ([name], [name]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires the Linux C locale")
+    def test_script_audit_reads_utf8_paths_in_the_c_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            tools = root / "tools"
+            tools.mkdir()
+            checker = tools / "check_test_registration.py"
+            shutil.copyfile(check_test_registration.__file__, checker)
+            name = "caf\u00e9"
+            test_dir = root / os.fsdecode(name.encode("utf-8"))
+            test_dir.mkdir()
+            (test_dir / "CMakeLists.txt").write_text(
+                'add_test(NAME kept COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/test_kept.py" SelectedTests)\n',
+                encoding="utf-8")
+            (test_dir / "test_kept.py").write_text(
+                "import unittest\n"
+                "class SelectedTests(unittest.TestCase):\n"
+                "    def test_selected(self): pass\n"
+                "class MissedTests(unittest.TestCase):\n"
+                "    def test_missed(self): pass\n", encoding="utf-8")
+            (test_dir / "test_lost.py").touch()
+            (root / os.fsdecode("test_caf\u00e9.py".encode("utf-8"))).touch()
+
+            result = subprocess.run([sys.executable, str(checker), "--scripts", "--json"],
+                                    env=dict(os.environ, LC_ALL="C", PYTHONUTF8="0"), capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["unregistered"], [name + "/test_lost.py", "test_caf\u00e9.py"])
+            self.assertEqual(report["unselected"], {name + "/test_kept.py": ["MissedTests"]})
+
     def unrun(self, files):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
