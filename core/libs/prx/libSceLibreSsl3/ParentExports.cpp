@@ -1053,9 +1053,6 @@ APS5_EXPORT("vIZ550rGxVU", SSL_CTX_set_cert_store_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("ECDSA_size_nid_no_patch") "jmp *__imp_ECDSA_size_nid_postfix(%rip)\n");
 APS5_EXPORT("vMPn2lAhggg", ECDSA_size_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("X509_get_pubkey_nid_no_patch") "jmp *__imp_X509_get_pubkey_nid_postfix(%rip)\n");
-APS5_EXPORT("vY2bEjTQwD4", X509_get_pubkey_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("X509_STORE_add_cert_nid_no_patch") "jmp *__imp_X509_STORE_add_cert_nid_postfix(%rip)\n");
 APS5_EXPORT("vfV2r97B45A", X509_STORE_add_cert_nid_no_patch);
 
