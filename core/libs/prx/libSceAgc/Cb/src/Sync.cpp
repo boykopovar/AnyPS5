@@ -37,7 +37,7 @@ std::uint32_t* APS5_VABI sceAgcCbReleaseMem(CommandBuffer* buf, std::uint8_t act
         value = gdsOffset | (static_cast<std::uint64_t>(gdsSize) << 16u);
     }
     if (guestAddress != 0) {
-        const auto alignment = dataSelect == 3 ? 8u : 4u;
+        const auto alignment = dataSelect == 2 || dataSelect == 3 ? 8u : 4u;
         guestAddress &= ~(static_cast<std::uintptr_t>(alignment) - 1u);
     }
     std::uint32_t control = gcrControl & 0xfffu;
