@@ -715,6 +715,7 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
         StorageTexture::FlushPending(range.address, range.bytes);
         GuestMemory::FlushGpuWrites(range.address, range.bytes);
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes) || !GuestMemory::Watched(range.address, range.bytes)) return refuse("native multisample depth import requires watched accessible guest memory");
+        GuestMemory::MaterializeKnownZero(range.address, range.bytes);
         range.generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
         if (range.generation == 0u) return refuse("native multisample depth import requires tracked generations");
     }
@@ -1135,6 +1136,14 @@ public:
     DepthSurface(const DepthSurface&) = delete;
     DepthSurface& operator=(const DepthSurface&) = delete;
 
+    std::vector<GuestMemory::UnchangedQuery> mappedParts(const GuestMemory::UnchangedQuery& plane) const {
+        std::shared_lock lock(depthGuardMutex());
+        for (const auto& range : depthGuards()) {
+            if (range.active == active && range.address == plane.address && range.bytes == plane.bytes) return range.live;
+        }
+        return {plane};
+    }
+
     void CheckCurrent() {
         if (target.samples == 1u) return;
         ProveOverwrite();
@@ -1159,7 +1168,7 @@ public:
         bool stencilPlaneAliased = false;
         for (std::size_t index = 0u; index < sampling.initial.size(); ++index) {
             const auto& range = sampling.initial[index];
-            Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes) && GuestMemory::Watched(range.address, range.bytes), "native multisample depth requires watched accessible guest memory");
+            for (const auto& part : mappedParts(range)) Require(GuestMemory::Accessible(reinterpret_cast<const void*>(part.address), part.bytes) && GuestMemory::Watched(part.address, part.bytes), "native multisample depth requires watched accessible guest memory");
             if (recorder != nullptr && !(index == 1u && queuedFill) && !(index == 2u && queuedStencilFill) && recorder->PendingWriteOverlaps(range.address, range.bytes)) {
                 Require(!recorder->PendingStoreOverlaps(range.address, range.bytes), "external GPU writes over native multisample depth are not implemented");
                 const auto settled = GuestMemory::TrackerGeneration();
@@ -1191,6 +1200,7 @@ public:
             if (stencilPlaneAliased) sampling.aliasStencil = *stencilClearValue;
             else Require(gpuFill || stencilStored || GuestMemory::StoredAllSince_nid_no_patch(plane.address, plane.bytes, stencilClearGeneration), "native multisample stencil plane fill has no complete tracked store");
             if (!queuedStencilFill && !stencilPlaneAliased) {
+                Require(GuestMemory::Accessible(reinterpret_cast<const void*>(plane.address), plane.bytes), "native multisample stencil plane fill over memory the guest released is not implemented");
                 const auto* bytes = reinterpret_cast<const std::uint8_t*>(plane.address);
                 Require(std::all_of(bytes, bytes + plane.bytes, [&](std::uint8_t value) { return value == *stencilClearValue; }), "native multisample stencil plane does not hold its fill value");
             }
@@ -1219,6 +1229,7 @@ public:
                 if (clearedPlane(index)) current[index].generation = GuestMemory::CollectWritesUncached(current[index].address, current[index].bytes);
             }
             std::vector<std::uint32_t> words(queuedFill ? 1u : metadata.bytes / sizeof(std::uint32_t), queuedFill ? *clearPattern : 0u);
+            Require(queuedFill || GuestMemory::Accessible(reinterpret_cast<const void*>(metadata.address), metadata.bytes), "native multisample depth clear over HTILE the guest released is not implemented");
             if (!queuedFill) std::memcpy(words.data(), reinterpret_cast<const void*>(metadata.address), metadata.bytes);
             for (const auto word : words) {
                 Require(htileProvesClear(word, target.htileDepthOnly, clearDepth), "native multisample depth completed HTILE does not prove its clear value");
