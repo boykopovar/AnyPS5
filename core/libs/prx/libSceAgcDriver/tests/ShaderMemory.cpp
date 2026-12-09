@@ -5714,6 +5714,42 @@ void verifyImageTableBulkKeyScan() {
     require(snapshot.keys == 4u && snapshot.codes[0] == snapshot.codes[3] && snapshot.codes[0] != snapshot.codes[1] && snapshot.codes[2] == outside, "image table bulk key scan: the narrowed codes are wrong");
 }
 
+void verifyImageTableKeyScanScale() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Positions = 409;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    alignas(4096) static std::array<std::array<std::uint32_t, 8>, 65536> heap{};
+    alignas(4096) static std::array<std::array<std::uint32_t, 4>, Positions> keys{};
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[0];
+    for (auto& key : keys) key = {0u, 1u, 0u, 0u};
+    const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
+    const auto capture = [&](std::uint32_t records) {
+        FillTableSrt(guest, heap.data(), 32u, records);
+        const auto keyV = TableV(keys.data(), 16u, Positions);
+        std::copy(keyV.begin(), keyV.end(), guest.srt.begin() + 8);
+        const auto userData = TableUserData(guest);
+        const auto request = TableRequest(TableMaterialCode, userData);
+        CountingMemory memory;
+        SrtRuntime runtime;
+        runtime.userData = request.context.userData;
+        runtime.shaderBase = request.shader.codeAddress;
+        runtime.userContext = &memory;
+        runtime.readMemory = &CountingRead;
+        runtime.readSpecializationMemory = &CountingRead;
+        runtime.accessible = &CountingAccessible;
+        runtime.readWords = &CountingReadWords;
+        return CaptureResources(request, runtime)->snapshot.tables.tables.at(0);
+    };
+    const auto large = capture(65536u);
+    require(large.keys == 65536u && large.codes[0] != outside && large.codes[1] != outside && large.codes[2] == outside, "image table key scan scale: a 409-position key buffer did not narrow a 65,536-record column");
+    const auto small = capture(1024u);
+    require(small.keys == 1024u && small.codes[0] != outside && small.codes[2] != outside, "image table key scan scale: a 409-position key buffer narrowed a 1,024-record column");
+}
+
 void verifyImageTables() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -11425,6 +11461,7 @@ void verifyCoherentBufferAccesses() {
         std::map<std::uint32_t, std::string> names;
         std::map<std::uint32_t, std::vector<std::uint32_t>> decorations;
         std::vector<std::string> loads;
+        std::vector<std::uint32_t> loadElements;
         std::vector<std::string> stores;
     };
     const auto compile = [&](bool invalidate, bool glcLoad, bool glcStore) {
@@ -11449,6 +11486,8 @@ void verifyCoherentBufferAccesses() {
         const auto words = Recompile(request).spirv;
         Module module;
         std::map<std::uint32_t, std::uint32_t> bases;
+        std::map<std::uint32_t, std::uint32_t> elements;
+        std::map<std::uint32_t, std::uint32_t> constants;
         const auto base = [&](std::uint32_t pointer) {
             const auto found = bases.find(pointer);
             const auto variable = found == bases.end() ? pointer : found->second;
@@ -11461,11 +11500,19 @@ void verifyCoherentBufferAccesses() {
             require(count != 0 && count <= words.size() - cursor, "coherent buffers: truncated SPIR-V instruction");
             if (opcode == spv::OpName) module.names[words[cursor + 1]] = reinterpret_cast<const char*>(&words[cursor + 2]);
             if (opcode == spv::OpDecorate) module.decorations[words[cursor + 1]].push_back(words[cursor + 2]);
+            if (opcode == spv::OpConstant && count == 4u) constants[words[cursor + 2]] = words[cursor + 3];
             if (opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain) {
                 const auto found = bases.find(words[cursor + 3]);
                 bases[words[cursor + 2]] = found == bases.end() ? words[cursor + 3] : found->second;
+                const auto element = elements.find(words[cursor + 3]);
+                const auto index = count > 4u ? constants.find(words[cursor + 4]) : constants.end();
+                elements[words[cursor + 2]] = element != elements.end() ? element->second : index != constants.end() ? index->second : UINT32_MAX;
             }
-            if ((opcode == spv::OpLoad || opcode == spv::OpAtomicLoad) && base(words[cursor + 3]).starts_with("buffers")) module.loads.push_back(base(words[cursor + 3]));
+            if ((opcode == spv::OpLoad || opcode == spv::OpAtomicLoad) && base(words[cursor + 3]).starts_with("buffers")) {
+                module.loads.push_back(base(words[cursor + 3]));
+                const auto element = elements.find(words[cursor + 3]);
+                module.loadElements.push_back(element == elements.end() ? UINT32_MAX : element->second);
+            }
             if (opcode == spv::OpStore && base(words[cursor + 1]).starts_with("buffers")) module.stores.push_back(base(words[cursor + 1]));
             cursor += count;
         }
@@ -11494,7 +11541,12 @@ void verifyCoherentBufferAccesses() {
     require(declared(store, "buffers_coherent") && decorated(store, "buffers_coherent", spv::DecorationCoherent), "coherent buffers: a GLC store has no coherent buffer array");
     require(!decorated(store, "buffers", spv::DecorationCoherent), "coherent buffers: a GLC store makes the loads without GLC coherent");
     require(decorated(store, "buffers", spv::DecorationAliased) && decorated(store, "buffers_coherent", spv::DecorationAliased), "coherent buffers: the two buffer arrays are not decorated Aliased");
-    require(only(store.loads, "buffers"), "coherent buffers: a load without GLC goes through the coherent buffer array");
+    std::vector<std::string> loadsOfLoadedBuffer;
+    for (std::size_t index = 0; index < store.loads.size(); ++index) {
+        if (store.loadElements[index] == 0u) loadsOfLoadedBuffer.push_back(store.loads[index]);
+        else require(store.loadElements[index] == 1u && store.loads[index] == "buffers_coherent", "coherent buffers: the partial-word update of a GLC store reads through the buffer array without Coherent");
+    }
+    require(only(loadsOfLoadedBuffer, "buffers"), "coherent buffers: a load without GLC goes through the coherent buffer array");
     require(only(store.stores, "buffers_coherent"), "coherent buffers: a GLC store goes through the buffer array without Coherent");
 
     const auto load = compile(false, true, false);
@@ -12102,6 +12154,11 @@ void verifyBdaReadFallbackFunctions() {
             std::size_t lookupFaults = 0;
             std::size_t lookupVariables = 0;
             std::size_t readerLookups = 0;
+            std::map<std::uint32_t, std::uint32_t> roots;
+            const auto root = [&](std::uint32_t pointer) {
+                const auto found = roots.find(pointer);
+                return names[found == roots.end() ? pointer : found->second];
+            };
             for (std::size_t cursor = 5; cursor < five.size();) {
                 const auto length = five[cursor] >> 16u;
                 require(length != 0 && length <= five.size() - cursor, "BDA read functions: truncated SPIR-V instruction");
@@ -12114,7 +12171,11 @@ void verifyBdaReadFallbackFunctions() {
                         ++definitions[function];
                     }
                 }
-                if (op == spv::OpAtomicCompareExchange || op == spv::OpAtomicOr) ++faultClaims;
+                if (op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) {
+                    const auto found = roots.find(five[cursor + 3]);
+                    roots[five[cursor + 2]] = found == roots.end() ? five[cursor + 3] : found->second;
+                }
+                if ((op == spv::OpAtomicCompareExchange || op == spv::OpAtomicOr) && !root(five[cursor + 3]).starts_with("buffers")) ++faultClaims;
                 if (op == spv::OpFunctionCall && function == "main" && names[five[cursor + 3]] == "get_bda_pointer") ++mainLookups;
                 if (op == spv::OpFunctionCall && function == "main") {
                     const auto& callee = names[five[cursor + 3]];
@@ -14726,6 +14787,7 @@ int main(int argc, char** argv) {
             verifyImageTableBulkReads();
             verifyImageTableScratchReuse();
             verifyImageTableBulkKeyScan();
+            verifyImageTableKeyScanScale();
             verifyImageTableSrtKey();
             verifyImageTableMaskedOffset();
             verifyImageTableFirstLaneScale();

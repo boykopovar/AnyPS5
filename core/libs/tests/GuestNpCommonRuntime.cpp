@@ -2076,6 +2076,15 @@ void TestUtilGuestPointers() {
         "a source larger than one chunk is encoded whole");
     Require(sceNpUtilHttpUrlEncode(nullptr, 0, page.End() - 2, SIZE_MAX, &length) == NpUtilInvalid,
         "an oversized source length is refused without allocating it");
+    std::uint32_t encodeSize = 71;
+    errno = 71;
+    Require(sceNpJwsHs256GetEncodeSize(4, &encodeSize) == 0 && encodeSize == 0x66 && errno == 71, "a writable encode size is stored and keeps errno");
+    Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(0x10)) == NpUtilInvalid && errno == 71,
+        "an unmapped encode size is refused and keeps errno");
+    GuardedPage readOnly;
+    readOnly.ReadOnly();
+    Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(readOnly.End() - sizeof(std::uint32_t))) == NpUtilInvalid && errno == 71,
+        "a read-only encode size is refused and keeps errno");
 }
 
 void TestGuestHexPointers() {

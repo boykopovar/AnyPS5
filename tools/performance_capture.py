@@ -179,6 +179,7 @@ def validate_trace(raw, summary, process):
         raise ValueError("native trace exceeds its event limit")
     trace = trace_digest.Trace(document)
     process_names, presents = [], []
+    loss_markers = set()
     for event in events:
         if type(event.get("pid")) is not int or event["pid"] != process:
             raise ValueError("native trace process identity differs from its filename")
@@ -197,6 +198,8 @@ def validate_trace(raw, summary, process):
             if type(present) is not int or not 0 <= present <= UINT64_MAX:
                 raise ValueError("native trace present identity must fit uint64")
             presents.append((event["ts"], present))
+        elif event.get("name") == "trace buffer full" and event.get("ph") == "i":
+            loss_markers.add(trace.name(event["tid"]))
     if process_names != ["AnyPS5"]:
         raise ValueError("native trace must name one AnyPS5 process")
     if len(presents) != summary["presents"]:
@@ -211,6 +214,18 @@ def validate_trace(raw, summary, process):
         raise ValueError("native trace present times differ from its summary window")
     if trace.losses and not summary["trace_dropped"]:
         raise ValueError("native trace reports event losses absent from its summary")
+    if "trace_dropped_threads" in summary:
+        lost_by_name = Counter()
+        for tid, _, lost in trace.losses:
+            lost_by_name[trace.name(tid)] += lost
+        dropped_threads = summary["trace_dropped_threads"]
+        reported = {name: thread["events_lost"] for name, thread in dropped_threads.items()
+                    if thread.get("events_lost")}
+        if (0 < reported.get("gpu", 0) <= UINT64_MAX and "gpu" in trace.threads.values() and "gpu" not in loss_markers
+                and "events_full_after_s" not in dropped_threads["gpu"] and not dropped_threads["gpu"]["totals_full"]):
+            del reported["gpu"]
+        if lost_by_name != reported:
+            raise ValueError("native trace event loss counts differ from its summary")
     return trace
 
 
@@ -279,15 +294,6 @@ def inspect_capture(run_dir, window_kind, window, title_id, content_version=None
                     "native_summary": summary, "process_id": int(match[2]), "warnings": []}
         trace_raw, trace_artifact = read_regular(directory / name, MAX_TRACE_BYTES)
         trace = validate_trace(trace_raw, summary, int(match[2]))
-        if "trace_dropped_threads" in summary:
-            lost_by_name = Counter()
-            for tid, _, lost in trace.losses:
-                lost_by_name[trace.name(tid)] += lost
-            reported = {thread_name: thread["events_lost"]
-                        for thread_name, thread in summary["trace_dropped_threads"].items()
-                        if thread.get("events_lost")}
-            if lost_by_name != reported:
-                raise ValueError("native trace event loss counts differ from its summary")
         warnings, completeness = capture_warnings(summary, trace)
         return {"state": "complete", "reason": "Native window summary and trace were collected.",
                 "native_summary": summary, "process_id": int(match[2]), "warnings": warnings,
