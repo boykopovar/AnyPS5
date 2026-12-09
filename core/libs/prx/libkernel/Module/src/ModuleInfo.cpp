@@ -38,6 +38,7 @@
 #endif
 
 extern "C" std::int32_t ModuleIdForImage_nid_no_patch(const void* native);
+extern "C" bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native);
 
 namespace {
 
@@ -524,12 +525,13 @@ int FillModuleInfo(KernelModule handle, TInfo* info, bool titleOnly) {
     if (!GuestCopyIn_nid_no_patch(&size, &info->st_size, sizeof(size))) return SCE_KERNEL_ERROR_EFAULT;
     if (size != sizeof(TInfo)) return SCE_KERNEL_ERROR_EINVAL;
     for (const auto& image : GuestImages()) {
-        if (ModuleIdForImage_nid_no_patch(image.native) != handle) continue;
+        if (!ModuleHandleNamesImage_nid_no_patch(handle, image.native)) continue;
         if (titleOnly && SystemImage(image)) return SCE_KERNEL_ERROR_EPERM;
         TInfo result{};
         result.st_size = sizeof(TInfo);
 #if defined(_WIN32) || defined(__APPLE__)
         if (!Fill(image.address, result)) return SCE_KERNEL_ERROR_ESRCH;
+        if constexpr (std::is_same_v<TInfo, ModuleInfoEx>) result.id = handle;
 #else
         ImageSearch<TInfo> search{image.address, &result, false};
         dl_iterate_phdr(FindImage<TInfo>, &search);

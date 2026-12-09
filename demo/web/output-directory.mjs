@@ -42,7 +42,14 @@ export class OutputDirectoryTransaction {
     this.#state = "discarding";
     this.#discard = Promise.resolve().then(() => this.parent.removeEntry(this.name, { recursive: true })).then(
       () => { this.#state = "discarded"; },
-      error => { this.#state = "open"; throw error; }
+      error => {
+        if (error?.name === "NotFoundError") {
+          this.#state = "discarded";
+          return;
+        }
+        this.#state = "open";
+        throw error;
+      }
     );
     return this.#discard;
   }
