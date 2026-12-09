@@ -188,8 +188,7 @@ void Blocking() {
     Require(ksem_init_nid_postfix(&id, 0) == 0);
     std::atomic<int> result{-2};
     std::thread waiter([&] { result = ksem_wait_nid_postfix(id); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    Require(result == -2);
+    WaitForRegisteredWaiters(id, 1, [&] { return result != -2; });
     Require(ksem_destroy_nid_postfix(id) == -1 && Error() == Ebusy);
     Require(ksem_post_nid_postfix(id) == 0);
     waiter.join();

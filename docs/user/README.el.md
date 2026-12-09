@@ -8,8 +8,6 @@
 
 [**Μετατροπέας Web**](https://boykopovar.github.io/AnyPS5/) – τα αρχεία παραμένουν στη συσκευή σας.
 
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
-
 Περιλαμβάνει έναν [relinker](../../core/relinker) που μετατρέπει το εκτελέσιμο αρχείο στη εγγενή (native) μορφή του συστήματος-στόχου, καθώς και υλοποιήσεις των [βιβλιοθηκών συστήματος prx](../../core/libs/prx) κατάλληλες για δυναμική σύνδεση (dynamic linking). Χωρίς εξομοίωση (emulation) ή ξεχωριστή διεργασία κατά τον χρόνο εκτέλεσης.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Χρήση](USAGE.md), [Οδηγίες μεταγλώττισης (Build)](../dev/BUILD.md), [Αρχιτεκτονική](../dev/ARCHITECTURE.md), [Τεχνικό χρέος του έργου](../dev/TechnicalDebt.md), [Κανόνες στυλ κώδικα](../dev/CONVENTIONS.md), [Πώς να συνεισφέρετε](../../CONTRIBUTING.md)
