@@ -171,7 +171,16 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
 ShaderRecompiler::RecompileResult Relocate(const ShaderRecompiler::RecompileResult& compiled, const void* input, std::uint32_t inputBytes, const std::uint32_t* output) {
     auto result = compiled;
     std::size_t elements = 0;
+    std::size_t tables = 0;
     for (auto& binding : result.bindings) {
+        if (binding.role == ShaderRecompiler::DescriptorRole::FlattenedSrt) {
+            Require(binding.guestDescriptor.size() == Table.size(), "dispatch move: the program's table has another shape");
+            const auto in = BufferDescriptor(input, inputBytes);
+            const auto out = BufferDescriptor(output, Bytes);
+            std::copy(in.begin(), in.end(), binding.guestDescriptor.begin());
+            std::copy(out.begin(), out.end(), binding.guestDescriptor.begin() + 4);
+            ++tables;
+        }
         if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
         Require(binding.guestDescriptor.size() == static_cast<std::size_t>(binding.count) * 4u && binding.bufferWritten.size() == binding.count, "dispatch move: the program's buffer bindings have another shape");
         for (std::uint32_t element = 0; element < binding.count; ++element, ++elements) {
@@ -180,6 +189,7 @@ ShaderRecompiler::RecompileResult Relocate(const ShaderRecompiler::RecompileResu
         }
     }
     Require(elements == 2, "dispatch move: the program does not bind an input and an output");
+    Require(tables == 1, "dispatch move: the program does not bind its table once");
     return result;
 }
 
