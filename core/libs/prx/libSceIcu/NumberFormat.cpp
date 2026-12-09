@@ -22,6 +22,9 @@ constexpr std::int32_t MemoryAllocationError = 7;
 constexpr std::int32_t BufferOverflowError = 15;
 constexpr std::int32_t StringNotTerminatedWarning = -124;
 constexpr std::int32_t StyleCount = 17;
+constexpr std::int32_t PatternDecimalStyle = 0;
+constexpr std::int32_t PatternRulebasedStyle = 6;
+constexpr std::int32_t MaxSymbolId = 27;
 constexpr std::int32_t StackBufferCapacity = 256;
 
 struct FormatSlot {
@@ -38,6 +41,10 @@ std::unordered_map<const void*, std::shared_ptr<FormatSlot>> g_openFormats;
 
 bool IsSupportedStyle(std::int32_t style) {
     return style >= 0 && style < StyleCount;
+}
+
+bool StyleUsesPattern(std::int32_t style) {
+    return style == PatternDecimalStyle || style == PatternRulebasedStyle;
 }
 
 std::shared_ptr<FormatSlot> AcquireFormat(const void* fmt) {
@@ -131,9 +138,10 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
 }
 
 void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
-                         std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
+                         std::int32_t length, std::int32_t outgoingStatus, const char* caller,
+                         bool copyOnOverflow = true) {
     if (!destination || capacity <= 0) return;
-    if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
+    if (outgoingStatus > 0 && (!copyOnOverflow || outgoingStatus != BufferOverflowError)) return;
     std::int32_t toCopy = 0;
     if (outgoingStatus == BufferOverflowError || outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
         toCopy = capacity;
@@ -165,7 +173,7 @@ void PublishFormat(std::shared_ptr<FormatSlot> slot, std::int32_t* status, std::
 
 template<typename Fn>
 std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std::int32_t incoming,
-                               std::int32_t& outgoing, const char* caller, Fn&& fn) {
+                               std::int32_t& outgoing, const char* caller, Fn&& fn, bool copyOnOverflow = true) {
     if (capacity == 0) {
         outgoing = incoming;
         return fn(nullptr, 0, &outgoing);
@@ -178,7 +186,7 @@ std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std
         (probeStatus == BufferOverflowError || probeStatus == StringNotTerminatedWarning || len >= StackBufferCapacity);
     if (!needRetry) {
         outgoing = probeStatus;
-        CopyFormattedOutput(destination, capacity, stackBuffer, len, outgoing, caller);
+        CopyFormattedOutput(destination, capacity, stackBuffer, len, outgoing, caller, copyOnOverflow);
         return len;
     }
     const std::size_t hostCapacity = static_cast<std::size_t>(
@@ -186,7 +194,7 @@ std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std
     std::vector<char16_t> hostBuffer(hostCapacity);
     outgoing = incoming;
     const std::int32_t fullLen = fn(hostBuffer.data(), static_cast<std::int32_t>(hostCapacity), &outgoing);
-    CopyFormattedOutput(destination, capacity, hostBuffer.data(), fullLen, outgoing, caller);
+    CopyFormattedOutput(destination, capacity, hostBuffer.data(), fullLen, outgoing, caller, copyOnOverflow);
     return fullLen;
 }
 
@@ -202,18 +210,19 @@ UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_
         WriteStatus(status, incoming, Icu::UnsupportedError, __func__);
         return nullptr;
     }
-    if (patternLength < -1 || (!pattern && patternLength > 0)) {
-        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
-        return nullptr;
-    }
-
     std::u16string hostPattern;
     const char16_t* patternPtr = nullptr;
     std::int32_t hostPatternLen = 0;
-    if (pattern) {
-        hostPattern = ReadGuestU16String(pattern, patternLength, __func__);
-        patternPtr = hostPattern.c_str();
-        hostPatternLen = static_cast<std::int32_t>(hostPattern.size());
+    if (StyleUsesPattern(style)) {
+        if (patternLength < -1 || (!pattern && patternLength > 0)) {
+            WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+            return nullptr;
+        }
+        if (pattern) {
+            hostPattern = ReadGuestU16String(pattern, patternLength, __func__);
+            patternPtr = hostPattern.c_str();
+            hostPatternLen = static_cast<std::int32_t>(hostPattern.size());
+        }
     }
 
     const std::string hostLocale = locale ? ReadGuestCString(locale, -1, __func__) : Icu::DefaultLocaleName();
@@ -228,13 +237,23 @@ UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_
     }
 
     std::int32_t outgoing = incoming;
-    void* rawFmt = Icu::NumberFormatBackend::Open(style, patternPtr, hostPatternLen, hostLocale.c_str(), parseErrorPtr,
-                                                  &outgoing);
-    auto slot = rawFmt ? std::make_shared<FormatSlot>(rawFmt) : nullptr;
+    std::unique_ptr<void, decltype(&Icu::NumberFormatBackend::Close)> rawGuard(
+        Icu::NumberFormatBackend::Open(style, patternPtr, hostPatternLen, hostLocale.c_str(), parseErrorPtr, &outgoing),
+        &Icu::NumberFormatBackend::Close);
     if (parseError && !CopyOut(parseError, &hostParseError, sizeof(hostParseError))) {
         throw std::invalid_argument("unum_open: unwritable parseError");
     }
-    PublishFormat(slot, status, incoming, outgoing, __func__);
+    std::shared_ptr<FormatSlot> slot;
+    try {
+        if (rawGuard) {
+            slot = std::make_shared<FormatSlot>(rawGuard.get());
+            rawGuard.release();
+        }
+        PublishFormat(slot, status, incoming, outgoing, __func__);
+    } catch (const std::bad_alloc&) {
+        WriteStatus(status, incoming, MemoryAllocationError, __func__);
+        return nullptr;
+    }
     return slot ? static_cast<UNumberFormat*>(slot->handle) : nullptr;
 }
 
@@ -254,13 +273,23 @@ UNumberFormat* APS5_VABI unum_clone_nid_postfix(const UNumberFormat* fmt, std::i
         return nullptr;
     }
     std::int32_t outgoing = incoming;
-    void* rawCloned = nullptr;
+    std::unique_ptr<void, decltype(&Icu::NumberFormatBackend::Close)> rawGuard(
+        nullptr, &Icu::NumberFormatBackend::Close);
     {
         std::lock_guard slotLock(sourceSlot->mutex);
-        rawCloned = Icu::NumberFormatBackend::Clone(sourceSlot->handle, &outgoing);
+        rawGuard.reset(Icu::NumberFormatBackend::Clone(sourceSlot->handle, &outgoing));
     }
-    auto clonedSlot = rawCloned ? std::make_shared<FormatSlot>(rawCloned) : nullptr;
-    PublishFormat(clonedSlot, status, incoming, outgoing, __func__);
+    std::shared_ptr<FormatSlot> clonedSlot;
+    try {
+        if (rawGuard) {
+            clonedSlot = std::make_shared<FormatSlot>(rawGuard.get());
+            rawGuard.release();
+        }
+        PublishFormat(clonedSlot, status, incoming, outgoing, __func__);
+    } catch (const std::bad_alloc&) {
+        WriteStatus(status, incoming, MemoryAllocationError, __func__);
+        return nullptr;
+    }
     return clonedSlot ? static_cast<UNumberFormat*>(clonedSlot->handle) : nullptr;
 }
 
@@ -392,7 +421,7 @@ std::int32_t APS5_VABI unum_getSymbol_nid_postfix(const UNumberFormat* format, s
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return 0;
     const auto slot = AcquireFormat(format);
-    if (!slot || (buffer == nullptr ? size != 0 : size < 0)) {
+    if (!slot || symbol < 0 || symbol > MaxSymbolId || (buffer == nullptr ? size != 0 : size < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
@@ -401,10 +430,12 @@ std::int32_t APS5_VABI unum_getSymbol_nid_postfix(const UNumberFormat* format, s
     std::int32_t len = 0;
     {
         std::lock_guard slotLock(slot->mutex);
-        len = RunFormattedQuery(buffer, size, incoming, outgoing, __func__,
-                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
-                                    return Icu::NumberFormatBackend::GetSymbol(slot->handle, symbol, buf, cap, st);
-                                });
+        len = RunFormattedQuery(
+            buffer, size, incoming, outgoing, __func__,
+            [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                return Icu::NumberFormatBackend::GetSymbol(slot->handle, symbol, buf, cap, st);
+            },
+            false);
     }
     WriteStatus(status, incoming, outgoing, __func__);
     return len;

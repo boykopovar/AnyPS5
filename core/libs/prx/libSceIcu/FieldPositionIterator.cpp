@@ -12,6 +12,7 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "fphdlimp.h"
 #include "unicode/fpositer.h"
 #include "unicode/ufieldpositer.h"
 #include <cstdint>
@@ -26,6 +27,7 @@ namespace {
 struct IteratorSlot {
     UFieldPositionIterator* handle;
     std::mutex mutex;
+    bool closed = false;
     explicit IteratorSlot(UFieldPositionIterator* iter) : handle(iter) {}
     ~IteratorSlot() {
         if (handle) ufieldpositer_close(handle);
@@ -33,7 +35,6 @@ struct IteratorSlot {
 };
 
 std::mutex iteratorMutex;
-std::uintptr_t nextIteratorToken = 0x10000;
 std::unordered_map<UFieldPositionIterator*, std::shared_ptr<IteratorSlot>> iterators;
 
 std::shared_ptr<IteratorSlot> LookupIterator(UFieldPositionIterator* fpositer, const char* caller) {
@@ -78,6 +79,7 @@ void StagingFieldPositionIterator::Reset(void* replacement) noexcept {
 FieldPositionIteratorLock AcquireFieldPositionIterator(UFieldPositionIterator* fpositer, const char* caller) {
     auto slot = LookupIterator(fpositer, caller);
     std::unique_lock<std::mutex> slotLock(slot->mutex);
+    if (slot->closed) NotImplemented_nid_no_patch(caller);
     return FieldPositionIteratorLock{std::move(slot), std::move(slotLock)};
 }
 
@@ -91,9 +93,17 @@ StagingFieldPositionIterator CreateStagingFieldPositionIterator(std::int32_t* st
 
 void CommitFieldPositionIterator(FieldPositionIteratorLock& locked, StagingFieldPositionIterator& staging) noexcept {
     auto* slot = static_cast<IteratorSlot*>(locked.owner.get());
-    auto* replacement = static_cast<UFieldPositionIterator*>(staging.native);
-    staging.native = slot->handle;
-    slot->handle = replacement;
+    auto* target = reinterpret_cast<icu::FieldPositionIterator*>(slot->handle);
+    auto* source = reinterpret_cast<icu::FieldPositionIterator*>(staging.native);
+    UErrorCode status = U_ZERO_ERROR;
+    {
+        icu::FieldPositionIteratorHandler handler(target, status);
+        icu::FieldPosition field;
+        while (source->next(field)) {
+            handler.addAttribute(field.getField(), field.getBeginIndex(), field.getEndIndex());
+        }
+        handler.getError(status);
+    }
 }
 
 }
@@ -111,6 +121,7 @@ void APS5_VABI ufieldpositer_close_nid_postfix(UFieldPositionIterator* fpositer)
         iterators.erase(it);
     }
     const std::lock_guard slotLock(slot->mutex);
+    slot->closed = true;
 }
 
 UFieldPositionIterator* APS5_VABI ufieldpositer_open_nid_postfix(std::int32_t* status) {
@@ -123,13 +134,12 @@ UFieldPositionIterator* APS5_VABI ufieldpositer_open_nid_postfix(std::int32_t* s
     WriteStatus(status, previous, error, __func__);
     if (!iterator) return nullptr;
     try {
-        auto slot = std::make_shared<IteratorSlot>(iterator.get());
+        UFieldPositionIterator* raw = iterator.get();
+        auto slot = std::make_shared<IteratorSlot>(raw);
         iterator.release();
         const std::lock_guard lock(iteratorMutex);
-        auto* token = reinterpret_cast<UFieldPositionIterator*>(nextIteratorToken);
-        nextIteratorToken += 16;
-        iterators.emplace(token, std::move(slot));
-        return token;
+        iterators.emplace(raw, std::move(slot));
+        return raw;
     } catch (const std::bad_alloc&) {
         WriteStatus(status, previous, U_MEMORY_ALLOCATION_ERROR, __func__);
         return nullptr;
@@ -140,6 +150,7 @@ std::int32_t APS5_VABI ufieldpositer_next_nid_postfix(UFieldPositionIterator* fp
                                                     std::int32_t* endIndex) {
     const auto slot = LookupIterator(fpositer, __func__);
     const std::lock_guard slotLock(slot->mutex);
+    if (slot->closed) NotImplemented_nid_no_patch(__func__);
     icu::FieldPosition field;
     if (!reinterpret_cast<icu::FieldPositionIterator*>(slot->handle)->next(field)) return -1;
     const GuestArena::HostWrite beginAccess(beginIndex, beginIndex ? sizeof(*beginIndex) : 0);

@@ -267,8 +267,12 @@ void TestEnglishAndPatternBehavior() {
     char16_t smallNanBuf[2]{0x5a5a, 0x5a5a};
     status = 0;
     len = unum_getSymbol_nid_postfix(dec, 15, smallNanBuf, 2, &status);
-    Require(len == 3 && status == 15 && smallNanBuf[0] == 0 && smallNanBuf[1] == 0,
-            "unum_getSymbol small-buffer overflow does not expose uninitialized stack bytes");
+    Require(len == 3 && status == 15 && smallNanBuf[0] == 0x5a5a && smallNanBuf[1] == 0x5a5a,
+            "unum_getSymbol small-buffer overflow leaves guest buffer unchanged");
+
+    status = 0;
+    len = unum_getSymbol_nid_postfix(dec, 28, buf, 64, &status);
+    Require(len == 0 && status == 1, "unum_getSymbol rejects symbol IDs above ICU 68.2 range");
 
     status = 0;
     auto* refIter = ufieldpositer_open_nid_postfix(&status);
@@ -385,16 +389,19 @@ void TestEnglishAndPatternBehavior() {
 
     std::vector<char16_t> largePrefix(300, u'P');
     status = 0;
-    auto* largeFmt = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status);
-    Require(largeFmt != nullptr && status <= 0, "unum_open succeeds for en");
+    auto* largeFmt = unum_open_nid_postfix(1, nullptr, 5, "en", nullptr, &status);
+    Require(largeFmt != nullptr && status <= 0, "unum_open ignores pattern arguments for UNUM_DECIMAL");
     status = 0;
     unum_setTextAttribute_nid_postfix(largeFmt, 0, largePrefix.data(), static_cast<std::int32_t>(largePrefix.size()), &status);
     Require(status <= 0, "unum_setTextAttribute accepts long prefix");
-    std::vector<char16_t> largeOut(512, 0);
+    std::vector<char16_t> largeOut(512, 0x5a5a);
     status = 0;
     len = unum_formatDouble_nid_postfix(largeFmt, 5.0, largeOut.data(), static_cast<std::int32_t>(largeOut.size()), nullptr, &status);
-    Require(status <= 0 && len == 301 && largeOut[0] == u'P' && largeOut[300] == u'5' && largeOut[301] == 0,
-            "large output retry path copies complete formatted text");
+    Require(status <= 0 && len == 301 && largeOut[300] == u'5' && largeOut[301] == 0,
+            "large output retry path copies complete formatted text and terminator");
+    for (std::size_t i = 0; i < 300; ++i) {
+        Require(largeOut[i] == u'P', "large output retry path copies all prefix units");
+    }
     unum_close_nid_postfix(largeFmt);
 
     status = 0;
