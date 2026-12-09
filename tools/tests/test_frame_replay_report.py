@@ -18,6 +18,7 @@ import frame_replay_sweep as sweep
 
 
 COMMIT = "a" * 40
+ARM = {"commit": COMMIT, "replay": "replay", "inspect": "inspect", "library_dirs": ["."]}
 NATIVE = {
     "frames": 3, "replay_s": 0.1, "fps": 30.0,
     "frame_ms": {"p50": 20.5, "p90": 21.0, "max": 21.0, "each": [20, 21]},
@@ -683,6 +684,105 @@ class FrameReplaySweepTests(unittest.TestCase):
             sweep._markdown_cell("a\r\nb\rc\nd|<tag>"),
             r"a<br>b<br>c<br>d\|&lt;tag&gt;",
         )
+
+    def test_renders_a_changed_candidate_runtime_and_every_changed_environment_key(self):
+        shared = {"APS5_Z_SETTING": "baseline z value", "APS5_A_SETTING": "baseline a value"}
+        same = self.bundle("same", baseline_environment=dict(shared))
+        changed = self.bundle("changed", baseline_environment=dict(shared))
+        (changed / "runtime" / "candidate" / "replay").write_bytes(b"other replay build")
+        self.seal(changed)
+
+        result = self.sweep(("Unchanged", same), ("Rebuilt", changed))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| same |", result.stdout)
+        self.assertIn("| different |", result.stdout)
+        self.assertIn("APS5_A_SETTING, APS5_TEST_SETTING, APS5_Z_SETTING", result.stdout)
+        self.assertNotIn("baseline a value", result.stdout)
+        self.assertNotIn("baseline z value", result.stdout)
+
+
+class FrameReplaySweepContractTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def parse_error(self, *cases):
+        command = []
+        for label, bundle in cases:
+            command.extend(("--case", label, str(bundle)))
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as raised:
+                sweep.main(command)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(output.getvalue(), "")
+        return errors.getvalue()
+
+    def test_refuses_a_single_case_and_one_bundle_under_two_paths(self):
+        self.assertIn("supply at least two printable case labels that are distinct after trimming edge whitespace",
+                      self.parse_error(("Only", self.root / "single")))
+        case = self.root / "case"
+        self.assertIn("supply distinct comparison bundles",
+                      self.parse_error(("First", case), ("Second", case / ".." / "case")))
+
+    def test_reports_a_missing_bundle_with_its_case_label(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = sweep.main(["--case", "Present", str(self.root / "absent"),
+                               "--case", "Missing", str(self.root / "missing")])
+        self.assertEqual(code, 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("frame_replay_sweep: Present: ", errors.getvalue())
+
+    def test_trial_status_names_the_first_obstacle(self):
+        clean = {"timed_out": False, "log_limit": False, "returncode": 0, "assessment": {"issues": []}}
+        self.assertEqual(sweep._trial_status(clean), "healthy")
+        self.assertEqual(sweep._trial_status({**clean, "assessment": {"issues": ["an issue"]}}), "evidence issue")
+        self.assertEqual(sweep._trial_status({**clean, "returncode": 3, "assessment": {"issues": ["an issue"]}}),
+                         "exit 3")
+        self.assertEqual(sweep._trial_status({**clean, "returncode": None}), "exit unavailable")
+        self.assertEqual(sweep._trial_status({**clean, "log_limit": True, "returncode": None}), "log limit")
+        self.assertEqual(sweep._trial_status({**clean, "timed_out": True, "log_limit": True, "returncode": None,
+                                              "assessment": {"issues": ["an issue"]}}), "timeout")
+
+    def test_arm_settings_reject_an_incomplete_recipe(self):
+        for recipe in ({}, {"arms": {"baseline": ARM}}, {"arms": {"candidate": [COMMIT]}}):
+            with self.subTest(recipe=recipe):
+                with self.assertRaises(ValueError) as raised:
+                    sweep._arm_settings(recipe, "candidate")
+                self.assertEqual(str(raised.exception), "missing candidate arm recipe")
+        for commit in ("a" * 39, "a" * 41, "A" * 40, "g" * 40):
+            with self.subTest(commit=commit):
+                with self.assertRaises(ValueError) as raised:
+                    sweep._arm_settings({"arms": {"candidate": {**ARM, "commit": commit}}}, "candidate")
+                self.assertEqual(str(raised.exception), "invalid candidate runtime commit")
+
+    def test_arm_settings_merge_the_shared_environment_under_the_arm(self):
+        recipe = {"environment": {"VK_INSTANCE_LAYERS": "VK_LAYER_KHRONOS_validation", "ANYPS5_GPU": "0",
+                                  "APS5_ARM_SETTING": "shared value"},
+                  "arms": {"candidate": {**ARM, "environment": {"APS5_ARM_SETTING": "arm value"}}}}
+        settings = sweep._arm_settings(recipe, "candidate")
+        self.assertEqual(sorted(settings), ["commit", "environment", "inspect", "library_dirs", "replay"])
+        self.assertEqual(settings["environment"], {"ANYPS5_GPU": "0", "APS5_ARM_SETTING": "arm value",
+                                                   "VK_INSTANCE_LAYERS": "VK_LAYER_KHRONOS_validation"})
+        self.assertEqual(settings["commit"], COMMIT)
+        self.assertEqual(settings["library_dirs"], ["."])
+
+    def test_arm_environment_cannot_choose_the_device(self):
+        recipe = {"arms": {"candidate": {**ARM, "environment": {"VK_DEVICE_SELECT": "1"}}}}
+        with self.assertRaises(ValueError) as raised:
+            sweep._arm_settings(recipe, "candidate")
+        self.assertEqual(str(raised.exception), "device selection must be shared by both arms: VK_DEVICE_SELECT")
+
+    def test_staged_inputs_select_one_directory_by_whole_name(self):
+        sealed = {"artifacts": [{"path": "capture/b.bin", "bytes": 1, "sha256": "b"},
+                                {"path": "capture/a.bin", "bytes": 2, "sha256": "a"},
+                                {"path": "capture-extra/c.bin", "bytes": 3, "sha256": "c"},
+                                {"path": "capture/nested/d.bin", "bytes": 4, "sha256": "d"}]}
+        self.assertEqual(sweep._staged_inputs(sealed, "capture"),
+                         [("a.bin", 2, "a"), ("b.bin", 1, "b"), ("nested/d.bin", 4, "d")])
+        self.assertEqual(sweep._staged_inputs(sealed, "runtime/candidate"), [])
 
 
 if __name__ == "__main__":
