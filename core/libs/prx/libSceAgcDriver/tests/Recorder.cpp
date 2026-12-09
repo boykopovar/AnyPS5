@@ -19143,7 +19143,9 @@ int pipelineCacheHeaderTests(const Device& device) {
     if (firstSave.find("[pipeline-cache] not saving to ") != std::string::npos) {
         std::error_code listError;
         bool persisted = false;
-        if (std::filesystem::exists(versionDirectory, listError)) {
+        const bool present = std::filesystem::exists(versionDirectory, listError);
+        Require(!listError, "the pipeline cache version directory could not be examined: " + listError.message());
+        if (present) {
             for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) persisted = persisted || entry.path().extension() == ".bin";
         }
         Require(!persisted, "a pipeline cache without a valid Vulkan header was persisted");
