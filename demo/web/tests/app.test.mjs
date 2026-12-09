@@ -273,9 +273,10 @@ for (const kind of ["zip", "batch", "folder"]) {
     assert.equal(get("convert").disabled, false);
     const patch = new File(["format = 1"], "patch.toml");
     get("patch").files = [patch];
+    await get("patch").onchange();
     await get("convert").onclick();
     assert.equal(replacement.messages.at(-1).type, "convert");
-    assert.equal(replacement.messages.at(-1).patchFile, patch);
+    assert.equal(await replacement.messages.at(-1).patchFile.text(), await patch.text());
     assert.equal(replacement.terminated, false);
   });
 }
@@ -291,6 +292,7 @@ test("an oversized game patch is rejected before opening the ZIP destination", a
   const worker = await selected(get, workers, "app.zip");
   const limit = 1024 * 1024;
   get("patch").files = [new File([" ".repeat(limit + 1)], "large.toml")];
+  await get("patch").onchange();
   await get("convert").onclick();
   assert.equal(pickers, 0);
   assert.equal(get("error").hidden, false);
@@ -302,11 +304,47 @@ test("an oversized game patch is rejected before opening the ZIP destination", a
 
   const patch = new File([" ".repeat(limit)], "patch.toml");
   get("patch").files = [patch];
+  await get("patch").onchange();
   await get("convert").onclick();
   assert.equal(pickers, 1);
   assert.equal(get("error").hidden, true);
   assert.deepEqual(worker.messages.map(message => message.type), ["inspect", "convert"]);
-  assert.equal(worker.messages.at(-1).patchFile, patch);
+  assert.equal(await worker.messages.at(-1).patchFile.text(), await patch.text());
+});
+
+test("a patch with invalid UTF-8 keeps the input ready for a replacement", async t => {
+  let pickers = 0;
+  const { get, workers } = await setup(t, "invalid-utf8-patch", {
+    showSaveFilePicker: async () => {
+      pickers++;
+      return { createWritable: async () => ({}) };
+    }
+  });
+  const worker = await selected(get, workers, "app.zip");
+  get("patch").files = [new File([new Uint8Array([0xff, 0xfe, 0x61, 0])], "utf16.toml")];
+  await get("patch").onchange?.();
+  await get("convert").onclick();
+  assert.equal(pickers, 0);
+  assert.equal(get("error").children[0].textContent, translate("en", "patchReadError"));
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+
+  const replacement = new File(["format = 1"], "utf8.toml");
+  const readBytes = replacement.arrayBuffer.bind(replacement);
+  let reads = 0;
+  replacement.arrayBuffer = () => {
+    reads++;
+    return readBytes();
+  };
+  get("patch").files = [replacement];
+  const read = get("patch").onchange();
+  assert.equal(get("convert").disabled, true);
+  await read;
+  await get("convert").onclick();
+  assert.equal(pickers, 1);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect", "convert"]);
+  assert.equal(await worker.messages.at(-1).patchFile.text(), "format = 1");
+  assert.equal(reads, 1);
 });
 
 function deferred() {
