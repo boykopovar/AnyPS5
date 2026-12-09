@@ -438,9 +438,10 @@ struct Request::State {
     std::exception_ptr failure;
     std::exception_ptr callbackFailure;
     Clock::time_point totalDeadline;
+    bool ignoresTotalTimeout = false;
 
-    State(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings options, std::string verb, std::string target)
-        : id(id), url(Parse(target)), version(version == 3 && !url.secure ? 2 : version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)) {
+    State(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings options, std::string verb, std::string target, bool ignoresOverallTimeout)
+        : id(id), url(Parse(target)), version(version == 3 && !url.secure ? 2 : version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
         Require(!method.empty() && nghttp2_check_method(reinterpret_cast<const std::uint8_t*>(method.data()), method.size()),
             "sceHttp2CreateRequestWithURL: invalid method");
         Require(version >= 1 && version <= 3, "sceHttp2: unsupported version");
@@ -468,10 +469,10 @@ struct Request::State {
     Limit Deadline(std::uint32_t duration, int code) const {
         Require(duration != 0, "sceHttp2: zero timeout semantics are unknown");
         const auto phase = Clock::now() + std::chrono::microseconds(duration);
-        return phase < totalDeadline ? Limit{phase, code} : Total();
+        return ignoresTotalTimeout || phase < totalDeadline ? Limit{phase, code} : Total();
     }
 
-    Limit Total() const { return {totalDeadline, TimedOut}; }
+    Limit Total() const { return {ignoresTotalTimeout ? Clock::time_point::max() : totalDeadline, TimedOut}; }
 
     [[noreturn]] void Raise(int code, const char* message) const {
         Require(code != 0, message);
@@ -711,7 +712,9 @@ struct Request::State {
     }
 
     int TryRead(void* data, std::size_t size) {
-        const auto count = url.secure ? SslRead_nid_no_patch(ssl, data, size, 0) : sceNetRecv(socket, data, size, 0);
+        const auto read = ReadHookSlot().load(std::memory_order_acquire);
+        const auto count = url.secure ? SslRead_nid_no_patch(ssl, data, size, 0) :
+            read ? read(socket, data, size, 0) : sceNetRecv(socket, data, size, 0);
         if (!url.secure && count < 0 && *sceNetErrnoLoc() == 35) return WantRead;
         if (count == ConnectionReset) Raise(!url.secure ? ConnectionReset : ready ? 0 : ConnectionEnded, "sceHttp2: TLS reset after the response headers; console error mapping is unknown");
         Require((count >= 0 && count <= std::numeric_limits<int>::max()) || count == WantRead || count == WantWrite,
@@ -1199,8 +1202,8 @@ struct Request::State {
     }
 };
 
-Request::Request(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url)
-    : state(std::make_unique<State>(id, version, context, std::move(capacity), std::move(settings), std::move(method), std::move(url))) {}
+Request::Request(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url, bool ignoresTotalTimeout)
+    : state(std::make_unique<State>(id, version, context, std::move(capacity), std::move(settings), std::move(method), std::move(url), ignoresTotalTimeout)) {}
 Request::~Request() = default;
 
 int Request::Send(const void* data, std::size_t size) {
@@ -1212,6 +1215,20 @@ int Request::Send(const void* data, std::size_t size) {
     const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
     Require(disconnected || state->settings.noContentLength || size == state->settings.contentLength, "sceHttp2SendRequest: body length mismatch");
     Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
+    std::vector<std::uint8_t> nativeBody;
+    if (size) {
+        std::array<std::uint8_t, 16384> staging;
+        try {
+            for (std::size_t done = 0; done < size;) {
+                const std::size_t step = std::min<std::size_t>(size - done, staging.size());
+                if (!Http2Guest::CopyIn(staging.data(), static_cast<const std::uint8_t*>(data) + done, step)) return InvalidValue;
+                nativeBody.insert(nativeBody.end(), staging.begin(), staging.begin() + step);
+                done += step;
+            }
+        } catch (const std::bad_alloc&) {
+            return InvalidValue;
+        }
+    }
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
@@ -1219,7 +1236,7 @@ int Request::Send(const void* data, std::size_t size) {
             state->Check(state->Total());
             state->Raise(NetworkError, "sceHttp2: network disconnected");
         }
-        const void* payload = data;
+        const void* payload = size ? nativeBody.data() : data;
         std::size_t payloadSize = size;
         for (unsigned redirects = 0;; ++redirects) {
             const int active = state->capacity->active.fetch_add(1);
@@ -1325,7 +1342,12 @@ int Request::Read(void* data, std::size_t size) {
     if (state->ended && state->body.empty()) return 0;
     try {
         if (state->version < 3 && !state->Inflating() && !state->inflatedGzip) {
-            const int count = state->ReadHttp1(data, size, state->Deadline(state->settings.recvTimeout, ReceiveTimedOut));
+            const auto deadline = state->Deadline(state->settings.recvTimeout, ReceiveTimedOut);
+            std::array<std::uint8_t, 16384> staging;
+            const auto limit = std::min(size, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+            const auto chunk = std::min<std::size_t>(limit, staging.size());
+            const int count = state->ReadHttp1(staging.data(), chunk, deadline);
+            if (count > 0 && !Http2Guest::CopyOut(data, staging.data(), static_cast<std::size_t>(count))) throw RequestFailure{InvalidValue};
             if (state->ended) state->Close();
             return count;
         }
@@ -1343,7 +1365,7 @@ int Request::Read(void* data, std::size_t size) {
         }
         const auto count = std::min({size, state->body.size() - state->bodyOffset, static_cast<std::size_t>(std::numeric_limits<int>::max())});
         state->Check(deadline);
-        if (count) std::memcpy(data, state->body.data() + state->bodyOffset, count);
+        if (count && !Http2Guest::CopyOut(data, state->body.data() + state->bodyOffset, count)) throw RequestFailure{InvalidValue};
         state->bodyOffset += count;
         if (state->bodyOffset == state->body.size()) { state->body.clear(); state->bodyOffset = 0; }
         if (count && !state->ended) CheckNg(nghttp2_session_consume(state->session, state->stream, count));
@@ -1425,8 +1447,8 @@ std::shared_ptr<Capacity> CreateCapacity_nid_no_patch(int maximum) {
     return std::make_shared<Capacity>(maximum);
 }
 
-std::shared_ptr<Request> CreateRequest_nid_no_patch(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url) {
-    return std::make_shared<Request>(id, version, sslContext, std::move(capacity), std::move(settings), std::move(method), std::move(url));
+std::shared_ptr<Request> CreateRequest_nid_no_patch(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url, bool ignoresTotalTimeout) {
+    return std::make_shared<Request>(id, version, sslContext, std::move(capacity), std::move(settings), std::move(method), std::move(url), ignoresTotalTimeout);
 }
 
 }
