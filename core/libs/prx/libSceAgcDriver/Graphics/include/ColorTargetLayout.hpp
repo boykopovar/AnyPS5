@@ -65,6 +65,15 @@ constexpr TextureTileMode ColorTextureTileMode(ColorTileMode mode) {
 ColorTileMode DecodeColorTileMode(std::uint32_t attrib3);
 TileMipLayout ComputeColorTargetMipLayout(ColorTileMode mode, std::uint32_t bytesPerElement, std::uint32_t surfaceWidth, std::uint32_t surfaceHeight, std::uint32_t mipCount, std::uint32_t mipLevel);
 
+struct ColorAxisOffsets {
+    std::vector<std::size_t> xBlock;
+    std::vector<std::size_t> yBlock;
+    std::vector<std::uint32_t> xSwizzle;
+    std::vector<std::uint32_t> ySwizzle;
+    std::uint32_t pipeBankXor = 0;
+    std::size_t Offset(std::uint32_t x, std::uint32_t y) const { return xBlock[x] + yBlock[y] + (xSwizzle[x] ^ ySwizzle[y] ^ pipeBankXor); }
+};
+
 class ColorTargetLayout {
 public:
     ColorTargetLayout(std::uint32_t width, std::uint32_t height, ColorTileMode mode, std::uint32_t bytesPerElement = 4, std::uint32_t pipeBankXor = 0);
@@ -73,6 +82,7 @@ public:
     std::size_t Alignment() const { return blockBytes; }
     std::uint32_t BlocksPerRow() const { return pitch / blockWidth; }
     std::size_t Offset(std::uint32_t x, std::uint32_t y) const;
+    ColorAxisOffsets AxisOffsets() const;
     void Detile(std::span<const std::byte> source, std::span<std::byte> destination) const;
     void Tile(std::span<const std::byte> source, std::span<std::byte> destination) const;
 
