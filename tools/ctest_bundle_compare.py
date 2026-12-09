@@ -265,6 +265,7 @@ def parse_bundle_junit(raw):
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("expected a JUnit testsuite or testsuites root")
     cases, gaps, declared_counters = {}, [], []
+    supported_suites, supported_cases = {root}, set()
     for suite in root.iter():
         if suite.tag not in ("testsuite", "testsuites"):
             continue
@@ -273,6 +274,11 @@ def parse_bundle_junit(raw):
         for child in suite:
             if child.tag not in allowed:
                 gaps.append(_gap("unknown_junit_structure", "unsupported suite child", tag=child.tag))
+            elif suite in supported_suites:
+                if child.tag in ("testsuite", "testsuites"):
+                    supported_suites.add(child)
+                elif child.tag == "testcase":
+                    supported_cases.add(child)
         observed = list(suite.iter("testcase"))
         skipped = sum(any(child.tag == "skipped" for child in case) for case in observed)
         disabled = sum(case.get("status") == "disabled" for case in observed)
@@ -306,8 +312,10 @@ def parse_bundle_junit(raw):
                   for channel, tag in (("system_out", "system-out"), ("system_err", "system-err"))}
         status = element.get("status")
         state, reason = _case_state(status, details)
-        if any(child.tag not in ("properties", "failure", "error", "skipped", "system-out", "system-err")
-               for child in element):
+        if element not in supported_cases:
+            state, reason = "unknown", "unsupported testcase ancestry"
+        elif any(child.tag not in ("properties", "failure", "error", "skipped", "system-out", "system-err")
+                 for child in element):
             state, reason = "unknown", "unsupported testcase child structure"
         duration = None
         if element.get("time") is not None:
