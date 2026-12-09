@@ -2325,10 +2325,11 @@ void DigestVerifyErrors() {
             AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, rsaKey);
     }));
     int engineMarker = 0;
-    Require(Throws([&] {
-        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr,
-            AsDigestMethod(EVP_sha256_nid_postfix()), &engineMarker, rsaKey);
-    }));
+    auto* engineMd = EVP_MD_CTX_new_nid_postfix();
+    Require(engineMd != nullptr);
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(engineMd, nullptr,
+        AsDigestMethod(EVP_sha256_nid_postfix()), &engineMarker, rsaKey) == 1);
+    EVP_MD_CTX_free_nid_postfix(engineMd);
     Require(Throws([&] { EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(nullptr, nullptr, 0); }));
     Require(Throws([&] { EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(md, nullptr, 0); }));
 
