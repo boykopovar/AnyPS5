@@ -23,6 +23,7 @@ std::array<std::optional<AgcDriverHmdController>, 2> controllers;
 std::array<float, 2> haptics{-1.0f, -1.0f};
 bool recenter = false;
 bool headTracked = false;
+std::optional<std::array<float, 3>> gaze;
 
 constexpr float PressThreshold = 0.8f;
 constexpr float ReleaseThreshold = 0.6f;
@@ -83,6 +84,12 @@ void RequestRecenter() {
     if (sessionRunning) recenter = true;
 }
 
+void SetGaze(const float* direction) {
+    std::lock_guard lock(mutex);
+    if (direction == nullptr) gaze.reset();
+    else gaze = std::array<float, 3>{direction[0], direction[1], direction[2]};
+}
+
 bool TakeRecenter() {
     std::lock_guard lock(mutex);
     return std::exchange(recenter, false);
@@ -127,6 +134,7 @@ void SetSession(bool running) {
     latest.reset();
     headPoses.reset();
     controllers = {};
+    gaze.reset();
     haptics.fill(-1.0f);
     recenter = false;
 }
@@ -200,6 +208,13 @@ extern "C" bool AgcDriverHmdController_nid_no_patch(std::uint32_t hand, AgcDrive
 extern "C" void AgcDriverHmdHaptic_nid_no_patch(std::uint32_t hand, float amplitude) {
     std::lock_guard lock(AgcDriver::Hmd::mutex);
     if (AgcDriver::Hmd::sessionRunning && hand < AgcDriver::Hmd::haptics.size()) AgcDriver::Hmd::haptics[hand] = amplitude;
+}
+
+extern "C" bool AgcDriverHmdGaze_nid_no_patch(float* direction) {
+    std::lock_guard lock(AgcDriver::Hmd::mutex);
+    if (direction == nullptr || !AgcDriver::Hmd::gaze) return false;
+    std::copy_n(AgcDriver::Hmd::gaze->begin(), 3, direction);
+    return true;
 }
 
 extern "C" void AgcDriverHmdRecenter_nid_no_patch() {

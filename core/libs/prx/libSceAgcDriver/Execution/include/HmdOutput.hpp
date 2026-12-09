@@ -66,6 +66,7 @@ void SetHeadPoses(const HeadPoses* poses);
 bool GetHeadPoses(HeadPoses& poses);
 void SetController(std::uint32_t hand, const ::AgcDriverHmdController& state, bool headTracked);
 void ReleaseControllers();
+void SetGaze(const float* direction);
 float TakeHaptic(std::uint32_t hand);
 void RequestRecenter();
 bool TakeRecenter();
@@ -82,6 +83,7 @@ extern "C" void AgcDriverHmdSetMonoscopic_nid_no_patch(bool enabled);
 
 extern "C" bool AgcDriverHmdController_nid_no_patch(std::uint32_t hand, AgcDriverHmdController* out);
 extern "C" void AgcDriverHmdHaptic_nid_no_patch(std::uint32_t hand, float amplitude);
+extern "C" bool AgcDriverHmdGaze_nid_no_patch(float* direction);
 extern "C" bool AgcDriverHmdHeadPoses_nid_no_patch(float* out);
 extern "C" void AgcDriverHmdRecenter_nid_no_patch();
 extern "C" void AgcDriverHmdTrackHead_nid_no_patch(bool tracked);
