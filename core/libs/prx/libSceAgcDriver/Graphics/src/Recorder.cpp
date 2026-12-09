@@ -1437,6 +1437,8 @@ void TeardownCheckpointMarkers() noexcept {
 
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
+    std::atomic<std::uint64_t> reached{0};
+    std::atomic<bool> watching{true};
     std::atomic<bool> stop{false};
     std::atomic<std::uint32_t> wakes{0};
     std::thread thread;
@@ -1461,11 +1463,13 @@ struct Recorder::ProgressWatcher {
                 if (result == VK_TIMEOUT) continue;
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
+                    watching.store(false, std::memory_order_release);
                     return;
                 }
                 std::uint64_t value = target;
                 if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
+                reached.store(seen, std::memory_order_release);
                 KernelWakeSleepers_nid_no_patch();
             }
         });
@@ -2505,6 +2509,18 @@ void Recorder::overlayListed() {
     streamedCommands.listed = table;
 }
 
+VkFence Recorder::takeFence() {
+    if (!spare.empty()) {
+        const auto fence = spare.back();
+        spare.pop_back();
+        return fence;
+    }
+    VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &info, nullptr, &fence), "vkCreateFence recorder");
+    return fence;
+}
+
 void Recorder::ensureOpen() {
     GuestMemory::AssertGpuLockHeld("Recorder::Commands");
     if (open == nullptr) {
@@ -2530,15 +2546,7 @@ void Recorder::ensureOpen() {
                 batch->functions = realResolved ? &directCommands : nullptr;
                 directBatches.fetch_add(1, std::memory_order_relaxed);
             }
-            if (!fenceless) {
-                if (!spare.empty()) {
-                    batch->fence = spare.back();
-                    spare.pop_back();
-                } else {
-                    VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-                    Check(context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &info, nullptr, &batch->fence), "vkCreateFence recorder");
-                }
-            }
+            if (!fenceless) batch->fence = takeFence();
             static const bool suppress = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
             batch->graphicsState.Begin(batch->commands, suppress, batch->functions);
         } catch (...) {
@@ -3718,8 +3726,8 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
     return true;
 }
 
-bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 8> rules) {
-    constexpr std::uint32_t PushBytes = 48;
+bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress record, VkDeviceAddress arguments, std::span<const std::uint32_t, 10> rules) {
+    constexpr std::uint32_t PushBytes = 56;
     if (meshArgumentState == 0) {
         meshArgumentState = -1;
         VkShaderModule module = VK_NULL_HANDLE;
@@ -3753,8 +3761,8 @@ bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress rec
     struct {
         VkDeviceAddress record;
         VkDeviceAddress arguments;
-        std::array<std::uint32_t, 8> rules;
-    } parameters{record, arguments, {rules[0], rules[1], rules[2], rules[3], rules[4], rules[5], rules[6], rules[7]}};
+        std::array<std::uint32_t, 10> rules;
+    } parameters{record, arguments, {rules[0], rules[1], rules[2], rules[3], rules[4], rules[5], rules[6], rules[7], rules[8], rules[9]}};
     static_assert(sizeof(parameters) == PushBytes);
     function(cmdPushConstants, "vkCmdPushConstants")(commands, meshArgumentLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, PushBytes, &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 1, 1, 1);
@@ -4811,12 +4819,18 @@ std::uint64_t Recorder::readTimeline() const {
 
 bool Recorder::SubmittedWorkRunning() const {
     if (inFlight.empty()) return false;
+    const auto newest = inFlight.back()->serial;
+    if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
+        reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
+        return newest > reachedSerial;
+    }
     return !gpuDone(*inFlight.back());
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {
     if (!fenceless) return fenceStatus(batch.fence) == VK_SUCCESS;
-    return batch.serial != 0 && (batch.serial <= reachedSerial || batch.serial <= readTimeline());
+    const bool reached = batch.serial != 0 && (batch.serial <= reachedSerial || batch.serial <= readTimeline());
+    return reached && (batch.fence == VK_NULL_HANDLE || fenceStatus(batch.fence) == VK_SUCCESS);
 }
 
 bool Recorder::PendingWriteSettled(std::uint64_t address, std::size_t bytes) const {
@@ -5566,6 +5580,8 @@ std::uint64_t Recorder::queue(std::unique_ptr<Batch> batch) {
         }
         tokensStr += "]";
         CaptureTrace::Log("submit batch=%llu tokens=%s", static_cast<unsigned long long>(serial), tokensStr.c_str());
+        const bool holdsQueries = batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
+        if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
         DestroyDeferredAtIdle(context);
     } catch (...) {
         unqueued(std::move(batch), std::current_exception());
@@ -6137,7 +6153,9 @@ bool Recorder::Reap() {
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty()) {
-        if (fenceless ? inFlight.front()->serial > reachedSerial : fenceStatus(inFlight.front()->fence) != VK_SUCCESS) break;
+        const auto& front = *inFlight.front();
+        if (fenceless && front.serial > reachedSerial) break;
+        if (front.fence != VK_NULL_HANDLE && fenceStatus(front.fence) != VK_SUCCESS) break;
         auto batch = std::move(inFlight.front());
         inFlight.pop_front();
         try {
@@ -6239,6 +6257,11 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
         };
         const auto waitFences = function(waitForFences, "vkWaitForFences");
         auto result = fenceless ? waitTimeline() : waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
+        const char* failedWait = fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder";
+        if (result == VK_SUCCESS && fenceless && batch->fence != VK_NULL_HANDLE) {
+            result = waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
+            failedWait = "vkWaitForFences recorder";
+        }
         for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
             // A batch still running after 5 s is reported (every 5 s) so a GPU-side hang is visible.
             std::fprintf(stderr, "[gpu] recorded batch still running on the GPU after %d s\n", waited);
@@ -6253,7 +6276,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             removeLabels(*batch);
             release(*batch);
             if (stopped != nullptr) std::rethrow_exception(stopped);
-            Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
+            Check(result, failedWait);
         }
     } else if (batch->sealed != nullptr) {
         batch->sealed->GpuDone();

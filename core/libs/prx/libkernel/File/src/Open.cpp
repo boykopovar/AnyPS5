@@ -656,11 +656,28 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
     return base > std::numeric_limits<std::int64_t>::max() - offset;
 }
 
+std::int64_t LseekDescriptorError_nid_no_patch(int d) {
+    if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
+    if (File::IsArchivedFile(d)) return 0;
+#ifdef _WIN32
+    if (File::DirectoryDescriptorPath(d)) return 0;
+    const auto handle = WindowsDescriptorHandle_nid_no_patch(d);
+    if (handle == INVALID_HANDLE_VALUE) return SceIoErrorFromErrno(EBADF);
+    return GetFileType(handle) == FILE_TYPE_PIPE ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#else
+    struct stat status{};
+    if (::fstat(d, &status) != 0) return SceIoErrorFromErrno(errno);
+    return S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode) ? SCE_KERNEL_ERROR_ESPIPE : 0;
+#endif
+}
+
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
     return File::RunKernelFileCall([&]() -> std::int64_t {
         if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
-            throw std::invalid_argument(std::string("sceKernelLseek") + ": invalid whence=" + std::to_string(whence));
+            if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return error;
+            if (whence == 3 || whence == 4) NotImplemented_nid_no_patch("sceKernelLseek: SEEK_DATA or SEEK_HOLE");
+            return SCE_KERNEL_ERROR_EINVAL;
         }
         if (const auto archived = File::SeekArchivedFile(d, offset, whence)) return *archived < 0 ? SceIoErrorFromErrno(-*archived) : *archived;
         if (const auto directory = File::SeekDirectoryDescriptor(d, offset, whence)) {
