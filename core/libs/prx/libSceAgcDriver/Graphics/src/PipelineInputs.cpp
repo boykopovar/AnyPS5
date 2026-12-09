@@ -552,7 +552,10 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         const bool known = std::ranges::any_of(targetFlags, [&](const TargetFlag& flag) { return name == flag.name; }) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName;
         if (!known) return "incompatible: unknown target field " + name;
     }
-    if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
+    if (const auto heap = value(BindlessImagesName); heap) {
+        if (*heap > 1u) return std::string("unreadable: malformed target ") + BindlessImagesName;
+        if ((*heap == 1u) != target.bindlessImages) return *heap == 1u ? "incompatible: the input target needs bindless images but its request does not" : "incompatible: the request needs bindless images but its input target does not";
+    }
     for (const auto& flag : targetFlags) {
         const auto recordedValue = value(flag.name);
         if (!recordedValue) return std::string("incompatible: input missing: target ") + flag.name;
