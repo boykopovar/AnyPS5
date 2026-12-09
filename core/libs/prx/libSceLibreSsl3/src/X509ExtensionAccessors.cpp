@@ -42,7 +42,3 @@ extern "C" int APS5_VABI X509_EXTENSION_get_critical_nid_disambig1_nid_postfix(
     if (!extension) return 0;
     return CopyExtension(extension, "X509_EXTENSION_get_critical").critical > 0 ? 1 : 0;
 }
-
-APS5_EXPORT("Iv249kxxuiQ", X509_EXTENSION_get_object_nid_disambig1_nid_postfix);
-APS5_EXPORT("li4G2knb-vI", X509_EXTENSION_get_data_nid_disambig1_nid_postfix);
-APS5_EXPORT("w+aChZeGKxo", X509_EXTENSION_get_critical_nid_disambig1_nid_postfix);
