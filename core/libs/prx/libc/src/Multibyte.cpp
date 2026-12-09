@@ -126,7 +126,7 @@ std::size_t LocaleStringToWide(
             return Invalid;
         }
         StorePending(state, 0);
-        if (value == 0) {
+        if (accumulator == 0) {
             position = nullptr;
             return converted;
         }
