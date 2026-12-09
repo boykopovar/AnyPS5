@@ -915,6 +915,32 @@ test("expanded failure details stay open across interface updates", async t => {
   assert.equal(Boolean(error.children[1].open), false);
 });
 
+for (const stage of ["inspection", "conversion"]) {
+  test(`failure details translate the recorded ${stage} progress`, async t => {
+    const { get, workers } = await setup(t, `locale-failure-progress-${stage}`);
+    get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+    get("file").onchange();
+    const worker = workers[0];
+    if (stage === "conversion") {
+      await inspect(worker, 2);
+      get("acknowledge").checked = true;
+      get("acknowledge").listeners.get("change")();
+      await get("convert").onclick();
+      await worker.onmessage({ data: { type: "progress", stage: 0, appCount: 2, appIndex: 1, appName: "second.zip", input: "eboot.bin" } });
+    }
+    await worker.onmessage({ data: { type: "error", message: "worker failed" } });
+    const report = get("error").children[1].children[1];
+    for (const locale of ["en", "de"]) {
+      const phase = stage === "inspection" ? translate(locale, "inspectingFiles")
+        : translate(locale, "appProgress", { index: 2, count: 2, phase: translate(locale, "stage0") });
+      const input = stage === "inspection" ? translate(locale, "inspectingBatch", { count: 2 }) : "second.zip · eboot.bin";
+      assert.ok(report.textContent.includes(translate(locale, "reportPhase", { phase })));
+      assert.ok(report.textContent.includes(translate(locale, "reportInput", { input })));
+      if (locale === "en") get("locale").onclick();
+    }
+  });
+}
+
 test("a browser that denies direct ZIP writes explains how to continue", async t => {
   const denied = Object.assign(new Error("createWritable blocked"), { name: "NotAllowedError" });
   const { get, workers } = await setup(t, "write-denied", {
