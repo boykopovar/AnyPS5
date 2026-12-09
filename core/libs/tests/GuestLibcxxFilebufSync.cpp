@@ -650,7 +650,7 @@ void CheckConvertedOverflow(const char* path, OutputConversion mode, std::string
     RequireBytes(file, expected);
 }
 
-int APS5_VABI ForwardOverflow(Filebuf* buffer, int character) {
+int APS5_VABI ForwardOverflow(void* buffer, int character) {
     return WriteOverflow(buffer, character);
 }
 
