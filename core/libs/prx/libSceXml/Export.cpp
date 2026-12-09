@@ -383,16 +383,16 @@ void APS5_VABI _ZN3sce3Xml3Dom15DocumentBuilderD2Ev(XmlHandle* self) {
     XmlDom::BuilderDestroy(self);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
+    return XmlDom::NodeAppendChild(result, self, child);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
+    return XmlDom::NodeRemoveChild(result, self, child);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(XmlNodeId* result, XmlNode* self, XmlNodeId newChild, XmlNodeId refChild) {
+    return XmlDom::NodeInsertBefore(result, self, newChild, refChild);
 }
 
 void APS5_VABI _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(XmlNode* self, XmlNodeId id) {
@@ -930,8 +930,8 @@ XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(XmlNodeId* result, 
     return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::Sibling);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlHandle* APS5_VABI _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv(XmlHandle* result, const XmlNode* self) {
+    return XmlDom::NodeGetOwnerDocument(result, self);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document10getDocRootEv(XmlNodeId* result, const XmlHandle* self) {
