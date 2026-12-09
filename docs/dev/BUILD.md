@@ -484,6 +484,8 @@ Set `APS5_SAMPLE_WORKER=<file>` to sample queue worker 0 every millisecond (in p
 `APS5_SAMPLE_COMMITTER=<file>` samples queue 0's draw committer the same way and writes the same two files. The committer records the draws the worker hands over (`APS5_PIPELINED_DRAWS`), so when the worker's stacks wait in `DrawPipeline::Enqueue`, its stacks show what bounds the frame. It starts with the first pipelined draw; with `APS5_PIPELINED_DRAWS=0` nothing is sampled.
 
 `APS5_SAMPLE_THREADS=<file>` samples every thread of the process every 2 ms and writes the 40 hottest addresses of each busy thread to `<file>`, 12 frames deep and through `.pdata` only, under a `thread <id> samples <n>` line per thread and with the same `# module` lines. The samplers exist only on Windows; the addresses are symbolized offline with `tools/symbolize_samples.py`, which adds up all threads or, with `--thread <id>`, keeps one.
+For `--since`, a selected thread with 40 address rows in either snapshot makes the window unavailable because
+the sampler may have omitted cumulative counts. Use complete worker or committer samples to measure that window.
 
 Compare two Windows sampler text files of the same kind with `python tools/symbolize_samples.py before.txt --libs before/libs --compare after.txt --compare-libs after/libs`. Use each build's own libraries and collect both captures with the same workload and sampler settings. The report shows recorded counts and percentage-point changes, with separate counts for unresolved and unlisted samples. Add `--json` for a machine-readable report.
 
