@@ -112,6 +112,17 @@ bool ReportsNotAdjusted(TCall call) {
     return call(user, &adjusted) == SYSTEM_SERVICE_OK && adjusted == 0;
 }
 
+template<typename TCall>
+bool FaultsOnOutput(TCall call, bool* output) {
+    errno = 73;
+    try {
+        call(output);
+    } catch (const std::runtime_error& error) {
+        return errno == 73 && std::string_view(error.what()).find("called with an input the console module faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void TestShell() {
     Case("sceLncUtilIsShellUiFgAndGameBgCpuMode", [] { return !sceLncUtilIsShellUiFgAndGameBgCpuMode(); });
     Case("sceSystemServiceIsShellUiFgAndGameBgCpuMode", [] {
@@ -124,11 +135,9 @@ void TestShell() {
     });
     Case("sceSystemStateMgrIsShellUIShutdownInProgress", [] { return !sceSystemStateMgrIsShellUIShutdownInProgress(); });
     Case("sceShellCoreUtilGetSocialScreenStatus", [] { return ReportsInactive(sceShellCoreUtilGetSocialScreenStatus); });
-    Case("sceShellCoreUtilGetSocialScreenStatus null output", [] {
-        return RejectsNullOutput(sceShellCoreUtilGetSocialScreenStatus, SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
-    });
+    Case("sceShellCoreUtilGetSocialScreenStatus null output", [] { return FaultsOnOutput(sceShellCoreUtilGetSocialScreenStatus, nullptr); });
     Case("sceShellCoreUtilGetSocialScreenStatus unwritable output", [] {
-        return RejectsUnwritableOutput(sceShellCoreUtilGetSocialScreenStatus, SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
+        return FaultsOnOutput(sceShellCoreUtilGetSocialScreenStatus, reinterpret_cast<bool*>(std::uintptr_t{0x10}));
     });
     Case("sceShellCoreUtilIsEyeToEyeDistanceAdjusted", [] { return ReportsNotAdjusted(sceShellCoreUtilIsEyeToEyeDistanceAdjusted); });
     Case("sceSystemServiceIsEyeToEyeDistanceAdjusted", [] {
