@@ -72,7 +72,7 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 5> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 6> Programs{};
 std::size_t programCount = 0;
 
 std::span<const std::uint32_t> Float32Program(std::array<float, 4> rgba) {
@@ -103,6 +103,24 @@ std::span<const std::uint32_t> StoringFloat32Program(std::array<float, 4> rgba) 
         code[at++] = 0x7e0002ffu | ((4u + vgpr) << 17u);
         code[at++] = std::bit_cast<std::uint32_t>(rgba[vgpr]);
     }
+    code[at++] = 0xf800180fu;
+    code[at++] = 0x07060504u;
+    code[at++] = 0xbf810000u;
+    return std::span<const std::uint32_t>(code.data(), at);
+}
+
+std::span<const std::uint32_t> ImageStoringFloat32Program(std::array<float, 4> rgba) {
+    Require(programCount < Programs.size(), "too many test programs");
+    auto& code = Programs[programCount++];
+    std::size_t at = 0;
+    code[at++] = 0x7e100280u;
+    code[at++] = 0x7e120280u;
+    for (std::uint32_t vgpr = 0; vgpr < 4u; ++vgpr) {
+        code[at++] = 0x7e0002ffu | ((4u + vgpr) << 17u);
+        code[at++] = std::bit_cast<std::uint32_t>(rgba[vgpr]);
+    }
+    code[at++] = 0xf0201f08u;
+    code[at++] = 0x00000408u;
     code[at++] = 0xf800180fu;
     code[at++] = 0x07060504u;
     code[at++] = 0xbf810000u;
@@ -433,6 +451,33 @@ void BlendStoreRefusalTests(AgcDriver::VulkanDevice& device, Block& block, Block
     throw std::runtime_error("a blend through the 4_4_4_4 proxy was accepted while the draw's shader stores through a guest address into the target");
 }
 
+void BlendImageStoreRefusalTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::uint32_t swap) {
+    auto color = DecodeTarget(block, keys, swap);
+    color.blendProxy = true;
+    std::memset(block.data, 0x5a, block.bytes);
+    std::memset(keys.data, 0x40, KeyBytes);
+    constexpr std::uint32_t imageWidth = 64;
+    constexpr std::uint32_t imageHeight = 8;
+    constexpr std::uint32_t float32Format = 22;
+    constexpr std::uint32_t type2D = 9;
+    const auto address = block.Address();
+    const std::vector<std::uint32_t> userData{
+        static_cast<std::uint32_t>(address >> 8u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (float32Format << 20u) | (((imageWidth - 1u) & 3u) << 30u),
+        ((imageWidth - 1u) >> 2u) | ((imageHeight - 1u) << 14u),
+        0xfacu | (type2D << 28u),
+        0u, 0u, 0u, 0u,
+    };
+    const auto storing = ImageStoringFloat32Program({1.0f / 15.0f, 2.0f / 15.0f, 7.0f / 15.0f, 14.0f / 15.0f});
+    try {
+        Draw(device, color, Float32Export, storing, {}, userData);
+    } catch (const std::exception& error) {
+        Require(std::string(error.what()).find("through its proxy while the draw's shaders store into the same surface") != std::string::npos, std::string("a blend through the proxy with a storage image of another extent over the target was refused for another reason: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("a blend through the 4_4_4_4 proxy was accepted while the draw's shader stores through a storage image of another extent over the target's memory");
+}
+
 bool PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
     std::uint32_t seed = 2000;
@@ -489,6 +534,7 @@ int main() {
             BlendTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
             BlendTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
             BlendStoreRefusalTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps.front().first);
+            BlendImageStoreRefusalTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps.front().first);
         }
         MetadataPassTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);

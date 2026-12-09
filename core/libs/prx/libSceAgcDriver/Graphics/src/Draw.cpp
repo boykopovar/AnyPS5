@@ -4937,7 +4937,9 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     for (const auto& target : targets) {
         if (!target.color.blendProxy || target.resident == nullptr) continue;
         const bool addressStores = resources->UsesAddressTable() && !resources->BdaReadOnly();
-        if (!addressStores && !storesIntoResident(*resources, *target.resident) && !resources->WritesOverlap(target.color.MemoryAddress(), static_cast<std::size_t>(target.color.bytes))) continue;
+        const auto targetAddress = target.color.MemoryAddress();
+        const auto targetBytes = static_cast<std::size_t>(target.color.bytes);
+        if (!addressStores && !storesIntoResident(*resources, *target.resident) && !resources->StoresImageRange(targetAddress, targetBytes) && !resources->WritesOverlap(targetAddress, targetBytes)) continue;
         char detail[96];
         std::snprintf(detail, sizeof(detail), " (address 0x%llx, %zu bytes)", static_cast<unsigned long long>(target.color.address), static_cast<std::size_t>(target.color.bytes));
         throw std::runtime_error(std::string("AGC graphics: blending into a 4_4_4_4 unorm color target through its proxy while the draw's shaders store into the same surface or through guest addresses is not implemented") + detail);

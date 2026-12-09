@@ -8854,6 +8854,14 @@ bool ShaderResources::ReadsImageRange(std::uint64_t address, std::size_t bytes) 
     });
 }
 
+bool ShaderResources::StoresImageRange(std::uint64_t address, std::size_t bytes) const {
+    for (std::size_t index = 0; index < storageTextures.size(); ++index) {
+        const auto& image = storageTextures[index];
+        if (image != nullptr && storageWritten[index] && overlap(address, bytes, image->Descriptor().baseAddress, static_cast<std::size_t>(image->GuestBytes()))) return true;
+    }
+    return false;
+}
+
 bool ShaderResources::ReadsImage(const StorageTexture* image) const {
     if (image == nullptr) return false;
     for (const auto& texture : textures) {
