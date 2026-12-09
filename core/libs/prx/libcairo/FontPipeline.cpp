@@ -34,7 +34,7 @@ struct PreserveErrno {
 };
 
 cairo_scaled_font_t* Backend(CairoScaledFont* font, const char* function) {
-    if (!font) NotImplemented_nid_no_patch(function);
+    if (!font) GuestFault_nid_no_patch(function);
     return reinterpret_cast<cairo_scaled_font_t*>(font);
 }
 

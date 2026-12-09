@@ -65,6 +65,30 @@ void Rejects(F function) {
     Check(threw && errno == EDOM, "invalid guest memory throws and preserves errno");
 }
 
+template<class F>
+void Faults(F function) {
+    bool faulted = false;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Check(faulted, "a null scaled font is a guest fault");
+}
+
+void NullScaledFont() {
+    Faults([] { cairo_scaled_font_get_font_face(nullptr); });
+    CairoTextExtents extents{};
+    Faults([&] { cairo_scaled_font_glyph_extents(nullptr, nullptr, 0, &extents); });
+    CairoGlyph* glyphs = nullptr;
+    int glyphCount = 0;
+    Faults([&] { cairo_scaled_font_text_to_glyphs(nullptr, 0, 0, "A", -1, &glyphs, &glyphCount,
+        nullptr, nullptr, nullptr); });
+    auto* options = cairo_font_options_create();
+    Faults([&] { cairo_scaled_font_get_font_options(nullptr, options); });
+    cairo_font_options_destroy(options);
+}
+
 void Creation() {
     auto font = Create();
     Check(cairo_scaled_font_status(font.get()) == 0, "created font succeeds");
@@ -374,6 +398,7 @@ void HostWriteGuards(CairoScaledFont* font) {
 }
 
 void Errors() {
+    NullScaledFont();
     auto font = Create();
     int glyphCount = 99, clusterCount = 99, flags = 99;
     Check(cairo_scaled_font_text_to_glyphs(font.get(), 0, 0, "A", -1, nullptr, &glyphCount,
