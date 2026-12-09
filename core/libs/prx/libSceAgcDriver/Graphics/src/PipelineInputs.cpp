@@ -1,0 +1,535 @@
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "ShaderCacheDirectory.hpp"
+#include "ShaderDiskCache.hpp"
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
+#include <zstd.h>
+
+namespace AgcDriver::Graphics {
+
+namespace {
+
+struct FileHeader {
+    std::uint32_t magic;
+    std::uint32_t format;
+    std::uint32_t reserved0;
+    std::uint32_t reserved1;
+};
+static_assert(sizeof(FileHeader) == 16 && std::is_trivially_copyable_v<FileHeader>);
+
+struct RecordHeader {
+    std::uint32_t kind;
+    std::uint32_t version;
+    std::uint64_t payloadBytes;
+    std::uint64_t payloadHash;
+};
+static_assert(sizeof(RecordHeader) == 24 && std::is_trivially_copyable_v<RecordHeader>);
+
+struct FieldHeader {
+    std::uint32_t tag;
+    std::uint32_t reserved;
+    std::uint64_t bytes;
+};
+static_assert(sizeof(FieldHeader) == 16 && std::is_trivially_copyable_v<FieldHeader>);
+
+constexpr std::uint64_t RecordAlignment = 8u;
+
+std::uint64_t padded(std::uint64_t bytes) {
+    return (bytes + RecordAlignment - 1u) / RecordAlignment * RecordAlignment;
+}
+
+class Bytes {
+public:
+    template<typename TValue>
+    Bytes& Raw(const TValue& value) requires std::is_trivially_copyable_v<TValue> {
+        const auto offset = out.size();
+        out.resize(offset + sizeof(value));
+        std::memcpy(out.data() + offset, &value, sizeof(value));
+        return *this;
+    }
+
+    Bytes& Span(std::span<const std::byte> bytes) {
+        out.insert(out.end(), bytes.begin(), bytes.end());
+        return *this;
+    }
+
+    Bytes& Text(std::string_view text) {
+        Raw(static_cast<std::uint32_t>(text.size()));
+        return Span(std::as_bytes(std::span(text.data(), text.size())));
+    }
+
+    Bytes& Id(const PipelineInputId& id) { return Raw(id[0]).Raw(id[1]); }
+    Bytes& Identity(const ShaderRecompiler::PipelineIdentity& identity) { return Raw(identity.low).Raw(identity.high); }
+
+    std::vector<std::byte> out;
+};
+
+class Cursor {
+public:
+    explicit Cursor(std::span<const std::byte> bytes) : bytes(bytes) {}
+
+    template<typename TValue>
+    [[nodiscard]] TValue Raw() requires std::is_trivially_copyable_v<TValue> {
+        TValue value{};
+        if (!ok || bytes.size() - position < sizeof(value)) {
+            ok = false;
+            return value;
+        }
+        std::memcpy(&value, bytes.data() + position, sizeof(value));
+        position += sizeof(value);
+        return value;
+    }
+
+    [[nodiscard]] std::string Text() {
+        const auto length = Raw<std::uint32_t>();
+        if (!ok || bytes.size() - position < length) {
+            ok = false;
+            return {};
+        }
+        std::string text(reinterpret_cast<const char*>(bytes.data() + position), length);
+        position += length;
+        return text;
+    }
+
+    [[nodiscard]] PipelineInputId Id() {
+        PipelineInputId id{};
+        id[0] = Raw<std::uint64_t>();
+        id[1] = Raw<std::uint64_t>();
+        return id;
+    }
+
+    [[nodiscard]] ShaderRecompiler::PipelineIdentity Identity() {
+        ShaderRecompiler::PipelineIdentity identity;
+        identity.low = Raw<std::uint64_t>();
+        identity.high = Raw<std::uint64_t>();
+        return identity;
+    }
+
+    [[nodiscard]] bool Done() const { return ok && position == bytes.size(); }
+    [[nodiscard]] bool Ok() const { return ok; }
+    void Fail() { ok = false; }
+
+private:
+    std::span<const std::byte> bytes;
+    std::size_t position = 0;
+    bool ok = true;
+};
+
+PipelineInputId hashId(std::span<const std::byte> bytes, std::uint64_t seed) {
+    const auto hashes = ShaderRecompiler::HashBytes<2>(bytes, {seed, seed ^ 0x9e3779b97f4a7c15ull});
+    return {hashes[0], hashes[1]};
+}
+
+std::vector<std::byte> encodeSwitches(const PipelineInputSwitches& switches) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(switches.size()));
+    for (const auto& [name, value] : switches) bytes.Text(name).Text(value);
+    return std::move(bytes.out);
+}
+
+bool decodeSwitches(std::span<const std::byte> field, PipelineInputSwitches& switches) {
+    Cursor cursor(field);
+    const auto count = cursor.Raw<std::uint32_t>();
+    if (!cursor.Ok() || count > 4096u) return false;
+    switches.clear();
+    for (std::uint32_t index = 0; index < count; ++index) {
+        auto name = cursor.Text();
+        auto value = cursor.Text();
+        switches.emplace_back(std::move(name), std::move(value));
+    }
+    return cursor.Done();
+}
+
+std::vector<std::byte> encodeNamed(const PipelineInputTarget& values) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(values.size()));
+    for (const auto& [name, value] : values) bytes.Text(name).Raw(value);
+    return std::move(bytes.out);
+}
+
+bool decodeNamed(std::span<const std::byte> field, PipelineInputTarget& values) {
+    Cursor cursor(field);
+    const auto count = cursor.Raw<std::uint32_t>();
+    if (!cursor.Ok() || count > 4096u) return false;
+    values.clear();
+    for (std::uint32_t index = 0; index < count; ++index) {
+        auto name = cursor.Text();
+        const auto value = cursor.Raw<std::uint64_t>();
+        values.emplace_back(std::move(name), value);
+    }
+    return cursor.Done();
+}
+
+std::vector<std::byte> encodeImageViews(std::span<const PipelineInputImageView> views) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(views.size()));
+    for (const auto& view : views) bytes.Raw(view.provenance).Raw(view.effective);
+    return std::move(bytes.out);
+}
+
+bool decodeImageViews(std::span<const std::byte> field, std::vector<PipelineInputImageView>& views) {
+    Cursor cursor(field);
+    const auto count = cursor.Raw<std::uint32_t>();
+    if (!cursor.Ok() || count > 65536u) return false;
+    views.clear();
+    for (std::uint32_t index = 0; index < count; ++index) {
+        PipelineInputImageView view;
+        view.provenance = cursor.Raw<std::array<std::uint32_t, 8>>();
+        view.effective = cursor.Raw<std::array<std::uint32_t, 8>>();
+        views.push_back(view);
+    }
+    return cursor.Done();
+}
+
+const char* fieldName(std::uint32_t tag) {
+    switch (static_cast<PipelineInputField>(tag)) {
+        case PipelineInputField::Id: return "id";
+        case PipelineInputField::Stage: return "stage";
+        case PipelineInputField::Switches: return "switches";
+        case PipelineInputField::Request: return "request";
+        case PipelineInputField::Output: return "output";
+        case PipelineInputField::Build: return "build";
+        case PipelineInputField::RequestId: return "request id";
+        case PipelineInputField::PushConstants: return "push constants";
+        case PipelineInputField::Target: return "target";
+        case PipelineInputField::Context: return "context";
+        case PipelineInputField::ImageViews: return "image views";
+    }
+    return "unknown";
+}
+
+std::span<const PipelineInputField> fieldsOf(PipelineInputKind kind) {
+    using enum PipelineInputField;
+    static constexpr std::array request{Id, Stage, Switches, Target, Context, ImageViews, Request, Output, Build};
+    static constexpr std::array compute{Id, RequestId, PushConstants, Output};
+    switch (kind) {
+        case PipelineInputKind::Request: return request;
+        case PipelineInputKind::Compute: return compute;
+    }
+    return {};
+}
+
+using Fields = std::map<std::uint32_t, std::span<const std::byte>>;
+
+std::string parseFields(std::span<const std::byte> payload, PipelineInputKind kind, Fields& fields) {
+    fields.clear();
+    std::size_t position = 0;
+    while (position < payload.size()) {
+        if (payload.size() - position < sizeof(FieldHeader)) return "unreadable: malformed fields";
+        FieldHeader header{};
+        std::memcpy(&header, payload.data() + position, sizeof(header));
+        position += sizeof(header);
+        if (header.bytes > payload.size() - position) return "unreadable: malformed fields";
+        if (!fields.emplace(header.tag, payload.subspan(position, static_cast<std::size_t>(header.bytes))).second) return std::string("unreadable: duplicate field ") + fieldName(header.tag);
+        position += static_cast<std::size_t>(header.bytes);
+    }
+    const auto known = fieldsOf(kind);
+    for (const auto& [tag, bytes] : fields) {
+        if (std::ranges::find(known, static_cast<PipelineInputField>(tag)) == known.end()) return "incompatible: unknown field " + std::to_string(tag);
+    }
+    for (const auto field : known) {
+        if (!fields.contains(static_cast<std::uint32_t>(field))) return std::string("incompatible: input missing: ") + fieldName(static_cast<std::uint32_t>(field));
+    }
+    return {};
+}
+
+std::string recordProblem(const RecordHeader& record) {
+    if (record.kind < static_cast<std::uint32_t>(PipelineInputKind::Request) || record.kind > static_cast<std::uint32_t>(PipelineInputKind::Compute)) return "incompatible: unknown record kind " + std::to_string(record.kind);
+    if (record.version < PipelineInputsMinimumRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(PipelineInputsMinimumRecordVersion);
+    if (record.version > PipelineInputsRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " above this build's " + std::to_string(PipelineInputsRecordVersion);
+    return {};
+}
+
+struct ScannedRecord {
+    std::uint64_t offset = 0;
+    RecordHeader header{};
+    std::span<const std::byte> payload;
+};
+
+struct Scan {
+    bool present = false;
+    bool headerValid = false;
+    bool oversizedRecord = false;
+    std::uint32_t format = 0;
+    std::uint64_t size = 0;
+    std::uint64_t validBytes = 0;
+};
+
+constexpr std::uint64_t MaxEncodedRecordBytes = std::uint64_t{128} << 20u;
+
+Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::function<void(const ScannedRecord&)>& visit) {
+    Scan scan;
+    std::error_code error;
+#ifdef _WIN32
+    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) throw std::runtime_error(error.message());
+#else
+    const auto& native = path;
+#endif
+    const bool present = std::filesystem::exists(native, error);
+    if (error) throw std::runtime_error(error.message());
+    if (!present) return scan;
+    scan.present = true;
+    if (!std::filesystem::is_regular_file(native, error)) throw std::runtime_error(path.string() + " is not a file");
+    scan.size = std::filesystem::file_size(native, error);
+    if (error) throw std::runtime_error("cannot size " + path.string());
+    std::ifstream in(native, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + path.string());
+    FileHeader header{};
+    in.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (in.gcount() != sizeof(header)) return scan;
+    scan.format = header.format;
+    scan.headerValid = header.magic == PipelineInputsMagic && header.format == PipelineInputsFormat;
+    if (!scan.headerValid) return scan;
+    auto cursor = std::max<std::uint64_t>(from, padded(sizeof(FileHeader)));
+    scan.validBytes = cursor;
+    std::vector<std::byte> payload;
+    while (cursor <= scan.size && sizeof(RecordHeader) <= scan.size - cursor &&
+           cursor <= static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
+        RecordHeader record{};
+        in.read(reinterpret_cast<char*>(&record), sizeof(record));
+        if (in.gcount() != sizeof(record)) break;
+        if (record.payloadBytes > MaxEncodedRecordBytes) {
+            scan.oversizedRecord = true;
+            break;
+        }
+        const auto payloadOffset = cursor + sizeof(RecordHeader);
+        if (record.payloadBytes > scan.size - payloadOffset ||
+            record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
+            record.payloadBytes > std::numeric_limits<std::size_t>::max()) break;
+        const auto payloadEnd = payloadOffset + record.payloadBytes;
+        if (payloadEnd > std::numeric_limits<std::uint64_t>::max() - (RecordAlignment - 1)) break;
+        const auto end = padded(payloadEnd);
+        if (end > scan.size) break;
+        payload.resize(static_cast<std::size_t>(record.payloadBytes));
+        in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        if (in.gcount() != static_cast<std::streamsize>(payload.size()) || ShaderRecompiler::HashBytes(payload) != record.payloadHash) break;
+        visit({cursor, record, payload});
+        cursor = end;
+        scan.validBytes = cursor;
+    }
+    return scan;
+}
+
+std::vector<std::byte> field(PipelineInputField tag, std::span<const std::byte> bytes) {
+    Bytes out;
+    out.Raw(FieldHeader{static_cast<std::uint32_t>(tag), 0u, bytes.size()}).Span(bytes);
+    return std::move(out.out);
+}
+
+constexpr std::uint64_t MaxDecodedRequestBytes = std::uint64_t{64} << 20u;
+constexpr std::size_t MaxRetainedRequestBytes = std::size_t{512} << 20u;
+
+std::vector<std::byte> compressRequest(std::string_view text) {
+    if (text.size() > MaxDecodedRequestBytes) throw std::length_error("the decoded pipeline input request exceeds 64 MiB");
+    std::vector<std::byte> out(sizeof(std::uint64_t) + ZSTD_compressBound(text.size()));
+    const std::uint64_t raw = text.size();
+    std::memcpy(out.data(), &raw, sizeof(raw));
+    const auto compressed = ZSTD_compress(out.data() + sizeof(raw), out.size() - sizeof(raw), text.data(), text.size(), 3);
+    if (ZSTD_isError(compressed)) throw std::runtime_error(std::string("cannot compress a request: ") + ZSTD_getErrorName(compressed));
+    out.resize(sizeof(raw) + compressed);
+    return out;
+}
+
+bool expandRequest(std::span<const std::byte> bytes, std::string& text) {
+    if (bytes.size() < sizeof(std::uint64_t)) return false;
+    std::uint64_t raw = 0;
+    std::memcpy(&raw, bytes.data(), sizeof(raw));
+    const auto frame = bytes.subspan(sizeof(raw));
+    if (raw > MaxDecodedRequestBytes || ZSTD_getFrameContentSize(frame.data(), frame.size()) != raw) return false;
+    text.resize(static_cast<std::size_t>(raw));
+    const auto expanded = ZSTD_decompress(text.data(), text.size(), frame.data(), frame.size());
+    return !ZSTD_isError(expanded) && expanded == raw;
+}
+
+template<typename TValue>
+std::vector<std::byte> rawBytes(const TValue& value) {
+    Bytes bytes;
+    bytes.Raw(value);
+    return std::move(bytes.out);
+}
+
+std::vector<std::byte> idBytes(const PipelineInputId& id) {
+    Bytes bytes;
+    bytes.Id(id);
+    return std::move(bytes.out);
+}
+
+std::vector<std::byte> identityBytes(const ShaderRecompiler::PipelineIdentity& identity) {
+    Bytes bytes;
+    bytes.Identity(identity);
+    return std::move(bytes.out);
+}
+
+bool readId(std::span<const std::byte> bytes, PipelineInputId& id) {
+    Cursor cursor(bytes);
+    id = cursor.Id();
+    return cursor.Done();
+}
+
+bool readIdentity(std::span<const std::byte> bytes, ShaderRecompiler::PipelineIdentity& identity) {
+    Cursor cursor(bytes);
+    identity = cursor.Identity();
+    return cursor.Done();
+}
+
+template<typename TValue>
+bool readRaw(std::span<const std::byte> bytes, TValue& value) {
+    Cursor cursor(bytes);
+    value = cursor.Raw<TValue>();
+    return cursor.Done();
+}
+
+std::span<const std::byte> at(const Fields& fields, PipelineInputField tag) {
+    return fields.at(static_cast<std::uint32_t>(tag));
+}
+
+PipelineInputId requestIdOver(std::string_view text, const PipelineInputRequest& request) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint64_t>(text.size())).Span(std::as_bytes(std::span(text.data(), text.size())));
+    bytes.Span(encodeSwitches(request.switches)).Span(encodeNamed(request.target)).Span(encodeNamed(request.context)).Span(encodeImageViews(request.imageViews));
+    return hashId(bytes.out, 0x5049524551000002ull);
+}
+
+}
+
+PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request) {
+    return requestIdOver(request.request, request);
+}
+
+PipelineInputId ComputePipelineInputId(const PipelineInputId& request) {
+    Bytes bytes;
+    bytes.Id(request);
+    return hashId(bytes.out, 0x5049435000000002ull);
+}
+
+std::vector<std::byte> EncodePipelineInputsHeader() {
+    Bytes bytes;
+    bytes.Raw(FileHeader{PipelineInputsMagic, PipelineInputsFormat, 0u, 0u});
+    return std::move(bytes.out);
+}
+
+std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields) {
+    std::vector<std::byte> payload;
+    for (const auto& [tag, bytes] : fields) {
+        const auto encoded = field(static_cast<PipelineInputField>(tag), bytes);
+        if (encoded.size() > MaxEncodedRecordBytes - payload.size()) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
+        payload.insert(payload.end(), encoded.begin(), encoded.end());
+    }
+    Bytes record;
+    record.Raw(RecordHeader{static_cast<std::uint32_t>(kind), version, payload.size(), ShaderRecompiler::HashBytes(payload)}).Span(payload);
+    record.out.resize(static_cast<std::size_t>(padded(record.out.size())));
+    return std::move(record.out);
+}
+
+std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request) {
+    using enum PipelineInputField;
+    Bytes build;
+    build.Raw(request.buildSourceVersion).Raw(request.sourceVersion);
+    auto compressed = compressRequest(request.request);
+    const std::array<std::pair<std::uint32_t, std::vector<std::byte>>, 9> fields{{
+        {static_cast<std::uint32_t>(Id), idBytes(request.id)},
+        {static_cast<std::uint32_t>(Stage), rawBytes(static_cast<std::uint32_t>(request.stage))},
+        {static_cast<std::uint32_t>(Switches), encodeSwitches(request.switches)},
+        {static_cast<std::uint32_t>(Target), encodeNamed(request.target)},
+        {static_cast<std::uint32_t>(Context), encodeNamed(request.context)},
+        {static_cast<std::uint32_t>(ImageViews), encodeImageViews(request.imageViews)},
+        {static_cast<std::uint32_t>(Request), std::move(compressed)},
+        {static_cast<std::uint32_t>(Output), identityBytes(request.output)},
+        {static_cast<std::uint32_t>(Build), std::move(build.out)},
+    }};
+    return EncodePipelineInputRecord(PipelineInputKind::Request, PipelineInputsRecordVersion, fields);
+}
+
+std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute) {
+    using enum PipelineInputField;
+    const std::array<std::pair<std::uint32_t, std::vector<std::byte>>, 4> fields{{
+        {static_cast<std::uint32_t>(Id), idBytes(compute.id)},
+        {static_cast<std::uint32_t>(RequestId), idBytes(compute.request)},
+        {static_cast<std::uint32_t>(PushConstants), rawBytes(static_cast<std::uint8_t>(compute.pushConstants ? 1u : 0u))},
+        {static_cast<std::uint32_t>(Output), identityBytes(compute.output)},
+    }};
+    return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
+}
+
+PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
+    PipelineInputsContents contents;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
+    std::size_t retainedRequestBytes = 0;
+    const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
+    Scan scan;
+    try {
+        scan = scanFile(path, 0, [&](const ScannedRecord& record) {
+            ++contents.records;
+            if (const auto problem = recordProblem(record.header); !problem.empty()) return skipped(problem);
+            const auto kind = static_cast<PipelineInputKind>(record.header.kind);
+            Fields fields;
+            if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return skipped(problem);
+            PipelineInputId id{};
+            if (!readId(at(fields, PipelineInputField::Id), id)) return skipped("unreadable: malformed id");
+            if (kind == PipelineInputKind::Request) {
+                PipelineInputRequest request;
+                request.id = id;
+                std::uint32_t stage = 0;
+                if (!readRaw(at(fields, PipelineInputField::Stage), stage) ||
+                    stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh)) return skipped("unreadable: malformed stage");
+                request.stage = static_cast<ShaderRecompiler::ShaderStage>(stage);
+                if (!decodeSwitches(at(fields, PipelineInputField::Switches), request.switches)) return skipped("unreadable: malformed switches");
+                if (!decodeNamed(at(fields, PipelineInputField::Target), request.target)) return skipped("unreadable: malformed target");
+                if (!decodeNamed(at(fields, PipelineInputField::Context), request.context)) return skipped("unreadable: malformed context");
+                if (!decodeImageViews(at(fields, PipelineInputField::ImageViews), request.imageViews)) return skipped("unreadable: malformed image views");
+                if (!expandRequest(at(fields, PipelineInputField::Request), request.request)) return skipped("unreadable: request does not decompress");
+                if (!readIdentity(at(fields, PipelineInputField::Output), request.output)) return skipped("unreadable: malformed output");
+                Cursor build(at(fields, PipelineInputField::Build));
+                request.buildSourceVersion = build.Raw<std::uint64_t>();
+                request.sourceVersion = build.Raw<std::uint64_t>();
+                if (!build.Done()) return skipped("unreadable: malformed build");
+                if (PipelineRequestInputId(request) != id) return skipped("unreadable: input id mismatch");
+                if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
+                    return skipped("unreadable: decoded pipeline input requests exceed 512 MiB");
+                }
+                retainedRequestBytes += request.request.size();
+                contents.requests.push_back(std::move(request));
+            } else if (kind == PipelineInputKind::Compute) {
+                PipelineInputCompute compute;
+                compute.id = id;
+                std::uint8_t pushConstants = 0;
+                if (!readId(at(fields, PipelineInputField::RequestId), compute.request)) return skipped("unreadable: malformed request id");
+                if (!readRaw(at(fields, PipelineInputField::PushConstants), pushConstants) || pushConstants > 1u) return skipped("unreadable: malformed push constants");
+                compute.pushConstants = pushConstants == 1u;
+                if (!readIdentity(at(fields, PipelineInputField::Output), compute.output)) return skipped("unreadable: malformed output");
+                if (ComputePipelineInputId(compute.request) != id) return skipped("unreadable: input id mismatch");
+                if (!seenCompute.emplace(id, compute.output, compute.pushConstants).second) return skipped("duplicate: record held twice");
+                contents.compute.push_back(compute);
+            }
+        });
+    } catch (const std::exception& error) {
+        contents.present = true;
+        contents.headerValid = false;
+        skipped(std::string("unreadable: ") + error.what());
+        return contents;
+    }
+    contents.present = scan.present;
+    contents.headerValid = scan.headerValid;
+    contents.format = scan.format;
+    contents.validBytes = scan.validBytes;
+    contents.bytes = scan.size;
+    if (scan.oversizedRecord) skipped("unreadable: the encoded pipeline input record exceeds 128 MiB");
+    if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsFormat));
+    if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");
+    return contents;
+}
+
+}

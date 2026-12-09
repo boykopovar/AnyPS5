@@ -155,6 +155,9 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
   On Windows PowerShell 5.1, capture the log through `cmd /d /c "<command> 2> run.log"`. PowerShell's own
   `2>` can write UTF-16 and wrap long report lines, which the A/B tools cannot use.
 
+Use `--baseline-line` and `--candidate-line` to select periodic summaries whose `trace` fields are empty.
+Line numbers start at 1 and count blank lines. Use one selector per input.
+
 For a performance CSV from JSONL files with multiple captures, select the exact `trace` value for either input.
 Each selector must match exactly one row. For example:
 
