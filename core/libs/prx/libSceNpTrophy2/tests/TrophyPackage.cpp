@@ -600,6 +600,9 @@ void testCountStatistics() {
     check(apply(match).updates.at(0).value == 3 && apply(match).updates.at(0).value == 4, "matching events did not increment the initial count");
     check(apply(match).updates.at(0).value == 4 && apply(match, 1).updates.at(0).value == 3, "a count exceeded its limit or crossed service labels");
     check(apply(event("ITEM", {})).problems.size() == 1 && !stats.Value(InitialUser, 0, 20), "a missing count input was counted");
+    const auto arrayItem = apply(event("ITEM", {{"category", std::nullopt, "[1]", false}}));
+    check(arrayItem.updates.empty() && arrayItem.problems.size() == 1 && arrayItem.problems.at(0).reason == "[1] is not a scalar property" && !stats.Value(InitialUser, 0, 20),
+          "an array count input was counted");
     const auto item = event("ITEM", {{"category", std::nullopt, "collectible"}});
     check(apply(item).updates.at(0).value == UINT64_MAX && apply(item).updates.at(0).value == UINT64_MAX, "the count of a present input failed or wrapped");
     NpTrophy2::StatStore restarted("count");
