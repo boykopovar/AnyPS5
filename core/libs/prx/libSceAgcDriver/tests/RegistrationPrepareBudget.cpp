@@ -16,6 +16,7 @@ int main() {
     try {
         using AgcDriver::DriverDetail::RegistrationPreparationCommitBudgetBytes;
         using AgcDriver::DriverDetail::RegistrationPreparationAllowed;
+        using AgcDriver::DriverDetail::RegistrationPreparationHeldBytes;
         constexpr std::uint64_t GiB = 1024ull * 1024 * 1024;
         constexpr std::uint64_t defaultBudget = 8ull * GiB;
         Require(RegistrationPreparationCommitBudgetBytes(nullptr, defaultBudget) == defaultBudget, "an unset budget should preserve the host-derived default");
@@ -39,6 +40,10 @@ int main() {
         const auto unlimited = std::numeric_limits<std::uint64_t>::max();
         Require(RegistrationPreparationAllowed(unlimited - 1, unlimited), "the maximum budget should allow values below it");
         Require(!RegistrationPreparationAllowed(unlimited, unlimited), "the maximum budget should defer at its limit");
+        Require(RegistrationPreparationHeldBytes(3 * GiB, 5 * GiB) == 8 * GiB, "mapped shader cache bytes should add to process-private bytes");
+        Require(RegistrationPreparationHeldBytes(unlimited - 1, 2) == unlimited, "held bytes should saturate at the maximum");
+        Require(RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(3 * GiB, 4 * GiB), 8 * GiB), "preparation should be allowed while private and mapped bytes stay below the budget");
+        Require(!RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(3 * GiB, 5 * GiB), 8 * GiB), "mapped shader cache bytes that bring the total to the budget should defer preparation");
         std::cout << "registration prepare budget tests passed\n";
         return 0;
     } catch (const std::exception& error) {
