@@ -545,6 +545,30 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             if (!state.hasWday) {
                 tm.tm_wday = CalculateDayOfWeek(fullYear, tm.tm_mon + 1, tm.tm_mday);
             }
+        } else if (state.hasYear && state.hasYday && !state.hasEpoch) {
+            std::int64_t fullYear = static_cast<std::int64_t>(tm.tm_year) + 1900;
+            if (!state.hasMon) {
+                const int daysInYear = IsLeapYear(fullYear) ? 366 : 365;
+                if (tm.tm_yday >= daysInYear) {
+                    if (tm.tm_year == std::numeric_limits<int>::max()) {
+                        return nullptr;
+                    }
+                    ++tm.tm_year;
+                    ++fullYear;
+                    tm.tm_yday -= daysInYear;
+                }
+                int month = 0;
+                while (month < 11 && CalculateDayOfYear(fullYear, month + 1, 1) <= tm.tm_yday) {
+                    ++month;
+                }
+                tm.tm_mon = month;
+            }
+            if (!state.hasMday) {
+                tm.tm_mday = tm.tm_yday - CalculateDayOfYear(fullYear, tm.tm_mon, 1) + 1;
+            }
+            if (!state.hasWday) {
+                tm.tm_wday = (CalculateDayOfWeek(fullYear, 1, 1) + tm.tm_yday) % 7;
+            }
         } else if (hasEffectiveYear && !state.hasYday && !(state.hasMon && state.hasMday) && state.weekBase >= 0) {
             const int fullYear = tm.tm_year + 1900;
             const int fwo = CalculateDayOfWeek(fullYear, 1, 1);
