@@ -1141,6 +1141,31 @@ void CheckHostMountFailures() {
     Check(std::filesystem::is_regular_file("_sd/metadata.blocks/keep"), "failed size persistence preserves the blocking directory");
     std::filesystem::remove_all("_sd/metadata.blocks");
     MountAndCheck("metadata", MountReadWrite | MountCreate2, 1u, "mount after repairing host storage");
+
+    const auto refuseResult = [&](const char* name, std::uint32_t mode) {
+        SceSaveDataDirName directory{};
+        std::snprintf(directory.data, sizeof(directory.data), "%s", name);
+        SaveDataMount3 request{};
+        request.dir_name = &directory;
+        request.mount_mode = mode;
+        request.blocks = 128;
+        Check(sceSaveDataMount3(&request, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter,
+              "mount with an unwritable result returns PARAMETER");
+    };
+    refuseResult("fresh-refused", MountReadWrite | MountCreate2);
+    Check(!std::filesystem::exists("_sd/fresh-refused") && !std::filesystem::exists("_sd/fresh-refused.blocks"),
+          "refused CREATE2 does not create a save or its size metadata");
+    std::filesystem::create_directory("_sd/existing-refused");
+    refuseResult("existing-refused", MountReadWrite);
+    Check(std::filesystem::is_directory("_sd/existing-refused") && !std::filesystem::exists("_sd/existing-refused.blocks"),
+          "refused mount does not add size metadata to an existing save");
+    writeFixture("_sd/old-size.blocks", "96\n");
+    refuseResult("old-size", MountReadWrite | MountCreate2);
+    std::ifstream oldSize("_sd/old-size.blocks");
+    unsigned blocks = 0;
+    Check((oldSize >> blocks) && blocks == 96 && !std::filesystem::exists("_sd/old-size"),
+          "refused CREATE2 preserves pre-existing size metadata");
+    oldSize.close();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
 }
