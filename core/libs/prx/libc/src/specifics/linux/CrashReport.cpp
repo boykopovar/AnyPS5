@@ -389,14 +389,6 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
         if (sigaction(signal, nullptr, &current) == 0 && (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == OnFatalSignal) {
             if (g_sigillOneshotDispatched.exchange(true, std::memory_order_acq_rel)) {
                 forwardPrevious = false;
-            } else {
-                struct sigaction reset{};
-                reset.sa_handler = SIG_DFL;
-                sigemptyset(&reset.sa_mask);
-                struct sigaction replaced{};
-                if (sigaction(signal, &reset, &replaced) == 0 && ((replaced.sa_flags & SA_SIGINFO) == 0 || replaced.sa_sigaction != OnFatalSignal)) {
-                    sigaction(signal, &replaced, nullptr);
-                }
             }
         }
     }
