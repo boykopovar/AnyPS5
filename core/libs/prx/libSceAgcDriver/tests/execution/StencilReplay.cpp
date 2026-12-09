@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "Recompiler.hpp"
+#include "RecordingTableHook.hpp"
 #include "StencilReplay.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -28,46 +29,40 @@ namespace {
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
-PFN_vkCmdBindPipeline NativeBind = nullptr;
+std::array<PFN_vkCmdBindPipeline, 2> NativeBind{};
 std::atomic<std::uint64_t> GraphicsBinds{0u};
 
-PFN_vkCmdDraw NativeDraw = nullptr;
-PFN_vkCmdDrawIndexed NativeDrawIndexed = nullptr;
+std::array<PFN_vkCmdDraw, 2> NativeDraw{};
+std::array<PFN_vkCmdDrawIndexed, 2> NativeDrawIndexed{};
 std::atomic<std::uint64_t> GraphicsDraws{0u};
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountBind(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) ++GraphicsBinds;
-    NativeBind(commands, point, pipeline);
+    NativeBind[Table](commands, point, pipeline);
 }
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountDraw(VkCommandBuffer commands, std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
     ++GraphicsDraws;
-    NativeDraw(commands, vertices, instances, firstVertex, firstInstance);
+    NativeDraw[Table](commands, vertices, instances, firstVertex, firstInstance);
 }
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountDrawIndexed(VkCommandBuffer commands, std::uint32_t indices, std::uint32_t instances, std::uint32_t firstIndex, std::int32_t vertexOffset, std::uint32_t firstInstance) {
     ++GraphicsDraws;
-    NativeDrawIndexed(commands, indices, instances, firstIndex, vertexOffset, firstInstance);
+    NativeDrawIndexed[Table](commands, indices, instances, firstIndex, vertexOffset, firstInstance);
 }
 
 struct BindTrace {
-    AgcDriver::Graphics::DeviceFunctions* functions;
-    explicit BindTrace(const AgcDriver::VulkanDevice& device) {
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
-        functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
-        Require(functions != nullptr, "native pipeline bind table is unavailable");
-        NativeBind = reinterpret_cast<PFN_vkCmdBindPipeline>(context.deviceProc(context.device, "vkCmdBindPipeline"));
-        NativeDraw = reinterpret_cast<PFN_vkCmdDraw>(context.deviceProc(context.device, "vkCmdDraw"));
-        NativeDrawIndexed = reinterpret_cast<PFN_vkCmdDrawIndexed>(context.deviceProc(context.device, "vkCmdDrawIndexed"));
-        functions->cmdBindPipeline = CountBind;
-        functions->cmdDraw = CountDraw;
-        functions->cmdDrawIndexed = CountDrawIndexed;
-    }
-    ~BindTrace() {
-        functions->cmdBindPipeline = NativeBind;
-        functions->cmdDraw = NativeDraw;
-        functions->cmdDrawIndexed = NativeDrawIndexed;
-    }
+    RecordingTableHook<AgcDriver::Graphics::TrackedFunction<PFN_vkCmdBindPipeline>> bind;
+    RecordingTableHook<PFN_vkCmdDraw> draw;
+    RecordingTableHook<PFN_vkCmdDrawIndexed> drawIndexed;
+    explicit BindTrace(const AgcDriver::VulkanDevice& device) : BindTrace(AgcDriver::VulkanDeviceTestAccess::ContextOf(device)) {}
+    explicit BindTrace(const AgcDriver::Graphics::Context& context)
+        : bind(context, &AgcDriver::Graphics::DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline", NativeBind, {&CountBind<0>, &CountBind<1>}),
+          draw(context, &AgcDriver::Graphics::DeviceFunctions::cmdDraw, "vkCmdDraw", NativeDraw, {&CountDraw<0>, &CountDraw<1>}),
+          drawIndexed(context, &AgcDriver::Graphics::DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed", NativeDrawIndexed, {&CountDrawIndexed<0>, &CountDrawIndexed<1>}) {}
 };
 
 constexpr std::uint32_t Width = 64;
