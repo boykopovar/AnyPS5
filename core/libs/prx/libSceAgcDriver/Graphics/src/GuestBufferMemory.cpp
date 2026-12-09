@@ -8503,6 +8503,8 @@ struct ResidentBufferShadowRegistry {
     std::map<std::uint64_t, std::shared_ptr<ResidentBufferShadow>> byBegin;
     std::list<std::uint64_t> recency;
     std::unordered_map<std::uint64_t, std::uint32_t> hookHits;
+    std::vector<std::weak_ptr<ResidentBufferShadow>> publishing;
+    std::size_t publishingPruneAt = 64;
     std::uint64_t bytes = 0;
 };
 
@@ -8980,6 +8982,15 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
         std::vector<ResidentObligation> obligations;
         obligations.reserve(recorded.size());
         for (const auto* entry : recorded) obligations.push_back({entry->shadow, entry->owed});
+        {
+            auto& reg = ResidentShadows();
+            std::lock_guard lock(reg.mutex);
+            if (reg.publishing.size() >= reg.publishingPruneAt) {
+                std::erase_if(reg.publishing, [](const std::weak_ptr<ResidentBufferShadow>& pending) { return pending.expired(); });
+                reg.publishingPruneAt = std::max<std::size_t>(64, reg.publishing.size() * 2);
+            }
+            for (const auto* entry : recorded) reg.publishing.push_back(entry->shadow);
+        }
         recorder->OnDiscard([obligations = std::move(obligations), id = recorder->Id(), batch = recorder->OpenBatchSerial()] { restoreResidentObligations(obligations, id, batch); });
         if (waited) recorder->Sync();
         for (const auto& [begin, bytes] : releaseTraps) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(begin), bytes);
@@ -9164,6 +9175,10 @@ void RetireResidentBufferShadows(VkDevice device, const HostImport& import, cons
         std::lock_guard lock(reg.mutex);
         for (const auto& shadow : overlappingResidentLocked(reg, import.base, importEnd)) {
             if (shadow->context.device == device && shadow->importBuffer == import.buffer) shadows.push_back(shadow);
+        }
+        for (const auto& pending : reg.publishing) {
+            const auto shadow = pending.lock();
+            if (shadow != nullptr && shadow->context.device == device && shadow->importBuffer == import.buffer) shadow->importRetired = true;
         }
     }
     for (const auto& shadow : shadows) {
@@ -9441,9 +9456,20 @@ void GuestBufferMemory::NoteResidentShadows(const Recorder& recorder) {
             if (from < to) written.emplace_back(from, to);
         }
         if (written.empty()) continue;
+        std::uint64_t since = 0;
+        {
+            auto& reg = ResidentShadows();
+            std::lock_guard lock(reg.mutex);
+            since = shadow->generation;
+        }
+        const auto blocks = static_cast<std::size_t>(GuestMemory::WriteBlockOf(region.end - 1) - GuestMemory::WriteBlockOf(region.begin) + 1);
+        const std::vector<std::uint64_t> generations(blocks, since);
+        std::vector<std::uint8_t> changed(blocks);
+        std::vector<std::uint8_t> cpu(blocks);
+        const bool cpuUnchanged = since != 0 && GuestMemory::ChangedBlocks(region.begin, static_cast<std::size_t>(region.end - region.begin), generations, changed, cpu) && std::ranges::none_of(cpu, [](std::uint8_t written) { return written != 0; });
         auto& reg = ResidentShadows();
         std::lock_guard lock(reg.mutex);
-        shadow->generation = std::max(shadow->generation, generation);
+        if (cpuUnchanged && shadow->generation == since) shadow->generation = std::max(shadow->generation, generation);
         for (const auto& [from, to] : written) addOwedRange(shadow->owed, from, to);
         if (shadow->listed) {
             const bool turnedDirty = !shadow->dirty;

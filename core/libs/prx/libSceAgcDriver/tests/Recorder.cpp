@@ -5963,6 +5963,34 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     Require(checkBytes(element2, 4096, 0x44u) && checkBytes(element2 + 4096, 4096, 0x33u), "the restored resident shadow must publish its GPU bytes and keep the CPU write");
     AgcDriver::GuestMemory::BumpCollectEpoch();
 
+    std::memset(reinterpret_cast<void*>(element2), 0x11, elementBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element2, elementBytes));
+    GuestBufferMemory memCollected(context);
+    memCollected.AllowDeviceStaging();
+    memCollected.AllowResidentStaging();
+    memCollected.AddWritable(element2, elementBytes, false, true);
+    memCollected.Upload(false);
+    std::uint32_t adjC = 0;
+    fillBuffer(memCollected.Descriptor(element2, elementBytes, adjC), 4096, 4096, 0x55555555u);
+    std::memset(reinterpret_cast<void*>(element2 + 131072), 0x66, 4096);
+    static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(element2, elementBytes));
+    recorder.NotePendingWrites(memCollected.Writes());
+    memCollected.MarkDirectWrites();
+    memCollected.NoteResidentShadows(recorder);
+    recorder.Sync();
+    const auto beforeCollected = ResidentBufferShadowCounters();
+    GuestBufferMemory memAfterCollected(context);
+    memAfterCollected.AllowDeviceStaging();
+    memAfterCollected.AllowResidentStaging();
+    memAfterCollected.AddWritable(element2, elementBytes, false, true);
+    memAfterCollected.Upload(false);
+    Require(ResidentBufferShadowCounters().hits == beforeCollected.hits && ResidentBufferShadowCounters().misses == beforeCollected.misses + 1, "a CPU store collected before a resident shadow's write was noted must make the next use copy in again");
+    recorder.Sync();
+    Require(checkBytes(element2 + 4096, 4096, 0x55u) && checkBytes(element2 + 131072, 4096, 0x66u), "the replaced resident shadow must publish its GPU bytes and keep the collected CPU store");
+    std::memset(reinterpret_cast<void*>(element2), 0x11, elementBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+
     struct ResetBudget {
         ~ResetBudget() { SetResidentBufferShadowBudgetForTests(0); }
     } budgetGuard;
