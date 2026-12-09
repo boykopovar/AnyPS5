@@ -29,6 +29,7 @@ std::optional<RelativeOperand> relativeOperand(const std::vector<std::uint8_t>& 
     std::size_t end = cur + m.Length;
     bool hasRexW = false;
     bool addressSize32 = false;
+    bool operandSize = false;
     while (cur < end) {
         std::uint8_t b = text[cur];
         if (b >= RexMin && b <= RexMax) {
@@ -36,9 +37,10 @@ std::optional<RelativeOperand> relativeOperand(const std::vector<std::uint8_t>& 
             ++cur;
             continue;
         }
-        if (b == PrefixRepne || b == PrefixSegCs || b == PrefixSegDs || b == PrefixSegEs || b == PrefixSegSs || b == PrefixAddressSize) {
+        if (b == PrefixRepne || b == PrefixRep || b == PrefixOperandSize || b == PrefixSegCs || b == PrefixSegDs || b == PrefixSegEs || b == PrefixSegSs || b == PrefixAddressSize) {
             hasRexW = false;
             if (b == PrefixAddressSize) addressSize32 = true;
+            if (b == PrefixOperandSize) operandSize = true;
             ++cur;
             continue;
         }
@@ -48,6 +50,7 @@ std::optional<RelativeOperand> relativeOperand(const std::vector<std::uint8_t>& 
     const std::uint8_t opcode = text[cur];
     if (opcode != OneByteGrp5Rm && (!hasRexW || opcode != OneByteModRmRangeJMax))
         return std::nullopt;
+    if (opcode == OneByteGrp5Rm && operandSize && !hasRexW) return std::nullopt;
     const std::uint8_t modrm = text[cur + 1];
     const std::uint8_t mod = (modrm >> ModRmModShift) & ModRmModMask;
     const std::uint8_t rm = modrm & ModRmRmMask;
