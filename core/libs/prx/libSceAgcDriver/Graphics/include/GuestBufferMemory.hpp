@@ -438,7 +438,7 @@ public:
     void AllowPassStaging() { passStaging = true; }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
-    bool HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const;
+    std::vector<const ImageMirror*> HeldMirrors() const;
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
@@ -590,6 +590,7 @@ private:
         std::shared_ptr<Buffer> buffer;
         // Guest bytes as uploaded; write-back only stores bytes the GPU changed.
         std::vector<std::byte> uploaded {};
+        std::uint64_t uploadedBegin = 0;
         // Registered allocation that is imported: its bytes are read from live guest memory, not a snapshot.
         bool hostBacked = false;
         // Set when the region is served by an imported allocation; nothing is copied or written back.

@@ -167,13 +167,18 @@ void APS5_VABI ECDSA_SIG_get0_nid_postfix(const LibreSsl3EcdsaSig* sig, const vo
 
 void APS5_VABI ASN1_TYPE_free_nid_postfix(Asn1Type* value) {
     if (!value) return;
-    void* element = value->value.pointer;
+    Asn1Type local{};
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&local, value, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    }
+    void* element = local.value.pointer;
     if (element) {
-        if (value->type == ObjectType) {
+        if (local.type == ObjectType) {
             FreeObject(static_cast<LibreSslAsn1Object*>(element));
-        } else if (value->type == AnyType) {
+        } else if (local.type == AnyType) {
             ASN1_TYPE_free_nid_postfix(static_cast<Asn1Type*>(element));
-        } else if (value->type != BooleanType && value->type != NullType) {
+        } else if (local.type != BooleanType && local.type != NullType) {
             FreeString(static_cast<Asn1String*>(element));
         }
     }

@@ -954,6 +954,7 @@ void verifyKeySensitivity() {
     changes("spanned shuffles through workgroup memory", [](SampleRequest& sample) { sample.request.target.spannedShuffleThroughMemory = true; });
     changes("spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableStays = true; });
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
+    changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });
     changes("the invocation limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupInvocations = 512; });
     changes("the shared memory limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSharedMemoryBytes = 32768; });
@@ -1372,6 +1373,18 @@ void verifyReleaseMapped() {
     requireSameArtifact(variant.artifact, persisted->artifact, "a mapped entry whose pages were released");
 }
 
+void verifyMappedBytes() {
+    SampleRequest sample;
+    const auto key = sample.Key();
+    const auto before = ShaderDiskCache::MappedBytes();
+    auto persisted = ShaderDiskCache::Persist(key, sampleVariant());
+    require(persisted != nullptr && persisted->artifact.spirv.Mapped(), "a persisted entry is not mapped from its cache file");
+    const auto size = std::filesystem::file_size(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key));
+    require(ShaderDiskCache::MappedBytes() == before + size, "the mapped bytes do not count the persisted entry's file");
+    persisted.reset();
+    require(ShaderDiskCache::MappedBytes() == before, "the mapped bytes still count a released entry");
+}
+
 #ifdef _WIN32
 void verifyLongHostPaths() {
     using namespace ShaderRecompiler::ShaderDiskCache;
@@ -1749,7 +1762,8 @@ void verifyBindingPlanSelection() {
     };
     snapshot.buffers[0].dwords[0] |= 2u;
     const auto atomicPlan = builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot);
-    require(std::ranges::any_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 3u && constant.value == 2u; }), "a buffer atomic V# off a DWORD boundary did not record its misalignment");
+    if (PipelineSpecialization::RuntimeBufferAlignment(true, false)) require(std::ranges::none_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 2u || constant.id == PipelineSpecialization::BufferBase + 3u; }), "a buffer atomic V# whose misalignment is read at run time still has it as a constant");
+    else require(std::ranges::any_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 3u && constant.value == 2u; }), "a buffer atomic V# off a DWORD boundary did not record its misalignment");
     snapshot.buffers[0].dwords[0] &= ~3u;
     info.buffers[1].typedAlignment = 2u;
     snapshot.buffers[1].dwords[0] |= 2u;
@@ -3266,6 +3280,7 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyReleaseMapped();
+        verifyMappedBytes();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);

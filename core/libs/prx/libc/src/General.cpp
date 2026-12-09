@@ -34,6 +34,7 @@
 #else
 #include <ctime>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/uio.h>
@@ -55,6 +56,7 @@
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -956,10 +958,12 @@ static std::filesystem::path ResolveLocked(const char* path, bool module, bool a
 }
 
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     return ResolveLocked(path, false, false);
 }
 
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module) {
+    const RestoreErrno restore;
     return ResolveLocked(path, module, true);
 }
 
@@ -997,36 +1001,68 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
     return true;
 }
 
+static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
+#ifdef __APPLE__
+    const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(address, *end, end);
+    return protection >= 0 && (protection & PROT_WRITE) != 0;
+#else
+#ifdef _WIN32
+    constexpr std::uintptr_t page = 0x4000;
+    std::uint32_t protection = 0;
+    if (GuestArena::GuestArenaProtection_nid_postfix(address, &protection)) {
+        *end = std::min(*end, (address & ~(page - 1)) + page);
+        return (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+#endif
+    std::uintptr_t trapped = 0;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(address, 1,
+        [](void* context, std::uintptr_t, std::uintptr_t runEnd) { *static_cast<std::uintptr_t*>(context) = runEnd; }, &trapped);
+    *end = std::min(*end, trapped);
+    return trapped != 0;
+#endif
+}
+
+static bool WritableRun(std::uintptr_t address, std::uintptr_t* end) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
+        (memory.Protect & PAGE_GUARD) != 0) return false;
+    *end = std::min(*end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+    return (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 || WatchedWritable(address, end);
+#elif defined(__linux__)
+    const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
+    if (!mapping) return false;
+    *end = std::min(*end, static_cast<std::uintptr_t>(mapping->end));
+    return mapping->writable || WatchedWritable(address, end);
+#elif defined(__APPLE__)
+    mach_vm_address_t region = address;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    const auto result = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+        reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (result != KERN_SUCCESS || region > address) return false;
+    *end = std::min(*end, static_cast<std::uintptr_t>(region + size));
+    return (info.protection & VM_PROT_WRITE) != 0 || WatchedWritable(address, end);
+#else
+    throw std::runtime_error("GuestWritable: no checked write is available on this host");
+#endif
+}
+
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes) {
     const RestoreErrno restore;
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
     for (auto address = start; address < start + bytes;) {
-#ifdef _WIN32
-        MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
-            (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
-#elif defined(__linux__)
-        const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
-        if (!mapping || !mapping->writable) return false;
-        address = mapping->end;
-#elif defined(__APPLE__)
-        mach_vm_address_t region = address;
-        mach_vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info{};
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
-        const auto result = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-            reinterpret_cast<vm_region_info_t>(&info), &count, &object);
-        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-        if (result != KERN_SUCCESS || region > address || (info.protection & VM_PROT_WRITE) == 0) return false;
-        address = region + size;
-#else
-        throw std::runtime_error("GuestWritable: no checked write is available on this host");
-#endif
+        auto end = start + bytes;
+        if (!WritableRun(address, &end)) {
+            end = start + bytes;
+            if (!WritableRun(address, &end)) return false;
+        }
+        address = end;
     }
     return true;
 }
@@ -1189,12 +1225,14 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
 }
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     auto resolved = ResolveLocked(path, false, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
 }
 
 extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     auto resolved = ResolveLocked(path, true, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
