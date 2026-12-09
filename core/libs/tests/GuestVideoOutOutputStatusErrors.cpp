@@ -20,12 +20,11 @@ void Require(bool value, const char* what) {
     std::abort();
 }
 
-// The console returned an error code for each of these calls; a thrown exception is not an error code.
 int Status(int handle, VideoOutOutputStatus* status, const char* what) {
     try {
         return sceVideoOutGetOutputStatus(handle, status);
     } catch (const std::runtime_error& error) {
-        std::fprintf(stderr, "FAIL: %s threw: %s\n", what, error.what());
+        std::fprintf(stderr, "FAIL: %s threw: %s (the console returns an error code for this call, not an exception)\n", what, error.what());
         std::abort();
     }
 }
