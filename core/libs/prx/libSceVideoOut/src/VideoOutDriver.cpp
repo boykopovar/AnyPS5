@@ -47,6 +47,8 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/RunReportComponent.hpp"
@@ -622,9 +624,15 @@ int VideoOutDriver::SubmitEopFlip(int handle, int index, int flipMode, int64_t f
         if (index >= 0 && !cfg->buffers[index].Occupied()) return VIDEO_OUT_ERROR_INVALID_INDEX;
     }
     const AgcDriver::FlipInfo info{static_cast<std::uint32_t>(handle), index, static_cast<std::uint32_t>(flipMode), flipArg};
+    const auto tokenAddress = reinterpret_cast<std::uintptr_t>(token);
+    if (tokenAddress == 0 || sizeof(std::uint32_t) > UINTPTR_MAX - tokenAddress) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    {
+        const GuestArena::HostWrite write(token, sizeof(std::uint32_t));
+        if (!write.Open() || !GuestWritable_nid_no_patch(token, sizeof(std::uint32_t))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    }
     const auto reserved = AgcDriverReserveEopFlip_nid_postfix(info);
     if (reserved == 0) return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
-    std::memcpy(token, &reserved, sizeof(reserved));
+    if (!GuestCopyOut_nid_no_patch(token, &reserved, sizeof(reserved))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 }
 
@@ -784,14 +792,24 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             request.cfg->vblankCond.notify_all();
         };
         const auto plane = overlayPlane();
+        VideoOutTelemetry::PresentExtent scanout;
         if (req.index >= 0 && !req.unregistered) {
             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
+            scanout = {display.width, display.height};
             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
         } else {
             AgcDriverPresentClear_nid_postfix(target, req.unregistered || req.index == VIDEO_OUT_BUFFER_INDEX_BLACK, plane ? &*plane : nullptr, gpuReady, &req);
         }
         timing.Mark("present");
-        OnMainThread([&] { window.UpdateTitle(); });
+        OnMainThread([&] {
+            window.UpdateTitle();
+            const auto frame = window.FrameNumber();
+            if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frame)) {
+                VideoOutTelemetry::PresentExtent output;
+                windowDrawableSize(window.Handle(), &output.width, &output.height);
+                telemetry->EmitDisplayExtents(frame, scanout, output);
+            }
+        });
         timing.Mark("window_title");
     }
     std::unique_lock lock(req.cfg->mutex);
@@ -817,6 +835,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         AgcDriverStoreGuestLabel_nid_postfix(&label, 0);
     }
     req.cfg->flipStatus.currentBuffer = req.index;
+    req.cfg->shownBufferUnregistered = false;
     req.cfg->width = req.width;
     req.cfg->height = req.height;
     --req.cfg->flipStatus.flipPendingNum;
@@ -847,7 +866,7 @@ std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::overlayPlane() {
     if (!overlay) return std::nullopt;
     std::lock_guard lock(overlay->mutex);
     const auto index = overlay->flipStatus.currentBuffer;
-    if (overlay->Closed() || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !overlay->buffers[index].Occupied()) return std::nullopt;
+    if (overlay->Closed() || overlay->shownBufferUnregistered || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !overlay->buffers[index].Occupied()) return std::nullopt;
     const auto& buffer = overlay->buffers[index];
     return DescribeVideoOutBuffer(buffer, overlay->groups[buffer.groupIndex]);
 }
