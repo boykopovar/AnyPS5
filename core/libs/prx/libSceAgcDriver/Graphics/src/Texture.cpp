@@ -6312,6 +6312,11 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     const auto* noting = Recorder::Active();
     const auto firstNote = noting != nullptr ? noting->WriteNoteCount() : 0;
     std::exception_ptr failure;
+    std::vector<const StorageTexture*> trapped;
+    std::vector<const StorageTexture*> failed;
+    for (const auto& texture : flush) {
+        if (texture->readTrapped.load(std::memory_order_acquire)) trapped.push_back(texture.get());
+    }
     const auto previousReason = std::exchange(flushReason, reason);
     for (const auto& texture : flush) {
         try {
@@ -6320,9 +6325,21 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             texture->writeBack(address, bytes);
         } catch (...) {
             if (!failure) failure = std::current_exception();
+            if (std::find(trapped.begin(), trapped.end(), texture.get()) != trapped.end()) failed.push_back(texture.get());
         }
     }
     flushReason = previousReason;
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!failed.empty()) {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (const auto* texture : failed) {
+            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) continue;
+            texture->readTrapped.store(true, std::memory_order_release);
+            texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+        }
+    }
+#endif
     if (failure) std::rethrow_exception(failure);
     // The stores above went into the unit shadows where slabs took them: the consumer reads the
     // import, so they are published under the same hold, after every store.
