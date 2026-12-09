@@ -292,6 +292,68 @@ static void CheckSscanfS() {
     Require(sscanf_s_nid_postfix("x", "%d", &number) == 0);
 }
 
+namespace {
+std::uintptr_t dirnameReadBegin = 0;
+std::size_t dirnameReadHits = 0;
+bool dirnameReadUnexpected = false;
+}
+
+static void CheckDirnameGuestPath() {
+    std::size_t page = 0;
+    char* memory = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    page = info.dwPageSize;
+    memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    page = static_cast<std::size_t>(size);
+    memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    char* path = memory + page - 3;
+    std::memcpy(path, "/a", 3);
+    *__error_nid_postfix() = 71;
+    dirnameReadBegin = reinterpret_cast<std::uintptr_t>(path);
+    dirnameReadHits = 0;
+    dirnameReadUnexpected = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        if (bytes != 1 || dirnameReadHits >= 3 || address != dirnameReadBegin + dirnameReadHits) dirnameReadUnexpected = true;
+        ++dirnameReadHits;
+        errno = EIO;
+    });
+    const char* result = dirname_nid_postfix(path);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(dirnameReadHits == 3 && !dirnameReadUnexpected);
+    Require(std::strcmp(result, "/") == 0 && *__error_nid_postfix() == 71);
+    const std::string deep = std::string(500, 'd') + "/leaf";
+    Require(std::strcmp(dirname_nid_postfix(deep.c_str()), std::string(500, 'd').c_str()) == 0);
+    const char* previousResult = dirname_nid_postfix("keep/value");
+    path[2] = 'b';
+    *__error_nid_postfix() = 0;
+    Require(dirname_nid_postfix(path) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        throw std::runtime_error("host read hook failure");
+    });
+    *__error_nid_postfix() = 0;
+    const char* failed = dirname_nid_postfix("throwing/read");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(failed == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
+    *__error_nid_postfix() = 0;
+    Require(dirname_nid_postfix(reinterpret_cast<const char*>(0x10)) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, 2 * page);
+#endif
+}
+
 static bool CheckDirnameLengths() {
     const std::string longLeaf(4096, 'x');
     const std::string longestParent(1023, 'p');
@@ -552,6 +614,7 @@ int main() {
     Require(std::strcmp(dirname_nid_postfix(parent + 2), "long") == 0);
     char onlySlashes[] = "////";
     Require(std::strcmp(dirname_nid_postfix(onlySlashes), "/") == 0);
+    CheckDirnameGuestPath();
     Require(std::strcmp(basename_nid_postfix(nullptr), ".") == 0);
     Require(std::strcmp(basename_nid_postfix(""), ".") == 0);
     Require(std::strcmp(basename_nid_postfix("////"), "/") == 0);
