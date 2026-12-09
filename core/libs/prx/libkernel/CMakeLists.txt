@@ -3150,8 +3150,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     target_link_libraries(guest_file_vector_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_file_vector_tests)
     add_test(NAME guest_file_vector COMMAND guest_file_vector_tests)
+    set(guest_file_vector_parts guest_file_vector)
+    foreach(part reads writes limits wide)
+        add_test(NAME guest_file_vector_large_${part} COMMAND guest_file_vector_tests --large ${part})
+        list(APPEND guest_file_vector_parts guest_file_vector_large_${part})
+    endforeach()
     if(WIN32)
-        set_tests_properties(guest_file_vector PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(${guest_file_vector_parts} PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_file_vector_memory_tests ${LIBS_INCLUDE_DIR}/tests/GuestFileVectorMemory.cpp)

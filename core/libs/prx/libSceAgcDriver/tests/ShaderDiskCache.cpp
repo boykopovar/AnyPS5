@@ -1373,6 +1373,18 @@ void verifyReleaseMapped() {
     requireSameArtifact(variant.artifact, persisted->artifact, "a mapped entry whose pages were released");
 }
 
+void verifyMappedBytes() {
+    SampleRequest sample;
+    const auto key = sample.Key();
+    const auto before = ShaderDiskCache::MappedBytes();
+    auto persisted = ShaderDiskCache::Persist(key, sampleVariant());
+    require(persisted != nullptr && persisted->artifact.spirv.Mapped(), "a persisted entry is not mapped from its cache file");
+    const auto size = std::filesystem::file_size(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key));
+    require(ShaderDiskCache::MappedBytes() == before + size, "the mapped bytes do not count the persisted entry's file");
+    persisted.reset();
+    require(ShaderDiskCache::MappedBytes() == before, "the mapped bytes still count a released entry");
+}
+
 #ifdef _WIN32
 void verifyLongHostPaths() {
     using namespace ShaderRecompiler::ShaderDiskCache;
@@ -3268,6 +3280,7 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyReleaseMapped();
+        verifyMappedBytes();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);

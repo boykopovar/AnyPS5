@@ -912,6 +912,22 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertIn("libs/licenses/" + name, archive.getnames())
                 self.assertEqual(archive.extractfile("libs/licenses/" + name).read(), content)
 
+    def test_icu_notice_in_patched_and_unpatched_archives(self):
+        (self.source / "core/libs/prx/libSceIcu").mkdir()
+        (self.library.parent / "libSceIcu.prx").write_bytes(b"patched ICU library")
+        (self.unpatched.parent / "libSceIcu.prx").write_bytes(b"unpatched ICU library")
+        license_file = self.source / "3rdparty/icu/LICENSE"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"ICU license and third-party notices\n")
+
+        package_release.package("linux", self.build, self.output, "v1")
+
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/licenses/icu.txt"), license_file.read_bytes())
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/licenses/icu.txt").read(), license_file.read_bytes())
+
     def test_ajm_vibration_decoder_license_in_archives(self):
         (self.source / "core/libs/prx/libSceAjm.native").mkdir()
         (self.unpatched.parent / "libSceAjm.native.prx").write_bytes(b"unpatched library")
