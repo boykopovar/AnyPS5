@@ -601,20 +601,39 @@ void verifyRemainingDirectedF32() {
         const std::array<std::uint32_t, 6> psDrawRuntime{roundMode(1), 0xc8000001u, 0xc8010002u, 0xf800180fu, 0x00000000u, endProgram};
         const auto hasBarycentricBuiltin = [](const RecompileResult& compiled) {
             const auto words = compiled.spirv.Words();
+            std::vector<std::uint32_t> builtins;
+            for (std::size_t at = 5u; at < words.size() && (words[at] >> 16u) != 0u; at += words[at] >> 16u) {
+                const std::uint32_t count = words[at] >> 16u;
+                if ((words[at] & 0xffffu) == spv::OpDecorate && count >= 4u && at + 3u < words.size() && words[at + 2u] == spv::DecorationBuiltIn &&
+                    (words[at + 3u] == spv::BuiltInBaryCoordKHR || words[at + 3u] == spv::BuiltInBaryCoordNoPerspKHR)) {
+                    builtins.push_back(words[at + 1u]);
+                }
+            }
+            for (std::size_t at = 5u; at < words.size() && (words[at] >> 16u) != 0u; at += words[at] >> 16u) {
+                const std::uint32_t opcode = words[at] & 0xffffu;
+                if ((opcode == spv::OpLoad || opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain) && (words[at] >> 16u) >= 4u && at + 3u < words.size() &&
+                    std::find(builtins.begin(), builtins.end(), words[at + 3u]) != builtins.end()) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto usesDirectedInterpolation = [](const RecompileResult& compiled) {
+            const auto words = compiled.spirv.Words();
             const std::string_view bytes(reinterpret_cast<const char*>(words.data()), words.size_bytes());
             return bytes.find("interpolate_f32_mode_") != std::string_view::npos;
         };
         RecompileRequest request{{ShaderStage::Fragment, 0x30000, psDraw, 0, {}}, {32, 0, {}, std::nullopt, stagePixel, std::nullopt, {}}, target, {0, 0, 0, 128}, {}, false};
         request.context.floatMode = ShaderFloatMode{0x00u, true, true, false};
-        require(!hasBarycentricBuiltin(Recompile(request)), "round32=0 pixel shader must keep host interpolation");
+        require(!usesDirectedInterpolation(Recompile(request)), "round32=0 pixel shader must keep host interpolation");
         request.context.floatMode = ShaderFloatMode{0x01u, true, true, false};
         const auto compiledDirected = Recompile(request);
-        require(!compiledDirected.barycentricEmulation.active && hasBarycentricBuiltin(compiledDirected),
+        require(!compiledDirected.barycentricEmulation.active && hasBarycentricBuiltin(compiledDirected) && usesDirectedInterpolation(compiledDirected),
                 "directed p1/p2 f32 pixel shader must fall back to barycentric builtins on barycentric-capable target");
         request.shader = {ShaderStage::Fragment, 0x31000, psDrawRuntime, 0, {}};
         request.context.floatMode = ShaderFloatMode{0x00u, true, true, false};
         const auto compiledRuntime = Recompile(request);
-        require(!compiledRuntime.barycentricEmulation.active && hasBarycentricBuiltin(compiledRuntime),
+        require(!compiledRuntime.barycentricEmulation.active && hasBarycentricBuiltin(compiledRuntime) && usesDirectedInterpolation(compiledRuntime),
                 "runtime s_round_mode directed p1/p2 f32 pixel shader must fall back to barycentric builtins");
     }
 }
