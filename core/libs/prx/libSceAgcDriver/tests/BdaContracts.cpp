@@ -386,6 +386,18 @@ void RunBdaContractTests() {
             AgcDriver::Graphics::Require(*nesting == 0u, span + " calls " + loader + " inside a selection or loop; NVIDIA's Blackwell driver then gives the lanes that take the dword path the results of other lanes");
         }
     }
+    {
+        std::uint32_t lookupFunctions = 0;
+        for (const auto& shader : {MakeBdaDwordReadTestShader(0x1000, 4, false, false), MakeBdaWriteTestShader(0x7fff1235fffdULL, 0xa1b2c3d4u, 32u, false)}) {
+            for (const char* lookup : {"get_bda_pointer", "probe_bda_pointer", "get_bda_write_pointer"}) {
+                const auto [lookupLoops, rolled] = LoopsKeptRolled(shader, lookup);
+                if (lookupLoops == 0u) continue;
+                ++lookupFunctions;
+                AgcDriver::Graphics::Require(lookupLoops == 2u && rolled == 1u, std::string(lookup) + " has " + std::to_string(lookupLoops) + " loops with " + std::to_string(rolled) + " kept rolled, not its single-pass exit loop kept rolled; unrolling it at every inlined call rematerializes the caller's derefs per call");
+            }
+        }
+        AgcDriver::Graphics::Require(lookupFunctions >= 2u, "the BDA read and write test shaders define fewer than two lookup functions");
+    }
     const std::array<std::uint32_t, 4> dwordValues{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
     for (const std::uint32_t dwords : {2u, 3u, 4u}) {
         const auto shader = MakeBdaDwordWriteTestShader(0x7fff12340f82ULL, dwords, dwordValues.data());

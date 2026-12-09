@@ -306,6 +306,7 @@ struct QueueState {
     std::uint32_t sampleDumpBlocks = AllSampleDumpBlocks;
     std::optional<std::array<std::uint32_t, 2>> splitRenderExtent;
     bool splitPrepare = false;
+    bool splitCensusCounted = false;
 
     void ClearContext() {
         context = ClearStateContextRegisters();
