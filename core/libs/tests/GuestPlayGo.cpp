@@ -646,8 +646,10 @@ int main(int argc, char** argv) {
     Require(scePlayGoSetInstallSpeed(validHandle, 2) == 0);
     Require(scePlayGoGetInstallSpeed(validHandle, &speed) == 0 && speed == 2);
     Require(scePlayGoPrefetch(-1, nullptr, 0, 0) == badHandleError);
-    const std::filesystem::path snapshotRoot = std::filesystem::temp_directory_path() / ("anyps5-playgo-snapshot-" + std::to_string(std::random_device{}()));
-    std::filesystem::create_directories(snapshotRoot);
+    std::filesystem::path snapshotRoot;
+    do {
+        snapshotRoot = std::filesystem::temp_directory_path() / ("anyps5-playgo-snapshot-" + std::to_string(std::random_device{}()));
+    } while (!std::filesystem::create_directories(snapshotRoot));
     const std::filesystem::path snapshotPath = snapshotRoot / "anyps5-playgo-snapshot.txt";
     Require(scePlayGoSnapshot(validHandle, nullptr) == 0);
     Require(scePlayGoSnapshot(validHandle, snapshotPath.string().c_str()) == 0);
