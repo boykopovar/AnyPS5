@@ -130,11 +130,20 @@ int main() {
             "the new default port did not stay silent while the worker was outstanding");
         Require(sceAudioInClose(port) == 0 && closed == 4, "closing the original port closed a device twice");
         defaultName = "Restored microphone";
+        failNextOpen = true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        block.fill(1);
         Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 7 &&
+            sceAudioInGetSilentState(deferredPort) == 1 &&
+            std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
+            "the deferred port did not return silence after its first retry failed");
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 7,
+            "the deferred port retried again within a second");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 8 &&
             sceAudioInGetSilentState(deferredPort) == 0 &&
             std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
-            "the deferred default port did not capture PCM after the worker settled");
+            "the deferred default port did not capture PCM after its first retry failed");
         Require(sceAudioInClose(deferredPort) == 0 && closed == 5, "the deferred port did not close its acquired microphone");
         std::puts("AudioIn default input tests passed");
         return 0;

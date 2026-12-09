@@ -189,8 +189,10 @@ void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
     }
     lock.lock();
     port.device = opened.device;
-    if (opened.device != 0) port.defaultInput = std::move(opened.defaultInput);
-    port.defaultOpenDeferred = opened.deferred;
+    if (opened.device != 0) {
+        port.defaultInput = std::move(opened.defaultInput);
+        port.defaultOpenDeferred = false;
+    }
     port.nextDefaultInputCheck = Clock::now() + DEFAULT_INPUT_CHECK;
 }
 
