@@ -10,6 +10,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Require(bool condition, const char* message) {
     if (!condition) {
@@ -140,6 +149,21 @@ static void Check(bool net, bool from, int family) {
     Require(closeSocket(sender) == 0, "close sender");
 }
 
+static char* WritableByteBeforeUnwritablePage() {
+#ifdef _WIN32
+    constexpr std::size_t page = 4096;
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    Require(pages != nullptr && VirtualProtect(pages + page, page, PAGE_NOACCESS, &previous) != 0, "map a page before an unwritable page");
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED && mprotect(static_cast<char*>(mapped) + page, page, PROT_NONE) == 0, "map a page before an unwritable page");
+    auto* pages = static_cast<char*>(mapped);
+#endif
+    return pages + page - 1;
+}
+
 static void CheckRefused(int family) {
     int* error = __error_nid_postfix();
     const int client = socket_nid_postfix(family, 2, 17);
@@ -198,6 +222,13 @@ static void CheckRefused(int family) {
         message.iov = &vector;
         message.iovLength = 1;
         return recvmsg_nid_postfix(client, &message, 0);
+    });
+    char* const edge = WritableByteBeforeUnwritablePage();
+    refused("recv into a buffer ending at an unwritable page", [&] { return recv_nid_postfix(client, edge, 2, 0); });
+    refused("recvfrom into a buffer ending at an unwritable page", [&] {
+        std::array<unsigned char, 28> source{};
+        std::uint32_t length = source.size();
+        return recvfrom_nid_postfix(client, edge, 2, 0, source.data(), &length);
     });
     Require(connect_nid_postfix(client, loopback.data(), addressSize) == -1 && *error == 49, "disconnect through port 0");
     size = closed.size();
