@@ -104,8 +104,8 @@ void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* s
     UserUcontext local{};
     if (!GuestCopyIn_nid_no_patch(&local, context, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (local.mcontext.len != sizeof(UserMcontext)) return;
-    const auto writeContext = [&] {
-        if (!GuestCopyOut_nid_no_patch(&context->mcontext, &local.mcontext, sizeof(local.mcontext))) GuestFault_nid_no_patch(__func__);
+    const auto store = [&](std::uint64_t* destination, std::uint64_t value) {
+        if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
     };
     if (count < 0 || count > MaximumArguments || local.stackPointer == nullptr || local.stackSize < MinimumStackSize) {
         const std::uint64_t invalid = 0;
@@ -136,7 +136,14 @@ void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* s
     machine.rbx = reinterpret_cast<std::uint64_t>(stack);
     machine.rsp = reinterpret_cast<std::uint64_t>(stack);
     machine.rip = reinterpret_cast<std::uint64_t>(&Aps5MakecontextStart_nid_no_patch);
-    writeContext();
+    const auto registers = reinterpret_cast<std::uintptr_t>(context) + offsetof(UserUcontext, mcontext);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rdi)), machine.rdi);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rsi)), machine.rsi);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rdx)), machine.rdx);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rbp)), machine.rbp);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rbx)), machine.rbx);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rsp)), machine.rsp);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rip)), machine.rip);
     GuestStacks::GuestStackRegister_nid_no_patch(local.stackPointer, local.stackSize);
 }
 
