@@ -7841,6 +7841,7 @@ void ShaderResources::resolveImageTables() {
                 recordRejected(element, error.what());
                 continue;
             }
+            bool liveEntry = false;
             if (reusable && isCandidate(element)) {
                 record(element) = candidateEntry(element);
             } else if (reusable) {
@@ -7853,10 +7854,11 @@ void ShaderResources::resolveImageTables() {
                     fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                 } else {
                     record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
+                    liveEntry = true;
                 }
             }
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
-            unresolvedLiveTableEntry |= !fresh.bound[element].empty() && (isCandidate(element) || needsSource(element));
+            unresolvedLiveTableEntry |= !fresh.bound[element].empty() && (liveEntry || isCandidate(element) || needsSource(element));
         }
         for (const auto element : substitutes) {
             bindSubstitute(element, representatives[element]);
@@ -7872,10 +7874,10 @@ void ShaderResources::resolveImageTables() {
                 fresh.collector = TableCollector();
                 fresh.collectEpoch = buildEpoch;
                 fresh.collectSince = buildSince;
-                fresh.shareable &= !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                fresh.shareable &= !mixedExtents && !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.rejected || element.substitute || element.partner;
                 });
-                if (fresh.shareable && !mixedExtents && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                if (fresh.shareable && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.resource.fmaskCmaskAddress != 0;
                 })) {
                     fresh.mappingRanges = MergedTableRanges(fresh.ranges);
