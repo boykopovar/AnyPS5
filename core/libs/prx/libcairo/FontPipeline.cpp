@@ -128,8 +128,9 @@ void APS5_VABI cairo_set_scaled_font(CairoContext* context, const CairoScaledFon
 void APS5_VABI cairo_scaled_font_glyph_extents(CairoScaledFont* scaledFont,
     const CairoGlyph* glyphs, int numGlyphs, CairoTextExtents* extents) {
     PreserveErrno preserved;
-    auto* font = Backend(scaledFont, __func__);
     Writable(extents, __func__);
+    if (!scaledFont && extents) Write(extents, CairoTextExtents{}, __func__);
+    auto* font = Backend(scaledFont, __func__);
     std::vector<cairo_glyph_t> native;
     if (glyphs && numGlyphs > 0 && aps5_cairo_scaled_font_status(font) == CAIRO_STATUS_SUCCESS) {
         native.resize(static_cast<std::size_t>(numGlyphs));

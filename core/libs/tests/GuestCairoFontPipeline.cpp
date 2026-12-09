@@ -78,8 +78,10 @@ void Faults(F function) {
 
 void NullScaledFont() {
     Faults([] { cairo_scaled_font_get_font_face(nullptr); });
-    CairoTextExtents extents{};
+    CairoTextExtents extents{1, 2, 3, 4, 5, 6};
     Faults([&] { cairo_scaled_font_glyph_extents(nullptr, nullptr, 0, &extents); });
+    Check(extents.x_bearing == 0 && extents.y_bearing == 0 && extents.width == 0 && extents.height == 0 &&
+        extents.x_advance == 0 && extents.y_advance == 0, "a null scaled font zeroes the extents before it faults");
     CairoGlyph* glyphs = nullptr;
     int glyphCount = 0;
     Faults([&] { cairo_scaled_font_text_to_glyphs(nullptr, 0, 0, "A", -1, &glyphs, &glyphCount,
