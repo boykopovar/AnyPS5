@@ -210,14 +210,19 @@ export class Archive {
       const wrapper = prefix + first + "/";
       if (!files.every(entry => entry.filename.startsWith(wrapper))) break;
       if (["sce_sys", "sce_module", "sce_modules", "prx"].includes(first)) {
-        if (!files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"))) break;
+        const hasMetadata = files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"));
+        const pickedRoot = prefix === "" && this.reader instanceof FolderReader;
+        if (!hasMetadata && !pickedRoot) break;
         let executableCount = 0;
+        let executableName;
         for (const entry of files) {
-          if (!entry.filename.slice(wrapper.length).includes("/") && isElf(await headerBytes(entry))) {
+          const name = entry.filename.slice(wrapper.length);
+          if (!name.includes("/") && isElf(await headerBytes(entry))) {
+            executableName = name;
             if (++executableCount > 1) break;
           }
         }
-        if (executableCount !== 1) break;
+        if (executableCount !== 1 || (!hasMetadata && executableName.toLowerCase() !== "eboot.bin")) break;
       }
       prefix = wrapper;
     }
