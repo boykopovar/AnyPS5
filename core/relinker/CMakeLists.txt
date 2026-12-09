@@ -1438,6 +1438,6 @@ if(BUILD_TESTING)
     set(relinkerTestTemp ${CMAKE_CURRENT_BINARY_DIR}/test-temp)
     file(MAKE_DIRECTORY ${relinkerTestTemp})
     get_property(relinkerTests DIRECTORY PROPERTY TESTS)
-    set_property(TEST ${relinkerTests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
-        "TMPDIR=set:${relinkerTestTemp};TEMP=set:${relinkerTestTemp};TMP=set:${relinkerTestTemp};PYTHONUTF8=set:1")
+    set_property(TEST ${relinkerTests} APPEND PROPERTY ENVIRONMENT
+        "TMPDIR=${relinkerTestTemp};TEMP=${relinkerTestTemp};TMP=${relinkerTestTemp};PYTHONUTF8=1")
 endif()
