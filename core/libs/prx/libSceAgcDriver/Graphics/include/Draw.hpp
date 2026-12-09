@@ -136,6 +136,8 @@ struct MeshArgumentRules {
     std::uint32_t maxInstances;
     std::uint32_t maxTotal;
     std::uint32_t firstIgnored;
+    std::uint32_t maxLayers;
+    std::uint32_t layerStride;
 };
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, std::uint32_t indexCount);
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& draw);
@@ -232,6 +234,7 @@ using AddressDrawReuseCounts = std::array<std::uint64_t, static_cast<std::size_t
 AddressDrawReuseCounts AddressDrawReuseCounters();
 const char* AddressDrawReuseName(AddressDrawReuse outcome);
 std::uint64_t AddressDrawReuseVerifications();
+std::uint64_t AddressDrawRebases();
 struct VertexPlanScratchState {
     bool busy = false;
     std::size_t resting = 0;

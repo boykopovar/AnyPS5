@@ -1229,6 +1229,16 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_po
     return self;
 }
 
+FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filename, int mode, int protection) {
+    constexpr int Out = 0x02, App = 0x08, Binary = 0x20, Nocreate = 0x40, Noreplace = 0x80;
+    constexpr int Common = Binary - 1;
+    if ((mode & ~(Common | Binary | Nocreate | Noreplace)) != 0 ||
+        ((mode & Noreplace) != 0 && (mode & (Out | App)) == 0)) return nullptr;
+    const int legacyMode = (mode & Common) | ((mode & Binary) != 0 ? 0x80 : 0) |
+        ((mode & Nocreate) != 0 ? 0x20 : 0) | ((mode & Noreplace) != 0 ? 0x40 : 0);
+    return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(filename, legacyMode, protection);
+}
+
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
@@ -1342,6 +1352,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) { errno = 22; return -1; }
+    if (origin == SEEK_SET && offset == -1) return -1;
 #ifdef _WIN32
     auto* native = GetNativeStream(stream);
     if (IsPipeStream(native)) { errno = 29; return -1; }
@@ -1523,6 +1534,31 @@ void* APS5_VABI reallocarray_nid_postfix(void* ptr, size_t nmemb, size_t size) {
     return realloc_nid_postfix(ptr, nmemb * size);
 }
 
+static bool CopyGuestRange(void* destination, const void* source, std::size_t bytes) {
+    try {
+        return GuestCopyIn_nid_no_patch(destination, source, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool ZeroGuestBuffer(void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > UINTPTR_MAX - start) return false;
+    unsigned char zeros[4096] = {};
+    for (std::size_t offset = 0; offset < bytes;) {
+        const std::size_t step = std::min<std::size_t>(sizeof(zeros), bytes - offset);
+        try {
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(start + offset), zeros, step)) return false;
+        } catch (...) {
+            return false;
+        }
+        offset += step;
+    }
+    return true;
+}
+
 /*
  * Copyright (c) 2008, 2017 Otto Moerbeek <otto@drijf.net>
  *
@@ -1557,8 +1593,15 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
     if (newsize <= oldsize) {
         const size_t d = oldsize - newsize;
         if (d < oldsize / 2 && d < 16384) {
-            auto* bytes = static_cast<volatile unsigned char*>(ptr);
-            for (size_t index = 0; index < d; ++index) bytes[newsize + index] = 0;
+            const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+            if (d != 0 && newsize > UINTPTR_MAX - address) {
+                errno = 14;
+                return nullptr;
+            }
+            if (!ZeroGuestBuffer(reinterpret_cast<void*>(address + newsize), d)) {
+                errno = 14;
+                return nullptr;
+            }
             return ptr;
         }
     }
@@ -1567,14 +1610,35 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
         errno = 12;
         return nullptr;
     }
+    struct NewAllocation {
+        void* pointer;
+        ~NewAllocation() noexcept {
+            if (!pointer) return;
+            const int savedErrno = errno;
+            try {
+                free_nid_postfix(pointer);
+            } catch (...) {
+            }
+            errno = savedErrno;
+        }
+    } allocation{newptr};
     if (newsize > oldsize) {
-        std::memcpy(newptr, ptr, oldsize);
+        if (oldsize != 0 && !CopyGuestRange(newptr, ptr, oldsize)) {
+            errno = 14;
+            return nullptr;
+        }
         std::memset(static_cast<char*>(newptr) + oldsize, 0, newsize - oldsize);
     } else {
-        std::memcpy(newptr, ptr, newsize);
+        if (newsize != 0 && !CopyGuestRange(newptr, ptr, newsize)) {
+            errno = 14;
+            return nullptr;
+        }
     }
-    auto* oldbytes = static_cast<volatile unsigned char*>(ptr);
-    for (size_t index = 0; index < oldsize; ++index) oldbytes[index] = 0;
+    if (!ZeroGuestBuffer(ptr, oldsize)) {
+        errno = 14;
+        return nullptr;
+    }
+    allocation.pointer = nullptr;
     free_nid_postfix(ptr);
     return newptr;
 }
