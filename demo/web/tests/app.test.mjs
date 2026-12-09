@@ -578,6 +578,44 @@ for (const focused of ["cancel", "locale"]) {
   });
 }
 
+for (const [mode, moveFocus] of [["disk", false], ["zip", false], ["zip", true]]) {
+  test(`completed ${mode} output ${moveFocus ? "preserves later focus" : "focuses the result"}`, async t => {
+    const pending = deferred();
+    const { get, workers } = await setup(t, `direct-completion-${mode}-${moveFocus}`, {
+      showSaveFilePicker: async () => ({ createWritable: async () => ({ close: () => pending.promise }) }),
+      showDirectoryPicker: async () => ({
+        async getDirectoryHandle(_name, options) {
+          if (!options?.create) throw new DOMException("Missing", "NotFoundError");
+          return {};
+        }
+      })
+    });
+    const worker = await selected(get, workers, "app.zip");
+    get("save").value = mode;
+    get("save").listeners.get("change")();
+    await get("convert").onclick();
+    assert.equal(get("cancel").hidden, false);
+    document.activeElement = get("cancel");
+    document.body = {};
+    get("completion").focus = () => {
+      assert.equal(get("done").hidden, false);
+      assert.equal(get("download").hidden, true);
+      document.activeElement = get("completion");
+    };
+    const complete = worker.onmessage({ data: {
+      type: "complete", mode, outputName: "app.elf", size: 1, apps: 1, release: "v1-test"
+    } });
+    if (mode === "zip") {
+      assert.equal(get("cancel").hidden, true);
+      document.activeElement = moveFocus ? get("locale") : document.body;
+      pending.resolve();
+    }
+    await complete;
+    assert.equal(get("done").hidden, false);
+    assert.equal(document.activeElement, get(moveFocus ? "locale" : "completion"));
+  });
+}
+
 test("changing the input returns keyboard focus to the ZIP picker", async t => {
   const { get, workers } = await setup(t, "change-focus");
   await selected(get, workers, "first.zip");
