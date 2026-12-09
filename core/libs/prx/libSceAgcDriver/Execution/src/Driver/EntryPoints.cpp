@@ -2,9 +2,11 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include <algorithm>
@@ -188,6 +190,10 @@ extern "C" bool AgcDriverRewindTailsUnread_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().RewindTailsUnread();
 }
 
+extern "C" void AgcDriverResetReplayQueueState_nid_no_patch() {
+    AgcDriver::DriverDetail::Driver::Get().ResetReplayQueueState();
+}
+
 extern "C" void AgcDriverCheckFailure_nid_postfix() {
     AgcDriver::DriverDetail::Driver::Get().CheckFailure();
 }
@@ -237,6 +243,16 @@ extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix() {
 
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().DispatchesRejectedAhead();
+}
+
+extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters) {
+    const auto packets = AgcDriver::PacketCounters::Sum();
+    const auto [batches, nanoseconds] = AgcDriver::Graphics::Recorder::StampedBatches();
+    *counters = {packets.draws, packets.dispatches, batches, nanoseconds, AgcDriver::Graphics::Recorder::BatchStampsEnabled()};
+}
+
+extern "C" void AgcDriverRequestBatchStamps_nid_postfix() {
+    AgcDriver::Graphics::Recorder::RequestBatchStamps();
 }
 
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {

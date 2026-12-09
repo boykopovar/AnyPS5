@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -18,6 +19,7 @@ void Expect(bool condition, const std::string& what) {
 
 constexpr std::uint32_t HostType = 0;
 constexpr std::uint32_t DeviceType = 1;
+constexpr std::uint32_t SecondHostType = 2;
 constexpr std::uint32_t SecondDeviceType = 2;
 constexpr std::uint64_t MiB = 1ull << 20u;
 
@@ -58,15 +60,60 @@ void Choose(const char* what, bool budgetExtension, std::uint64_t budget, std::u
     Expect(type == expected, std::string(what) + ": chose memory type " + std::to_string(type) + ", expected " + std::to_string(expected));
 }
 
+void HostHeapTests() {
+    const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+    reportedHostBudget = 8000 * MiB;
+    reportedHostUsage = 2000 * MiB;
+    Choose("host heap has room", true, 4096 * MiB, 4096 * MiB, both, HostType);
+    reportedHostUsage = 8000 * MiB - 64 * MiB;
+    Choose("allocation fills the host heap exactly", true, 4096 * MiB, 4096 * MiB, both, HostType);
+    reportedHostUsage = 8000 * MiB - 32 * MiB;
+    Choose("host heap nearly full keeps the device-local type", true, 4096 * MiB, 4096 * MiB, both, DeviceType);
+    reportedHostUsage = 9000 * MiB;
+    Choose("host heap over its budget keeps the device-local type", true, 4096 * MiB, 4096 * MiB, both, DeviceType);
+    reportedHostBudget = 0;
+    reportedHostUsage = 0;
+    Choose("unreported host budget is not assumed free", true, 4096 * MiB, 4096 * MiB, both, DeviceType);
+}
+
+void SecondHostHeapTests() {
+    auto context = mockContext(true);
+    context.memory.memoryHeapCount = 3;
+    context.memory.memoryHeaps[2] = {16384 * MiB, 0};
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[SecondHostType] = {0, 2};
+    reportedBudget = 4096 * MiB;
+    reportedUsage = 4096 * MiB;
+    reportedHostBudget = 8000 * MiB;
+    reportedHostUsage = 8000 * MiB - 32 * MiB;
+    reportedSecondBudget = 8000 * MiB;
+    reportedSecondUsage = 2000 * MiB;
+    const auto all = (1u << HostType) | (1u << DeviceType) | (1u << SecondHostType);
+    const auto type = context.DeviceMemoryType(all, 64 * MiB, "test");
+    Expect(type == SecondHostType, "a full first host heap stopped the search for a host heap with room: chose memory type " + std::to_string(type));
+    const auto masked = context.DeviceMemoryType((1u << HostType) | (1u << DeviceType), 64 * MiB, "test");
+    Expect(masked == DeviceType, "with the only allowed host heap full, memory type " + std::to_string(masked) + " was chosen instead of the device-local type");
+    reportedSecondUsage = 9000 * MiB;
+    const auto bothFull = context.DeviceMemoryType(all, 64 * MiB, "test");
+    Expect(bothFull == DeviceType, "with every host heap full, a host type was chosen: memory type " + std::to_string(bothFull));
+    reportedSecondBudget = 0;
+    reportedSecondUsage = 0;
+    reportedHostUsage = 2000 * MiB;
+}
+
 VkDeviceSize reclaimAsked = 0;
 VkDeviceSize reclaimReturns = 0;
 VkDeviceSize reclaimUsageAfter = 0;
 bool reclaimNewImage = false;
+int reclaimCalls = 0;
+std::chrono::steady_clock::time_point reclaimReturned;
 
 VkDeviceSize mockReclaim(VkDeviceSize bytes, bool newImage) {
+    ++reclaimCalls;
     reclaimAsked = bytes;
     reclaimNewImage = newImage;
     reportedUsage = reclaimUsageAfter;
+    reclaimReturned = std::chrono::steady_clock::now();
     return reclaimReturns;
 }
 
@@ -91,6 +138,34 @@ void ReclaimTests() {
     choose("a partial release that the budget then shows", 3000 * MiB, 2990 * MiB, 32 * MiB, 2900 * MiB, DeviceType, 64 * MiB);
     choose("a partial release the budget does not show", 3000 * MiB, 2990 * MiB, 32 * MiB, 2990 * MiB, HostType, 64 * MiB);
     choose("caches release nothing", 3000 * MiB, 2990 * MiB, 0, 2990 * MiB, HostType, 64 * MiB);
+}
+
+void FruitlessReclaimPauseTests() {
+    const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+    const auto choose = [&](Context& context, const char* what, VkDeviceSize returns, std::uint32_t expected, int calls) {
+        reportedBudget = 3000 * MiB;
+        reportedUsage = 2990 * MiB;
+        reclaimReturns = returns;
+        reclaimUsageAfter = 2990 * MiB;
+        reclaimCalls = 0;
+        const auto type = context.DeviceMemoryType(both, 64 * MiB, "test");
+        Expect(type == expected, std::string(what) + ": chose memory type " + std::to_string(type) + ", expected " + std::to_string(expected));
+        Expect(reclaimCalls == calls, std::string(what) + ": asked the caches " + std::to_string(reclaimCalls) + " times, expected " + std::to_string(calls));
+    };
+    Context paused = mockContext(true);
+    paused.cacheReclaim = mockReclaim;
+    choose(paused, "a fruitless reclaim", 0, HostType, 1);
+    Expect(paused.reclaimPausedUntil->load() >= (reclaimReturned + Context::FruitlessReclaimPause).time_since_epoch().count(), "the cooldown started before the reclaim returned");
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::max().count());
+    choose(paused, "an allocation during the cooldown", 0, HostType, 0);
+    Context other = mockContext(true);
+    other.cacheReclaim = mockReclaim;
+    choose(other, "another context after a fruitless reclaim elsewhere", 0, HostType, 1);
+    paused.reclaimPausedUntil->store(std::chrono::steady_clock::duration::min().count());
+    choose(paused, "an allocation after the pause", 64 * MiB, DeviceType, 1);
+    choose(paused, "an allocation after a reclaim that freed enough", 64 * MiB, DeviceType, 1);
+    choose(paused, "an allocation after a partial release", 32 * MiB, HostType, 1);
+    choose(paused, "an allocation after a partial release, again", 0, HostType, 1);
 }
 
 void RefusedFallbackTests() {
@@ -194,6 +269,8 @@ void SecondHeapHeadroomTests() {
 int main() {
     try {
         const std::uint32_t both = (1u << HostType) | (1u << DeviceType);
+        reportedHostBudget = 8000 * MiB;
+        reportedHostUsage = 2000 * MiB;
         Choose("no VK_EXT_memory_budget", false, 0, 0, both, DeviceType);
         Choose("budget not reported", true, 0, 4000 * MiB, both, DeviceType);
         Choose("room in the device-local budget", true, 3000 * MiB, 2000 * MiB, both, DeviceType);
@@ -201,9 +278,12 @@ int main() {
         Choose("allocation exceeds the budget", true, 3000 * MiB, 2937 * MiB, both, HostType);
         Choose("usage already over the budget", true, 2952 * MiB, 3633 * MiB, both, HostType);
         Choose("no host type allowed", true, 3000 * MiB, 3000 * MiB, 1u << DeviceType, DeviceType);
+        HostHeapTests();
+        SecondHostHeapTests();
         BufferPlacementTests();
         RefusedFallbackTests();
         ReclaimTests();
+        FruitlessReclaimPauseTests();
         HeadroomTests();
         SecondHeapHeadroomTests();
     } catch (const std::exception& error) {

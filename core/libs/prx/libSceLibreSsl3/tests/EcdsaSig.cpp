@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <array>
 #include <bit>
@@ -9,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <source_location>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -61,8 +63,8 @@ void Run(Getter getter) {
     const auto throws = [&](const LibreSsl3EcdsaSig* source, const void** first, const void** second) {
         try {
             getter(source, first, second);
-        } catch (const std::exception&) {
-            return true;
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).find("faults on") != std::string_view::npos;
         }
         return false;
     };
@@ -80,7 +82,7 @@ void Run(Getter getter) {
 int main(int argc, char** argv) {
     Require(argc == 2);
 #ifdef _WIN32
-    const auto library = LoadLibraryExW(std::filesystem::path(argv[1]).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const auto library = LoadLibraryExW(ArgumentPath(argv, 1).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     Require(library != nullptr);
     const auto getter = std::bit_cast<Getter>(GetProcAddress(library, "z8fsXF8JuL0"));
 #else
