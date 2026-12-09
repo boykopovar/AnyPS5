@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
@@ -92,12 +93,12 @@ std::array<std::atomic<int>, std::size(SRC_UTILITY_INPUT_RATES) * std::size(SRC_
 
 int MeasureDelaySamples(std::uint32_t inputRate, std::uint32_t outputRate, int& delay) {
     std::vector<std::uint8_t> handle(SRC_UTILITY_HANDLE_SIZE);
-    if (const int status = sceSrcUtilityInitialize(1, 0, inputRate, outputRate, handle.data())) return status;
     const std::vector<float> input(inputRate);
     std::vector<float> output(outputRate);
+    if (const int status = sceSrcUtilityInitialize(1, 0, inputRate, outputRate, handle.data())) return status;
+    const std::unique_ptr<std::uint8_t, decltype(&sceSrcUtilityFinalize)> finalize(handle.data(), &sceSrcUtilityFinalize);
     std::uint32_t produced = 0;
     const int status = sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced);
-    sceSrcUtilityFinalize(handle.data());
     if (status != 0) return status;
     delay = static_cast<int>(outputRate - produced);
     return 0;
