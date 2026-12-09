@@ -322,6 +322,35 @@ void testProgressAndPlatinum() {
     check(NpTrophy2::CountTrophies(package, 5, isUnlocked).trophies == 0 && NpTrophy2::CountTrophies(package, 5, isUnlocked).Percentage() == 0, "an empty group has trophies");
 }
 
+NpTrophy2Event event(const char* name, std::vector<NpTrophy2EventProperty> properties);
+
+void testEnumStats() {
+    const char definitions[] = R"({"statDefinitionArray":[
+        {"statId":10,"dataType":"enum","aggregation":"latest","enumDefinition":{"sourceId":"colors","enumId":1},"initialValue":"0"},
+        {"statId":20,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"sourceId":"colors","enumId":1},"initialValueArray":[]},
+        {"statId":30,"dataType":"enumStatusSet","aggregation":"eachLatest","enumDefinition":{"sourceId":"statuses","enumId":2},"initialValueArray":[]}]})";
+    const char extraction[] = R"({"statsExtractionRuleArray":[
+        {"condition":{"eventName":"COLOR"},"action":{"input":"$.color","output":{"statId":10}}},
+        {"condition":{"eventName":"COLLECT"},"action":{"input":"$.items","output":{"statId":20}}},
+        {"condition":{"eventName":"STATUS"},"action":{"input":"$.available","convert":"default","output":{"statId":30}}},
+        {"condition":{"eventName":"STATUS"},"action":{"input":"$.unavailable","convert":"reverse","output":{"statId":30}}}]})";
+    const char enums[] = R"({"enumArray":[
+        {"enumId":1,"enumValueArray":[{"id":1,"name":"red"},{"id":2,"name":"blue"}]},
+        {"enumId":2,"enumValueArray":[{"id":1,"name":"on"},{"id":2,"name":"off"}]}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
+    check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues.at("blue") == 2,
+          "enum definitions or enum statistics were not read");
+    NpTrophy2::StatStore stats("enum");
+    const auto color = NpTrophy2::ApplyStatRules(rules, event("COLOR", {{"color", std::nullopt, "blue", true}}), stats, InitialUser, 0);
+    check(color.problems.empty() && color.updates.size() == 1 && color.updates[0].value == 2, "an enum value was not stored");
+    const auto collected = NpTrophy2::ApplyStatRules(rules, event("COLLECT", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
+    check(collected.problems.empty() && collected.updates.size() == 1 && collected.updates[0].value == 6 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(6), "a collection set was not stored");
+    const auto added = NpTrophy2::ApplyStatRules(rules, event("STATUS", {{"available", std::nullopt, "[off]", false, {"off"}}}), stats, InitialUser, 0);
+    check(added.problems.empty() && added.updates.size() == 1 && added.updates[0].value == 4, "a status set was not stored");
+    const auto removed = NpTrophy2::ApplyStatRules(rules, event("STATUS", {{"unavailable", std::nullopt, "[off]", false, {"off"}}}), stats, InitialUser, 0);
+    check(removed.problems.empty() && removed.updates.size() == 1 && removed.updates[0].value == 0 && stats.Value(InitialUser, 0, 30) == std::optional<std::uint64_t>(0), "a reverse status set was not cleared");
+}
+
 void testStatRules() {
     const auto rules = NpTrophy2::ParseStatRules(statPackage());
     check(rules.stats.size() == 7 && rules.stats.at(10).type == NpTrophy2::StatType::UInt64 && rules.stats.at(30).type == NpTrophy2::StatType::UInt32 && rules.stats.at(30).maximum == UINT32_MAX &&
@@ -619,6 +648,7 @@ int main() {
     testJson();
     testPackage();
     testProgressAndPlatinum();
+    testEnumStats();
     testStatRules();
     testConditions();
     testStatStore();
