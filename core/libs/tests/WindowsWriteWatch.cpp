@@ -1,11 +1,14 @@
 #define NOMINMAX
 #include "prx/libc/include/WindowsMappings.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 using Mappings = GuestArena::WindowsMappings;
@@ -73,6 +76,27 @@ std::set<std::size_t> Pages(std::size_t begin, std::size_t end) {
     std::set<std::size_t> result;
     for (auto page = begin; page < end; ++page) result.insert(page);
     return result;
+}
+
+void CheckZeroViewCollect() {
+    constexpr std::size_t Page = 0x4000;
+    Region region;
+    auto& mappings = Mappings::Get();
+    mappings.MapZero(region.first, 2 * Page);
+    Require(region.Protection(0) == PAGE_READONLY && region.Protection(4) == PAGE_READONLY, "zero views were not read-only");
+    Require(region.Collect(Collection::All) == Pages(8, 16), "collect did not skip read-only zero views");
+    region.Write(8, 1);
+    Require(region.Collect(Collection::Armed) == Pages(8, 9), "an armed write next to the zero views was missed");
+
+    mappings.Reset(region.first + Page, Page);
+    std::array<void*, Bytes / Small> written{};
+    auto count = written.size();
+    const auto address = reinterpret_cast<std::uintptr_t>(region.first);
+    Require(!mappings.Collect(address, Bytes, written.data(), &count, true), "a reset zero view remained collectable");
+    Require(region.Collect(Collection::All, 0, Page / Small).empty(), "resetting a zero view changed its neighbor");
+
+    mappings.MapZero(region.first + Page, Page);
+    Require(region.Collect(Collection::All).empty(), "a remapped zero view was reported written");
 }
 
 void CheckArmed() {
@@ -177,6 +201,34 @@ MEMORY_BASIC_INFORMATION RegionAt(const void* address) {
     MEMORY_BASIC_INFORMATION info{};
     Require(VirtualQuery(address, &info, sizeof(info)) == sizeof(info), "private commit query failed");
     return info;
+}
+
+void CheckZeroMapCarvesPlaceholders() {
+    auto& mappings = Mappings::Get();
+    constexpr std::size_t Page = 16384;
+    constexpr std::size_t Pages = 256;
+    auto* holder = static_cast<unsigned char*>(mappings.Reserve(nullptr, (Pages + 4) * Page));
+    Require(holder != nullptr, "cannot reserve zero map test pages");
+    auto* start = holder + Page;
+    const auto before = Mappings::MemoryQueries();
+    mappings.MapZero(start, Pages * Page);
+    Require(Mappings::MemoryQueries() - before < Pages, "mapping a fresh zero range queried each guest page");
+    Require(RegionAt(holder).State == MEM_RESERVE && RegionAt(start + Pages * Page).State == MEM_RESERVE, "zero mapping replaced a neighboring reservation");
+    for (std::size_t i = 0; i < Pages; ++i) {
+        const auto* at = start + i * Page;
+        const auto info = RegionAt(at);
+        Require(info.AllocationBase == at && info.RegionSize == Page && info.Type == MEM_MAPPED && info.Protect == PAGE_READONLY && at[Page - 1] == 0, "a zero page is not independently mapped and read-only");
+    }
+    auto* middle = start + (Pages / 2) * Page;
+    mappings.Reset(middle, Page);
+    mappings.Commit(middle, Page, PAGE_READWRITE, Page, false);
+    middle[0] = 73;
+    Require(middle[-1] == 0 && middle[Page] == 0, "backing a middle page changed neighboring zero pages");
+    mappings.MapZero(middle, Page);
+    Require(middle[0] == 0 && RegionAt(middle).Protect == PAGE_READONLY, "returning one page to the zero mapping retained its old data or protection");
+    mappings.Reset(start, Pages * Page);
+    Require(RegionAt(start).State == MEM_RESERVE, "resetting the zero range retained a view");
+    Require(VirtualFree(start, 0, MEM_RELEASE) && VirtualFree(holder, 0, MEM_RELEASE) && VirtualFree(start + Pages * Page, 0, MEM_RELEASE), "cannot release zero map test placeholders");
 }
 
 void CheckPrivateCommitCarvesPlaceholders() {
@@ -977,6 +1029,32 @@ void CheckKnownZeroPrivate() {
     VirtualFree(unwatched, 0, MEM_RELEASE);
 }
 
+void CheckKnownZeroReadsBesideZeroPages() {
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(memory != nullptr, "known zero neighbour reservation failed");
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    const auto pages = Bytes / Small;
+    static_cast<volatile unsigned char*>(memory)[Small] = 1;
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(pages, {1}), "a written page among known zero pages stayed known zero");
+    Require(KnownZeroPages(memory + Small, Small).empty(), "a read of a written page beside known zero pages reported a zero page");
+    Require(KnownZeroPages(memory, Small) == std::set<std::size_t>{0}, "the page before a written page is no longer known zero");
+    Require(KnownZeroPages(memory + 2 * Small, Small) == std::set<std::size_t>{0}, "the page after a written page is no longer known zero");
+    mappings.ForgetKnownZero(address + 4 * Small, 4 * Small);
+    Require(KnownZeroPages(memory + 4 * Small, 4 * Small).empty(), "a forgotten span beside known zero pages stayed known zero");
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(pages, {1, 4, 5, 6, 7}), "forgetting a span changed its neighbours");
+    mappings.ForgetKnownZero(address, Bytes);
+    mappings.ForgetKnownZero(address, Bytes);
+    Require(KnownZeroPages(memory, Bytes).empty(), "a range forgotten twice stayed known zero");
+    mappings.Reset(memory, Bytes);
+    mappings.Commit(memory, Bytes, PAGE_READWRITE, Bytes, true);
+    Require(KnownZeroPages(memory, Bytes) == PagesBelow(pages), "a range committed again after a forget is not known zero");
+    mappings.Reset(memory, Bytes);
+    Require(KnownZeroPages(memory, Bytes).empty(), "a reset range stayed known zero after a second commit");
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 void CheckKnownZeroResident() {
     constexpr std::size_t Large = 0x40000;
     auto& mappings = Mappings::Get();
@@ -1032,6 +1110,55 @@ void CheckKnownZeroFirstReads() {
 void CheckKnownZeroShared() {
     Region region;
     Require(KnownZeroPages(region.first, Bytes).empty(), "shared memory is known zero");
+}
+
+void CheckKnownZeroReadsSkipFirstReadReports() {
+    constexpr std::size_t Large = 8u << 20u;
+    constexpr std::size_t Pages = Large / Small;
+    auto& mappings = Mappings::Get();
+    auto* memory = static_cast<unsigned char*>(mappings.Reserve(nullptr, Large));
+    Require(memory != nullptr, "known zero read reservation failed");
+    mappings.Commit(memory, Large, PAGE_READWRITE, Large, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    std::vector<void*> written(Pages);
+    const auto collect = [&] {
+        std::size_t count = written.size();
+        Require(mappings.Collect(address, Large, written.data(), &count, true), "known zero read collect failed");
+        std::set<std::size_t> pages;
+        for (std::size_t index = 0; index < count; ++index) pages.insert((static_cast<unsigned char*>(written[index]) - memory) / Small);
+        return pages;
+    };
+    Require(collect().empty(), "a fresh watched commit reported writes");
+    for (std::size_t page = 0; page < Pages / 4; ++page) static_cast<void>(static_cast<volatile unsigned char*>(memory)[page * Small]);
+    std::array<unsigned char, Small> buffer{};
+    for (std::size_t page = Pages / 4; page < Pages / 2; ++page) {
+        SIZE_T read = 0;
+        Require(ReadProcessMemory(GetCurrentProcess(), memory + page * Small, buffer.data(), buffer.size(), &read) && read == buffer.size(), "a read of a never-written page failed");
+    }
+    const auto reported = collect();
+    for (const auto page : reported) Require(page < Pages / 2, "an untouched page was collected as a write");
+    if (reported.empty()) std::cout << "first reads of demand-zero pages are not reported as writes on this system\n";
+    else std::cout << "first reads of demand-zero pages reported " << reported.size() << " of " << Pages / 2 << " read pages as written\n";
+    auto* half = memory + Large / 2;
+    const auto halfAddress = reinterpret_cast<std::uintptr_t>(half);
+    Require(KnownZeroPages(half, Large / 2) == PagesBelow(Pages / 2), "an untouched page is not known zero");
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> zero;
+    mappings.KnownZero(halfAddress, Large / 2, [](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, end); }, &zero);
+    std::vector<unsigned char> copy(Large / 2, 0x5a);
+    std::size_t done = 0;
+    for (const auto& [begin, end] : zero) {
+        const auto offset = static_cast<std::size_t>(begin - halfAddress);
+        if (offset > done) std::memcpy(copy.data() + done, half + done, offset - done);
+        std::memset(copy.data() + offset, 0, static_cast<std::size_t>(end - begin));
+        done = static_cast<std::size_t>(end - halfAddress);
+    }
+    if (done < copy.size()) std::memcpy(copy.data() + done, half + done, copy.size() - done);
+    Require(std::all_of(copy.begin(), copy.end(), [](unsigned char value) { return value == 0; }), "a read that skipped known-zero pages did not return zeros");
+    Require(collect().empty(), "a read that skipped known-zero pages was collected as a write");
+    static_cast<volatile unsigned char*>(half)[3 * Small + 5] = 0;
+    Require(collect() == std::set<std::size_t>{Pages / 2 + 3}, "a zero store after a read that skipped known-zero pages was not collected");
+    mappings.Reset(memory, Large);
+    VirtualFree(memory, 0, MEM_RELEASE);
 }
 
 void CheckResidentRunNoAccessTransitions() {
@@ -1153,6 +1280,7 @@ int main(int argc, char** argv) {
             RemoveVectoredExceptionHandler(handler);
             return 0;
         }
+        CheckZeroViewCollect();
         CheckArmed();
         CheckFresh();
         CheckAliasesAndCapacity();
@@ -1174,14 +1302,17 @@ int main(int argc, char** argv) {
         CheckResidentOnlyComparedWhenShared();
         CheckComparedWhenSharedRemapped();
         CheckComparedPagesReportedOnce();
+        CheckZeroMapCarvesPlaceholders();
         CheckPrivateCommitCarvesPlaceholders();
         CheckPrivateCommitEdgeLayouts();
         CheckPrivateCommitTails();
         CheckCommitResetsEveryPageOfARunView();
         CheckKnownZeroPrivate();
+        CheckKnownZeroReadsBesideZeroPages();
         CheckKnownZeroResident();
         CheckKnownZeroShared();
         CheckKnownZeroFirstReads();
+        CheckKnownZeroReadsSkipFirstReadReports();
         CheckKnownZeroMarks();
         CheckResidentRunNoAccessTransitions();
         std::cout << "Windows deferred write-watch tests passed\n";

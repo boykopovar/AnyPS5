@@ -534,6 +534,7 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         if (path) InitializeLinuxGuestModule(module->native);
 #endif
 #ifdef __APPLE__
+        if (path && noDelete) static_cast<void>(::dlopen(resolved.c_str(), RTLD_NOLOAD | RTLD_NOW | RTLD_GLOBAL));
         FindImage(*module, path == nullptr);
 #endif
 #endif
@@ -636,6 +637,14 @@ int APS5_VABI dlclose_nid_postfix(void* handle) {
     // Unload outside the registry lock: module destructors may call loader APIs.
     module.reset();
     return 0;
+}
+bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native) {
+    if (handle <= 0) return false;
+    std::lock_guard lock(modulesMutex);
+    if (const auto found = modules.find(static_cast<std::uintptr_t>(handle)); found != modules.end()) return found->second->native == native;
+    if (std::any_of(modules.begin(), modules.end(), [&](const auto& entry) { return entry.second->native == native; })) return false;
+    const auto found = imageIds.find(native);
+    return found != imageIds.end() && found->second == static_cast<std::uintptr_t>(handle);
 }
 std::int32_t ModuleIdForImage_nid_no_patch(const void* native) {
     std::lock_guard lock(modulesMutex);

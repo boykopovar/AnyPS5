@@ -52,10 +52,11 @@ public:
         const Domain::ProgramHeader& ph,
         const std::set<std::uint64_t>& branchTargets,
         const std::set<std::size_t>& pending,
+        const std::set<std::size_t>& movableNops,
         const std::set<std::size_t>& claimed,
         const IAmd64OnlyInstructionMatcher& matcher,
         const bool keepSegmentAccesses
-    ) : _seg(seg), _matches(matches), _ph(ph), _branchTargets(branchTargets), _pending(pending), _claimed(claimed), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
+    ) : _seg(seg), _matches(matches), _ph(ph), _branchTargets(branchTargets), _pending(pending), _movableNops(movableNops), _claimed(claimed), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
 
     [[nodiscard]] std::optional<Placement> Window(const std::size_t index) const {
         std::optional<Placement> fallback;
@@ -105,6 +106,7 @@ private:
     const Domain::ProgramHeader& _ph;
     const std::set<std::uint64_t>& _branchTargets;
     const std::set<std::size_t>& _pending;
+    const std::set<std::size_t>& _movableNops;
     const std::set<std::size_t>& _claimed;
     const IAmd64OnlyInstructionMatcher& _matcher;
     const bool _keepSegmentAccesses;
@@ -127,6 +129,8 @@ private:
     }
 
     [[nodiscard]] bool _padding(const std::size_t index) const {
+        if (_movableNops.contains(index))
+            return false;
         const auto info = _info(index);
         if (info.IsTwoByteOpcode)
             return info.Opcode == X64OpcodeConstants::TwoByteNopModRm;
@@ -323,7 +327,7 @@ private:
 
 class Amd64OnlyConverter : public IAmd64OnlyConverter {
 public:
-    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) : _matcher(MakeAmd64OnlyInstructionMatcher(target)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
+    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses, const bool reportRosettaHostFeatures) : _matcher(MakeAmd64OnlyInstructionMatcher(target, reportRosettaHostFeatures)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
@@ -494,9 +498,23 @@ void Amd64OnlyConverter::_convertSegment(
     auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : std::set<std::uint64_t>{};
     for (const auto& range : data) branchTargets.insert(ph.MappedAddress + range.Begin);
 
+    const auto writeInPlace = [&](const Pending& item) {
+        const auto& match = item.Instruction;
+        const auto& bytes = item.Substitution.ReplacementBytes;
+        if (bytes.size() != match.Length)
+            throw CodegenException("Intel substitution changes the instruction length", ph.Offset + match.Offset);
+        std::copy(bytes.begin(), bytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(match.Offset));
+    };
     std::set<std::size_t> pendingIndices;
-    for (const auto& item : pending)
-        pendingIndices.insert(item.Index);
+    std::set<std::size_t> movableNops;
+    for (const auto& item : pending) {
+        if (item.Substitution.MovableNop) {
+            writeInPlace(item);
+            movableNops.insert(item.Index);
+        } else {
+            pendingIndices.insert(item.Index);
+        }
+    }
     std::set<std::size_t> claimed;
     std::set<std::size_t> consumed;
 
@@ -514,16 +532,15 @@ void Amd64OnlyConverter::_convertSegment(
 
         switch (substitution.Lowering) {
         case Amd64OnlyLowering::InPlace: {
-            if (substitution.ReplacementBytes.size() != match.Length)
-                throw CodegenException("Intel substitution changes the instruction length", fileOffset);
-            std::copy(substitution.ReplacementBytes.begin(), substitution.ReplacementBytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(match.Offset));
+            if (!substitution.MovableNop)
+                writeInPlace(item);
             replacementLength = substitution.ReplacementBytes.size();
             ++result.ReplacedCount;
             break;
         }
         case Amd64OnlyLowering::Trampoline: {
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
-                WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher, _keepSegmentAccesses);
+                WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, movableNops, claimed, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);
                 if (!placement)
                     placement = placer.Island(item.Index);
@@ -635,8 +652,8 @@ ConvertResult Amd64OnlyConverter::Convert(
 
 }
 
-std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses) {
-    return std::make_unique<Amd64OnlyConverter>(target, std::move(progress), keepSegmentAccesses);
+std::unique_ptr<IAmd64OnlyConverter> MakeAmd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses, const bool reportRosettaHostFeatures) {
+    return std::make_unique<Amd64OnlyConverter>(target, std::move(progress), keepSegmentAccesses, reportRosettaHostFeatures);
 }
 
 }
