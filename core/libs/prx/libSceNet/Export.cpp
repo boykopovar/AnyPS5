@@ -39,13 +39,11 @@
 #include <cstring>
 #include <deque>
 #include <memory>
-#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <random>
 #include <vector>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -455,15 +453,164 @@ private:
 #endif
 };
 
+template <class K, class V>
+class FlatSortedMap {
+public:
+    using Entry = std::pair<K, V>;
+    using iterator = typename std::vector<Entry>::iterator;
+    using const_iterator = typename std::vector<Entry>::const_iterator;
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void clear() noexcept { items_.clear(); }
+    iterator begin() noexcept { return items_.begin(); }
+    iterator end() noexcept { return items_.end(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    iterator lower_bound(const K& key) {
+        return std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+    }
+
+    const_iterator lower_bound(const K& key) const {
+        return std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+    }
+
+    iterator find(const K& key) {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (key < it->first) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = lower_bound(key);
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    const_iterator find(const K& key) const {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (key < it->first) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = lower_bound(key);
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    std::size_t count(const K& key) const { return find(key) != items_.end() ? 1u : 0u; }
+    bool contains(const K& key) const { return find(key) != items_.end(); }
+
+    V& at(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) throw std::out_of_range("FlatSortedMap::at");
+        return it->second;
+    }
+
+    const V& at(const K& key) const {
+        auto it = find(key);
+        if (it == items_.end()) throw std::out_of_range("FlatSortedMap::at");
+        return it->second;
+    }
+
+    V& operator[](const K& key) {
+        auto it = lower_bound(key);
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, key, V{});
+        return it->second;
+    }
+
+    V& operator[](K&& key) {
+        auto it = lower_bound(key);
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, std::move(key), V{});
+        return it->second;
+    }
+
+    template <class M>
+    std::pair<iterator, bool> insert_or_assign(const K& key, M&& obj) {
+        auto it = lower_bound(key);
+        if (it != items_.end() && it->first == key) {
+            it->second = std::forward<M>(obj);
+            return {it, false};
+        }
+        it = items_.emplace(it, key, std::forward<M>(obj));
+        return {it, true};
+    }
+
+    template <class... Args>
+    std::pair<iterator, bool> emplace(const K& key, Args&&... args) {
+        auto it = lower_bound(key);
+        if (it != items_.end() && it->first == key) return {it, false};
+        it = items_.emplace(it, key, V(std::forward<Args>(args)...));
+        return {it, true};
+    }
+
+    iterator erase(const_iterator it) { return items_.erase(it); }
+
+    std::size_t erase(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<Entry> items_;
+};
+
+template <class T>
+class FlatSortedSet {
+public:
+    using const_iterator = typename std::vector<T>::const_iterator;
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void clear() noexcept { items_.clear(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    const_iterator find(const T& key) const {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (*it == key) return it;
+                if (key < *it) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        return (it != items_.end() && *it == key) ? it : items_.end();
+    }
+
+    std::size_t count(const T& key) const { return find(key) != items_.end() ? 1u : 0u; }
+
+    std::pair<const_iterator, bool> insert(const T& value) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), value);
+        if (it != items_.end() && *it == value) return {it, false};
+        it = items_.insert(it, value);
+        return {it, true};
+    }
+
+    std::size_t erase(const T& value) {
+        auto it = find(value);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<T> items_;
+};
+
 HostMutex g_mutex;
 HostCondition g_cv;
-std::map<int, Sock> g_socks;
-std::set<int> g_epolls;
-std::map<int, std::string> g_epoll_names;
-using EpollRegistrations = std::map<int, std::shared_ptr<const NetEpollEvent>>;
-std::map<int, EpollRegistrations> g_epoll_socks;
-std::set<int> g_epoll_aborted;
-std::map<int, std::size_t> g_pools;
+FlatSortedMap<int, Sock> g_socks;
+FlatSortedSet<int> g_epolls;
+FlatSortedMap<int, std::string> g_epoll_names;
+using EpollRegistrations = FlatSortedMap<int, std::shared_ptr<const NetEpollEvent>>;
+FlatSortedMap<int, EpollRegistrations> g_epoll_socks;
+FlatSortedSet<int> g_epoll_aborted;
+FlatSortedMap<int, std::size_t> g_pools;
 
 bool IsPeerDescriptor(int s) {
     std::lock_guard lk(g_mutex);
@@ -480,8 +627,8 @@ struct Resolver {
     std::uint64_t completions = 0;
     bool hangup = false;
 };
-std::map<int, Resolver> g_resolvers;
-std::map<int, std::map<int, std::uint64_t>> g_epoll_resolvers_reported;
+FlatSortedMap<int, Resolver> g_resolvers;
+FlatSortedMap<int, FlatSortedMap<int, std::uint64_t>> g_epoll_resolvers_reported;
 int g_next_sock = 32;
 int g_next_epoll = 0x4000;
 int g_next_pool = 1;
@@ -713,7 +860,7 @@ int complete_async_lookup(int rid, int error) {
 
 void log_soft(const char* func, const char* what) {
     static std::mutex mtx;
-    static std::map<std::string, int> hits;
+    static FlatSortedMap<std::string, int> hits;
     std::lock_guard<std::mutex> lk(mtx);
     if (++hits[func] > 3) {
         return;
