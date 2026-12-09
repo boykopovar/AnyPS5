@@ -7,7 +7,7 @@ if(BUILD_TESTING)
             ${LIBS_INCLUDE_DIR}
             $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
-    target_link_libraries(agc_preparation_inputs_tests PRIVATE libc)
+    target_link_libraries(agc_preparation_inputs_tests PRIVATE libc libkernel)
     configure_windows_unwind(agc_preparation_inputs_tests)
     foreach(mode enabled disabled selected failure failure-only concurrent write-failure capture-write-failure)
         add_test(NAME agc_preparation_inputs_${mode} COMMAND agc_preparation_inputs_tests ${mode})
