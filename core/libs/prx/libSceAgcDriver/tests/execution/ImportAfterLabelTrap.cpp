@@ -152,6 +152,15 @@ public:
         upper = true;
     }
 
+    GuestAllocations::Mapped Upper() const {
+        GuestAllocations::Mapped ranges;
+        for (const auto& range : GuestAllocations::GuestAllocationsAcquire_nid_postfix()) {
+            if (range->address == Address() + HalfBytes) ranges.push_back(range);
+        }
+        Require(ranges.size() == 1, Text("the upper half is not registered"));
+        return ranges;
+    }
+
     void RemoveUpper() {
         if (upper) GuestAllocations::Mutation().Remove(block + HalfBytes);
         upper = false;
@@ -180,7 +189,7 @@ bool Trapped(std::uint64_t address, std::size_t bytes) {
     return found;
 }
 
-bool Run(AgcDriver::VulkanDevice& device) {
+bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     auto context = device.graphicsContext();
     if (context.hostImportAlignment == 0) {
         std::puts("skipped, host imports are unavailable");
@@ -253,6 +262,25 @@ bool Run(AgcDriver::VulkanDevice& device) {
     write(0x21);
     label();
     Require(trapped(), Text("a label did not trap the reads of the pending image"));
+    if (mapTime) {
+        {
+            GuestBufferMemory build(context);
+            build.UploadPrepare(false);
+            build.UploadFinish(false);
+        }
+        block.AddUpper();
+        const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        if (!device.ImportGuestMemory(block.Upper(), generation, false)) Require(device.ImportGuestMemory(block.Upper(), generation, true), Text("the map-time import pass refused"));
+        const auto refused = HostImportsRefusedOverReadTraps();
+        Require(std::any_of(refused.begin(), refused.end(), [&](const auto& run) { return run.first <= address && run.first + run.second >= address + BlockBytes; }), Text("an import refused at map time was not remembered for the next label"));
+        label();
+        Require(!trapped(), Text("the label after an import refused at map time kept the trap that refused it"));
+        recorder.Sync();
+        Require(holds(0x21), Text("the label after an import refused at map time did not store the trapped image"));
+        const auto* import = joined();
+        Require(import != nullptr && import->base <= address && import->base + import->bytes >= address + BlockBytes, Text("the import refused at map time was refused again after the label"));
+        return true;
+    }
     block.AddUpper();
     Require(joined() == nullptr, Text("an import over a trapped image was made"));
     for (unsigned frame = 0; frame < FramesRemembered; ++frame) NoteHostImportFrame();
@@ -308,7 +336,7 @@ bool Run(AgcDriver::VulkanDevice& device) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         if (std::getenv("APS5_NO_LABEL_READ_TRAP") != nullptr) {
             std::puts("skipped, read traps are unavailable: APS5_NO_LABEL_READ_TRAP is set");
@@ -316,7 +344,7 @@ int main() {
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (!Run(*device)) return VulkanTestSkipped;
+        if (!Run(*device, argc > 1 && std::string(argv[1]) == "--map-time")) return VulkanTestSkipped;
         std::puts("import after label trap tests passed");
         return 0;
     } catch (const std::exception& error) {
