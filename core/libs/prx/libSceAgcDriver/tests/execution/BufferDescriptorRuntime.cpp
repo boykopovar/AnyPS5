@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -100,7 +101,7 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
         device.WaitIdle();
         for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
             std::uint32_t expected = 0;
-            if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + test.baseOffset + lane * 4u, sizeof(expected));
+            if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + (test.baseOffset & ~3u) + lane * 4u, sizeof(expected));
             Require(Output[lane] == expected, "buffer descriptor runtime, " + mode + ", " + test.name + ": lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
         }
     }
@@ -127,15 +128,18 @@ void EquivalentSpecializationsSharePipeline(AgcDriver::VulkanDevice& device) {
                 "a raw store with a " + std::to_string(tail) + "-byte tail did not write exactly the full dwords");
         return result;
     };
+    const bool word3 = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
     const auto first = dispatch(1u);
     const auto second = dispatch(2u);
-    Require(first->variantId == second->variantId && first->specializationId != second->specializationId,
-            "the two dispatches did not specialize the same compiled variant with different inputs");
+    Require(first->variantId == second->variantId && (first->specializationId == second->specializationId) == word3,
+            word3 ? "the two dispatches did not share one specialization although the slot's dword 3 is read at run time"
+                  : "the two dispatches did not specialize the same compiled variant with different inputs");
     const auto created = device.ComputePipelinesCreated() - before;
     Require(created == 1u, "equivalent specializations created " + std::to_string(created) + " native compute pipelines, expected one");
     Require(first->spirv.data() == second->spirv.data() && first->Identity() == second->Identity(),
             "equivalent specializations produced different modules or pipeline identities");
-    std::puts("both dispatches wrote the expected data and created one native compute pipeline");
+    std::printf("both dispatches wrote the expected data and created one native compute pipeline (dword 3 %s): %s\n", word3 ? "at run time" : "a constant",
+                word3 ? "one specialization" : "two equivalent specializations");
 }
 
 void ScalarReads(AgcDriver::VulkanDevice& device) {

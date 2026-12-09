@@ -19,6 +19,8 @@ namespace Relinker {
 
 namespace {
 
+constexpr std::uint64_t dtVersym = 0x6ffffff0;
+
 struct GuestReaderState {
     const std::filesystem::path& Path;
     const std::vector<std::uint8_t>& Bytes;
@@ -52,10 +54,23 @@ struct GuestReaderState {
     }
 
     void Mapped(const std::uint64_t address, const std::uint64_t size, const std::uint32_t flags) const {
-        for (const auto& header : Headers) {
-            if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress)) return;
+        if (size == 0) {
+            for (const auto& header : Headers)
+                if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize) return;
+            Fail("Unmapped or inaccessible guest address " + std::to_string(address));
         }
-        Fail("Unmapped or inaccessible guest address " + std::to_string(address));
+        if (address > std::numeric_limits<std::uint64_t>::max() - size)
+            Fail("Unmapped or inaccessible guest address " + std::to_string(address));
+        for (std::uint64_t covered = address; covered < address + size;) {
+            const Domain::ProgramHeader* segment = nullptr;
+            for (const auto& header : Headers)
+                if (header.Type == 1 && (header.Flags & flags) == flags && covered >= header.MappedAddress && covered - header.MappedAddress < header.MemorySize) {
+                    segment = &header;
+                    break;
+                }
+            if (segment == nullptr) Fail("Unmapped or inaccessible guest address " + std::to_string(address));
+            covered = segment->MappedAddress + segment->MemorySize;
+        }
     }
 
     void RelativeAddress(const std::uint64_t address) const {
@@ -154,7 +169,7 @@ struct GuestReaderState {
                 OwnModules.insert(tagValue >> 48);
                 ModuleExports.push_back(tagValue);
             }
-            else if (tag < 0x60000000 || tag == 0x6ffffef5 || tag == 0x6100003f || (tag >= 0x61000027 && tag <= 0x6100003b)
+            else if (tag < 0x60000000 || tag == 0x6ffffef5 || (fullValidation && tag == dtVersym) || tag == 0x6100003f || (tag >= 0x61000027 && tag <= 0x6100003b)
                      || tag == 0x6000000c || tag == 0x6000000d || (tag >= 0x60000019 && tag <= 0x6000001c) || tag == 0x60000020 || tag == 0x60000021) {
                 const auto [entry, inserted] = Tags.emplace(tag, tagValue);
                 if (!inserted && entry->second != tagValue) Fail("Conflicting duplicate dynamic tag " + std::to_string(tag));
@@ -362,13 +377,17 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
             const auto info = Io::ReadU64(bytes, offset + index + 8);
             const auto relocation = static_cast<std::uint32_t>(info);
             if (relocation == 0) continue;
-            if ((info >> 32) >= image.Symbols.size() || (plt && relocation != 7) || (relocation != 1 && relocation != 6 && relocation != 7 && relocation != 8 && relocation != 16 && relocation != 17 && relocation != 18)) fail("Unsupported relocation or symbol index");
+            const bool tlsDescriptor = relocation == Elfpatcher::R_X86_64_TLSDESC;
+            if ((info >> 32) >= image.Symbols.size() || (plt && relocation != 7 && !tlsDescriptor) ||
+                (relocation != 1 && relocation != 6 && relocation != 7 && relocation != 8 && relocation != 16 && relocation != 17 && relocation != 18 && !tlsDescriptor))
+                fail("Unsupported relocation or symbol index");
             const auto& referencedSymbol = image.Symbols[info >> 32];
             if (relocation != 8 && referencedSymbol.Section == 0 && (referencedSymbol.Info >> 4) == 0 && (referencedSymbol.Visibility & 3) != 0)
                 fail("Undefined local symbol has non-default visibility: " + referencedSymbol.Name);
             const auto target = Io::ReadU64(bytes, offset + index);
             const auto addend = Io::ReadU64(bytes, offset + index + 16);
-            mapped(target, 8, 2);
+            const std::uint64_t extent = tlsDescriptor ? 16 : 8;
+            mapped(target, extent, 2);
             const bool relative = !plt && relocation == 8 && (info >> 32) == 0;
             if (const auto earlier = relativeEntries.find(target); relative && earlier != relativeEntries.end()) {
                 relativeAddress(addend);
@@ -376,8 +395,28 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
                 continue;
             }
             const auto next = relocationTargets.lower_bound(target);
-            if ((next != relocationTargets.end() && next->first < target + 8) || (next != relocationTargets.begin() && std::prev(next)->second > target)) fail("Overlapping guest relocations");
-            relocationTargets.emplace(target, target + 8);
+            if ((next != relocationTargets.end() && next->first < target + extent) || (next != relocationTargets.begin() && std::prev(next)->second > target)) fail("Overlapping guest relocations");
+            relocationTargets.emplace(target, target + extent);
+            if (tlsDescriptor) {
+                if (Io::ReadU16(bytes, 16) != Elfpatcher::ET_DYN || state.Dynlib != nullptr || tags.contains(Elfpatcher::DT_OS_SYMTAB)) fail("TLS descriptors require a standard ELF guest module");
+                const auto symbolIndex = info >> 32;
+                if (symbolIndex != 0) {
+                    if (referencedSymbol.Section == Elfpatcher::SHN_UNDEF || (referencedSymbol.Info & 15) != Elfpatcher::STT_TLS ||
+                        referencedSymbol.Name != referencedSymbol.QualifiedName || addend != 0)
+                        fail("Named guest TLS descriptors require a defined TLS symbol and a zero addend");
+                    if (const auto versions = tags.find(dtVersym); versions != tags.end()) {
+                        const auto versionTable = translate(versions->second, (symbolIndex + 1) * 2);
+                        const auto version = Io::ReadU16(bytes, versionTable + symbolIndex * 2);
+                        const bool local = (referencedSymbol.Info >> 4) == Elfpatcher::STB_LOCAL;
+                        if (version != 1 && (version != 0 || !local)) fail("Versioned guest TLS descriptors are not supported");
+                    }
+                }
+                if (tls == nullptr || referencedSymbol.Value >= tls->MemorySize || addend >= tls->MemorySize - referencedSymbol.Value || target % 8 != 0)
+                    fail("Invalid guest TLS descriptor");
+                image.Dynamic.RelaData.insert(image.Dynamic.RelaData.end(), bytes.begin() + offset + index, bytes.begin() + offset + index + 24);
+                image.HasTlsDescriptors = true;
+                continue;
+            }
             bool ownTlsBlock = false;
             if (relocation == 8) {
                 if ((info >> 32) != 0) {
