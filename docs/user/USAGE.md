@@ -575,9 +575,9 @@ When a dump has neither `sce_sys/playgo-chunk.dat` nor `sce_sys/playgo-scenario.
 | `absent` | Return `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`. | Sifu (PPSA03001), Demon Slayer: Kimetsu no Yaiba - The Hinokami Chronicles (PPSA03490) and Guilty Gear -Strive- (PPSA02257) use this result to end their chunk-ID search. With `installed`, PPSA03490 keeps asking about higher chunk IDs forever, so its chunk list grows until startup fails with a `Ran out of memory allocating 5565054976 bytes` error. PPSA02257 fails the same way after about 245 million `scePlayGoGetLocus` calls in 30 seconds. |
 | A comma-separated list of IDs, e.g. `0,1` | Report those IDs as installed (`LOCAL_FAST`) and every other unlisted ID as absent (`SCE_PLAYGO_ERROR_BAD_CHUNK_ID`). | The Medium (PPSA03718) needs chunks 0 and 1; with `installed` it asks about every ID and UE4 runs out of memory. |
 
-Leave the variable unset or empty to keep the default above. If `sce_sys/playgo-scenario.json` is the only chunk metadata, IDs 0 to 999 are listed. For IDs from 1000 up, `installed` reports the chunk as installed and `absent` returns `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`. An unset or empty value or a list of IDs still stops with an error for those chunks.
+An explicit list also works when a dump has only scenario, FICM or hash-table metadata. A valid `playgo-chunk.dat` or `playgo-chunkdefs.xml` takes precedence over the list. With only `sce_sys/playgo-scenario.json` and no explicit list, IDs 0 to 999 are listed. For IDs from 1000 up, `installed` reports the chunk as installed and `absent` returns `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`. An unset or empty value stops with an error for those chunks.
 
-A list holds decimal chunk IDs from 0 to 65535 and is added to chunk 0. It applies only when the dump lacks `app0/playgo-chunkdefs.xml` and `sce_sys` holds no `playgo-` file. Other values stop with an error when used. If `app0/playgo-chunkdefs.xml` or `sce_sys/playgo-chunk.dat` supplies the chunk list, the variable has no effect. These title-specific results come from emulator runs and have not been verified against a console.
+A list holds decimal chunk IDs from 0 to 65535 and is added to chunk 0. Other values stop with an error when used. If `app0/playgo-chunkdefs.xml` or a readable `sce_sys/playgo-chunk.dat` supplies the chunk list, the variable has no effect. These title-specific results come from emulator runs and have not been verified against a console.
 
 ### Screenshots
 
@@ -822,10 +822,11 @@ ANYPS5_LOG_FILE=run.log ./app.elf
 
 - The file is opened when the executable loads, and created if it does not exist. A relative path is resolved against the working directory.
 - The file is appended to, never truncated, so a title that starts another converted executable keeps writing to the same file and a second run continues below the first. Each start writes one line `[log] ANYPS5_LOG_FILE: appending to this file, process <id>` to the file only. Delete the file first to begin a fresh log. There is no `{pid}` or date expansion in the path.
+- Rotation is off by default. `ANYPS5_LOG_MAX_BYTES=<bytes>` sets a size limit (0 or unset: no limit; otherwise from 65536 to 1099511627776). Before a write would pass the limit, the file is renamed to `<path>.1`, older rotated files move up one number, and the file starts again; `ANYPS5_LOG_KEEP=<count>` sets how many rotated files are kept (default 3, from 0 to 100; 0 keeps none). A write is never split between two files, but a write larger than the limit goes into a new file whole. A rotated name that cannot be renamed is left in place and the current file keeps growing. An invalid value stops the executable at load with status 1 and an error that names the variable.
 - An empty value is the same as an unset variable. A path that cannot be opened (a missing directory, a directory, no permission) stops the executable before it runs, with status 1 and a message that names `ANYPS5_LOG_FILE`, the path and the operating system error.
 - A line produced by one `write` call is written to the file whole: a line of standard output never lands inside a line of standard error. Two threads writing lines longer than the pipe's atomic size (512 bytes on macOS, 4096 on Linux) to the same stream can still interleave, as they do on a terminal. The two streams are copied by two threads, so lines of one stream can come out a few lines before or after lines of the other that were written at nearly the same time. A last line without a newline gets one in the file when the process ends.
 - A crash or abort report, and the lines written before it, are written to the file before the process ends. A process ended from outside, by `SIGKILL` or `TerminateProcess` for example, loses what it had written in the last milliseconds.
-- The file has no size limit and grows for as long as the title logs.
+- The file has no size limit unless `ANYPS5_LOG_MAX_BYTES` is set (see above), and grows for as long as the title logs.
 - If the file can no longer be written, for example because the disk is full, the executable prints one line saying so and goes on with the terminal output only.
 - While the variable is set the executable runs two extra threads and holds the standard streams in two pipes. A child process the title starts keeps its output in the same pipes, so output it writes after the title exits is lost, and on Linux and macOS the `SIGPIPE` of that write ends it unless it ignores the signal. When the title replaces itself with another executable through `sceSystemServiceLoadExec`, the real streams are handed over first.
 - With no console, for example a Windows executable started without one, only the file receives the log.
@@ -843,6 +844,12 @@ The preview creates no ZIP and prints no file contents.
 - If the report names a title, the tool looks for `anyps5-input.<TITLEID>.ini` beside the shared mapping, even if the shared file is absent. The bundle includes that title's overrides as `anyps5-input-profile.ini`.
 - Redaction replaces your home directory with `~`, your user and host names with `<user>` and `<host>`, and IPv4 addresses with `<ip>`. It matches whole words only, so a user name inside another word is not changed. It does not know other personal details, such as a name typed into a title, a file name that contains your name, or an IPv6 address; open the bundle and check it before you attach it.
 - A missing log or input mapping is left out of the bundle. The run report must be valid JSON. An existing bundle is never overwritten: the command exits with status 1 and names the file.
+
+### Frame watchdog
+
+`ANYPS5_HANG_SECONDS=<seconds>` (default 0, off; from 1 to 86400) starts a watchdog thread in the executable's window. When no frame has reached the window for that many seconds, it writes one line to standard error, and so to `ANYPS5_LOG_FILE` when that is set: `no frame for <N> s; last stage: frame presented to the window; shader compilation can take seconds, so this line is a warning and not a hang report`. It writes once for each run of missing frames and again only after a new frame arrives. It never stops, pauses or kills the title. A value that is not a number of seconds in that range is reported on standard error and the watchdog stays off. The watchdog stops when the window is destroyed.
+
+Shader compilation and loading can keep a title without frames for seconds. The line therefore means that no frame came, not that the title is stuck.
 
 ### Controller status panel
 

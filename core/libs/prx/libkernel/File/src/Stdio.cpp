@@ -1516,7 +1516,10 @@ int APS5_VABI sceKernelFtruncate(int d, int64_t length) {
 
 int64_t APS5_VABI lseek_nid_postfix(int d, int64_t offset, int whence) {
     if (!GuestSockets::IsOpen(d) && !DescriptorIsOpen_nid_no_patch(d)) return PosixFailure(GUEST_EBADF);
-    if ((whence < 0 || whence > 2) && !IsKsemDescriptor(d)) return PosixFailure(GUEST_EINVAL);
+    if (whence < 0 || whence > 2) {
+        if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return PosixResult(error);
+        return PosixFailure(GUEST_EINVAL);
+    }
     return PosixResult(sceKernelLseek(d, offset, whence));
 }
 

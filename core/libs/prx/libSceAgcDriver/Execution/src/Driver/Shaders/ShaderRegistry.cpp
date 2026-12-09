@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/LogMacros.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -15,6 +16,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
 #include "CompiledVariant.hpp"
+#include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -200,6 +202,7 @@ namespace {
 
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
     if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
+    const HostStall::Scope stall(prepared.pending);
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
@@ -2191,6 +2194,7 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
 PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
+        const HostStall::Scope stall;
         prepared.settled.wait(lock, [&] { return !prepared.deferredPreparing; });
         return std::nullopt;
     }
@@ -2773,13 +2777,13 @@ std::uint64_t RegistrationPrepareCommitBudgetBytes() {
 
 bool RegistrationPrepareWithinMemoryBudget() {
     const auto privateBytes = ReadProcessPrivateBytes();
-    return !privateBytes || RegistrationPreparationAllowed(*privateBytes, RegistrationPrepareCommitBudgetBytes());
+    return !privateBytes || RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(*privateBytes, ShaderRecompiler::ShaderDiskCache::MappedBytes()), RegistrationPrepareCommitBudgetBytes());
 }
 
 void LogRegistrationPrepareDeferred() {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true, std::memory_order_relaxed)) return;
-    APS5_LOG_OUT("%s", "process private memory reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
+    APS5_LOG_OUT("%s", "process private memory and mapped shader cache files reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
 }
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
@@ -2840,6 +2844,7 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
                 if (!prepared.pending) continue;
             }
             prepared.demanded.store(true);
+            const HostStall::Scope stall;
             if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitOwned(prepared);
         }
     }
