@@ -27,7 +27,7 @@ export const defaults = {
 };
 
 export function actionsForInput(search, bindings) {
-    let query = search.trim().toLowerCase();
+    let query = search.trim().toLowerCase().replace(/^(key|mouse|wheel|pad)\s*:\s*/u, '$1:');
     if (!query) return new Set();
     if (query.startsWith('pad:')) {
         const chord = canonicalChord(query.slice(4));

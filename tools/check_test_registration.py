@@ -3,6 +3,7 @@ import argparse
 import ast
 import itertools
 import json
+import os
 import re
 import subprocess
 import sys
@@ -409,10 +410,15 @@ def registered(build):
     return names
 
 
+def source_path(root, name):
+    return root / os.fsdecode(name.encode("utf-8", errors="surrogateescape"))
+
+
 def listed(root):
     output = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(root), "ls-files", "-z", "--cached", "--others",
-                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="replace")
-    return sorted(set(filter(None, output.split("\0"))))
+                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="surrogateescape")
+    root_path = Path(root)
+    return sorted(name for name in set(output.split("\0")) if name and source_path(root_path, name).is_file())
 
 
 def folded_run_lines(lines, content_indent):
@@ -586,7 +592,7 @@ def run_scripts(root, files, invocations=None):
     root_path = Path(root)
     for name in files:
         if name.endswith("CMakeLists.txt") or name.endswith(".cmake"):
-            content = (root_path / name).read_text(encoding="utf-8", errors="replace")
+            content = source_path(root_path, name).read_text(encoding="utf-8", errors="replace")
             tests = []
             scopes = []
             for index, (command, arguments) in enumerate(commands(content)):
@@ -638,7 +644,7 @@ def run_scripts(root, files, invocations=None):
                             invocations.append([VARIABLE.sub(lambda match: variables.get(match.group(1), match.group()), argument)
                                                 .rpartition("}")[2].lstrip("/") for argument in arguments])
         elif name.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
-            for line in workflow_run_lines((root_path / name).read_text(encoding="utf-8", errors="replace")):
+            for line in workflow_run_lines(source_path(root_path, name).read_text(encoding="utf-8", errors="replace")):
                 if line.lstrip().startswith("#"):
                     continue
                 line = _HASH_COMMENT.split(line, 1)[0]
@@ -696,7 +702,7 @@ def _unselected_classes_from(root, files, invocations):
             continue
         if any(not any(argument.partition(".")[0].isidentifier() for argument in names) for names in runs):
             continue
-        classes = unittest_classes(root_path / name)
+        classes = unittest_classes(source_path(root_path, name))
         selected = set()
         for names in runs:
             if not any(argument.partition(".")[0] in classes for argument in names):
