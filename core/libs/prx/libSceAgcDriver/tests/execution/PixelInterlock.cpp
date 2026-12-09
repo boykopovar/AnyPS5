@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
+#include "RecordingTableHook.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,25 +35,19 @@ constexpr std::size_t GuestBytes = 65536;
 constexpr std::uint32_t FaultColumns = 8;
 alignas(256) std::array<std::byte, Width * Height * 4> Pixels{};
 alignas(256) std::array<std::uint32_t, Width * Height> Counters{};
-PFN_vkCmdSetColorWriteMaskEXT NativeSetMasks = nullptr;
+std::array<PFN_vkCmdSetColorWriteMaskEXT, 2> NativeSetMasks{};
 std::atomic<std::uint64_t> MaskSets{0u};
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountMasks(VkCommandBuffer commands, std::uint32_t first, std::uint32_t count, const VkColorComponentFlags* masks) {
     ++MaskSets;
-    NativeSetMasks(commands, first, count, masks);
+    NativeSetMasks[Table](commands, first, count, masks);
 }
 
 struct MaskTrace {
-    AgcDriver::Graphics::DeviceFunctions* functions = nullptr;
+    std::optional<RecordingTableHook<AgcDriver::Graphics::TrackedFunction<PFN_vkCmdSetColorWriteMaskEXT>>> masks;
     explicit MaskTrace(const AgcDriver::Graphics::Context& context) {
-        if (!context.dynamicColorWriteMask) return;
-        functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
-        NativeSetMasks = reinterpret_cast<PFN_vkCmdSetColorWriteMaskEXT>(context.deviceProc(context.device, "vkCmdSetColorWriteMaskEXT"));
-        AgcDriver::Graphics::Require(functions != nullptr && NativeSetMasks != nullptr, "vkCmdSetColorWriteMaskEXT is unavailable");
-        functions->cmdSetColorWriteMask = CountMasks;
-    }
-    ~MaskTrace() {
-        if (functions != nullptr) functions->cmdSetColorWriteMask = NativeSetMasks;
+        if (context.dynamicColorWriteMask) masks.emplace(context, &AgcDriver::Graphics::DeviceFunctions::cmdSetColorWriteMask, "vkCmdSetColorWriteMaskEXT", NativeSetMasks, std::array<PFN_vkCmdSetColorWriteMaskEXT, 2>{&CountMasks<0>, &CountMasks<1>});
     }
 };
 
