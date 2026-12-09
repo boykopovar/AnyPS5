@@ -1720,7 +1720,9 @@ double APS5_VABI exp_nid_postfix(double x) {
         }
         if (x > 7.09782712893383973096e+02) {
             errno = ERANGE;
-            return huge * huge;
+            volatile double overflow = huge * huge;
+            (void)overflow;
+            return std::numeric_limits<double>::infinity();
         }
         if (x < -7.45133219101941108420e+02) {
             errno = ERANGE;
@@ -3768,7 +3770,9 @@ double APS5_VABI cosh_nid_postfix(double x) {
         const double w = exp_nid_postfix(0.5 * absolute);
         result = 0.5 * w * w;
     } else {
-        result = huge * huge;
+        volatile double overflow = huge * huge;
+        (void)overflow;
+        result = std::numeric_limits<double>::infinity();
     }
     if (std::isinf(result)) errno = ERANGE;
     return result;
@@ -6241,7 +6245,7 @@ int APS5_VABI _Fltrounds_nid_postfix(void) {
 static_assert(sizeof(GuestFloatingPointEnvironment) == 32 && alignof(GuestFloatingPointEnvironment) == 4 && offsetof(GuestFloatingPointEnvironment, mxcsr) == 28);
 
 int APS5_VABI feupdateenv_nid_postfix(const GuestFloatingPointEnvironment* environment) {
-    if (environment == nullptr) throw std::invalid_argument("feupdateenv: null environment");
+    if (environment == nullptr) GuestFault_nid_no_patch(__func__);
     GuestFloatingPointEnvironment saved{};
     if (!GuestCopyIn_nid_no_patch(&saved, environment, sizeof(saved))) throw std::invalid_argument("feupdateenv: unreadable environment");
     if ((saved.mxcsr & ~GuestCpu::MxcsrMask()) != 0) throw std::invalid_argument("feupdateenv: unsupported MXCSR bits");
@@ -6267,7 +6271,7 @@ int APS5_VABI fegetenv_nid_postfix(GuestFloatingPointEnvironment* environment) {
 }
 
 int APS5_VABI feholdexcept_nid_postfix(GuestFloatingPointEnvironment* environment) {
-    if (environment == nullptr) throw std::invalid_argument("feholdexcept: null environment");
+    if (environment == nullptr) GuestFault_nid_no_patch(__func__);
     const auto csr = GuestCpu::Mxcsr();
     const auto x87 = GuestCpu::X87Environment();
     GuestFloatingPointEnvironment held{};
