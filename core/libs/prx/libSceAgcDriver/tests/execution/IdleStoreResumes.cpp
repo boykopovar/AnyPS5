@@ -145,7 +145,8 @@ int main() {
                 check(within([&] { return pending() && dormant(); }, std::chrono::seconds(2)), "queue 0 did not wait over storage results submitted again");
             }
             gpuMutex.lock();
-            if (!pending() || !within([&] { return gpuMutex.Waiters() == 1; }, std::chrono::milliseconds(300))) {
+            if (!pending() || !within([&] { return gpuMutex.Waiters() == 1; }, std::chrono::milliseconds(300))
+                || AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() != 0) {
                 gpuMutex.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
@@ -164,11 +165,12 @@ int main() {
             };
             std::thread one(blocked, 0);
             std::thread two(blocked, 1);
-            const bool counted = within([&] { return gpuMutex.Waiters() == 3; }, std::chrono::seconds(2));
+            const bool counted = within([&] { return gpuMutex.Waiters() >= 3; }, std::chrono::seconds(2));
+            const bool alone = gpuMutex.Waiters() == 3;
             gpuMutex.unlock();
             const bool held = within([&] { return waitersAtFirst.load(std::memory_order_acquire) != 0; }, std::chrono::seconds(2));
             bool returned = false;
-            const bool yielded = counted && held && waitersAtFirst.load() == 1 && pendingAtFirst.load();
+            const bool yielded = counted && alone && held && waitersAtFirst.load() == 1 && pendingAtFirst.load();
             if (yielded) {
                 const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
                 while (!returned && std::chrono::steady_clock::now() < until) {
