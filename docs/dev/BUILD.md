@@ -65,6 +65,24 @@ python3 tools/select_tests.py ctest build --output-on-failure
 
 `dump` reads the header dependencies recorded by a built tree, so build before dumping. `select` writes `select.ninja` and `select.tests` into the build directory; `ninja -f select.ninja selected` builds only the selected targets (when the change selects the full run, or the graph file is missing, `select` removes `select.ninja` and writes none, so run `cmake --build build` instead, as CI does), and the `ctest` subcommand verifies the saved test names before running the selection. Rerun `select` and build the selected targets again if CTest reports changed registrations. A change to `CMakeLists.txt`, `core/libs/CMakeLists.txt`, `3rdparty/`, `cmake/`, `.gitmodules`, the build workflow or `tools/select_tests.py` selects the full run. The `select=true` CI build uses the same selection.
 
+To build for a specific test instead of selecting by changed files, configure a Ninja build with
+`BUILD_TESTING=ON`. Use `targets` to print the Ninja build outputs for a CTest regular expression,
+one per line, including the outputs used by fixtures that CTest adds. For example, in a full Linux
+build:
+
+```sh
+python3 tools/select_tests.py targets build '^guest_sysmodule$'
+```
+
+Pass the printed outputs to `cmake --build build --target <outputs...>`, then run
+`ctest --test-dir build -R '^guest_sysmodule$' --output-on-failure`. A matching script-only test can
+produce no build outputs. A regular expression that matches no tests is an error.
+
+Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
+its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
+the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
+CTest can add fixtures when it runs the selection.
+
 [`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
 
 ## Requirements
@@ -90,7 +108,7 @@ The Release workflow builds the web converter and the Linux and Windows librarie
 
 Pages downloads the converter and both library archives from one release selected through GitHub's latest-release API. `release.json` records the same tag and commit. Missing, corrupt or mismatched assets fail the Pages job before deployment. Releases made before the web asset was added need a new release; Pages does not combine them with a converter built from `main`.
 
-Changes to the converter or its frontend reach Pages through a release. Progress reports still come from `main`. For local development, build `relinker_web` with Emscripten and run `python3 tools/test_web.py --build build-wasm`. To stage a complete published release without compiling, run `python3 tools/build_web.py --build build-web-release --release`. Release staging replaces the selected build directory's `web/` directory. `--libraries` is an alias for `--release`.
+Changes to the converter or its frontend reach Pages through a release. Progress reports still come from `main`. For local development, build `relinker_web` with Emscripten and run `python3 tools/test_web.py --build build-wasm`. To stage a complete published release without compiling, run `python3 tools/build_web.py --build build-web-release --release`. Release staging replaces the selected build directory's `web/` directory. `--libraries` is an alias for `--release`. Use a separate `--build` directory for each concurrent staging run.
 
 Run this command from a Git checkout that contains the commit recorded in the release's converter ZIP. If a shallow checkout is missing that commit, fetch the matching release tag from the upstream repository first.
 
@@ -232,6 +250,12 @@ Build configuration parameters:
 | `-DANYPS5_AGC_EXECUTION_TESTS=<names>` | Semicolon-separated file names, without `.cpp`, of the `core/libs/prx/libSceAgcDriver/tests/execution` tests to build. Every other execution test is built from a stub that prints `skipped, this build leaves the test out with ANYPS5_AGC_EXECUTION_TESTS` and exits 77. A name with no source there fails the configure. Empty by default, which builds them all. |
 | `-DAPS5_AGC_PROFILE=<mode>`           | Profile-guided build of `libSceAgcDriver` and its shader recompiler (GCC): `generate` instruments them, `use` builds them with the recorded profile. Empty by default. See [profile-guided driver build](#profile-guided-driver-build). |
 
+For a launcher that takes arguments, quote the entire `-D` argument and separate the launcher
+executable and its arguments with semicolons. For example,
+`"-DCMAKE_C_COMPILER_LAUNCHER=my-launcher;my-option"` illustrates the list syntax; replace the
+launcher and arguments with the command used by your build. AnyPS5 forwards both the C and C++
+launcher lists to the nested libjpeg-turbo configure when building from source.
+
 SDL and FreeType settings forced by the root `CMakeLists.txt` cannot be overridden with `-D`.
 
 With `ANYPS5_USE_SYSTEM_DEPS=ON` those libraries come from the system (on Debian and Ubuntu: `libsdl2-dev`, `libfreetype-dev`, `libvulkan-dev`, `spirv-headers`, `glslang-dev`, `glslang-tools` and `spirv-tools`). A missing package, Vulkan-Headers missing AGC declarations (available since 1.4.330, including `VK_KHR_maintenance8`, `VK_KHR_present_mode_fifo_latest_ready`, `VK_KHR_shader_fma` and the Mesa KosmicKrisp driver ID), or an SDL2 without the HIDAPI joystick driver (sdl2-compat over SDL3, or a build with HIDAPI disabled, which breaks the pad and disk-audio tests), fails the configure with an error and never falls back to the submodule. The forced SDL and FreeType settings from the root `CMakeLists.txt` do not apply with the flag ON: the system SDL2 comes with whatever its distribution enabled. The prx libraries are shared objects, so SDL2 is linked from the system as a shared library; the default build keeps its own static SDL2. `ffmpeg-core`, `libjpeg-turbo`, `stb`, `VulkanMemoryAllocator`, `LibAtrac9`, `ogg`, `vorbis`, `opus`, `libusb-cmake`, `mbedtls`, `vgmstream`, `zstd`, `ZArchive` and, on Windows, `mimalloc` always stay bundled and still need `git submodule update --init`.
@@ -324,7 +348,7 @@ Each invocation uses `--strict --no-synthesize --repeat <repeat>`; `repeat` is 1
 
 `report.md` and `report.json` show per-arm observations, paired changes and repeatability when no known evidence problem prevents comparison. With `repeat` above 1 they also compare `warm_ms_per_frame` and `warm_gpu_ms_per_frame`, the medians over passes 2 to `repeat` of each pass's milliseconds per ready frame and of its `gpu_busy_ms` per ready frame (unavailable when a compared pass has no numeric `gpu_busy_ms`), so each trial measures a process whose in-process caches its first pass filled. `python tools/frame_replay_compare.py report replay-results` verifies retained file hashes and regenerates the report from original logs; `--json` prints JSON. Exit 0 means the declared experiment completed without a recorded evidence problem, 2 means setup, execution or evidence was incomplete, and 130 means interrupted. None is a correctness or performance pass threshold.
 
-To compare several saved cases, run `python tools/frame_replay_sweep.py --case case-a replay-a --case case-b replay-b`. The bundles must use identical staged capture files, staged baseline runtime files, baseline settings, and `trials`, `warmups`, `timeout`, `log_mib` and `repeat` values. The command checks the retained evidence and prints a Markdown table of candidate revisions, changed environment keys, and trial outcomes without replaying the capture.
+To compare several saved cases, run `python tools/frame_replay_sweep.py --case case-a replay-a --case case-b replay-b`. The bundles must use identical staged capture files, staged baseline runtime files, baseline settings, and `trials`, `warmups`, `timeout`, `log_mib` and `repeat` values. The command checks the retained evidence and prints a Markdown table of candidate revisions, changed environment keys, and trial outcomes without replaying the capture. It needs at least two cases with distinct printable labels and distinct bundle directories, and exits 2 on invalid arguments or on mismatched or tampered bundles.
 
 `python tools/frame_replay_report.py <file>` reads the JSON line of one `agc_frame_replay` run from a file holding its standard output and prints one line for the passes after the first (the only pass when there is one): the medians over those passes of milliseconds per ready frame, GPU milliseconds per ready frame (`gpu_busy_ms`), microseconds per draw (`draw_packet_ms` over `draws`), microseconds per dispatch (`dispatch_packet_ms` over `dispatches`), and draws and dispatches per ready frame. A value is `unavailable` when a summarized pass lacks one of the fields it is computed from or a count it divides by is 0. `--json` prints the same values as JSON. These are wall times of the replayed driver work, not title frame times.
 
@@ -479,6 +503,8 @@ Set `APS5_SAMPLE_WORKER=<file>` to sample queue worker 0 every millisecond (in p
 `APS5_SAMPLE_COMMITTER=<file>` samples queue 0's draw committer the same way and writes the same two files. The committer records the draws the worker hands over (`APS5_PIPELINED_DRAWS`), so when the worker's stacks wait in `DrawPipeline::Enqueue`, its stacks show what bounds the frame. It starts with the first pipelined draw; with `APS5_PIPELINED_DRAWS=0` nothing is sampled.
 
 `APS5_SAMPLE_THREADS=<file>` samples every thread of the process every 2 ms and writes the 40 hottest addresses of each busy thread to `<file>`, 12 frames deep and through `.pdata` only, under a `thread <id> samples <n>` line per thread and with the same `# module` lines. The samplers exist only on Windows; the addresses are symbolized offline with `tools/symbolize_samples.py`, which adds up all threads or, with `--thread <id>`, keeps one.
+For `--since`, a selected thread with 40 address rows in either snapshot makes the window unavailable because
+the sampler may have omitted cumulative counts. Use complete worker or committer samples to measure that window.
 
 Compare two Windows sampler text files of the same kind with `python tools/symbolize_samples.py before.txt --libs before/libs --compare after.txt --compare-libs after/libs`. Use each build's own libraries and collect both captures with the same workload and sampler settings. The report shows recorded counts and percentage-point changes, with separate counts for unresolved and unlisted samples. Add `--json` for a machine-readable report.
 
@@ -684,6 +710,8 @@ noteworthy cases and up to 20 entries each for context differences, unknown fiel
 - `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, or when a library source that defines exports is never compiled. `--list` and `--json` print the findings.
   Run `python3 tools/check_test_registration.py --scripts` after changing Python test registration. It checks for
   test scripts omitted from CTest or workflows and test classes omitted from explicitly selected suites.
+  Run it in a Git checkout. No build directory is needed. With `--json`, `unregistered` lists omitted scripts
+  and `unselected` maps affected scripts to omitted classes. Either result causes exit status 1.
 - `tools/check_skips.py <junit> [--job linux|windows] [--require-tests]` fails when a test is skipped for a reason the job's device is not expected to hit.
   Use `--list` to inspect reported skip reasons without applying the job's policy. Use `--json` for policy decisions
   and the list of unexpected skips in machine-readable form. Add `--require-tests` for CI jobs expected to run
