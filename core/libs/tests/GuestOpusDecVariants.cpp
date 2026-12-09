@@ -1,6 +1,7 @@
 #include "prx/libSceOpusCeltDec/libSceOpusCeltDec.hpp"
 #include "prx/libSceOpusDec/libSceOpusDec.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <opus.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -37,7 +38,6 @@ struct Api {
     int (APS5_VABI* destroy)(void*);
 };
 
-float Converted(std::int16_t sample) { return sample > 0 ? sample / 32767.0f : sample / 32768.0f; }
 
 void RequireValidation(const Api& api) {
     std::array<std::uint8_t, 640> invalidState{};
@@ -68,7 +68,11 @@ void RequireDecoding(const Api& api) {
     Require(api.initialize(&context) == 0);
     std::array<std::array<std::uint8_t, 640>, 4> states{};
     for (auto& state : states) Require(api.createEx(&context, state.data(), 48000, 2) == 0);
+    int opusError = 0;
+    auto* opus = opus_decoder_create(48000, 2, &opusError);
+    Require(opus != nullptr && opusError == OPUS_OK);
     std::array<std::int16_t, 1922> reference{}, prioritized{};
+    std::array<float, 1920> expected{};
     std::array<float, 1922> floats{}, prioritizedFloats{};
     for (int frame = 0; frame < 3; ++frame) {
         reference.fill(12345);
@@ -82,7 +86,8 @@ void RequireDecoding(const Api& api) {
         Require(prioritized == reference);
         Require(std::any_of(reference.begin() + 1, reference.end() - 1, [](auto value) { return value != 0; }));
         Require(floats.front() == 2.0f && floats.back() == 2.0f && floats == prioritizedFloats);
-        for (std::size_t index = 1; index <= 1920; ++index) Require(floats[index] == Converted(reference[index]));
+        Require(opus_decode_float(opus, CELT_PACKET, sizeof(CELT_PACKET), expected.data(), 960, 0) == 960);
+        Require(std::equal(expected.begin(), expected.end(), floats.begin() + 1));
         reference.fill(12345);
         prioritized.fill(12345);
         floats.fill(2.0f);
@@ -93,8 +98,10 @@ void RequireDecoding(const Api& api) {
         Require(api.decodeFloatWithPriority(states[3].data(), nullptr, 0, prioritizedFloats.data() + 1, 7680, 20) == 7680);
         Require(prioritized == reference && floats == prioritizedFloats);
         Require(reference.front() == 12345 && reference.back() == 12345);
-        for (std::size_t index = 1; index <= 1920; ++index) Require(floats[index] == Converted(reference[index]));
+        Require(opus_decode_float(opus, nullptr, 0, expected.data(), 960, 0) == 960);
+        Require(std::equal(expected.begin(), expected.end(), floats.begin() + 1));
     }
+    opus_decoder_destroy(opus);
     floats.fill(2.0f);
     RequireThrows([&] { api.decodeFloat(states[2].data(), CELT_PACKET, sizeof(CELT_PACKET), floats.data() + 1, 7679); });
     Require(std::all_of(floats.begin(), floats.end(), [](auto value) { return value == 2.0f; }));
@@ -133,7 +140,13 @@ void RequireTimeoutVariants() {
     Require(std::all_of(floats.begin(), floats.end(), [](auto value) { return value == 2.0f; }));
     Require(sceOpusDecDecode(states[0].data(), CELT_PACKET, sizeof(CELT_PACKET), reference.data(), 3840) == 3840);
     Require(sceOpusDecDecodeFloatWithPriorityAndTimeout(states[1].data(), CELT_PACKET, sizeof(CELT_PACKET), floats.data(), 7680, 40, 0xFFFFFFFFu, nullptr) == 7680);
-    for (std::size_t index = 0; index < floats.size(); ++index) Require(floats[index] == Converted(reference[index]));
+    int opusError = 0;
+    auto* opus = opus_decoder_create(48000, 2, &opusError);
+    Require(opus != nullptr && opusError == OPUS_OK);
+    std::array<float, 1920> expected{};
+    Require(opus_decode_float(opus, CELT_PACKET, sizeof(CELT_PACKET), expected.data(), 960, 0) == 960);
+    Require(floats == expected);
+    opus_decoder_destroy(opus);
     for (auto& state : states) Require(sceOpusDecDestroy(state.data()) == 0);
     Require(sceOpusDecTerminate(&context) == 0);
 }
