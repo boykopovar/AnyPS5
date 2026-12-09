@@ -472,7 +472,7 @@ int APS5_VABI fileno_unlocked_nid_postfix(FileStream* stream) {
     return StreamDescriptor(stream);
 }
 [[noreturn]] char* APS5_VABI fgetln_nid_postfix(FileStream*, std::size_t*) {
-    throw std::runtime_error("fgetln: the console's export is a hlt instruction, which ends the process");
+    GuestFault_nid_no_patch(__func__);
 }
 int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, std::size_t size) {
     const FileStreamOperation_nid_no_patch operation(stream);
