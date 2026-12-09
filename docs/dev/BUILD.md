@@ -65,6 +65,19 @@ python3 tools/select_tests.py ctest build --output-on-failure
 
 `dump` reads the header dependencies recorded by a built tree, so build before dumping. `select` writes `select.ninja` and `select.tests` into the build directory; `ninja -f select.ninja selected` builds only the selected targets (when the change selects the full run, or the graph file is missing, `select` removes `select.ninja` and writes none, so run `cmake --build build` instead, as CI does), and the `ctest` subcommand verifies the saved test names before running the selection. Rerun `select` and build the selected targets again if CTest reports changed registrations. A change to `CMakeLists.txt`, `core/libs/CMakeLists.txt`, `3rdparty/`, `cmake/`, `.gitmodules`, the build workflow or `tools/select_tests.py` selects the full run. The `select=true` CI build uses the same selection.
 
+To build for a specific test instead of selecting by changed files, configure a Ninja build with
+`BUILD_TESTING=ON`. Use `targets` to print the Ninja build outputs for a CTest regular expression,
+one per line, including the outputs used by fixtures that CTest adds. For example, in a full Linux
+build:
+
+```sh
+python3 tools/select_tests.py targets build '^guest_sysmodule$'
+```
+
+Pass the printed outputs to `cmake --build build --target <outputs...>`, then run
+`ctest --test-dir build -R '^guest_sysmodule$' --output-on-failure`. A matching script-only test can
+produce no build outputs. A regular expression that matches no tests is an error.
+
 Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
 its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
 the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
@@ -229,13 +242,19 @@ Build configuration parameters:
 | `-DCMAKE_BUILD_TYPE=Release`           | `Debug`, `Release`, `RelWithDebInfo`, or `MinSizeRel`.             |
 | `-DCMAKE_C_COMPILER=gcc`               | C compiler name or absolute path.                                  |
 | `-DCMAKE_CXX_COMPILER=g++`             | C++ compiler name or absolute path.                                |
-| `-DFFMPEG_PREBUILT_DIR=<path>`         | Unpacked FFmpeg package for the target platform; empty by default. |
+| `-DFFMPEG_PREBUILT_DIR=<path>`         | Unpacked FFmpeg package for the target platform. The default is empty. An explicitly typed relative `PATH` value is relative to the source directory. |
 | `-DCMAKE_C_COMPILER_LAUNCHER=ccache`   | Optional C compiler cache; requires `ccache`.                      |
 | `-DCMAKE_CXX_COMPILER_LAUNCHER=ccache` | Optional C++ compiler cache; requires `ccache`.                    |
 | `-DANYPS5_NODE=<path>`                 | Node.js 26 or newer that runs the memory64 Emscripten tests `guest_long_double` and `emscripten_module_unwind`; `node` by default, Emscripten builds only. |
 | `-DANYPS5_VIDEO_OUT_TEST_DRIVER=<driver>` | SDL video driver for the VideoOut flip tests; `windows` on Windows and `offscreen` elsewhere. |
 | `-DANYPS5_AGC_EXECUTION_TESTS=<names>` | Semicolon-separated file names, without `.cpp`, of the `core/libs/prx/libSceAgcDriver/tests/execution` tests to build. Every other execution test is built from a stub that prints `skipped, this build leaves the test out with ANYPS5_AGC_EXECUTION_TESTS` and exits 77. A name with no source there fails the configure. Empty by default, which builds them all. |
 | `-DAPS5_AGC_PROFILE=<mode>`           | Profile-guided build of `libSceAgcDriver` and its shader recompiler (GCC): `generate` instruments them, `use` builds them with the recorded profile. Empty by default. See [profile-guided driver build](#profile-guided-driver-build). |
+
+For a launcher that takes arguments, quote the entire `-D` argument and separate the launcher
+executable and its arguments with semicolons. For example,
+`"-DCMAKE_C_COMPILER_LAUNCHER=my-launcher;my-option"` illustrates the list syntax; replace the
+launcher and arguments with the command used by your build. AnyPS5 forwards both the C and C++
+launcher lists to the nested libjpeg-turbo configure when building from source.
 
 SDL and FreeType settings forced by the root `CMakeLists.txt` cannot be overridden with `-D`.
 
