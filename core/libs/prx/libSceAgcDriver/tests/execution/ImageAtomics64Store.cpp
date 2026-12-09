@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,8 @@ constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Inputs = 8;
 constexpr std::uint32_t Results = 16;
 constexpr std::uint32_t Format32_32UInt = 62;
+constexpr std::uint32_t Format8_8_8_8UNorm = 56;
+constexpr std::uint32_t Format32_32_32_32UInt = 77;
 constexpr std::uint32_t Type2D = 9;
 alignas(256) std::array<std::uint32_t, Threads * Inputs> Input{};
 alignas(256) std::array<std::uint32_t, Threads * Results> Output{};
@@ -37,6 +40,14 @@ alignas(256) constexpr std::array<std::uint32_t, 32> AtomicFirst{
     0x7e180304, 0x7e1a0305, 0xf05c2308, 0x00020c08, 0xf0000308, 0x00021208, 0x7e140306, 0x7e160307,
     0xf0200308, 0x00020a08, 0x7e200280, 0x7e220280, 0xf0442308, 0x00021008, 0xbf8c3f70, 0xe0741000,
     0x80010e03, 0xe0741008, 0x80010c03, 0xe0741010, 0x80011203, 0xe0741018, 0x80011003, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 35> TwoImages{
+    0x34020085, 0x34060086, 0xe0381000, 0x80000401, 0x7e100300, 0x7e120280, 0x7e140304, 0x7e160305,
+    0xf0200308, 0x00020a08, 0x7e180306, 0x7e1a0307, 0xf05c2308, 0x00020c08, 0xf0000308, 0x00020e08,
+    0xbf8c3f70, 0xe0741000, 0x80010c03, 0xe0741008, 0x80010e03, 0xf0200308, 0x00040a08, 0x7e180306,
+    0x7e1a0307, 0xf05c2308, 0x00040c08, 0xf0000308, 0x00040e08, 0xbf8c3f70, 0xe0741010, 0x80010c03,
+    0xe0741018, 0x80010e03, 0xbf810000,
 };
 
 constexpr std::array<std::array<std::uint64_t, 2>, 8> Edges{{
@@ -157,6 +168,57 @@ void CheckAtomicFirst(AgcDriver::VulkanDevice& device) {
     }
 }
 
+// Two 8888 texels per thread word, bytes 0x00 or 0xff only, so the UNORM load is exact (0.0 or 1.0).
+std::uint64_t NarrowTexels(std::uint32_t tid) {
+    constexpr std::array<std::uint32_t, 3> Patterns{0x000000ffu, 0x0000ff00u, 0x0000ffffu};
+    return (static_cast<std::uint64_t>(Patterns[(2u * tid + 1u) % 3u]) << 32u) | Patterns[(2u * tid) % 3u];
+}
+
+// A two-component load of an 8888 UNORM texel returns R and G as floats.
+std::uint64_t UnormPair(std::uint32_t texel) {
+    const auto unorm = [](std::uint32_t byte) { return byte == 0u ? 0u : 0x3f800000u; };
+    return (static_cast<std::uint64_t>(unorm((texel >> 8u) & 0xffu)) << 32u) | unorm(texel & 0xffu);
+}
+
+void CheckNarrowSecondImage(AgcDriver::VulkanDevice& device) {
+    Output.fill(0xdeadbeefu);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        SetWord(&Texels[0][2u * tid], Initial(tid));
+        SetWord(&Texels[1][2u * tid], NarrowTexels(tid));
+    }
+    auto userData = UserData(0u);
+    userData.resize(24u, 0u);
+    const auto narrow = TextureDescriptor(Texels[1].data(), Threads, 1u, Format8_8_8_8UNorm);
+    std::copy(narrow.begin(), narrow.end(), userData.begin() + 16);
+    const auto result = Compile(TwoImages, userData, device.Target());
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(TwoImages.data()));
+    device.WaitIdle();
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto a = Word(&Input[tid * Inputs]);
+        const auto b = Word(&Input[tid * Inputs + 2u]);
+        Expect("two images, the second an 8888 T#", "the first image's atomic returned", tid, 0u, a);
+        Expect("two images, the second an 8888 T#", "the first image's load returned", tid, 1u, std::max(a, b));
+        Expect("two images, the second an 8888 T#", "the 8888 image's load returned", tid, 3u, UnormPair(Texels[1][tid]));
+        Require(Word(&Texels[1][2u * tid]) == NarrowTexels(tid), "two images, the second an 8888 T#: thread " + std::to_string(tid) + " changed the 8888 image's memory to " + Hex(Word(&Texels[1][2u * tid])));
+    }
+}
+
+void CheckWideSecondImageRefused(AgcDriver::VulkanDevice& device) {
+    auto userData = UserData(0u);
+    userData.resize(24u, 0u);
+    const auto wide = TextureDescriptor(Texels[1].data(), Threads / 2u, 1u, Format32_32_32_32UInt);
+    std::copy(wide.begin(), wide.end(), userData.begin() + 16);
+    try {
+        const auto result = Compile(TwoImages, userData, device.Target());
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(TwoImages.data()));
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        Require(std::string(error.what()).find("64-bit atomic image descriptor uses an unsupported format 77") != std::string::npos, std::string("a 16-byte T# beside 64-bit atomics failed for another reason: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("64-bit atomics through a 16-byte T# were not refused");
+}
+
 bool HasImageFormat(std::span<const std::uint32_t> words, std::uint32_t format) {
     for (std::size_t at = 5; at < words.size();) {
         const auto count = words[at] >> 16u;
@@ -194,6 +256,8 @@ int main() {
         CheckStoreFirst(*device);
         CheckAtomicFirst(*device);
         CheckOtherForm(device->Target());
+        CheckNarrowSecondImage(*device);
+        CheckWideSecondImageRefused(*device);
         std::puts("64-bit image atomics with stores tests passed");
         return 0;
     } catch (const std::exception& error) {
