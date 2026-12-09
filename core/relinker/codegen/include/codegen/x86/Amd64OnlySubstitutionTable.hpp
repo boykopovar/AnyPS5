@@ -36,6 +36,7 @@ inline constexpr Entry kNops[] = {kNop1, kNop2, kNop3, kNop4, kNop5, kNop6, kNop
 inline constexpr Entry kMonitorx = {"MONITORX", nullptr, 0};
 inline constexpr Entry kMwaitx = {"MWAITX", nullptr, 0};
 inline constexpr Entry kClzero = {"CLZERO", nullptr, 0};
+inline constexpr Entry kCpuidFeatures = {"CPUID host features", nullptr, 0};
 inline constexpr Entry kRdpru = {"RDPRU", nullptr, 0};
 inline constexpr Entry kMcommit = {"MCOMMIT", nullptr, 0};
 inline constexpr Entry kRdseed = {"RDSEED", nullptr, 0};
