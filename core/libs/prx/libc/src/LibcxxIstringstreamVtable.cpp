@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
+#include "exception/TypeInfoVtable.hpp"
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -10,9 +11,9 @@
 #include <stdexcept>
 
 extern "C" {
-extern const void* const _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix[];
-extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
-extern const void* const _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix[];
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix;
 }
 
 namespace {
@@ -53,12 +54,12 @@ static_assert(sizeof(EmbeddedStringbuf) == 0x68);
 static_assert(EmbeddedStringbufOffset + static_cast<std::ptrdiff_t>(sizeof(EmbeddedStringbuf)) == VirtualIosOffset);
 
 struct ClassTypeRecord {
-    const void* const* vtable;
+    const void* vtable;
     const char* name;
 };
 
 struct SiTypeRecord {
-    const void* const* vtable;
+    const void* vtable;
     const char* name;
     const void* base;
 };
@@ -69,7 +70,7 @@ struct VmiBaseRecord {
 };
 
 struct VmiSingleBaseTypeRecord {
-    const void* const* vtable;
+    const void* vtable;
     const char* name;
     std::uint32_t flags;
     std::uint32_t baseCount;
@@ -80,18 +81,18 @@ static_assert(sizeof(SiTypeRecord) == sizeof(LibcException::TypeRecord));
 static_assert(sizeof(VmiSingleBaseTypeRecord) == sizeof(LibcException::MultipleTypeRecord<1>));
 
 constinit const ClassTypeRecord IosBaseTypeInfo {
-    _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy,
     "NSt3__18ios_baseE",
 };
 
 constinit const SiTypeRecord BasicIosTypeInfo {
-    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix.destroy,
     "NSt3__19basic_iosIcNS_11char_traitsIcEEEE",
     &IosBaseTypeInfo,
 };
 
 constinit const VmiSingleBaseTypeRecord BasicIstreamTypeInfo {
-    _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
     "NSt3__113basic_istreamIcNS_11char_traitsIcEEEE",
     0,
     1,
@@ -99,7 +100,7 @@ constinit const VmiSingleBaseTypeRecord BasicIstreamTypeInfo {
 };
 
 constinit const SiTypeRecord IstringstreamTypeInfo {
-    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix.destroy,
     "NSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
     &BasicIstreamTypeInfo,
 };
