@@ -22,6 +22,8 @@ If two loaded modules share a name, their frames stay unsymbolized because the s
 
 The sampler rewrites its files every 20 s with totals since start-up. --since takes an earlier copy of the same
 file and subtracts it, which keeps only the samples taken between the two copies (a steady-state window).
+Use complete snapshots for subtraction. Process-thread snapshots may be incomplete when a selected thread
+reaches the sampler's 40-address limit.
 
 A module with no such record is also left unsymbolized, since nothing shows which build it was; --unverified
 symbolizes it anyway against the file found.
@@ -44,6 +46,7 @@ captures, and unresolved address occurrences in address captures."""
 IMAGE_SCN_CNT_CODE = 0x20
 IMAGE_SYM_CLASS_EXTERNAL = 2
 IMAGE_SYM_CLASS_STATIC = 3
+PROCESS_THREAD_ADDRESS_LIMIT = 40
 
 
 class PeModule:
@@ -354,6 +357,7 @@ class Samples:
         self.inclusive = collections.Counter()
         self.total = collections.Counter()
         self.threads = set()
+        self.address_rows_by_thread = collections.Counter()
         self.unheaded_addresses = False
 
 
@@ -398,6 +402,8 @@ def load(path, thread=None):
                 if thread is not None:
                     raise ValueError(f"{path}:{number}: thread filtering requires thread headings in an address capture")
             if thread is None or current == thread:
+                if current is not None:
+                    samples.address_rows_by_thread[current] += 1
                 samples.self_counts[(fields[0], fields[1])] += int(fields[2])
                 samples.inclusive[(fields[0], fields[1])] += int(fields[3])
             continue
@@ -442,7 +448,14 @@ def validate_window(later, earlier):
             raise ValueError(f"{name}: cumulative sample counters decreased between captures")
 
 
-def window(later, earlier):
+def window(later, earlier, require_matching=False):
+    for label, snapshot in (("earlier", earlier), ("later", later)):
+        for thread, count in snapshot.address_rows_by_thread.items():
+            if count >= PROCESS_THREAD_ADDRESS_LIMIT:
+                raise ValueError(f"{label} snapshot: thread {thread} reached the {PROCESS_THREAD_ADDRESS_LIMIT}-address limit; "
+                                 "use complete address or collapsed-stack snapshots with --since")
+    if require_matching:
+        validate_window(later, earlier)
     result = Samples()
     result.headers = dict(later.headers)
     result.capture_format = later.capture_format or earlier.capture_format
@@ -640,12 +653,7 @@ def symbolize(parser, args):
         earlier = load(args.since, args.thread)
         if samples.capture_format and earlier.capture_format and samples.capture_format != earlier.capture_format:
             raise ValueError(f"{args.since}: sample captures use different data formats")
-        if args.require_matching_window:
-            try:
-                validate_window(samples, earlier)
-            except ValueError as error:
-                parser.error(str(error))
-        samples = window(samples, earlier)
+        samples = window(samples, earlier, require_matching=args.require_matching_window)
     if args.out and samples.stacks:
         referenced_modules = {name.lower() for name, _ in samples.self_counts}
         referenced_modules.update(name.lower() for name, _ in samples.inclusive)
