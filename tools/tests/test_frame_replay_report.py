@@ -144,6 +144,19 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertEqual(assessment["issues"], [])
         self.assertEqual(report.comparison_metric(native, "p50_ms"), native["frame_ms"]["p50"])
 
+    def test_command_line_reads_bom_encoded_saved_stdout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "replay.json"
+            expected = report.warm_pass_summary(warm_native())
+            stdout = json.dumps(warm_native()) + "\n"
+            for encoding in ("utf-8-sig", "utf-16"):
+                with self.subTest(encoding=encoding):
+                    result.write_bytes(stdout.encode(encoding))
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(report.main([str(result), "--json"]), 0)
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+
     def test_command_line_prints_the_summary_of_a_saved_result(self):
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "replay.json"
