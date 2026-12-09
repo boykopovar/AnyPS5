@@ -1936,6 +1936,69 @@ void testHeldWaitsOverlapping(const std::filesystem::path& directory) {
     check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Before, "a held qword wait was written before its release");
 }
 
+void testStagedWordKeepsLaterBytes(const std::filesystem::path& directory) {
+    constexpr std::uint64_t Before = 0x0000000700000000ull;
+    constexpr std::uint64_t Landed = 0x0000000900ab0000ull;
+    constexpr std::uint16_t Patch = 0x1234;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    std::atomic_ref<std::uint64_t>(*label).store(Before, std::memory_order_release);
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), std::as_bytes(std::span(&Patch, 1)));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    AgcDriver::AwaitedWait wait;
+    wait.address = address(label);
+    wait.reference = Landed | Patch;
+    wait.mask = ~std::uint64_t{0};
+    wait.function = 3;
+    wait.bytes = sizeof(std::uint64_t);
+    const auto staged = replay.restoreGroup(1, false, {wait});
+    check(staged.size() == 1 && staged.front().value.size() == sizeof(std::uint64_t), "the held label was not staged once at its wait's width");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Before, "the held label was written before its release");
+    std::atomic_ref<std::uint64_t>(*label).store(Landed, std::memory_order_release);
+    replay.releaseStaged(staged);
+    const auto value = AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t));
+    check(value == (Landed | Patch), "the staged label replaced bytes the capture did not record with the ones sampled before a store landed on them");
+}
+
+void testLateReleaseFromChunks(const std::filesystem::path& directory, bool split) {
+    constexpr std::uint64_t Ready = 0x0000000911223344ull;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    std::atomic_ref<std::uint64_t>(*label).store(split ? 0 : (Ready & ~std::uint64_t{0xffffffffu}) | 1u, std::memory_order_release);
+    const auto value = std::as_bytes(std::span(&Ready, 1));
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), value.first(sizeof(std::uint32_t)));
+    if (split) writer.WriteDelta(1, 0, address(label) + sizeof(std::uint32_t), value.subspan(sizeof(std::uint32_t)));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    check(replay.groups[1].size() == (split ? 2u : 1u), "the capture did not keep the awaited label's recorded bytes in the expected chunks");
+    AgcDriver::AwaitedWait wait;
+    wait.address = address(label);
+    wait.reference = Ready;
+    wait.mask = ~std::uint64_t{0};
+    wait.function = 3;
+    wait.bytes = sizeof(std::uint64_t);
+    check(replay.writeRecordedValue(memoryCall(1, 1), wait), "a late 64-bit wait was not released from the recorded bytes of its label");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Ready, "the late release did not leave the label the recorded bytes and the bytes the capture did not record");
+    AgcDriver::AwaitedWait unmet = wait;
+    unmet.reference = Ready + 1;
+    std::atomic_ref<std::uint64_t>(*label).store(0, std::memory_order_release);
+    check(!replay.writeRecordedValue(memoryCall(1, 1), unmet), "a late release published a recorded value its wait does not accept");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == 0, "a refused late release changed the label");
+}
+
 void testBlockingSubmission(const std::filesystem::path& directory) {
     auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
     auto* label = reinterpret_cast<std::uint32_t*>(bytes);
@@ -2424,6 +2487,8 @@ int main(int argc, char** argv) {
         else if (mode == "rewind_control_split") testRewindControlAcrossChunks(directory);
         else if (mode == "held_label_overlapped") testHeldLabelOverlappedByLaterChunk(directory);
         else if (mode == "held_waits_overlapping") testHeldWaitsOverlapping(directory);
+        else if (mode == "held_label_later_bytes") testStagedWordKeepsLaterBytes(directory);
+        else if (mode == "late_release_partial" || mode == "late_release_split") testLateReleaseFromChunks(directory, mode == "late_release_split");
         else if (mode == "held_label_pending_write") testHeldLabelSeededAfterPendingWrite(directory);
         else if (mode == "read_trapped" || mode == "read_trapped_deferred") {
             if (!testReadTrappedPages(directory, mode == "read_trapped_deferred")) return 77;

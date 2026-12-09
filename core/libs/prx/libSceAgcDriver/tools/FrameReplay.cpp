@@ -1060,6 +1060,7 @@ struct Replay {
     struct StagedWord {
         std::uint64_t address;
         std::vector<std::byte> value;
+        std::uint8_t recorded = 0xff;
     };
 
     struct AwaitedWord {
@@ -1069,10 +1070,21 @@ struct Replay {
         Publish publish;
         bool written;
         std::array<std::byte, sizeof(std::uint64_t)> value;
+        std::uint8_t recorded;
     };
 
     static std::size_t labelWidth(std::uint64_t address, std::size_t bytes) {
         return bytes == sizeof(std::uint64_t) && address % sizeof(std::uint64_t) == 0 ? sizeof(std::uint64_t) : sizeof(std::uint32_t);
+    }
+
+    static std::array<std::byte, sizeof(std::uint64_t)> sampled(std::uint64_t address, std::size_t bytes) {
+        std::array<std::byte, sizeof(std::uint64_t)> value{};
+        const auto width = labelWidth(address, bytes);
+        for (std::size_t at = 0; at < bytes; at += width) {
+            const auto current = load(address + at, width);
+            std::memcpy(value.data() + at, &current, width);
+        }
+        return value;
     }
 
     static std::vector<AgcDriver::AwaitedWait> heldWaits() {
@@ -1088,8 +1100,8 @@ struct Replay {
 
     void releaseStaged(const std::vector<StagedWord>& words) {
         for (const auto& word : words) {
-            if (word.address % 4 != 0 || word.value.empty() || word.value.size() % 4 != 0) {
-                throw std::runtime_error("frame replay: a held wait at " + std::to_string(word.address) + " of " + std::to_string(word.value.size()) + " bytes is not whole aligned dwords");
+            if (word.address % 4 != 0 || word.value.empty() || word.value.size() % 4 != 0 || word.value.size() > sizeof(std::uint64_t)) {
+                throw std::runtime_error("frame replay: a held wait at " + std::to_string(word.address) + " of " + std::to_string(word.value.size()) + " bytes is not one or two aligned dwords");
             }
         }
         for (const auto& word : words) {
@@ -1097,7 +1109,12 @@ struct Replay {
             const SettledHold hold{true};
             if (!settled) return;
             AgcDriverPrepareCommandWrite_nid_no_patch(word.address, word.value.size());
-            AgcDriver::GuestMemory::StoreLabelWords(word.address, word.value, labelWidth(word.address, word.value.size()));
+            auto value = word.value;
+            const auto current = sampled(word.address, value.size());
+            for (std::size_t at = 0; at < value.size(); ++at) {
+                if (((word.recorded >> at) & 1u) == 0) value[at] = current[at];
+            }
+            AgcDriver::GuestMemory::StoreLabelWords(word.address, value, labelWidth(word.address, value.size()));
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
     }
@@ -1147,7 +1164,7 @@ struct Replay {
                 if (overlaps(word)) publish = std::max(publish, word.publish);
             }
             std::erase_if(words, overlaps);
-            words.push_back({address, width, publish, false, {}});
+            words.push_back({address, width, publish, false, {}, 0});
         };
         const auto awaitWords = [&](const AgcDriver::AwaitedWait& wait, AwaitedWord::Publish publish) {
             const auto width = labelWidth(wait.address, wait.bytes);
@@ -1189,6 +1206,7 @@ struct Replay {
                     const auto offset = static_cast<std::size_t>(low - chunk->address);
                     std::memcpy(target + begin, bytes.data() + begin, offset - begin);
                     std::memcpy(word.value.data() + (low - word.address), bytes.data() + offset, static_cast<std::size_t>(high - low));
+                    word.recorded |= static_cast<std::uint8_t>(((1u << (high - low)) - 1u) << (low - word.address));
                     begin = static_cast<std::size_t>(high - chunk->address);
                 }
                 std::memcpy(target + begin, bytes.data() + begin, end - begin);
@@ -1221,7 +1239,7 @@ struct Replay {
             keptWords += word.width / sizeof(std::uint32_t);
             std::uint32_t value = 0;
             std::memcpy(&value, word.value.data(), sizeof(value));
-            StagedWord published{word.address, {word.value.begin(), word.value.begin() + static_cast<std::ptrdiff_t>(word.width)}};
+            StagedWord published{word.address, {word.value.begin(), word.value.begin() + static_cast<std::ptrdiff_t>(word.width)}, word.recorded};
             if (word.publish == AwaitedWord::Publish::Stage) staged.push_back(std::move(published));
             else if (word.publish == AwaitedWord::Publish::Control) controls.push_back(std::move(published));
             else if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || polledAt(word.address)) releases.push_back(std::move(published));
@@ -1287,18 +1305,23 @@ struct Replay {
         if (found == groups.end()) return false;
         const auto address = wait.address;
         const std::size_t length = wait.bytes == 8 ? 8 : 4;
+        const auto current = sampled(address, length);
+        auto value = current;
+        bool recorded = false;
         for (const auto* chunk : found->second) {
-            if (chunk->address > address || address + length > chunk->address + chunk->bytes || skipped.Overlaps(*chunk)) continue;
+            const auto low = std::max(address, chunk->address);
+            const auto high = std::min(address + length, chunk->address + chunk->bytes);
+            if (low >= high || skipped.Overlaps(*chunk)) continue;
             const auto bytes = reader.Read(*chunk);
-            const auto recorded = std::span(bytes).subspan(static_cast<std::size_t>(address - chunk->address), length);
-            std::uint64_t value = 0;
-            std::memcpy(&value, recorded.data(), length);
-            if (load(address, length) == value) return false;
-            if (wait.function != 0 && !satisfies(wait, value)) return false;
-            AgcDriver::GuestMemory::StoreLabelWords(address, recorded, length);
-            return true;
+            std::memcpy(value.data() + (low - address), bytes.data() + (low - chunk->address), static_cast<std::size_t>(high - low));
+            recorded = true;
         }
-        return false;
+        if (!recorded || value == current) return false;
+        std::uint64_t combined = 0;
+        std::memcpy(&combined, value.data(), length);
+        if (wait.function != 0 && !satisfies(wait, combined)) return false;
+        AgcDriver::GuestMemory::StoreLabelWords(address, std::span(value).first(length), labelWidth(address, length));
+        return true;
     }
 
     void releaseAwaited(std::span<const FrameCall> calls, std::size_t from) {
