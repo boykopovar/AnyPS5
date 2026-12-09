@@ -35,12 +35,12 @@ void Require(bool condition, std::source_location location = std::source_locatio
 
 enum class Access { ReadWrite, ReadOnly, None };
 
-struct GuardedPages {
+struct ProtectedPages {
     std::size_t pageSize = 0;
     std::size_t size = 0;
     unsigned char* base = nullptr;
 
-    explicit GuardedPages(std::size_t bytes = 1) {
+    explicit ProtectedPages(std::size_t bytes = 1) {
 #ifdef _WIN32
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
@@ -56,7 +56,7 @@ struct GuardedPages {
         Require(base != nullptr);
     }
 
-    ~GuardedPages() {
+    ~ProtectedPages() {
 #ifdef _WIN32
         VirtualFree(base, 0, MEM_RELEASE);
 #else
@@ -64,8 +64,8 @@ struct GuardedPages {
 #endif
     }
 
-    GuardedPages(const GuardedPages&) = delete;
-    GuardedPages& operator=(const GuardedPages&) = delete;
+    ProtectedPages(const ProtectedPages&) = delete;
+    ProtectedPages& operator=(const ProtectedPages&) = delete;
 
     template<typename T> T* As(std::size_t offset = 0) const { return reinterpret_cast<T*>(base + offset); }
 
@@ -445,10 +445,10 @@ void TestCopyFrom() {
 }
 
 void TestMuteInaccessibleFrames() {
-    GuardedPages hidden(sizeof(WebRtcAudioFrame));
+    ProtectedPages hidden(sizeof(WebRtcAudioFrame));
     hidden.Protect(Access::None);
     Require(ThrowsInvalidArgument([&] { _ZN6webrtc20AudioFrameOperations4MuteEPNS_10AudioFrameE_nid_postfix(hidden.As<WebRtcAudioFrame>()); }));
-    GuardedPages readOnly(sizeof(WebRtcAudioFrame));
+    ProtectedPages readOnly(sizeof(WebRtcAudioFrame));
     auto* frame = readOnly.As<WebRtcAudioFrame>();
     _ZN6webrtc10AudioFrameC1Ev_nid_postfix(frame);
     frame->muted = false;
