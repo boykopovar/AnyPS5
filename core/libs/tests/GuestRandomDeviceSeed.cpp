@@ -1,7 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
-#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -39,7 +38,7 @@ static std::uint32_t Word(const char* buffer, std::size_t index) {
 
 int main() {
     failEntropy = true;
-    const double estimate = libSceLibcInternalInventory_244_nid_no_patch();
+    const double estimate = _ZSt22_Random_device_entropyv_nid_postfix();
     Require(std::bit_cast<std::uint64_t>(estimate) == 0, "the random-device entropy estimate returns positive double zero");
     Require(entropyBuffer == nullptr && entropySize == 0, "reporting the entropy estimate does not request random bytes");
     failEntropy = false;
