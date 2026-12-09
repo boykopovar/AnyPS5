@@ -115,6 +115,10 @@ inline bool ShadersCountSamples(std::span<const CompiledShader> shaders) {
     });
 }
 
+inline VkShaderStageFlags DrawPushStages(VkShaderStageFlags shaderStages, bool tessellationCapture) {
+    return tessellationCapture ? shaderStages | VK_SHADER_STAGE_GEOMETRY_BIT : shaderStages;
+}
+
 inline std::array<std::byte, PipelinePushConstantBytes> AssemblePushConstants(std::span<const CompiledShader> shaders) {
     static_assert(PipelinePushConstantBytes % 4 == 0 && PipelinePushConstantBytes / 4 <= 64 && PipelinePushSlotBytes / 4 < 64, "the occupied mask holds one bit per DWORD of the block");
     std::array<std::byte, PipelinePushConstantBytes> result{};
