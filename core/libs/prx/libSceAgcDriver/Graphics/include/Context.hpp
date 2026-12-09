@@ -320,6 +320,7 @@ struct Context {
     bool individuallyFreeDescriptorSets = false;
     bool detileWordGroupsFaulty = false;
     bool hostImportsInHeapUsage = false;
+    bool queryBatchesNeedFence = false;
     bool tessellationPipelineCache = true;
     bool orderedInterlockEpilogs = false;
     bool imageTableUpdateAfterBind = false;
