@@ -37,15 +37,6 @@ function bytes(value) {
   return `${(value / 1024 ** unit).toFixed(1)} ${["B", "KiB", "MiB", "GiB"][unit]}`;
 }
 
-function sum(values) {
-  let total = 0;
-  for (const value of values) {
-    if (!Number.isSafeInteger(value) || value < 0 || total > Number.MAX_SAFE_INTEGER - value) return null;
-    total += value;
-  }
-  return total;
-}
-
 const MAX_ZIP_STEM_BYTES = 80;
 
 function zipFilename(inputs, target) {
@@ -59,6 +50,15 @@ function zipFilename(inputs, target) {
     stem += character;
   }
   return `${stem}-${target}.zip`;
+}
+
+function sum(values) {
+  let total = 0;
+  for (const value of values) {
+    if (!Number.isSafeInteger(value) || value < 0 || total > Number.MAX_SAFE_INTEGER - value) return null;
+    total += value;
+  }
+  return total;
 }
 
 function updateLocaleButton() {
