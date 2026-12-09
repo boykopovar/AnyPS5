@@ -61,7 +61,7 @@ static_assert(sizeof(ShaderRecompiler::ShaderVertexResourceDestination) == 16, "
 static_assert(sizeof(ShaderRecompiler::ShaderVertexStageInfo) == 1064, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderFloatMode) == 8, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::BindingLayout) == 16, "BindingLayout changed: update ShaderRequestJournal codec");
-static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 40, "MeshConfiguration changed: update ShaderRequestJournal codec");
+static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::FragmentParameter) == 16, "FragmentParameter changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::BarycentricEmulation) == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
@@ -97,7 +97,7 @@ static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() ==
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 12, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderFloatMode>() == 4, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BindingLayout>() == 4, "BindingLayout changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 10, "MeshConfiguration changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 11, "MeshConfiguration changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TessellationConfiguration>() == 11, "TessellationConfiguration changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::FragmentParameter>() == 8, "FragmentParameter changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
@@ -134,9 +134,13 @@ constexpr std::uint32_t FlagHasGraphics = 1u << 4u;
 constexpr std::uint32_t FlagConvertedSamples = 1u << 5u;
 constexpr std::uint32_t FlagLayerRowSamples = 1u << 6u;
 constexpr std::uint32_t FlagEmulateBarycentrics = 1u << 7u;
+constexpr std::uint32_t FlagMeshVerticesPerPrimitive = 1u << 8u;
+constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
+constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
-    FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics;
+    FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
+    FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -420,7 +424,7 @@ bool validConservativeZ(std::uint8_t value) {
 }
 
 bool validColorExportPacking(std::uint8_t value) {
-    return value <= static_cast<std::uint8_t>(ShaderRecompiler::ColorExportPacking::UintMask10_10_10_2);
+    return value <= static_cast<std::uint8_t>(ShaderRecompiler::LastColorExportPacking);
 }
 
 bool validRasterPrimitive(std::uint8_t value) {
@@ -826,6 +830,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     if (request.context.userData.size() > MaxUserDataCount) return false;
     if (request.context.linkedCallFallbacks.size() > MaxLinkedCallFallbacks) return false;
     if (request.context.splitState.size() > MaxSplitStateWords) return false;
+    if (request.context.liftedOffsets.size() > MaxCodeWords) return false;
     if (request.context.pixel) {
         if (request.context.pixel->interpolatorCount > request.context.pixel->interpolatorSettings.size()) return false;
         if (request.context.pixel->targetMerges.size() > MaxTargetMerges) return false;
@@ -853,7 +858,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     Writer writer(canonical);
     writer.Hash(out.codeId);
     writer.U64(request.shader.codeAddress);
-    writer.Bool(ShaderRecompiler::GcnGuestShaders());
+    writer.Bool(request.gcnGuestShaders.value_or(ShaderRecompiler::GcnGuestShaders()));
     writer.U8(static_cast<std::uint8_t>(request.shader.stage));
     writer.U32(request.context.waveSize);
     writer.U32(request.context.userDataBaseRegister);
@@ -870,10 +875,13 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     if (request.context.floatMode) flags |= FlagHasFloatMode;
     if (request.graphics) {
         flags |= FlagHasGraphics;
+        if (request.graphics->mesh && request.graphics->mesh->verticesPerPrimitive != 0u) flags |= FlagMeshVerticesPerPrimitive;
         if (request.graphics->emulateBarycentrics) flags |= FlagEmulateBarycentrics;
+        if (request.graphics->specializedImageSelectors) flags |= FlagSpecializedImageSelectors;
     }
     if (request.context.convertedSamples) flags |= FlagConvertedSamples;
     if (request.context.layerRowSamples) flags |= FlagLayerRowSamples;
+    if (!request.context.liftedOffsets.empty()) flags |= FlagHasLiftedOffsets;
     writer.U32(flags);
 
     if (request.context.compute) encodeCompute(writer, *request.context.compute);
@@ -896,6 +904,12 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         if (request.graphics->tessellation) encodeTessellation(writer, *request.graphics->tessellation);
         writer.Bool(request.graphics->meshBarycentrics.has_value());
         if (request.graphics->meshBarycentrics) encodeMeshBarycentrics(writer, *request.graphics->meshBarycentrics);
+    }
+
+    if ((flags & FlagMeshVerticesPerPrimitive) != 0u) writer.U32(request.graphics->mesh->verticesPerPrimitive);
+    if ((flags & FlagHasLiftedOffsets) != 0u) {
+        writer.U32(static_cast<std::uint32_t>(request.context.liftedOffsets.size()));
+        for (const auto offset : request.context.liftedOffsets) writer.U32(offset);
     }
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
@@ -979,7 +993,7 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
     out.layout.pushConstantSizeBytes = reader.U32();
     const auto flags = reader.U32();
     if (!reader.Ok() || (flags & ~AllRequestFlags) != 0u) return false;
-    if ((flags & FlagEmulateBarycentrics) != 0u && (flags & FlagHasGraphics) == 0u) return false;
+    if ((flags & (FlagEmulateBarycentrics | FlagSpecializedImageSelectors)) != 0u && (flags & FlagHasGraphics) == 0u) return false;
 
     out.convertedSamples = (flags & FlagConvertedSamples) != 0u;
     out.layerRowSamples = (flags & FlagLayerRowSamples) != 0u;
@@ -999,11 +1013,20 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         graphics.drawIndexCount = reader.U32();
         graphics.drawInstanceCount = reader.U32();
         graphics.emulateBarycentrics = (flags & FlagEmulateBarycentrics) != 0u;
+        graphics.specializedImageSelectors = (flags & FlagSpecializedImageSelectors) != 0u;
         if (reader.Bool()) decodeMesh(reader, graphics.mesh.emplace());
         if (reader.Bool()) decodeTessellation(reader, graphics.tessellation.emplace());
         if (reader.Bool()) decodeMeshBarycentrics(reader, graphics.meshBarycentrics.emplace());
     }
 
+    if ((flags & FlagMeshVerticesPerPrimitive) != 0u) {
+        if (!out.graphics || !out.graphics->mesh) return false;
+        out.graphics->mesh->verticesPerPrimitive = reader.U32();
+    }
+    if ((flags & FlagHasLiftedOffsets) != 0u) {
+        reader.U32List(out.liftedOffsets, MaxCodeWords);
+        if (out.liftedOffsets.empty()) return false;
+    }
     return reader.Done();
 }
 

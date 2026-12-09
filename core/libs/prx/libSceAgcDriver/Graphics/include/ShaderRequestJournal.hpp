@@ -23,6 +23,7 @@ struct JournaledGraphicsContext {
     std::uint32_t drawInstanceCount = 0u;
     std::optional<ShaderRecompiler::MeshBarycentricLayout> meshBarycentrics;
     bool emulateBarycentrics = false;
+    bool specializedImageSelectors = false;
 };
 
 struct JournaledShaderRequest {
@@ -42,6 +43,7 @@ struct JournaledShaderRequest {
     std::optional<ShaderRecompiler::ShaderFloatMode> floatMode;
     std::vector<std::uint32_t> linkedCallFallbacks;
     std::vector<std::uint32_t> splitState;
+    std::vector<std::uint32_t> liftedOffsets;
     bool convertedSamples = false;
     bool layerRowSamples = false;
     std::optional<JournaledGraphicsContext> graphics;

@@ -364,9 +364,8 @@ int Run(int argc, TChar** argv) {
                 if (journaledRequests[index].gcnGuestShaders) gcnIndices.push_back(index);
                 else rdnaIndices.push_back(index);
             }
-            const auto runJournalBatch = [&](const std::vector<std::size_t>& indices, bool gcn) {
+            const auto runJournalBatch = [&](const std::vector<std::size_t>& indices) {
                 if (indices.empty() || abortWorkers.load(std::memory_order_acquire)) return;
-                ShaderRecompiler::SetGcnGuestShaders(gcn);
                 std::atomic<std::size_t> nextIndex{0};
                 const auto batchWorkers = std::min<std::size_t>(workerCount, indices.size());
                 WorkerGroup group(abortWorkers, batchWorkers);
@@ -389,9 +388,8 @@ int Run(int argc, TChar** argv) {
                 }
                 group.join();
             };
-            runJournalBatch(rdnaIndices, false);
-            runJournalBatch(gcnIndices, true);
-            ShaderRecompiler::SetGcnGuestShaders(false);
+            runJournalBatch(rdnaIndices);
+            runJournalBatch(gcnIndices);
         }
         if (fatalError) std::rethrow_exception(fatalError);
 

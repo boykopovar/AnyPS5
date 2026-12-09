@@ -187,6 +187,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     const std::vector<std::uint32_t> csUserData(12u, 0x55u);
     const std::vector<std::uint32_t> csFallbacks{12u, 44u, 88u};
     const std::vector<std::uint32_t> csSplitState{1u, 3u, 7u, 15u};
+    const std::vector<std::uint32_t> csLiftedOffsets{0u, 8u};
     RecompileRequest csReq{};
     csReq.shader = {ShaderStage::Compute, 0x10001000ull, csCode, 0u, {}};
     csReq.context.waveSize = 32u;
@@ -197,6 +198,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     csReq.context.floatMode = ShaderFloatMode{0xf0u, true, false, true};
     csReq.context.linkedCallFallbacks = csFallbacks;
     csReq.context.splitState = csSplitState;
+    csReq.context.liftedOffsets = csLiftedOffsets;
     csReq.context.convertedSamples = true;
     csReq.context.layerRowSamples = true;
     csReq.layout = {0u, 0u, 0u, 128u};
@@ -236,7 +238,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     pixel.targetOutputMode = {4u, 9u, 0u, 0u, 0u, 0u, 0u, 0u};
     pixel.targetExportMapping = {0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
     pixel.targetExportPacking[0] = ColorExportPacking::Float11_11_10;
-    pixel.targetExportPacking[1] = ColorExportPacking::UintMask10_10_10_2;
+    pixel.targetExportPacking[1] = ColorExportPacking::UnormTruncated5_5_5_1;
     pixel.dualSourceBlend = true;
     pixel.alphaToCoverage = true;
     pixel.stencilRefExportEnable = true;
@@ -288,6 +290,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     GraphicsCompileContext psGraphics{};
     psGraphics.firstUserSgpr = 0u;
     psGraphics.emulateBarycentrics = true;
+    psGraphics.specializedImageSelectors = true;
     psReq.graphics = psGraphics;
     Require(writer.Record(psReq), "pixel request was not recorded");
 
@@ -341,8 +344,8 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(writer.Record(meshReq), "mesh request was not recorded");
 
     const std::vector<std::uint32_t> tessCode{0xbf810000u, 0xbf800000u, 0xbf800000u, 0xbf810000u};
-    SetGcnGuestShaders(true);
     RecompileRequest tessReq{};
+    tessReq.gcnGuestShaders = true;
     tessReq.shader = {ShaderStage::TessellationControl, 0x50005000ull, tessCode, 0u, {}};
     tessReq.context.waveSize = 64u;
     tessReq.context.userDataBaseRegister = 0u;
@@ -355,7 +358,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     tessGraphics.draw.instanceCount = 4u;
     tessReq.graphics = tessGraphics;
     Require(writer.Record(tessReq), "tessellation request was not recorded");
-    SetGcnGuestShaders(false);
+
+    meshReq.graphics->mesh->verticesPerPrimitive = 2u;
+    Require(writer.Record(meshReq), "mesh vertex count variant was not recorded");
 
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
@@ -363,9 +368,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 5u, "unexpected request record count");
+    Require(stats.requestRecords == 6u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 5u, "unexpected loaded request count");
+    Require(loaded.size() == 6u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -374,16 +379,18 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(cs.floatMode.has_value() && *cs.floatMode == *csReq.context.floatMode, "floatMode mismatch");
     Require(cs.linkedCallFallbacks == csFallbacks && cs.splitState == csSplitState, "fallback/splitState mismatch");
     Require(cs.convertedSamples && cs.layerRowSamples, "sample flags mismatch");
+    Require(cs.liftedOffsets == csLiftedOffsets, "compute lifted offsets mismatch");
 
     const auto& ps = loaded[1];
     Require(ps.stage == ShaderStage::Fragment && ps.pixel.has_value(), "pixel stage missing");
     Require(ps.pixel->interpolatorCount == 4u && ps.pixel->interpolatorSettings[2] == 0x00680004u && ps.pixel->interpolatorSettings[4] == 0u, "pixel interpolators mismatch");
     Require(std::bit_cast<std::uint32_t>(ps.pixel->depthExportMin) == std::bit_cast<std::uint32_t>(0.25f), "pixel depthExportMin mismatch");
     Require(ps.pixel->conservativeZExport == ConservativeZExport::GreaterThanZ && ps.pixel->rasterPrimitive == RasterPrimitive::Rectangle && ps.pixel->singleSampleDither == SingleSampleDither::Rounded18701 && ps.pixel->positionLocation == PixelPositionLocation::Centroid, "pixel enums mismatch");
-    Require(ps.pixel->targetExportPacking[0] == ColorExportPacking::Float11_11_10 && ps.pixel->targetExportPacking[1] == ColorExportPacking::UintMask10_10_10_2, "pixel packing mismatch");
+    Require(ps.pixel->targetExportPacking[0] == ColorExportPacking::Float11_11_10 && ps.pixel->targetExportPacking[1] == ColorExportPacking::UnormTruncated5_5_5_1, "pixel packing mismatch");
     Require(ps.pixel->targetMerges.size() == 1u && ps.pixel->targetMerges[0] == merge, "pixel targetMerges mismatch");
     Require(ps.pixel->sampleOrder == std::array<std::uint32_t, 4>{3u, 2u, 1u, 0u}, "pixel sampleOrder mismatch");
     Require(ps.graphics.has_value() && ps.graphics->emulateBarycentrics, "pixel emulateBarycentrics mismatch");
+    Require(ps.graphics->specializedImageSelectors, "pixel specialized image selectors mismatch");
 
     const auto& vs = loaded[2];
     Require(vs.stage == ShaderStage::Vertex && vs.vertex.has_value(), "vertex stage missing");
@@ -391,11 +398,16 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(vs.vertex->resourcesDst[1].registerStart == 4 && vs.vertex->resourcesDst[1].fetchIndex == 2u, "vertex destination mismatch");
     Require(vs.vertex->paClVsOutCntl == 0x105u && vs.vertex->depthRemapMode == 2u && vs.vertex->pointList && std::bit_cast<std::uint32_t>(vs.vertex->pointSize) == std::bit_cast<std::uint32_t>(3.5f), "vertex scalar fields mismatch");
     Require(vs.graphics.has_value() && vs.graphics->firstUserSgpr == 8u, "vertex graphics firstUserSgpr mismatch");
+    Require(!vs.graphics->specializedImageSelectors && vs.liftedOffsets.empty(), "absent request flags mismatch");
 
     const auto& mesh = loaded[3];
     Require(mesh.stage == ShaderStage::Mesh && *mesh.code == meshCode, "mesh code mismatch");
     Require(mesh.graphics.has_value() && mesh.graphics->mesh.has_value() && mesh.graphics->mesh->esgsItemSize == 16u && mesh.graphics->mesh->outputPrimitiveSize == 3u, "mesh config mismatch");
     Require(mesh.graphics->meshBarycentrics.has_value() && *mesh.graphics->meshBarycentrics == *meshGraphics.meshBarycentrics, "mesh barycentrics mismatch");
+
+    Require(mesh.graphics->mesh->verticesPerPrimitive == 0u, "legacy mesh vertex count mismatch");
+    const auto& variant = loaded[5];
+    Require(variant.graphics && variant.graphics->mesh && variant.graphics->mesh->verticesPerPrimitive == 2u, "mesh vertex count mismatch");
 
     const auto& tess = loaded[4];
     Require(tess.stage == ShaderStage::TessellationControl && tess.gcnGuestShaders, "tessellation GCN flag mismatch");

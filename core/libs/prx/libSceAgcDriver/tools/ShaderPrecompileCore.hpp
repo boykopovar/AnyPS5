@@ -652,9 +652,6 @@ inline PrecompileOutcome PrecompileJournaledRequest(
         }
     }
     try {
-        if (ShaderRecompiler::GcnGuestShaders() != entry.gcnGuestShaders) {
-            ShaderRecompiler::SetGcnGuestShaders(entry.gcnGuestShaders);
-        }
         std::vector<std::uint32_t> userData(entry.userDataCount, 0u);
         std::optional<ShaderRecompiler::GraphicsCompileContext> graphics;
         if (entry.graphics) {
@@ -666,6 +663,7 @@ inline PrecompileOutcome PrecompileJournaledRequest(
             context.draw.instanceCount = entry.graphics->drawInstanceCount;
             context.meshBarycentrics = entry.graphics->meshBarycentrics;
             context.emulateBarycentrics = entry.graphics->emulateBarycentrics;
+            context.specializedImageSelectors = entry.graphics->specializedImageSelectors;
             graphics = std::move(context);
         }
         ShaderRecompiler::RecompileRequest request{};
@@ -681,12 +679,14 @@ inline PrecompileOutcome PrecompileJournaledRequest(
         request.context.floatMode = entry.floatMode;
         request.context.linkedCallFallbacks = entry.linkedCallFallbacks;
         request.context.splitState = entry.splitState;
+        request.context.liftedOffsets = entry.liftedOffsets;
         request.context.convertedSamples = entry.convertedSamples;
         request.context.layerRowSamples = entry.layerRowSamples;
         request.target = entry.stage == Stage::Compute ? device.ComputeTarget(entry.waveSize) : device.Target();
         request.layout = entry.layout;
         request.graphics = std::move(graphics);
         request.useCache = true;
+        request.gcnGuestShaders = entry.gcnGuestShaders;
 
         ShaderRecompiler::ShaderPreparationContext preparation;
         const auto handle = AgcDriver::DriverDetail::PrepareShaderWithDiagnostics(request, &preparation);
