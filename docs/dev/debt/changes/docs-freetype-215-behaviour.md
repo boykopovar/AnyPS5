@@ -18,11 +18,11 @@
 
 ## change [FT_Stroker_GetCounts](../../../core/libs/prx/libSceFreeType/src/Stroker.cpp) (libSceFreeType) - console
 
-- [FT_Stroker_GetCounts](../../../core/libs/prx/libSceFreeType/src/Stroker.cpp) (libSceFreeType) - console signature is unverified; the adapter forwards to bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftstroke.c#L650-L697), which returns `Invalid_Outline` with zero counts while a subpath has been begun and not ended, where 2.13.3 returned 0 with zero counts. Counts are written only to non-null guest pointers
+- [FT_Stroker_GetCounts](../../../core/libs/prx/libSceFreeType/src/Stroker.cpp) (libSceFreeType) - console signature is unverified; the adapter forwards to bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftstroke.c#L650-L697), which returns `Invalid_Outline` with zero counts once a segment has been added to a subpath that is not yet ended, where 2.13.3 returned 0 with zero counts; an empty subpath after `FT_Stroker_BeginSubPath` returns 0 in both. Counts are written only to non-null guest pointers
 
 ## change [FT_Stroker_GetBorderCounts](../../../core/libs/prx/libSceFreeType/src/Stroker.cpp) (libSceFreeType) - console
 
-- [FT_Stroker_GetBorderCounts](../../../core/libs/prx/libSceFreeType/src/Stroker.cpp) (libSceFreeType) - console signature is unverified; the adapter forwards to bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftstroke.c#L650-L697), which returns `Invalid_Outline` with zero counts while a subpath has been begun and not ended, where 2.13.3 returned 0 with zero counts. Counts are written only to non-null guest pointers
+- [FT_Stroker_GetBorderCounts](../../../core/libs/prx/libSceFreeType/src/Stroker.cpp) (libSceFreeType) - console signature is unverified; the adapter forwards to bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftstroke.c#L650-L697), which returns `Invalid_Outline` with zero counts once a segment has been added to a subpath that is not yet ended, where 2.13.3 returned 0 with zero counts; an empty subpath after `FT_Stroker_BeginSubPath` returns 0 in both. Counts are written only to non-null guest pointers
 
 ## change [FT_Stroker_EndSubPath]
 
@@ -34,7 +34,7 @@
 
 ## change [FT_Get_Advance and FT_Get_Advances]
 
-- [FT_Get_Advance and FT_Get_Advances](../../../core/libs/prx/libSceFreeType/src/Advances.cpp) (libSceFreeType) - console signatures and errors are unverified; the LP64 adapter follows bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftadvanc.c): for CFF fonts without `hmtx` or `vmtx` metrics, including bare CFF, [`cff_get_advances`](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/cff/cffdrivr.c#L201-L271) returns `Unimplemented_Feature`. A `FT_ADVANCE_FLAG_FAST_ONLY` query on such a font fails and other queries load the glyphs, where 2.13.3 returned the driver's linear advances. On Windows, fallback queries widen native 26.6 advances before converting them; native fast queries use 32-bit `FT_Fixed`, so advances of 32768 pixels or more can overflow without an error. Each fast query runs twice to find the slots FreeType wrote and throws if the two runs disagree.
+- [FT_Get_Advance and FT_Get_Advances](../../../core/libs/prx/libSceFreeType/src/Advances.cpp) (libSceFreeType) - console signatures and errors are unverified; the LP64 adapter follows bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftadvanc.c): for CFF fonts without `hmtx` or `vmtx` metrics, including bare CFF, [`cff_get_advances`](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/cff/cffdrivr.c#L201-L271) returns `Unimplemented_Feature`. A `FT_ADVANCE_FLAG_FAST_ONLY` query on such a font fails and other queries load the glyphs, where 2.13.3 returned the driver's linear advances. On Windows, fallback queries widen native 26.6 advances before converting them; native fast queries use 32-bit `FT_Fixed`, so advances of 32768 pixels or more can overflow without an error. Each fast query runs twice to find the slots FreeType wrote and throws if the two runs return different errors.
 
 ## change [FT_New_Memory_Face, FT_Done_Face and FT_Done_FreeType]
 
