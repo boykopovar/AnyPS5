@@ -25,6 +25,7 @@ namespace {
 using Windows::LoadRva;
 
 constexpr std::uint64_t PageSize = 0x1000;
+constexpr std::uint64_t LowReserveEnd = 0x100000000;
 constexpr std::uint64_t UserAddressEnd = 0x7fffffe00000;
 
 constexpr std::uint32_t MhMagic64 = 0xfeedfacf;
@@ -117,9 +118,13 @@ MacOsTracePrologue BuildTracePrologue(const std::uint32_t prologueRva, const std
     const auto loop = code.size();
     code.insert(code.end(), {0x4c, 0x39, 0xe3, 0x73, 0x00});
     const auto exit = code.size();
-    code.insert(code.end(), {0x48, 0x8b, 0x03, 0x48, 0x8b, 0x3c, 0x03, 0x48, 0x8b, 0x73, 0x08, 0x48, 0x01, 0xde, 0x48, 0x8b, 0x53, 0x10, 0x48, 0x01, 0xda});
+    code.insert(code.end(), {0x48, 0x8b, 0x03, 0x48, 0x8b, 0x3c, 0x03, 0x48, 0x85, 0xff, 0x74, 0x00});
+    const auto nullSlot = code.size() - 1;
+    code.insert(code.end(), {0x48, 0x8b, 0x73, 0x08, 0x48, 0x01, 0xde, 0x48, 0x8b, 0x53, 0x10, 0x48, 0x01, 0xda});
     rip({0xff, 0x15}, functionSlotRva);
-    code.insert(code.end(), {0x48, 0x8b, 0x0b, 0x48, 0x89, 0x04, 0x0b, 0x48, 0x83, 0xc3, 0x18, 0xeb});
+    code.insert(code.end(), {0x48, 0x8b, 0x0b, 0x48, 0x89, 0x04, 0x0b});
+    code[nullSlot] = static_cast<std::uint8_t>(code.size() - (nullSlot + 1));
+    code.insert(code.end(), {0x48, 0x83, 0xc3, 0x18, 0xeb});
     const auto back = static_cast<std::int64_t>(loop) - static_cast<std::int64_t>(code.size() + 1);
     if (back < -128 || back > 127)
         throw Domain::RelinkerException("Import trace loop exceeds rel8 range");
@@ -916,6 +921,10 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     if (!stubs.empty()) segments.push_back({"__APS5TEXT", codeRva, stubs.size(), VmProtRead | VmProtExecute, std::move(stubs), {}});
 
     std::sort(segments.begin() + static_cast<std::ptrdiff_t>(guestSegments), segments.end(), [](const Segment& left, const Segment& right) { return left.Rva < right.Rva; });
+    if (input.Executable) {
+        const auto end = segments.back().Rva + AlignUp(segments.back().MemorySize, PageSize);
+        if (imageBase + end < LowReserveEnd) segments.push_back({"__APS5LOW", end, LowReserveEnd - imageBase - end, 0, {}, {}});
+    }
     for (std::size_t index = guestSegments; index < segments.size(); ++index) {
         auto& data = segments[index].Data;
         if (segments[index].Sections.empty()) {
@@ -968,7 +977,8 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
         Io::AppendU32(commands, static_cast<std::uint32_t>(72 + 80 * segment.Sections.size()));
         AppendName16(commands, segment.Name);
         for (int field = 0; field < 4; ++field) Io::AppendU64(commands, 0);
-        Io::AppendU32(commands, segment.Protection);
+        const bool guestLoad = segment.Name.starts_with("__ELF") && segment.Protection != 0;
+        Io::AppendU32(commands, guestLoad ? VmProtRead | VmProtWrite | VmProtExecute : segment.Protection);
         Io::AppendU32(commands, segment.Protection);
         Io::AppendU32(commands, static_cast<std::uint32_t>(segment.Sections.size()));
         Io::AppendU32(commands, 0);
@@ -1107,23 +1117,30 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     }
 
     const auto linkeditOffset = file.size();
+    const auto exportOffset = file.size();
+    file.insert(file.end(), exports.begin(), exports.end());
     const auto rebaseOffset = file.size();
     file.insert(file.end(), rebase.begin(), rebase.end());
     const auto bindOffset = file.size();
     file.insert(file.end(), bind.begin(), bind.end());
-    const auto exportOffset = file.size();
-    file.insert(file.end(), exports.begin(), exports.end());
     const auto stringOffset = file.size();
     file.insert(file.end(), 8, 0);
     PadTo(file, 16);
     const auto codeSignatureOffset = file.size();
     const auto codeSignatureSize = CodeSignatureSize(codeSignatureOffset, input.Identifier);
     const auto linkeditSize = codeSignatureOffset + codeSignatureSize - linkeditOffset;
+    if (input.Executable && segments.back().Name == "__APS5LOW") {
+        auto& low = segments.back();
+        const auto linkeditPages = AlignUp(linkeditSize, PageSize);
+        if (LowReserveEnd - imageBase > low.Rva + linkeditPages) low.MemorySize = LowReserveEnd - imageBase - linkeditPages - low.Rva;
+    }
     const auto imageEnd = segments.back().Rva + AlignUp(segments.back().MemorySize, PageSize);
     if (codeSignatureOffset + codeSignatureSize > std::numeric_limits<std::uint32_t>::max())
         throw Domain::RelinkerException("Mach-O output exceeds 4 GiB");
     if (imageBase + imageEnd + AlignUp(linkeditSize, PageSize) > UserAddressEnd)
         throw Domain::RelinkerException("Mach-O image ends outside the macOS user address space");
+    if (imageEnd + (exportOffset - linkeditOffset) + exports.size() > std::numeric_limits<std::uint32_t>::max())
+        throw Domain::RelinkerException("Mach-O export trie ends more than 4 GiB past __TEXT, beyond dyld's 32-bit runtime offset");
 
     const auto writeSegment = [&](const std::size_t at, const std::uint64_t vmaddr, const std::uint64_t vmsize, const std::uint64_t fileoff, const std::uint64_t filesize) {
         Io::WriteU64(commands, at + 24, vmaddr);

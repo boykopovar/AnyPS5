@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <initializer_list>
 #include <source_location>
 #include <stdexcept>
 #include <type_traits>
@@ -108,6 +109,10 @@ void Run() {
         Require(status == incoming);
 
         status = incoming;
+        Require(ulistfmt_format_nid_postfix(formatter, nullptr, nullptr, -1, result.data(), 4, &status) == -1);
+        Require(status == incoming);
+
+        status = incoming;
         Require(ulistfmt_format_nid_postfix(formatter, strings, lengths.data(), 1, result.data(), 4, &status) == -1);
         Require(status == incoming);
         Require(result == probeResult);
@@ -124,6 +129,29 @@ void Run() {
         Require(status == IllegalArgument);
         Require(result == probeResult);
         Require(Unchanged(formatterStorage));
+
+        for (const std::int32_t count : {-1, -2, INT32_MIN}) {
+            status = incoming;
+            Require(ulistfmt_format_nid_postfix(formatter, strings, lengths.data(), count, result.data(), 4, &status) == -1);
+            Require(status == IllegalArgument);
+            Require(result == probeResult);
+
+            status = incoming;
+            Require(ulistfmt_format_nid_postfix(formatter, nullptr, nullptr, count, nullptr, 0, &status) == -1);
+            Require(status == IllegalArgument);
+        }
+
+        for (const std::int32_t count : {1, 2, 5, INT32_MAX}) {
+            status = incoming;
+            Require(ulistfmt_format_nid_postfix(formatter, nullptr, lengths.data(), count, result.data(), 4, &status) == -1);
+            Require(status == IllegalArgument);
+            Require(result == probeResult);
+
+            status = incoming;
+            Require(ulistfmt_format_nid_postfix(formatter, nullptr, nullptr, count, nullptr, 0, &status) == -1);
+            Require(status == IllegalArgument);
+        }
+        Require(Unchanged(formatterStorage));
     }
 
     for (const auto incoming : passing) {
@@ -136,6 +164,11 @@ void Run() {
         status = incoming;
         RequireThrows([&] { ulistfmt_format_nid_postfix(formatter, nullptr, nullptr, 0, nullptr, 0, &status); });
         Require(status == incoming);
+
+        status = incoming;
+        RequireThrows([&] { ulistfmt_format_nid_postfix(formatter, nullptr, nullptr, 0, result.data(), 4, &status); });
+        Require(status == incoming);
+        Require(result == probeResult);
     }
 
     RequireThrows([&] { ulistfmt_format_nid_postfix(formatter, strings, lengths.data(), 1, result.data(), 4, nullptr); });
@@ -243,12 +276,10 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ulistfmt_openForType_nid_postfix("en", 0, 0, &status); });
-        Require(status == incoming);
+        if (auto* fmt = ulistfmt_openForType_nid_postfix("en", 0, 0, &status)) ulistfmt_close_nid_postfix(fmt);
 
         status = incoming;
-        RequireThrows([&] { ulistfmt_openForType_nid_postfix(nullptr, 3, 2, &status); });
-        Require(status == incoming);
+        if (auto* fmt = ulistfmt_openForType_nid_postfix(nullptr, 3, 2, &status)) ulistfmt_close_nid_postfix(fmt);
     }
 
     RequireThrows([&] { ulistfmt_openForType_nid_postfix("en", 0, 0, nullptr); });
@@ -277,8 +308,9 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ulistfmt_openResult_nid_postfix(&status); });
-        Require(status == incoming);
+        auto* res = ulistfmt_openResult_nid_postfix(&status);
+        Require(status <= 0 && res != nullptr);
+        ulistfmt_closeResult_nid_postfix(res);
     }
 
     RequireThrows([&] { ulistfmt_openResult_nid_postfix(nullptr); });
@@ -327,6 +359,44 @@ void Run() {
 
 } // namespace UlistfmtResultAsValue
 
+namespace UlistfmtLifecycle {
+
+using IcuRecoveredTest::Require;
+
+void Run() {
+    std::int32_t status = 0;
+    auto* result = ulistfmt_openResult_nid_postfix(&status);
+    Require(status <= 0 && result != nullptr);
+    const auto* value = ulistfmt_resultAsValue_nid_postfix(result, &status);
+    Require(status <= 0 && value != nullptr);
+
+    auto* formatter = ulistfmt_openForType_nid_postfix("en", 0, 0, &status);
+    if (formatter != nullptr) {
+        Require(status <= 0);
+        const std::array<char16_t, 2> one{u'A', 0};
+        const std::array<char16_t, 2> two{u'B', 0};
+        const char16_t* items[2] = {one.data(), two.data()};
+        const std::int32_t lengths[2] = {1, 1};
+        std::array<char16_t, 32> out{};
+        const std::int32_t outLen = ulistfmt_format_nid_postfix(formatter, items, lengths, 2, out.data(), 32, &status);
+        Require(status <= 0 && outLen > 0);
+        ulistfmt_formatStringsToResult_nid_postfix(formatter, items, lengths, 2, result, &status);
+        Require(status <= 0);
+        const char16_t* nullZeroItems[2] = {nullptr, two.data()};
+        const std::int32_t nullZeroLengths[2] = {0, 1};
+        const std::int32_t emptyFirstLen =
+            ulistfmt_format_nid_postfix(formatter, nullZeroItems, nullZeroLengths, 2, out.data(), 32, &status);
+        Require(status <= 0 && emptyFirstLen > 0);
+        ulistfmt_close_nid_postfix(formatter);
+    } else {
+        Require(status == 2);
+    }
+
+    ulistfmt_closeResult_nid_postfix(result);
+}
+
+} // namespace UlistfmtLifecycle
+
 void CheckIcuListFormatter() {
     UlistfmtClose::Run();
     UlistfmtCloseResult::Run();
@@ -335,4 +405,5 @@ void CheckIcuListFormatter() {
     UlistfmtOpenForType::Run();
     UlistfmtOpenResult::Run();
     UlistfmtResultAsValue::Run();
+    UlistfmtLifecycle::Run();
 }

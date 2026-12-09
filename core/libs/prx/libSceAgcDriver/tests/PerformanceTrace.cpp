@@ -327,6 +327,28 @@ void FullBufferEvents() {
     Check(TraceFormat::Events(7, origin, std::vector<TraceThread::Snapshot>{snapshot}, 0, presents, 5).find("trace buffer full") == std::string::npos, "a thread that lost nothing got a cut-off event");
 }
 
+void SummaryAllPhaseTotals() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32)};
+    std::vector<TraceThread::Total> totals;
+    for (const auto* scope : {"A", "B", "C", "D", "E", "F", "G", "H", "I"}) totals.push_back({scope, nullptr, milliseconds(1), 1});
+    totals.push_back({"Small", nullptr, microseconds(5), 2});
+    totals.push_back({"Driver.WorkerWait", nullptr, milliseconds(3), 4});
+    const std::vector<TraceThread::Snapshot> threads{{"a", {}, totals, false}, {"b", {}, {{"Small", nullptr, microseconds(7), 3}, {"Driver.WorkerWait", nullptr, milliseconds(2), 1}}, false}};
+    const auto compact = TraceFormat::Summary(summary, threads, presents);
+    Check(compact.find("\"phase_totals\":{") == std::string::npos, "compact summary exported the gated phase totals");
+    Check(compact.find("\"Small\":{") == std::string::npos, "compact summary carried per-phase count objects");
+    summary.environment = {{"APS5_TRACE_ALL_PHASES", "1"}};
+    const auto full = TraceFormat::Summary(summary, threads, presents);
+    Check(full.find("\"phase_totals\":{") != std::string::npos, "full phase totals were not exported");
+    Check(full.find("\"Small\":{\"count\":5,\"sum_ms\":0.012,\"ms_per_present\":0.006}") != std::string::npos, "short phase totals or counts did not merge across threads");
+    Check(full.find("\"Driver.WorkerWait\":{\"count\":5,\"sum_ms\":5.000,\"ms_per_present\":2.500}") != std::string::npos, "the wait scope is missing from the phase totals");
+    const auto topBegin = full.find("\"top_phases_ms_per_frame\":{");
+    Check(topBegin != std::string::npos, "the top phases section is missing");
+    Check(full.substr(topBegin, full.find('}', topBegin) - topBegin).find("Driver.WorkerWait") == std::string::npos, "the wait scope leaked into the top phases");
+}
+
 void SummaryFields() {
     const auto origin = Clock::now();
     AgcDriver::TraceSummary summary;
@@ -361,6 +383,9 @@ void SummaryFields() {
     unboundSummary.ownedDrawUnbound = 3;
     const auto unboundLine = TraceFormat::Summary(unboundSummary, threads, presents);
     Check(unboundLine.find("\"owned_draw_counts\":{\"OwnedDraw.unbound\":3},\"graphics_track\":{},\"trace_dropped\":true") != std::string::npos, "unbound draw counts were not marked as incomplete");
+    auto drained = threads;
+    drained[0].totals.push_back({"Driver.FinisherDrain", nullptr, milliseconds(4), 2});
+    Check(TraceFormat::Summary(summary, drained, presents).find("\"worker_busy_pct\":{\"queue worker 0x0\":45.000}") != std::string::npos, "the queue worker's waits for the draw finisher were not counted as busy");
     auto counted = threads;
     counted[0].totals.push_back({"OwnedDraw.arm_attempt", nullptr, {}, 5});
     counted[1].totals.push_back({"OwnedDraw.arm_attempt", nullptr, {}, 3});
@@ -401,6 +426,78 @@ void SummaryFields() {
     const auto merged = TraceFormat::Summary(summary, shared, presents);
     Check(merged.find("\"trace_dropped_threads\":{\"shader prepare\":{\"events_full_after_s\":0.010,\"events_lost\":12,\"totals_full\":true}},\"trace\":") != std::string::npos, "threads with one name were not merged into one entry");
     Check(merged.find("shader prepare") == merged.rfind("shader prepare"), "threads with one name were listed twice");
+}
+
+void SummarySubmitWaits() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    summary.commit = "abc";
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32), origin + milliseconds(48), origin + milliseconds(64)};
+    Check(TraceFormat::Summary(summary, {}, presents).find("submits") == std::string::npos, "a summary without submit counts wrote submits");
+    Check(TraceFormat::Summary(summary, {}, presents).find("gpu_write_waits") == std::string::npos, "a summary without wait counts wrote gpu_write_waits");
+    AgcDriver::SubmitWaitCounts counts;
+    counts.submits = {8, 4, 2, 1, 3, 6};
+    counts.gpuWriteWaits = 2;
+    counts.gpuWriteWaitNs = 3'000'000;
+    summary.submitWaits = counts;
+    const auto line = TraceFormat::Summary(summary, {}, presents);
+    Check(line.find("\"submits\":{\"label_deadline\":8,\"batch_cap\":4,\"guest_wait\":2,\"end_of_submission\":1,\"open_work\":3,\"other\":6,\"total\":24}") != std::string::npos, "the summary line's submits by cause or their total changed");
+    Check(line.find("\"submits_per_present\":{\"label_deadline\":2.000,\"batch_cap\":1.000,\"guest_wait\":0.500,\"end_of_submission\":0.250,\"open_work\":0.750,\"other\":1.500,\"total\":6.000}") != std::string::npos, "the summary line's submits were not divided by the four presents");
+    Check(line.find("\"gpu_write_waits\":{\"count\":2,\"ms\":3.000}") != std::string::npos, "the summary line's waits for GPU writes changed");
+    Check(line.find("\"gpu_write_waits_per_present\":{\"count\":0.500,\"ms\":0.750}") != std::string::npos, "the summary line's waits for GPU writes were not divided by the four presents");
+    const auto none = TraceFormat::Summary(summary, {}, {});
+    Check(none.find("\"submits\":{\"label_deadline\":8,") != std::string::npos && none.find("\"submits_per_present\":{\"label_deadline\":0.000,\"batch_cap\":0.000,\"guest_wait\":0.000,\"end_of_submission\":0.000,\"open_work\":0.000,\"other\":0.000,\"total\":0.000}") != std::string::npos, "a summary without presents did not write zero submits per present");
+    Check(none.find("\"gpu_write_waits_per_present\":{\"count\":0.000,\"ms\":0.000}") != std::string::npos, "a summary without presents did not write zero waits per present");
+    AgcDriver::SubmitWaitCounts later = counts;
+    later.submits[0] += 5;
+    later.submits[5] += 1;
+    later.gpuWriteWaits += 1;
+    later.gpuWriteWaitNs += 250;
+    const auto since = AgcDriver::SubmitWaitCountsSince(later, counts);
+    Check(since.submits == std::array<std::uint64_t, 6>{5, 0, 0, 0, 0, 1} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
+}
+
+void SummaryCpuTime() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    summary.commit = "abc";
+    summary.window = "frames 0:4";
+    summary.gpuBusyMs = 8;
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32), origin + milliseconds(48), origin + milliseconds(64)};
+    std::vector<TraceThread::Snapshot> threads{
+        {"queue worker 0x0", {}, {{"Driver.Packet", nullptr, milliseconds(32), 4}}, false},
+        {"shader prepare", {}, {}, false},
+        {"shader prepare", {}, {}, false},
+        {"presenter", {}, {}, false},
+        {"title", {}, {}, false},
+    };
+    const auto without = TraceFormat::Summary(summary, threads, presents);
+    Check(without.find("process_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote process_cpu_ms_per_present");
+    Check(without.find("thread_cpu_ms_per_present") == std::string::npos, "a summary without process or thread CPU time wrote thread_cpu_ms_per_present");
+    threads[0].cpu = microseconds(1000);
+    threads[1].cpu = milliseconds(3);
+    threads[2].cpu = milliseconds(5);
+    threads[3].cpu = microseconds(0);
+    summary.processCpu = milliseconds(50);
+    const auto line = TraceFormat::Summary(summary, threads, presents);
+    Check(line.find("\"gpu_busy_ms_per_present\":2.000,\"process_cpu_ms_per_present\":12.500,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.250,\"shader prepare\":2.000},\"worker_busy_pct\":{\"queue worker 0x0\":50.000}") != std::string::npos,
+          "the CPU times per present were not written after gpu_busy_ms_per_present, per thread name, with shared names summed and threads without a time left out");
+    Check(line.find("\"title\"") == std::string::npos, "a thread without a CPU time was listed");
+    auto processFailed = summary;
+    processFailed.processCpu.reset();
+    const auto threadsOnly = TraceFormat::Summary(processFailed, threads, presents);
+    Check(threadsOnly.find("\"gpu_busy_ms_per_present\":2.000,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.250,\"shader prepare\":2.000},\"worker_busy_pct\":") != std::string::npos,
+          "a summary without process CPU time dropped the thread CPU times it had");
+    Check(threadsOnly.find("process_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote process_cpu_ms_per_present");
+    auto empty = summary;
+    empty.processCpu = Clock::duration{};
+    std::vector<TraceThread::Snapshot> none{{"presenter", {}, {}, false}};
+    Check(TraceFormat::Summary(empty, none, presents).find("\"process_cpu_ms_per_present\":0.000,\"thread_cpu_ms_per_present\":{},") != std::string::npos, "a process CPU time of zero with no thread times was not written as zero and an empty object");
+    const std::vector<Clock::time_point> single{origin};
+    const auto unpresented = TraceFormat::Summary(summary, threads, single);
+    Check(unpresented.find("\"presents\":0,") != std::string::npos && unpresented.find("\"process_cpu_ms_per_present\":0.000,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.000,\"shader prepare\":0.000}") != std::string::npos,
+          "a summary with no presents did not write zero CPU time per present");
+    Check(TraceFormat::Summary(summary, threads, {}).find("\"process_cpu_ms_per_present\":0.000") != std::string::npos, "a summary with no present timestamps did not write zero CPU time per present");
 }
 
 void SummaryRetainsAllPhases() {
@@ -858,7 +955,10 @@ int main() {
         EventsShape();
         BatchIds();
         SummaryFields();
+        SummarySubmitWaits();
+        SummaryCpuTime();
         SummaryRetainsAllPhases();
+        SummaryAllPhaseTotals();
         GpuClock();
         IntervalDue();
         SummaryOnlyThread();

@@ -58,6 +58,7 @@ inline constexpr std::uint64_t kPhdrHeaderAlignment = 8;
 inline constexpr std::uint64_t kDynamicHeaderAlignment = 8;
 inline constexpr std::uint64_t kInterpHeaderAlignment = 1;
 inline constexpr std::uint16_t kSyntheticProgramHeaderCount = 5;
+inline constexpr std::uint16_t PN_XNUM = 0xffff;
 
 inline constexpr std::uint32_t PT_NULL = 0;
 inline constexpr std::uint32_t PT_LOAD = 1;
@@ -148,18 +149,24 @@ inline constexpr std::uint32_t R_X86_64_32 = 10;
 inline constexpr std::uint32_t R_X86_64_DTPMOD64 = 16;
 inline constexpr std::uint32_t R_X86_64_DTPOFF64 = 17;
 inline constexpr std::uint32_t R_X86_64_TPOFF64 = 18;
+inline constexpr std::uint32_t R_X86_64_TLSDESC = 36;
 inline constexpr std::uint32_t R_X86_64_IRELATIVE = 37;
 
+inline constexpr std::uint8_t STB_LOCAL = 0;
 inline constexpr std::uint8_t STB_GLOBAL = 1;
 inline constexpr std::uint8_t STB_WEAK = 2;
 inline constexpr std::uint8_t STT_NOTYPE = 0;
 inline constexpr std::uint8_t STT_OBJECT = 1;
 inline constexpr std::uint8_t STT_FUNC = 2;
+inline constexpr std::uint8_t STT_SECTION = 3;
 inline constexpr std::uint8_t STT_TLS = 6;
 inline constexpr std::uint8_t STV_DEFAULT = 0;
+inline constexpr std::uint8_t STV_INTERNAL = 1;
+inline constexpr std::uint8_t STV_HIDDEN = 2;
 inline constexpr std::uint16_t SHN_UNDEF = 0;
 inline constexpr std::uint16_t SHN_LORESERVE = 0xff00;
 inline constexpr std::uint16_t SHN_ABS = 0xfff1;
+inline constexpr std::uint16_t SHN_XINDEX = 0xffff;
 
 inline constexpr std::uint32_t SHT_NULL = 0;
 inline constexpr std::uint32_t SHT_PROGBITS = 1;

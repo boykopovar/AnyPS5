@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -27,6 +28,7 @@ std::array<Stripe, StripeCount>& StripeLocks() {
 alignas(64) std::atomic<std::uint32_t> fastPublishers{0};
 alignas(64) std::atomic<std::uint32_t> activeImports{0};
 alignas(64) std::atomic<std::uint32_t> waitingPublishers{0};
+alignas(64) std::atomic<std::uint32_t> waitingImports{0};
 std::atomic<std::uint32_t> drainingImports{0};
 std::atomic<std::uint64_t> fastPublications{0};
 std::atomic<std::uint64_t> stripedPublications{0};
@@ -84,7 +86,11 @@ void Backoff(std::uint32_t round) {
         return;
     }
     const auto shift = std::min<std::uint32_t>(round - 16, 6);
+#ifdef _WIN32
+    PreciseSleepUs(16u << shift);
+#else
     std::this_thread::sleep_for(std::chrono::microseconds(16u << shift));
+#endif
 }
 
 }
@@ -101,7 +107,7 @@ Stripes StripesOf(std::uint64_t begin, std::uint64_t end) {
 
 bool LockOrderChecked() {
 #ifdef NDEBUG
-    static const bool checked = std::getenv("APS5_ASSERT_GPU_LOCK") != nullptr;
+    static const bool checked = std::getenv("APS5_ASSERT_GPU_LOCK") != nullptr || std::getenv("APS5_ASSERT_LOCK_ORDER") != nullptr;
     return checked;
 #else
     return true;
@@ -114,6 +120,10 @@ void NoteLeafLock() noexcept {
 
 void NoteLeafUnlock() noexcept {
     if (LockOrderChecked()) --leafLocksHeld;
+}
+
+bool LeafLockHeld() noexcept {
+    return leafLocksHeld != 0;
 }
 
 void RequireNoLeafLockHeld(const char* where) {
@@ -190,12 +200,22 @@ ImportHold::ImportHold(const Stripes& stripes) : held(stripes) {
     if (fastPublishers.load(std::memory_order_seq_cst) != 0) {
         drainWaits.fetch_add(1, std::memory_order_relaxed);
         drainingImports.fetch_add(1, std::memory_order_acq_rel);
-        for (std::uint32_t round = 0; fastPublishers.load(std::memory_order_seq_cst) != 0; ++round) Backoff(round);
+        try {
+            for (std::uint32_t round = 0; fastPublishers.load(std::memory_order_seq_cst) != 0; ++round) Backoff(round);
+        } catch (...) {
+            drainingImports.fetch_sub(1, std::memory_order_acq_rel);
+            activeImports.fetch_sub(1, std::memory_order_release);
+            throw;
+        }
         drainingImports.fetch_sub(1, std::memory_order_acq_rel);
     }
     auto& locks = StripeLocks();
     for (std::uint32_t index = 0; index < StripeCount; ++index) {
-        if (held[index]) locks[index].mutex.lock();
+        if (!held[index]) continue;
+        if (locks[index].mutex.try_lock()) continue;
+        waitingImports.fetch_add(1, std::memory_order_acq_rel);
+        locks[index].mutex.lock();
+        waitingImports.fetch_sub(1, std::memory_order_acq_rel);
     }
     importHolds.fetch_add(1, std::memory_order_relaxed);
 }
@@ -226,6 +246,10 @@ Counters CountersForTest() {
 
 std::uint32_t WaitingPublishersForTest() {
     return waitingPublishers.load(std::memory_order_acquire);
+}
+
+std::uint32_t WaitingImportsForTest() {
+    return waitingImports.load(std::memory_order_acquire);
 }
 
 std::uint32_t DrainingImportsForTest() {

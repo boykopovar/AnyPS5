@@ -40,6 +40,61 @@ namespace AgcDriver {
 
 class VulkanDevice;
 
+enum class AllocationPool : std::size_t {
+    BufferPool,
+    ReferenceStorage,
+    StagingShadow,
+    HostImport,
+};
+
+inline constexpr std::array<std::string_view, 4> AllocationPoolNames{"buffer_pool", "reference_storage", "staging_shadow", "host_import"};
+
+static_assert(AllocationPoolNames.size() == static_cast<std::size_t>(AllocationPool::HostImport) + 1);
+
+struct AllocationCounts {
+    std::uint64_t allocations = 0;
+    std::uint64_t allocatedBytes = 0;
+    std::uint64_t frees = 0;
+    std::uint64_t freedBytes = 0;
+};
+
+using Allocations = std::array<AllocationCounts, AllocationPoolNames.size()>;
+
+inline Allocations AllocationsSince(const Allocations& now, const Allocations& before) {
+    Allocations result{};
+    for (std::size_t index = 0; index < result.size(); ++index) {
+        result[index] = {now[index].allocations - before[index].allocations, now[index].allocatedBytes - before[index].allocatedBytes, now[index].frees - before[index].frees, now[index].freedBytes - before[index].freedBytes};
+    }
+    return result;
+}
+
+enum class SubmitCause : std::size_t {
+    LabelDeadline,
+    BatchCap,
+    GuestWait,
+    EndOfSubmission,
+    OpenWork,
+    Other,
+};
+
+inline constexpr std::array<std::string_view, 6> SubmitCauseNames{"label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other"};
+
+static_assert(SubmitCauseNames.size() == static_cast<std::size_t>(SubmitCause::Other) + 1);
+
+struct SubmitWaitCounts {
+    std::array<std::uint64_t, SubmitCauseNames.size()> submits{};
+    std::uint64_t gpuWriteWaits = 0;
+    std::uint64_t gpuWriteWaitNs = 0;
+};
+
+inline SubmitWaitCounts SubmitWaitCountsSince(const SubmitWaitCounts& now, const SubmitWaitCounts& before) {
+    SubmitWaitCounts result;
+    for (std::size_t index = 0; index < result.submits.size(); ++index) result.submits[index] = now.submits[index] - before.submits[index];
+    result.gpuWriteWaits = now.gpuWriteWaits - before.gpuWriteWaits;
+    result.gpuWriteWaitNs = now.gpuWriteWaitNs - before.gpuWriteWaitNs;
+    return result;
+}
+
 class TraceWindow {
 public:
     using Clock = std::chrono::steady_clock;
@@ -220,6 +275,7 @@ public:
         std::uint64_t eventsLost = 0;
         std::optional<Clock::time_point> eventsFullAt;
         bool totalsFull = false;
+        std::optional<Clock::duration> cpu;
     };
 
     inline static const std::atomic<bool> AlwaysBuffering{true};
@@ -344,10 +400,13 @@ struct TraceSummary {
     std::uint64_t firstPresent = 0;
     double gpuBusyMs = 0;
     std::uint64_t ownedDrawUnbound = 0;
+    std::optional<Allocations> allocations;
+    std::optional<SubmitWaitCounts> submitWaits;
     std::string trace;
     std::optional<std::pair<double, double>> interval;
     std::optional<TraceHost> host;
     std::optional<TraceTitle> title;
+    std::optional<std::chrono::steady_clock::duration> processCpu;
 };
 
 struct TraceBenchInterval {
@@ -527,7 +586,7 @@ private:
 class TraceFormat {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr std::array<std::string_view, 5> WorkerBusyScopes{"Driver.Packet", "Driver.Suspend", "Driver.EndSubmission", "Driver.Rewind", "Driver.Completion"};
+    static constexpr std::array<std::string_view, 6> WorkerBusyScopes{"Driver.Packet", "Driver.Suspend", "Driver.EndSubmission", "Driver.Rewind", "Driver.Completion", "Driver.FinisherDrain"};
     static constexpr std::string_view WorkerWaitScope = "Driver.WorkerWait";
     static constexpr std::string_view WorkerPrefix = "queue worker ";
     static constexpr std::size_t TopPhases = 8;
@@ -687,10 +746,28 @@ public:
         output += ",\"presents\":" + std::to_string(count);
         output += ",\"frame_ms\":{\"p50\":" + number(percentile(0.5)) + ",\"p90\":" + number(percentile(0.9)) + ",\"p99\":" + number(percentile(0.99)) + ",\"max\":" + number(frames.empty() ? 0.0 : frames.back()) + "}";
         output += ",\"gpu_busy_ms_per_present\":" + number(summary.gpuBusyMs * perPresent);
+        if (summary.processCpu) output += ",\"process_cpu_ms_per_present\":" + number(milliseconds(*summary.processCpu) * perPresent);
+        std::map<std::string, Clock::duration> threadCpu;
+        for (const auto& thread : threads)
+            if (thread.cpu) threadCpu[thread.name] += *thread.cpu;
+        if (summary.processCpu || !threadCpu.empty()) {
+            output += ",\"thread_cpu_ms_per_present\":{";
+            bool firstCpu = true;
+            for (const auto& [name, length] : threadCpu) {
+                if (!firstCpu) output += ',';
+                firstCpu = false;
+                AppendString(output, name);
+                output += ':' + number(milliseconds(length) * perPresent);
+            }
+            output += '}';
+        }
 
         output += ",\"worker_busy_pct\":{";
         bool firstWorker = true;
         std::map<std::string, Clock::duration> phases;
+        const bool allPhases = std::any_of(summary.environment.begin(), summary.environment.end(), [](const auto& entry) { return entry.first == "APS5_TRACE_ALL_PHASES" && entry.second == "1"; });
+        std::map<std::string, std::uint64_t> phaseCounts;
+        std::map<std::string, Clock::duration> waitedPhases;
         std::map<std::string, std::uint64_t> ownedCounts;
         std::map<std::string, std::uint64_t> graphicsCounts;
         bool dropped = summary.ownedDrawUnbound != 0;
@@ -717,7 +794,15 @@ public:
                 if (total.stage == nullptr && std::find(WorkerBusyScopes.begin(), WorkerBusyScopes.end(), scope) != WorkerBusyScopes.end()) busy += total.length;
                 if (total.stage == nullptr && GraphicsTrackScope(scope)) graphicsCounts[std::string(scope)] += total.count;
                 else if (scope.starts_with("OwnedDraw.") && total.stage == nullptr) ownedCounts[std::string(scope)] += total.count;
-                else if (scope != WorkerWaitScope) phases[Name(total.scope, total.stage)] += total.length;
+                else if (scope != WorkerWaitScope) {
+                    const auto name = Name(total.scope, total.stage);
+                    phases[name] += total.length;
+                    if (allPhases) phaseCounts[name] += total.count;
+                } else if (allPhases) {
+                    const auto name = Name(total.scope, total.stage);
+                    waitedPhases[name] += total.length;
+                    phaseCounts[name] += total.count;
+                }
             }
             if (!thread.name.starts_with(WorkerPrefix)) continue;
             if (!firstWorker) output += ',';
@@ -742,6 +827,21 @@ public:
             output += ':' + number(milliseconds(top[index].second) * perPresent);
         }
         output += "}";
+        if (allPhases) {
+            output += ",\"phase_totals\":{";
+            bool first = true;
+            const auto emitPhases = [&](const std::map<std::string, Clock::duration>& sums) {
+                for (const auto& [name, length] : sums) {
+                    if (!first) output += ',';
+                    first = false;
+                    AppendString(output, name);
+                    output += ":{\"count\":" + std::to_string(phaseCounts.at(name)) + ",\"sum_ms\":" + number(milliseconds(length)) + ",\"ms_per_present\":" + number(milliseconds(length) * perPresent) + "}";
+                }
+            };
+            emitPhases(phases);
+            emitPhases(waitedPhases);
+            output += "}";
+        }
         output += ",\"owned_draw_counts\":{";
         bool firstCount = true;
         for (const auto& [name, value] : ownedCounts) {
@@ -760,6 +860,42 @@ public:
             output += ':' + std::to_string(value);
         }
         output += '}';
+        if (summary.allocations) {
+            const auto emitAllocations = [&](const char* field, const auto& format) {
+                output += ",\"";
+                output += field;
+                output += "\":{";
+                for (std::size_t index = 0; index < summary.allocations->size(); ++index) {
+                    const auto& counts = (*summary.allocations)[index];
+                    if (index != 0) output += ',';
+                    AppendString(output, AllocationPoolNames[index]);
+                    output += ":{\"allocations\":" + format(counts.allocations) + ",\"allocated_bytes\":" + format(counts.allocatedBytes) + ",\"frees\":" + format(counts.frees) + ",\"freed_bytes\":" + format(counts.freedBytes) + '}';
+                }
+                output += '}';
+            };
+            emitAllocations("device_allocations", [](std::uint64_t value) { return std::to_string(value); });
+            emitAllocations("device_allocations_per_present", [&](std::uint64_t value) { return number(static_cast<double>(value) * perPresent); });
+        }
+        if (summary.submitWaits) {
+            const auto& counts = *summary.submitWaits;
+            std::uint64_t total = 0;
+            for (const auto value : counts.submits) total += value;
+            const auto emitSubmits = [&](const char* field, const auto& format) {
+                output += ",\"";
+                output += field;
+                output += "\":{";
+                for (std::size_t index = 0; index < counts.submits.size(); ++index) {
+                    AppendString(output, SubmitCauseNames[index]);
+                    output += ':' + format(counts.submits[index]) + ',';
+                }
+                output += "\"total\":" + format(total) + '}';
+            };
+            emitSubmits("submits", [](std::uint64_t value) { return std::to_string(value); });
+            emitSubmits("submits_per_present", [&](std::uint64_t value) { return number(static_cast<double>(value) * perPresent); });
+            const double waitMs = static_cast<double>(counts.gpuWriteWaitNs) / 1e6;
+            output += ",\"gpu_write_waits\":{\"count\":" + std::to_string(counts.gpuWriteWaits) + ",\"ms\":" + number(waitMs) + '}';
+            output += ",\"gpu_write_waits_per_present\":{\"count\":" + number(static_cast<double>(counts.gpuWriteWaits) * perPresent) + ",\"ms\":" + number(waitMs * perPresent) + '}';
+        }
         output += ",\"trace_dropped\":";
         output += dropped ? "true" : "false";
         if (!droppedList.empty()) {
@@ -907,15 +1043,7 @@ public:
     static void BindThread(const char* name, std::size_t capacity = TraceThread::DefaultCapacity);
     static void Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
-    static void GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch = 0) {
-        if (!buffering.load(std::memory_order_relaxed)) return;
-        std::lock_guard lock(gpuMutex);
-        if (gpuRanges.size() == gpuRanges.capacity()) {
-            ++gpuLost;
-            return;
-        }
-        gpuRanges.push_back({name, beginNs, endNs, batch});
-    }
+    static void GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch = 0);
 
     static bool Recording() {
         return AgcDriverTraceRecording_nid_postfix();
@@ -937,31 +1065,91 @@ public:
     static void CountOwnedDraw(const char* scope, std::uint64_t amount = 1);
     static std::uint64_t OwnedDrawUnbound();
 
+    static void Allocated(AllocationPool pool, std::uint64_t bytes) noexcept {
+#ifdef _WIN32
+        if (bytes != 0 && Recording()) AddAllocation(pool, bytes, false);
+#else
+        static_cast<void>(pool);
+        static_cast<void>(bytes);
+#endif
+    }
+
+    static void Freed(AllocationPool pool, std::uint64_t bytes) noexcept {
+#ifdef _WIN32
+        if (bytes != 0 && Recording()) AddAllocation(pool, bytes, true);
+#else
+        static_cast<void>(pool);
+        static_cast<void>(bytes);
+#endif
+    }
+
+    static Allocations AllocationTotals();
+
+    class SubmitCauseScope {
+    public:
+        explicit SubmitCauseScope(SubmitCause cause) : previous(ExchangeSubmitCause(cause)) {}
+        ~SubmitCauseScope() { ExchangeSubmitCause(previous); }
+        SubmitCauseScope(const SubmitCauseScope&) = delete;
+        SubmitCauseScope& operator=(const SubmitCauseScope&) = delete;
+
+    private:
+        SubmitCause previous;
+    };
+
+    static void Submitted() {
+        if (CountsSubmitWaits()) AddSubmitted();
+    }
+
+    static void WaitedForGpuWrite(std::chrono::steady_clock::duration waited) {
+        if (CountsSubmitWaits()) AddGpuWriteWait(waited);
+    }
+
+    static bool CountsSubmitWaits() {
+#ifdef _WIN32
+        return Recording();
+#else
+        return false;
+#endif
+    }
+
+    static SubmitWaitCounts SubmitWaits();
+
     static void SetOverlayTotals(bool on);
     static bool OverlayTotals();
     static std::optional<std::vector<TraceThreadTotals>> ThreadTotals();
     static void StopOutput();
 
 private:
+    friend struct PerformanceTraceTestAccess;
     friend bool ::AgcDriverTraceRecording_nid_postfix();
     friend TraceThread* ::AgcDriverTraceThread_nid_postfix();
     friend void ::AgcDriverTraceCount_nid_postfix(const char* scope);
 
     static TraceThread* bindNamed();
+    static void AddAllocation(AllocationPool pool, std::uint64_t bytes, bool freed) noexcept;
+    static SubmitCause ExchangeSubmitCause(SubmitCause cause);
+    static void AddSubmitted();
+    static void AddGpuWriteWait(std::chrono::steady_clock::duration waited);
 
-    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present);
-    static void FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
+    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations);
+    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
-    inline static std::atomic<bool> buffering{false};
+    static std::array<std::array<std::atomic<std::uint64_t>, 4>, AllocationPoolNames.size()> allocationCounts;
+    static std::array<std::atomic<std::uint64_t>, SubmitCauseNames.size()> submitted;
+    static std::atomic<std::uint64_t> gpuWriteWaits;
+    static std::atomic<std::uint64_t> gpuWriteWaitNs;
+    static thread_local SubmitCause submitCause;
+    static std::atomic<bool> buffering;
     inline static std::atomic<std::uint64_t> presentCount{0};
     static thread_local TraceThread* local;
     static thread_local const char* localName;
     static std::atomic<TraceThread* (*)()> binder;
-    inline static std::mutex gpuMutex;
-    inline static std::vector<TraceGpuRange> gpuRanges;
-    inline static std::uint64_t gpuLost = 0;
+    static std::mutex gpuMutex;
+    static std::vector<TraceGpuRange> gpuRanges;
+    static std::size_t gpuCapacity;
+    static std::uint64_t gpuLost;
 };
 
 }

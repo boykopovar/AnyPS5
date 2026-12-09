@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <initializer_list>
 #include <stdexcept>
 
@@ -64,11 +65,19 @@ void CheckGetSys() {
     Xtime second {};
     _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(&first);
     const auto ticks = _Xtime_get_ticks_nid_postfix();
+    const auto hostBefore = std::time(nullptr);
+    const auto compatibilityTicks = _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix();
+    const auto hostAfter = std::time(nullptr);
     _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(&second);
     Require(Normalized(first) && Normalized(second), "get_sys nanoseconds in range");
     Require(first.nsec % 1000 == 0 && second.nsec % 1000 == 0, "get_sys has microsecond resolution");
     Require(Nanos(first) <= Nanos(second), "get_sys does not go back");
     Require(Nanos(first) <= static_cast<Wide>(ticks) * 1000 && static_cast<Wide>(ticks) * 1000 <= Nanos(second), "get_sys reads the realtime ticks");
+    const auto compatibilityNanos = static_cast<Wide>(compatibilityTicks) * 1000;
+    Require(Nanos(first) <= compatibilityNanos && compatibilityNanos <= Nanos(second), "now_v1_compat uses realtime microseconds");
+    const auto compatibilitySeconds = compatibilityTicks / 1000000;
+    Require(hostBefore != -1 && hostAfter != -1 && hostBefore - 1 <= compatibilitySeconds && compatibilitySeconds <= hostAfter + 1,
+        "now_v1_compat uses the host realtime epoch");
     bool thrown = false;
     try {
         _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(nullptr);
@@ -76,6 +85,18 @@ void CheckGetSys() {
         thrown = true;
     }
     Require(thrown, "get_sys null output throws");
+    const auto throwsInvalid = [](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    auto* unmapped = reinterpret_cast<Xtime*>(std::uintptr_t{0x10});
+    Require(throwsInvalid([&] { _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(unmapped); }), "get_sys unwritable output throws");
+    Require(throwsInvalid([&] { _ZNSt8__sce_v222_Timespec64_diff_to_tsEPK8timespec_nid_postfix(unmapped); }), "diff_to_ts unreadable target throws");
+    Require(throwsInvalid([&] { _ZNSt8__sce_v228_Timespec64_diff_to_usecondsEPK8timespec_nid_postfix(unmapped); }), "diff_to_useconds unreadable target throws");
 }
 
 void CheckRemaining(const char* label, const Xtime& target, Wide normalized) {
