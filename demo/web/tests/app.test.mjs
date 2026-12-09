@@ -85,24 +85,6 @@ async function inspect(worker, count) {
   await setImmediate();
 }
 
-for (const focused of ["cancel", "theme"]) {
-  test("inspection completion handles focus from " + focused, async t => {
-    const { get, workers } = await setup(t, "inspection-focus-" + focused);
-    get("file").files = [{ name: "app.zip" }];
-    get("file").onchange();
-    assert.equal(get("cancel").hidden, false);
-    document.activeElement = get(focused);
-    get("change").focus = () => {
-      assert.equal(get("selection").hidden, false);
-      assert.equal(get("change").disabled, false);
-      document.activeElement = get("change");
-    };
-    await inspect(workers[0], 1);
-    assert.equal(get("cancel").hidden, true);
-    assert.equal(document.activeElement, get(focused === "cancel" ? "change" : "theme"));
-  });
-}
-
 test("the visible inspection progress follows language changes", async t => {
   const { get, workers } = await setup(t, "locale-progress-visible");
   get("file").files = [{ name: "app.zip" }];
@@ -133,6 +115,24 @@ test("progress labels translate for batches and native stages while log messages
   assert.equal(get("phase").textContent, translate("de", "appProgress", { index: 2, count: 2, phase: translate("de", "stage0") }));
   assert.equal(get("log").textContent, "second.zip: native log");
 });
+
+for (const focused of ["cancel", "theme"]) {
+  test("inspection completion handles focus from " + focused, async t => {
+    const { get, workers } = await setup(t, "inspection-focus-" + focused);
+    get("file").files = [{ name: "app.zip" }];
+    get("file").onchange();
+    assert.equal(get("cancel").hidden, false);
+    document.activeElement = get(focused);
+    get("change").focus = () => {
+      assert.equal(get("selection").hidden, false);
+      assert.equal(get("change").disabled, false);
+      document.activeElement = get("change");
+    };
+    await inspect(workers[0], 1);
+    assert.equal(get("cancel").hidden, true);
+    assert.equal(document.activeElement, get(focused === "cancel" ? "change" : "theme"));
+  });
+}
 
 test("changing language translates the initial inspection phase", async t => {
   const { get } = await setup(t, "locale-progress-start");
