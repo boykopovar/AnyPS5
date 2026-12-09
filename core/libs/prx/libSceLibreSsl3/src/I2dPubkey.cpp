@@ -1,17 +1,95 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace {
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() {
+        errno = saved;
+    }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return address <= std::numeric_limits<std::uintptr_t>::max() - bytes;
+}
+
+template <typename T>
+bool CopyIn(const void* source, T& destination) {
+    ErrnoGuard guard;
+    if (!ValidSpan(source, sizeof(T))) return false;
+    return GuestCopyIn_nid_no_patch(&destination, source, sizeof(T));
+}
+
+bool CopyBytesIn(void* destination, const void* source, std::size_t bytes) {
+    ErrnoGuard guard;
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+class CheckedWrite {
+public:
+    CheckedWrite(void* destination, std::size_t bytes)
+        : destination_(destination), bytes_(bytes) {
+        ErrnoGuard guard;
+        if (bytes_ == 0) {
+            valid_ = destination_ != nullptr;
+            return;
+        }
+        if (!ValidSpan(destination_, bytes_)) return;
+        hostWrite_.emplace(destination_, bytes_);
+        valid_ = hostWrite_->Open() && GuestWritable_nid_no_patch(destination_, bytes_);
+    }
+
+    bool Valid() const {
+        return valid_;
+    }
+
+    bool Write(const void* source, std::size_t bytes) const {
+        if (!valid_ || bytes != bytes_) return false;
+        if (bytes == 0) return true;
+        ErrnoGuard guard;
+        return GuestCopyOut_nid_no_patch(destination_, source, bytes);
+    }
+
+private:
+    void* destination_ = nullptr;
+    std::size_t bytes_ = 0;
+    std::optional<GuestArena::HostWrite> hostWrite_;
+    bool valid_ = false;
+};
+
+struct MallocGuard {
+    unsigned char* pointer = nullptr;
+
+    ~MallocGuard() {
+        if (pointer) free_nid_postfix(pointer);
+    }
+
+    unsigned char* Release() {
+        unsigned char* value = pointer;
+        pointer = nullptr;
+        return value;
+    }
+};
 
 constexpr int ErrLibEc = 16;
 constexpr int ErrLibX509 = 11;
@@ -20,7 +98,6 @@ constexpr int AnyFunction = 0xfff;
 
 constexpr int ErrRMallocFailure = 65;
 constexpr int ErrREcLib = 16;
-constexpr int ErrRPassedNullParameter = 67;
 constexpr int Asn1RTooLong = 155;
 constexpr int EcRInvalidForm = 104;
 constexpr int EcRMissingParameters = 124;
@@ -31,13 +108,9 @@ constexpr int X509RMethodNotSupported = 124;
 constexpr int RsaType = 6;
 constexpr int HmacType = 855;
 constexpr int EcType = 408;
-constexpr int Secp256r1 = 415;
-constexpr int Secp384r1 = 715;
 
 constexpr std::array<unsigned char, 9> RsaOid{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01};
 constexpr std::array<unsigned char, 7> EcPublicKeyOid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
-constexpr std::array<unsigned char, 8> P256Oid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
-constexpr std::array<unsigned char, 5> P384Oid{0x2b, 0x81, 0x04, 0x00, 0x22};
 
 void PutError(int library, int reason) {
     LibreSslPutError_nid_no_patch(library, AnyFunction, reason);
@@ -118,20 +191,35 @@ bool EncodeRsa(const LibreSsl3Rsa* rsa, std::vector<unsigned char>& output) {
 }
 
 bool EncodeEc(const EcKey* ec, std::vector<unsigned char>& output) {
-    if (!ec || !ec->group) {
+    if (!ec) {
         PutError(ErrLibEc, EcRMissingParameters);
         PutError(ErrLibEc, ErrREcLib);
         return false;
     }
-    const int curve = ec->group->curve.nid;
-    if (curve != Secp256r1 && curve != Secp384r1)
-        NotImplemented_nid_no_patch("i2d_PUBKEY of an EC key on a curve other than secp256r1 or secp384r1");
-    if (!ec->publicKey) {
-        PutError(ErrLibEc, ErrRPassedNullParameter);
+    std::array<unsigned char, sizeof(EcKey)> rawEc{};
+    if (!CopyBytesIn(rawEc.data(), ec, rawEc.size()))
+        throw std::invalid_argument("i2d_PUBKEY: unreadable EC key");
+    EcGroup* group = nullptr;
+    EcPoint* publicKey = nullptr;
+    std::int32_t conversionForm = 0;
+    std::memcpy(&group, rawEc.data() + offsetof(EcKey, group), sizeof(group));
+    std::memcpy(&publicKey, rawEc.data() + offsetof(EcKey, publicKey), sizeof(publicKey));
+    std::memcpy(&conversionForm, rawEc.data() + offsetof(EcKey, conversionForm), sizeof(conversionForm));
+    if (!group) {
+        PutError(ErrLibEc, EcRMissingParameters);
+        PutError(ErrLibEc, ErrREcLib);
         return false;
     }
+    NamedCurve namedCurve{};
+    if (!CopyIn(group, namedCurve))
+        throw std::invalid_argument("i2d_PUBKEY: unreadable EC group");
+    const int curve = namedCurve.nid;
+    const LibreSslAsn1Object* curveObject = LibreSsl3::IsNamedCurve(curve) ? LibreSsl3::ObjectByNid(curve) : nullptr;
+    if (!curveObject || curveObject->length <= 0 || !curveObject->data)
+        NotImplemented_nid_no_patch("i2d_PUBKEY of an EC group without a LibreSSL curve name");
+    if (!publicKey) GuestFault_nid_no_patch("i2d_PUBKEY");
     const std::size_t length = EC_POINT_point2oct_nid_postfix(
-        ec->group, ec->publicKey, ec->conversionForm, nullptr, 0, nullptr);
+        group, publicKey, conversionForm, nullptr, 0, nullptr);
     if (length == 0) {
         PutError(ErrLibEc, EcRInvalidForm);
         return false;
@@ -139,12 +227,11 @@ bool EncodeEc(const EcKey* ec, std::vector<unsigned char>& output) {
     std::vector<unsigned char> point(1 + length);
     point[0] = 0;
     if (EC_POINT_point2oct_nid_postfix(
-            ec->group, ec->publicKey, ec->conversionForm, point.data() + 1, length, nullptr) != length) {
+            group, publicKey, conversionForm, point.data() + 1, length, nullptr) != length) {
         PutError(ErrLibEc, ErrREcLib);
         return false;
     }
-    const std::span<const unsigned char> curveOid =
-        curve == Secp256r1 ? std::span<const unsigned char>(P256Oid) : std::span<const unsigned char>(P384Oid);
+    const std::span<const unsigned char> curveOid(curveObject->data, static_cast<std::size_t>(curveObject->length));
     std::vector<unsigned char> algorithm;
     Append(algorithm, Wrap(0x06, EcPublicKeyOid));
     Append(algorithm, Wrap(0x06, curveOid));
@@ -156,10 +243,10 @@ bool EncodeEc(const EcKey* ec, std::vector<unsigned char>& output) {
     return true;
 }
 
-bool EncodeSpki(const LibreSsl3EvpPkey* key, std::vector<unsigned char>& output) {
-    if (key->type == RsaType) return EncodeRsa(static_cast<const LibreSsl3Rsa*>(key->key), output);
-    if (key->type == EcType) return EncodeEc(static_cast<const EcKey*>(key->key), output);
-    if (key->type == HmacType) {
+bool EncodeSpki(const LibreSsl3EvpPkey& key, std::vector<unsigned char>& output) {
+    if (key.type == RsaType) return EncodeRsa(static_cast<const LibreSsl3Rsa*>(key.key), output);
+    if (key.type == EcType) return EncodeEc(static_cast<const EcKey*>(key.key), output);
+    if (key.type == HmacType) {
         PutError(ErrLibX509, X509RMethodNotSupported);
         return false;
     }
@@ -172,12 +259,15 @@ extern "C" {
 
 int APS5_VABI i2d_PUBKEY_nid_postfix(LibreSsl3EvpPkey* key, unsigned char** output) {
     if (!key) return 0;
-    if (!key->method && key->type != EcType) {
+    LibreSsl3EvpPkey localKey{};
+    if (!CopyIn(key, localKey))
+        throw std::invalid_argument("i2d_PUBKEY: unreadable key");
+    if (!localKey.method && localKey.type != EcType) {
         PutError(ErrLibX509, X509RUnsupportedAlgorithm);
         return -1;
     }
     std::vector<unsigned char> encoded;
-    if (!EncodeSpki(key, encoded)) {
+    if (!EncodeSpki(localKey, encoded)) {
         PutError(ErrLibX509, X509RPublicKeyEncodeError);
         return -1;
     }
@@ -188,27 +278,40 @@ int APS5_VABI i2d_PUBKEY_nid_postfix(LibreSsl3EvpPkey* key, unsigned char** outp
     const int length = static_cast<int>(encoded.size());
     if (!output) return length;
     unsigned char* target = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&target, output, sizeof(target)))
+    if (!CopyIn(output, target))
         throw std::invalid_argument("i2d_PUBKEY: unreadable output pointer");
-    unsigned char* next = nullptr;
-    unsigned char* allocated = nullptr;
     if (target) {
-        if (!GuestCopyOut_nid_no_patch(target, encoded.data(), encoded.size()))
+        CheckedWrite outputWrite(output, sizeof(unsigned char*));
+        if (!outputWrite.Valid())
+            throw std::invalid_argument("i2d_PUBKEY: unwritable output pointer");
+        CheckedWrite bufferWrite(target, encoded.size());
+        if (!bufferWrite.Valid())
             throw std::invalid_argument("i2d_PUBKEY: unwritable output buffer");
-        next = target + encoded.size();
-    } else {
-        allocated = static_cast<unsigned char*>(malloc_nid_postfix(encoded.size()));
-        if (!allocated) {
-            PutError(ErrLibX509, ErrRMallocFailure);
-            return -1;
-        }
-        std::memcpy(allocated, encoded.data(), encoded.size());
-        next = allocated;
+        if (!bufferWrite.Write(encoded.data(), encoded.size()))
+            throw std::invalid_argument("i2d_PUBKEY: unwritable output buffer");
+        unsigned char* next = target + encoded.size();
+        if (!outputWrite.Write(&next, sizeof(next)))
+            throw std::invalid_argument("i2d_PUBKEY: unwritable output pointer");
+        return length;
     }
-    if (!GuestCopyOut_nid_no_patch(output, &next, sizeof(next))) {
-        if (allocated) free_nid_postfix(allocated);
+    if (!CheckedWrite(output, sizeof(unsigned char*)).Valid())
         throw std::invalid_argument("i2d_PUBKEY: unwritable output pointer");
+    MallocGuard allocated;
+    allocated.pointer = static_cast<unsigned char*>(malloc_nid_postfix(encoded.size()));
+    if (!allocated.pointer) {
+        PutError(ErrLibX509, ErrRMallocFailure);
+        return -1;
     }
+    {
+        CheckedWrite allocatedWrite(allocated.pointer, encoded.size());
+        if (!allocatedWrite.Write(encoded.data(), encoded.size()))
+            throw std::invalid_argument("i2d_PUBKEY: unwritable allocated buffer");
+    }
+    CheckedWrite outputWrite(output, sizeof(unsigned char*));
+    unsigned char* next = allocated.pointer;
+    if (!outputWrite.Write(&next, sizeof(next)))
+        throw std::invalid_argument("i2d_PUBKEY: unwritable output pointer");
+    allocated.Release();
     return length;
 }
 
