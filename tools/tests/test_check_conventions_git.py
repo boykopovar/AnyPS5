@@ -43,7 +43,7 @@ class GitErrorHandlingTests(unittest.TestCase):
         self.check_invalid_revision("--head")
 
 
-class StaleOriginBaseTests(unittest.TestCase):
+class GitHistoryTests(unittest.TestCase):
     def git(self, repo, *arguments):
         return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Convention Test", "-c", "user.email=test@example.com",
                                "-c", "commit.gpgsign=false", *arguments], capture_output=True, text=True, check=True).stdout
@@ -66,6 +66,32 @@ class StaleOriginBaseTests(unittest.TestCase):
             stale = self.check(repo, "--base", "origin/main")
             self.assertEqual(stale.returncode, 1)
             self.assertIn("Commit subject is not Conventional Commits", stale.stdout + stale.stderr)
+
+
+    def test_shallow_boundary_merge_is_not_reported_as_a_regular_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            origin = Path(directory) / "origin"
+            origin.mkdir()
+            self.git(origin, "init", "-q", "-b", "trunk")
+            self.git(origin, "commit", "-q", "--allow-empty", "-m", "build: add the base")
+            self.git(origin, "switch", "-q", "-c", "nested")
+            self.git(origin, "switch", "-q", "-c", "side")
+            self.git(origin, "commit", "-q", "--allow-empty", "-m", "fix(tools): add side work")
+            self.git(origin, "switch", "-q", "nested")
+            self.git(origin, "merge", "-q", "--no-ff", "-m", "Merge side fixture", "side")
+            self.git(origin, "switch", "-q", "trunk")
+            self.git(origin, "merge", "-q", "--no-ff", "-m", "Merge nested fixture", "nested")
+            self.git(origin, "commit", "-q", "--allow-empty", "-m", "a subject the rules reject")
+
+            shallow = Path(directory) / "shallow"
+            self.git(Path(directory), "clone", "-q", "--depth", "3", "--branch", "trunk", origin.as_uri(), str(shallow))
+            self.assertEqual(self.git(shallow, "rev-parse", "--is-shallow-repository").strip(), "true")
+            self.assertIn("Merge side fixture", self.git(shallow, "log", "--no-merges", "--format=%s", "HEAD~2..HEAD"))
+            result = self.check(shallow, "--base", "HEAD~2")
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            findings = [line for line in result.stdout.splitlines() if "Commit subject is not Conventional Commits:" in line]
+            self.assertEqual(len(findings), 1, result.stdout + result.stderr)
+            self.assertIn("a subject the rules reject", findings[0])
 
 
 class UserDiffConfigurationTests(unittest.TestCase):
