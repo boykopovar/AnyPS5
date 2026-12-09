@@ -20,6 +20,7 @@ let outputDirectory;
 let outputTransaction;
 let downloadUrl;
 let completedResult;
+let patchRead;
 let logs = [];
 let release;
 let progressState = null;
@@ -138,7 +139,7 @@ function update() {
     : tooLarge ? translate(locale, "memoryBlockedHint")
     : translate(locale, "browserDefault");
   const hasWarnings = inspected && warningsFor(target).length > 0;
-  $("convert").disabled = !supported || working || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || (hasWarnings && !$("acknowledge").checked);
+  $("convert").disabled = !supported || working || patchRead?.pending || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || (hasWarnings && !$("acknowledge").checked);
   $("ready-note").textContent = inspected
     ? (folderBlocked && multi ? translate(locale, "readyFolderBlockedBatch")
       : folderBlocked ? translate(locale, "readyFolderBlockedWindows")
@@ -246,6 +247,7 @@ async function fail(value, { keepInspection = false } = {}) {
   selectedInputs = [];
   summaries = [];
   inspectionComplete = false;
+  patchRead = undefined;
   const transaction = outputTransaction;
   outputTransaction = null;
   outputDirectory = null;
@@ -382,6 +384,7 @@ async function onMessage({ data }, currentWorker) {
       selectedInputs = [];
       summaries = [];
       inspectionComplete = false;
+      patchRead = undefined;
       worker.terminate();
       worker = null;
       lock(false);
@@ -424,6 +427,7 @@ async function selectInputs(inputs) {
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }
   selectedInputs = inputs;
   $("patch").value = "";
+  patchRead = undefined;
   summaries = [];
   inspectionComplete = false;
   working = true;
@@ -468,6 +472,7 @@ $("change").onclick = () => {
   $("file").value = "";
   $("folder").value = "";
   $("patch").value = "";
+  patchRead = undefined;
   $("app-list").replaceChildren();
   for (const id of ["selection", "warnings", "error", "done", "download", "app-list"]) $(id).hidden = true;
   $("result-announcement").textContent = "";
@@ -545,11 +550,36 @@ async function createZipSink(name, current) {
     throw error;
   }
 }
+$("patch").onchange = async () => {
+  const source = $("patch").files?.[0];
+  if (!source || source.size > PATCH_LIMIT) {
+    patchRead = undefined;
+    update();
+    return;
+  }
+  const read = { source, pending: true };
+  patchRead = read;
+  update();
+  try {
+    const bytes = await source.arrayBuffer();
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    read.file = new File([bytes], source.name, { type: source.type, lastModified: source.lastModified });
+  } catch {
+    read.file = undefined;
+  }
+  read.pending = false;
+  if (patchRead === read) update();
+};
 $("convert").onclick = async () => {
   if ($("convert").disabled) return;
-  const patchFile = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
-  if (patchFile && patchFile.size > PATCH_LIMIT) {
+  const selectedPatch = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
+  if (selectedPatch && selectedPatch.size > PATCH_LIMIT) {
     await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true });
+    return;
+  }
+  const patchFile = patchRead?.source === selectedPatch ? patchRead?.file : undefined;
+  if (selectedPatch && !patchFile) {
+    await fail(() => translate(locale, "patchReadError"), { keepInspection: true });
     return;
   }
   const currentWorker = worker;
