@@ -253,7 +253,7 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
         cases = [{"name": "unsupported", "status": "future-status"},
                  {"name": "conflicting", "details": [{"kind": "failure"}, {"kind": "skipped"}]},
                  {"name": "contradiction", "status": "passed", "details": [{"kind": "failure"}]},
-                 failure("unrecognized_exit", message="Exit code 0xc0000374")]
+                 failure("unrecognized_exit", message="Exit code 0x00000003")]
         parsed = subject.parse_bundle_junit(junit(cases))
         for case in parsed["cases"].values():
             self.assertEqual(case["state"], "unknown")
@@ -261,16 +261,19 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
 
     def test_ctest_process_errors_are_recognized(self):
         process_errors = ("Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
-                          "Subprocess aborted", "BAD_COMMAND")
+                          "Subprocess aborted", "BAD_COMMAND", "Exit code 0xc0000409", "Exit code 0xc0000374")
         cases = [failure(message, message=message) for message in process_errors]
         mixed = failure("mixed", message="SEGFAULT")
         mixed["details"].append({"kind": "failure", "message": "Failed"})
         cases.extend((failure("ordinary"), mixed,
-                      failure("unrecognized", message="Exit code 0xc0000374")))
+                      failure("unrecognized", message="Exit code 0x00000003"),
+                      failure("partial exception", message="Exit code 0xc000040"),
+                      failure("extra text", message="Exit code 0xc0000409 extra")))
         parsed = subject.parse_bundle_junit(junit(cases))
         self.assertEqual({name: case["state"] for name, case in parsed["cases"].items()},
                          {**dict.fromkeys(process_errors, "error"),
-                          "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown"})
+                          "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown",
+                          "partial exception": "unknown", "extra text": "unknown"})
 
     def test_duplicate_and_missing_case_names_are_invalid(self):
         for raw in (junit([{"name": "same"}, {"name": "same"}]),
