@@ -325,6 +325,7 @@ VkDeviceSize BufferPool::ReleaseRetainedImages(VkDeviceSize bytes) {
     std::vector<BufferAllocation> evicted;
     {
         std::lock_guard lock(mutex);
+        evicted.reserve(imageOrder.size());
         for (VkDeviceSize taken = 0; taken < bytes && !imageOrder.empty();) {
             taken += imageOrder.front()->allocation.allocationBytes;
             evictImageSlot(imageOrder.begin(), evicted);
