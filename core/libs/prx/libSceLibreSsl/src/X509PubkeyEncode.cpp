@@ -62,6 +62,7 @@ void AppendLength(std::vector<unsigned char>& out, std::size_t length) {
 void Append(std::vector<unsigned char>& out, unsigned char tag, const unsigned char* data, std::size_t length) {
     out.push_back(tag);
     AppendLength(out, length);
+    if (length == 0) return;
     out.insert(out.end(), data, data + length);
 }
 
