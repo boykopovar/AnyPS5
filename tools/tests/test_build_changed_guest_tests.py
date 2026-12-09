@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -83,6 +84,33 @@ class GuestTestTargets(unittest.TestCase):
         guest_a = self.target("guest_a_tests", source="core/libs/tests/GuestA.cpp", fragment="libc.prx")
         guest_b = self.target("guest_b_tests", source="core/libs/tests/GuestB.cpp", fragment="libc.prx")
         self.assertEqual(self.selections(self.fixture([guest_a, guest_b]), ["core/libs/tests/GuestB.cpp"]), ["guest_b_tests"])
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_windows_pr_selects_guest_tests_when_header_moves_out_of_core_libs(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+        step = workflow.read_text(encoding="utf-8").split("- name: List changed files for core/libs tests\n", 1)[1]
+        run = next(line.strip().removeprefix("run: ") for line in step.splitlines() if line.strip().startswith("run: "))
+        command = ["HEAD^" if arg == "$BASE" else arg for arg in shlex.split(run.split(" > ", 1)[0])]
+
+        root = Path(self.temporary.name)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "config", "diff.renames", "true"], cwd=root, check=True, capture_output=True)
+        old = Path("core/libs/old input.h")
+        new = Path("core/shared/new input.h")
+        for path in (old, new):
+            (root / path.parent).mkdir(parents=True, exist_ok=True)
+        (root / old).write_text("input\n", encoding="utf-8")
+        subprocess.run(["git", "add", "--", str(old)], cwd=root, check=True, capture_output=True)
+        commit = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm"]
+        subprocess.run([*commit, "before"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "mv", str(old), str(new)], cwd=root, check=True, capture_output=True)
+        subprocess.run([*commit, "after"], cwd=root, check=True, capture_output=True)
+
+        changed_file = root / "changed.txt"
+        changed_file.write_bytes(subprocess.check_output(command, cwd=root))
+        changed = build_changed_guest_tests.host_only.read_changed_paths(changed_file)
+        guest = self.target("guest_pad_tests", fragment="libc.prx")
+        self.assertEqual(self.selections(self.fixture([guest]), changed), ["guest_pad_tests"])
 
     def test_tests_in_checkout_path_do_not_make_a_production_tool_a_guest_test(self):
         root = Path(self.temporary.name).resolve() / "tests" / "AnyPS5"
@@ -722,6 +750,42 @@ int main(int argc, char **argv) {
                 self.assertFalse((build / "unrelated").exists())
         self.assertEqual(builds, [["libs"], ["host_tests"], ["libs"], ["host_tests"]])
 
+    def test_changed_shared_test_library_selects_registered_commands_and_builds_their_inputs(self):
+        source = "core/libs/tests/SharedFixture.cpp"
+        fixture = self.target("fixture", "SHARED_LIBRARY", source)
+        fixture["artifacts"] = [{"path": "modules/fixture.prx"}]
+        companion = self.target("companion", "MODULE_LIBRARY", "core/libs/tests/Companion.cpp")
+        companion["artifacts"] = [{"path": "modules/companion.prx"}]
+        runner = self.target("runner", source="core/relinker/Runner.cpp")
+        build = self.fixture([fixture, companion, runner])
+        program = (build / "tests/runner.exe").as_posix()
+        library = (build / "modules/fixture.prx").as_posix()
+        other = (build / "elsewhere/fixture.prx").as_posix()
+        dependency = (build / "modules/companion.prx").as_posix()
+        names = ["argument.one", "argument[2]", "unrelated"]
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test("argument.one" "{program}" "{library}" "{dependency}")\n'
+            f'add_test("argument[2]" "{program}" "-DLIB={library}")\n'
+            f'add_test("unrelated" "{program}" "{other}")\n', encoding="utf-8")
+        builds, selections = [], []
+
+        def execute(command, **kwargs):
+            if "--target" in command:
+                builds.append(command[command.index("--target") + 1:])
+            elif "--show-only=json-v1" in command:
+                scheduled = names[:2] if "-I" in command else names
+                return run_result(json.dumps({"tests": [{"name": name} for name in scheduled]}))
+            elif runs_selected_tests(command):
+                selections.append(Path(command[command.index("-I") + 1]).read_text())
+            return run_result()
+
+        output = io.StringIO()
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), contextlib.redirect_stdout(output):
+            self.assertEqual(self.main(build, [source]), 0)
+        self.assertEqual(selections, ["0,0,0,1,2\n"])
+        self.assertEqual(builds, [["libs"], ["companion", "fixture", "runner"]])
+        self.assertIn("(3 targets, 2 tests)", output.getvalue())
+
     def test_a_production_only_change_still_builds_libs_and_runs_nothing(self):
         build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
         calls = []
@@ -965,22 +1029,38 @@ class NinjaBuildTimings(unittest.TestCase):
                             + b"99\t0\t123\tbackwards.obj\tc\n" + b"0\t99000\t123\tpartial.obj\td")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                build_changed_guest_tests.report_libs_ninja_steps(build, previous)
+                build_changed_guest_tests.report_ninja_steps(build, previous, "libs")
             self.assertEqual(output.getvalue().splitlines(),
                              [f"[ci-timing] libs Ninja step: {i} ms 'step {i}.obj'" for i in range(11, 1, -1)])
 
-    def test_failed_libs_build_still_reports_completed_commands(self):
+    def test_each_build_phase_reports_its_own_completed_commands_after_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory)
-            def fail_build(cmd, **kwargs):
-                (build / ".ninja_log").write_bytes(b"# ninja log v5\n3\t15\t23\tcompleted.obj\tab\n")
-                raise subprocess.CalledProcessError(7, cmd)
-            output = io.StringIO()
-            with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=fail_build), \
-                    contextlib.redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError) as error:
-                build_changed_guest_tests.run(build, [], {})
-            self.assertEqual(error.exception.returncode, 7)
-            self.assertIn("[ci-timing] libs Ninja step: 12 ms 'completed.obj'", output.getvalue())
+            log = build / ".ninja_log"
+            phases = {"libs": "libs", "selected": "selected test targets", "additional": "additional test owners"}
+            for failing in phases:
+                with self.subTest(failing=failing):
+                    log.write_bytes(b"# ninja log v5\n1\t9000\t23\tprepass.obj\tff\n")
+                    expected = []
+
+                    def execute(command, **_):
+                        self.assertEqual(command[0], "cmake")
+                        target = command[-1]
+                        with log.open("ab") as stream:
+                            stream.write(f"3\t15\t23\t{target}.obj\t{len(expected):x}\n".encode())
+                        expected.append(f"[ci-timing] {phases[target]} Ninja step: 12 ms '{target}.obj'")
+                        if target == failing:
+                            raise subprocess.CalledProcessError(7, command)
+
+                    output = io.StringIO()
+                    with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
+                            mock.patch.object(build_changed_guest_tests, "ctest_resolutions", return_value={"test": ("selected", 1)}), \
+                            mock.patch.object(build_changed_guest_tests, "scheduled_test_owners", return_value={"additional"}), \
+                            contextlib.redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError) as error:
+                        build_changed_guest_tests.run(build, ["selected"], {})
+                    self.assertEqual(error.exception.returncode, 7)
+                    self.assertEqual(error.exception.cmd[-1], failing)
+                    self.assertEqual([line for line in output.getvalue().splitlines() if "Ninja step:" in line], expected)
 
 
 if __name__ == "__main__":

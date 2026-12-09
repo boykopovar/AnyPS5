@@ -283,6 +283,93 @@ test('successful imports use the destination from a recognized profile filename'
     assert.equal(preview.textContent, 'anyps5-input.ini');
 });
 
+test('editing only the profile destination requires confirmation before reset', async t => {
+    const app = await setup(t, 'reset-dirty-profile-destination');
+    const binding = 'Cross = KEY:F\n';
+    await app.importFile('anyps5-input.PPSA00001.ini', binding);
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+    assert.equal(app.get('preview-name').textContent, 'anyps5-input.PPSA00002.ini');
+
+    app.get('reset').click();
+    await setImmediate();
+    assert.equal(app.dialogOpens(), 1);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, binding);
+
+    app.setDialogDecision('discard');
+    app.get('reset').click();
+    await setImmediate();
+    assert.equal(app.dialogOpens(), 2);
+    assert.equal(titleId.value, '');
+    assert.equal(app.get('preview').value, '');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('copying the mapping leaves an edited profile destination unsaved', async t => {
+    const app = await setup(t, 'copy-dirty-profile-destination');
+    const binding = 'Cross = KEY:F\n';
+    await app.importFile('anyps5-input.ini', binding);
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+    let copied;
+    navigator.clipboard.writeText = async text => { copied = text; };
+    app.get('copy').click();
+    await setImmediate();
+    assert.equal(copied, binding);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    const replacement = 'Square = KEY:J\n';
+    await app.importFile('anyps5-input.PPSA00003.ini', replacement);
+    assert.equal(app.dialogOpens(), 1);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, binding);
+
+    app.setDialogDecision('discard');
+    await app.importFile('anyps5-input.PPSA00003.ini', replacement);
+    assert.equal(app.dialogOpens(), 2);
+    assert.equal(titleId.value, 'PPSA00003');
+    assert.equal(app.get('preview').value, replacement);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('importing the destination already entered applies without a discard prompt', async t => {
+    const app = await setup(t, 'import-matches-edited-profile-destination');
+    await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:F\n');
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    const replacement = 'Square = KEY:J\n';
+    await app.importFile('anyps5-input.PPSA00002.ini', replacement);
+    assert.equal(app.dialogOpens(), 0);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, replacement);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('importing a custom filename preserves the dirty profile destination', async t => {
+    const app = await setup(t, 'import-keeps-dirty-profile-destination');
+    await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:F\n');
+    const titleId = app.get('profile-title-id');
+    titleId.value = 'PPSA00002';
+    titleId.dispatchEvent(new Event('input'));
+
+    const replacement = 'Square = KEY:J\n';
+    await app.importFile('custom.ini', replacement);
+    assert.equal(app.dialogOpens(), 0);
+    assert.equal(titleId.value, 'PPSA00002');
+    assert.equal(app.get('preview').value, replacement);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+
+    titleId.value = 'PPSA00001';
+    titleId.dispatchEvent(new Event('input'));
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
 test('replacing a built-in search result keeps the new binding reachable until it has a value', async t => {
     const app = await setup(t, 'search-add');
     const search = app.get('search');
@@ -405,6 +492,23 @@ test('a chord search result stays visible while changing its buttons in the open
     picker.dispatchEvent(new Event('toggle'));
     assert.equal(action.hidden, true);
     assert.equal(document.activeElement, search);
+});
+
+test('imported Turbo bindings show their mode and offer only compatible types', async t => {
+    const app = await setup(t, 'import-turbo');
+    await app.importFile('anyps5-input.ini', 'Cross = KEY:F\nCross = TURBO KEY:F\n');
+    const [held, turbo] = app.get('mappings').querySelector('[data-action="Cross"]').querySelectorAll('.binding');
+    const [type, value] = turbo.querySelectorAll('select');
+    assert.deepEqual(type.children.slice(1).map(option => [option.value, option.textContent]),
+        [['KEY', 'TURBO KEY'], ['MOUSE', 'TURBO MOUSE']]);
+    assert.equal(turbo.querySelector('.dropdown-value').textContent, 'TURBO KEY');
+    assert.equal(held.querySelector('.dropdown-value').textContent, 'KEY');
+    assert.ok(held.querySelector('select').children.some(option => option.value === 'WHEEL'));
+
+    value.value = 'Z';
+    value.dispatchEvent(new Event('change'));
+    assert.equal(app.get('download').disabled, false);
+    assert.equal(app.get('preview').value, 'Cross = KEY:F\nCross = TURBO KEY:Z\n');
 });
 
 test('controller overrides can be added, edited, disabled and inherited alongside imported settings', async t => {
