@@ -297,17 +297,22 @@ def main():
             assert value == expected, (kind, value, expected)
             result, output = relink(relinker, directory, f"macos-unnamed-local-{kind}", unnamed_local(kind, addend), "--macos")
             assert result.returncode == 0, (kind, result.stdout, result.stderr)
-            value = struct.unpack("<q", macho_bytes_at(output.read_bytes(), 0x140010000 + 0x1000, 8))[0]
+            value = struct.unpack("<q", macho_bytes_at(output.read_bytes(), 0x400000 + 0x1000, 8))[0]
             assert value == expected, (kind, value, expected)
 
         for flags, target in TARGETS.items():
             name = f"{target}-unnamed-local-dtpmod"
             result, output = relink(relinker, directory, name, unnamed_local(DTPMOD64, 0), *flags)
-            if target in ("windows", "macos"):
-                assert result.returncode == 2 and "DTPMOD64 relocation is not supported" in result.stderr, (name, result.stderr)
-                assert not output.exists(), name
-            else:
-                assert result.returncode == 0 and output.exists(), (name, result.stdout, result.stderr)
+            assert result.returncode == 0 and output.exists(), (name, result.stdout, result.stderr)
+            if target == "windows":
+                pe = output.read_bytes()
+                module = struct.unpack("<Q", pe_bytes_at(pe, 0x10000 + 0x1000, 8))[0]
+                assert module == pe_tls_index_address(pe), (name, hex(module))
+                assert 0x10000 + 0x1000 in pe_base_relocation_targets(pe), name
+            elif target == "macos":
+                macho = output.read_bytes()
+                module = struct.unpack("<Q", macho_bytes_at(macho, macho_writable_load(macho, 0x1000), 8))[0]
+                assert module == macho_segment_address(macho, "__APS5DATA") + 0x20, (name, hex(module))
 
         for kind, addend in ((DTPMOD64, 0), (DTPOFF64, 4), (TPOFF64, 4)):
             for info in (0x16, 0x26):
