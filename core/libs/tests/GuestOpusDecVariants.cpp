@@ -5,12 +5,18 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <source_location>
 #include <stdexcept>
 
 namespace {
 
-void Require(bool value) { if (!value) std::abort(); }
+void Require(bool value, std::source_location source = std::source_location::current()) {
+    if (value) return;
+    std::fprintf(stderr, "Opus decode assertion failed at %s:%u\n", source.file_name(), source.line());
+    std::abort();
+}
 
 template <typename TFunction>
 void RequireThrows(TFunction function) {
@@ -143,6 +149,9 @@ void RequireTimeoutVariants() {
     int opusError = 0;
     auto* opus = opus_decoder_create(48000, 2, &opusError);
     Require(opus != nullptr && opusError == OPUS_OK);
+    for (int frame = 0; frame < 2; ++frame) {
+        Require(opus_decode(opus, CELT_PACKET, sizeof(CELT_PACKET), reference.data(), 960, 0) == 960);
+    }
     std::array<float, 1920> expected{};
     Require(opus_decode_float(opus, CELT_PACKET, sizeof(CELT_PACKET), expected.data(), 960, 0) == 960);
     Require(floats == expected);
