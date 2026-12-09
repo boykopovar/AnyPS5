@@ -66,8 +66,14 @@ function renderSelection() {
   $("app-list").hidden = !multi;
 }
 
-function renderWarnings() {
-  const items = inspectionWarnings.map(({ name, key, values }) => {
+const isWindowsIconWarning = ({ key }) => key === "warnIconMissing" || key === "warnSceSysMissing";
+
+function warningsFor(target) {
+  return target === "windows" ? inspectionWarnings : inspectionWarnings.filter(warning => !isWindowsIconWarning(warning));
+}
+
+function renderWarnings(target = document.querySelector('input[name="target"]:checked').value) {
+  const items = warningsFor(target).map(({ name, key, values }) => {
     const item = document.createElement("li");
     const message = translate(locale, key, values);
     item.textContent = name === null ? message : translate(locale, "warningPrefixed", { name, message });
@@ -131,7 +137,7 @@ function update() {
     : estimateOverflow ? translate(locale, "estimateOverflow")
     : tooLarge ? translate(locale, "memoryBlockedHint")
     : translate(locale, "browserDefault");
-  const hasWarnings = inspected && summaries.some(summary => summary.warnings.length > 0);
+  const hasWarnings = inspected && warningsFor(target).length > 0;
   $("convert").disabled = !supported || working || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || (hasWarnings && !$("acknowledge").checked);
   $("ready-note").textContent = inspected
     ? (folderBlocked && multi ? translate(locale, "readyFolderBlockedBatch")
@@ -488,7 +494,15 @@ $("drop").ondrop = event => {
   if (working) return;
   selectInputs([...event.dataTransfer.files].map(file => ({ name: file.name, file })));
 };
-for (const id of ["save", "target", "acknowledge"]) $(id).addEventListener("change", update);
+for (const id of ["save", "acknowledge"]) $(id).addEventListener("change", update);
+$("target").addEventListener("change", () => {
+  if (inspectionComplete) {
+    const target = document.querySelector('input[name="target"]:checked').value;
+    if (target === "windows" && inspectionWarnings.some(isWindowsIconWarning)) $("acknowledge").checked = false;
+    renderWarnings(target);
+  }
+  update();
+});
 $("cancel").onclick = () => {
   if (!$("cancel").hidden) return fail(() => translate(locale, "cancelled"));
 };
