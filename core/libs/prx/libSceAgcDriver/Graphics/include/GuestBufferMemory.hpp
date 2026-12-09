@@ -637,6 +637,7 @@ private:
         // path it would take without staging, in both upload stages.
         bool unstaged = false;
         bool overlay = false;
+        bool partialOverlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         std::shared_ptr<void> passShadow;
@@ -689,12 +690,13 @@ private:
     bool stagingEligible(const Region& region, bool addressable) const;
     bool stagingWanted(const Region& region, bool addressable) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
+    bool overlayStagingAvailable(bool readOnly) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh);
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
