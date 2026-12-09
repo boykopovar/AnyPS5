@@ -494,6 +494,23 @@ test('a chord search result stays visible while changing its buttons in the open
     assert.equal(document.activeElement, search);
 });
 
+test('imported Turbo bindings show their mode and offer only compatible types', async t => {
+    const app = await setup(t, 'import-turbo');
+    await app.importFile('anyps5-input.ini', 'Cross = KEY:F\nCross = TURBO KEY:F\n');
+    const [held, turbo] = app.get('mappings').querySelector('[data-action="Cross"]').querySelectorAll('.binding');
+    const [type, value] = turbo.querySelectorAll('select');
+    assert.deepEqual(type.children.slice(1).map(option => [option.value, option.textContent]),
+        [['KEY', 'TURBO KEY'], ['MOUSE', 'TURBO MOUSE']]);
+    assert.equal(turbo.querySelector('.dropdown-value').textContent, 'TURBO KEY');
+    assert.equal(held.querySelector('.dropdown-value').textContent, 'KEY');
+    assert.ok(held.querySelector('select').children.some(option => option.value === 'WHEEL'));
+
+    value.value = 'Z';
+    value.dispatchEvent(new Event('change'));
+    assert.equal(app.get('download').disabled, false);
+    assert.equal(app.get('preview').value, 'Cross = KEY:F\nCross = TURBO KEY:Z\n');
+});
+
 test('controller overrides can be added, edited, disabled and inherited alongside imported settings', async t => {
     const app = await setup(t, 'controller-remaps');
     const control = name => {

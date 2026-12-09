@@ -710,6 +710,16 @@ void RecordDepthSampleImport(const Context& context, CommandState& recording, co
     RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, anyAccess);
 }
 
+void RecordStencilSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
+    Require(target.image != VK_NULL_HANDLE && target.view != VK_NULL_HANDLE && samples != VK_NULL_HANDLE && target.samples > 1u, "a stencil sample import needs a multisampled depth and stencil attachment and a sampled source");
+    Require(target.method == SampleOrderMethod::DepthStencilBits && HasStencil(target.format), "a stencil sample import sets the bits of a stencil plane that holds zero");
+    const auto commands = recording.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    ordersFor(context).ImportStencil(recording, target, samples, kept);
+    if (target.keep != nullptr) kept.push_back(target.keep);
+    RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, anyAccess);
+}
+
 std::string MaskedDepthRestoreRefusal(const Context& context, const State& state) {
     if (!state.depth) return "the draw has no depth target";
     if (state.samples != 1u || state.depth->samples != 1u) return "putting back the masked pixels of a multisampled depth target is not implemented";
@@ -746,16 +756,6 @@ void RecordMaskedDepthRestore(const Context& context, CommandState& recording, c
     if (target.keep != nullptr) kept.push_back(target.keep);
     RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, anyAccess);
     if (Recorder::Active() != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
-}
-
-void RecordStencilSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
-    Require(target.image != VK_NULL_HANDLE && target.view != VK_NULL_HANDLE && samples != VK_NULL_HANDLE && target.samples > 1u, "a stencil sample import needs a multisampled depth and stencil attachment and a sampled source");
-    Require(target.method == SampleOrderMethod::DepthStencilBits && HasStencil(target.format), "a stencil sample import sets the bits of a stencil plane that holds zero");
-    const auto commands = recording.Commands();
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-    ordersFor(context).ImportStencil(recording, target, samples, kept);
-    if (target.keep != nullptr) kept.push_back(target.keep);
-    RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, anyAccess);
 }
 
 std::array<std::span<const std::uint32_t>, 12> SampleOrderShaderModules() {
