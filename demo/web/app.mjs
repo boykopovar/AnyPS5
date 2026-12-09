@@ -146,11 +146,15 @@ function update() {
   renderError();
 }
 
+function progressPhase({ phaseKey, phase, stage, appCount, appIndex }) {
+  const text = phaseKey ? translate(locale, phaseKey) : phase ?? translate(locale, `stage${stage}`);
+  return appCount > 1 ? translate(locale, "appProgress", { index: appIndex + 1, count: appCount, phase: text }) : text;
+}
+
 function renderProgress() {
   if (!progressState) return;
-  const { phaseKey, phase, stage, appCount, appIndex, fileKey, fileValues } = progressState;
-  const text = phaseKey ? translate(locale, phaseKey) : phase ?? translate(locale, `stage${stage}`);
-  $("phase").textContent = appCount > 1 ? translate(locale, "appProgress", { index: appIndex + 1, count: appCount, phase: text }) : text;
+  const { fileKey, fileValues } = progressState;
+  $("phase").textContent = progressPhase(progressState);
   if (fileKey) $("current-file").textContent = translate(locale, fileKey, fileValues);
 }
 
@@ -176,7 +180,10 @@ function renderError() {
   const error = $("error");
   if (!errorState || error.hidden || errorState.renderedLocale === locale) return;
   const message = [messageText(errorState.message), ...errorState.appended].join("\n");
-  const report = failureReport({ ...errorState.context, message, locale });
+  const { context, progress } = errorState;
+  const phase = progress ? progressPhase(progress) : context.phase;
+  const input = progress?.fileKey ? translate(locale, progress.fileKey, progress.fileValues) : context.input;
+  const report = failureReport({ ...context, phase, input, message, locale });
   if (!errorState.view) {
     const headline = document.createTextNode(message);
     const view = { headline };
@@ -202,10 +209,10 @@ function renderError() {
 async function fail(value, { keepInspection = false } = {}) {
   if (failing) return;
   failing = true;
-  progressState = null;
   errorState = {
     message: value,
     appended: [],
+    progress: progressState,
     context: {
       phase: $("phase").textContent,
       input: $("current-file").textContent,
@@ -214,6 +221,7 @@ async function fail(value, { keepInspection = false } = {}) {
       log: logs
     }
   };
+  progressState = null;
   if (keepInspection) {
     $("error").hidden = false;
     $("cancel").hidden = true;
