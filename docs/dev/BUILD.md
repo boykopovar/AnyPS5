@@ -65,6 +65,11 @@ python3 tools/select_tests.py ctest build --output-on-failure
 
 `dump` reads the header dependencies recorded by a built tree, so build before dumping. `select` writes `select.ninja` and `select.tests` into the build directory; `ninja -f select.ninja selected` builds only the selected targets (when the change selects the full run, or the graph file is missing, `select` removes `select.ninja` and writes none, so run `cmake --build build` instead, as CI does), and the `ctest` subcommand verifies the saved test names before running the selection. Rerun `select` and build the selected targets again if CTest reports changed registrations. A change to `CMakeLists.txt`, `core/libs/CMakeLists.txt`, `3rdparty/`, `cmake/`, `.gitmodules`, the build workflow or `tools/select_tests.py` selects the full run. The `select=true` CI build uses the same selection.
 
+Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
+its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
+the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
+CTest can add fixtures when it runs the selection.
+
 [`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
 
 ## Requirements
@@ -90,7 +95,7 @@ The Release workflow builds the web converter and the Linux and Windows librarie
 
 Pages downloads the converter and both library archives from one release selected through GitHub's latest-release API. `release.json` records the same tag and commit. Missing, corrupt or mismatched assets fail the Pages job before deployment. Releases made before the web asset was added need a new release; Pages does not combine them with a converter built from `main`.
 
-Changes to the converter or its frontend reach Pages through a release. Progress reports still come from `main`. For local development, build `relinker_web` with Emscripten and run `python3 tools/test_web.py --build build-wasm`. To stage a complete published release without compiling, run `python3 tools/build_web.py --build build-web-release --release`. Release staging replaces the selected build directory's `web/` directory. `--libraries` is an alias for `--release`.
+Changes to the converter or its frontend reach Pages through a release. Progress reports still come from `main`. For local development, build `relinker_web` with Emscripten and run `python3 tools/test_web.py --build build-wasm`. To stage a complete published release without compiling, run `python3 tools/build_web.py --build build-web-release --release`. Release staging replaces the selected build directory's `web/` directory. `--libraries` is an alias for `--release`. Use a separate `--build` directory for each concurrent staging run.
 
 Run this command from a Git checkout that contains the commit recorded in the release's converter ZIP. If a shallow checkout is missing that commit, fetch the matching release tag from the upstream repository first.
 
@@ -697,6 +702,8 @@ noteworthy cases and up to 20 entries each for context differences, unknown fiel
 - `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, or when a library source that defines exports is never compiled. `--list` and `--json` print the findings.
   Run `python3 tools/check_test_registration.py --scripts` after changing Python test registration. It checks for
   test scripts omitted from CTest or workflows and test classes omitted from explicitly selected suites.
+  Run it in a Git checkout. No build directory is needed. With `--json`, `unregistered` lists omitted scripts
+  and `unselected` maps affected scripts to omitted classes. Either result causes exit status 1.
 - `tools/check_skips.py <junit> [--job linux|windows] [--require-tests]` fails when a test is skipped for a reason the job's device is not expected to hit.
   Use `--list` to inspect reported skip reasons without applying the job's policy. Use `--json` for policy decisions
   and the list of unexpected skips in machine-readable form. Add `--require-tests` for CI jobs expected to run
