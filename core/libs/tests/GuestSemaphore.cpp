@@ -1,14 +1,25 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
 #include "SceTypes.hpp"
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int SCE_OK = 0;
 
@@ -22,7 +33,7 @@ struct Waiter {
 
 static void* APS5_VABI Wait(void* arg) {
     auto& waiter = *static_cast<Waiter*>(arg);
-    KernelUseconds timeout = 5000000;
+    KernelUseconds timeout = 30000000;
     waiter.result = sceKernelWaitSema(waiter.sem, 1, waiter.timed ? &timeout : nullptr);
     return nullptr;
 }
@@ -145,6 +156,151 @@ static int WaiterCount(KernelSema sem) {
     return object->waiterCount;
 }
 
+static std::size_t QueuedCount(KernelSema sem) {
+    const auto object = KernelSemaObjectForTests_nid_no_patch(sem);
+    Require(object != nullptr);
+    std::lock_guard<std::mutex> lock(object->mutex);
+    return object->queue.size();
+}
+
+static std::mutex g_deleteCopyOutMutex;
+static std::condition_variable g_deleteCopyOutCv;
+static std::uintptr_t g_deleteCopyOutTarget = 0;
+static bool g_deleteCopyOutEntered = false;
+static bool g_deleteCopyOutReleased = false;
+
+static void PauseDeleteTimeoutWriteHook(std::uintptr_t address, std::size_t) {
+    std::unique_lock<std::mutex> lock(g_deleteCopyOutMutex);
+    if (address != g_deleteCopyOutTarget) return;
+    g_deleteCopyOutTarget = 0;
+    g_deleteCopyOutEntered = true;
+    g_deleteCopyOutCv.notify_all();
+    g_deleteCopyOutCv.wait(lock, [] { return g_deleteCopyOutReleased; });
+}
+
+static void RequireDeleteDuringTimeoutCopyOut() {
+    KernelSema sem = nullptr;
+    Require(sceKernelCreateSema(&sem, "delete_copy_out", 0, 0, 1, nullptr) == SCE_OK);
+    KernelUseconds timeout = 120000000;
+    {
+        std::lock_guard<std::mutex> lock(g_deleteCopyOutMutex);
+        g_deleteCopyOutTarget = reinterpret_cast<std::uintptr_t>(&timeout);
+        g_deleteCopyOutEntered = false;
+        g_deleteCopyOutReleased = false;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PauseDeleteTimeoutWriteHook);
+    int waitResult = -1;
+    std::thread waiter([&] {
+        waitResult = sceKernelWaitSema(sem, 1, &timeout);
+    });
+    const auto queueDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (QueuedCount(sem) != 1 && std::chrono::steady_clock::now() < queueDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(QueuedCount(sem) == 1);
+    Require(sceKernelDeleteSema(sem) == SCE_OK);
+    Require(sceKernelDeleteSema(sem) == SCE_KERNEL_ERROR_ESRCH);
+    {
+        std::unique_lock<std::mutex> lock(g_deleteCopyOutMutex);
+        Require(g_deleteCopyOutCv.wait_for(lock, std::chrono::milliseconds(5000), [] { return g_deleteCopyOutEntered; }));
+        g_deleteCopyOutReleased = true;
+    }
+    g_deleteCopyOutCv.notify_all();
+    waiter.join();
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(waitResult == SCE_KERNEL_ERROR_EACCES);
+    Require(timeout <= 120000000);
+}
+
+static void RequireDeleteDuringTimeoutCopyIn() {
+    KernelSema sem = nullptr;
+    Require(sceKernelCreateSema(&sem, "delete_copy_in", 0, 0, 1, nullptr) == SCE_OK);
+    KernelUseconds timeout = 120000000;
+    {
+        std::lock_guard<std::mutex> lock(g_deleteCopyOutMutex);
+        g_deleteCopyOutTarget = reinterpret_cast<std::uintptr_t>(&timeout);
+        g_deleteCopyOutEntered = false;
+        g_deleteCopyOutReleased = false;
+    }
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(PauseDeleteTimeoutWriteHook);
+    int waitResult = -1;
+    std::thread waiter([&] {
+        waitResult = sceKernelWaitSema(sem, 1, &timeout);
+    });
+    {
+        std::unique_lock<std::mutex> lock(g_deleteCopyOutMutex);
+        Require(g_deleteCopyOutCv.wait_for(lock, std::chrono::milliseconds(5000), [] { return g_deleteCopyOutEntered; }));
+    }
+    Require(WaiterCount(sem) == 0);
+    Require(sceKernelDeleteSema(sem) == SCE_OK);
+    Require(sceKernelDeleteSema(sem) == SCE_KERNEL_ERROR_ESRCH);
+    {
+        std::lock_guard<std::mutex> lock(g_deleteCopyOutMutex);
+        g_deleteCopyOutReleased = true;
+    }
+    g_deleteCopyOutCv.notify_all();
+    waiter.join();
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(waitResult == SCE_KERNEL_ERROR_EACCES);
+}
+
+static void RequireCancelDuringTimeoutCopyIn() {
+    KernelSema sem = nullptr;
+    Require(sceKernelCreateSema(&sem, "cancel_copy_in", 0, 0, 1, nullptr) == SCE_OK);
+    KernelUseconds timeout = 120000000;
+    {
+        std::lock_guard<std::mutex> lock(g_deleteCopyOutMutex);
+        g_deleteCopyOutTarget = reinterpret_cast<std::uintptr_t>(&timeout);
+        g_deleteCopyOutEntered = false;
+        g_deleteCopyOutReleased = false;
+    }
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(PauseDeleteTimeoutWriteHook);
+    int waitResult = -1;
+    std::thread waiter([&] {
+        waitResult = sceKernelWaitSema(sem, 1, &timeout);
+    });
+    {
+        std::unique_lock<std::mutex> lock(g_deleteCopyOutMutex);
+        Require(g_deleteCopyOutCv.wait_for(lock, std::chrono::milliseconds(5000), [] { return g_deleteCopyOutEntered; }));
+    }
+    Require(sceKernelCancelSema(sem, 1, nullptr) == SCE_OK);
+    {
+        std::lock_guard<std::mutex> lock(g_deleteCopyOutMutex);
+        g_deleteCopyOutReleased = true;
+    }
+    g_deleteCopyOutCv.notify_all();
+    waiter.join();
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(waitResult == SCE_OK);
+    Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+    Require(sceKernelDeleteSema(sem) == SCE_OK);
+}
+
+static void RequireCompetingDeletesIdle() {
+    for (int round = 0; round < 64; ++round) {
+        KernelSema sem = nullptr;
+        Require(sceKernelCreateSema(&sem, "competing_delete", 0, 0, 1, nullptr) == SCE_OK);
+        Require(WaiterCount(sem) == 0);
+        std::atomic<int> ready{0};
+        int firstResult = -1;
+        int secondResult = -1;
+        std::thread first([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            firstResult = sceKernelDeleteSema(sem);
+        });
+        std::thread second([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            secondResult = sceKernelDeleteSema(sem);
+        });
+        first.join();
+        second.join();
+        Require((firstResult == SCE_OK && secondResult == SCE_KERNEL_ERROR_ESRCH) ||
+                (secondResult == SCE_OK && firstResult == SCE_KERNEL_ERROR_ESRCH));
+    }
+}
+
 static void RequireZeroTimeout() {
     KernelSema sem = nullptr;
     Require(sceKernelCreateSema(&sem, "zero_timeout", 0, 1, 3, nullptr) == SCE_OK);
@@ -211,6 +367,12 @@ int main() {
     Require(scePthreadCreate(&blockedThread, nullptr, Wait, &blocked, nullptr) == SCE_OK);
     Require(scePthreadCreate(&timedThread, nullptr, Wait, &timed, nullptr) == SCE_OK);
 
+    const auto cancelQueueDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (QueuedCount(sem) != 2 && std::chrono::steady_clock::now() < cancelQueueDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(QueuedCount(sem) == 2);
+
     int canceled = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     while (canceled < 2 && std::chrono::steady_clock::now() < deadline) {
@@ -239,6 +401,133 @@ int main() {
     Require(sceKernelWaitSema(sem, 0, &remaining) == SCE_KERNEL_ERROR_EINVAL && remaining == 1000);
     Require(sceKernelWaitSema(sem, -1, &remaining) == SCE_KERNEL_ERROR_EINVAL && remaining == 1000);
 
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const guardedPage = static_cast<char*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(guardedPage != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(guardedPage + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    auto* const guardedPage = static_cast<char*>(mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guardedPage != MAP_FAILED);
+    Require(mprotect(guardedPage + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* const roTimeouts = reinterpret_cast<KernelUseconds*>(guardedPage);
+    roTimeouts[0] = 1000;
+    roTimeouts[1] = 120000000;
+#ifdef _WIN32
+    Require(VirtualProtect(guardedPage, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(guardedPage, pageSize, PROT_READ) == 0);
+#endif
+    static std::atomic<int> semaReadHookHits{0};
+    static std::atomic<int> semaWriteHookHits{0};
+    static std::atomic<std::uintptr_t> semaLastWriteAddress{0};
+    const auto semaReadHook = [](std::uintptr_t, std::size_t) {
+        semaReadHookHits.fetch_add(1, std::memory_order_relaxed);
+        errno = 99;
+    };
+    const auto semaWriteHook = [](std::uintptr_t address, std::size_t) {
+        semaWriteHookHits.fetch_add(1, std::memory_order_relaxed);
+        semaLastWriteAddress.store(address, std::memory_order_relaxed);
+        errno = 99;
+    };
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(semaReadHook);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(semaWriteHook);
+
+    semaReadHookHits = 0;
+    semaWriteHookHits = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, reinterpret_cast<KernelUseconds*>(0x10)) == SCE_KERNEL_ERROR_EFAULT && semaReadHookHits > 0 && errno == 71);
+    semaReadHookHits = 0;
+    semaWriteHookHits = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, reinterpret_cast<KernelUseconds*>(guardedPage + pageSize)) == SCE_KERNEL_ERROR_EFAULT && semaReadHookHits > 0 && errno == 71);
+    semaReadHookHits = 0;
+    semaWriteHookHits = 0;
+    semaLastWriteAddress = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, roTimeouts) == SCE_KERNEL_ERROR_EFAULT && semaReadHookHits > 0 && semaWriteHookHits > 0 && semaLastWriteAddress == reinterpret_cast<std::uintptr_t>(roTimeouts) && errno == 71);
+
+    semaReadHookHits = 0;
+    semaWriteHookHits = 0;
+    semaLastWriteAddress = 0;
+    int wokenResult = -1;
+    std::thread roWaiter([&] {
+        errno = 71;
+        wokenResult = sceKernelWaitSema(sem, 1, roTimeouts + 1);
+        Require(errno == 71);
+    });
+    const auto roQueueDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (QueuedCount(sem) != 1 && std::chrono::steady_clock::now() < roQueueDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(QueuedCount(sem) == 1);
+    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
+    roWaiter.join();
+    Require(wokenResult == SCE_OK && semaReadHookHits > 0 && semaWriteHookHits > 0);
+    Require(semaLastWriteAddress == reinterpret_cast<std::uintptr_t>(roTimeouts + 1));
+    Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
+    static std::atomic<std::uintptr_t> throwTimeoutTarget{0};
+    static std::atomic<int> throwTimeoutHits{0};
+    const auto throwTimeoutHook = [](std::uintptr_t address, std::size_t) {
+        if (address == throwTimeoutTarget.load(std::memory_order_acquire)) {
+            throwTimeoutHits.fetch_add(1, std::memory_order_relaxed);
+            errno = 99;
+            throw std::runtime_error("injected timeout copy failure");
+        }
+    };
+    KernelUseconds throwTimeout = 120000000;
+    throwTimeoutTarget.store(reinterpret_cast<std::uintptr_t>(&throwTimeout), std::memory_order_release);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(throwTimeoutHook);
+    throwTimeoutHits = 0;
+    wokenResult = -1;
+    std::thread throwWriteWaiter([&] {
+        errno = 71;
+        wokenResult = sceKernelWaitSema(sem, 1, &throwTimeout);
+        Require(errno == 71);
+    });
+    const auto throwQueueDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (QueuedCount(sem) != 1 && std::chrono::steady_clock::now() < throwQueueDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(QueuedCount(sem) == 1);
+    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
+    throwWriteWaiter.join();
+    Require(wokenResult == SCE_OK && throwTimeoutHits == 1);
+    Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
+
+    throwTimeout = 1000;
+    throwTimeoutHits = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, &throwTimeout) == SCE_KERNEL_ERROR_EFAULT && throwTimeoutHits == 1 && errno == 71);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(throwTimeoutHook);
+    throwTimeoutHits = 0;
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, &throwTimeout) == SCE_KERNEL_ERROR_EFAULT && throwTimeoutHits == 1 && errno == 71);
+    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
+    errno = 71;
+    Require(sceKernelWaitSema(sem, 1, &throwTimeout) == SCE_KERNEL_ERROR_EFAULT && throwTimeoutHits == 2 && errno == 71);
+    Require(sceKernelPollSema(sem, 1) == SCE_OK);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    throwTimeoutTarget.store(0, std::memory_order_release);
+
+#ifdef _WIN32
+    Require(VirtualFree(guardedPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guardedPage, 2 * pageSize) == 0);
+#endif
+
     Require(sceKernelSignalSema(sem, 1) == SCE_OK);
     Require(sceKernelWaitSema(sem, 1, nullptr) == SCE_OK);
     Require(sceKernelDeleteSema(sem) == SCE_OK);
@@ -250,4 +539,8 @@ int main() {
     RequireDeletedHandleNotReused();
     RequireDeleteDuringUse();
     RequireZeroTimeout();
+    RequireDeleteDuringTimeoutCopyOut();
+    RequireDeleteDuringTimeoutCopyIn();
+    RequireCancelDuringTimeoutCopyIn();
+    RequireCompetingDeletesIdle();
 }
