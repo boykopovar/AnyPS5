@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import copy
 import hashlib
 import json
@@ -635,12 +636,19 @@ def replay_comparison_report(report, markdown=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Summarize the passes after the first of one agc_frame_replay result.")
-    parser.add_argument("result", type=Path, help="file holding the replay's standard output")
+    parser.add_argument("result", type=Path, help="saved replay stdout (UTF-8 or BOM-marked UTF-16)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         with args.result.open("rb") as stream:
-            native = load_native_result(stream.read(MAX_JSON_BYTES + 1))
+            saved = stream.read(MAX_JSON_BYTES + 1)
+        if len(saved) > MAX_JSON_BYTES:
+            raise ValueError("native replay stdout exceeds its byte limit")
+        if saved.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            stdout = saved.decode("utf-16")
+        else:
+            stdout = saved.removeprefix(codecs.BOM_UTF8)
+        native = load_native_result(stdout)
         if not isinstance(native, dict):
             raise ValueError("native replay result must be one JSON object")
         print(json.dumps(warm_pass_summary(native)) if args.json else warm_pass_summary_line(native))
