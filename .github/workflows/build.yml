@@ -696,7 +696,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(git -C 3rdparty/ffmpeg-core rev-parse --short=12 HEAD)
-          repo=$(git -C 3rdparty/ffmpeg-core remote get-url origin | sed -E 's#^.*github\.com[/:]##; s#\.git$##')
+          repo=$(git config --file .gitmodules --get submodule.3rdparty/ffmpeg-core.url | sed -E 's#^.*github\.com[/:]##; s#\.git$##')
           name=ffmpeg-linux-x64.zip
           zip=build/externals/$sha-$name
           mkdir -p build/externals
