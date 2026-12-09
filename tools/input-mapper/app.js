@@ -614,6 +614,7 @@ byId('focus-search').addEventListener('click', () => {
 });
 for (const link of document.querySelectorAll('[data-view]')) {
     link.addEventListener('click', event => {
+        if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         showView(link.dataset.view);
     });

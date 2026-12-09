@@ -71,6 +71,7 @@ class MockElement extends EventTarget {
 function matches(node, selector) {
     if (selector.startsWith('.')) return node.className.split(/\s+/u).includes(selector.slice(1));
     if (selector === '[aria-invalid="true"]') return node.getAttribute('aria-invalid') === 'true';
+    if (selector === '[data-view]') return Object.hasOwn(node.dataset, 'view');
     const attr = /^\[data-action="([^"]+)"\]$/u.exec(selector);
     if (attr) return node.dataset.action === attr[1];
     return node.tagName === selector.toUpperCase();
@@ -87,6 +88,11 @@ async function setup(t, name) {
     };
     const root = new MockElement('body');
     for (const node of elements.values()) root.append(node);
+    for (const [, view] of html.matchAll(/<a\b[^>]*\bdata-view="([^"]+)"[^>]*>/gu)) {
+        const link = new MockElement('a');
+        link.dataset.view = view;
+        root.append(link);
+    }
     let dialogDecision = 'cancel';
     let dialogOpens = 0;
     const replaceDialog = get('replace-dialog');
@@ -104,7 +110,7 @@ async function setup(t, name) {
             getElementById: get,
             createElement: tag => new MockElement(tag),
             querySelector: selector => root.querySelector(selector),
-            querySelectorAll: selector => selector.startsWith('[data-i18n') || selector === '[data-view]' ? [] : root.querySelectorAll(selector)
+            querySelectorAll: selector => selector.startsWith('[data-i18n') ? [] : root.querySelectorAll(selector)
         },
         window: Object.assign(new EventTarget(), {scrollTo() {}}),
         navigator: {clipboard: {}},
@@ -143,6 +149,61 @@ async function setup(t, name) {
         }
     };
 }
+
+function viewLink(view) {
+    return document.querySelectorAll('[data-view]').find(link => link.dataset.view === view);
+}
+
+function viewClick(properties = {}) {
+    return Object.assign(new Event('click', {cancelable: true}), {button: 0}, properties);
+}
+
+test('view links handle an ordinary primary click in the current tab', async t => {
+    const app = await setup(t, 'view-link-primary');
+    const link = viewLink('configuration');
+    const click = viewClick();
+
+    assert.equal(app.get('configuration').hidden, true);
+    link.dispatchEvent(click);
+
+    assert.equal(click.defaultPrevented, true);
+    assert.equal(app.get('configuration').hidden, false);
+    assert.equal(app.get('mappings').hidden, true);
+    assert.equal(link.getAttribute('aria-current'), 'page');
+});
+
+for (const [name, properties] of [
+    ['Alt-click', {altKey: true}],
+    ['Ctrl-click', {ctrlKey: true}],
+    ['Command-click', {metaKey: true}],
+    ['Shift-click', {shiftKey: true}],
+    ['middle click', {button: 1}],
+    ['secondary click', {button: 2}]
+]) {
+    test('view links leave ' + name + ' to the browser', async t => {
+        const app = await setup(t, 'view-link-' + name);
+        const click = viewClick(properties);
+
+        viewLink('help').dispatchEvent(click);
+
+        assert.equal(click.defaultPrevented, false);
+        assert.equal(app.get('help').hidden, true);
+        assert.equal(app.get('mappings').hidden, false);
+    });
+}
+
+test('view links leave an already cancelled click alone', async t => {
+    const app = await setup(t, 'view-link-cancelled');
+    const click = viewClick();
+    click.preventDefault();
+    const preventDefault = t.mock.method(click, 'preventDefault');
+
+    viewLink('help').dispatchEvent(click);
+
+    assert.equal(preventDefault.mock.callCount(), 0);
+    assert.equal(app.get('help').hidden, true);
+    assert.equal(app.get('mappings').hidden, false);
+});
 
 for (const outcome of ['valid', 'invalid', 'failed']) {
     test(`a late ${outcome} read cannot affect a newer import`, async t => {
