@@ -8,6 +8,7 @@
 .app-list li{padding:8px 0;border-top:1px solid var(--line)}
 .app-list strong,.app-list span{display:block;overflow-wrap:anywhere}
 .app-list strong{color:var(--text)}
+.warnings li{overflow-wrap:anywhere}
 
 :root[dir=rtl] h1,:root[dir=rtl] .eyebrow{letter-spacing:normal}
 :root[dir=rtl] code,:root[dir=rtl] .choices span{direction:ltr;unicode-bidi:isolate}
