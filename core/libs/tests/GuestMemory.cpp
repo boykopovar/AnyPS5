@@ -1895,27 +1895,26 @@ static void CheckFixedReservationChecksAfterTheLeaseWait() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page) == 0);
 }
 
-static bool MapIntoTheReservationWhileItWaits(std::uintptr_t, std::size_t) {
-    if (!reservationGapClaimed) {
-        reservationPin.clear();
-        void* flexible = reservationGap;
-        Require(sceKernelMapFlexibleMemory(&flexible, 0x4000, 3, 0x10) == 0 && flexible == reservationGap);
-        reservationGap[0] = 0x47;
-        reservationGapClaimed = true;
-    }
+static bool reservationWaited = false;
+
+static bool RecordTheReservationWait(std::uintptr_t, std::size_t) {
+    reservationWaited = true;
+    reservationPin.clear();
     return true;
 }
 
-static void CheckNoOverwriteReservationRefusesAMappingMadeDuringTheLeaseWait() {
+static void CheckNoOverwriteReservationOverALeasedMappingRefusesWithoutWaiting() {
     constexpr std::size_t page = 0x4000;
     void* range = nullptr;
     Require(sceKernelReserveVirtualRange(&range, page * 2, 0, 0) == 0);
     auto* base = static_cast<unsigned char*>(range);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
-    reservationGap = base + page;
-    reservationGapClaimed = false;
+    void* flexible = base + page;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0 && flexible == base + page);
+    base[page] = 0x47;
+    reservationWaited = false;
     reservationPin = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
-    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&MapIntoTheReservationWhileItWaits);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&RecordTheReservationWait);
     int result = 0;
     bool threw = false;
     void* fixed = base;
@@ -1926,10 +1925,10 @@ static void CheckNoOverwriteReservationRefusesAMappingMadeDuringTheLeaseWait() {
     }
     GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
     reservationPin.clear();
-    Require(reservationGapClaimed && !threw && result == SCE_KERNEL_ERROR_ENOMEM);
+    Require(!reservationWaited && !threw && result == SCE_KERNEL_ERROR_ENOMEM && fixed == base);
     VirtualQueryInfo kept{};
-    Require(sceKernelVirtualQuery(reservationGap, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && reservationGap[0] == 0x47);
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(reservationGap), page) == 0);
+    Require(sceKernelVirtualQuery(base + page, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && base[page] == 0x47);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page) == 0);
 }
 
 static void CheckHintInsideReservation() {
@@ -6295,7 +6294,7 @@ int main(int argc, char** argv) {
     CheckFixedVirtualReservation();
     CheckFixedReservationOverPartlyMappedRange();
     CheckFixedReservationChecksAfterTheLeaseWait();
-    CheckNoOverwriteReservationRefusesAMappingMadeDuringTheLeaseWait();
+    CheckNoOverwriteReservationOverALeasedMappingRefusesWithoutWaiting();
     CheckReservedRangeIsNotCommitted();
     CheckHintInsideReservation();
     CheckAlignedHintInsideReservation();
