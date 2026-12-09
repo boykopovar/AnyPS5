@@ -8488,6 +8488,7 @@ struct ResidentBufferShadow {
     bool readTrapped = false;
     bool copyInDiscarded = false;
     bool importRetired = false;
+    bool publishListed = false;
     std::uint64_t admittedRecorder = 0;
     std::uint64_t admittedBatch = 0;
     std::uint64_t readTrapGeneration = 0;
@@ -8989,7 +8990,9 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
                 std::erase_if(reg.publishing, [](const std::weak_ptr<ResidentBufferShadow>& pending) { return pending.expired(); });
                 reg.publishingPruneAt = std::max<std::size_t>(64, reg.publishing.size() * 2);
             }
-            for (const auto* entry : recorded) reg.publishing.push_back(entry->shadow);
+            for (const auto* entry : recorded) {
+                if (!std::exchange(entry->shadow->publishListed, true)) reg.publishing.push_back(entry->shadow);
+            }
         }
         recorder->OnDiscard([obligations = std::move(obligations), id = recorder->Id(), batch = recorder->OpenBatchSerial()] { restoreResidentObligations(obligations, id, batch); });
         if (waited) recorder->Sync();
