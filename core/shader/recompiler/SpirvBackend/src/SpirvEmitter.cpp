@@ -361,6 +361,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         program.Resources().stage == IrShaderStage::Compute && program.WaveSize() == 32u &&
         target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
+    state.allowBdaLookupUnroll = target.allowBdaLookupUnroll;
     if (state.spannedWave) {
         state.requirements.subgroupLocalInvocationId = true;
         state.requirements.subgroupBallot = true;
