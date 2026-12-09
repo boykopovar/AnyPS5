@@ -780,6 +780,24 @@ void CheckMakecontextPointers() {
             endsAtStackSize->mcontext.rsp == endsAtStackSize->mcontext.rbx && endsAtStackSize->mcontext.rbp == 0,
         "makecontext sets the registers of a context that is unreadable after the stack size");
 
+    std::uint8_t* const afterLength = AllocatePages(page * 2);
+    constexpr std::size_t throughLength = offsetof(UserUcontext, mcontext) + offsetof(UserMcontext, len) + sizeof(captured.mcontext.len);
+    UserUcontext* const endsAtLength = reinterpret_cast<UserUcontext*>(afterLength + page - throughLength);
+    std::memcpy(endsAtLength, &captured, throughLength);
+    ProtectPages(afterLength + page, page, false);
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtLength, &EntryThunk, 7); }) && endsAtLength->mcontext.len == 0,
+        "makecontext invalidates a context for too many arguments without reading its stack fields");
+
+    std::uint8_t* const afterPointer = AllocatePages(page * 2);
+    constexpr std::size_t throughPointer = offsetof(UserUcontext, stackPointer) + sizeof(captured.stackPointer);
+    UserUcontext withoutStack = captured;
+    withoutStack.stackPointer = nullptr;
+    UserUcontext* const endsAtPointer = reinterpret_cast<UserUcontext*>(afterPointer + page - throughPointer);
+    std::memcpy(endsAtPointer, &withoutStack, throughPointer);
+    ProtectPages(afterPointer + page, page, false);
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtPointer, &EntryThunk, 0); }) && endsAtPointer->mcontext.len == 0,
+        "makecontext invalidates a context without a stack pointer without reading the stack size");
+
     std::uint8_t* const frozenStack = AllocatePages(page);
     ProtectPages(frozenStack, page, true);
     UserUcontext context = captured;
