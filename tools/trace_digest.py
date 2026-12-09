@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import codecs
 import collections
 import gzip
 import heapq
@@ -10,6 +11,7 @@ import os
 import re
 import sys
 import zlib
+from io import TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -270,8 +272,11 @@ class Trace:
 
 
 def load_trace(path):
-    opener = gzip.open if str(path).lower().endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig") as handle:
+    compressed = str(path).lower().endswith(".gz")
+    opener = gzip.open if compressed else open
+    with opener(path, "rb") as source, TextIOWrapper(source, encoding="utf-8-sig") as handle:
+        if not compressed and source.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            handle.reconfigure(encoding="utf-16")
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
