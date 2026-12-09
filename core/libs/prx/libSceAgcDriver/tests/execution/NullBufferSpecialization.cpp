@@ -45,6 +45,10 @@ constexpr std::array<std::uint32_t, 9> AtomicCode(std::uint32_t marker) {
     return {0x34020082u, 0x7e040285u, 0xe0c85000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
 }
 
+constexpr std::array<std::uint32_t, 9> AtomicOrCode(std::uint32_t marker) {
+    return {0x34020082u, 0x7e040285u, 0xe0e85000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
+}
+
 constexpr std::array<std::uint32_t, 8> RawCode(std::uint32_t marker) {
     return {0x34020082u, 0xe0302000u, 0x80000200u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
 }
@@ -70,6 +74,7 @@ alignas(256) constexpr std::array RawCodes{RawCode(16u), RawCode(17u), RawCode(1
 alignas(256) constexpr std::array FormattedVectorCodes{VectorCode(20u), VectorCode(21u), VectorCode(22u)};
 alignas(256) constexpr std::array TypedLoadCodes{TypedLoadCode(24u), TypedLoadCode(25u), TypedLoadCode(26u)};
 alignas(256) constexpr std::array TypedStoreCodes{TypedStoreCode(28u), TypedStoreCode(29u), TypedStoreCode(30u)};
+alignas(256) constexpr std::array AtomicOrCodes{AtomicOrCode(20u), AtomicOrCode(21u), AtomicOrCode(22u)};
 
 std::array<std::uint32_t, 4> Descriptor(const void* data, std::uint32_t records, std::uint32_t format, std::uint32_t stride = 0u) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -356,6 +361,32 @@ void NullAtomic(AgcDriver::VulkanDevice& device, Mode mode) {
     }
 }
 
+void NullBoundNullAtomicOr(AgcDriver::VulkanDevice& device, Mode mode) {
+    const auto& code = AtomicOrCodes[static_cast<std::size_t>(mode)];
+    const bool word3 = RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT");
+    const auto bound = Descriptor(Input.data(), InputBytes, Format32UInt);
+    Require((bound[0] & 3u) == 0u && (bound[2] & 3u) == 0u && ((bound[1] >> 16u) & 0x3fffu) == 0u, "atomic OR: the bound V# is not an aligned base without a stride or a size tail");
+    const auto absent = [&](const std::string& name) {
+        auto outcome = Dispatch(device, code, GameNull, name, mode);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            Require(Output[lane] == 0u, name + ": lane " + std::to_string(lane) + " returned " + Hex(Output[lane]) + ", expected 0");
+            Require(Input[lane] == Pattern(lane), name + ": lane " + std::to_string(lane) + " changed its backing memory to " + Hex(Input[lane]));
+        }
+        return outcome;
+    };
+    const auto same = [](const Outcome& left, const Outcome& right) { return left.pipeline == right.pipeline && left.spirv == right.spirv; };
+    const auto first = absent("atomic OR null V# before any bound slot");
+    const auto written = Dispatch(device, code, bound, "atomic OR bound V#", mode);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        Require(Output[lane] == Pattern(lane), "atomic OR bound V#: lane " + std::to_string(lane) + " returned " + Hex(Output[lane]) + ", expected " + Hex(Pattern(lane)));
+        Require(Input[lane] == (Pattern(lane) | 5u), "atomic OR bound V#: lane " + std::to_string(lane) + " left " + Hex(Input[lane]) + ", expected " + Hex(Pattern(lane) | 5u));
+    }
+    const auto last = absent("atomic OR null V# after the slot was bound");
+    Require(same(last, first), "atomic OR: the null V# changed modules after a dispatch bound the slot");
+    Require(same(written, first) == word3, std::string("atomic OR: the bound V# ") + (word3 ? "did not get the null V#'s module although the slot's dword 3 is read at run time and its stride, size tail and base misalignment are 0 in both" : "got the null V#'s module although the slot's dword 3 is a specialization constant"));
+    std::printf("null buffer specialization: an atomic OR slot, null, bound and null (dword 3 %s): %s\n", word3 ? "at run time" : "a constant", same(written, first) ? "one module" : "two modules");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -373,6 +404,7 @@ int main(int argc, char** argv) {
             NullTypedReadOnly(*device, mode);
             NullTypedWritten(*device, mode);
             FormattedReadOnly(*device, mode);
+            NullBoundNullAtomicOr(*device, mode);
             std::printf("null buffer specialization mode=%u passed\n", static_cast<unsigned>(mode));
         }
         std::puts("null buffer specialization tests passed");

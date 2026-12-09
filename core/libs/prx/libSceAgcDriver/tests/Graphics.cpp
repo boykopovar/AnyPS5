@@ -10475,6 +10475,34 @@ void sampleOrderTests() {
         auto gridded = context;
         gridded.sampleLocationGridSampleCounts = VK_SAMPLE_COUNT_2_BIT;
         ValidateSampleMask(gridded, earlyTested, writing);
+        AgcDriver::Graphics::State masked{};
+        masked.samples = 1;
+        masked.quadSampleMask = {1, 0, 0, 1};
+        masked.pixelEarlyZ = true;
+        masked.depth = AgcDriver::Graphics::DepthTarget{};
+        masked.depth->format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        masked.depthTest = true;
+        masked.depthWrite = true;
+        Require(AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked).empty(), "a single-sampled 32-bit float depth target cannot have its masked pixels put back: " + AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked));
+        ValidateSampleMask(context, masked, writing);
+        ValidateSampleMask(context, masked, notWriting);
+        auto layered = masked;
+        layered.renderLayers = 2;
+        expectFailure([&] { ValidateSampleMask(context, layered, writing); }, "for this draw that writes depth or stencil: the early tests write them for the masked pixels, and putting back the masked pixels of a layered depth target is not implemented");
+        auto multisampled = masked;
+        multisampled.samples = 2;
+        multisampled.depth->samples = 2;
+        multisampled.quadSampleMask = {3, 0, 0, 3};
+        expectFailure([&] { ValidateSampleMask(context, multisampled, writing); }, "putting back the masked pixels of a multisampled depth target is not implemented");
+        auto inexact = masked;
+        inexact.depth->format = VK_FORMAT_D24_UNORM_S8_UINT;
+        expectFailure([&] { ValidateSampleMask(context, inexact, writing); }, "is not written back exactly through FragDepth");
+        auto stencilOnly = masked;
+        stencilOnly.depthWrite = false;
+        stencilOnly.stencilTest = true;
+        stencilOnly.stencilFront.writeMask = 0x4fu;
+        stencilOnly.stencilFront.passOp = VK_STENCIL_OP_REPLACE;
+        ValidateSampleMask(context, stencilOnly, writing);
     }
 
     ShaderRecompiler::RecompileResult vertex, fragment;
