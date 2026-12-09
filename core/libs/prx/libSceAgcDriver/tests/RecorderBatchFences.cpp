@@ -128,7 +128,7 @@ void ReleaseHeld() {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* commands) {
-    *commands = reinterpret_cast<VkCommandBuffer>(mock.next++);
+    *commands = reinterpret_cast<VkCommandBuffer>(mock.next++ << 4);
     ++mock.allocatedCommands;
     return VK_SUCCESS;
 }
