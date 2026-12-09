@@ -17,6 +17,7 @@ std::array<IrU32, 2> TranslationContext::readU32Pair(const RdnaOperand& operand)
         case RdnaOperandKind::LiteralConstant: return {readU32(operand), IrU32(ir.Constant(IsSigned64BitIntegerOpcode(currentOpcode) && (operand.value & 0x80000000u) != 0u ? 0xffffffffu : 0u))};
         case RdnaOperandKind::IntegerInlineConstant: return {readU32(operand), IrU32(ir.Constant(operand.signedVal < 0 ? 0xffffffffu : 0u))};
         case RdnaOperandKind::FloatInlineConstant: {
+            if (operand.value == 0x3e22f983u) return {IrU32(ir.Constant(0x6dc9c882u)), IrU32(ir.Constant(0x3fc45f30u))};
             const auto bits = std::bit_cast<std::uint64_t>(static_cast<double>(std::bit_cast<float>(operand.value)));
             return {IrU32(ir.Constant(static_cast<std::uint32_t>(bits))), IrU32(ir.Constant(static_cast<std::uint32_t>(bits >> 32u)))};
         }
@@ -35,9 +36,7 @@ IrU64 TranslationContext::readU64(const RdnaOperand& operand) {
 
 std::array<IrU32, 2> TranslationContext::readF64Bits(const RdnaOperand& operand) {
     std::array<IrU32, 2> bits{IrU32(ir.Constant(0u)), IrU32(ir.Constant(operand.value))};
-    if (operand.kind == RdnaOperandKind::FloatInlineConstant && operand.value == 0x3e22f983u) {
-        bits = {IrU32(ir.Constant(0x6dc9c882u)), IrU32(ir.Constant(0x3fc45f30u))};
-    } else if (operand.kind != RdnaOperandKind::LiteralConstant) {
+    if (operand.kind != RdnaOperandKind::LiteralConstant) {
         RdnaOperand source = operand;
         source.absolute = false;
         source.negate = false;

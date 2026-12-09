@@ -3,6 +3,8 @@
 #include "unicode/ucnv.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -12,9 +14,31 @@
 namespace {
 
 constexpr std::array<std::uint32_t, 4> InvariantChars{0xfffffbff, 0xffffffe5, 0x87fffffe, 0x87fffffe};
+constexpr std::size_t PageBytes = 4096;
 
 bool Invariant(char16_t unit) {
     return unit <= 0x7f && (InvariantChars[unit >> 5] & (1u << (unit & 0x1f))) != 0;
+}
+
+void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+}
+
+void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+}
+
+void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 std::string ReadEncodedText(const char* source, std::optional<std::size_t> count, const char* caller) {
@@ -77,44 +101,32 @@ extern "C" {
 
 void APS5_VABI u_charsToUChars_nid_postfix(const char* chars, char16_t* units, std::int32_t length) {
     if (length > 0 && (!chars || !units)) APS5_INVALID_ARG_EX;
-    for (std::int32_t index = 0; index < length; ++index) units[index] = static_cast<std::uint8_t>(chars[index]);
+    if (length <= 0) return;
+    const auto total = static_cast<std::size_t>(length);
+    RequireWritable(units, total * sizeof(char16_t), __func__);
+    std::array<char, PageBytes> in;
+    std::array<char16_t, PageBytes> out;
+    for (std::size_t offset = 0; offset < total; offset += in.size()) {
+        const auto count = std::min(in.size(), total - offset);
+        CopyIn(in.data(), chars + offset, count, __func__);
+        for (std::size_t index = 0; index < count; ++index) out[index] = static_cast<std::uint8_t>(in[index]);
+        CopyOut(units + offset, out.data(), count * sizeof(char16_t), __func__);
+    }
 }
 
 void APS5_VABI u_UCharsToChars_nid_postfix(const char16_t* units, char* chars, std::int32_t length) {
     if (length > 0 && (!units || !chars)) APS5_INVALID_ARG_EX;
-    for (std::int32_t index = 0; index < length; ++index) {
-        const char16_t unit = units[index];
-        chars[index] = Invariant(unit) ? static_cast<char>(unit) : 0;
+    if (length <= 0) return;
+    const auto total = static_cast<std::size_t>(length);
+    RequireWritable(chars, total, __func__);
+    std::array<char16_t, PageBytes> in;
+    std::array<char, PageBytes> out;
+    for (std::size_t offset = 0; offset < total; offset += in.size()) {
+        const auto count = std::min(in.size(), total - offset);
+        CopyIn(in.data(), units + offset, count * sizeof(char16_t), __func__);
+        for (std::size_t index = 0; index < count; ++index) out[index] = Invariant(in[index]) ? static_cast<char>(in[index]) : 0;
+        CopyOut(chars + offset, out.data(), count, __func__);
     }
-}
-
-char* APS5_VABI u_austrcpy_nid_postfix(char* chars, const char16_t* units) {
-    if (!chars || !units) APS5_INVALID_ARG_EX;
-    std::int32_t length = 0;
-    while (units[length] != 0) {
-        if (units[length] > 0x7f) NotImplemented_nid_no_patch(__func__);
-        ++length;
-    }
-    for (std::int32_t index = 0; index <= length; ++index) chars[index] = static_cast<char>(units[index]);
-    return chars;
-}
-
-char* APS5_VABI u_austrncpy_nid_postfix(char* chars, const char16_t* units, std::int32_t length) {
-    if (length < 0) {
-        if (!chars) APS5_INVALID_ARG_EX;
-        chars[0] = 0;
-        return chars;
-    }
-    if (length > 0 && (!chars || !units)) APS5_INVALID_ARG_EX;
-    if (length <= 0) return chars;
-    std::int32_t copied = 0;
-    while (copied < length && units[copied] != 0) {
-        if (units[copied] > 0x7f) NotImplemented_nid_no_patch(__func__);
-        ++copied;
-    }
-    for (std::int32_t index = 0; index < copied; ++index) chars[index] = static_cast<char>(units[index]);
-    if (copied < length) chars[copied] = 0;
-    return chars;
 }
 
 char16_t* APS5_VABI u_uastrcpy_nid_postfix(char16_t* units, const char* chars) {
