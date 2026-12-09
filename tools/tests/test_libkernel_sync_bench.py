@@ -152,13 +152,12 @@ class MainTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("use at least one run", error.getvalue())
 
-    def test_the_table_reports_medians_spreads_and_ratio(self):
-        lines = self.run_main([self.rows(100.0, 50.0), self.rows(50.0, 25.0)])
-        rows = [line for line in lines if line.startswith("mutex_mixed")]
-        self.assertEqual([field for field in rows[0].split()[:2]], ["mutex_mixed", "wall_ns"])
-        self.assertEqual([float(field) for field in rows[0].split()[2:]], [100.0, 0.0, 50.0, 0.0, 0.5])
-        cpu = [line for line in rows if "cpu_0" in line][0]
-        self.assertEqual([float(field) for field in cpu.split()[2:]], [50.0, 0.0, 25.0, 0.0, 0.5])
+    def test_the_table_aggregates_every_sample(self):
+        lines = self.run_main([self.rows(100.0, 10.0), self.rows(300.0, 10.0),
+                               self.rows(100.0, 10.0), self.rows(200.0, 10.0),
+                               self.rows(1000.0, 10.0), self.rows(2000.0, 10.0)])
+        row = [line for line in lines if line.startswith("mutex_mixed") and "wall_ns" in line][0]
+        self.assertEqual([float(field) for field in row.split()[2:]], [200.0, 450.0, 300.0, 633.3, 2.0])
 
     def test_a_metric_the_build_does_not_report_is_omitted(self):
         lines = self.run_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0)])
