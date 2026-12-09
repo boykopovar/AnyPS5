@@ -318,6 +318,7 @@ async function onMessage({ data }, currentWorker) {
     } else if (data.type === "inspected") {
       summaries[data.index] = data.summary;
     } else if (data.type === "inspection-complete") {
+      const restoreFocus = document.activeElement === $("cancel");
       progressState = null;
       inspectionComplete = true;
       working = false;
@@ -329,10 +330,11 @@ async function onMessage({ data }, currentWorker) {
         return summary.warnings.map(warning => ({ ...warning, name }));
       });
       renderWarnings();
-      $("status").hidden = true;
+      $("status").dataset.inspectionComplete = "";
       $("cancel").hidden = true;
       lock(false);
       update();
+      if (restoreFocus) $("change").focus();
     } else if (data.type === "directory" || data.type === "open-file") {
       if (!outputDirectory) throw localizedError(() => translate(locale, "noOutputFolderOpen"));
       const parts = data.name.replace(/\/$/u, "").split("/");
@@ -452,6 +454,7 @@ async function selectInputs(inputs) {
   for (const id of ["error", "done", "download", "warnings", "selection"]) $(id).hidden = true;
   $("result-announcement").textContent = "";
   $("acknowledge").checked = false;
+  delete $("status").dataset.inspectionComplete;
   $("status").hidden = false;
   $("cancel").hidden = false;
   $("phase").textContent = translate(locale, "inspectingFiles");
@@ -484,6 +487,7 @@ $("change").onclick = () => {
   selectedInputs = [];
   summaries = [];
   inspectionComplete = false;
+  $("status").hidden = true;
   $("file").value = "";
   $("folder").value = "";
   $("patch").value = "";
@@ -600,6 +604,9 @@ $("convert").onclick = async () => {
   const currentWorker = worker;
   const count = selectedInputs.length;
   let preparingOutput = true;
+  const status = $("status");
+  status.hidden = true;
+  delete status.dataset.inspectionComplete;
   working = true;
   progressState = count > 1
     ? { phaseKey: "phasePreparingConversion", fileKey: "batchArchiveName", fileValues: { count } }
