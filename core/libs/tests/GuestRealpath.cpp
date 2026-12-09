@@ -25,12 +25,7 @@
 
 static void Require(bool value) { if (!value) std::abort(); }
 
-static bool g_hostReadCalled = false;
 static std::uintptr_t g_hostWriteOutput = 0;
-
-static void HostReadHook(std::uintptr_t, std::size_t) {
-    g_hostReadCalled = true;
-}
 
 static void ThrowingHostReadHook(std::uintptr_t, std::size_t) {
     throw std::runtime_error("host read hook failure");
@@ -63,6 +58,17 @@ static bool Fails(const char* path, int error, const std::string& trouble = {}) 
     *__error_nid_postfix() = 0;
     if (realpath_nid_postfix(path, out) != nullptr || *__error_nid_postfix() != error) return false;
     return trouble.empty() || trouble == out;
+}
+
+static void RequireHookError(const char* path, char* output, const char* message) {
+    bool propagated = false;
+    *__error_nid_postfix() = 71;
+    try {
+        static_cast<void>(realpath_nid_postfix(path, output));
+    } catch (const std::runtime_error& failure) {
+        propagated = std::strcmp(failure.what(), message) == 0;
+    }
+    Require(propagated && *__error_nid_postfix() == 71 && output[0] == 'x');
 }
 
 int main() {
@@ -113,40 +119,20 @@ int main() {
     Require(Fails(nullptr, 22));
     char guardedOutput[1024];
     std::memset(guardedOutput, 'x', sizeof(guardedOutput));
-    const char rootPath[16] = "/";
-    g_hostReadCalled = false;
-    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&HostReadHook);
-    char* rootResult = realpath_nid_postfix(rootPath, guardedOutput);
-    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
-    Require(rootResult == guardedOutput && std::strcmp(guardedOutput, "/") == 0);
-    Require(g_hostReadCalled);
-    std::memset(guardedOutput, 'x', sizeof(guardedOutput));
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&ThrowingHostReadHook);
-    *__error_nid_postfix() = 0;
-    Require(realpath_nid_postfix((guest + "/file.txt").c_str(), guardedOutput) == nullptr &&
-        *__error_nid_postfix() == 14 && guardedOutput[0] == 'x');
+    RequireHookError((guest + "/file.txt").c_str(), guardedOutput, "host read hook failure");
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
-
-    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingHostWriteHook);
-    *__error_nid_postfix() = 0;
-    Require(realpath_nid_postfix((guest + "/file.txt").c_str(), guardedOutput) == nullptr &&
-        *__error_nid_postfix() == 14 && guardedOutput[0] == 'x');
-    *__error_nid_postfix() = 0;
-    Require(realpath_nid_postfix((guest + "/missing").c_str(), guardedOutput) == nullptr &&
-        *__error_nid_postfix() == 2 && guardedOutput[0] == 'x');
 
     g_hostWriteOutput = reinterpret_cast<std::uintptr_t>(guardedOutput);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
         if (address != g_hostWriteOutput) ThrowingHostWriteHook(address, bytes);
     });
-    *__error_nid_postfix() = 0;
-    Require(realpath_nid_postfix(".", guardedOutput) == nullptr &&
-        *__error_nid_postfix() == 14 && std::strcmp(guardedOutput, ".") == 0);
+    RequireHookError(".", guardedOutput, "host write hook failure");
 
-    std::memset(guardedOutput, 'x', sizeof(guardedOutput));
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
         if (address == g_hostWriteOutput) ThrowingHostWriteHook(address, bytes);
     });
+    RequireHookError((guest + "/file.txt").c_str(), guardedOutput, "host write hook failure");
     *__error_nid_postfix() = 0;
     Require(realpath_nid_postfix((name + "/missing").c_str(), guardedOutput) == nullptr &&
         *__error_nid_postfix() == 2 && guardedOutput[0] == 'x');

@@ -132,20 +132,13 @@ bool ResolveGuest(const char* path, std::string& result, int& error) {
         left.erase(0, 1);
     } else {
         char current[PathMax];
-        const char* directory = nullptr;
-        try {
-            directory = getcwd_nid_postfix(current, sizeof(current));
-        } catch (const std::exception&) {
-            error = 14;
+        if (getcwd_nid_postfix(current, sizeof(current)) == nullptr) {
+            const int failure = errno;
             result = ".";
+            error = failure;
             return false;
         }
-        if (directory == nullptr) {
-            result = ".";
-            error = errno;
-            return false;
-        }
-        result = directory;
+        result = current;
     }
     if (left.size() >= PathMax || result.size() >= PathMax) {
         error = NameTooLong;
@@ -240,29 +233,25 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
         errno = InvalidArgument;
         return nullptr;
     }
-    std::string copy;
-    int inputError = 0;
     try {
-        inputError = CopyGuestString_nid_no_patch(path, 4096, copy);
-    } catch (const std::bad_alloc&) {
-        errno = NoMemory;
-        return nullptr;
-    } catch (const std::exception&) {
-        errno = 14;
-        return nullptr;
-    }
-    if (inputError != 0) {
-        errno = inputError;
-        return nullptr;
-    }
-    if (copy.empty()) {
-        errno = NoEntry;
-        return nullptr;
-    }
-    std::string result;
-    int error = 0;
-    try {
-        if (!ResolveGuest(copy.c_str(), result, error)) {
+        std::string copy;
+        if (const int error = CopyGuestString_nid_no_patch(path, 4096, copy)) {
+            errno = error;
+            return nullptr;
+        }
+        if (copy.empty()) {
+            errno = NoEntry;
+            return nullptr;
+        }
+        std::string result;
+        int error = 0;
+        bool found = false;
+        try {
+            found = ResolveGuest(copy.c_str(), result, error);
+        } catch (const std::filesystem::filesystem_error& failure) {
+            error = StatusError(failure.code());
+        }
+        if (!found) {
             LeaveTrouble(resolved, result);
             errno = error;
             return nullptr;
@@ -276,25 +265,13 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
             std::memcpy(resolved, result.c_str(), result.size() + 1);
             return resolved;
         }
-        bool copied = false;
-        try {
-            copied = GuestCopyOut_nid_no_patch(resolved, result.c_str(), result.size() + 1);
-        } catch (const std::bad_alloc&) {
-            throw;
-        } catch (const std::exception&) {
-            copied = false;
-        }
-        if (!copied) {
+        if (!GuestCopyOut_nid_no_patch(resolved, result.c_str(), result.size() + 1)) {
             errno = 14;
             return nullptr;
         }
         return resolved;
     } catch (const std::bad_alloc&) {
         errno = NoMemory;
-        return nullptr;
-    } catch (const std::filesystem::filesystem_error& failure) {
-        LeaveTrouble(resolved, result);
-        errno = StatusError(failure.code());
         return nullptr;
     }
 }
