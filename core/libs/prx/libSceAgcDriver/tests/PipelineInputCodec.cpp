@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -22,9 +23,34 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
     std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
+std::string ApplyBindlessField(bool recordedBindless, std::uint64_t recordedValue, bool requestBindless, ShaderRecompiler::SpirvTarget& applied) {
+    ShaderRecompiler::SpirvTarget recordedTarget;
+    recordedTarget.bindlessImages = recordedBindless;
+    auto recorded = PipelineInputTargetFields(recordedTarget);
+    const auto field = std::ranges::find_if(recorded, [](const auto& entry) { return entry.first == "bindlessImages"; });
+    RequireCodec(field != recorded.end(), "the recorded input target lost its bindlessImages field");
+    field->second = recordedValue;
+    applied = {};
+    applied.bindlessImages = requestBindless;
+    bool gcnGuestShaders = false;
+    return ApplyPipelineInputTarget(recorded, applied, gcnGuestShaders);
+}
+
+void VerifyBindlessTargetMatch() {
+    ShaderRecompiler::SpirvTarget applied;
+    RequireCodec(ApplyBindlessField(true, 1u, true, applied).empty() && applied.bindlessImages, "a bindless input target was refused for a bindless request");
+    RequireCodec(ApplyBindlessField(false, 0u, false, applied).empty() && !applied.bindlessImages, "a non-bindless input target was refused for a non-bindless request");
+    RequireCodec(ApplyBindlessField(true, 1u, false, applied) == "incompatible: the input target needs bindless images but its request does not", "a bindless input target was accepted for a request without bindless images");
+    RequireCodec(ApplyBindlessField(false, 0u, true, applied) == "incompatible: the request needs bindless images but its input target does not", "a non-bindless input target was accepted for a bindless request");
+    for (const bool requestBindless : {false, true}) {
+        RequireCodec(ApplyBindlessField(true, 2u, requestBindless, applied) == "unreadable: malformed target bindlessImages", "a malformed bindlessImages field was accepted");
+    }
+}
+
 }
 
 int main() try {
+    VerifyBindlessTargetMatch();
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-input-codec-" + std::to_string(std::random_device{}()));
     RequireCodec(std::filesystem::create_directory(root), "could not create the input store fixture");
     struct Cleanup {
