@@ -106,10 +106,26 @@ void TestFiles() {
     Require(_ZNSt10filesystem6_ChmodEPKcNS_5permsE_nid_postfix(At("missing").c_str(), 0600) == -1, "chmod of a missing file");
     Require(_ZNSt10filesystem7_UnlinkEPKc_nid_postfix(At("made/one").c_str()) == 0, "unlink");
     Require(_ZNSt10filesystem7_UnlinkEPKc_nid_postfix(At("made/one").c_str()) == NoSuchFile, "unlink a missing file");
+}
+
+void TestCurrentDirectory() {
+    const auto directory = At("current");
+    Require(std::filesystem::create_directory(directory), "create a working directory");
+    Require(chdir_nid_postfix(directory.c_str()) == 0, "enter the working directory");
     char current[260];
-    char expected[256];
-    Require(getcwd_nid_postfix(expected, sizeof(expected)) != nullptr, "getcwd");
-    Require(_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(current) && std::strcmp(current, expected) == 0, "current directory");
+    std::memset(current, 'x', sizeof(current));
+    const auto expected = "/" + directory;
+    *__error_nid_postfix() = 71;
+    Require(_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(current) && expected == current, "current directory");
+    Require(current[expected.size() + 1] == 'x' && *__error_nid_postfix() == 71, "the path copy preserves the tail and errno");
+    Require(!_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(nullptr), "a null current directory output");
+
+    Require(std::filesystem::remove(directory), "remove the working directory");
+    std::memset(current, 'x', sizeof(current));
+    Require(!_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(current), "a missing working directory");
+    Require(current[0] == '\0' && current[1] == 'x' && *__error_nid_postfix() == NoSuchFile, "a failed lookup clears only the first byte and preserves the error");
+    Require(!_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(nullptr) && *__error_nid_postfix() == NoSuchFile, "a missing working directory with a null output");
+    Require(chdir_nid_postfix("/") == 0, "return to the root directory");
 }
 
 }
@@ -121,6 +137,7 @@ int main() {
     TestSizeAndTime();
     TestDirectories();
     TestFiles();
+    TestCurrentDirectory();
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
     return 0;
