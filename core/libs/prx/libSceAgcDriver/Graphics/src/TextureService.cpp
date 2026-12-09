@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
@@ -152,6 +153,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     const auto budgetMib = EnvironmentNumber("APS5_BINDLESS_BUDGET_MIB", defaultBudgetBytes >> 20u);
     options.budgetBytes = budgetMib > (std::numeric_limits<std::uint64_t>::max() >> 20u) ? std::numeric_limits<std::uint64_t>::max() : (budgetMib << 20u);
     options.idleSubmits = EnvironmentNumber("APS5_BINDLESS_IDLE_SUBMITS", options.idleSubmits);
+    options.keepPresents = std::max<std::uint64_t>(1u, EnvironmentNumber("APS5_BINDLESS_KEEP_PRESENTS", options.keepPresents));
     return options;
 }
 
@@ -461,7 +463,7 @@ void TextureService::ensureSlot(DescriptorHeap::Array array, Recorder& recorder,
     heap.Collect(recorder.CompletedThrough());
     if (heap.HasFreeSlot(array)) return;
     for (const bool reachable : {false, true}) {
-        const bool evicted = evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, array, reachable);
+        const bool evicted = evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, false, array, reachable);
         if (evicted || heap.PendingReleases() != 0u) {
             lock.unlock();
             try {
@@ -548,8 +550,8 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     ++totals.fullEvictions;
     const auto wanted = std::max<std::size_t>(1u, entries.size() / 4u);
-    if (evictIdle(recorder, wanted, recorder.OpenSerial(), 0u) && table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
-    if (evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, std::nullopt, true) && table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+    if (evictIdle(recorder, wanted, recorder.OpenSerial(), 0u, false) && table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+    if (evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, false, std::nullopt, true) && table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     const auto counts = table.Totals();
     throw std::runtime_error("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and every entry is used by the batch being recorded");
 }
@@ -587,7 +589,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     bool stored = false;
     bool listed = false;
     try {
-        stored = entries.emplace(key, Entry{value, {}, recorder.OpenSerial()}).second;
+        stored = entries.emplace(key, Entry{value, {}, recorder.OpenSerial(), frame}).second;
         Require(stored, "the texture service placed a key it already holds");
         if (perUse) listed = perUseKeys.insert(key).second;
         insertValue(key, value, recorder);
@@ -711,7 +713,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     Require(found != entries.end(), "the texture service lost the entry being replaced");
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
-    found->second = Entry{value, std::move(fresh), lastUsed, found->second.gpuDerived};
+    found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, found->second.gpuDerived};
     ++surfaceEpoch;
     if (listed || (!perUse && perUseKeys.erase(key) != 0u)) ++perUseEpoch;
     releaseResolution(old, recorder);
@@ -1031,7 +1033,7 @@ std::uint64_t TextureService::currentBudget() {
     return budgetBytes;
 }
 
-bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::optional<DescriptorHeap::Array> needSlot, bool reachable) {
+bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> needSlot, bool reachable) {
     std::set<DeviceImageKeys::Key> protectedKeys;
     std::set<BindlessUse> protectedUses;
     for (const auto& [id, tracked] : tables) {
@@ -1046,6 +1048,10 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     for (const auto& [key, entry] : entries) {
         if (entry.lastUsed >= idleBefore || protectedKeys.contains(key) || retiring.contains(key)) continue;
         if (!reachable && (options.lazy || entry.gpuDerived) && std::ranges::any_of(protectedUses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) continue;
+        if (keepRecent && frame - entry.createdFrame < options.keepPresents) {
+            ++totals.keptRecent;
+            continue;
+        }
         idle.emplace_back(entry.lastUsed, key);
     }
     std::sort(idle.begin(), idle.end());
@@ -1299,7 +1305,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
     const auto budget = currentBudget();
     if (budget != 0 && pinnedBytes > budget) {
-        if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
+        if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u, RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent));
     }
     if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
@@ -1410,8 +1416,8 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
         refusals += std::to_string(now.refusals[kind] - reported.refusals[kind]);
     }
     char text[2048];
-    std::snprintf(text, sizeof(text), "[bindless] frame %llu: misses %llu (%llu dropped), created %llu, refused %llu, primed %llu tables (%llu records, %llu new keys, primer %.1f ms), re-decoded %llu pages (%llu records changed), served-checked %llu (%llu stale), queue %llu, revalidated %llu (%llu stale, %llu per-use, %llu dcc), retired %llu (%llu unmapped, %llu evicted, %llu full), serve %.1f ms over %llu calls, present wait %.1f ms, entries %llu, slots %llu+%llu, pinned %.1f MiB of a %llu MiB budget, old-path resolve %.1f ms, refusals (%s), kept refusals %llu, host: tables %llu (%.1f MiB), entries %.1f MiB, rejections %llu (%.1f MiB), miss ring: %llu records, %llu set clears; revalidate %.1f ms under the GPU lock (collect %.1f, check %.1f, prepare %.1f, commit %.1f), publish %.1f ms, early prepare %.1f ms off the lock (%llu prepared, %llu used, %llu dropped)",
-        static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped));
+    std::snprintf(text, sizeof(text), "[bindless] frame %llu: misses %llu (%llu dropped), created %llu, refused %llu, primed %llu tables (%llu records, %llu new keys, primer %.1f ms), re-decoded %llu pages (%llu records changed), served-checked %llu (%llu stale), queue %llu, revalidated %llu (%llu stale, %llu per-use, %llu dcc), retired %llu (%llu unmapped, %llu evicted, %llu full), serve %.1f ms over %llu calls, present wait %.1f ms, entries %llu, slots %llu+%llu, pinned %.1f MiB of a %llu MiB budget, old-path resolve %.1f ms, refusals (%s), kept refusals %llu, host: tables %llu (%.1f MiB), entries %.1f MiB, rejections %llu (%.1f MiB), miss ring: %llu records, %llu set clears; revalidate %.1f ms under the GPU lock (collect %.1f, check %.1f, prepare %.1f, commit %.1f), publish %.1f ms, early prepare %.1f ms off the lock (%llu prepared, %llu used, %llu dropped), kept recent %llu (APS5_BINDLESS_KEEP_RECENT %s, %llu presents)",
+        static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.keptRecent, reported.keptRecent), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent) ? "set" : "unset", static_cast<unsigned long long>(options.keepPresents));
     reported = now;
     return text;
 }

@@ -138,7 +138,8 @@ self.onmessage = async ({ data }) => {
           }
           self.postMessage({ type: "inspected", index, count: inputs.length, name: item.name, summary });
         } catch (error) {
-          throw new Error(translate(locale, "errorPrefixed", { name: item.name, message: error instanceof Error ? error.message : String(error) }));
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(inputs.length > 1 ? translate(locale, "errorPrefixed", { name: item.name, message }) : message);
         } finally {
           if (!keepOpen) await current.close();
         }
