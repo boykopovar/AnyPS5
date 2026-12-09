@@ -14,6 +14,7 @@
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -984,6 +985,48 @@ int main() {
             b.eliminate();
             valid &= keepPayload ? query.HasUses() : (!query.HasUses() && observer.Argument(0)->Resolve()->Opcode() == IrOpcode::LogicalOr && s3.UseCount() == 1u);
         }
+        struct ChainBudgetCase { bool keepPenultimate; bool keepLastQuiet; bool lift; };
+        constexpr std::array<ChainBudgetCase, 3> chainBudgetCases{{
+            {true, true, false},
+            {true, false, true},
+            {false, true, true},
+        }};
+        for (const auto& test : chainBudgetCases) {
+            Builder b;
+            auto& lane = b.unknown();
+            auto& b0 = b.unknown();
+            auto& b1 = b.unknown();
+            auto& b2 = b.unknown();
+            auto& b3 = b.unknown();
+            auto& basePred = isNan16(b, lane);
+            auto& p3 = isNan16(b, b3);
+            auto& p2 = isNan16(b, b2);
+            auto& p1 = isNan16(b, b1);
+            auto& p0 = isNan16(b, b0);
+            auto& q3 = quiet16(b, b3);
+            auto& q2 = quiet16(b, b2);
+            auto& q1 = quiet16(b, b1);
+            auto& q0 = quiet16(b, b0);
+            auto& s0 = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &lane});
+            auto& s1 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p3, &q3, &s0});
+            auto& s2 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p2, &q2, &s1});
+            auto& s3 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p1, &q1, &s2});
+            auto& s4 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p0, &q0, &s3});
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&s4, &b.constant(0x7fffu)});
+            auto& query = b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7c00u)});
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            if (test.keepPenultimate) b.keep(s3);
+            if (test.keepLastQuiet) b.keep(q0);
+            b.eliminate();
+            if (test.lift) {
+                auto* combined = observer.Argument(0)->Resolve();
+                valid &= !query.HasUses() && combined->Opcode() == IrOpcode::LogicalOr;
+            } else {
+                valid &= query.HasUses();
+            }
+            if (test.keepPenultimate) valid &= s3.HasUses();
+            if (test.keepLastQuiet) valid &= q0.HasUses();
+        }
         {
             Builder b;
             auto& x = b.unknown();
@@ -1118,6 +1161,46 @@ int main() {
             if (query1.HasUses() || query2.HasUses()) return false;
             if (observer.Argument(0)->Resolve() != &predicate) return false;
             if (b.program.Metadata().blockInfo.front().condition != &predicate) return false;
+        }
+        return true;
+    });
+
+    passed &= run("multiple f16 lifted ORs in one block stay ordered before their queries", [] {
+        Builder b;
+        const auto isNan16 = [&](IrValue& bits) -> IrValue& {
+            return b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&bits, &b.constant(0x7fffu)}), &b.constant(0x7c00u)});
+        };
+        std::array<IrValue*, 4> basePreds{};
+        std::array<IrValue*, 4> outerPreds{};
+        std::array<IrValue*, 4> queries{};
+        std::array<IrValue*, 4> observers{};
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            auto& x = b.unknown();
+            auto& y = b.unknown();
+            auto& basePred = isNan16(x);
+            auto& outerPred = isNan16(y);
+            auto& inner = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &x});
+            auto& quiet = b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&y, &b.constant(0x0200u)});
+            auto& outer = b.emit(IrOpcode::SelectU32, IrType::U32, {&outerPred, &quiet, &inner});
+            auto& query = isNan16(outer);
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            b.keep(outer);
+            basePreds[i] = &basePred;
+            outerPreds[i] = &outerPred;
+            queries[i] = &query;
+            observers[i] = &observer;
+        }
+        b.eliminate();
+        std::unordered_map<const IrValue*, std::size_t> order;
+        std::size_t position = 0u;
+        for (const IrValue* inst : b.block->Instructions()) order.emplace(inst, position++);
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            if (queries[i]->HasUses()) return false;
+            IrValue* combined = observers[i]->Argument(0)->Resolve();
+            if (combined->Parent() != b.block || combined->Opcode() != IrOpcode::LogicalOr) return false;
+            if (!order.contains(combined) || !order.contains(queries[i]) || !order.contains(observers[i])) return false;
+            if (order.at(outerPreds[i]) >= order.at(combined) || order.at(basePreds[i]) >= order.at(combined)) return false;
+            if (order.at(combined) >= order.at(queries[i]) || order.at(queries[i]) >= order.at(observers[i])) return false;
         }
         return true;
     });

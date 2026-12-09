@@ -202,54 +202,41 @@ bool ZeroLow15Bits(const IrValue* value) {
     return false;
 }
 
+IrValue* UnwrapHalfStep(IrValue* value) {
+    if (value->Flags<std::uint64_t>() != 0u || value->Type() != IrType::U32) return nullptr;
+    if (value->Opcode() == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2u) {
+        std::uint32_t mask = 0u;
+        if (ImmediateU32(value->Argument(1)->Resolve(), mask) && (mask & 0x7fffu) == 0x7fffu) return value->Argument(0);
+        if (ImmediateU32(value->Argument(0)->Resolve(), mask) && (mask & 0x7fffu) == 0x7fffu) return value->Argument(1);
+    }
+    if (value->Opcode() == IrOpcode::BitwiseXor32 && value->ArgumentCount() == 2u) {
+        std::uint32_t flip = 0u;
+        if (ImmediateU32(value->Argument(1)->Resolve(), flip) && (flip & 0x7fffu) == 0u) return value->Argument(0);
+        if (ImmediateU32(value->Argument(0)->Resolve(), flip) && (flip & 0x7fffu) == 0u) return value->Argument(1);
+    }
+    if (value->Opcode() == IrOpcode::BitwiseOr32 && value->ArgumentCount() == 2u) {
+        IrValue* lhs = value->Argument(0);
+        IrValue* rhs = value->Argument(1);
+        if (ZeroLow15Bits(rhs)) return lhs;
+        if (ZeroLow15Bits(lhs)) return rhs;
+    }
+    if (value->Opcode() == IrOpcode::BitFieldUExtract && value->ArgumentCount() == 3u) {
+        std::uint32_t offset = 0u;
+        std::uint32_t width = 0u;
+        if (ImmediateU32(value->Argument(1)->Resolve(), offset) && offset == 0u &&
+            ImmediateU32(value->Argument(2)->Resolve(), width) && width >= 15u && width <= 32u) {
+            return value->Argument(0);
+        }
+    }
+    return nullptr;
+}
+
 IrValue* HalfBitsOf(IrValue* value) {
     value = value->Resolve();
     for (unsigned step = 0u; step < 64u; ++step) {
-        if (value->Flags<std::uint64_t>() != 0u || value->Type() != IrType::U32) break;
-        if (value->Opcode() == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2u) {
-            std::uint32_t mask = 0u;
-            if (ImmediateU32(value->Argument(1)->Resolve(), mask) && (mask & 0x7fffu) == 0x7fffu) {
-                value = value->Argument(0)->Resolve();
-                continue;
-            }
-            if (ImmediateU32(value->Argument(0)->Resolve(), mask) && (mask & 0x7fffu) == 0x7fffu) {
-                value = value->Argument(1)->Resolve();
-                continue;
-            }
-        }
-        if (value->Opcode() == IrOpcode::BitwiseXor32 && value->ArgumentCount() == 2u) {
-            std::uint32_t flip = 0u;
-            if (ImmediateU32(value->Argument(1)->Resolve(), flip) && (flip & 0x7fffu) == 0u) {
-                value = value->Argument(0)->Resolve();
-                continue;
-            }
-            if (ImmediateU32(value->Argument(0)->Resolve(), flip) && (flip & 0x7fffu) == 0u) {
-                value = value->Argument(1)->Resolve();
-                continue;
-            }
-        }
-        if (value->Opcode() == IrOpcode::BitwiseOr32 && value->ArgumentCount() == 2u) {
-            IrValue* lhs = value->Argument(0)->Resolve();
-            IrValue* rhs = value->Argument(1)->Resolve();
-            if (ZeroLow15Bits(rhs)) {
-                value = lhs;
-                continue;
-            }
-            if (ZeroLow15Bits(lhs)) {
-                value = rhs;
-                continue;
-            }
-        }
-        if (value->Opcode() == IrOpcode::BitFieldUExtract && value->ArgumentCount() == 3u) {
-            std::uint32_t offset = 0u;
-            std::uint32_t width = 0u;
-            if (ImmediateU32(value->Argument(1)->Resolve(), offset) && offset == 0u &&
-                ImmediateU32(value->Argument(2)->Resolve(), width) && width >= 15u && width <= 32u) {
-                value = value->Argument(0)->Resolve();
-                continue;
-            }
-        }
-        break;
+        IrValue* inner = UnwrapHalfStep(value);
+        if (inner == nullptr) break;
+        value = inner->Resolve();
     }
     return value;
 }
@@ -389,14 +376,77 @@ bool EquivalentPredicate(IrValue* a, IrValue* b, const NanFormat& format) {
     return srcA != nullptr && srcA == NanSource(b, format);
 }
 
-IrValue* LiftNanPredicateForFormat(IrProgram& program, IrValue* query, const NanFormat& format) {
-    IrValue* initialRepaired = NanSource(query, format);
-    if (initialRepaired == nullptr) return nullptr;
-    IrValue* queryMask = query->Argument(0)->Resolve();
-    IrValue* queryOperand = MaskedOperand(queryMask, IrOpcode::BitwiseAnd32, format.magnitudeMask);
-    IrValue* repaired = initialRepaired;
+bool DeadSingleUse(const IrValue* value) {
+    return value != nullptr && !value->HasImmediate() && value->Parent() != nullptr && !value->MayHaveSideEffects() && value->UseCount() == 1u;
+}
+
+IrValue* FollowSingleUseIdentity(IrValue* value) {
+    for (unsigned step = 0u; step < 64u && value != nullptr && value->IsIdentity(); ++step) {
+        if (value->UseCount() != 1u || value->ArgumentCount() == 0u) return nullptr;
+        value = value->Argument(0);
+    }
+    return value != nullptr && !value->IsIdentity() ? value : nullptr;
+}
+
+std::size_t DeadHalfArmOps(IrValue* rawArm, const NanFormat& format) {
+    std::size_t count = 0u;
+    IrValue* node = FollowSingleUseIdentity(rawArm);
+    for (unsigned step = 0u; step < 64u && DeadSingleUse(node); ++step) {
+        if (IrValue* inner = UnwrapHalfStep(node)) {
+            ++count;
+            node = FollowSingleUseIdentity(inner);
+            continue;
+        }
+        if (node->Opcode() == IrOpcode::BitwiseOr32 && node->ArgumentCount() == 2u && node->Flags<std::uint64_t>() == 0u &&
+            (Immediate(node->Argument(1)->Resolve(), format.quietBit) || Immediate(node->Argument(0)->Resolve(), format.quietBit))) {
+            ++count;
+            break;
+        }
+        if (node->Opcode() == IrOpcode::SelectU32 && node->ArgumentCount() == 3u && node->Flags<std::uint64_t>() == 0u) {
+            ++count;
+            IrValue* quiet = FollowSingleUseIdentity(node->Argument(1));
+            if (DeadSingleUse(quiet) && quiet->Opcode() == IrOpcode::BitwiseOr32 && quiet->ArgumentCount() == 2u && quiet->Flags<std::uint64_t>() == 0u &&
+                (Immediate(quiet->Argument(1)->Resolve(), format.quietBit) || Immediate(quiet->Argument(0)->Resolve(), format.quietBit))) {
+                ++count;
+            }
+            node = FollowSingleUseIdentity(node->Argument(2));
+            continue;
+        }
+        break;
+    }
+    return count;
+}
+
+std::size_t DeadRepairOpCount(IrValue* query, std::span<IrValue* const> repairChain, const NanFormat& format) {
+    std::size_t removedOps = 1u;
+    IrValue* queryMask = FollowSingleUseIdentity(query->Argument(0));
+    if (!DeadSingleUse(queryMask)) return removedOps;
+    ++removedOps;
+    IrValue* rawOperand = Immediate(queryMask->Argument(1)->Resolve(), format.magnitudeMask) ? queryMask->Argument(0) : queryMask->Argument(1);
+    IrValue* node = FollowSingleUseIdentity(rawOperand);
+    for (IrValue* select : repairChain) {
+        for (unsigned step = 0u; step < 64u && node != nullptr && node != select; ++step) {
+            if (!DeadSingleUse(node)) return removedOps;
+            IrValue* inner = UnwrapHalfStep(node);
+            if (inner == nullptr) return removedOps;
+            ++removedOps;
+            node = FollowSingleUseIdentity(inner);
+        }
+        if (node != select || !DeadSingleUse(select)) return removedOps;
+        ++removedOps;
+        removedOps += DeadHalfArmOps(select->Argument(1), format);
+        node = FollowSingleUseIdentity(select->Argument(2));
+    }
+    return removedOps;
+}
+
+IrValue* LiftNanPredicateForFormat(IrProgram& program, IrBlock& block, IrInstructionList::iterator position, IrValue* query, const NanFormat& format) {
+    IrValue* repaired = NanSource(query, format);
+    if (repaired == nullptr) return nullptr;
     std::vector<IrValue*> predicates;
+    std::vector<IrValue*> repairChain;
     for (unsigned step = 0u; step < 64u && repaired != nullptr && repaired->Opcode() == IrOpcode::SelectU32 && repaired->ArgumentCount() == 3u && repaired->Flags<std::uint64_t>() == 0u; ++step) {
+        repairChain.push_back(repaired);
         IrValue* predicate = repaired->Argument(0)->Resolve();
         IrValue* source = NanSource(predicate, format);
         if (source != nullptr && source == NanBitsOf(repaired->Argument(2), format) && AlwaysNanBits(repaired->Argument(1), format)) {
@@ -408,17 +458,13 @@ IrValue* LiftNanPredicateForFormat(IrProgram& program, IrValue* query, const Nan
                 if (std::ranges::any_of(extra, [&](IrValue* existing) { return EquivalentPredicate(existing, condition, format); })) continue;
                 extra.push_back(condition);
             }
-            if (format.half) {
-                const std::size_t orCount = extra.size();
-                const std::size_t removedOps = queryMask->UseCount() == 1u ? 2u : 1u;
-                const bool onlyQueryUsesRepaired = queryMask->UseCount() == 1u && queryOperand == initialRepaired && initialRepaired->UseCount() == 1u;
-                if (orCount > removedOps && !onlyQueryUsesRepaired) return nullptr;
-            }
+            if (format.half && extra.size() > 1u && extra.size() > DeadRepairOpCount(query, repairChain, format)) return nullptr;
             for (IrValue* condition : extra) {
                 IrValue& combined = program.CreateValue(IrOpcode::LogicalOr, IrType::Bool);
                 combined.AddArgument(result);
                 combined.AddArgument(condition);
-                query->Parent()->InsertInstructionBefore(query, &combined);
+                block.Instructions().insert(position, &combined);
+                combined.SetParent(&block);
                 result = &combined;
             }
             return result;
@@ -432,10 +478,10 @@ IrValue* LiftNanPredicateForFormat(IrProgram& program, IrValue* query, const Nan
     return nullptr;
 }
 
-IrValue* LiftNanPredicate(IrProgram& program, IrValue* query) {
-    if (NanSource(query, F32NanFormat) != nullptr) return LiftNanPredicateForFormat(program, query, F32NanFormat);
+IrValue* LiftNanPredicate(IrProgram& program, IrBlock& block, IrInstructionList::iterator position, IrValue* query) {
+    if (NanSource(query, F32NanFormat) != nullptr) return LiftNanPredicateForFormat(program, block, position, query, F32NanFormat);
     if (IrValue* product = NormalProductNanPredicate16(query)) return product;
-    return LiftNanPredicateForFormat(program, query, F16NanFormat);
+    return LiftNanPredicateForFormat(program, block, position, query, F16NanFormat);
 }
 
 IrValue* NormalProductNanPredicate(IrValue* query) {
@@ -612,9 +658,11 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
     std::unordered_map<const IrValue*, IrValue*> replacements;
     std::vector<std::pair<IrValue*, IrValue*>> lifted;
     for (const auto& block : program.Blocks()) {
-        for (IrValue* inst : block->Instructions()) {
+        auto& instructions = block->Instructions();
+        for (auto it = instructions.begin(); it != instructions.end(); ++it) {
+            IrValue* inst = *it;
             if (!inst->HasUses()) continue;
-            if (IrValue* predicate = LiftNanPredicate(program, inst)) {
+            if (IrValue* predicate = LiftNanPredicate(program, *block, it, inst)) {
                 lifted.emplace_back(inst, predicate);
             }
         }
