@@ -19,7 +19,7 @@ LibreSsl3X509Extension CopyExtension(const LibreSsl3X509Extension* extension, co
     LibreSsl3X509Extension copy{};
     PreservedErrno guard;
     if (!GuestCopyIn_nid_no_patch(&copy, extension, sizeof(copy)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     return copy;
 }
 
