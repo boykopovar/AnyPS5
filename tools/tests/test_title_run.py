@@ -1490,6 +1490,11 @@ class PreparationTests(unittest.TestCase):
         out = self.root / "out"
         build = self.root / "build"
         build.mkdir()
+        source = self.root / "source"
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=AnyPS5", "-c", "user.email=anyps5@example.invalid", "-c", "commit.gpgsign=false",
+                        "commit", "-q", "--allow-empty", "-m", "source"], check=True)
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n", encoding="utf-8")
         done = subprocess.run([sys.executable, str(Path(title_run.__file__)), "--games", str(self.root / "games"), "--out", str(out),
                                "--build", str(build), "--runs", "1", "PPSA00001"],
                               capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"}, timeout=120)
@@ -1510,7 +1515,8 @@ class PreparationTests(unittest.TestCase):
             return work / title_id
 
         with patch.object(title_run, "prepare", side_effect=prepare) as prepared, \
-                patch.object(title_run, "Session") as session, patch("sys.stdout"):
+                patch.object(title_run, "Session") as session, patch("sys.stdout"), \
+                patch.object(title_run, "git", side_effect=lambda root, *args: "abc1234" if args[0] == "rev-parse" else ""):
             session.return_value.alive.return_value = False
             session.return_value.exit_code.return_value = 0
             result = title_run.main(["--games", str(games), "--out", str(out), "--runs", "2", first, second, first])
@@ -1545,6 +1551,7 @@ class PreparationTests(unittest.TestCase):
         with tempfile.TemporaryFile("w+", encoding="utf-8") as stdout, tempfile.TemporaryFile("w+", encoding="utf-8") as stderr:
             with unittest.mock.patch.object(title_run, "prepare", side_effect=prepare), \
                     unittest.mock.patch.object(title_run, "run_title", side_effect=run_title), \
+                    unittest.mock.patch.object(title_run, "git", side_effect=lambda root, *args: "abc1234" if args[0] == "rev-parse" else ""), \
                     unittest.mock.patch("sys.stdout", stdout), unittest.mock.patch("sys.stderr", stderr):
                 title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--build", str(self.root / "build"), "--titles", str(titles),
                                 "--runs", "2", "--compare", str(previous), "--json", "PPSA00001"])
