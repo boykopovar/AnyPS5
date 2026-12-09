@@ -519,7 +519,7 @@ int Run(const int argc, char* argv[]) {
         for (std::size_t index = 0; index < outputPaths.size(); ++index) {
             if (!args.dryRun && std::filesystem::is_fifo(outputPaths[index]))
                 throw Domain::RelinkerException("Output is a FIFO: " + Io::Utf8Path(outputPaths[index]));
-            canonicalOutputPaths[index] = Io::WeaklyCanonicalPath(outputPaths[index]);
+            if (outputPaths.size() > 1) canonicalOutputPaths[index] = Io::WeaklyCanonicalPath(outputPaths[index]);
             for (std::size_t previous = 0; previous < index; ++previous) {
                 const auto& first = outputPaths[index];
                 const auto& second = outputPaths[previous];

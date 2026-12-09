@@ -90,7 +90,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
     if (hasPrx) directories.push_back(prx);
     const auto automaticDirectories = directories.size();
     std::vector<std::filesystem::path> runtimeDirectories;
-    const auto canonicalRoot = Io::CanonicalPath(root);
+    const auto canonicalRoot = moduleDirectories.empty() ? std::filesystem::path{} : Io::CanonicalPath(root);
     for (const auto& name : moduleDirectories) {
         const auto relative = Io::NativePath(name).lexically_normal();
         if (relative.empty() || relative.has_root_path() || *relative.begin() == "..")
