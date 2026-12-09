@@ -135,7 +135,7 @@ def compilation_database(text, source, skip_empty_commands=False):
     return commands
 
 
-def ninja_for_build(build):
+def ninja_build(build):
     try:
         lines = (build / "CMakeCache.txt").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
@@ -144,14 +144,16 @@ def ninja_for_build(build):
     for line in lines:
         key, separator, value = line.partition("=")
         name = key.partition(":")[0]
-        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM"):
+        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES"):
             values[name] = value
+    generator = values.get("CMAKE_GENERATOR")
     program = values.get("CMAKE_MAKE_PROGRAM", "")
-    if values.get("CMAKE_GENERATOR") in ("Ninja", "Ninja Multi-Config") and program and not program.endswith("-NOTFOUND"):
+    executable = None
+    if generator in ("Ninja", "Ninja Multi-Config") and program and not program.endswith("-NOTFOUND"):
         executable = shutil.which(program)
-        if executable is not None:
-            return executable
-    return shutil.which("ninja")
+    configurations = values.get("CMAKE_CONFIGURATION_TYPES", "") if generator == "Ninja Multi-Config" else ""
+    manifests = [("-f", f"build-{configuration}.ninja") for configuration in configurations.split(";") if configuration]
+    return executable or shutil.which("ninja"), manifests or [()]
 
 
 def entries(build):
@@ -160,13 +162,22 @@ def entries(build):
     manifest = build / "compile_commands.json"
     if manifest.is_file():
         return compilation_database(manifest.read_text(encoding="utf-8-sig"), manifest)
-    ninja = ninja_for_build(build)
+    ninja, manifests = ninja_build(build)
     if ninja is None:
         raise ValueError(f"no {manifest} and ninja is not on PATH")
-    result = capture([ninja, "-C", str(build), "-t", "compdb", "-x"], encoding=ninja_encoding(ninja))
-    if result.returncode != 0:
-        raise ValueError(f"ninja -t compdb: {result.stderr.strip()}")
-    return compilation_database(result.stdout, "ninja -t compdb", skip_empty_commands=True)
+    encoding = ninja_encoding(ninja)
+    unique = {}
+    for options in manifests:
+        label = " ".join(("ninja", *options, "-t", "compdb"))
+        result = capture([ninja, "-C", str(build), *options, "-t", "compdb", "-x"], encoding=encoding)
+        if result.returncode != 0:
+            raise ValueError(f"{label}: {result.stderr.strip()}")
+        database = compilation_database(result.stdout, label, skip_empty_commands=True)
+        if len(manifests) == 1:
+            return database
+        for entry in database:
+            unique.setdefault(json.dumps(entry, sort_keys=True), entry)
+    return list(unique.values())
 
 
 def entry_key(entry, root, resolve=real):
@@ -603,33 +614,35 @@ def compilation_output(entry):
 def ninja_header_owners(build, outputs, headers, normalize):
     from select_tests import dependency_path
 
-    program = ninja_for_build(build)
+    program, manifests = ninja_build(build)
     if program is None:
         raise ValueError("--headers needs Ninja and a built Ninja project")
-    result = subprocess.run([program, "-C", str(build), "-t", "deps"], capture_output=True)
-    if result.returncode:
-        detail = result.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"ninja -t deps failed with exit code {result.returncode}: {detail}")
     recorded = {}
     stale = set()
-    current = None
-    for line in result.stdout.splitlines():
-        if line.startswith(b"    ") and current is not None:
-            header = normalize(build, dependency_path(line[4:], build))
-            if header in headers:
-                current.add(header)
-            continue
+    for options in manifests:
+        result = subprocess.run([program, "-C", str(build), *options, "-t", "deps"], capture_output=True)
+        if result.returncode:
+            label = " ".join(("ninja", *options, "-t", "deps"))
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"{label} failed with exit code {result.returncode}: {detail}")
         current = None
-        name, separator, status = line.rpartition(b": #deps ")
-        if not separator:
-            continue
-        output = normalize(build, dependency_path(name, build))
-        if output not in outputs:
-            continue
-        if status.endswith(b" (VALID)"):
-            current = recorded.setdefault(output, set())
-        elif status.endswith(b" (STALE)"):
-            stale.add(output)
+        for line in result.stdout.splitlines():
+            if line.startswith(b"    ") and current is not None:
+                header = normalize(build, dependency_path(line[4:], build))
+                if header in headers:
+                    current.add(header)
+                continue
+            current = None
+            name, separator, status = line.rpartition(b": #deps ")
+            if not separator:
+                continue
+            output = normalize(build, dependency_path(name, build))
+            if output not in outputs:
+                continue
+            if status.endswith(b" (VALID)"):
+                current = recorded.setdefault(output, set())
+            elif status.endswith(b" (STALE)"):
+                stale.add(output)
     return recorded, stale
 
 

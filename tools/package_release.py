@@ -160,6 +160,10 @@ def package(platform, build, output, version):
     licenses = []
     if "libSceJemspace.prx" in expected:
         licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
+    if "libcurl.prx" in expected:
+        licenses.append((ROOT / "3rdparty/curl/COPYING", "libs/licenses/curl.txt"))
+    if expected & {"libcurl.prx", "libSceHttp2.prx"}:
+        licenses.append((ROOT / "3rdparty/nghttp2/COPYING", "libs/licenses/nghttp2.txt"))
     if "libharfbuzz.prx" in expected:
         licenses.append((ROOT / "3rdparty/harfbuzz/COPYING", "libs/licenses/harfbuzz.txt"))
         licenses.append((ROOT / "3rdparty/harfbuzz/src/ms-use/COPYING", "libs/licenses/harfbuzz-ms-use.txt"))
@@ -183,9 +187,24 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/opus/COPYING", "libs/licenses/opus.txt"))
     if "libSceNKWebKit.prx" in expected:
         licenses.append((ROOT / "3rdparty/quickjs/LICENSE", "libs/licenses/quickjs.txt"))
+    needs_jpeg_notices = bool(expected & {"libSceAgcDriver.prx", "libSceImageUtil.prx", "libSceJpegDec.prx",
+                                          "libSceJpegEnc.prx", "libSceJpegParser.prx",
+                                          "libSceNKWebKitRequirements.prx", "libSceZlib.prx"})
+    if needs_jpeg_notices:
+        for name in ("LICENSE.md", "README.ijg"):
+            licenses.append((ROOT / "3rdparty/libjpeg-turbo" / name, "libs/licenses/libjpeg-turbo/" + name))
     if "libSceNKWebKitRequirements.prx" in expected:
-        licenses.append((ROOT / "3rdparty/sqlite/LICENSE.md", "libs/licenses/sqlite.txt"))
-        licenses.append((ROOT / "3rdparty/libwpe/COPYING", "libs/licenses/libwpe.txt"))
+        licenses.extend((ROOT / "3rdparty" / source, "libs/licenses/" + destination) for source, destination in (
+            ("sqlite/LICENSE.md", "sqlite.txt"),
+            ("libwpe/COPYING", "libwpe.txt"),
+            ("libpsl/COPYING", "libpsl/COPYING"),
+            ("libpsl/src/LICENSE.chromium", "libpsl/LICENSE.chromium"),
+            ("libpsl/list/LICENSE", "libpsl/list/LICENSE"),
+            ("libpsl/list/public_suffix_list.dat", "libpsl/list/public_suffix_list.dat"),
+            ("libxml2/Copyright", "libxml2/Copyright"),
+        ))
+        notices = ROOT / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt"
+        licenses.append((notices, "libs/licenses/libxml2/NOTICES.txt"))
     if "libfontconfig.prx" in expected:
         licenses.append((ROOT / "3rdparty/fontconfig/COPYING", "libs/licenses/fontconfig.txt"))
         licenses.append((ROOT / "core/libs/prx/libfontconfig/Unicode-LICENSE.txt", "libs/licenses/fontconfig-unicode.txt"))
@@ -251,6 +270,11 @@ def package(platform, build, output, version):
             with attribution.open("w", encoding="utf-8", newline="\n") as notice:
                 notice.write("This software is based in part on the work of the FreeType Team.\nhttps://freetype.org/\n")
             licenses.append((attribution, "libs/licenses/freetype-attribution.txt"))
+        if needs_jpeg_notices:
+            jpeg_attribution = staging / "jpeg-attribution.txt"
+            with jpeg_attribution.open("w", encoding="utf-8", newline="\n") as notice:
+                notice.write("This software is based in part on the work of the Independent JPEG Group.\n")
+            licenses.append((jpeg_attribution, "libs/licenses/libjpeg-turbo/attribution.txt"))
         for stem, entries in archives.items():
             with zipfile.ZipFile(staging / (stem + ".zip"), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
                 for source, destination in entries + licenses:
@@ -259,6 +283,8 @@ def package(platform, build, output, version):
         shutil.copy2(binary, staging / asset)
         if needs_freetype_notices:
             attribution.unlink()
+        if needs_jpeg_notices:
+            jpeg_attribution.unlink()
         promote_native_assets(staging, output)
 
 

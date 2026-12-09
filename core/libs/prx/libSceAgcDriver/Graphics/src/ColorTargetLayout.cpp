@@ -213,6 +213,49 @@ std::size_t ColorTargetLayout::Offset(std::uint32_t x, std::uint32_t y) const {
     return offset(x, y);
 }
 
+ColorAxisOffsets ColorTargetLayout::AxisOffsets() const {
+    ColorAxisOffsets axes;
+    axes.xBlock.resize(width);
+    axes.yBlock.resize(height);
+    axes.xSwizzle.assign(width, 0u);
+    axes.ySwizzle.assign(height, 0u);
+    if (ColorTileModeIsLinear(mode)) {
+        for (std::uint32_t x = 0; x < width; ++x) axes.xBlock[x] = static_cast<std::size_t>(x) * elementBytes;
+        for (std::uint32_t y = 0; y < height; ++y) axes.yBlock[y] = static_cast<std::size_t>(y) * pitch * elementBytes;
+        return axes;
+    }
+    axes.pipeBankXor = pipeBankXor;
+    for (std::uint32_t x = 0; x < width; ++x) {
+        axes.xBlock[x] = static_cast<std::size_t>(x / blockWidth) * blockBytes;
+        std::uint32_t swizzle = 0;
+        if (gcn) {
+            for (std::uint32_t bit = 0; bit < 16u; ++bit) swizzle |= parity(x & gcnEquation[bit] & 0xfffu) << bit;
+        } else {
+            swizzle = xOffsets[x % blockWidth];
+            if (equation != nullptr) {
+                const auto highX = (x & ~(blockWidth - 1u)) & 0xfffu;
+                for (std::uint32_t bit = 0; bit < 16u; ++bit) swizzle ^= parity(highX & equation->bits[bit]) << bit;
+            }
+        }
+        axes.xSwizzle[x] = swizzle;
+    }
+    for (std::uint32_t y = 0; y < height; ++y) {
+        axes.yBlock[y] = static_cast<std::size_t>(y / blockHeight) * (pitch / blockWidth) * blockBytes;
+        std::uint32_t swizzle = 0;
+        if (gcn) {
+            for (std::uint32_t bit = 0; bit < 16u; ++bit) swizzle |= parity((y << 12u) & gcnEquation[bit] & 0xfff000u) << bit;
+        } else {
+            swizzle = yOffsets[y % blockHeight];
+            if (equation != nullptr) {
+                const auto highY = ((y & ~(blockHeight - 1u)) << 12u) & 0xfff000u;
+                for (std::uint32_t bit = 0; bit < 16u; ++bit) swizzle ^= parity(highY & equation->bits[bit]) << bit;
+            }
+        }
+        axes.ySwizzle[y] = swizzle;
+    }
+    return axes;
+}
+
 void ColorTargetLayout::Detile(std::span<const std::byte> source, std::span<std::byte> destination) const {
     require(source.size() == Bytes() && destination.size() == LinearBytes(), "AGC graphics: color detile buffer size mismatch");
     for (std::uint32_t y = 0; y < height; ++y) {
