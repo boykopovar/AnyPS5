@@ -1437,6 +1437,8 @@ void TeardownCheckpointMarkers() noexcept {
 
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
+    std::atomic<std::uint64_t> reached{0};
+    std::atomic<bool> watching{true};
     std::atomic<bool> stop{false};
     std::atomic<std::uint32_t> wakes{0};
     std::thread thread;
@@ -1461,11 +1463,13 @@ struct Recorder::ProgressWatcher {
                 if (result == VK_TIMEOUT) continue;
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
+                    watching.store(false, std::memory_order_release);
                     return;
                 }
                 std::uint64_t value = target;
                 if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
+                reached.store(seen, std::memory_order_release);
                 KernelWakeSleepers_nid_no_patch();
             }
         });
@@ -4665,6 +4669,11 @@ std::uint64_t Recorder::readTimeline() const {
 
 bool Recorder::SubmittedWorkRunning() const {
     if (inFlight.empty()) return false;
+    const auto newest = inFlight.back()->serial;
+    if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
+        reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
+        return newest > reachedSerial;
+    }
     return !gpuDone(*inFlight.back());
 }
 
