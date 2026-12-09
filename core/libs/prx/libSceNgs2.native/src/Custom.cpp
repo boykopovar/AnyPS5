@@ -471,7 +471,7 @@ static void ApplyMasteringModuleParam(Ngs2Voice& voice, const Ngs2VoiceParamHead
     }
 }
 
-static void SetSubmixerFilter(Ngs2Voice& voice, const Ngs2SamplerVoiceFilterParam& param) {
+static void SetCustomFilter(Ngs2Voice& voice, const Ngs2SamplerVoiceFilterParam& param) {
     auto& filter = voice.customFilter[param.index];
     if (param.type == 0 || param.type >= 11 + !PS4_LIBRARY) {
         filter = {};
@@ -818,13 +818,10 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         } else {
             throw Ngs2ReturnCode{SCE_NGS2_ERROR_PS4_INVALID_VOICE_CONTROL_SIZE};
         }
-        if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
-            SetSubmixerFilter(voice, filter);
+        const bool followsEffect = std::any_of(modules.begin(), modules.begin() + index, [](std::uint32_t id) { return id != SCE_NGS2_CUSTOM_MODULE_ID_FILTER; });
+        if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || followsEffect) {
+            SetCustomFilter(voice, filter);
             return;
-        }
-        if (filter.type >= 1 && filter.type <= 10 &&
-            std::any_of(modules.begin(), modules.begin() + index, [](std::uint32_t id) { return id != SCE_NGS2_CUSTOM_MODULE_ID_FILTER; })) {
-            throw std::runtime_error("NGS2: a custom filter module after another module is not implemented");
         }
         Ngs2SetFilter(voice, filter);
         return;
@@ -855,7 +852,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         filter.reserved[1] = custom.param.fcq.reserved2;
         if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
             if (filter.type >= 12) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_FILTER_TYPE};
-            SetSubmixerFilter(voice, filter);
+            SetCustomFilter(voice, filter);
             return;
         }
         Ngs2SetFilter(voice, filter);
@@ -923,7 +920,8 @@ void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t samp
             ProcessChannelMixer(voice, m, grain);
             continue;
         }
-        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_FILTER && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
+        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_FILTER &&
+            (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || (PS4_LIBRARY && voice.customFilter[m].enabled))) {
             ProcessFilter(voice, m, grain, sampleRate);
             continue;
         }
