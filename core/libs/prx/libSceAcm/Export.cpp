@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <memory>
 #include <mutex>
 #include <numbers>
 #include <numeric>
@@ -29,9 +30,22 @@ constexpr int SCE_ACM_ERROR_BATCH_FULL = static_cast<int>(0x81940009);
 constexpr int SCE_ACM_ERROR_ALIGNMENT = static_cast<int>(0x8194000A);
 constexpr std::size_t ReverbDescriptorSize = 0x280;
 
+struct AcmContext {
+    std::mutex mutex;
+    std::uint64_t completed = 0;
+    bool destroyed = false;
+};
+
 std::mutex g_mutex;
-std::unordered_map<AcmContextId, std::uint64_t> g_contexts;
+std::unordered_map<AcmContextId, std::shared_ptr<AcmContext>> g_contexts;
 std::atomic<AcmContextId> g_nextContext{1};
+std::atomic<void (*)()> g_destroyWaitHook{nullptr};
+
+std::shared_ptr<AcmContext> FindContext(AcmContextId id) {
+    std::lock_guard lock(g_mutex);
+    const auto found = g_contexts.find(id);
+    return found == g_contexts.end() ? nullptr : found->second;
+}
 
 struct ReverbEntry {
     const void* samples;
@@ -248,7 +262,7 @@ BatchResult ParseTransformJob(CommandReader& reader, std::uint64_t header, Parse
         if (splitOutput) spans[3] = {addresses[3], outputBytes / 2};
         job.transforms.push_back(spans);
     }
-    if (job.transforms.empty() || job.inverse || !job.halfInput) return BatchResult::Unsupported;
+    if (job.transforms.empty() || (!job.inverse && !job.halfInput)) return BatchResult::Unsupported;
     if (header >> 16) {
         bool real = job.halfInput;
         bool pairedOutput = job.splitOutput;
@@ -344,7 +358,7 @@ const std::array<std::complex<double>, MaxPoints / 2>& Twiddles() {
     return table;
 }
 
-void Fft(std::vector<std::complex<double>>& data) {
+void Fft(std::vector<std::complex<double>>& data, bool inverse) {
     const std::size_t count = data.size();
     const auto& twiddles = Twiddles();
     for (std::size_t index = 1, swapped = 0; index < count; ++index) {
@@ -356,7 +370,7 @@ void Fft(std::vector<std::complex<double>>& data) {
     for (std::size_t length = 2; length <= count; length <<= 1) {
         const std::size_t stride = MaxPoints / length;
         for (std::size_t step = 0; step < length / 2; ++step) {
-            const auto twiddle = twiddles[step * stride];
+            const auto twiddle = inverse ? std::conj(twiddles[step * stride]) : twiddles[step * stride];
             for (std::size_t start = 0; start < count; start += length) {
                 const auto even = data[start + step];
                 const auto odd = data[start + step + length / 2] * twiddle;
@@ -388,13 +402,24 @@ BatchResult ExecuteTransformJob(const TransformJob& job) {
         for (std::uint64_t index = 0; index < filled / inputSize; ++index) {
             values[index] = LoadScalar(raw.data() + index * inputSize, job.inputFormat);
         }
-        for (std::uint32_t index = 0; index < points; ++index) data[index] = values[index];
-        Fft(data);
-        values[0] = data[0].real();
-        values[1] = data[points / 2].real();
-        for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
-            values[2 * bin] = data[bin].real();
-            values[2 * bin + 1] = data[bin].imag();
+        if (job.inverse) {
+            data[0] = values[0];
+            data[points / 2] = values[1];
+            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
+                data[bin] = {values[2 * bin], values[2 * bin + 1]};
+                data[points - bin] = std::conj(data[bin]);
+            }
+            Fft(data, true);
+            for (std::uint32_t index = 0; index < points; ++index) values[index] = data[index].real() / points;
+        } else {
+            for (std::uint32_t index = 0; index < points; ++index) data[index] = values[index];
+            Fft(data, false);
+            values[0] = data[0].real();
+            values[1] = data[points / 2].real();
+            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
+                values[2 * bin] = data[bin].real();
+                values[2 * bin + 1] = data[bin].imag();
+            }
         }
         for (std::uint32_t index = 0; index < points; ++index) StoreScalar(raw.data() + index * outputSize, job.outputFormat, values[index]);
         std::uint64_t written = 0;
@@ -893,22 +918,24 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput_2() {
 
 int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_commands, size_t batch_size, AcmBatchError* batch_error, AcmBatchId* batch) {
     if (!batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto state = g_contexts.find(context);
-    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
-    return SubmitBatch(__func__, {const_cast<void*>(batch_commands), batch_size, batch_size}, state->second, batch);
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    return SubmitBatch(__func__, {const_cast<void*>(batch_commands), batch_size, batch_size}, state->completed, batch);
 }
 
 int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const AcmBatchInfo* const batch_info[], AcmBatchError* batch_error, AcmBatchId* batch) {
     if (!batch_info || !batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto state = g_contexts.find(context);
-    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
     if (mode == 0) {
         const AcmBatchInfo* address = nullptr;
         AcmBatchInfo descriptor{};
         if (!loadGuest(address, batch_info) || (address && !loadGuest(descriptor, address))) return SCE_ACM_ERROR_BAD_POINTER;
-        return SubmitBatch(__func__, descriptor, state->second, batch);
+        return SubmitBatch(__func__, descriptor, state->completed, batch);
     }
     const auto arrayBytes = static_cast<std::size_t>(mode) * sizeof(*batch_info);
     if (!GuestReadable_nid_no_patch(batch_info, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;
@@ -917,15 +944,16 @@ int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const
         AcmBatchInfo descriptor{};
         if (!loadGuest(address, batch_info + index) || !loadGuest(descriptor, address) || !ReadableBatch(descriptor)) return SCE_ACM_ERROR_BAD_POINTER;
     }
-    return PublishBatchId(state->second, batch);
+    return PublishBatchId(state->completed, batch);
 }
 
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
     (void)timeout;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto state = g_contexts.find(context);
-    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
-    if (batch == 0 || batch > state->second) NotImplemented_nid_no_patch(__func__);
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (batch == 0 || batch > state->completed) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -935,7 +963,7 @@ int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
     while (id == 0) id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_contexts.emplace(id, 0);
+        g_contexts.emplace(id, std::make_shared<AcmContext>());
     }
     const bool copied = GuestCopyOut_nid_no_patch(context, &id, sizeof(id));
     if (!copied) {
@@ -946,12 +974,21 @@ int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
     return 0;
 }
 
+void AcmSetDestroyWaitHook_nid_no_patch(void (*hook)()) {
+    g_destroyWaitHook.store(hook, std::memory_order_release);
+}
+
 int APS5_VABI sceAcmContextDestroy(AcmContextId context) {
     if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_contexts.find(context);
-    if (it == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
-    g_contexts.erase(it);
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::unique_lock contextLock(state->mutex, std::defer_lock);
+    if (const auto hook = g_destroyWaitHook.load(std::memory_order_acquire); hook && !contextLock.try_lock()) hook();
+    if (!contextLock.owns_lock()) contextLock.lock();
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard registryLock(g_mutex);
+    state->destroyed = true;
+    g_contexts.erase(context);
     return 0;
 }
 
