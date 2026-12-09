@@ -49,6 +49,8 @@ python3 tools/frame_timing_report.py "/path/to/title working directory/frame-tim
 ```
 
 
+Use `--from` and `--to` for inclusive offsets in seconds from the first logged flip. Exit status 1 means the
+window contains no logged flips. A window with flips can still report no stages if `--match` filters them all out.
 The match is a case-sensitive substring of the stage name and limits the displayed stages. The denominator for
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
@@ -98,6 +100,10 @@ python tools/symbolize_samples.py later.collapsed.txt --libs path/to/runtime --s
 
 `--require-matching-window` requires matching module records in both snapshots and rejects decreasing sample counters.
 Take both snapshots from the same process because these checks cannot establish that the snapshots came from one run.
+Add `--out window.stacks.txt` to write the symbolized stack counts for that interval. This needs collapsed-stack
+input. Keep the output path separate from both sample snapshots and the runtime modules. An interval with no
+new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
+Omit `--out` to inspect the sample count for that interval.
 
 ## Performance captures
 
@@ -155,3 +161,6 @@ Each selector must match exactly one row. For example:
 ```sh
 python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-trace-before.json.gz --candidate-trace aps5-trace-after.json.gz
 ```
+
+A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
+both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
