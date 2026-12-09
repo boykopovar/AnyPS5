@@ -622,6 +622,28 @@ class AbRotationTests(unittest.TestCase):
         self.assertEqual(busy["noise"]["n"], 4)
         self.assertNotIn("arm", busy)
 
+    def test_cli_names_the_only_non_default_arm(self):
+        rotated = plan_log(["A", "X"], True, 2, {"X": 10.0})
+        partial = plan_log(["A", "B", "X"], False, 1, {"B": 10.0})
+        partial = partial[:next(index for index, line in enumerate(partial)
+                                if line.startswith("[ab] phase X "))]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            for lines, arm in ((rotated, "X"), (partial, "B")):
+                with self.subTest(arm=arm):
+                    path.write_text("".join(lines), encoding="utf-8")
+                    command = [sys.executable, ab_split.__file__, str(path)]
+                    completed = subprocess.run([*command, "--json"], capture_output=True, text=True, check=True)
+                    rows = json.loads(completed.stdout)["metrics"]
+                    busy, = (row for row in rows if row["metric"].startswith("GPU busy ms/frame"))
+                    self.assertEqual(busy["metric"], f"GPU busy ms/frame [{arm}]")
+                    self.assertEqual(busy["arm"], arm)
+                    rendered = subprocess.run(command, capture_output=True, text=True, check=True)
+                    self.assertIn(f"GPU busy ms/frame [{arm}]", rendered.stdout)
+                    csv_tool = Path(ab_split.__file__).with_name("ab_split_csv.py")
+                    csv_result = subprocess.run([sys.executable, csv_tool, path], capture_output=True, text=True, check=True)
+                    self.assertIn(f"GPU busy ms/frame [{arm}]", csv_result.stdout)
+
     def test_two_arms_with_rotation_pair_b_only_with_the_a_of_its_cycle(self):
         phases = [{"kind": kind, "index": index} for index, kind in enumerate("ABBAABBA")]
         values = [0.0, 11.0, 20.0, 3.0, 4.0, 15.0, 24.0, 7.0]
