@@ -100,6 +100,10 @@ int main(int argc, char** argv) {
             std::cout << "bindless images: skipped, the device lacks the descriptor indexing features for the bindless descriptor heap\n";
             return VulkanTestSkipped;
         }
+        if (heap && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
+            std::cout << "bindless images: skipped, unproven on CPU Vulkan (llvmpipe): it faults on a raw-address load that no invocation takes (issue #29543)\n";
+            return VulkanTestSkipped;
+        }
         const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
         if (device->BindlessImagesEnabled() && lazy != nullptr && std::string_view(lazy) == "1") Run(*device, heap, true);
         Run(*device, heap);
