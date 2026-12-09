@@ -23,6 +23,9 @@ void TestPreInitializationBounds() {
         Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
         Require(scePadGetTriggerEffectState(handle, &info) == PAD_ERROR_NOT_INITIALIZED);
     }
+    Require(scePadVrControllerGetTriggerEffectState(1, 2, &info) == PAD_ERROR_NOT_INITIALIZED);
+    Require(scePadVrControllerGetTriggerEffectStates(1, 2, &info) == PAD_ERROR_NOT_INITIALIZED);
+    Require(scePadVrControllerGetDeviceInformation(1, nullptr) == PAD_ERROR_INVALID_ARG);
 }
 
 void TestPostInitializationUnopenedHandleBounds() {
@@ -152,26 +155,13 @@ void TestSpecialAndRemotePortBehavior() {
     Require(scePadGetTriggerEffectState(remote, &remoteInfo) == PAD_ERROR_INVALID_HANDLE);
 }
 
-void TestRelatedTriggerStubsThrow() {
+void TestRelatedTriggerStubsRejectVr() {
     PadTriggerEffectStateInformation info{};
+    Require(scePadVrControllerGetTriggerEffectState(1, 2, &info) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadVrControllerGetTriggerEffectStates(1, 2, &info) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadVrControllerGetTriggerEffectState(1, 2, nullptr) == PAD_ERROR_INVALID_ARG);
 
     bool caught = false;
-    try {
-        scePadVrControllerGetTriggerEffectState(1, 2, &info);
-    } catch (...) {
-        caught = true;
-    }
-    Require(caught);
-
-    caught = false;
-    try {
-        scePadVrControllerGetTriggerEffectStates(1, 2, &info);
-    } catch (...) {
-        caught = true;
-    }
-    Require(caught);
-
-    caught = false;
     try {
         scePadGetTriggerEffectInternalState(1, nullptr);
     } catch (...) {
@@ -189,6 +179,6 @@ int main() {
     TestTriggerStatusClearAndDisconnectPersistence();
     TestMultiControllerPortIsolation();
     TestSpecialAndRemotePortBehavior();
-    TestRelatedTriggerStubsThrow();
+    TestRelatedTriggerStubsRejectVr();
     return 0;
 }

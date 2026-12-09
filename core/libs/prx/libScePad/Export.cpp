@@ -156,19 +156,27 @@ int APS5_VABI scePadClose_nid_postfix(int handle) {
  return PAD_OK;
 }
 
+static int VrControllerUnavailable() {
+    return Pad::IsInitialized() ? PAD_ERROR_INVALID_HANDLE : PAD_ERROR_NOT_INITIALIZED;
+}
+
 int APS5_VABI scePadVrControllerSetVibration(std::int32_t handle, std::uint8_t intensity) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    (void)handle;
+    (void)intensity;
+    return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadVrControllerSetVibrationMode(std::int32_t handle, std::uint32_t mode) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    (void)handle;
+    (void)mode;
+    return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadVrControllerReadCombinedState(std::int32_t leftHandle, std::int32_t rightHandle, PadVrControllerCombinedState* state) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    (void)leftHandle;
+    (void)rightHandle;
+    if (state == nullptr) return PAD_ERROR_INVALID_ARG;
+    return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadDeviceClassGetExtendedInformation(int handle, PadDeviceClassExtendedInformation* info) {
@@ -589,35 +597,41 @@ int APS5_VABI scePadSetVibrationTriggerEffectWeakWhileEmbeddedMicInUse(bool enab
 }
 
 int APS5_VABI scePadVrControllerGetDeviceInformation(std::int32_t handle, PadVrControllerDeviceInformation* info) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ (void)handle;
+ if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+ return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadVrControllerRead(std::int32_t handle, PadVrControllerData* data, std::int32_t count) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ (void)handle;
+ if (data == nullptr || count < 1) return PAD_ERROR_INVALID_ARG;
+ return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadVrControllerGetTriggerEffectState(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ (void)leftHandle;
+ (void)rightHandle;
+ if (states == nullptr) return PAD_ERROR_INVALID_ARG;
+ return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadVrControllerReadState(int handle, PadVrControllerData* state) {
  (void)handle;
- (void)state;
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ if (state == nullptr) return PAD_ERROR_INVALID_ARG;
+ return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffect(std::int32_t handle, const PadVrTriggerEffect* effect) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ (void)handle;
+ if (effect == nullptr) return PAD_ERROR_INVALID_ARG;
+ return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadVrControllerSetTriggerEffects(std::int32_t leftHandle, std::int32_t rightHandle, const PadVrTriggerEffects* effects) {
- NotImplemented_nid_no_patch(__func__);
- return 0;
+ (void)leftHandle;
+ (void)rightHandle;
+ if (effects == nullptr) return PAD_ERROR_INVALID_ARG;
+ return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadIsRemoteController(int handle, bool* remote) {
@@ -643,8 +657,10 @@ int APS5_VABI scePadUnknown_n3kSX62fgNo() {
 }
 
 int APS5_VABI scePadVrControllerGetTriggerEffectStates(std::int32_t leftHandle, std::int32_t rightHandle, PadTriggerEffectStateInformation* states) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    (void)leftHandle;
+    (void)rightHandle;
+    if (states == nullptr) return PAD_ERROR_INVALID_ARG;
+    return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadGetAccessibilityControllerState(int handle, std::uint32_t* state) {
@@ -1070,8 +1086,8 @@ int APS5_VABI scePadSetSavedSettingInfo(std::int32_t handle, const PadSavedSetti
 }
 
 int APS5_VABI scePadVrControllerGetPhysicalUsbConnectionStatus(PadVrUsbConnectionStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (status == nullptr) return PAD_ERROR_INVALID_ARG;
+    return VrControllerUnavailable();
 }
 
 int APS5_VABI scePadParseUniqueDataLeonardo(std::int32_t handle, const PadLeonardoData* data, PadLeonardoUniqueData* uniqueData) {
