@@ -159,4 +159,3 @@ extern "C" LibreSsl3EvpPkey* APS5_VABI X509_get_pubkey_nid_disambig1_nid_postfix
     if (key) EVP_PKEY_up_ref_nid_postfix(key);
     return key;
 }
-APS5_EXPORT("vY2bEjTQwD4", X509_get_pubkey_nid_disambig1_nid_postfix);
