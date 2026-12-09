@@ -52,6 +52,10 @@ SceV2StreamManipulator Make(int kind, std::int64_t argument) {
 }
 
 int main() {
+    if (_ZNSt8__sce_v27_BADOFFE_nid_postfix != -1) {
+        std::fputs("sce v2 bad stream offset is not -1\n", stderr);
+        return EXIT_FAILURE;
+    }
     for (const auto& entry : Cases) {
         std::uint64_t words[9];
         for (int i = 0; i < 9; ++i) words[i] = 0x1111111111111111ULL * static_cast<std::uint64_t>(i + 1);

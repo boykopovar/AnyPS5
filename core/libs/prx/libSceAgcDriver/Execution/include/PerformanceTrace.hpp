@@ -275,6 +275,7 @@ public:
         std::uint64_t eventsLost = 0;
         std::optional<Clock::time_point> eventsFullAt;
         bool totalsFull = false;
+        std::optional<Clock::duration> cpu;
     };
 
     inline static const std::atomic<bool> AlwaysBuffering{true};
@@ -405,6 +406,7 @@ struct TraceSummary {
     std::optional<std::pair<double, double>> interval;
     std::optional<TraceHost> host;
     std::optional<TraceTitle> title;
+    std::optional<std::chrono::steady_clock::duration> processCpu;
 };
 
 struct TraceBenchInterval {
@@ -744,6 +746,21 @@ public:
         output += ",\"presents\":" + std::to_string(count);
         output += ",\"frame_ms\":{\"p50\":" + number(percentile(0.5)) + ",\"p90\":" + number(percentile(0.9)) + ",\"p99\":" + number(percentile(0.99)) + ",\"max\":" + number(frames.empty() ? 0.0 : frames.back()) + "}";
         output += ",\"gpu_busy_ms_per_present\":" + number(summary.gpuBusyMs * perPresent);
+        if (summary.processCpu) output += ",\"process_cpu_ms_per_present\":" + number(milliseconds(*summary.processCpu) * perPresent);
+        std::map<std::string, Clock::duration> threadCpu;
+        for (const auto& thread : threads)
+            if (thread.cpu) threadCpu[thread.name] += *thread.cpu;
+        if (summary.processCpu || !threadCpu.empty()) {
+            output += ",\"thread_cpu_ms_per_present\":{";
+            bool firstCpu = true;
+            for (const auto& [name, length] : threadCpu) {
+                if (!firstCpu) output += ',';
+                firstCpu = false;
+                AppendString(output, name);
+                output += ':' + number(milliseconds(length) * perPresent);
+            }
+            output += '}';
+        }
 
         output += ",\"worker_busy_pct\":{";
         bool firstWorker = true;

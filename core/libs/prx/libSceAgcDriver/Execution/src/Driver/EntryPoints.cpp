@@ -188,6 +188,10 @@ extern "C" bool AgcDriverRewindTailsUnread_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().RewindTailsUnread();
 }
 
+extern "C" void AgcDriverResetReplayQueueState_nid_no_patch() {
+    AgcDriver::DriverDetail::Driver::Get().ResetReplayQueueState();
+}
+
 extern "C" void AgcDriverCheckFailure_nid_postfix() {
     AgcDriver::DriverDetail::Driver::Get().CheckFailure();
 }

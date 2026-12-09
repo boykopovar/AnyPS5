@@ -90,7 +90,11 @@ NAMESPACE = re.compile(r"\bnamespace\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:inli
 LINKAGE = re.compile(r'\bextern\s*""\s*$')
 ALIGNMENT_LIMIT = 8192
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
-FENCE = re.compile(r"^ {0,3}(```|~~~).*?^ {0,3}\1[ \t]*\r?$|^ {0,3}(?:```|~~~).*\Z", re.S | re.M)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+BLOCK_START = re.compile(r"^[ \t]*(?:[>#]|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})")
+LIST_ITEM = re.compile(r"^( {0,3})([-*+]|\d{1,9}[.)])([ \t]+|$)")
+NESTED_ITEM = re.compile(r"^( *)([-*+]|\d{1,9}[.)])([ \t]+|$)")
 BACKSLASH_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 BACKTICKS = re.compile(r"`+")
 INLINE = re.compile(BACKSLASH_ESCAPE.pattern + r"|`+")
@@ -478,7 +482,7 @@ class Check:
                 files[path] = list(enumerate(self.show(path).split("\n"), 1))
         for path, lines in files.items():
             source = self.show(path)
-            fenced = fenced_lines(source)
+            code = code_lines(source)
             entries = debt_entries(source) if is_debt(path) else {}
             bases = link_bases(path, source)
             for number, text in lines:
@@ -487,7 +491,7 @@ class Check:
                     expected = f"{DEBT_DIR}{name}.md" if name else DEBT
                     if path != expected:
                         self.report("debt-file", path, number, expected)
-                if number in fenced:
+                if number in code:
                     continue
                 for target, resolved in links(bases[number], text):
                     if resolved not in self.tree and resolved not in self.dirs:
@@ -503,14 +507,37 @@ class Check:
                     continue
                 checked = {number for number, _ in files.get(path, [])}
                 source = self.show(path)
-                fenced = fenced_lines(source)
+                code = code_lines(source)
                 bases = link_bases(path, source)
                 for number, text in enumerate(source.split("\n"), 1):
-                    if number in checked or number in fenced:
+                    if number in checked or number in code:
                         continue
                     for target, resolved in links(bases[number], text):
                         if resolved in deleted and resolved not in self.tree and resolved not in self.dirs:
                             self.report("doc-link", path, number, target)
+        removed = {}
+        if getattr(self, "base", None):
+            for path, status in self.status.items():
+                if status != "M" or path.startswith("3rdparty/") or PurePosixPath(path).suffix != ".md":
+                    continue
+                lost = heading_anchors(git("show", f"{self.base}:{path}")) - self.anchors(path)
+                if lost:
+                    removed[path] = lost
+        if removed:
+            self.read([path for path in self.tree if PurePosixPath(path).suffix == ".md" and not path.startswith("3rdparty/")])
+            for path in sorted(self.tree):
+                if path.startswith("3rdparty/") or PurePosixPath(path).suffix != ".md" or path in deleted:
+                    continue
+                checked = {number for number, _ in files.get(path, [])}
+                source = self.show(path)
+                code = code_lines(source)
+                bases = link_bases(path, source)
+                for number, text in enumerate(source.split("\n"), 1):
+                    if number in checked or number in code:
+                        continue
+                    for target, resolved, fragment in fragment_links(bases[number], text):
+                        if fragment in removed.get(resolved, ()):
+                            self.report("doc-anchor", path, number, target)
 
     def debt_entries(self):
         known = {label for labels in DEBT_LABELS.values() for label in labels}
@@ -608,7 +635,7 @@ class Check:
             lines = [(number, KEY.match(re.sub(r"(^|\s)#.*", "", text))) for number, text in enumerate(source, 1)]
             lines = [(number, len(match[1]), match[2].strip("'\""), match[3] or "") for number, match in lines if match]
             triggers = [entry for entry in lines if entry[1] == 0 and entry[2] == "on"]
-            if not triggers or pull_request_filtered(lines, triggers[0]):
+            if not triggers or pull_request_filtered(lines, triggers[0], source):
                 continue
             for number, name, needs, condition in jobs(lines, source):
                 if name != "eligibility" and ("eligibility" not in needs or "needs.eligibility.outputs." not in condition):
@@ -749,17 +776,65 @@ def utf8(data):
 
 def fenced_lines(text):
     inside = set()
-    for match in FENCE.finditer(text):
-        first = text.count("\n", 0, match.start()) + 1
-        inside.update(range(first, first + match.group(0).count("\n") + 1))
+    fence = None
+    for number, line in enumerate(text.split("\n"), 1):
+        if fence is None:
+            match = FENCE.match(line)
+            if match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
+                fence = match.group(1)
+                inside.add(number)
+        else:
+            inside.add(number)
+            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*\r?", line):
+                fence = None
     return inside
+
+
+def indented_code_lines(text):
+    inside = set()
+    content, previous_blank, block = None, True, False
+    for number, line in enumerate(text.split("\n"), 1):
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        item = LIST_ITEM.match(expanded)
+        if item is None and content is not None and content <= indent <= content + 3:
+            item = NESTED_ITEM.match(expanded)
+        if item:
+            content = indent + len(item.group(2)) + max(1, len(item.group(3).expandtabs(4)))
+            block = False
+        elif indent >= (4 if content is None else content + 4) and (block or previous_blank):
+            inside.add(number)
+            block = True
+        else:
+            block = False
+            if expanded.strip() and content is not None and indent < content:
+                content = None
+        previous_blank = not expanded.strip()
+    return inside
+
+
+def code_lines(text):
+    return fenced_lines(text) | indented_code_lines(text)
+
+
+def setext_title(line):
+    stripped = line.removesuffix("\r")
+    if not stripped.strip() or len(stripped) - len(stripped.lstrip(" ")) > 3:
+        return None
+    if BLOCK_START.match(stripped) or HEADING.match(stripped) or SETEXT.match(stripped):
+        return None
+    title = stripped.strip()
+    return title if any(ch.isalnum() for ch in title) else None
 
 
 def link_syntax(text):
     def blank(value):
         return re.sub(r"[^\r\n]", " ", value)
 
-    text = FENCE.sub(lambda match: blank(match[0]), text)
+    lines = text.split("\n")
+    for number in fenced_lines(text):
+        lines[number - 1] = re.sub(r"[^\r]", " ", lines[number - 1])
+    text = "\n".join(lines)
     parts = []
     cursor = 0
     while match := INLINE.search(text, cursor):
@@ -801,18 +876,44 @@ MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 
 def heading_anchors(text):
     """The fragments GitHub gives the headings of a Markdown document: link text only, lowercase, punctuation dropped, spaces
-    turned into hyphens, and -1, -2, ... for a repeated heading. Headings inside code blocks are not headings."""
-    fenced = fenced_lines(text)
+    turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
+    underline inside code blocks are not headings."""
+    code = code_lines(text)
+    lines = text.split("\n")
     seen, anchors = {}, set()
-    for number, line in enumerate(text.split("\n"), 1):
-        match = HEADING.match(line.removesuffix("\r"))
-        if number in fenced or not match:
-            continue
-        title = MARKDOWN_LINK.sub(r"\1", match.group(2)).lower()
+
+    def record(title):
+        title = MARKDOWN_LINK.sub(r"\1", title).lower()
         base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
         count = seen.get(base, 0)
-        anchors.add(base if count == 0 else f"{base}-{count}")
+        anchor = f"{base}-{count}" if count else base
+        while anchor in anchors:
+            count += 1
+            anchor = f"{base}-{count}"
+        anchors.add(anchor)
         seen[base] = count + 1
+
+    paragraph = []
+    for number, line in enumerate(lines, 1):
+        stripped = line.removesuffix("\r")
+        if number in code or not stripped.strip():
+            paragraph = []
+            continue
+        match = HEADING.match(stripped)
+        if match:
+            record(match.group(2))
+            paragraph = []
+            continue
+        if SETEXT.match(stripped):
+            if paragraph:
+                record(" ".join(paragraph))
+            paragraph = []
+            continue
+        title = setext_title(stripped)
+        if title:
+            paragraph.append(title)
+        else:
+            paragraph = []
     return anchors
 
 
@@ -944,7 +1045,7 @@ def flow_mapping(value):
     return result if not stack else {}
 
 
-def pull_request_filtered(lines, trigger):
+def pull_request_filtered(lines, trigger, source=()):
     _, _, _, value = trigger
     if value:
         if value.lstrip().startswith("{"):
@@ -952,6 +1053,17 @@ def pull_request_filtered(lines, trigger):
             return "pull_request" not in triggers or bool({"paths", "paths-ignore"} & flow_mapping(triggers["pull_request"]).keys())
         return "pull_request" not in re.findall(r"[A-Za-z_]+", value)
     triggers = block(lines, lines.index(trigger))
+    if not triggers:
+        items = []
+        for text in source[trigger[0]:]:
+            text = re.sub(r"(^|\s)#.*", "", text).rstrip()
+            if not text:
+                continue
+            item = re.fullmatch(r"\s*-\s+(.*)", text)
+            if not item:
+                break
+            items.append(item[1].strip("'\""))
+        return "pull_request" not in items
     for index, (_, indent, name, value) in enumerate(triggers):
         if name == "pull_request" and indent == triggers[0][1]:
             if value:
