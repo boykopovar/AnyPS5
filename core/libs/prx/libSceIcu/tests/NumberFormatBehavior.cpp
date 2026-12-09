@@ -8,8 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -269,15 +271,85 @@ void TestEnglishAndPatternBehavior() {
             "unum_getSymbol small-buffer overflow does not expose uninitialized stack bytes");
 
     status = 0;
+    auto* refIter = ufieldpositer_open_nid_postfix(&status);
+    Require(refIter != nullptr && status <= 0, "reference ufieldpositer_open succeeds");
+    len = unum_formatDoubleForFields_nid_postfix(dec, 1234.56, buf, 64, refIter, &status);
+    Require(status <= 0 && EqualsU16(buf, len, u"1,234.56"), "reference unum_formatDoubleForFields formats 1234.56");
+    struct FieldSpan {
+        std::int32_t id;
+        std::int32_t begin;
+        std::int32_t end;
+    };
+    std::vector<FieldSpan> expectedFields;
+    std::int32_t rb = 0, re = 0;
+    for (;;) {
+        const std::int32_t fid = ufieldpositer_next_nid_postfix(refIter, &rb, &re);
+        if (fid < 0) break;
+        expectedFields.push_back({fid, rb, re});
+    }
+    ufieldpositer_close_nid_postfix(refIter);
+    Require(expectedFields.size() >= 3, "reference field iterator emits expected fields");
+
+    status = 0;
     auto* iter = ufieldpositer_open_nid_postfix(&status);
     Require(iter != nullptr && status <= 0, "ufieldpositer_open succeeds");
     len = unum_formatDoubleForFields_nid_postfix(dec, 1234.56, buf, 64, iter, &status);
     Require(status <= 0 && EqualsU16(buf, len, u"1,234.56"), "unum_formatDoubleForFields formats 1234.56");
     std::int32_t b = 0, e = 0;
-    int fieldCount = 0;
-    while (ufieldpositer_next_nid_postfix(iter, &b, &e) >= 0) ++fieldCount;
-    Require(fieldCount >= 3, "field iterator emits expected fields");
+    const std::int32_t firstField = ufieldpositer_next_nid_postfix(iter, &b, &e);
+    Require(firstField == expectedFields[0].id && b == expectedFields[0].begin && e == expectedFields[0].end,
+            "first field matches expected span");
+
+    bool threwBadOut = false;
+    status = 0;
+    try {
+        unum_formatDoubleForFields_nid_postfix(dec, 99.9, reinterpret_cast<char16_t*>(std::uintptr_t{0x10}), 16,
+                                               iter, &status);
+    } catch (const std::invalid_argument&) {
+        threwBadOut = true;
+    }
+    Require(threwBadOut, "unwritable output buffer throws invalid_argument");
+
+    status = 0;
+    Require(unum_formatDoubleForFields_nid_postfix(dec, 99.9, nullptr, 4, iter, &status) == -1 && status == 1,
+            "IllegalArgument does not modify iterator");
+    status = 1;
+    Require(unum_formatDoubleForFields_nid_postfix(dec, 99.9, buf, 64, iter, &status) == -1 && status == 1,
+            "failing incoming status does not modify iterator");
+
+    for (std::size_t i = 1; i < expectedFields.size(); ++i) {
+        const std::int32_t fid = ufieldpositer_next_nid_postfix(iter, &b, &e);
+        Require(fid == expectedFields[i].id && b == expectedFields[i].begin && e == expectedFields[i].end,
+                "iterator preserves remaining fields from exact cursor after failed format");
+    }
+    Require(ufieldpositer_next_nid_postfix(iter, &b, &e) == -1, "iterator reaches end after remaining fields");
+
     ufieldpositer_close_nid_postfix(iter);
+    bool threwClosed = false;
+    status = 0;
+    try {
+        unum_formatDoubleForFields_nid_postfix(dec, 1.0, buf, 64, iter, &status);
+    } catch (const std::runtime_error&) {
+        threwClosed = true;
+    }
+    Require(threwClosed, "closed iterator handle throws runtime_error");
+
+    for (int round = 0; round < 20; ++round) {
+        std::int32_t raceStatus = 0;
+        auto* raceIter = ufieldpositer_open_nid_postfix(&raceStatus);
+        Require(raceIter != nullptr && raceStatus <= 0, "concurrent test iterator opens");
+        std::thread formatThread([&] {
+            char16_t localBuf[64]{};
+            std::int32_t localStatus = 0;
+            try {
+                unum_formatDoubleForFields_nid_postfix(dec, 1234.56, localBuf, 64, raceIter, &localStatus);
+            } catch (const std::runtime_error&) {
+            }
+        });
+        std::thread closeThread([&] { ufieldpositer_close_nid_postfix(raceIter); });
+        formatThread.join();
+        closeThread.join();
+    }
 
     unum_setAttribute_nid_postfix(dec, 6, 2);
     unum_setAttribute_nid_postfix(dec, 7, 2);

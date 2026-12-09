@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -17,6 +18,7 @@
 
 namespace {
 
+constexpr std::int32_t MemoryAllocationError = 7;
 constexpr std::int32_t BufferOverflowError = 15;
 constexpr std::int32_t StringNotTerminatedWarning = -124;
 constexpr std::int32_t StyleCount = 17;
@@ -313,13 +315,36 @@ std::int32_t APS5_VABI unum_formatDoubleForFields_nid_postfix(const UNumberForma
     std::int32_t len = 0;
     {
         std::lock_guard slotLock(slot->mutex);
+        Icu::FieldPositionIteratorLock iterLock;
+        if (fpositer) {
+            iterLock = Icu::AcquireFieldPositionIterator(fpositer, __func__);
+        }
+        Icu::StagingFieldPositionIterator staging;
         len = RunFormattedQuery(result, resultLength, incoming, outgoing, __func__,
                                 [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
-                                    return Icu::NumberFormatBackend::FormatDoubleForFields(
-                                        slot->handle, number, buf, cap, fpositer, st);
+                                    if (!fpositer) {
+                                        return Icu::NumberFormatBackend::FormatDoubleForFields(
+                                            slot->handle, number, buf, cap, nullptr, st);
+                                    }
+                                    std::int32_t allocStatus = 0;
+                                    auto candidate = Icu::CreateStagingFieldPositionIterator(&allocStatus);
+                                    if (allocStatus > 0 || !candidate.native) {
+                                        *st = allocStatus > 0 ? allocStatus : MemoryAllocationError;
+                                        return -1;
+                                    }
+                                    const std::int32_t formattedLen =
+                                        Icu::NumberFormatBackend::FormatDoubleForFields(
+                                            slot->handle, number, buf, cap, candidate.native, st);
+                                    if (*st <= 0 || *st == BufferOverflowError) {
+                                        staging = std::move(candidate);
+                                    }
+                                    return formattedLen;
                                 });
+        WriteStatus(status, incoming, outgoing, __func__);
+        if (fpositer && staging.native && (outgoing <= 0 || outgoing == BufferOverflowError)) {
+            Icu::CommitFieldPositionIterator(iterLock, staging);
+        }
     }
-    WriteStatus(status, incoming, outgoing, __func__);
     return len;
 }
 
