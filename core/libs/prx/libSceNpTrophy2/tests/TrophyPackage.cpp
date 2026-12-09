@@ -332,6 +332,7 @@ void testEnumStats() {
     const char extraction[] = R"({"statsExtractionRuleArray":[
         {"condition":{"eventName":"COLOR"},"action":{"input":"$.color","output":{"statId":10}}},
         {"condition":{"eventName":"COLLECT"},"action":{"input":"$.items","output":{"statId":20}}},
+        {"condition":{"eventName":"COLLECT_REVERSE"},"action":{"input":"$.items","convert":"reverse","output":{"statId":20}}},
         {"condition":{"eventName":"STATUS"},"action":{"input":"$.available","convert":"default","output":{"statId":30}}},
         {"condition":{"eventName":"STATUS"},"action":{"input":"$.unavailable","convert":"reverse","output":{"statId":30}}}]})";
     const char enums[] = R"({"enumArray":[
@@ -341,7 +342,7 @@ void testEnumStats() {
     check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues.at("blue") == 2,
           "enum definitions or enum statistics were not read");
     NpTrophy2::StatStore stats("enum");
-    const auto color = NpTrophy2::ApplyStatRules(rules, event("COLOR", {{"color", std::nullopt, "blue", true}}), stats, InitialUser, 0);
+    const auto color = NpTrophy2::ApplyStatRules(rules, event("COLOR", {{"color", std::nullopt, "\"blue\"", true, {}, "blue"}}), stats, InitialUser, 0);
     check(color.problems.empty() && color.updates.size() == 1 && color.updates[0].value == 2, "an enum value was not stored");
     const auto collected = NpTrophy2::ApplyStatRules(rules, event("COLLECT", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
     check(collected.problems.empty() && collected.updates.size() == 1 && collected.updates[0].value == 6 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(6), "a collection set was not stored");
@@ -349,6 +350,14 @@ void testEnumStats() {
     check(added.problems.empty() && added.updates.size() == 1 && added.updates[0].value == 4, "a status set was not stored");
     const auto removed = NpTrophy2::ApplyStatRules(rules, event("STATUS", {{"unavailable", std::nullopt, "[off]", false, {"off"}}}), stats, InitialUser, 0);
     check(removed.problems.empty() && removed.updates.size() == 1 && removed.updates[0].value == 0 && stats.Value(InitialUser, 0, 30) == std::optional<std::uint64_t>(0), "a reverse status set was not cleared");
+    const auto inverse = NpTrophy2::ApplyStatRules(rules, event("COLLECT_REVERSE", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
+    check(inverse.problems.empty() && inverse.updates.size() == 1 && inverse.updates[0].value == 0 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(0), "a reverse collection did not clear its ids");
+    const char numericDefinitions[] = R"({"statDefinitionArray":[{"statId":40,"dataType":"uint64","aggregation":"collection"}]})";
+    const char emptyRules[] = R"({"statsExtractionRuleArray":[]})";
+    const auto numericRules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", numericDefinitions}, {"stats_extraction.json", emptyRules}}));
+    bool numericRejected = false;
+    for (const auto& message : numericRules.skipped) if (message.find("stat 40 has aggregation \"collection\" for a non-enum data type") != std::string::npos) numericRejected = true;
+    check(numericRejected, "a numeric collection statistic was accepted");
 }
 
 void testStatRules() {

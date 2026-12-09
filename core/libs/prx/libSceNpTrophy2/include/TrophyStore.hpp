@@ -27,6 +27,7 @@ struct NpTrophy2EventProperty {
     std::string text;
     bool scalar = true;
     std::vector<std::string> items;
+    std::string raw;
 };
 
 struct NpTrophy2Event {

@@ -438,6 +438,10 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules, const
         rules.skipped.push_back(name + " has dataType " + (type != nullptr ? describe(*type) : std::string("none")) + "; only \"uint32\", \"uint64\", \"int32\", \"enum\", \"enumSet\" and \"enumStatusSet\" are supported");
         return;
     }
+    if ((stat.aggregation == StatAggregation::Collection || stat.aggregation == StatAggregation::EachLatest) && !stat.enumSet && !stat.statusSet) {
+        rules.skipped.push_back(name + " has aggregation \"" + (stat.aggregation == StatAggregation::Collection ? "collection" : "eachLatest") + "\" for a non-enum data type");
+        return;
+    }
     if (const auto* minimum = definition.Find("minValue")) {
         const auto value = minimum->Unsigned();
         if (!value || *value > stat.maximum) {

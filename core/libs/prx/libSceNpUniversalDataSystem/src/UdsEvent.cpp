@@ -246,7 +246,7 @@ void flatten(const NpUniversalDataSystemEventPropertyObject& object, const std::
         if (array != nullptr) {
             for (const auto& element : (*array)->values) items.push_back(propertyText(element));
         }
-        properties.push_back({std::move(path), unsignedValue(value), Describe(value), array == nullptr, std::move(items)});
+        properties.push_back({std::move(path), unsignedValue(value), Describe(value), array == nullptr, std::move(items), propertyText(value)});
     }
 }
 

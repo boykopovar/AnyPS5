@@ -163,7 +163,8 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
         const auto where = event.name + " $." + rule.input + " for stat " + std::to_string(rule.statId);
         if (definition.enumScalar || definition.enumSet || definition.statusSet) {
             if (property == event.properties.end()) continue;
-            const auto values = property->items.empty() ? std::vector<std::string>{property->text} : property->items;
+            const auto scalarText = property->raw.empty() ? property->text : property->raw;
+            const auto values = property->items.empty() ? std::vector<std::string>{scalarText} : property->items;
             std::uint64_t mask = 0;
             std::uint64_t first = 0;
             bool firstSet = false;
@@ -193,7 +194,7 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
             }
             const auto current = stats.Value(userId, serviceLabel, rule.statId).value_or(definition.initial);
             std::uint64_t next = mask;
-            if (definition.aggregation == StatAggregation::Collection) next = current | mask;
+            if (definition.aggregation == StatAggregation::Collection) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
             else if (definition.aggregation == StatAggregation::EachLatest) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
             stats.Set(userId, serviceLabel, rule.statId, next);
             changes.updates.push_back({rule.statId, next, rule.input});
