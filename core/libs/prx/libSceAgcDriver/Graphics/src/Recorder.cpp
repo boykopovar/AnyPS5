@@ -1584,6 +1584,14 @@ Recorder::~Recorder() {
         if (deviceLost && !std::exchange(lossReported, true)) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
         while (!inFlight.empty() && inFlight.front()->serial <= provedThrough) {
             try {
+                const auto settled = awaitFenceAfterIdle(*inFlight.front());
+                if (settled != VK_SUCCESS) std::fprintf(stderr, "[gpu] recorder teardown: vkWaitForFences recorder after vkDeviceWaitIdle failed (Vulkan result %d); the batch's query pools, fence and command buffer are kept\n", static_cast<int>(settled));
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[gpu] recorder teardown: vkWaitForFences recorder after vkDeviceWaitIdle failed: %s; the batch's query pools, fence and command buffer are kept\n", error.what());
+            } catch (...) {
+                std::fprintf(stderr, "[gpu] recorder teardown: vkWaitForFences recorder after vkDeviceWaitIdle failed with a non-standard exception; the batch's query pools, fence and command buffer are kept\n");
+            }
+            try {
                 finish(false, 4);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
@@ -5986,10 +5994,37 @@ VkResult Recorder::awaitBatch(Batch& batch, int source, const char*& failedWait)
     }
     if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
         Check(noteLoss(idleDevice()), "vkDeviceWaitIdle after recorder fence failure");
+        const auto settled = awaitFenceAfterIdle(batch);
+        if (settled != VK_SUCCESS) {
+            failedWait = "vkWaitForFences recorder after vkDeviceWaitIdle";
+            return settled;
+        }
         std::fprintf(stderr, "[gpu] recorder batch wait failed (Vulkan result %d); a device idle proved the batch complete\n", static_cast<int>(result));
         return VK_SUCCESS;
     }
     return noteLoss(result);
+}
+
+VkResult Recorder::awaitFenceAfterIdle(Batch& batch) {
+    if (batch.fence == VK_NULL_HANDLE || deviceLost) return VK_SUCCESS;
+    const auto unconfirmed = [&batch] {
+        if (std::exchange(batch.fenceUnconfirmed, true)) return;
+        batch.keptPastFence.swap(batch.kept);
+    };
+    VkResult result = VK_ERROR_UNKNOWN;
+    try {
+        const auto waitFences = function(waitForFences, "vkWaitForFences");
+        result = waitFences(context.device, 1, &batch.fence, VK_TRUE, 5'000'000'000ull);
+        for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
+            std::fprintf(stderr, "[gpu] recorded batch fence still unsignaled %d s after a device idle\n", waited);
+            result = waitFences(context.device, 1, &batch.fence, VK_TRUE, 5'000'000'000ull);
+        }
+    } catch (...) {
+        unconfirmed();
+        throw;
+    }
+    if (noteLoss(result) != VK_SUCCESS) unconfirmed();
+    return result;
 }
 
 VkResult Recorder::idleDevice() const {
@@ -6011,10 +6046,12 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
     // The batch's writes stay published until its completions ran, on every exit path.
     struct Finishing {
         Recorder& recorder;
+        std::unique_ptr<Batch>& owner;
         Batch* batch;
         ~Finishing() {
             recorder.removeLabels(*batch);
-            recorder.release(*batch);
+            if (batch->fenceUnconfirmed) static_cast<void>(owner.release());
+            else recorder.release(*batch);
             for (auto** link = &recorder.finishing; *link != nullptr; link = &(*link)->nextFinishing) {
                 if (*link == batch) {
                     *link = batch->nextFinishing;
@@ -6039,7 +6076,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
             }
             if (recorder.context.bufferPool) recorder.context.bufferPool->NoteFinished(recorder.id, batch->serial);
         }
-    } finishingScope{*this, batch.get()};
+    } finishingScope{*this, batch, batch.get()};
     batch->nextFinishing = finishing;
     finishing = batch.get();
     if (result != VK_SUCCESS) {
