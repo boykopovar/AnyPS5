@@ -122,10 +122,12 @@ public:
         std::lock_guard lock(mutex);
         if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
+        const auto end = start + bytes;
         reset(start, bytes);
-        for (auto cursor = start; cursor < start + bytes; cursor += pageBytes) {
-            split(cursor, pageBytes);
+        for (auto cursor = start; cursor < end; cursor += pageBytes) {
+            if (end - cursor > pageBytes && !VirtualFree(reinterpret_cast<void*>(cursor), pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest page");
             if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
+            remember(zeroViews, cursor, cursor + pageBytes);
         }
     }
 
@@ -209,7 +211,9 @@ public:
                 mapShared(base, section, offset + done, protection, viewProtection, viewBytes);
                 slot->stored = true;
                 shared->aliases.push_back(base);
+                shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 const auto created = views.emplace(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)}).first;
+                created->second.fileBacked = true;
                 if (shared->comparedWhenShared) created->second.unreported = allSubpages;
                 remember(freshRanges, base, base + pageBytes);
                 invalidate(*shared);
@@ -237,6 +241,7 @@ public:
                 auto& [slot, shared] = pages[at / pageBytes];
                 slot->stored = true;
                 shared->aliases.push_back(base + at);
+                shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
                 invalidate(*shared);
                 const auto created = views.emplace(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)}).first;
                 if (created->second.page->comparedWhenShared) created->second.unreported = allSubpages;
@@ -602,6 +607,7 @@ public:
     void KnownZero(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
         const auto end = address + bytes;
+        if (!maybeZero(address, end)) return;
         std::uintptr_t reportStart = 0;
         std::uintptr_t reportEnd = 0;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found;
@@ -661,6 +667,48 @@ public:
         return true;
     }
 
+    std::uint64_t AliasSerial() const { return aliasSerial.load(std::memory_order_acquire); }
+
+    bool AliasRanges(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr) {
+        std::lock_guard lock(mutex);
+        *count = 0;
+        if (stamp != nullptr) *stamp = 0;
+        const auto end = address + bytes;
+        const auto add = [&](std::uintptr_t begin, std::uintptr_t stop) {
+            for (std::size_t index = 0; index < *count; ++index) {
+                auto& first = ranges[2 * index];
+                auto& last = ranges[2 * index + 1];
+                if (begin > last || first > stop) continue;
+                first = std::min(first, begin);
+                last = std::max(last, stop);
+                return true;
+            }
+            if (*count == capacity) return false;
+            ranges[2 * *count] = begin;
+            ranges[2 * *count + 1] = stop;
+            ++*count;
+            return true;
+        };
+        if (!add(address, end)) return false;
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (it->second.resident) continue;
+            if (it->second.fileBacked || it->second.page == nullptr) {
+                *count = 0;
+                return false;
+            }
+            if (stamp != nullptr) *stamp = std::max(*stamp, it->second.page->aliasStamp);
+            const auto from = std::max(address, it->first) - it->first;
+            const auto to = std::min(end, it->first + pageBytes) - it->first;
+            for (const auto alias : it->second.page->aliases) {
+                if (views.at(alias).fileBacked) {
+                    *count = 0;
+                    return false;
+                }
+                if (alias != it->first && !add(alias + from, alias + to)) return false;
+            }
+        }
+        return true;
+    }
 private:
     void addHostWrites(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, std::size_t capacity) const {
         if (ownedHostStores.empty() || !overlapsOwnedRange(ownedHostStores, address, end)) return;
@@ -839,6 +887,10 @@ private:
                     cursor = next == views.end() ? end : std::min(end, next->first);
                     continue;
                 }
+                if (const auto zeroEnd = rangeEnd(zeroViews, cursor); zeroEnd != 0) {
+                    cursor = std::min(end, zeroEnd);
+                    continue;
+                }
                 const auto allocationEnd = privateAllocationEnd(cursor);
                 if (allocationEnd == 0) return false;
                 if (capacity == *count) return true;
@@ -960,14 +1012,36 @@ private:
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
             auto& bits = zeroPages[chunk];
-            for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) bits[bit >> 6] |= std::uint64_t{1} << (bit & 63);
+            for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
+                const auto mask = std::uint64_t{1} << (bit & 63);
+                if ((bits[bit >> 6] & mask) != 0) continue;
+                bits[bit >> 6] |= mask;
+                zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_add(1, std::memory_order_release);
+            }
             start = stop;
         }
         zeroMarks.fetch_add(1, std::memory_order_release);
     }
 
-    static void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
-        for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) bits[bit >> 6] &= ~(std::uint64_t{1} << (bit & 63));
+    void clearZeroBits(auto& bits, std::uintptr_t chunk, std::uintptr_t from, std::uintptr_t to) {
+        for (auto bit = (from - chunk) >> 12; bit < (to - chunk) >> 12; ++bit) {
+            const auto mask = std::uint64_t{1} << (bit & 63);
+            if ((bits[bit >> 6] & mask) == 0) continue;
+            bits[bit >> 6] &= ~mask;
+            zeroFilter[zeroFilterSlot(chunk + (bit << 12))].fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    static std::size_t zeroFilterSlot(std::uintptr_t page) {
+        return (page >> 12) & (zeroFilterSlots - 1);
+    }
+
+    bool maybeZero(std::uintptr_t start, std::uintptr_t end) const {
+        for (auto page = start & ~std::uintptr_t{4095}; page < end; page += 4096) {
+            if (zeroFilter[zeroFilterSlot(page)].load(std::memory_order_acquire) != 0) return true;
+            if (page > UINTPTR_MAX - 4096) break;
+        }
+        return false;
     }
 
     static bool noZeroBits(const auto& bits) {
@@ -1152,9 +1226,10 @@ private:
                 cursor = std::min(end, base + pageBytes);
                 continue;
             }
-            const auto allocationEnd = privateAllocationEnd(cursor);
-            if (allocationEnd == 0) return false;
-            cursor = std::min(end, allocationEnd);
+            const auto zeroEnd = rangeEnd(zeroViews, cursor);
+            const auto collectableEnd = zeroEnd != 0 ? zeroEnd : privateAllocationEnd(cursor);
+            if (collectableEnd == 0) return false;
+            cursor = std::min(end, collectableEnd);
         }
         remember(collectableRanges, address, end);
         return true;
@@ -1180,11 +1255,15 @@ private:
         throw std::runtime_error(text);
     }
 
-    std::uintptr_t privateAllocationEnd(std::uintptr_t address) const {
-        const auto next = privateAllocations.upper_bound(address);
-        if (next == privateAllocations.begin()) return 0;
+    static std::uintptr_t rangeEnd(const std::map<std::uintptr_t, std::uintptr_t>& ranges, std::uintptr_t address) {
+        const auto next = ranges.upper_bound(address);
+        if (next == ranges.begin()) return 0;
         const auto allocation = std::prev(next);
         return address < allocation->second ? allocation->second : 0;
+    }
+
+    std::uintptr_t privateAllocationEnd(std::uintptr_t address) const {
+        return rangeEnd(privateAllocations, address);
     }
 
     static constexpr std::size_t pageBytes = 0x4000;
@@ -1200,6 +1279,7 @@ private:
             return initial;
         }();
         std::vector<std::uintptr_t> aliases;
+        std::uint64_t aliasStamp = 0;
         std::uint32_t pins = 0;
         bool comparedWhenShared = false;
     };
@@ -1254,6 +1334,7 @@ private:
         std::uint32_t hostImports = 0;
         bool aliasDemoted = false;
         std::uint8_t unreported = 0;
+        bool fileBacked = false;
     };
     struct Run {
         std::uintptr_t end;
@@ -1469,6 +1550,7 @@ private:
             const auto& view = views.at(page);
             auto shared = std::make_shared<SharedPage>();
             shared->aliases.push_back(page);
+            shared->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
             shared->pins = view.pins;
             shared->comparedWhenShared = view.comparedWhenShared;
             auto slot = std::make_shared<Physical>();
@@ -1716,6 +1798,7 @@ private:
         collectableRanges.clear();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
+        forget(zeroViews, address, end);
         forgetClean(address, end);
         breakRun(address);
         breakRun(end);
@@ -1753,7 +1836,10 @@ private:
             if (memory.Type == MEM_MAPPED) {
                 if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(cursor), MEM_PRESERVE_PLACEHOLDER)) fail("unmap shared guest page");
                 for (auto found = views.lower_bound(cursor); found != views.end() && found->first < allocationEnd;) {
-                    if (found->second.page != nullptr) std::erase(found->second.page->aliases, found->first);
+                    if (found->second.page != nullptr) {
+                        std::erase(found->second.page->aliases, found->first);
+                        found->second.page->aliasStamp = aliasSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    }
                     found = views.erase(found);
                 }
                 forget(freshRanges, cursor, allocationEnd);
@@ -1818,12 +1904,15 @@ private:
     Ranges cleanRanges;
     Ranges collectableRanges;
     Ranges privateAllocations;
+    Ranges zeroViews;
 #ifdef APS5_COUNT_MAPPING_QUERIES
     std::uint64_t collectSystemCalls = 0;
     std::uint64_t collectPieces = 0;
 #endif
     Ranges freshRanges;
     std::unordered_map<std::uintptr_t, std::array<std::uint64_t, chunkBytes / 4096 / 64>> zeroPages;
+    static constexpr std::size_t zeroFilterSlots = std::size_t{1} << 20;
+    std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
     std::atomic<std::uint64_t> zeroMarks{0};
     std::map<std::uintptr_t, View> views;
 
@@ -1844,6 +1933,7 @@ private:
     std::map<std::uintptr_t, std::size_t> splitAliases;
     std::size_t granularity = 0x10000;
     bool watchResident = false;
+    std::atomic<std::uint64_t> aliasSerial{1};
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
 #endif

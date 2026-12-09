@@ -1601,22 +1601,24 @@ void TestLoopWarningAtPlayback() {
     Check(sceAvPlayerJumpToTime(player, 0) == 0, "loop timing jump failed");
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "loop timing jump warning missing");
     for (int index = 0; index < FrameCount; ++index) {
+        if (index == FrameCount - 1) Check(events.Count(EventWarning, LoopingBack) == 0, "seek delivered a pending loop warning");
         Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "loop timing seek frame missing");
         Check(FrameIndex(frame.timestamp) == index, "loop timing seek frame out of order");
     }
     Check(sceAvPlayerStop(player) == 0, "loop timing stop failed");
     Check(WaitFor([&] { return events.Seen(EventStop); }), "loop timing stop event missing");
-    Check(events.Count(EventWarning, LoopingBack) == 0, "seek delivered a pending loop warning");
+    Check(events.Count(EventWarning, LoopingBack) <= 1, "seek delivered more than the end of file warning");
     events.Clear();
     Check(sceAvPlayerStart(player) == 0, "loop timing restart failed");
     Check(WaitFor([&] { return events.Seen(EventPlay); }), "loop timing restart event missing");
     for (int index = 0; index < FrameCount; ++index) {
+        if (index == FrameCount - 1) Check(events.Count(EventWarning, LoopingBack) == 0, "restart delivered a pending loop warning");
         Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "loop timing restart frame missing");
         Check(FrameIndex(frame.timestamp) == index, "loop timing restart frame out of order");
     }
     Check(sceAvPlayerStop(player) == 0, "loop timing restart stop failed");
     Check(WaitFor([&] { return events.Seen(EventStop); }), "loop timing restart stop event missing");
-    Check(events.Count(EventWarning, LoopingBack) == 0, "restart delivered a pending loop warning");
+    Check(events.Count(EventWarning, LoopingBack) <= 1, "restart delivered more than the end of file warning");
     Check(sceAvPlayerClose(player) == 0, "loop timing close failed");
 }
 
@@ -1832,6 +1834,10 @@ void TestEofStopLatency() {
             stopAt = events.stopAt;
             const int stops = static_cast<int>(std::count_if(events.received.begin(), events.received.end(), [](const auto& event) { return event.first == EventStop; }));
             Check(stops == 1, "eof latency stop delivered " + std::to_string(stops) + " times");
+            const auto stop = std::find_if(events.received.begin(), events.received.end(), [](const auto& event) { return event.first == EventStop; });
+            const auto warning = std::find(events.received.begin(), events.received.end(), std::pair<std::int32_t, std::int32_t>{EventWarning, LoopingBack});
+            Check(warning != events.received.end() && warning < stop, "eof end warning missing before the stop");
+            Check(std::count(events.received.begin(), events.received.end(), std::pair<std::int32_t, std::int32_t>{EventWarning, LoopingBack}) == 1, "eof end warning delivered more than once");
         }
         elapsed[static_cast<std::size_t>(round)] = stopAt > inactive ? stopAt - inactive : std::chrono::steady_clock::duration::zero();
         Check(sceAvPlayerCurrentTime(player) >= 950, "eof latency clock not at the end");
