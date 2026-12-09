@@ -148,7 +148,9 @@ def gh(*args, attempts=3, delay=0.5):
         if result.returncode == 0:
             return result.stdout
         transient = any(code in result.stderr for code in ("500", "502", "503", "504", "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
-                                                          "A connection attempt failed because the connected party did not properly respond"))
+                                                          "A connection attempt failed because the connected party did not properly respond",
+                                                          "An existing connection was forcibly closed by the remote host",
+                                                          "An established connection was aborted"))
         if attempt + 1 == attempts or not transient:
             raise subprocess.CalledProcessError(result.returncode, ["gh", *args], output=result.stdout, stderr=result.stderr)
         time.sleep(delay * (2 ** attempt))
@@ -401,11 +403,25 @@ def partial_clone_filter():
 
 def fetch_heads(base_sha, prs, check_existing=False):
     remote = f"https://github.com/{REPO}.git"
+    shallow = git("rev-parse", "--is-shallow-repository").strip() == "true"
     commits = [base_sha] + [pr["sha"] for pr in prs.values()]
     if check_existing:
         commits = missing_commits(commits)
-    selected = partial_clone_filter() if commits else ""
+    selected = partial_clone_filter() if shallow or commits else ""
     options = [f"--filter={selected}"] if selected else []
+    if shallow:
+        progress("fetching complete Git history before comparing pull requests")
+        failure = None
+        try:
+            git("fetch", "--unshallow", "--no-recurse-submodules", "--no-write-fetch-head", "--no-tags",
+                "-q", *options, remote, base_sha)
+        except subprocess.CalledProcessError as error:
+            failure = error
+        if git("rev-parse", "--is-shallow-repository").strip() == "true":
+            if failure is not None:
+                raise failure
+            raise ValueError("repository is still shallow after fetching the upstream base. "
+                             "Fetch the remaining history from the remote that contains it before comparing branches.")
     for start in range(0, len(commits), FETCH_REFS):
         batch = commits[start:start + FETCH_REFS]
         try:
