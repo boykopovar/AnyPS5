@@ -748,6 +748,18 @@ class EnvReferenceTests(unittest.TestCase):
                 self.assertIn(name, found)
                 self.assertEqual([read[:2] for read in found[name]], [((root / "core" / "Array.cpp").as_posix(), 2)])
 
+    def test_reads_resolve_a_constant_passed_to_read_variable(self):
+        root = self.fixture()
+        (root / "core" / "LogLimits.cpp").write_text(
+            'constexpr const char KeepName[] = "APS5_LOG_LIMIT_KEEP";\n'
+            "bool keep(std::string& text) {\n"
+            "    const bool set = ReadVariable(KeepName, text);\n"
+            "    return set;\n"
+            "}\n", encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(found.get("APS5_LOG_LIMIT_KEEP"), [(
+            (root / "core" / "LogLimits.cpp").as_posix(), 3, "string", "")])
+
     def test_a_parameter_with_a_constant_name_is_not_a_read_of_that_constant(self):
         root = self.fixture()
         (root / "core" / "Names.hpp").write_text('static constexpr const char* MODE = "APS5_REAL_MODE";\n', encoding="utf-8")
