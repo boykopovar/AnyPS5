@@ -32,7 +32,7 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
 
 FT_Library ReadLibrary(FreeType::GuestLibrary* library) {
     FT_Library host = nullptr;
-    if (!CopyIn(&host, &library->host, sizeof(host)) || !host) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
+    if (!CopyIn(&host, &library->host, sizeof(host)) || !host) GuestFault_nid_no_patch("FT_Lookup_Renderer");
     return host;
 }
 
@@ -53,7 +53,7 @@ namespace {
 
 FT_ListNode ReadNode(FT_Library library, void** node) {
     FT_ListNode current = nullptr;
-    if (!CopyIn(&current, node, sizeof(current))) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
+    if (!CopyIn(&current, node, sizeof(current))) GuestFault_nid_no_patch("FT_Lookup_Renderer");
     if (!current) return nullptr;
     FT_ListNode entry = library->renderers.head;
     while (entry && entry != current) entry = entry->next;
@@ -65,7 +65,7 @@ void WriteNode(void** node, FT_ListNode value) {
     const int saved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(node, &value, sizeof(value));
     errno = saved;
-    if (!ok) NotImplemented_nid_no_patch("FT_Lookup_Renderer");
+    if (!ok) GuestFault_nid_no_patch("FT_Lookup_Renderer");
 }
 
 }
