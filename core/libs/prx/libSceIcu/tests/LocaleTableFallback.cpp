@@ -338,6 +338,26 @@ void CheckLineOrientation() {
         Require(status == failure, "a failing status stays unchanged");
     }
 
+    for (const char* moduleDefault : {"de", "de@collation=phonebook"}) {
+        std::int32_t defaultStatus = 0;
+        uloc_setDefault_nid_postfix(moduleDefault, &defaultStatus);
+        Require(defaultStatus == 0, "the module default is set");
+        std::int32_t nullStatus = 0;
+        Require(uloc_getLineOrientation_nid_postfix(nullptr, &nullStatus) == ULOC_LAYOUT_RTL,
+                "a null locale uses the module default");
+        for (const char* id : {"i-default_US", "i-default.utf8", "i-default@currency=EUR"}) {
+            std::int32_t guestStatus = 0;
+            Require(uloc_getLineOrientation_nid_postfix(id, &guestStatus) == ULOC_LAYOUT_RTL,
+                    "i-default resolves to the module default");
+            UErrorCode hostStatus = U_ZERO_ERROR;
+            uloc_getLineOrientation(std::string_view(id) == "i-default@currency=EUR" ? "de@currency=EUR" : moduleDefault, &hostStatus);
+            Require(guestStatus == static_cast<std::int32_t>(hostStatus), "i-default status matches the module default's");
+        }
+    }
+    std::int32_t resetStatus = 0;
+    uloc_setDefault_nid_postfix(nullptr, &resetStatus);
+    Require(resetStatus == 0, "the module default is reset");
+
     std::int32_t status = 0;
     RequireThrows([&] { uloc_getLineOrientation_nid_postfix("de", nullptr); });
     RequireThrows([&] { uloc_getLineOrientation_nid_postfix("de", reinterpret_cast<std::int32_t*>(0x10)); });
