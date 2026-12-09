@@ -30,7 +30,7 @@ async function setup(t, name, overrides = {}) {
   };
   const options = new Map(["disk", "zip", "memory"].map(value => [`[value="${value}"]`, new Element()]));
   get("save").querySelector = selector => options.get(selector);
-  get("folder").webkitdirectory = true;
+  if (overrides.folderSelection !== false) get("folder").webkitdirectory = true;
   const workers = [];
   class Worker {
     messages = [];
@@ -83,6 +83,17 @@ async function inspect(worker, count) {
   await worker.onmessage({ data: { type: "inspection-complete" } });
   await setImmediate();
 }
+
+test("the unavailable folder picker explains the alternative in the active language", async t => {
+  const { get } = await setup(t, "folder-picker-language", { folderSelection: false });
+  assert.equal(get("choose-folder").disabled, true);
+  assert.equal(get("choose-folder").title, translate("en", "folderUnsupported"));
+
+  get("locale").onclick();
+
+  assert.equal(get("choose-folder").disabled, true);
+  assert.equal(get("choose-folder").title, translate("de", "folderUnsupported"));
+});
 
 test("the visible inspection progress follows language changes", async t => {
   const { get, workers } = await setup(t, "locale-progress-visible");
