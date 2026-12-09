@@ -27,6 +27,7 @@ let progressState = null;
 const canSaveZip = typeof window.showSaveFilePicker === "function" && window.isSecureContext;
 const folderLocks = window.navigator?.locks;
 const canStream = typeof window.showDirectoryPicker === "function" && typeof folderLocks?.request === "function" && window.isSecureContext;
+const canChooseFolder = "webkitdirectory" in $("folder");
 const supported = window.isSecureContext && window.Worker && window.WebAssembly && window.ReadableStream && window.WritableStream && window.crypto?.subtle;
 $("save").querySelector('[value="disk"]').disabled = !canStream;
 $("save").querySelector('[value="zip"]').disabled = !canSaveZip;
@@ -62,8 +63,9 @@ function sum(values) {
   return total;
 }
 
-function updateLocaleButton() {
+function updateLocaleLabels() {
   $("locale").textContent = locale.toUpperCase();
+  if (!canChooseFolder) $("choose-folder").title = translate(locale, "folderUnsupported");
 }
 
 function renderSelection() {
@@ -181,7 +183,7 @@ function renderProgress() {
 }
 
 function lock(value) {
-  for (const id of ["choose", "choose-folder", "change", "target", "save", "intel"]) $(id).disabled = value || !supported || (id === "choose-folder" && !("webkitdirectory" in $("folder")));
+  for (const id of ["choose", "choose-folder", "change", "target", "save", "intel"]) $(id).disabled = value || !supported || (id === "choose-folder" && !canChooseFolder);
 }
 
 let errorState = null;
@@ -672,13 +674,13 @@ $("locale").onclick = () => {
   locale = locales[(index + 1) % locales.length].code;
   $("result-announcement").textContent = "";
   setLocale(locale);
-  updateLocaleButton();
+  updateLocaleLabels();
   if (inspectionComplete && selectedInputs.length > 1) renderSelection();
   if (!$("warnings").hidden) renderWarnings();
   renderResult();
   update();
 };
-updateLocaleButton();
+updateLocaleLabels();
 update();
 lock(false);
 function loadReleaseInfo() {
@@ -699,8 +701,3 @@ function loadReleaseInfo() {
 }
 
 if (supported) loadReleaseInfo();
-
-if (!("webkitdirectory" in $("folder"))) {
-  $("choose-folder").disabled = true;
-  $("choose-folder").title = translate(locale, "folderUnsupported");
-}
