@@ -909,7 +909,7 @@ void GuestArenaUnpinWritable_nid_postfix(const void* pointer, std::size_t bytes)
 
 bool GuestArenaProtection_nid_postfix(std::uintptr_t address, std::uint32_t* protection) {
     if (WindowsMappings::Get().Protection(address, protection)) return true;
-    if ((*protection & 0xffu) != PAGE_READONLY || !GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(address, 1)) return false;
+    if (!GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(address, 1)) return false;
     *protection = (*protection & ~0xffu) | PAGE_READWRITE;
     return true;
 }
