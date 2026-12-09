@@ -3504,6 +3504,7 @@ DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const C
     result.layouts.split = plan.split;
     result.layouts.main = context.descriptorCache->Layout(result.mainKey, plan.descriptions[0], plan.updateAfterBind, plan.bindingFlags[0]);
     if (plan.split) result.layouts.fragment = context.descriptorCache->Layout(result.fragmentKey, plan.descriptions[1], plan.updateAfterBind, plan.bindingFlags[1]);
+    result.mainFlags = plan.bindingFlags[0];
     return result;
 }
 
@@ -6200,12 +6201,21 @@ VkDescriptorSetLayout DescriptorCache::Layout(std::span<const std::uint32_t> key
     ++stats.layoutMisses;
     const auto layout = CreateSetLayout(context, bindings, updateAfterBind, flags);
     try {
+        layoutFlags.emplace(layout, std::vector<VkDescriptorBindingFlags>(flags.begin(), flags.end()));
         layouts.emplace(std::move(keyCopy), layout);
     } catch (...) {
+        layoutFlags.erase(layout);
         destroyLayout(context.device, layout, nullptr);
         throw;
     }
     return layout;
+}
+
+std::optional<std::vector<VkDescriptorBindingFlags>> DescriptorCache::BindingFlags(VkDescriptorSetLayout layout) const {
+    std::lock_guard lock(mutex);
+    const auto found = layoutFlags.find(layout);
+    if (found == layoutFlags.end()) return std::nullopt;
+    return found->second;
 }
 
 namespace {
