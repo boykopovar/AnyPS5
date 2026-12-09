@@ -595,7 +595,7 @@ Set `ANYPS5_MUTE_ON_FOCUS_LOSS=1` to mute the audio while the display window has
 
 The keys work while the display window has focus. Not measured on a real audio device or on a console.
 
-Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. Capture remains open in SDL, but queued samples are cleared when focus changes so speech captured while muted is not delivered after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the game with an error naming the variable.
+Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. AudioIn clears queued SDL samples when focus changes. A default port that recovered from a failed or deferred open starts a fresh capture stream after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the game with an error naming the variable.
 
 ### GPU selection
 

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -70,6 +71,7 @@ struct Port {
     std::string defaultInput;
     Clock::time_point nextDefaultInputCheck{};
     bool defaultOpenDeferred = false;
+    std::optional<std::uint64_t> recoveredMuteState = std::nullopt;
 };
 
 bool isOpen(const Port& port) { return port.used && !port.opening; }
@@ -108,6 +110,7 @@ struct DeviceOpenResult {
     SDL_AudioDeviceID device = 0;
     std::string defaultInput;
     bool deferred = false;
+    std::uint64_t muteState = 0;
 };
 
 DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const Format& format, std::string_view requestedName) {
@@ -147,7 +150,7 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
             delay = std::chrono::milliseconds(milliseconds);
         }
     }
-    const auto muteGeneration = HostAudioInMuteState_nid_no_patch() >> 1;
+    const auto muteState = HostAudioInMuteState_nid_no_patch();
     const auto opened = audioin::detail::openWithin(OPEN_LIMIT,
         [selectedName, desired, delay]() mutable {
             SDL_AudioSpec obtained{};
@@ -161,18 +164,22 @@ DeviceOpenResult openDevice(std::uint32_t freq, std::uint32_t samples, const For
         [] { g_openStalled.store(true, std::memory_order_release); },
         [] { g_openStalled.store(false, std::memory_order_release); });
     if (opened.device != 0) {
-        g_captureMuteGenerations.Observe(opened.device, muteGeneration);
-        if (!named) return {opened.device, std::move(selectedName)};
+        g_captureMuteGenerations.Observe(opened.device, muteState >> 1);
+        if (!named) return {opened.device, std::move(selectedName), false, muteState};
     }
     return {opened.device};
 }
 
 void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
-    if (port.defaultInput.empty() && !port.defaultOpenDeferred) return;
+    if (port.defaultInput.empty() && !port.defaultOpenDeferred && !port.recoveredMuteState) return;
     const auto now = Clock::now();
+    const bool guardRecovery = port.device == 0 || port.recoveredMuteState.has_value();
+    const auto muteState = guardRecovery ? HostAudioInMuteState_nid_no_patch() : 0;
+    if ((muteState & 1u) != 0) return;
+    const bool restart = port.recoveredMuteState && *port.recoveredMuteState != muteState;
     if (port.device == 0) {
         if (now < port.nextDefaultInputCheck) return;
-    } else if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED) {
+    } else if (!restart && SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED) {
         if (now < port.nextDefaultInputCheck) return;
         port.nextDefaultInputCheck = now + DEFAULT_INPUT_CHECK;
         const auto name = defaultInputName();
@@ -196,6 +203,7 @@ void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
     if (opened.device != 0) {
         port.defaultInput = std::move(opened.defaultInput);
         port.defaultOpenDeferred = false;
+        if (guardRecovery) port.recoveredMuteState = opened.muteState;
     }
     port.nextDefaultInputCheck = Clock::now() + DEFAULT_INPUT_CHECK;
 }
@@ -355,13 +363,20 @@ int APS5_VABI sceAudioInInput(int handle, void* dest) {
     port->next = wake + port->grain;
     const auto deadline = now + port->grain * MAX_QUEUED_BLOCKS;
     const int samples = static_cast<int>(port->samples);
+    const auto recoveredMuteState = port->recoveredMuteState;
     lock.unlock();
 
+    const auto captureIsCurrent = [recoveredMuteState] {
+        return !recoveredMuteState ||
+            ((*recoveredMuteState & 1u) == 0 && HostAudioInMuteState_nid_no_patch() == *recoveredMuteState);
+    };
     std::array<std::uint8_t, MAX_CAPTURE_BYTES> block;
     std::size_t captured = 0;
-    if (device != 0) {
+    if (device != 0 && captureIsCurrent()) {
         captured = capture(device, block.data(), bytes, deadline);
+        if (!captureIsCurrent()) captured = 0;
     } else {
+        if (device != 0) SDL_ClearQueuedAudio(device);
         PreciseSleepUntil(wake);
     }
     std::memset(block.data() + captured, 0, bytes - captured);

@@ -21,6 +21,9 @@ bool unplugged = false;
 bool failNextOpen = false;
 bool haveSamples = false;
 bool queuedWhileMuted = false;
+bool pendingWhileMuted = false;
+bool clearedDuringPendingCapture = false;
+bool changeMuteDuringOpen = false;
 std::uint64_t muteState = 0;
 int openAttempts = 0;
 int opened = 0;
@@ -30,7 +33,7 @@ std::latch stallEntered{1};
 std::latch releaseStall{1};
 std::latch abandonedClosed{1};
 constexpr SDL_AudioDeviceID AbandonedDevice = 99;
-constexpr std::uint64_t FocusLost = 3;
+constexpr std::uint64_t FocusReturned = 4;
 
 void Require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -71,9 +74,10 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int c
     return device;
 }
 extern "C" void SDLCALL SDL_PauseAudioDevice(SDL_AudioDeviceID, int paused) {
-    if (paused == 0 && (muteState & 1u) != 0) {
-        queuedWhileMuted = true;
-        muteState = ((muteState >> 1) + 1) << 1;
+    if (paused == 0 && changeMuteDuringOpen) {
+        changeMuteDuringOpen = false;
+        pendingWhileMuted = true;
+        muteState = FocusReturned;
     }
 }
 extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
@@ -83,10 +87,19 @@ extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
     }
     Require(id == device, "the wrong input was closed");
     ++closed;
+    queuedWhileMuted = false;
+    pendingWhileMuted = false;
+    clearedDuringPendingCapture = false;
     device = 0;
 }
 extern "C" SDL_AudioStatus SDLCALL SDL_GetAudioDeviceStatus(SDL_AudioDeviceID id) { return id == device && !unplugged ? SDL_AUDIO_PLAYING : SDL_AUDIO_STOPPED; }
-extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) { return haveSamples ? 1024 : 0; }
+extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID) {
+    if (pendingWhileMuted && clearedDuringPendingCapture) {
+        queuedWhileMuted = true;
+        pendingWhileMuted = false;
+    }
+    return haveSamples ? 1024 : 0;
+}
 extern "C" Uint32 SDLCALL SDL_DequeueAudio(SDL_AudioDeviceID id, void* dest, Uint32 length) {
     Require(id == device && id != 0, "capture read from a closed device");
     if (!haveSamples) return 0;
@@ -94,7 +107,10 @@ extern "C" Uint32 SDLCALL SDL_DequeueAudio(SDL_AudioDeviceID id, void* dest, Uin
     queuedWhileMuted = false;
     return length;
 }
-extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) { queuedWhileMuted = false; }
+extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID) {
+    queuedWhileMuted = false;
+    clearedDuringPendingCapture = pendingWhileMuted;
+}
 
 int main() {
     try {
@@ -151,13 +167,24 @@ int main() {
         Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 7,
             "the deferred port retried again within a second");
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-        muteState = FocusLost;
+        changeMuteDuringOpen = true;
         Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 8 &&
             sceAudioInGetSilentState(deferredPort) == 0,
             "the deferred default port did not recover after its first retry failed");
-        Require(std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
-            "the reopened port did not discard samples queued while muted");
-        Require(sceAudioInClose(deferredPort) == 0 && closed == 5, "the deferred port did not close its acquired microphone");
+        Require(std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
+            "the reopened port delivered in-flight PCM across a mute transition");
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 9 &&
+            std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the deferred port did not capture fresh PCM after restarting");
+        muteState = FocusReturned + 3;
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 9 &&
+            std::ranges::all_of(block, [](auto sample) { return sample == 0; }),
+            "the recovered port did not stay silent while unfocused");
+        ++muteState;
+        Require(sceAudioInInput(deferredPort, block.data()) == 256 && openAttempts == 10 &&
+            std::ranges::all_of(block, [](auto sample) { return sample == 0x3535; }),
+            "the recovered port did not start a fresh stream on the next focus return");
+        Require(sceAudioInClose(deferredPort) == 0 && closed == 7, "the deferred port did not close its acquired microphone");
         std::puts("AudioIn default input tests passed");
         return 0;
     } catch (const std::exception& error) {
