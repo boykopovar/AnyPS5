@@ -8,8 +8,6 @@ Build khusus relinker berjalan di macOS, termasuk Apple silicon.
 
 [**Konverter web**](https://boykopovar.github.io/AnyPS5/) - file tetap berada di perangkat Anda.
 
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
-
 Berisi [relinker](../../core/relinker) yang mengubah executable ke format asli sistem tujuan, serta implementasi [library prx sistem](../../core/libs/prx) yang dapat ditautkan secara dinamis. Tanpa emulasi dan tanpa proses runtime terpisah.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Penggunaan](USAGE.md), [Petunjuk build](../dev/BUILD.md), [Arsitektur](../dev/ARCHITECTURE.md), [Technical debt proyek](../dev/TechnicalDebt.md), [konvensi gaya kode](../dev/CONVENTIONS.md), [cara berkontribusi](../../CONTRIBUTING.md)
