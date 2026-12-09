@@ -1200,18 +1200,6 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
     }
 #else
     std::unordered_map<std::uint32_t, std::shared_ptr<OpenHandle>> batchHandles;
-    if (commands.size() > 1) {
-        for (std::size_t i = 0; i < commands.size() && batchHandles.size() < MaxBatchCachedHandles; ++i) {
-            const auto fileId = commands[i].fileId;
-            const auto& filePtr = files[i];
-            if (!filePtr || filePtr->archived || !filePtr->cacheHandle) continue;
-            if (batchHandles.find(fileId) != batchHandles.end()) continue;
-            int unusedError = 0;
-            bool unusedExhausted = false;
-            auto cached = _handleCache().Acquire(fileId, *filePtr, unusedError, &unusedExhausted);
-            if (cached && cached->fd != -1) batchHandles.emplace(fileId, std::move(cached));
-        }
-    }
 
     const auto runOne = [&](std::size_t cmdIndex, bool allowDefer, bool traceRead, bool& deferredFdLimit) -> int {
         deferredFdLimit = false;
@@ -1259,12 +1247,32 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
                 if (conflicts) break;
                 ++waveEnd;
             }
+            if (waveEnd - waveStart > 1) {
+                for (std::size_t i = waveStart; i < waveEnd && batchHandles.size() < MaxBatchCachedHandles; ++i) {
+                    const auto fileId = commands[i].fileId;
+                    const auto& filePtr = files[i];
+                    if (!filePtr || filePtr->archived || !filePtr->cacheHandle) continue;
+                    if (batchHandles.find(fileId) != batchHandles.end()) continue;
+                    int unusedError = 0;
+                    bool unusedExhausted = false;
+                    auto cached = _handleCache().Acquire(fileId, *filePtr, unusedError, &unusedExhausted);
+                    if (cached && cached->fd != -1) batchHandles.emplace(fileId, std::move(cached));
+                }
+            }
             _posixPool().Dispatch(waveEnd - waveStart, [&](std::size_t offset) {
                 const std::size_t idx = waveStart + offset;
                 bool deferred = false;
                 waveErrors[idx] = runOne(idx, true, true, deferred);
                 waveDeferred[idx] = deferred ? 1 : 0;
             });
+            bool anyDeferred = false;
+            for (std::size_t idx = waveStart; idx < waveEnd; ++idx) {
+                if (waveDeferred[idx] != 0) {
+                    anyDeferred = true;
+                    break;
+                }
+            }
+            if (anyDeferred) batchHandles.clear();
             for (std::size_t idx = waveStart; idx < waveEnd; ++idx) {
                 if (waveDeferred[idx] != 0) {
                     bool unused = false;
@@ -1272,6 +1280,7 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
                 }
                 recordError(idx, waveErrors[idx]);
             }
+            batchHandles.clear();
             waveStart = waveEnd;
         }
     }
