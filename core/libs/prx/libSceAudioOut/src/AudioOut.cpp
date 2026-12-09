@@ -137,6 +137,7 @@ struct Port {
     std::uint64_t virtualQueueEnd = 0;
     std::uint64_t nextDeviceRetry = 0;
     std::uint64_t generation = 0;
+    bool openingInitialDevice = false;
     bool opening = false;
     AudioOut2PadLayout padLayout;
     SDL_AudioDeviceID device = 0;
@@ -535,11 +536,8 @@ static bool portTypeValid(int type) {
 
 static Port* getPort(int handle) {
     if (handle <= 0 || handle > PORTS_MAX) return nullptr;
-    const int idx = handle - 1;
-    if (!Ports().ports[idx].used) {
-        return nullptr;
-    }
-    return &Ports().ports[idx];
+    Port& port = Ports().ports[handle - 1];
+    return port.used && !port.openingInitialDevice ? &port : nullptr;
 }
 
 static bool g_closedMainHandles[PORTS_MAX];
@@ -557,7 +555,7 @@ static void openPortDevice(int index, std::unique_lock<std::mutex>& lock) {
     }
     const std::uint64_t generation = port.generation;
     Port request = port;
-    port.opening = true;
+    port.openingInitialDevice = true;
     lock.unlock();
     SDL_AudioDeviceID device = 0;
     try {
@@ -580,7 +578,7 @@ static void openPortDevice(int index, std::unique_lock<std::mutex>& lock) {
         lock.lock();
         return;
     }
-    port.opening = false;
+    port.openingInitialDevice = false;
     port.device = device;
     port.spec = device != 0 ? request.spec : SDL_AudioSpec{};
     if (vibration) port.padLayout = request.padLayout;
@@ -688,14 +686,14 @@ int APS5_VABI sceAudioOutClose(int handle) {
     SDL_AudioDeviceID device = 0;
     {
         std::lock_guard<std::mutex> lock(Ports().mutex);
-        Port* port = getPort(handle);
-        if (port == nullptr) {
+        Port& port = Ports().ports[handle - 1];
+        if (!port.used) {
             return -2144993277;
         }
-        const bool wasMain = port->type == PORT_TYPE_MAIN;
-        device = port->device;
-        if (port->type == PORT_TYPE_VIBRATION) PadClearLegacyAudioHaptics_nid_postfix(handle);
-        *port = Port{};
+        const bool wasMain = port.type == PORT_TYPE_MAIN;
+        device = port.device;
+        if (port.type == PORT_TYPE_VIBRATION) PadClearLegacyAudioHaptics_nid_postfix(handle);
+        port = Port{};
         g_closedMainHandles[handle - 1] = wasMain;
     }
     closeHostDevice(device);

@@ -180,6 +180,9 @@ int main(int argc, char** argv) {
             std::atomic<int> cancelledPort = 0;
             std::thread canceller([&] { cancelledPort = sceAudioOutOpen(0x10000000, 2, 0, 256, 48000, 1); });
             while (!openHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const int outputDuringOpen = sceAudioOutOutput(voicePort, samples.data());
+            AudioOutOutputParam batch[] = {{virtualPort, samples.data()}, {voicePort, samples.data()}};
+            const int batchDuringOpen = sceAudioOutOutputs(batch, 2);
             Require(sceAudioOutClose(voicePort) == 0, "close a port while its host device opens");
             closeHeld = false;
             holdClose = true;
@@ -188,6 +191,8 @@ int main(int argc, char** argv) {
             Require(FinishesWhileHeld(canceller, holdClose, [&] {
                 Require(sceAudioOutOutput(virtualPort, samples.data()) == 256, "output while a cancelled open closed its host device");
             }), "the host device close of a port closed while it opened stalled this port");
+            Require(outputDuringOpen == -2144993277, "output accepted a port before its initial open completed");
+            Require(batchDuringOpen == -2144993277, "batch output accepted a port before its initial open completed");
             Require(cancelledPort == voicePort && opened == 3 && closed == 2, "close the host device of a port closed while it opened");
             Require(sceAudioOutClose(virtualPort) == 0, "close the port without a host device");
             return 0;
