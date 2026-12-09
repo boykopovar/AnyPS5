@@ -33,6 +33,8 @@ onto a different target. Exit status 1 lists differences to review. Status 2 mea
   and `--function-symbol-roots` pass the relinker options of the same name, for a title converted with them.
   Use a dedicated `--work` directory. The audit clears its `source/` and `output/` subdirectories before reuse.
   Save a machine-readable result with `--json` using a path outside the dump and those generated directories.
+  Exit status 1 means the audit found unresolved imports, symbol mismatches or missing dependencies. Exit status 2 means it
+  could not complete an input, staging, conversion or audit operation. Check stderr before using a saved report.
 - Run one title at a time. Titles share the GPU and the controller file. Some titles start a second process (Peace Walker's `mgspw.mgspw.elf`) that can outlive a time cap on the first: check that every process of the previous run is gone.
 
 ## Launch
@@ -68,6 +70,11 @@ cmd /c '.\app.exe > run.log 2>&1'
 - **Caches:** first and later runs can differ a lot. On a slow GPU a first frame took minutes with empty caches and seconds on the next run. Two caches matter:
   - AnyPS5's `shader_cache/` beside the executable, or `ANYPS5_SHADER_CACHE_DIR`. `ANYPS5_NO_SHADER_CACHE=1` disables it.
   - The driver's own: Mesa (`MESA_SHADER_CACHE_DIR`, or `MESA_SHADER_CACHE_DISABLE=true`), AMD on Windows (`%LOCALAPPDATA%\AMD\VkCache`). Back a driver cache up instead of deleting it; it isn't AnyPS5's.
+
+  With a multi-configuration build such as Ninja Multi-Config, Debug and Release use different
+  AnyPS5 shader cache versions under the same cache root. When checking that a run reuses a warm
+  cache, launch the same build configuration that warmed it. Record the build configuration with
+  the cache state so other testers can reproduce the result.
 
   Say in the report whether the caches were empty or warm. A first run that ends in device lost (`VK_ERROR_DEVICE_LOST`) or a GPU wait timeout while large pipelines are still being built, seen on AMD, often is the cache and not a regression: run again with the caches warm and report both runs.
 - **Power and display:** on a laptop, run on AC power; a run on battery can make a neutral change look like a regression. Note the display's refresh rate: a title that asks for 120 Hz output can stop at start on a 60 Hz display. Keep the display awake for long or unattended runs: a title started while it sleeps stops with `SDL_GetWindowDisplayIndex failed: Couldn't find any displays`.
@@ -187,7 +194,9 @@ When reporting a capture, distinguish the [summary's measurements](BUILD.md#perf
 
 If a performance summary file holds several captures, pass `--baseline-trace` and `--candidate-trace` to
 `tools/performance_compare.py` where needed. Use the exact `trace` value from each selected JSONL row.
-Each selector must match exactly one row.
+Each trace selector must match exactly one row. For periodic summaries with an empty `trace`, select the
+row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
+selector per input.
 
 ## External PresentMon comparisons
 

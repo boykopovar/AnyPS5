@@ -461,6 +461,29 @@ void SampledCopyCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, st
     RunPlane(device, load, LoadLayerCode, output, std::bit_cast<std::uint32_t>(0.75f), "first layer of the depth plane copy after the dispatch stored to the plane");
 }
 
+void D16StorageEqualityCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, std::uint8_t* block) {
+    constexpr auto scale = std::bit_cast<float>(0x37800080u);
+    constexpr std::array<std::uint16_t, 7> codes{128u, 129u, 383u, 638u, 894u, 32768u, 65535u};
+    constexpr std::size_t offset = 40u << 16u;
+    auto* texels = block + offset;
+    const Surface surface{reinterpret_cast<std::uintptr_t>(texels), 0, 0, false, VK_FORMAT_D16_UNORM_S8_UINT};
+    Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}) == Covered, "D16S8 initial draw did not cover");
+    const auto texture = TextureDescriptor(texels, Format16Unorm, Type2D, TileZ64KBX);
+    std::vector<std::uint32_t> userData(16, 0u);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    for (const auto code : codes) {
+        const float depth = static_cast<float>(code) * scale;
+        alignas(256) const std::array<std::uint32_t, 8> storeConstantRow{
+            0x7e2802ffu, std::bit_cast<std::uint32_t>(depth), 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u, 0xbf810000u,
+        };
+        const auto store = Compile(device, storeConstantRow, userData);
+        device.Dispatch(store, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(storeConstantRow.data()));
+        device.WaitIdle();
+        Require(Draw(device, shaders, surface, {.depthCompare = VK_COMPARE_OP_EQUAL, .minDepth = depth, .maxDepth = depth}) == Threads,
+            "D16S8 storage write followed by EQUAL at depth code " + std::to_string(code));
+    }
+}
+
 void AliasStorageColorControl(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     auto* texels = block + AliasControlOffset;
     const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block + OutputOffset), Threads);
@@ -936,6 +959,7 @@ int main() {
         AliasStorageColorControl(*device, block.Data());
         AliasStorageSampledControl(*device, shaders, block.Data());
         AliasStorageWriteCase(*device, shaders, block.Data());
+        D16StorageEqualityCase(*device, shaders, block.Data());
         TwoViewsCase(*device, block.Data());
         SampledCopyCase(*device, shaders, block.Data());
         ForcedHostDepthCase(*device, block.Data(), ForcedD24Offset, VK_FORMAT_D24_UNORM_S8_UINT);

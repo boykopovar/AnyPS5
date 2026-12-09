@@ -108,6 +108,7 @@ void Flush();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();
+[[nodiscard]] std::uint64_t MappedBytes();
 [[nodiscard]] Counters Totals();
 
 }
