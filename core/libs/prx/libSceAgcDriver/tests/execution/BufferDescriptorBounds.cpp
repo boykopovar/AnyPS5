@@ -358,7 +358,15 @@ void Dispatch(AgcDriver::VulkanDevice& device, Op op, const std::array<std::uint
         }
         return false;
     });
-    Require(bound || data[2] == 0u, "the tested V# is not bound as a guest buffer");
+    if (!bound && data[2] != 0u) {
+        std::string bindings;
+        for (const auto& binding : result.bindings) {
+            bindings += " [role " + std::to_string(static_cast<int>(binding.role));
+            for (const auto word : binding.guestDescriptor) bindings += " " + Hex(word);
+            bindings += "]";
+        }
+        Require(false, std::string(Name(op)) + " soffset " + std::to_string(soffset) + ": the tested V# " + Hex(data[0]) + " " + Hex(data[1]) + " " + Hex(data[2]) + " " + Hex(data[3]) + " is not bound as a guest buffer; bindings:" + bindings);
+    }
     Require(std::ranges::none_of(result.bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; }), "the tested V# is read through its physical address");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
