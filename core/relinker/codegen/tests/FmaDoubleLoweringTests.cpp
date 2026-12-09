@@ -409,8 +409,14 @@ public:
         native.Gpr[0] = reinterpret_cast<std::uint64_t>(native.Memory.data());
         _native.Run(native);
         native.Gpr[0] = expected.Gpr[0];
-        if (LoweringExecution::HostTranslatedByRosetta())
+        if (LoweringExecution::HostTranslatedByRosetta()) {
             native.Mxcsr = (native.Mxcsr & ~VectorExecution::kMxcsrStatusFlags) | (expected.Mxcsr & VectorExecution::kMxcsrStatusFlags);
+            for (unsigned index = 0; index < 4; ++index) {
+                auto& lane = native.Ymm[_site.Destination][index];
+                const auto model = expected.Ymm[_site.Destination][index];
+                if ((lane ^ model) == 0x8000000000000000ull && (model & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull) lane = model;
+            }
+        }
         same(native, expected, what + " on the host");
     }
 
@@ -603,7 +609,7 @@ void execution() {
     registers();
     hardCases();
     if (!hostFma()) std::cout << "the host has no FMA: the lowering was checked against the model only\n";
-    else if (LoweringExecution::HostTranslatedByRosetta()) std::cout << "the host FMA runs under Rosetta 2, which sets MXCSR status flags of its own: they were checked against the model only\n";
+    else if (LoweringExecution::HostTranslatedByRosetta()) std::cout << "the host FMA runs under Rosetta 2, which sets MXCSR status flags of its own and may give a NaN result the opposite sign: those were checked against the model only\n";
 }
 
 #else
