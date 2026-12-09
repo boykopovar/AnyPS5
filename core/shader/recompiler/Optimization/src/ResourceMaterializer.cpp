@@ -462,12 +462,18 @@ std::string hexText(std::uint64_t value) {
     return text;
 }
 
-std::uint32_t TableKeyScanLimit() {
-    static const std::uint32_t limit = [] {
+std::optional<std::uint32_t> TableKeyScanFixed() {
+    static const std::optional<std::uint32_t> fixed = []() -> std::optional<std::uint32_t> {
         const char* text = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
-        return text != nullptr ? static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0)) : 256u;
+        if (text == nullptr) return std::nullopt;
+        return static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
     }();
-    return limit;
+    return fixed;
+}
+
+std::uint32_t TableKeyScanLimit(std::uint32_t records) {
+    const auto fixed = TableKeyScanFixed();
+    return fixed ? *fixed : std::max(256u, records / 16u);
 }
 
 bool TableStrict() {
@@ -548,7 +554,7 @@ void reportTables() {
         const auto count = counters.narrowSkips[reason].exchange(0, std::memory_order_relaxed);
         if (count == 0) continue;
         skips += " " + std::string(NarrowSkipNames[reason]) + "=" + std::to_string(count);
-        if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + std::to_string(TableKeyScanLimit()) + ")";
+        if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + (TableKeyScanFixed() ? std::to_string(*TableKeyScanFixed()) : std::string("unset")) + ")";
     }
     ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %.1f ms\n",
         static_cast<unsigned long long>(snapshots), static_cast<unsigned long long>(counters.tables.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.keys.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.selected.exchange(0, std::memory_order_relaxed)), poison.empty() ? " none" : poison.c_str(),
@@ -972,7 +978,7 @@ private:
             const auto size = keyBuffer.GetSize();
             const std::uint64_t first = domain.offset & ~3u;
             const std::uint64_t positions = size >= first + 4u ? (size - first - 4u) / domain.stride + 1u : 0u;
-            if (positions > TableKeyScanLimit() || first > 0xffffffffull) {
+            if (positions > TableKeyScanLimit(records.keys) || first > 0xffffffffull) {
                 auto& widest = tableCounters().narrowPositions;
                 auto seen = widest.load(std::memory_order_relaxed);
                 while (seen < positions && !widest.compare_exchange_weak(seen, positions, std::memory_order_relaxed)) {}

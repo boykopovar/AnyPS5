@@ -251,7 +251,11 @@ function renderBindingValue(entry, label) {
 function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
-    const type = selectControl(t('typeLabel', {binding: label}), typesForAction(entry.action), entry.type);
+    const types = typesForAction(entry.action);
+    const typeChoices = entry.mode === 'TURBO'
+        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
+        : types;
+    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
