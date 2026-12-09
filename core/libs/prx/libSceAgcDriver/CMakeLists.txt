@@ -321,6 +321,7 @@ endfunction()
 set(agcDepthTransferShaderHeaders)
 agc_embedded_shader(DepthToStorage.comp DepthToStorage DEPTH_TO_STORAGE_SPV agcDepthTransferShaderHeaders)
 agc_embedded_shader(DepthConvert.comp DepthConvert DEPTH_CONVERT_SPV agcDepthTransferShaderHeaders)
+agc_embedded_shader(DepthD24Lookup.frag DepthD24LookupFrag D16S8_D24_LOOKUP_FRAG_SPV agcDepthTransferShaderHeaders)
 set(agcStagingCopyBackBoundShaderHeaders)
 agc_embedded_shader(StagingCopyBackBound.comp StagingCopyBackBound STAGING_COPY_BACK_BOUND_SPV agcStagingCopyBackBoundShaderHeaders)
 foreach(agcPresentationStage IN ITEMS Vert Frag)
@@ -340,7 +341,7 @@ foreach(agcPresentationStage IN ITEMS Vert Frag)
     )
     list(APPEND agcPresentationShaderHeaders ${agcPresentationShaderHeader})
 endforeach()
-foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-DTEXEL_FORMAT=r16ui" "R32;comp;-DTEXEL_FORMAT=r32ui" "RG32;comp;-DTEXEL_FORMAT=rg32ui" "RGBA32;comp;-DTEXEL_FORMAT=rgba32ui" "Vertex;vert;-DPLAIN=1" "Depth;frag;-DPLAIN=1" "StencilExport;frag;-DSTENCIL_EXPORT=1" "StencilBits;frag;-DSTENCIL_BITS=1")
+foreach(agcSampleOrderVariant IN ITEMS "R8;comp;-DTEXEL_FORMAT=r8ui" "R16;comp;-DTEXEL_FORMAT=r16ui" "R32;comp;-DTEXEL_FORMAT=r32ui" "RG32;comp;-DTEXEL_FORMAT=rg32ui" "RGBA32;comp;-DTEXEL_FORMAT=rgba32ui" "Vertex;vert;-DPLAIN=1" "Depth;frag;-DPLAIN=1" "StencilExport;frag;-DSTENCIL_EXPORT=1" "StencilBits;frag;-DSTENCIL_BITS=1" "DepthSingle;frag;-DDEPTH_SINGLE=1" "StencilExportSingle;frag;-DSTENCIL_EXPORT_SINGLE=1" "StencilBitsSingle;frag;-DSTENCIL_BITS_SINGLE=1")
     list(GET agcSampleOrderVariant 0 agcSampleOrderName)
     list(GET agcSampleOrderVariant 1 agcSampleOrderExtension)
     list(GET agcSampleOrderVariant 2 agcSampleOrderDefine)
@@ -552,6 +553,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/TextureTiling.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MultisampleTextureLayout.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/TextureDetiler.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/TextureDetilerDepthLookup.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/TextureDetilerProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MultisampleReadback.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MultisampleUpload.cpp

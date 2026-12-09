@@ -32,4 +32,11 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_null_buffer_specialization_runtime_typed_and_formatted_buffer_format PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_null_buffer_specialization_written_alignment COMMAND agc_driver_null_buffer_specialization_tests)
+    set_tests_properties(agc_driver_null_buffer_specialization_written_alignment PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_null_buffer_specialization_written_alignment PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
