@@ -1,11 +1,15 @@
 #include "prx/libSceFreeTypeOl/libSceFreeTypeOl.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "FreeTypeFontFixture.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MODULE_H
+#include <freetype/internal/ftobjs.h>
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +18,9 @@
 #include <exception>
 #include <string>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -36,6 +43,16 @@ static void* APS5_VABI Allocate(GuestMemoryRec*, std::int64_t size) {
     return std::malloc(static_cast<std::size_t>(size));
 }
 
+static void* APS5_VABI AllocateMutatingErrno(GuestMemoryRec*, std::int64_t size) {
+    errno = EIO;
+    return std::malloc(static_cast<std::size_t>(size));
+}
+
+static void* APS5_VABI AllocateFailMutatingErrno(GuestMemoryRec*, std::int64_t) {
+    errno = EIO;
+    return nullptr;
+}
+
 static void APS5_VABI Release(GuestMemoryRec*, void* block) {
     std::free(block);
 }
@@ -46,11 +63,51 @@ static void APS5_VABI CountingRelease(GuestMemoryRec*, void*) {
     ++gCountingFreeCalls;
 }
 
+static std::uintptr_t gProtectArenaBase = 0;
+static std::size_t gProtectArenaBytes = 0;
+static void* gLastAllocatedBlock = nullptr;
+static void* gLastReleasedBlock = nullptr;
+static int gRollbackFreeCalls = 0;
+
+static void* APS5_VABI AllocateAndProtectOutput(GuestMemoryRec*, std::int64_t size) {
+    GuestArena::GuestArenaSetProtection_nid_postfix(gProtectArenaBase, gProtectArenaBytes, 0x02);
+    gLastAllocatedBlock = std::malloc(static_cast<std::size_t>(size));
+    return gLastAllocatedBlock;
+}
+
+static void APS5_VABI RollbackReleaseMutatingErrno(GuestMemoryRec*, void* block) {
+    errno = EIO;
+    gLastReleasedBlock = block;
+    ++gRollbackFreeCalls;
+    std::free(block);
+}
+
 static void TestModuleWrapperGuestPointers() {
     auto* unmappedLibrary = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
-    errno = 71;
-    REQUIRE(sceFreeTypeOlFtaSupportModules_nid_postfix(unmappedLibrary) == 0x21);
-    REQUIRE(errno == 71);
+    alignas(GuestLibrary) unsigned char rawLibrary[sizeof(GuestLibrary) + alignof(GuestLibrary)];
+    std::memset(rawLibrary, 0xAA, sizeof(rawLibrary));
+    void* misalignedLibrary = rawLibrary + 1;
+
+    using SupportFn = int (APS5_VABI*)(void*);
+    const SupportFn supportHelpers[] = {
+        sceFreeTypeOlFtaSupportModules_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatCid_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatType1_nid_postfix,
+        sceFreeTypeOlFtaSupportFormatType42_nid_postfix,
+    };
+    for (const auto fn : supportHelpers) {
+        errno = 71;
+        REQUIRE(fn(unmappedLibrary) == 0x21);
+        REQUIRE(errno == 71);
+        errno = 71;
+        REQUIRE(fn(misalignedLibrary) == 0x21);
+        REQUIRE(errno == 71);
+    }
 
     auto* unmappedSlot = reinterpret_cast<FreeType::GuestGlyphSlotRec*>(static_cast<std::uintptr_t>(0x10));
     errno = 71;
@@ -95,6 +152,12 @@ static void TestModuleWrapperGuestPointers() {
     REQUIRE(errno == 71);
     REQUIRE(writableBlock == nullptr);
     REQUIRE(gCountingFreeCalls == 1);
+
+    void* allocOut = &dummyAlloc;
+    errno = 71;
+    REQUIRE(sceFreeTypeOlAlloc_nid_postfix(unmappedMemory, 16, &allocOut) == 6);
+    REQUIRE(errno == 71);
+    REQUIRE(allocOut == nullptr);
 }
 
 int main() {
@@ -136,6 +199,22 @@ int main() {
     REQUIRE(sceFreeTypeOlFtaSupportFormatBdf_nid_postfix(&invalidLibrary) == 0x21);
     REQUIRE(sceFreeTypeOlFtaSupportModules_nid_postfix(nullptr) == 0x21);
     REQUIRE(sceFreeTypeOlFtaSupportModules_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatCid_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatCid_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType1_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType1_nid_postfix(&invalidLibrary) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType42_nid_postfix(nullptr) == 0x21);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType42_nid_postfix(&invalidLibrary) == 0x21);
 
     for (const auto& entry : cases) {
         REQUIRE(entry.remove(library) == 0);
@@ -155,17 +234,192 @@ int main() {
     REQUIRE(sceFreeTypeOlFtaSupportHinterAutoFitter_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportRendererRaster1_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatCid_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType1_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType42_nid_postfix(library) == 0);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleT1cid_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "t1cid") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatCid_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "t1cid") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleCff_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "cff") == nullptr);
+    REQUIRE(FT_Get_Module(native, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "cff") != nullptr);
+    REQUIRE(FT_Get_Module(native, "truetype") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleCff_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "cff") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "cff") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "truetype") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "truetype") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleGxvalid_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "truetype") == nullptr);
+    REQUIRE(FT_Get_Module(native, "gxvalid") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "truetype") != nullptr);
+    REQUIRE(FT_Get_Module(native, "gxvalid") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleGxvalid_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "gxvalid") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "gxvalid") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleType1_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "type1") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType1_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "type1") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleType42_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "type42") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType42_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "type42") != nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleType42_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "type42") == nullptr);
+    REQUIRE(FT_Get_Module(native, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType42_nid_postfix(library) == FT_Err_Missing_Module);
+    REQUIRE(FT_Get_Module(native, "type42") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(library) == 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatType42_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(native, "type42") != nullptr);
 
     GuestMemoryRec memory{};
     memory.alloc = Allocate;
     memory.free = Release;
     void* block = nullptr;
     REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&memory, 24, &block) == 0);
+    errno = 71;
+    REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&memory, 24, reinterpret_cast<void**>(std::uintptr_t{0x10})) == 6);
+    REQUIRE(errno == 71);
     REQUIRE(block != nullptr);
     sceFreeTypeOlFree_nid_postfix(&memory, &block);
     REQUIRE(block == nullptr);
     REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&memory, -1, &block) == 6);
     REQUIRE(block == nullptr);
+    errno = 71;
+    REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&memory, 0, &block) == 0);
+    REQUIRE(errno == 71 && block == nullptr);
+
+    GuestMemoryRec errnoMemory = memory;
+    errnoMemory.alloc = AllocateMutatingErrno;
+    errno = 71;
+    REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&errnoMemory, 16, &block) == 0);
+    REQUIRE(errno == 71 && block != nullptr);
+    sceFreeTypeOlFree_nid_postfix(&errnoMemory, &block);
+    REQUIRE(block == nullptr);
+
+    errnoMemory.alloc = AllocateFailMutatingErrno;
+    errno = 71;
+    REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&errnoMemory, 16, &block) == 64);
+    REQUIRE(errno == 71 && block == nullptr);
+
+    if (GuestArena::GuestArenaAvailable_nid_postfix()) {
+        constexpr std::size_t kArenaBytes = 0x10000;
+        auto* const arena = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(kArenaBytes, kArenaBytes));
+        REQUIRE(arena != nullptr);
+#ifdef _WIN32
+        const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, kArenaBytes, nullptr);
+        REQUIRE(section != nullptr);
+        GuestArena::GuestArenaMap_nid_postfix(arena, kArenaBytes, section, 0, PAGE_READWRITE);
+        CloseHandle(section);
+        const bool watchedWrites = GuestArena::GuestArenaWriteWatched_nid_postfix();
+#else
+        GuestArena::GuestArenaCommit_nid_postfix(arena, kArenaBytes, 0x04, kArenaBytes);
+        const bool watchedWrites = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+        if (watchedWrites) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(arena, kArenaBytes);
+        }
+#endif
+        const auto collectDirty = [&]() -> bool {
+            if (!watchedWrites) {
+                return true;
+            }
+#ifdef _WIN32
+            bool any = false;
+            for (;;) {
+                std::array<void*, 64> pages{};
+                std::size_t count = pages.size();
+                REQUIRE(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(arena), kArenaBytes, pages.data(), &count, true));
+                if (count != 0) {
+                    any = true;
+                }
+                if (count < pages.size()) {
+                    break;
+                }
+            }
+            return any;
+#else
+            bool dirty = false;
+            REQUIRE(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(arena), kArenaBytes,
+                [](void* context, std::uintptr_t, std::uintptr_t) { *static_cast<bool*>(context) = true; }, &dirty));
+            return dirty;
+#endif
+        };
+        const auto armWatch = [&](void* target) {
+            if (!watchedWrites) {
+                return;
+            }
+            static_cast<void>(collectDirty());
+            REQUIRE(!collectDirty());
+#ifdef _WIN32
+            MEMORY_BASIC_INFORMATION mbi{};
+            REQUIRE(VirtualQuery(target, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READONLY);
+#else
+            static_cast<void>(target);
+#endif
+        };
+        auto* const watchedOut = reinterpret_cast<void**>(arena);
+        *watchedOut = nullptr;
+        armWatch(watchedOut);
+        errno = 71;
+        REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&memory, 24, watchedOut) == 0);
+        REQUIRE(errno == 71 && *watchedOut != nullptr && collectDirty());
+        armWatch(watchedOut);
+        errno = 71;
+        sceFreeTypeOlFree_nid_postfix(&memory, watchedOut);
+        REQUIRE(errno == 71 && *watchedOut == nullptr && collectDirty());
+
+        gProtectArenaBase = reinterpret_cast<std::uintptr_t>(arena);
+        gProtectArenaBytes = kArenaBytes;
+        gLastAllocatedBlock = nullptr;
+        gLastReleasedBlock = nullptr;
+        gRollbackFreeCalls = 0;
+        GuestMemoryRec rollbackMemory = memory;
+        rollbackMemory.alloc = AllocateAndProtectOutput;
+        rollbackMemory.free = RollbackReleaseMutatingErrno;
+        errno = 71;
+        REQUIRE(sceFreeTypeOlAlloc_nid_postfix(&rollbackMemory, 32, watchedOut) == 6);
+        REQUIRE(errno == 71 && *watchedOut == nullptr && gLastAllocatedBlock != nullptr && gRollbackFreeCalls == 1 && gLastReleasedBlock == gLastAllocatedBlock);
+        GuestArena::GuestArenaSetProtection_nid_postfix(gProtectArenaBase, kArenaBytes, 0x04);
+#ifndef _WIN32
+        if (watchedWrites) {
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(arena, kArenaBytes);
+        }
+#endif
+        GuestArena::GuestArenaReset_nid_postfix(arena, kArenaBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(arena, kArenaBytes);
+    }
 
     const auto font = SquareGlyphFont('A', 700, true);
     GuestFaceRec* activeFace = nullptr;
@@ -193,6 +447,63 @@ int main() {
     REQUIRE(FT_Done_Face_nid_postfix(face) == 0);
 
     REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(library) == 0);
+    GuestFaceRec* openTypeFace = nullptr;
+    REQUIRE(FT_New_Memory_Face_nid_postfix(library, font.data(), font.size(), 0, &openTypeFace) != 0);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(library) == 0);
+    REQUIRE(FT_New_Memory_Face_nid_postfix(library, font.data(), font.size(), 0, &openTypeFace) == 0);
+    REQUIRE(openTypeFace != nullptr && openTypeFace->glyph != nullptr);
+    REQUIRE(FT_Select_Charmap_nid_postfix(openTypeFace, FT_ENCODING_UNICODE) == 0);
+    REQUIRE(FT_Get_Char_Index_nid_postfix(openTypeFace, 'A') != 0);
+    REQUIRE(FT_Done_Face_nid_postfix(openTypeFace) == 0);
+
+    GuestLibrary* fullLib = nullptr;
+    REQUIRE(FT_Init_FreeType_nid_postfix(&fullLib) == 0);
+    REQUIRE(fullLib != nullptr && fullLib->host != nullptr);
+    FT_Library fullNative = fullLib->host;
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleCff_nid_postfix(fullLib) == 0);
+
+    std::vector<FT_Module_Class> dummies;
+    dummies.reserve(32);
+    std::vector<std::string> dummyNames;
+    dummyNames.reserve(32);
+    while (fullNative->num_modules < 32) {
+        dummyNames.push_back("dummy_" + std::to_string(fullNative->num_modules));
+        FT_Module_Class dummy{};
+        dummy.module_size = sizeof(FT_ModuleRec);
+        dummy.module_name = dummyNames.back().c_str();
+        dummy.module_version = 0x10000;
+        dummies.push_back(dummy);
+        REQUIRE(FT_Add_Module(fullNative, &dummies.back()) == 0);
+    }
+    REQUIRE(fullNative->num_modules == 32);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(fullLib) == 0x30);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(fullLib) == 0);
+    REQUIRE(fullNative->num_modules == 31);
+    REQUIRE(FT_Get_Module(fullNative, "cff") == nullptr);
+    REQUIRE(FT_Get_Module(fullNative, "truetype") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(fullLib) == 0x30);
+    REQUIRE(FT_Get_Module(fullNative, "cff") != nullptr);
+    REQUIRE(FT_Get_Module(fullNative, "truetype") == nullptr);
+    REQUIRE(fullNative->num_modules == 32);
+
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(fullLib) == 0x30);
+    REQUIRE(FT_Get_Module(fullNative, "truetype") == nullptr);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleCff_nid_postfix(fullLib) == 0);
+    REQUIRE(fullNative->num_modules == 31);
+    REQUIRE(FT_Get_Module(fullNative, "gxvalid") == nullptr);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(fullLib) == 0x30);
+    REQUIRE(FT_Get_Module(fullNative, "truetype") != nullptr);
+    REQUIRE(FT_Get_Module(fullNative, "gxvalid") == nullptr);
+    REQUIRE(fullNative->num_modules == 32);
+    REQUIRE(sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(fullLib) == 0x30);
+
+    REQUIRE(FT_Done_FreeType_nid_postfix(fullLib) == 0);
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(library) == 0);
+
     REQUIRE(sceFreeTypeOlFtaRemoveModuleCff_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaRemoveModuleType1_nid_postfix(library) == 0);
     REQUIRE(FT_Get_Module(native, "truetype") == nullptr);
@@ -231,6 +542,9 @@ int main() {
     };
 #endif
     REQUIRE(lookup("oM0zMNCfXKM"));
+    for (const char* nid : {"JuzrPZClLew", "sylevnx-fqk", "0RSuGozMl9o", "J3HnvW8FJV8", "YpxR8CqGMIM", "83qtpn8+XnA", "g2p7fkJpuC0", "xqjAbn8VNGo"}) {
+        REQUIRE(lookup(nid));
+    }
 
     struct ExportCase {
         const char* name;

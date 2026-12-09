@@ -5,7 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <new>
+#include <span>
+#include <vector>
 
 namespace {
 thread_local bool failNextAllocation = false;
@@ -164,6 +167,54 @@ bool PoolFailure(bool updateAfterBind, bool grow) {
     std::printf("pool updateAfterBind=%d grow=%d: unowned=%u\n", updateAfterBind, grow, objects.pools);
     return objects.layouts == 0 && objects.pools == 0;
 }
+
+bool LayoutBindingFlags() {
+    objects = {};
+    {
+        DescriptorCache cache(TestContext());
+        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{binding, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
+        const std::array<std::uint32_t, 8> tableKey{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT};
+        const std::array<VkDescriptorBindingFlags, 2> flags{0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+        const auto table = cache.Layout(tableKey, bindings, false, flags);
+        const auto plain = cache.Layout(key, std::span(&binding, 1), true);
+        const auto tableFlags = cache.BindingFlags(table);
+        const auto plainFlags = cache.BindingFlags(plain);
+        RequireTest(tableFlags.has_value() && *tableFlags == std::vector<VkDescriptorBindingFlags>(flags.begin(), flags.end()), "a layout did not report the binding flags it was created with");
+        RequireTest(plainFlags.has_value() && *plainFlags == std::vector<VkDescriptorBindingFlags>{VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT}, "a layout created without flags did not report its update-after-bind default");
+        RequireTest(!cache.BindingFlags(reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t{0x7777})).has_value(), "a layout the cache never made reported binding flags");
+    }
+    std::printf("binding flags: unowned=%u\n", objects.layouts);
+    return objects.layouts == 0;
+}
+
+bool KeptSetFailure() {
+    objects = {};
+    {
+        auto context = TestContext();
+        context.limits.maxDescriptorSetStorageBuffers = 8192;
+        DescriptorCache cache(context);
+        const auto layout = cache.Layout(key, std::span(&binding, 1));
+        const VkDescriptorPoolSize large{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5000};
+        const auto allocation = cache.Allocate(layout, std::span(&large, 1));
+        RequireTest(allocation.set != VK_NULL_HANDLE && allocation.layout == layout && objects.pools == 1, "a set beyond the chain pool sizes did not get a dedicated pool");
+        const auto previous = std::set_terminate([] {
+            std::fputs("failed to recover from a dedicated set allocation failure\n", stderr);
+            std::_Exit(EXIT_FAILURE);
+        });
+        failNextAllocation = true;
+        cache.Free(allocation);
+        const bool injected = !failNextAllocation;
+        failNextAllocation = false;
+        std::set_terminate(previous);
+        RequireTest(injected && objects.pools == 0 && cache.Counters().keptSets == 0, "a dedicated pool whose kept-set copy failed to allocate was kept or not destroyed");
+        const auto again = cache.Allocate(layout, std::span(&large, 1));
+        RequireTest(again.set != VK_NULL_HANDLE && objects.createdPools == 2, "a dedicated pool was not created again after a failed kept-set copy");
+        cache.Free(again);
+        RequireTest(objects.pools == 1 && cache.Counters().keptSets == 1, "a dedicated pool was not kept once its copy could allocate");
+    }
+    std::printf("kept set: unowned=%u\n", objects.pools);
+    return objects.layouts == 0 && objects.pools == 0;
+}
 }
 
 int main() {
@@ -172,5 +223,7 @@ int main() {
         if (!LayoutFailure(updateAfterBind)) ++failures;
         for (const bool grow : {false, true}) if (!PoolFailure(updateAfterBind, grow)) ++failures;
     }
+    if (!KeptSetFailure()) ++failures;
+    if (!LayoutBindingFlags()) ++failures;
     return failures == 0 ? 0 : 1;
 }
