@@ -8,8 +8,6 @@
 
 [**ממיר הרשת**](https://boykopovar.github.io/AnyPS5/) - הקבצים נשארים במכשיר שלך.
 
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
-
 כולל [relinker](../../core/relinker) שממיר את קובץ ההרצה לפורמט המקורי של מערכת היעד, ומימושים של [ספריות ה-prx של המערכת](../../core/libs/prx) המתאימים לקישור דינמי. אין אמולציה ואין תהליך runtime נפרד.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [שימוש](USAGE.md), [הוראות בנייה](../dev/BUILD.md), [ארכיטקטורה](../dev/ARCHITECTURE.md), [החוב הטכני של הפרויקט](../dev/TechnicalDebt.md), [מוסכמות סגנון הקוד](../dev/CONVENTIONS.md), [תרומה לפרויקט](../../CONTRIBUTING.md)

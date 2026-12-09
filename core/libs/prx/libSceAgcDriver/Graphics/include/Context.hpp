@@ -35,6 +35,7 @@ class RenderCache;
 class DrawQueue;
 class GraphicsPipelineCache;
 class Recorder;
+class StorageImageFormatCache;
 class CommandState;
 class DescriptorCache;
 class BindlessTable;
@@ -316,6 +317,7 @@ struct Context {
     bool individuallyFreeDescriptorSets = false;
     bool detileWordGroupsFaulty = false;
     bool hostImportsInHeapUsage = false;
+    bool queryBatchesNeedFence = false;
     bool tessellationPipelineCache = true;
     bool orderedInterlockEpilogs = false;
     bool imageTableUpdateAfterBind = false;
@@ -374,6 +376,9 @@ struct Context {
     }
     VertexInputCache* vertexInputs = nullptr;
     VertexBufferFormats* vertexFormats = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
+    StorageImageFormatCache* storageImageFormats = nullptr;
+    bool imageViewFormatReinterpretation = true;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {
