@@ -65,6 +65,19 @@ python3 tools/select_tests.py ctest build --output-on-failure
 
 `dump` reads the header dependencies recorded by a built tree, so build before dumping. `select` writes `select.ninja` and `select.tests` into the build directory; `ninja -f select.ninja selected` builds only the selected targets (when the change selects the full run, or the graph file is missing, `select` removes `select.ninja` and writes none, so run `cmake --build build` instead, as CI does), and the `ctest` subcommand verifies the saved test names before running the selection. Rerun `select` and build the selected targets again if CTest reports changed registrations. A change to `CMakeLists.txt`, `core/libs/CMakeLists.txt`, `3rdparty/`, `cmake/`, `.gitmodules`, the build workflow or `tools/select_tests.py` selects the full run. The `select=true` CI build uses the same selection.
 
+To build for a specific test instead of selecting by changed files, configure a Ninja build with
+`BUILD_TESTING=ON`. Use `targets` to print the Ninja build outputs for a CTest regular expression,
+one per line, including the outputs used by fixtures that CTest adds. For example, in a full Linux
+build:
+
+```sh
+python3 tools/select_tests.py targets build '^guest_sysmodule$'
+```
+
+Pass the printed outputs to `cmake --build build --target <outputs...>`, then run
+`ctest --test-dir build -R '^guest_sysmodule$' --output-on-failure`. A matching script-only test can
+produce no build outputs. A regular expression that matches no tests is an error.
+
 Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
 its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
 the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
