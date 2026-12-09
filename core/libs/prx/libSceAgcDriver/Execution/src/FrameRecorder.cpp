@@ -713,6 +713,10 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
     std::ranges::sort(parked);
     if (releasing) collectBlocks();
     for (const auto& edge : deferred) compareEdge(edge, true);
+    for (const auto& [control, value] : releaseControls) {
+        const auto end = control + sizeof(value);
+        if (std::ranges::any_of(spans, [&](const Span& span) { return span.address <= control && end <= span.address + span.bytes; })) blocks.emplace_back(control, end);
+    }
     MergeOverlappingBlocks(blocks);
     const auto controlsMatch = [&](std::uint64_t address, std::span<const std::byte> bytes) {
         for (const auto& [control, sampled] : releaseControls) {
