@@ -305,6 +305,26 @@ test('a failed file read clears an earlier import report and preserves the mappi
     assert.equal(report.hidden, true);
 });
 
+test('a rejected INI clears the earlier import status and preserves the mapping', async t => {
+    const app = await setup(t, 'rejected-import-status');
+    const mapping = 'Cross = KEY:J\n';
+    await app.importFile('good.ini', mapping);
+    assert.equal(app.get('status').textContent, 'Imported good.ini.');
+
+    await app.importFile('bad.ini', 'Cross = KEY:UnsupportedKey\n');
+    const report = app.get('import-report');
+    assert.equal(report.children[0].textContent, 'Import rejected');
+    assert.equal(report.focused, true);
+    assert.equal(app.get('preview').value, mapping);
+    assert.equal(app.get('status').textContent, '');
+
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'fr';
+    select.dispatchEvent(new Event('change'));
+    assert.equal(report.children[0].textContent, translate('fr', 'importRejected'));
+    assert.equal(app.get('status').textContent, '');
+});
+
 test('the import report is named by its translated heading', async t => {
     const app = await setup(t, 'report-name');
     const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
