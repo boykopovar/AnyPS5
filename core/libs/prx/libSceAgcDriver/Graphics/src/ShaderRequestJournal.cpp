@@ -61,7 +61,7 @@ static_assert(sizeof(ShaderRecompiler::ShaderVertexResourceDestination) == 16, "
 static_assert(sizeof(ShaderRecompiler::ShaderVertexStageInfo) == 1064, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderFloatMode) == 8, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::BindingLayout) == 16, "BindingLayout changed: update ShaderRequestJournal codec");
-static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 40, "MeshConfiguration changed: update ShaderRequestJournal codec");
+static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::FragmentParameter) == 16, "FragmentParameter changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::BarycentricEmulation) == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
@@ -97,7 +97,7 @@ static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() ==
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 12, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderFloatMode>() == 4, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BindingLayout>() == 4, "BindingLayout changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 10, "MeshConfiguration changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 11, "MeshConfiguration changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TessellationConfiguration>() == 11, "TessellationConfiguration changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::FragmentParameter>() == 8, "FragmentParameter changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
@@ -134,9 +134,10 @@ constexpr std::uint32_t FlagHasGraphics = 1u << 4u;
 constexpr std::uint32_t FlagConvertedSamples = 1u << 5u;
 constexpr std::uint32_t FlagLayerRowSamples = 1u << 6u;
 constexpr std::uint32_t FlagEmulateBarycentrics = 1u << 7u;
+constexpr std::uint32_t FlagMeshVerticesPerPrimitive = 1u << 8u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
-    FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics;
+    FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics | FlagMeshVerticesPerPrimitive;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -870,6 +871,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     if (request.context.floatMode) flags |= FlagHasFloatMode;
     if (request.graphics) {
         flags |= FlagHasGraphics;
+        if (request.graphics->mesh && request.graphics->mesh->verticesPerPrimitive != 0u) flags |= FlagMeshVerticesPerPrimitive;
         if (request.graphics->emulateBarycentrics) flags |= FlagEmulateBarycentrics;
     }
     if (request.context.convertedSamples) flags |= FlagConvertedSamples;
@@ -897,6 +899,8 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         writer.Bool(request.graphics->meshBarycentrics.has_value());
         if (request.graphics->meshBarycentrics) encodeMeshBarycentrics(writer, *request.graphics->meshBarycentrics);
     }
+
+    if ((flags & FlagMeshVerticesPerPrimitive) != 0u) writer.U32(request.graphics->mesh->verticesPerPrimitive);
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1004,6 +1008,10 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         if (reader.Bool()) decodeMeshBarycentrics(reader, graphics.meshBarycentrics.emplace());
     }
 
+    if ((flags & FlagMeshVerticesPerPrimitive) != 0u) {
+        if (!out.graphics || !out.graphics->mesh) return false;
+        out.graphics->mesh->verticesPerPrimitive = reader.U32();
+    }
     return reader.Done();
 }
 

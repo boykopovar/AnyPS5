@@ -357,15 +357,18 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(writer.Record(tessReq), "tessellation request was not recorded");
     SetGcnGuestShaders(false);
 
+    meshReq.graphics->mesh->verticesPerPrimitive = 2u;
+    Require(writer.Record(meshReq), "mesh vertex count variant was not recorded");
+
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
     ShaderRequestJournalLoadStats stats{};
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 5u, "unexpected request record count");
+    Require(stats.requestRecords == 6u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 5u, "unexpected loaded request count");
+    Require(loaded.size() == 6u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -396,6 +399,10 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(mesh.stage == ShaderStage::Mesh && *mesh.code == meshCode, "mesh code mismatch");
     Require(mesh.graphics.has_value() && mesh.graphics->mesh.has_value() && mesh.graphics->mesh->esgsItemSize == 16u && mesh.graphics->mesh->outputPrimitiveSize == 3u, "mesh config mismatch");
     Require(mesh.graphics->meshBarycentrics.has_value() && *mesh.graphics->meshBarycentrics == *meshGraphics.meshBarycentrics, "mesh barycentrics mismatch");
+
+    Require(mesh.graphics->mesh->verticesPerPrimitive == 0u, "legacy mesh vertex count mismatch");
+    const auto& variant = loaded[5];
+    Require(variant.graphics && variant.graphics->mesh && variant.graphics->mesh->verticesPerPrimitive == 2u, "mesh vertex count mismatch");
 
     const auto& tess = loaded[4];
     Require(tess.stage == ShaderStage::TessellationControl && tess.gcnGuestShaders, "tessellation GCN flag mismatch");
