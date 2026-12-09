@@ -77,12 +77,12 @@ static void CheckVersionProtection(GuestLibrary* library) {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
-static bool RefusesAsNotImplemented(const char* function, auto call) {
+static bool RefusesAsFault(const char* function, auto call) {
     errno = 71;
     try {
         call();
     } catch (const std::runtime_error& error) {
-        return errno == 71 && std::string(error.what()) == std::string(function) + " not implemented";
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
     }
     return false;
 }
@@ -105,7 +105,7 @@ static void CheckUnreadableLibrary() {
         FT_Library_Version_nid_postfix(unreadable, &values[0], &values[1], &values[2]);
     }));
     Require(values == before);
-    Require(RefusesAsNotImplemented("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
+    Require(RefusesAsFault("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
         FT_Get_TrueType_Engine_Type_nid_postfix(unreadable);
     }));
     alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
@@ -114,7 +114,7 @@ static void CheckUnreadableLibrary() {
         FT_Library_Version_nid_postfix(misaligned, &values[0], &values[1], &values[2]);
     }));
     Require(values == before);
-    Require(RefusesAsNotImplemented("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
+    Require(RefusesAsFault("FT_Get_TrueType_Engine_Type_nid_postfix", [&] {
         FT_Get_TrueType_Engine_Type_nid_postfix(misaligned);
     }));
 }
