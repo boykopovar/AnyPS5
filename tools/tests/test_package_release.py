@@ -793,6 +793,31 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [published])
         self.assertEqual(published.read_bytes(), b"previous release")
 
+    def test_curl_and_http2_archives_keep_the_installed_notices(self):
+        for module, notices in (
+            ("libcurl", ("curl", "nghttp2")),
+            ("libSceHttp2", ("nghttp2",)),
+        ):
+            with self.subTest(module=module):
+                source = self.source / "core/libs/prx" / module
+                source.mkdir()
+                (self.library.parent / (module + ".prx")).write_bytes(b"patched library")
+                (self.unpatched.parent / (module + ".prx")).write_bytes(b"original library")
+                expected = {}
+                for name in notices:
+                    notice = self.source / "3rdparty" / name / "COPYING"
+                    notice.parent.mkdir(parents=True, exist_ok=True)
+                    content = (name + " copyright notice\n").encode("utf-8")
+                    notice.write_bytes(content)
+                    expected["libs/licenses/" + name + ".txt"] = content
+                package_release.package("linux", self.build, self.output, "v1")
+                for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    with zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                        self.assertEqual({name: archive.read(name) for name in expected}, expected)
+                    with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                        self.assertEqual({name: archive.extractfile(name).read() for name in expected}, expected)
+            source.rmdir()
+
     def test_quickjs_license_in_webkit_archives(self):
         (self.source / "core/libs/prx/libSceNKWebKit").mkdir()
         (self.library.parent / "libSceNKWebKit.prx").write_bytes(b"patched WebKit library")
@@ -809,6 +834,46 @@ class ReleasePackageTests(unittest.TestCase):
             with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
                 self.assertIn(member, archive.getnames())
                 self.assertEqual(archive.extractfile(member).read(), license_file.read_bytes())
+
+    def test_webkit_requirements_notices_in_native_archives(self):
+        (self.source / "core/libs/prx/libSceNKWebKitRequirements").mkdir()
+        for directory in (self.library.parent, self.unpatched.parent):
+            (directory / "libSceNKWebKitRequirements.prx").write_bytes(b"WebKit requirements library")
+        notices = {
+            "sqlite/LICENSE.md": "sqlite.txt",
+            "libwpe/COPYING": "libwpe.txt",
+            "libjpeg-turbo/LICENSE.md": "libjpeg-turbo/LICENSE.md",
+            "libjpeg-turbo/README.ijg": "libjpeg-turbo/README.ijg",
+            "libpsl/COPYING": "libpsl/COPYING",
+            "libpsl/src/LICENSE.chromium": "libpsl/LICENSE.chromium",
+            "libpsl/list/LICENSE": "libpsl/list/LICENSE",
+            "libpsl/list/public_suffix_list.dat": "libpsl/list/public_suffix_list.dat",
+            "libxml2/Copyright": "libxml2/Copyright",
+        }
+        expected = {}
+        for original, member in notices.items():
+            source = self.source / "3rdparty" / original
+            source.parent.mkdir(parents=True, exist_ok=True)
+            data = (original + "\n").encode("utf-8")
+            source.write_bytes(data)
+            expected["libs/licenses/" + member] = data
+        supplemental = self.source / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt"
+        supplemental.write_bytes(b"Supplemental libxml2 notices\n")
+        expected["libs/licenses/libxml2/NOTICES.txt"] = supplemental.read_bytes()
+        expected["libs/licenses/libjpeg-turbo/attribution.txt"] = (
+            b"This software is based in part on the work of the Independent JPEG Group.\n"
+        )
+        package_release.package("linux", self.build, self.output, "v1")
+        self.assertFalse((self.output / "jpeg-attribution.txt").exists())
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                for name, content in expected.items():
+                    self.assertIn(name, archive.namelist())
+                    self.assertEqual(archive.read(name), content)
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                for name, content in expected.items():
+                    self.assertIn(name, archive.getnames())
+                    self.assertEqual(archive.extractfile(name).read(), content)
 
     def test_mimalloc_license_in_archives(self):
         package_release.package("linux", self.build, self.output, "v1")
@@ -846,6 +911,22 @@ class ReleasePackageTests(unittest.TestCase):
             for name, content in notices.values():
                 self.assertIn("libs/licenses/" + name, archive.getnames())
                 self.assertEqual(archive.extractfile("libs/licenses/" + name).read(), content)
+
+    def test_icu_notice_in_patched_and_unpatched_archives(self):
+        (self.source / "core/libs/prx/libSceIcu").mkdir()
+        (self.library.parent / "libSceIcu.prx").write_bytes(b"patched ICU library")
+        (self.unpatched.parent / "libSceIcu.prx").write_bytes(b"unpatched ICU library")
+        license_file = self.source / "3rdparty/icu/LICENSE"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"ICU license and third-party notices\n")
+
+        package_release.package("linux", self.build, self.output, "v1")
+
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/licenses/icu.txt"), license_file.read_bytes())
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/licenses/icu.txt").read(), license_file.read_bytes())
 
     def test_ajm_vibration_decoder_license_in_archives(self):
         (self.source / "core/libs/prx/libSceAjm.native").mkdir()
@@ -1235,13 +1316,24 @@ class ReleasePackageTests(unittest.TestCase):
                 with zipfile.ZipFile(output / "prx-linux-v1.zip") as archive:
                     self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
 
-    def test_linux_sanitizer_packages_omit_stale_allocator_runtimes(self):
+    def test_linux_sanitizer_packages_match_the_configured_library_set(self):
+        guest_sanitizer = "libSceAddressSanitizer.prx"
+        (self.source / "core/libs/prx/libSceAddressSanitizer").mkdir()
+        with self.assertRaisesRegex(RuntimeError, r"Missing patched libraries: libSceAddressSanitizer\.prx"):
+            package_release.package("linux", self.build, self.output, "v1")
+
         for option in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"):
             with self.subTest(option=option):
                 (self.build / "CMakeCache.txt").write_text(f"{option}:BOOL=ON\n", encoding="utf-8")
                 package_release.package("linux", self.build, self.output, "v1")
-                with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
-                    self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/licenses/mimalloc.txt"])
+                for name in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    expected = ["libs/libc.prx", "libs/licenses/mimalloc.txt"]
+                    with zipfile.ZipFile(self.output / (name + ".zip")) as archive:
+                        self.assertEqual(archive.namelist(), expected)
+                    with tarfile.open(self.output / (name + ".tar.gz")) as archive:
+                        self.assertEqual(archive.getnames(), expected)
+                (self.library.parent / guest_sanitizer).write_bytes(b"stale patched library")
+                (self.unpatched.parent / guest_sanitizer).write_bytes(b"stale unpatched library")
 
     def test_missing_or_ambiguous_tracy_client_preserves_existing_assets(self):
         (self.build / "CMakeCache.txt").write_text("APS5_ENABLE_TRACY:BOOL=ON\n", encoding="utf-8")
