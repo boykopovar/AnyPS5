@@ -18978,6 +18978,20 @@ struct PipelineCacheFileProbe {
     }
 };
 
+std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) files.push_back(entry.path());
+    const auto cache = std::ranges::find_if(files, [](const auto& file) {
+        return file.filename().string().starts_with("vk-pipelines-") && file.extension() == ".bin";
+    });
+    Require(cache != files.end(), "the shader cache directory is missing the pipeline cache file");
+    auto lock = *cache;
+    lock += ".lock";
+    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock; }),
+        "the shader cache directory contains unexpected files alongside the pipeline cache");
+    return *cache;
+}
+
 void pipelineCacheHeaderTests(const Device& device) {
     const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-header-test-" + std::to_string(std::random_device{}()));
     Require(root.native().size() < 225, "the pipeline cache header test requires a temporary root shorter than 225 characters");
@@ -19017,20 +19031,18 @@ void pipelineCacheHeaderTests(const Device& device) {
     PipelineCacheFileProbe probe(context);
     PipelineCache cache(context, device.Properties());
     cache.SaveNow();
-    std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) files.push_back(entry.path());
-    Require(files.size() == 1 && files.front().filename().string().starts_with("vk-pipelines-"), "the long pipeline cache directory does not hold exactly one cache file");
-    Require(files.front().native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
+    const auto file = pipelineCacheFileIn(versionDirectory);
+    Require(file.native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
     std::vector<std::byte> stored;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), stored) && !stored.empty(), "the long pipeline cache file was not persisted");
+    Require(ShaderRecompiler::ReadWholeFile(file, stored) && !stored.empty(), "the long pipeline cache file was not persisted");
     const auto creations = probe.creations.load();
     for (int repeat = 0; repeat < 3; ++repeat) cache.SaveNow();
     Require(probe.creations.load() == creations, "an unchanged long-path pipeline cache was reloaded for an idle save");
     std::vector<std::byte> after;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), after) && after == stored, "an idle save changed the long pipeline cache file");
+    Require(ShaderRecompiler::ReadWholeFile(file, after) && after == stored, "an idle save changed the long pipeline cache file");
 #ifdef _WIN32
     std::error_code lockError;
-    const auto lockNative = ShaderRecompiler::NativeCachePath_nid_no_patch(files.front(), lockError);
+    const auto lockNative = ShaderRecompiler::NativeCachePath_nid_no_patch(file, lockError);
     Require(!lockError, "could not resolve long cache path");
     struct FileLockGuard {
         HANDLE handle = INVALID_HANDLE_VALUE;
@@ -19052,7 +19064,7 @@ void pipelineCacheHeaderTests(const Device& device) {
         lockGuard.handle = INVALID_HANDLE_VALUE;
     }
     std::vector<std::byte> retained;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), retained) && retained == stored, "an unreadable long pipeline cache file was overwritten");
+    Require(ShaderRecompiler::ReadWholeFile(file, retained) && retained == stored, "an unreadable long pipeline cache file was overwritten");
 #endif
     std::cout << "long-path pipeline cache header reused without reloading\n";
 }
@@ -19143,10 +19155,7 @@ int pipelineCacheFileTests(const Device& device) {
         std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
         const auto versionDirectory = directory / version;
         Require(std::filesystem::is_directory(versionDirectory), "the current shader cache version has no directory");
-        std::vector<std::filesystem::path> found;
-        for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) found.push_back(entry.path());
-        Require(found.size() == 1 && found.front().filename().string().starts_with("vk-pipelines-"), "the current shader cache version's directory does not hold exactly one pipeline cache file");
-        return found.front();
+        return pipelineCacheFileIn(versionDirectory);
     };
     const auto contents = [](const std::filesystem::path& path) {
         std::ifstream stream(path, std::ios::binary);
