@@ -1132,6 +1132,32 @@ for (const stage of ["waiting for the lock", "creating the folder"]) {
   });
 }
 
+test("folder output accepts a ZIP name at the filesystem limit", async t => {
+  const stem = "a".repeat(233) + "\u{1F4C1}" + "b".repeat(14);
+  const encoder = new TextEncoder();
+  const created = [];
+  const parent = {
+    async getDirectoryHandle(name, options) {
+      if (encoder.encode(name).length > 255) throw new Error("File name too long");
+      if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+      created.push(name);
+      return {};
+    }
+  };
+  const { get, workers } = await setup(t, "long-folder-output", { showDirectoryPicker: async () => parent });
+  const current = await selected(get, workers, stem + ".zip");
+  get("save").value = "disk";
+  get("save").listeners.get("change")();
+
+  await get("convert").onclick();
+
+  assert.equal(get("error").hidden, true, get("error").children[0]?.textContent);
+  assert.equal(current.messages.at(-1).type, "convert");
+  assert.equal(created.length, 1);
+  assert.match(created[0], /^a.*-linux$/u);
+  assert.equal(created[0], created[0].toWellFormed());
+});
+
 test("an existing output folder permits retrying with the same inspected input", async t => {
   let pickers = 0;
   const existingParent = {

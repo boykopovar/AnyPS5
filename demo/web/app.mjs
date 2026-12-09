@@ -485,6 +485,26 @@ for (const id of ["save", "target", "acknowledge"]) $(id).addEventListener("chan
 $("cancel").onclick = () => {
   if (!$("cancel").hidden) return fail(() => translate(locale, "cancelled"));
 };
+async function outputFolderName(stem, target) {
+  const encoder = new TextEncoder();
+  const encodedStem = encoder.encode(stem);
+  const targetSuffix = "-" + target;
+  const maxBytes = 255;
+  if (encodedStem.length + targetSuffix.length <= maxBytes) return stem + targetSuffix;
+
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encodedStem));
+  const identifier = Array.from(digest.subarray(0, 6), byte => byte.toString(16).padStart(2, "0")).join("");
+  const suffix = "-" + identifier + targetSuffix;
+  const limit = maxBytes - suffix.length;
+  let prefix = "";
+  let used = 0;
+  for (const character of stem) {
+    used += encoder.encode(character).length;
+    if (used > limit) break;
+    prefix += character;
+  }
+  return prefix + suffix;
+}
 async function createZipSink(name, current) {
   try {
     const handle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: "ZIP archive", accept: { "application/zip": [".zip"] } }] });
@@ -532,9 +552,10 @@ $("convert").onclick = async () => {
       sink = writable;
     } else if ($("save").value === "disk") {
       $("cancel").hidden = false;
-      const name = selectedInputs[0].name.replace(/\.zip$/iu, "") + "-" + target;
+      const stem = selectedInputs[0].name.replace(/\.zip$/iu, "");
       const parent = await window.showDirectoryPicker({ mode: "readwrite" });
       if (currentWorker !== worker) return;
+      const name = await outputFolderName(stem, target);
       const transaction = await OutputDirectoryTransaction.create(parent, name, folderLocks, locale, () => currentWorker === worker);
       if (!transaction) return;
       if (currentWorker !== worker) {
