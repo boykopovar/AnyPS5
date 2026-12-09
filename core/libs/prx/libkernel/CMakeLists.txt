@@ -104,7 +104,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/AppMetadata/src/ParamSfoParser.cpp
 )
 if(BUILD_TESTING)
-    target_compile_definitions(libkernel PRIVATE APS5_MQUEUE_TESTING)
+    target_compile_definitions(libkernel PRIVATE APS5_MQUEUE_TESTING APS5_SLEEP_HOLD_TESTING)
 endif()
 if(APPLE)
     target_link_libraries(libkernel PRIVATE "-framework CoreFoundation")
@@ -2824,6 +2824,16 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     set_tests_properties(guest_socket_listen_backlog_bounds PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_socket_listen_backlog_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+    add_test_executable(guest_sockopt_linger_timeo_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestSockoptLingerTimeoBounds.cpp)
+    target_include_directories(guest_sockopt_linger_timeo_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_sockopt_linger_timeo_bounds_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_sockopt_linger_timeo_bounds_tests)
+    add_test(NAME guest_sockopt_linger_timeo_bounds COMMAND guest_sockopt_linger_timeo_bounds_tests)
+    set_tests_properties(guest_sockopt_linger_timeo_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_sockopt_linger_timeo_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_socket_poll_select_readiness_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketPollSelectReadinessBounds.cpp)
