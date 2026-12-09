@@ -514,6 +514,8 @@ static void CheckRewind() {
         *__error_nid_postfix() = 0;
         Require(fseeko_nid_postfix(&pipe, 0, origin) == -1 && *__error_nid_postfix() == 29);
     }
+    *__error_nid_postfix() = 7;
+    Require(fseeko_nid_postfix(&pipe, -1, SEEK_SET) == -1 && *__error_nid_postfix() == 7);
     *__error_nid_postfix() = 0;
     Require(ftello_nid_postfix(&pipe) == -1 && *__error_nid_postfix() == 29 && ferror_nid_postfix(&pipe) == 0);
     Require(fgetc_nid_postfix(&pipe) == 'q' && fgetc_nid_postfix(&pipe) == EOF && feof_nid_postfix(&pipe) != 0);
@@ -867,16 +869,12 @@ static int CheckUpdateStandardOutput() {
     Require(wprintf_nid_postfix(u"E") == 1);
     Require(ferror_nid_postfix(stream) == 0);
     Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
-    *__error_nid_postfix() = 0;
-    Require(puts_nid_postfix("A") == EOF && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(printf_nid_postfix("%s", "B") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(PrintStandard("%s", "C") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(printf_s_nid_postfix("%s", "D") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(wprintf_nid_postfix(u"E") == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(puts_nid_postfix("A") == EOF && *__error_nid_postfix() == 77);
+    Require(printf_nid_postfix("%s", "B") == -1 && *__error_nid_postfix() == 77);
+    Require(PrintStandard("%s", "C") == -1 && *__error_nid_postfix() == 77);
+    Require(printf_s_nid_postfix("%s", "D") == -1 && *__error_nid_postfix() == 77);
+    Require(wprintf_nid_postfix(u"E") == -1 && *__error_nid_postfix() == 77);
     Require(ferror_nid_postfix(stream) != 0 && fclose_nid_postfix(stream) == 0);
     Require(CheckFileBytes(filename, "0123456789A\nBCDE", "a+b", true));
     Require(std::filesystem::remove(filename));
