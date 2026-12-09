@@ -986,7 +986,6 @@ bool FreeFaults(LibreSsl3X509Crl* crl) {
 void TestFreeGuestPointer() {
     Require(FreeFaults(reinterpret_cast<LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
 
-    // Only the references field is read: a header that ends at the page edge must not fault.
     {
         TwoPages pages;
         auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data() + pages.PageSize() - offsetof(LibreSsl3X509Crl, flags));
@@ -996,7 +995,6 @@ void TestFreeGuestPointer() {
         Require(crl->references == 1);
     }
 
-    // The shared-reference path writes back: a read-only page must fault and keep the count.
     {
         TwoPages pages;
         auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data());
