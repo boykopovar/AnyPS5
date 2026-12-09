@@ -2,7 +2,7 @@ import codecs
 import argparse
 from contextlib import suppress
 import getpass
-from io import TextIOWrapper
+from io import BytesIO, TextIOWrapper
 import json
 import os
 import platform
@@ -113,7 +113,13 @@ def bundle_members(report, *, home, user, host, log=None, input_config=None, env
                 encoding = "utf-16"
             else:
                 encoding = "utf-8-sig"
-            with TextIOWrapper(raw, encoding=encoding, errors="replace") as stream:
+            source = raw
+            if encoding != "utf-8-sig":
+                content = raw.read()
+                if b"[log] ANYPS5_LOG_FILE: appending to this file, process " in content:
+                    raise ValueError("log has ambiguous encoding; capture a fresh log using a single encoding")
+                source = BytesIO(content)
+            with TextIOWrapper(source, encoding=encoding, errors="replace") as stream:
                 members["anyps5.log"] = redact(stream.read(), **identity)
     if input_config is not None and Path(input_config).is_file():
         members["anyps5-input.ini"] = redact(Path(input_config).read_text(encoding="utf-8", errors="replace"), **identity)

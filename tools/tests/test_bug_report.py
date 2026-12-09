@@ -221,6 +221,22 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(bundle.read("anyps5.log"),
                              b"[sce] opened ~/games/title.elf\n<host>: <ip> connected\n")
 
+    def test_refuses_mixed_powershell_and_utf8_logs_without_writing_bundle(self):
+        saved = "[sce] opened /home/ana/title.elf\r\n"
+        append = b"[log] ANYPS5_LOG_FILE: appending to this file, process 123\ncontinued\n"
+        for bom, encoding in (
+            (codecs.BOM_UTF16_LE, "utf-16-le"),
+            (codecs.BOM_UTF16_BE, "utf-16-be"),
+            (codecs.BOM_UTF32_LE, "utf-32-le"),
+            (codecs.BOM_UTF32_BE, "utf-32-be"),
+        ):
+            with self.subTest(encoding=encoding):
+                self.log.write_bytes(bom + saved.encode(encoding) + append)
+                out = self.root / "bundle.zip"
+                with self.assertRaisesRegex(ValueError, "log has ambiguous encoding"):
+                    bug_report.make_bundle(self.report, out, log=self.log, **self.identity)
+                self.assertFalse(out.exists())
+
     def test_missing_log_and_input_are_left_out(self):
         _, names = self.bundle(log=self.root / "absent.log", input_config=None)
         self.assertEqual(names, ["README.txt", "anyps5-report.json", "host.txt"])
