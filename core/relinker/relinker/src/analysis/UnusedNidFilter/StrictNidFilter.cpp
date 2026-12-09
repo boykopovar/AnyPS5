@@ -137,10 +137,11 @@ public:
             }
         }
 
-        const auto symbolsStart = table(6, 0x61000039, 0);
-        if (symbolsStart) {
+        const auto symbolsAddress = value(6, 0x61000039);
+        if (symbolsAddress) {
             if (value(11, 0x6100003B) != 24) throw RelinkerException("Strict filter: invalid symbol entry size");
             std::uint64_t count = 0;
+            std::optional<MappedRange> symbolsMapping;
             if (const auto size = tags.find(0x6100003F); size != tags.end()) {
                 if (size->second % 24 != 0) throw RelinkerException("Strict filter: invalid symbol table size");
                 count = size->second / 24;
@@ -204,15 +205,33 @@ public:
                         if (chain & 1) break;
                     }
                 } else {
-                    count = reader.ReadDynamicSymbolCount(*symbolsStart, firstSymbol);
+                    if (firstSymbol > bytes.size() / 24)
+                        throw RelinkerException("Strict filter: symbol count exceeds image size");
+                    symbolsMapping = tableRange(6, 0x61000039, static_cast<std::uint64_t>(firstSymbol) * 24);
+                    count = reader.ReadDynamicSymbolCount(symbolsMapping->Offset, firstSymbol);
                 }
             } else {
                 throw RelinkerException("Strict filter: cannot establish dynamic symbol table bounds");
             }
             if (count > bytes.size() / 24) throw RelinkerException("Strict filter: symbol count exceeds image size");
-            const auto symbols = table(6, 0x61000039, count * 24);
+            const auto symbolsSize = count * 24;
+            std::uint64_t symbols = 0;
+            if (symbolsMapping) {
+                if (symbolsSize > symbolsMapping->Available) {
+                    if (tags.contains(0x61000039)) {
+                        if (hasSceDynlibData)
+                            throw RelinkerException("Strict filter: SCE table is outside PT_SCE_DYNLIBDATA", symbolsMapping->Offset);
+                        throw RelinkerException("Strict filter: file range out of bounds", symbolsMapping->Offset);
+                    }
+                    throw RelinkerException("Strict filter: virtual range is not file-backed", *symbolsAddress);
+                }
+                requireRange(symbolsMapping->Offset, symbolsSize);
+                symbols = symbolsMapping->Offset;
+            } else {
+                symbols = *table(6, 0x61000039, symbolsSize);
+            }
             for (std::uint64_t index = 0; index < count; ++index) {
-                const auto position = *symbols + index * 24;
+                const auto position = symbols + index * 24;
                 const auto section = read<std::uint16_t>(position + 6);
                 const auto info = read<std::uint8_t>(position + 4);
                 const auto type = info & 15;
@@ -251,11 +270,22 @@ private:
         return result;
     }
 
-    std::uint64_t fileOffset(VirtualAddress address, std::uint64_t size) const {
+    struct MappedRange {
+        std::uint64_t Offset = 0;
+        std::uint64_t Available = 0;
+    };
+
+    MappedRange fileRange(VirtualAddress address, std::uint64_t size) const {
         for (const auto& segment : headers)
-            if (segment.Type == 1 && address >= segment.MappedAddress && address - segment.MappedAddress <= segment.FileSize && size <= segment.FileSize - (address - segment.MappedAddress))
-                return segment.Offset + address - segment.MappedAddress;
+            if (segment.Type == 1 && address >= segment.MappedAddress && address - segment.MappedAddress <= segment.FileSize && size <= segment.FileSize - (address - segment.MappedAddress)) {
+                const auto offsetInSegment = address - segment.MappedAddress;
+                return {segment.Offset + offsetInSegment, segment.FileSize - offsetInSegment};
+            }
         throw RelinkerException("Strict filter: virtual range is not file-backed", address);
+    }
+
+    std::uint64_t fileOffset(VirtualAddress address, std::uint64_t size) const {
+        return fileRange(address, size).Offset;
     }
 
     std::optional<std::uint64_t> value(std::int64_t standardTag, std::int64_t osTag) const {
@@ -267,16 +297,22 @@ private:
         return std::nullopt;
     }
 
-    std::optional<std::uint64_t> table(std::int64_t standardTag, std::int64_t osTag, std::uint64_t size) const {
+    std::optional<MappedRange> tableRange(std::int64_t standardTag, std::int64_t osTag, std::uint64_t size) const {
         const auto address = value(standardTag, osTag);
         if (!address) return std::nullopt;
-        if (!tags.contains(osTag)) return fileOffset(*address, size);
+        if (!tags.contains(osTag)) return fileRange(*address, size);
         if (*address > std::numeric_limits<std::uint64_t>::max() - sceTableBase)
             throw RelinkerException("Strict filter: SCE table file offset overflow", *address);
         if (hasSceDynlibData && (*address > sceTableSize || size > sceTableSize - *address))
             throw RelinkerException("Strict filter: SCE table is outside PT_SCE_DYNLIBDATA", sceTableBase + *address);
-        requireRange(sceTableBase + *address, size);
-        return sceTableBase + *address;
+        const auto offset = sceTableBase + *address;
+        requireRange(offset, size);
+        return MappedRange{offset, hasSceDynlibData ? sceTableSize - *address : bytes.size() - offset};
+    }
+
+    std::optional<std::uint64_t> table(std::int64_t standardTag, std::int64_t osTag, std::uint64_t size) const {
+        const auto range = tableRange(standardTag, osTag, size);
+        return range ? std::optional<std::uint64_t>{range->Offset} : std::nullopt;
     }
 };
 

@@ -1463,6 +1463,80 @@ void strictFilterTableBounds() {
                           "Strict filter: virtual range is not file-backed",
                           "Strict filter accepted DT_SYMTAB extending past PT_LOAD file end into trailing file bytes");
 
+    auto emptyGnuBoundary = elfFixture(input);
+    emptyGnuBoundary.resize(0xA00);
+    write<std::uint16_t>(emptyGnuBoundary, 56, 4);
+    write<std::uint32_t>(emptyGnuBoundary, 176, 2);
+    write<std::uint32_t>(emptyGnuBoundary, 180, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 184, 0x300);
+    write<std::uint64_t>(emptyGnuBoundary, 192, 0x2000);
+    write<std::uint64_t>(emptyGnuBoundary, 208, 0x60);
+    write<std::uint64_t>(emptyGnuBoundary, 216, 0x60);
+    write<std::uint64_t>(emptyGnuBoundary, 224, 8);
+    write<std::uint32_t>(emptyGnuBoundary, 232, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 236, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 240, 0x500);
+    write<std::uint64_t>(emptyGnuBoundary, 248, 0x2100);
+    write<std::uint64_t>(emptyGnuBoundary, 264, 48);
+    write<std::uint64_t>(emptyGnuBoundary, 272, 48);
+    write<std::uint64_t>(emptyGnuBoundary, 280, 0x10);
+    write<std::int64_t>(emptyGnuBoundary, 0x300, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 0x308, 0x2100);
+    write<std::int64_t>(emptyGnuBoundary, 0x310, 11);
+    write<std::uint64_t>(emptyGnuBoundary, 0x318, 24);
+    write<std::int64_t>(emptyGnuBoundary, 0x320, 0x6ffffef5);
+    write<std::uint64_t>(emptyGnuBoundary, 0x328, 0x2060);
+    write<std::uint32_t>(emptyGnuBoundary, 0x360, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 0x364, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 0x368, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 0x36C, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 0x370, 0);
+    write<std::uint32_t>(emptyGnuBoundary, 0x378, 0);
+    write<std::uint8_t>(emptyGnuBoundary, 0x51C, 0x1A);
+    write<std::uint16_t>(emptyGnuBoundary, 0x51E, 1);
+    write<std::uint64_t>(emptyGnuBoundary, 0x520, 0x1010);
+    write<std::uint64_t>(emptyGnuBoundary, 40, 0x800);
+    write<std::uint16_t>(emptyGnuBoundary, 58, 64);
+    write<std::uint16_t>(emptyGnuBoundary, 60, 4);
+    write<std::uint32_t>(emptyGnuBoundary, 0x844, 1);
+    write<std::uint64_t>(emptyGnuBoundary, 0x858, 0x200);
+    write<std::uint64_t>(emptyGnuBoundary, 0x860, input.Text.size());
+    write<std::uint32_t>(emptyGnuBoundary, 0x884, 11);
+    write<std::uint64_t>(emptyGnuBoundary, 0x898, 0x500);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8A0, 48);
+    write<std::uint32_t>(emptyGnuBoundary, 0x8A8, 3);
+    write<std::uint32_t>(emptyGnuBoundary, 0x8AC, 1);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8B8, 24);
+    write<std::uint32_t>(emptyGnuBoundary, 0x8C4, 3);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8D8, 0x530);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8E0, 1);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyGnuBoundary, input.Text, input.TextVaddr); },
+                          "Strict filter: IFUNC resolver is not modeled",
+                          "Empty GNU hash with DT_SYMTAB at PT_LOAD boundary resolved the wrong file offset for symbol count inference");
+
+    auto emptyGnuBoundaryValid = emptyGnuBoundary;
+    write<std::uint8_t>(emptyGnuBoundaryValid, 0x51C, 0x12);
+    require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyGnuBoundaryValid, input.Text, input.TextVaddr).size() == 1,
+            "Empty GNU hash with valid DT_SYMTAB at PT_LOAD boundary was rejected");
+
+    auto emptyGnuOverlap = emptyGnuBoundaryValid;
+    write<std::uint16_t>(emptyGnuOverlap, 56, 5);
+    write<std::uint64_t>(emptyGnuOverlap, 264, 24);
+    write<std::uint64_t>(emptyGnuOverlap, 272, 24);
+    write<std::uint32_t>(emptyGnuOverlap, 288, 1);
+    write<std::uint32_t>(emptyGnuOverlap, 292, 6);
+    write<std::uint64_t>(emptyGnuOverlap, 296, 0x540);
+    write<std::uint64_t>(emptyGnuOverlap, 304, 0x2100);
+    write<std::uint64_t>(emptyGnuOverlap, 320, 48);
+    write<std::uint64_t>(emptyGnuOverlap, 328, 48);
+    write<std::uint64_t>(emptyGnuOverlap, 336, 0x10);
+    write<std::uint8_t>(emptyGnuOverlap, 0x55C, 0x12);
+    write<std::uint16_t>(emptyGnuOverlap, 0x55E, 1);
+    write<std::uint64_t>(emptyGnuOverlap, 0x560, 0x1010);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyGnuOverlap, input.Text, input.TextVaddr); },
+                          "Strict filter: virtual range is not file-backed",
+                          "Empty GNU hash switched PT_LOAD mappings between symbol count inference and reading");
+
     auto duplicateDynamic = elfFixture(input);
     duplicateDynamic.resize(0x600);
     write<std::uint16_t>(duplicateDynamic, 56, 4);
