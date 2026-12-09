@@ -280,6 +280,35 @@ for (const kind of ["zip", "batch", "folder"]) {
   });
 }
 
+test("an oversized game patch is rejected before opening the ZIP destination", async t => {
+  let pickers = 0;
+  const { get, workers } = await setup(t, "oversized-patch", {
+    showSaveFilePicker: async () => {
+      pickers++;
+      return { createWritable: async () => ({}) };
+    }
+  });
+  const worker = await selected(get, workers, "app.zip");
+  const limit = 1024 * 1024;
+  get("patch").files = [new File([" ".repeat(limit + 1)], "large.toml")];
+  await get("convert").onclick();
+  assert.equal(pickers, 0);
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, translate("en", "patchTooLarge"));
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(worker.terminated, false);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect"]);
+
+  const patch = new File([" ".repeat(limit)], "patch.toml");
+  get("patch").files = [patch];
+  await get("convert").onclick();
+  assert.equal(pickers, 1);
+  assert.equal(get("error").hidden, true);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect", "convert"]);
+  assert.equal(worker.messages.at(-1).patchFile, patch);
+});
+
 function deferred() {
   let resolve;
   let reject;
