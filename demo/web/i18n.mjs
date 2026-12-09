@@ -178,6 +178,7 @@ export const messages = {
         "reportLog": "Conversion log (last {count} lines):\n{log}",
 
         "invalidLibraryTarget": "Invalid library target",
+        "phasePreparingConversion": "Preparing conversion",
         "phaseDownloadingLibraries": "Downloading system libraries",
         "cannotLoadManifest": "Cannot load release manifest ({status})",
         "invalidReleaseManifest": "Invalid release manifest",
@@ -365,6 +366,7 @@ export const messages = {
         "reportLog": "Registro de conversión (últimas {count} líneas):\n{log}",
 
         "invalidLibraryTarget": "Destino de librerías no válido",
+        "phasePreparingConversion": "Preparando la conversión",
         "phaseDownloadingLibraries": "Descargando librerías del sistema",
         "cannotLoadManifest": "No se puede cargar el manifiesto de la versión ({status})",
         "invalidReleaseManifest": "Manifiesto de la versión no válido",
@@ -552,6 +554,7 @@ export const messages = {
         "reportLog": "Konvertierungsprotokoll (letzte {count} Zeilen):\n{log}",
 
         "invalidLibraryTarget": "Ungültiges Bibliotheksziel",
+        "phasePreparingConversion": "Konvertierung wird vorbereitet",
         "phaseDownloadingLibraries": "Systembibliotheken werden heruntergeladen",
         "cannotLoadManifest": "Release-Manifest kann nicht geladen werden ({status})",
         "invalidReleaseManifest": "Ungültiges Release-Manifest",
@@ -739,6 +742,7 @@ export const messages = {
         "reportLog": "سجل التحويل (عدد الأسطر الأخيرة: {count}):\n{log}",
 
         "invalidLibraryTarget": "وجهة المكتبات غير صالحة",
+        "phasePreparingConversion": "جارٍ التحضير للتحويل",
         "phaseDownloadingLibraries": "تنزيل مكتبات النظام",
         "cannotLoadManifest": "تعذر تحميل بيان الإصدار ({status})",
         "invalidReleaseManifest": "بيان الإصدار غير صالح",
@@ -926,6 +930,7 @@ export const messages = {
         "reportLog": "Journal de conversion ({count} dernières lignes) :\n{log}",
 
         "invalidLibraryTarget": "Cible de bibliothèques invalide",
+        "phasePreparingConversion": "Préparation de la conversion",
         "phaseDownloadingLibraries": "Téléchargement des bibliothèques système",
         "cannotLoadManifest": "Impossible de charger le manifeste de version ({status})",
         "invalidReleaseManifest": "Manifeste de version invalide",
@@ -1113,6 +1118,7 @@ export const messages = {
         "reportLog": "Log da conversão (últimas {count} linhas):\n{log}",
 
         "invalidLibraryTarget": "Destino de biblioteca inválido",
+        "phasePreparingConversion": "Preparando a conversão",
         "phaseDownloadingLibraries": "Baixando bibliotecas de sistema",
         "cannotLoadManifest": "Não foi possível carregar o manifesto da versão ({status})",
         "invalidReleaseManifest": "Manifesto da versão inválido",
@@ -1293,6 +1299,7 @@ export const messages = {
         "reportLibraries": "Библиотеки: {tag}",
         "reportLog": "Журнал конвертации (последние {count} строк):\n{log}",
         "invalidLibraryTarget": "Некорректная цель библиотек",
+        "phasePreparingConversion": "Подготовка к конвертации",
         "phaseDownloadingLibraries": "Загрузка системных библиотек",
         "cannotLoadManifest": "Не удалось загрузить манифест релиза ({status})",
         "invalidReleaseManifest": "Некорректный манифест релиза",
@@ -1473,6 +1480,7 @@ export const messages = {
         "reportLibraries": "Kütüphaneler: {tag}",
         "reportLog": "Dönüştürme günlüğü (son {count} satır):\n{log}",
         "invalidLibraryTarget": "Geçersiz kütüphane hedefi",
+        "phasePreparingConversion": "Dönüştürme hazırlanıyor",
         "phaseDownloadingLibraries": "Sistem kütüphaneleri indiriliyor",
         "cannotLoadManifest": "Sürüm manifesti yüklenemiyor ({status})",
         "invalidReleaseManifest": "Geçersiz sürüm manifesti",

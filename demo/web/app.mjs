@@ -223,6 +223,7 @@ async function fail(value, { keepInspection = false } = {}) {
   };
   progressState = null;
   if (keepInspection) {
+    $("status").hidden = true;
     $("error").hidden = false;
     $("cancel").hidden = true;
     working = false;
@@ -503,8 +504,16 @@ async function createZipSink(name, current) {
 $("convert").onclick = async () => {
   if ($("convert").disabled) return;
   const currentWorker = worker;
+  const count = selectedInputs.length;
   let preparingOutput = true;
   working = true;
+  progressState = count > 1
+    ? { phaseKey: "phasePreparingConversion", fileKey: "batchArchiveName", fileValues: { count } }
+    : { phaseKey: "phasePreparingConversion" };
+  $("status").hidden = false;
+  $("current-file").textContent = count === 1 ? selectedInputs[0].name : "";
+  $("percent").textContent = "";
+  $("progress").removeAttribute("value");
   $("error").hidden = true;
   lock(true);
   update();
@@ -531,7 +540,6 @@ $("convert").onclick = async () => {
       outputDirectory = transaction.directory;
     }
     preparingOutput = false;
-    $("status").hidden = false;
     $("cancel").hidden = false;
     $("error").hidden = true;
     const patchFile = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
@@ -543,6 +551,8 @@ $("convert").onclick = async () => {
     }
     if (currentWorker !== worker) return;
     if (error.name === "AbortError") {
+      progressState = null;
+      $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;
       lock(false);
