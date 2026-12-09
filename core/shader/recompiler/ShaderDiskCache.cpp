@@ -1,4 +1,5 @@
 #include "ShaderDiskCache.hpp"
+#include <vector>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
@@ -1544,6 +1545,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
     "APS5_SHADER_CACHE_NO_PRUNE",
+    "APS5_SHADER_CACHE_MAX_MB",
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_KEEP_SPECIALIZED_MIB",
@@ -1959,6 +1961,32 @@ private:
 #endif
     }
 
+    static constexpr std::size_t KeptOtherVersions = 1;
+
+    static std::uint64_t CacheCapBytes() {
+        constexpr std::uint64_t DefaultMiB = 10 * 1024;
+        const char* value = std::getenv("APS5_SHADER_CACHE_MAX_MB");
+        if (value == nullptr || *value == '\0') return DefaultMiB << 20;
+        char* end = nullptr;
+        const auto mib = std::strtoull(value, &end, 10);
+        if (end == value || *end != '\0') return DefaultMiB << 20;
+        return mib > (UINT64_MAX >> 20) ? UINT64_MAX : mib << 20;
+    }
+
+    static std::uint64_t TreeBytes(const std::filesystem::path& folder) {
+        std::uint64_t bytes = 0;
+        std::error_code error;
+        for (std::filesystem::recursive_directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, error), end;
+             !error && it != end; it.increment(error)) {
+            std::error_code statusError;
+            const auto status = it->symlink_status(statusError);
+            if (statusError || !std::filesystem::is_regular_file(status)) continue;
+            const auto size = it->file_size(statusError);
+            if (!statusError) bytes += size;
+        }
+        return bytes;
+    }
+
     void housekeeping() {
         std::error_code error;
 #ifdef _WIN32
@@ -1979,6 +2007,11 @@ private:
         const auto now = std::chrono::system_clock::now();
         if (const char* noPrune = std::getenv("APS5_SHADER_CACHE_NO_PRUNE"); noPrune == nullptr || *noPrune == '\0' || std::strcmp(noPrune, "0") == 0) {
             const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+            struct OtherVersion {
+                std::filesystem::path path;
+                std::chrono::system_clock::time_point used;
+            };
+            std::vector<OtherVersion> others;
             File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
                 const auto name = entry.filename().native();
                 std::error_code entryError;
@@ -1986,10 +2019,25 @@ private:
                     !std::filesystem::is_directory(entry, entryError)) return;
                 auto used = lastWriteTime(entry / "last-used");
                 if (!used) used = lastWriteTime(entry);
-                if (used && now - *used > std::chrono::hours(24 * 14)) {
-                    RemoveTree(entry, entryError);
-                }
+                if (used) others.push_back({entry, *used});
             });
+            std::ranges::sort(others, [](const OtherVersion& left, const OtherVersion& right) { return left.used > right.used; });
+            std::vector<OtherVersion> kept;
+            for (const auto& version : others) {
+                std::error_code entryError;
+                if (kept.size() < KeptOtherVersions && now - version.used <= std::chrono::hours(24 * 14)) kept.push_back(version);
+                else RemoveTree(version.path, entryError);
+            }
+            if (const auto cap = CacheCapBytes(); cap != 0 && !kept.empty()) {
+                std::vector<std::uint64_t> sizes;
+                auto total = TreeBytes(active);
+                for (const auto& version : kept) total += sizes.emplace_back(TreeBytes(version.path));
+                for (std::size_t index = kept.size(); index-- > 0 && total > cap;) {
+                    std::error_code entryError;
+                    RemoveTree(kept[index].path, entryError);
+                    total -= sizes[index];
+                }
+            }
         }
         const auto temporaryMarker = std::filesystem::path(".tmp.").native();
         File::ForEachDirectoryEntry(active, error, [&](const auto& entry) {
