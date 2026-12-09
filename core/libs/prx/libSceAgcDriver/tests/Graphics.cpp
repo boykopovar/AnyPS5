@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "BdaTests.hpp"
@@ -4307,10 +4308,20 @@ void cmaskTests() {
     Require(tailBaseMipTarget.cmaskFastClear && tailBaseMipTarget.cmaskAddress == cmaskAddress && tailBaseMipTarget.cmaskBytes == cmaskMemory.size(), "tail-bound mip 0 of a mipmapped fast-clear target did not decode at CMASK base");
     auto arrayTarget = queue;
     arrayTarget.context[0x3b8] |= 1u;
-    expectFailure([&] { DecodeColorBuffer(arrayTarget.context, 0); }, "3D or array");
+    const auto arrayDecoded = DecodeColorBuffer(arrayTarget.context, 0);
+    Require(arrayDecoded.cmaskFastClear && arrayDecoded.cmaskAddress == cmaskAddress && arrayDecoded.cmaskSliceBytes == CmaskLayout::Alignment && arrayDecoded.arrayLastSlice == 1u, "slice 0 of a 2D array fast-clear target did not decode at CMASK base");
+    arrayTarget.context[0x31b] = (1u << 13u) | 1u;
+    const auto arraySliceDecoded = DecodeColorBuffer(arrayTarget.context, 0);
+    Require(arraySliceDecoded.cmaskAddress == cmaskAddress + CmaskLayout::Alignment && arraySliceDecoded.layers == 1u && arraySliceDecoded.arraySlice == 1u, "slice 1 of a 2D array fast-clear target did not decode at its own CMASK block");
+    auto layeredTarget = queue;
+    layeredTarget.context[0x3b8] |= 1u;
+    layeredTarget.context[0x31b] = (1u << 13u);
+    layeredTarget.context[0x207] = 1u << 18u;
+    const auto layeredDecoded = DecodeColorBuffer(layeredTarget.context, 0);
+    Require(layeredDecoded.cmaskAddress == cmaskAddress && layeredDecoded.cmaskSliceBytes == CmaskLayout::Alignment && layeredDecoded.layers == 2u, "a layered view of a fast-clear array did not decode at CMASK base with a per-slice stride");
     auto volumeTarget = queue;
     volumeTarget.context[0x3b8] = (queue.context.at(0x3b8) & ~0x03000000u) | 0x02000000u;
-    expectFailure([&] { DecodeColorBuffer(volumeTarget.context, 0); }, "3D or array");
+    expectFailure([&] { DecodeColorBuffer(volumeTarget.context, 0); }, "3D color target");
     static std::vector<std::byte> cmaskChainStorage(16u * CmaskLayout::Alignment);
     const auto cmaskChainBase = (reinterpret_cast<std::uintptr_t>(cmaskChainStorage.data()) + CmaskLayout::Alignment - 1u) / CmaskLayout::Alignment * CmaskLayout::Alignment;
     auto mipmapped = queue;
@@ -4344,6 +4355,26 @@ void cmaskTests() {
     nonPowerOfTwo.context[0x3b0] = (1u << 28u) | (2048u << 14u) | 1023u;
     const auto nonPowerOfTwoTarget = DecodeColorBuffer(nonPowerOfTwo.context, 0);
     Require(nonPowerOfTwoTarget.cmaskFastClear && nonPowerOfTwoTarget.cmaskAddress == largeCmaskChainBase + 0x2000 && nonPowerOfTwoTarget.cmaskBytes == 6u * CmaskLayout::Alignment, "non-power-of-two base mip 0 did not round up mip dimensions");
+    auto sliced = queue;
+    sliced.context[0x3b8] = 0x0dc6c000u;
+    sliced.context[0x318] = static_cast<std::uint32_t>(mipBase >> 8u);
+    sliced.context[0x390] = static_cast<std::uint32_t>(mipBase >> 40u);
+    sliced.context[0x31f] = static_cast<std::uint32_t>(cmaskChainBase >> 8u);
+    sliced.context[0x398] = static_cast<std::uint32_t>(cmaskChainBase >> 40u);
+    const auto firstSliceTarget = DecodeColorBuffer(sliced.context, 0);
+    Require(firstSliceTarget.cmaskFastClear && firstSliceTarget.cmaskAddress == cmaskChainBase, "slice 0 of a plain fast-clear target moved its CMASK");
+    sliced.context[0x31b] = (2u << 13u) | 2u;
+    const auto thirdSliceTarget = DecodeColorBuffer(sliced.context, 0);
+    Require(thirdSliceTarget.cmaskFastClear && thirdSliceTarget.cmaskAddress == cmaskChainBase + 2u * CmaskLayout::Alignment && thirdSliceTarget.cmaskBytes == 4096 && thirdSliceTarget.address > firstSliceTarget.address && thirdSliceTarget.cmaskSlice == 2u && firstSliceTarget.cmaskSlice == 0u, "slice 2 of a plain fast-clear target did not decode at its own CMASK block and swizzle");
+    auto largeSliced = sliced;
+    largeSliced.context[0x3b0] = (1023u << 14u) | 1023u;
+    largeSliced.context[0x318] = static_cast<std::uint32_t>(largeMipBase >> 8u);
+    largeSliced.context[0x390] = static_cast<std::uint32_t>(largeMipBase >> 40u);
+    largeSliced.context[0x31f] = static_cast<std::uint32_t>(largeCmaskChainBase >> 8u);
+    largeSliced.context[0x398] = static_cast<std::uint32_t>(largeCmaskChainBase >> 40u);
+    largeSliced.context[0x31b] = (1u << 13u) | 1u;
+    const auto largeSliceTarget = DecodeColorBuffer(largeSliced.context, 0);
+    Require(largeSliceTarget.cmaskFastClear && largeSliceTarget.cmaskAddress == largeCmaskChainBase + 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskBytes == 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskSlice == 1u, "a slice of a multiblock fast-clear target did not step by the CMASK of a whole slice");
     auto smallBppMipmapped = mipmapped;
     smallBppMipmapped.context[0x31c] = (mipmapped.context[0x31c] & ~0x7cu) | 4u;
     expectFailure([&] { DecodeColorBuffer(smallBppMipmapped.context, 0); }, "8 or 16 bpp");
@@ -5700,6 +5731,52 @@ void multisampledDepthTests() {
     queue = msaaDepthOnly();
     queue.context[0x2fe] = 0xcc44;
     expectFailure([&] { DecodeState(queue); }, "MSAA_ENABLE on a single-sample target whose sample is off the pixel center");
+    const auto msaaColorOnly = [&] {
+        auto queue = singleSampleScan();
+        queue.context[0x010] = 0;
+        queue.context[0x011] = 0;
+        queue.context[0x200] = 0;
+        queue.context[0x203] = 0x10;
+        queue.context[0x292] = 3;
+        for (std::uint32_t pixel = 0; pixel < 4; ++pixel) queue.context[0x2fe + pixel * 4u] = 0;
+        return queue;
+    };
+    queue = msaaColorOnly();
+    state = DecodeState(queue);
+    Require(state.samples == 4 && !state.depth && state.colors.size() == 1 && state.colors[0].samples == 4 && state.customSampleLocations && !state.sampleLocationGrid && !state.perSampleShading, "a single-sample scan with MSAA_ENABLE into a 4x color target without a depth target (PPSA28183's registers) did not rasterize the color target's samples");
+    const auto scannedOnce = AgcDriver::Graphics::SampleLocations(state);
+    for (std::uint32_t sample = 0; sample < state.samples; ++sample) Require(scannedOnce[sample].x == 0.5f && scannedOnce[sample].y == 0.5f, "a single-sample scan with MSAA_ENABLE into a 4x color target did not place every sample at the pixel center");
+    Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck refused a single-sample scan with MSAA_ENABLE into a 4x color target");
+    queue = msaaColorOnly();
+    queue.context[0x2fe] = 0xcc44;
+    expectFailure([&] { DecodeState(queue); }, "MSAA_ENABLE on a single-sample target whose sample is off the pixel center");
+    for (const auto primitive : {2u, 3u}) {
+        queue = msaaColorOnly();
+        queue.userConfig[0x242] = primitive;
+        expectFailure([&] { DecodeState(queue); }, "a single-sample scan into a multisampled color target for primitives other than triangles and rectangles");
+    }
+    queue = msaaColorOnly();
+    queue.context[0x1b3] = queue.context[0x1b4] = 2u | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary);
+    expectFailure([&] { DecodeState(queue); }, "a single-sample scan into a multisampled color target with a pixel program reading the sample index");
+    queue = msaaColorOnly();
+    queue.context[0x1c4] = 9;
+    queue.context[0x203] |= 0x100u;
+    expectFailure([&] { DecodeState(queue); }, "a single-sample scan into a multisampled color target with a sample-mask export");
+    queue = msaaColorOnly();
+    queue.context[0x1b3] = queue.context[0x1b4] = 2u | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
+    Require(DecodeState(queue).samples == 4, "a single-sample scan with MSAA_ENABLE into a 4x color target refused a coverage input without sample-rate inputs");
+    for (const auto msaaEnable : {1u, 0u}) {
+        queue = msaaColorOnly();
+        queue.context[0x292] = 2u | msaaEnable;
+        queue.context[0x1b3] = queue.context[0x1b4] = 3u | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
+        expectFailure([&] { DecodeState(queue); }, "SAMPLE_COVERAGE in a multisampled pixel shader");
+    }
+    queue = singleSampleScan();
+    queue.context[0x1b3] = queue.context[0x1b4] = 3u | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
+    expectFailure([&] { DecodeState(queue); }, "SAMPLE_COVERAGE in a multisampled pixel shader");
+    queue = msaaColorOnly();
+    queue.context[0x2dc] = 0x0000aa01u;
+    expectFailure([&] { DecodeState(queue); }, "MSAA_ENABLE on a single-sample target with alpha-to-coverage");
     queue = singleSampleScan();
     queue.context[0x2f8] = 0x00100001;
     queue.context[0x292] = 3;
@@ -7932,6 +8009,16 @@ void pushConstantTests() {
     shaders[1].pushConstantOffset = 999;
     Require(AgcDriver::Graphics::PushConstantStages(shaders) == VK_SHADER_STAGE_VERTEX_BIT, "empty push constants contributed a stage");
     {
+        ShaderRecompiler::RecompileResult plain;
+        const std::array<AgcDriver::Graphics::CompiledShader, 4> captured{{{ShaderRecompiler::ShaderStage::Local, &plain, 0}, {ShaderRecompiler::ShaderStage::TessellationControl, &plain, 0}, {ShaderRecompiler::ShaderStage::TessellationEvaluation, &plain, 0}, {ShaderRecompiler::ShaderStage::Geometry, &plain, 0}}};
+        const auto shaderStages = AgcDriver::Graphics::PushConstantStages(captured);
+        Require((shaderStages & VK_SHADER_STAGE_GEOMETRY_BIT) == 0u, "a geometry stage without push data counted as a push constant stage");
+        const auto layout = AgcDriver::Graphics::DrawPushStages(shaderStages, true);
+        const auto write = AgcDriver::Graphics::DrawPushStages(shaderStages, true);
+        Require((layout & VK_SHADER_STAGE_GEOMETRY_BIT) != 0u && (write & ~layout) == 0u, "a tessellation capture draw writes push constants to a stage its layout omits");
+        Require(AgcDriver::Graphics::DrawPushStages(shaderStages, false) == shaderStages, "a draw without a tessellation capture gained a push constant stage");
+    }
+    {
         ShaderRecompiler::RecompileResult reading;
         reading.readsDepthRemapPush = true;
         std::vector<std::byte> encoded;
@@ -8933,19 +9020,16 @@ void samplerTableNonSeamlessCubeTests() {
                 const auto& bytes = bufferBytes(findWrite(map.binding).buffers.at(0).buffer);
                 std::vector<std::uint32_t> actual(bytes.size() / sizeof(std::uint32_t));
                 std::memcpy(actual.data(), bytes.data(), bytes.size());
-                Require(actual[Abi::HeaderSamplerCount] == count, "non-seamless sampler rejection changed the guest table domain");
-                Require(actual[Abi::HeaderPoisonCount] == (supported ? 0u : 1u), "non-seamless sampler table has the wrong deferred poison count");
+                Require(actual[Abi::HeaderSamplerCount] == count, "a non-seamless sampler changed the guest table domain");
+                Require(actual[Abi::HeaderPoisonCount] == 0u, "a non-seamless sampler table entry was poisoned");
                 for (std::uint32_t entry = 0; entry < 2u; ++entry) {
-                    const auto expected = !supported && entry == flaggedEntry ? Abi::PoisonCode(0u) : 0u;
-                    Require(actual[Abi::HeaderWords + entry] == expected, "non-seamless sampler rejection poisoned the wrong entry");
+                    Require(actual[Abi::HeaderWords + entry] == 0u, "a non-seamless sampler table entry was poisoned");
                 }
                 const auto& write = findWrite(samplerBinding);
-                const auto first = supported ? 0u : (1u - flaggedEntry) * Abi::SamplerEntryElements;
-                const auto written = supported ? count : Abi::SamplerEntryElements;
-                Require(findLayoutBinding(samplerBinding).descriptorCount == count && write.type == VK_DESCRIPTOR_TYPE_SAMPLER && write.arrayElement == first && write.count == written && write.images.size() == written, "non-seamless sampler rejection compacted or truncated descriptor indices");
-                Require(mock.samplerFlags.size() == written, "a rejected sampler table entry allocated a Vulkan sampler");
-                for (std::uint32_t index = 0; index < written; ++index) {
-                    const auto expected = supported && (first + index) / Abi::SamplerEntryElements == flaggedEntry ? VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT : 0u;
+                Require(findLayoutBinding(samplerBinding).descriptorCount == count && write.type == VK_DESCRIPTOR_TYPE_SAMPLER && write.arrayElement == 0u && write.count == count && write.images.size() == count, "a non-seamless sampler table entry was left out of the descriptor writes");
+                Require(mock.samplerFlags.size() == count, "a non-seamless sampler table entry was not created");
+                for (std::uint32_t index = 0; index < count; ++index) {
+                    const auto expected = supported && index / Abi::SamplerEntryElements == flaggedEntry ? VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT : 0u;
                     Require(mock.samplerFlags.at(write.images[index].sampler) == expected, "a sampler table variant has the wrong non-seamless cube creation flag");
                 }
             }
@@ -10432,6 +10516,34 @@ void sampleOrderTests() {
         auto gridded = context;
         gridded.sampleLocationGridSampleCounts = VK_SAMPLE_COUNT_2_BIT;
         ValidateSampleMask(gridded, earlyTested, writing);
+        AgcDriver::Graphics::State masked{};
+        masked.samples = 1;
+        masked.quadSampleMask = {1, 0, 0, 1};
+        masked.pixelEarlyZ = true;
+        masked.depth = AgcDriver::Graphics::DepthTarget{};
+        masked.depth->format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        masked.depthTest = true;
+        masked.depthWrite = true;
+        Require(AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked).empty(), "a single-sampled 32-bit float depth target cannot have its masked pixels put back: " + AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked));
+        ValidateSampleMask(context, masked, writing);
+        ValidateSampleMask(context, masked, notWriting);
+        auto layered = masked;
+        layered.renderLayers = 2;
+        expectFailure([&] { ValidateSampleMask(context, layered, writing); }, "for this draw that writes depth or stencil: the early tests write them for the masked pixels, and putting back the masked pixels of a layered depth target is not implemented");
+        auto multisampled = masked;
+        multisampled.samples = 2;
+        multisampled.depth->samples = 2;
+        multisampled.quadSampleMask = {3, 0, 0, 3};
+        expectFailure([&] { ValidateSampleMask(context, multisampled, writing); }, "putting back the masked pixels of a multisampled depth target is not implemented");
+        auto inexact = masked;
+        inexact.depth->format = VK_FORMAT_D24_UNORM_S8_UINT;
+        expectFailure([&] { ValidateSampleMask(context, inexact, writing); }, "is not written back exactly through FragDepth");
+        auto stencilOnly = masked;
+        stencilOnly.depthWrite = false;
+        stencilOnly.stencilTest = true;
+        stencilOnly.stencilFront.writeMask = 0x4fu;
+        stencilOnly.stencilFront.passOp = VK_STENCIL_OP_REPLACE;
+        ValidateSampleMask(context, stencilOnly, writing);
     }
 
     ShaderRecompiler::RecompileResult vertex, fragment;
@@ -14823,6 +14935,39 @@ void meshArgumentTests() {
     context.meshLimits.maxMeshWorkGroupCount[2] = 0xffffffffu;
     context.meshLimits.maxMeshWorkGroupTotalCount = 0xffffffffu;
     Require(refused(0xffffffffu, 0xffffffffu), "a product of groups and instances past 64 bits is refused");
+    context.meshLimits.maxMeshWorkGroupCount[0] = 1000u;
+    context.meshLimits.maxMeshWorkGroupCount[1] = 600u;
+    context.meshLimits.maxMeshWorkGroupCount[2] = 3u;
+    context.meshLimits.maxMeshWorkGroupTotalCount = 4000u;
+    Require(same(ResolveMeshArguments(record(1001, 1, 0), rules(points, 4000)), {1000, 1, 2, 1001, 0}), "indirect groups past X limit fold across two Z layers");
+    Require(same(ResolveMeshArguments(record(2999, 1, 0), rules(points, 4000)), {1000, 1, 3, 2999, 0}), "indirect groups at three Z layers");
+    Require(same(ResolveMeshArguments(record(3001, 1, 0), rules(points, 4000)), {0, 0, 0, 3001, 0}), "indirect groups past Z limit draw nothing");
+    context.meshLimits.maxMeshWorkGroupCount[2] = 10u;
+    Require(same(ResolveMeshArguments(record(1001, 2, 0), rules(points, 4000)), {1000, 2, 2, 1001, 0}), "folded indirect groups within total limit keep Y instances");
+    Require(same(ResolveMeshArguments(record(1001, 3, 0), rules(points, 4000)), {0, 0, 0, 1001, 0}), "folded indirect groups times instances past total limit draw nothing");
+    context.meshLimits.maxMeshWorkGroupCount[0] = 65535u;
+    context.meshLimits.maxMeshWorkGroupCount[1] = 65535u;
+    context.meshLimits.maxMeshWorkGroupCount[2] = 65535u;
+    context.meshLimits.maxMeshWorkGroupTotalCount = 4194304u;
+    Require(same(ResolveMeshArguments(record(70000, 1, 0), rules(points, 70000)), {65535, 1, 2, 70000, 0}), "indirect groups past 65535 fold across two layers");
+    context.meshLimits.maxMeshWorkGroupCount[0] = 4194303u;
+    AgcDriver::ApplyMeshWorkGroupLimits(context.meshLimits, VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+    Require(same(ResolveMeshArguments(record(70000, 1, 0), rules(points, 70000)), {70000, 1, 1, 70000, 0}), "indirect groups within a wider X limit stay in one layer");
+    Require(same(ResolveMeshArguments(record(65536, 40, 0), rules(points, 65536)), {65536, 40, 1, 65536, 0}), "indirect groups with instances within a wider X and total limit stay in one layer");
+    for (const auto driver : {VK_DRIVER_ID_AMD_PROPRIETARY, VK_DRIVER_ID_AMD_OPEN_SOURCE}) {
+        context.meshLimits.maxMeshWorkGroupCount[0] = 0xffffffffu;
+        context.meshLimits.maxMeshWorkGroupTotalCount = 0xfffffc00u;
+        AgcDriver::ApplyMeshWorkGroupLimits(context.meshLimits, driver);
+        Require(same(ResolveMeshArguments(record(65575, 1, 0), rules(points, 65575)), {65535, 1, 2, 65575, 0}), "AMD indirect mesh groups fold at the usable X limit");
+        context.meshLimits.maxMeshWorkGroupCount[0] = 1024u;
+        AgcDriver::ApplyMeshWorkGroupLimits(context.meshLimits, driver);
+        Require(context.meshLimits.maxMeshWorkGroupCount[0] == 1024u, "AMD mesh limit correction never increases the reported limit");
+    }
+    context.meshLimits.maxMeshWorkGroupCount[0] = 4194303u;
+    AgcDriver::ApplyMeshWorkGroupLimits(context.meshLimits, VK_DRIVER_ID_MESA_RADV);
+    Require(context.meshLimits.maxMeshWorkGroupCount[0] == 4194303u, "RADV retains its advertised mesh X limit");
+    context.meshLimits.maxMeshWorkGroupCount[0] = 100000u;
+    Require(same(ResolveMeshArguments(record(100001, 1, 0), rules(points, 100001)), {65535, 1, 2, 100001, 0}), "indirect groups past a wider X limit fold at the pushed stride");
 }
 
 void meshLimitTests() {
@@ -16765,6 +16910,15 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--push-constant-assembly") {
             pushConstantTests();
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-descriptor-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunGuestTextureResourceMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
         }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
             recordedDrawRetentionTests();

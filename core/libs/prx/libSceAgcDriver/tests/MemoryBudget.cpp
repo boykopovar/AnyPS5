@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace AgcDriver::Graphics;
 
@@ -201,9 +202,49 @@ void heapCap() {
     Require(SameMemory(CappedDeviceLocalHeaps(card, Largest), card), "the largest cap changed the heaps");
     const auto tiny = CappedDeviceLocalHeaps(card, 100 * MiB);
     Require(tiny.memoryHeaps[0].size == 100 * MiB && tiny.memoryHeaps[2].size == 100 * MiB && tiny.memoryHeaps[1].size == 64 * GiB, "a cap below both device-local heaps was not applied to each of them alone");
-    Require(LargestDeviceLocalHeap(tiny) == 0u, "device-local heaps capped to one size did not take the first of them as the largest");
+    Require(LargestDeviceLocalHeap(tiny) == 0u, "device-local heaps capped to one size did not keep the uncapped largest one, the first, as the largest");
     Require(LargestDeviceLocalHeap(capped) == LargestDeviceLocalHeap(card), "a cap above the second device-local heap changed which heap is the largest");
     std::puts("device-local heap size cap tests passed");
+}
+
+void heapCapTie() {
+    const auto card = DiscreteCard(24 * GiB);
+    auto later = card;
+    std::swap(later.memoryHeaps[0], later.memoryHeaps[2]);
+    later.memoryTypes[0].heapIndex = 2;
+    later.memoryTypes[3].heapIndex = 0;
+    Require(LargestDeviceLocalHeap(later) == 2u, "the 24 GiB device-local heap after the 256 MiB one is not the largest");
+    for (const auto heapSize : {256 * MiB, 8 * GiB, 24 * GiB}) {
+        auto equalFirst = later;
+        equalFirst.memoryHeaps[0].size = heapSize;
+        for (const auto cap : {100 * MiB, 256 * MiB, SmallCardBudget, 8 * GiB}) {
+            const auto capped = CappedDeviceLocalHeaps(equalFirst, cap);
+            const auto expected = LargestDeviceLocalHeap(equalFirst);
+            const std::string what = "an earlier device-local heap of " + std::to_string(heapSize >> 20u) + " MiB with a cap of " + std::to_string(cap >> 20u) + " MiB";
+            Require(LargestDeviceLocalHeap(capped) == expected, what + " took the budget from another heap than the uncapped largest one, which the overlay shows");
+            Require(capped.memoryHeaps[*expected].size == std::min<VkDeviceSize>(equalFirst.memoryHeaps[*expected].size, cap), what + ": the largest heap was not capped at the cap");
+            Require(capped.memoryHeaps[1].size == 64 * GiB, what + ": the cap changed a heap without VK_MEMORY_HEAP_DEVICE_LOCAL_BIT");
+            for (std::uint32_t heap = 0; heap < equalFirst.memoryHeapCount; ++heap) Require(capped.memoryHeaps[heap].size <= std::min<VkDeviceSize>(equalFirst.memoryHeaps[heap].size, cap) || heap == 1u, what + ": a device-local heap read more than its size or the cap");
+            if (heapSize < 24 * GiB && heapSize >= cap) Require(capped.memoryHeaps[0].size == cap - 1u, what + ": the earlier heap, as large as the cap, was not held one byte below the largest");
+            if (heapSize < cap) Require(capped.memoryHeaps[0].size == heapSize, what + ": an earlier heap below the cap changed its size");
+        }
+    }
+    auto reordered = later;
+    reordered.memoryHeaps[0].size = 8 * GiB;
+    auto ordered = card;
+    ordered.memoryHeaps[2].size = 8 * GiB;
+    const auto cappedReordered = CappedDeviceLocalHeaps(reordered, SmallCardBudget);
+    const auto cappedOrdered = CappedDeviceLocalHeaps(ordered, SmallCardBudget);
+    Require(TextureCacheBudget(cappedReordered) == TextureCacheBudget(cappedOrdered), "a capped tie took the texture cache budget from another heap when the largest heap comes second");
+    Require(BufferPool::DeviceBudget(cappedReordered) == BufferPool::DeviceBudget(cappedOrdered), "a capped tie took the device buffer budget from another heap when the largest heap comes second");
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reportedReordered{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    reportedReordered.heapBudget[0] = 256 * MiB;
+    reportedReordered.heapBudget[2] = 4 * GiB;
+    auto reportedOrdered = reportedReordered;
+    std::swap(reportedOrdered.heapBudget[0], reportedOrdered.heapBudget[2]);
+    Require(UnitShadowBudget(cappedOrdered, &reportedOrdered) == 512 * MiB, "the unit shadow budget did not come from the largest heap's reported budget");
+    Require(UnitShadowBudget(cappedReordered, &reportedReordered) == UnitShadowBudget(cappedOrdered, &reportedOrdered), "a capped tie took the unit shadow budget from another heap when the largest heap comes second");
+    std::puts("device-local heap cap tie tests passed");
 }
 
 void readBudget() {
@@ -375,6 +416,7 @@ int main(int argc, char** argv) {
             parse();
             budgetCap();
             heapCap();
+            heapCapTie();
             readBudget();
             sameWall();
             bounds();

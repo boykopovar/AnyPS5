@@ -750,6 +750,22 @@ class PreparationTests(unittest.TestCase):
         self.assertIsNotNone(again)
         again.close()
 
+    def test_work_lock_failure_reports_the_path_and_error(self):
+        title_id = "PPSA00001"
+        games = self.root / "games"
+        package(games / title_id, title_id)
+        out = self.root / "out"
+        lock = out.resolve() / "work" / f"{title_id}.lock"
+        locking = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        failure = OSError(errno.EINVAL, "filesystem does not support locking")
+
+        with patch(locking, side_effect=failure), self.assertRaises(SystemExit) as message:
+            title_run.main(["--games", str(games), "--out", str(out), title_id])
+
+        self.assertIn(f"cannot acquire work lock {lock}", str(message.exception))
+        self.assertIn(failure.strerror, str(message.exception))
+        self.assertEqual(list(out.iterdir()), [out / "work"])
+
     def test_work_lock_is_released_with_a_retained_failure_traceback(self):
         title_id = "PPSA00001"
         package(self.root / "games" / title_id, title_id)
@@ -1347,7 +1363,7 @@ class PreparationTests(unittest.TestCase):
     def prepare_with_relinker_report(self, report, entry=None, source=None, second=0):
         source = source or self.other_modules_package()
         build = self.root / "build"
-        (build / "core/libs/libs").mkdir(parents=True)
+        (build / "core/libs/libs").mkdir(parents=True, exist_ok=True)
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
@@ -1355,21 +1371,30 @@ class PreparationTests(unittest.TestCase):
 
         def convert(command, stdout, **kwargs):
             commands.append(command)
-            if len(commands) == 1:
-                stdout.write("Converted modules: 1\n" + report)
-                stdout.flush()
-                Path(command[-1]).write_bytes(b"first conversion")
-                return subprocess.CompletedProcess(command, 0)
-            stdout.write("Converted modules: 2\n")
+            if callable(report):
+                code, output, binary = report(command, work, len(commands))
+            elif len(commands) == 1:
+                code, output, binary = 0, "Converted modules: 1\n" + report, b"first conversion"
+            else:
+                code, output, binary = second, "Converted modules: 2\n", b"second conversion"
+            stdout.write(output)
             stdout.flush()
-            Path(command[-1]).write_bytes(b"second conversion")
-            return subprocess.CompletedProcess(command, second)
+            Path(command[-1]).write_bytes(binary)
+            return subprocess.CompletedProcess(command, code)
 
         with unittest.mock.patch.object(title_run.subprocess, "run", side_effect=convert), \
                 unittest.mock.patch.object(title_run, "host_is_intel", return_value=False):
             executable = title_run.prepare("PPSA00001", {"package": source}, entry or {}, "linux", build, work)
         staged = sorted(path.relative_to(work / "input").as_posix() for path in (work / "input").rglob("*") if path.is_file())
         return executable, commands, staged, work
+
+    def staged_package(self, files):
+        source = package(self.root / "pkg", "PPSA00001")
+        elf = b"\x7fELF" + bytes(60)
+        for name in files:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(elf)
+        return source
 
     def test_prepare_converts_a_needed_module_the_relinker_reports(self):
         report = "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"
@@ -1381,6 +1406,20 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((work / "relink.log").read_text(encoding="utf-8"),
                          "Converted modules: 1\n" + report + "Relinking with --module-dir modules\nConverted modules: 2\n")
         self.assertEqual((work / "app0/modules/libPlugin.prx").read_bytes(), b"\x7fELF" + bytes(60))
+
+    def test_prepare_leaves_out_modules_the_build_ships(self):
+        source = self.other_modules_package()
+        for name in ("extra/libShipped.prx", "modules/libshipped.sprx"):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(b"\x7fELF" + bytes(60))
+        (self.root / "build/core/libs/libs").mkdir(parents=True)
+        (self.root / "build/core/libs/libs/libShipped.prx").write_bytes(b"shipped library")
+        report = ("Needed module not converted: libShipped.prx at extra/libShipped.prx; add --module-dir extra\n"
+                  "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n")
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, source=source)
+        self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
+        self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
+        self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
@@ -1396,7 +1435,72 @@ class PreparationTests(unittest.TestCase):
         executable, commands, staged, work = self.prepare_with_relinker_report(report, second=1)
         self.assertIsNone(executable)
         self.assertEqual(commands[1][1:-2], ["--module-dir", "."])
-        self.assertEqual(staged, ["eboot.elf", "sce_module/libc.prx", "top.prx"])
+        self.assertEqual(staged, ["Media/Plugins/extra.SPRX", "eboot.elf", "modules/libPlugin.prx",
+                                  "sce_module/libc.prx", "sce_module/nested/libNested.prx", "top.prx"])
+        self.assertFalse((work / "app0").exists())
+
+    def test_prepare_discovers_chained_module_dirs_across_rounds(self):
+        source = self.staged_package(("eboot.bin", "sce_module/libc.prx", "explicit/libExplicit.prx", "alpha/A.prx",
+                                      "alpha/nested/libNestedUnused.prx", "beta/B.prx", "gamma/C.prx", "unused/libUnused.prx"))
+        entry = {"relink": ["--module-dir", "explicit", "--registry"]}
+        chain = [("alpha", "A.prx"), ("beta", "B.prx"), ("gamma", "C.prx")]
+
+        def convert(command, work, round_number):
+            self.assertTrue((work / "input/unused/libUnused.prx").is_file())
+            self.assertTrue((work / "input/alpha/nested/libNestedUnused.prx").is_file())
+            if round_number <= len(chain):
+                directory, module = chain[round_number - 1]
+                self.assertTrue((work / "input" / directory / module).is_file())
+                return 0, f"Converted modules: {round_number + 1}\nNeeded module not converted: {module} at {directory}/{module}; add --module-dir {directory}\n", f"round {round_number}".encode()
+            return 0, f"Converted modules: {round_number + 1}\n", f"round {round_number}".encode()
+
+        executable, commands, staged, work = self.prepare_with_relinker_report(convert, entry, source=source)
+        self.assertEqual(executable.read_bytes(), b"round 4")
+        self.assertEqual([command[1:-2] for command in commands], [
+            ["--module-dir", "explicit", "--registry"],
+            ["--module-dir", "alpha", "--module-dir", "explicit", "--registry"],
+            ["--module-dir", "alpha", "--module-dir", "beta", "--module-dir", "explicit", "--registry"],
+            ["--module-dir", "alpha", "--module-dir", "beta", "--module-dir", "gamma", "--module-dir", "explicit", "--registry"],
+        ])
+        self.assertEqual(staged, ["alpha/A.prx", "beta/B.prx", "eboot.elf", "explicit/libExplicit.prx", "gamma/C.prx", "sce_module/libc.prx"])
+        self.assertFalse((work / "input/unused").exists())
+        self.assertFalse((work / "input/alpha/nested").exists())
+        self.assertEqual((work / "app0/beta/B.prx").read_bytes(), b"\x7fELF" + bytes(60))
+        self.assertEqual((work / "app0/gamma/C.prx").read_bytes(), b"\x7fELF" + bytes(60))
+        self.assertEqual((work / "relink.log").read_text(encoding="utf-8"), (
+            "Converted modules: 2\nNeeded module not converted: A.prx at alpha/A.prx; add --module-dir alpha\n"
+            "Relinking with --module-dir alpha\n"
+            "Converted modules: 3\nNeeded module not converted: B.prx at beta/B.prx; add --module-dir beta\n"
+            "Relinking with --module-dir alpha --module-dir beta\n"
+            "Converted modules: 4\nNeeded module not converted: C.prx at gamma/C.prx; add --module-dir gamma\n"
+            "Relinking with --module-dir alpha --module-dir beta --module-dir gamma\n"
+            "Converted modules: 5\n"))
+
+    def test_prepare_stops_when_relinker_makes_no_progress(self):
+        reports = [
+            "Converted modules: 1\nNeeded module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n",
+            ("Converted modules: 2\n"
+             "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"
+             "Needed module not converted: extra.SPRX at Media/Plugins/extra.SPRX; add --module-dir Media/Plugins\n"
+             "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"),
+            ("Converted modules: 3\n"
+             "Needed module not converted: extra.SPRX at Media/Plugins/extra.SPRX; add --module-dir Media/Plugins\n"
+             "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"),
+        ]
+
+        def convert(command, work, round_number):
+            self.assertLessEqual(round_number, len(reports))
+            return 0, reports[round_number - 1], f"round {round_number}".encode()
+
+        executable, commands, staged, work = self.prepare_with_relinker_report(convert)
+        self.assertEqual(executable.read_bytes(), b"round 3")
+        self.assertEqual([command[1:-2] for command in commands], [
+            [],
+            ["--module-dir", "modules"],
+            ["--module-dir", "modules", "--module-dir", "Media/Plugins"],
+        ])
+        self.assertEqual(staged, ["Media/Plugins/extra.SPRX", "eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
+        self.assertFalse((work / "input/sce_module/nested").exists())
 
     def test_clean_up_keeps_the_directories_staged_before_the_scan(self):
         source = package(self.root / "pkg", "PPSA00001")
@@ -1476,6 +1580,11 @@ class PreparationTests(unittest.TestCase):
         out = self.root / "out"
         build = self.root / "build"
         build.mkdir()
+        source = self.root / "source"
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=AnyPS5", "-c", "user.email=anyps5@example.invalid", "-c", "commit.gpgsign=false",
+                        "commit", "-q", "--allow-empty", "-m", "source"], check=True)
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n", encoding="utf-8")
         done = subprocess.run([sys.executable, str(Path(title_run.__file__)), "--games", str(self.root / "games"), "--out", str(out),
                                "--build", str(build), "--runs", "1", "PPSA00001"],
                               capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"}, timeout=120)
@@ -1496,7 +1605,8 @@ class PreparationTests(unittest.TestCase):
             return work / title_id
 
         with patch.object(title_run, "prepare", side_effect=prepare) as prepared, \
-                patch.object(title_run, "Session") as session, patch("sys.stdout"):
+                patch.object(title_run, "Session") as session, patch("sys.stdout"), \
+                patch.object(title_run, "git", side_effect=lambda root, *args: "abc1234" if args[0] == "rev-parse" else ""):
             session.return_value.alive.return_value = False
             session.return_value.exit_code.return_value = 0
             result = title_run.main(["--games", str(games), "--out", str(out), "--runs", "2", first, second, first])
@@ -1531,6 +1641,7 @@ class PreparationTests(unittest.TestCase):
         with tempfile.TemporaryFile("w+", encoding="utf-8") as stdout, tempfile.TemporaryFile("w+", encoding="utf-8") as stderr:
             with unittest.mock.patch.object(title_run, "prepare", side_effect=prepare), \
                     unittest.mock.patch.object(title_run, "run_title", side_effect=run_title), \
+                    unittest.mock.patch.object(title_run, "git", side_effect=lambda root, *args: "abc1234" if args[0] == "rev-parse" else ""), \
                     unittest.mock.patch("sys.stdout", stdout), unittest.mock.patch("sys.stderr", stderr):
                 title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--build", str(self.root / "build"), "--titles", str(titles),
                                 "--runs", "2", "--compare", str(previous), "--json", "PPSA00001"])

@@ -594,6 +594,66 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 class ScriptRegistrationTests(unittest.TestCase):
+    def test_script_audit_uses_files_present_in_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            for name in ("kept.yml", "removed.yml"):
+                (workflows / name).write_text("jobs:\n  tests:\n    steps:\n      - run: python3 test_kept.py\n", encoding="utf-8")
+            (root / "test_kept.py").touch()
+            removed_test = root / "test_removed.py"
+            removed_test.touch()
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            (workflows / "removed.yml").unlink()
+            removed_test.unlink()
+
+            self.assertEqual(check_test_registration.unrun_scripts(root), (["test_kept.py"], []))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux filename bytes")
+    def test_script_audit_keeps_undecodable_path_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            test_dir = root / "non_utf8_\udcff"
+            test_dir.mkdir()
+            (test_dir / "test_unregistered.py").touch()
+
+            name = "non_utf8_\udcff/test_unregistered.py"
+            self.assertEqual(check_test_registration.unrun_scripts(root), ([name], [name]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires the Linux C locale")
+    def test_script_audit_reads_utf8_paths_in_the_c_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            tools = root / "tools"
+            tools.mkdir()
+            checker = tools / "check_test_registration.py"
+            shutil.copyfile(check_test_registration.__file__, checker)
+            name = "caf\u00e9"
+            test_dir = root / os.fsdecode(name.encode("utf-8"))
+            test_dir.mkdir()
+            (test_dir / "CMakeLists.txt").write_text(
+                'add_test(NAME kept COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/test_kept.py" SelectedTests)\n',
+                encoding="utf-8")
+            (test_dir / "test_kept.py").write_text(
+                "import unittest\n"
+                "class SelectedTests(unittest.TestCase):\n"
+                "    def test_selected(self): pass\n"
+                "class MissedTests(unittest.TestCase):\n"
+                "    def test_missed(self): pass\n", encoding="utf-8")
+            (test_dir / "test_lost.py").touch()
+            (root / os.fsdecode("test_caf\u00e9.py".encode("utf-8"))).touch()
+
+            result = subprocess.run([sys.executable, str(checker), "--scripts", "--json"],
+                                    env=dict(os.environ, LC_ALL="C", PYTHONUTF8="0"), capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["unregistered"], [name + "/test_lost.py", "test_caf\u00e9.py"])
+            self.assertEqual(report["unselected"], {name + "/test_kept.py": ["MissedTests"]})
+
     def unrun(self, files):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1055,10 +1115,138 @@ class ScriptClassSelectionTests(unittest.TestCase):
                               '    add_test(NAME a_${test_class} COMMAND python "${a_source}" ${test_class})\nendforeach()\n',
             "tools/tests/test_a.py": self.CASES}), {})
 
+    def test_naming_all_methods_across_registrations_selects_the_class(self):
+        script = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
+        self.assertEqual(self.unselected({
+            "CMakeLists.txt": f"add_test(NAME first COMMAND python {self.SCRIPT} ATests.test_a BTests)\n"
+                              f"add_test(NAME second COMMAND python {self.SCRIPT} ATests.test_another)\n",
+            "tools/tests/test_a.py": script}), {})
+
     def test_a_method_selector_does_not_run_its_whole_class(self):
+        script = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
-            "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["ATests"]})
+            "tools/tests/test_a.py": script}), {"tools/tests/test_a.py": ["ATests"]})
+
+    def test_inherited_method_counts_for_the_selected_subclass(self):
+        script = self.CASES + "\n\nclass InheritedTests(ATests):\n    pass\n"
+        self.assertEqual(self.unselected({
+            "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests BTests InheritedTests.test_a)\n",
+            "tools/tests/test_a.py": script}), {})
+
+    def test_unresolved_base_prevents_counting_method_selections_as_complete(self):
+        for bases in ("unittest.TestCase, ExternalMixin", "unittest.TestCase, ExternalMixin[int]", "fixtures.TestCase"):
+            with self.subTest(bases=bases):
+                script = self.CASES.replace("ATests(unittest.TestCase)", f"ATests({bases})")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), {"tools/tests/test_a.py": ["ATests"]})
+
+    def test_a_conditional_method_also_needs_selection(self):
+        script = self.CASES.replace("class BTests", "    if True:\n        def test_platform(self):\n            pass\n\nclass BTests")
+        for selectors, expected in (
+            ("ATests.test_a BTests", {"tools/tests/test_a.py": ["ATests"]}),
+            ("ATests.test_a ATests.test_platform BTests", {}),
+        ):
+            with self.subTest(selectors=selectors):
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
+                    "tools/tests/test_a.py": script}), expected)
+
+    def test_method_alias_also_needs_selection(self):
+        script = self.CASES.replace(
+            "class BTests",
+            "    def other_case(self):\n        pass\n\n    test_alias = other_case\n"
+            "    test_count = -1\n    test_cases = [\"alpha\", \"beta\"]\n"
+            "    import testsupport\n    values = [test_item for test_item in range(2)]\n"
+            "    test_values = [item for item in range(2)]\n"
+            "    test_set = {item for item in range(2)}\n"
+            "    test_dict = {item: item for item in range(2)}\n"
+            "    test_generator = (item for item in range(2))\n\nclass BTests",
+        )
+        for selectors, expected in (
+            ("ATests.test_a BTests", {"tools/tests/test_a.py": ["ATests"]}),
+            ("ATests.test_a ATests.test_alias BTests", {}),
+        ):
+            with self.subTest(selectors=selectors):
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selectors})\n",
+                    "tools/tests/test_a.py": script}), expected)
+
+    def test_boolean_attribute_is_ignored_but_alias_in_operand_counts(self):
+        for expression, expected in (
+            ("not False", {}),
+            ("not (test_alias := test_a)", {"tools/tests/test_a.py": ["ATests"]}),
+        ):
+            with self.subTest(expression=expression):
+                script = self.CASES.replace("class BTests", f"    test_enabled = {expression}\n\nclass BTests")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), expected)
+
+    def test_class_decorator_prevents_counting_method_selections_as_complete(self):
+        decorator = "def add_test(cls):\n    cls.test_generated = lambda self: None\n    return cls\n\n"
+        for suite in (
+            "@add_test\nclass ATests(unittest.TestCase):\n    def test_a(self):\n        pass",
+            "@add_test\nclass Mixin:\n    pass\n\nclass ATests(unittest.TestCase, Mixin):\n    def test_a(self):\n        pass",
+            "@add_test\nclass ATests(unittest.TestCase):\n    pass",
+        ):
+            script = self.CASES.replace("class ATests(unittest.TestCase):\n    def test_a(self):\n        pass", decorator + suite)
+            method = "test_a" if "def test_a" in suite else "test_generated"
+            for selector, expected in (
+                (f"ATests.{method}", {"tools/tests/test_a.py": ["ATests"]}),
+                ("ATests", {}),
+            ):
+                with self.subTest(suite=suite, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), expected)
+
+    def test_unittest_skip_decorators_leave_method_selections_known(self):
+        for decorator in ('skip("optional")', 'skipIf(False, "optional")', 'skipUnless(True, "optional")'):
+            with self.subTest(decorator=decorator):
+                script = self.CASES.replace("class ATests", f"@unittest.{decorator}\nclass ATests")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), {})
+
+    def test_metaclass_can_add_tests_to_a_suite_or_its_base(self):
+        metaclass = ("class AddTests(type):\n    def __new__(mcls, name, bases, namespace):\n"
+                     '        namespace["test_generated"] = lambda self: None\n'
+                     "        return super().__new__(mcls, name, bases, namespace)\n\n")
+        for base_metaclass, class_metaclass, binding, expected in (
+            ("", ", metaclass=AddTests", "", {"tools/tests/test_a.py": ["ATests"]}),
+            (", metaclass=AddTests", "", "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("", ", metaclass=type", "", {}),
+            ("", ", metaclass=type", "type = AddTests\n\n", {"tools/tests/test_a.py": ["ATests"]}),
+        ):
+            suite = f"class Mixin(object{base_metaclass}):\n    pass\n\nclass ATests(unittest.TestCase, Mixin{class_metaclass})"
+            script = self.CASES.replace("class ATests(unittest.TestCase)", metaclass + binding + suite)
+            for selector, missing in (("ATests.test_a", expected), ("ATests", {})):
+                with self.subTest(base_metaclass=base_metaclass, class_metaclass=class_metaclass, binding=binding, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), missing)
+
+    def test_inherited_subclass_hook_prevents_counting_method_selections_as_complete(self):
+        hook = ("    def __init_subclass__(cls):\n"
+                "        super().__init_subclass__()\n"
+                "        cls.test_generated = lambda self: None\n")
+        helper = ("def create_test(cls):\n    super(Mixin, cls).__init_subclass__()\n"
+                  "    cls.test_generated = lambda self: None\n\n")
+        for inherited, own, expected in (
+            (hook, "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("    __init_subclass__ = classmethod(create_test)\n", "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("    pass\n", hook, {}),
+            ("    pass\n", "", {}),
+        ):
+            suite = helper + f"class Mixin:\n{inherited}\nclass ATests(Mixin, unittest.TestCase):\n{own}"
+            script = self.CASES.replace("class ATests(unittest.TestCase):\n", suite)
+            for selector, missing in (("ATests.test_a", expected), ("ATests", {})):
+                with self.subTest(inherited=inherited, own=own, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), missing)
 
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({
