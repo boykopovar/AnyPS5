@@ -69,6 +69,7 @@ struct ArenaAllocator {
 
 using Instruction = std::vector<std::uint32_t, ArenaAllocator<std::uint32_t>>;
 
+using SpirvInstructions::IdOnlyExtInstImports;
 using SpirvInstructions::Opcode;
 using SpirvInstructions::Result;
 using SpirvInstructions::VisitIdOperands;
@@ -380,6 +381,7 @@ public:
             instructions.emplace_back(words.begin() + cursor, words.begin() + cursor + count, ArenaAllocator<std::uint32_t>(&arena));
             const auto& instruction = instructions.back();
             const auto op = Opcode(instruction);
+            if (op == spv::OpExtInstImport) extInstImports.Add(instruction);
             bool hasResult = false;
             bool hasType = false;
             spv::HasResultAndType(op, &hasResult, &hasType);
@@ -415,7 +417,7 @@ public:
                 privateTables.erase(instruction[index]);
                 if (const auto* table = tablePointers.find(instruction[index])) privateTables.erase(*table);
             };
-            if (!VisitIdOperands(instruction, switchLiteralWords, escape)) {
+            if (!VisitIdOperands(instruction, switchLiteralWords, extInstImports, escape)) {
                 for (std::size_t index = 1; index < instruction.size(); ++index) escape(index);
             }
         }
@@ -551,7 +553,7 @@ private:
         IdTable<std::uint32_t> bitcasts;
         bitcasts.Reset(bound);
         std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> blockBitcasts;
-        std::map<std::array<std::uint32_t, 3>, std::uint32_t> blockNanTests;
+        std::map<std::array<std::uint32_t, 4>, std::uint32_t> blockNanTests;
         IdTable<std::pair<std::uint32_t, std::uint32_t>> constPointers;
         constPointers.Reset(bound);
         for (auto& instruction : instructions) {
@@ -625,8 +627,10 @@ private:
                 }
             }
             const bool nanTest = (op == spv::OpIsNan && instruction.size() == 4u) || (op == spv::OpFUnordNotEqual && instruction.size() == 5u && instruction[3] == instruction[4]);
-            if (nanTest && !decoratedResults.contains(instruction[2])) {
-                const auto [found, inserted] = blockNanTests.try_emplace(std::array<std::uint32_t, 3>{op, instruction[1], instruction[3]}, instruction[2]);
+            const bool nanBits = instruction.size() == 5u && ((op == spv::OpBitwiseAnd && value(instruction[4]) == 0x7fffffffu) || (op == spv::OpUGreaterThan && value(instruction[4]) == 0x7f800000u));
+            const bool nanSelect = op == spv::OpSelect && instruction.size() == 6u && value(instruction[5]) == 0xffc00000u;
+            if ((nanTest || nanBits || nanSelect) && !decoratedResults.contains(instruction[2])) {
+                const auto [found, inserted] = blockNanTests.try_emplace(std::array<std::uint32_t, 4>{op, instruction[1], instruction[3], nanSelect ? instruction[4] : 0u}, instruction[2]);
                 if (!inserted) {
                     instruction = Make(spv::OpCopyObject, {instruction[1], instruction[2], found->second});
                     changed = true;
@@ -831,7 +835,7 @@ private:
                 const auto* selectorType = resultTypes.find(instruction[1]);
                 if (selectorType != nullptr && types.contains(*selectorType) && types.at(*selectorType).width == 64u) switchLiteralWords = 2u;
             }
-            if (!VisitIdOperands(instruction, switchLiteralWords, [&](std::size_t index) { referenced.insert(instruction[index]); })) {
+            if (!VisitIdOperands(instruction, switchLiteralWords, extInstImports, [&](std::size_t index) { referenced.insert(instruction[index]); })) {
                 for (std::size_t index = 1; index < instruction.size(); ++index) {
                     if (instruction[index] < bound) referenced.insert(instruction[index]);
                 }
@@ -1006,6 +1010,7 @@ private:
     WordArena arena;
     std::vector<Instruction> instructions;
     std::vector<Instruction> constants;
+    IdOnlyExtInstImports extInstImports;
     std::uint32_t bound = 0;
     IdTable<ScalarType> types;
     IdTable<std::uint32_t> values;
@@ -1034,10 +1039,10 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
         std::uint32_t count;
         spv::Op op;
         bool function;
-        bool exact;
         std::size_t result;
     };
     std::vector<Line> lines;
+    IdOnlyExtInstImports extInstImports;
     std::vector<std::uint32_t> resultTypes(bound, 0u);
     std::vector<std::uint32_t> intWidths(bound, 0u);
     std::vector<bool> decorated(bound, false);
@@ -1057,8 +1062,9 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
         const std::size_t result = hasResult ? (hasType ? 2u : 1u) : 0u;
         if (result != 0u && result >= count) throw std::runtime_error("truncated specialized SPIR-V instruction");
         if ((op == spv::OpName || op == spv::OpMemberName || op == spv::OpDecorate || op == spv::OpDecorateId || op == spv::OpDecorateString) && count < 2u) throw std::runtime_error("truncated specialized SPIR-V instruction");
-        lines.push_back({cursor, count, op, function, true, result});
+        lines.push_back({cursor, count, op, function, result});
         if (result != 0u) checkId(words[cursor + result]);
+        if (op == spv::OpExtInstImport) extInstImports.Add(words.subspan(cursor, count));
         if (hasResult && hasType) resultTypes[words[cursor + 2u]] = words[cursor + 1u];
         if (op == spv::OpTypeInt && count >= 3u) intWidths[checkId(words[cursor + 1u])] = words[cursor + 2u];
         if (op == spv::OpDecorate || op == spv::OpDecorateId || op == spv::OpDecorateString) decorated[checkId(words[cursor + 1u])] = true;
@@ -1066,18 +1072,18 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
         if (op == spv::OpFunctionEnd) function = false;
         cursor += count;
     }
-    const auto visit = [&](const Line& line, const auto& certain, const auto& possible) {
+    const auto visit = [&](const Line& line, const auto& use) {
         const std::span<const std::uint32_t> instruction(words.data() + line.at, line.count);
         std::uint32_t switchLiteralWords = 1u;
-        if (line.op == spv::OpSwitch && line.count > 1u && intWidths[checkId(resultTypes[checkId(instruction[1])])] == 64u) switchLiteralWords = 2u;
-        const bool exact = VisitIdOperands(instruction, switchLiteralWords, [&](std::size_t index) {
-            if (index != line.result) certain(line.at + index);
-        });
-        if (exact) return true;
-        for (std::size_t index = 1; index < line.count; ++index) {
-            if (index != line.result && instruction[index] < bound) possible(instruction[index]);
+        if (line.op == spv::OpSwitch) {
+            if (line.count < 3u) return false;
+            const auto width = intWidths[checkId(resultTypes[checkId(instruction[1])])];
+            if (width == 64u) switchLiteralWords = 2u;
+            else if (width != 8u && width != 16u && width != 32u) return false;
         }
-        return false;
+        return VisitIdOperands(instruction, switchLiteralWords, extInstImports, [&](std::size_t index) {
+            if (index != line.result) use(line.at + index);
+        });
     };
     const auto removable = [](spv::Op op) {
         return op == spv::OpConstant || op == spv::OpConstantTrue || op == spv::OpConstantFalse || op == spv::OpConstantNull || op == spv::OpConstantComposite;
@@ -1085,8 +1091,8 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
     std::vector<std::uint32_t> uses(bound, 0u);
     std::vector<std::uint32_t> definitions(bound, none);
     for (std::size_t index = 0; index < lines.size(); ++index) {
-        auto& line = lines[index];
-        line.exact = visit(line, [&](std::size_t at) { ++uses[checkId(words[at])]; }, [&](std::uint32_t id) { ++uses[id]; });
+        const auto& line = lines[index];
+        if (!visit(line, [&](std::size_t at) { ++uses[checkId(words[at])]; })) return {words.begin(), words.end()};
         if (!line.function && removable(line.op)) definitions[words[line.at + line.result]] = static_cast<std::uint32_t>(index);
     }
     std::vector<bool> dropped(lines.size(), false);
@@ -1105,7 +1111,7 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
         visit(lines[definitions[id]], [&](std::size_t at) {
             const auto operand = words[at];
             if (--uses[operand] == 0u && unused(operand)) dead.push_back(operand);
-        }, [](std::uint32_t) {});
+        });
     }
     std::vector<bool> pinned(bound, false);
     std::vector<bool> usedInFunctions(bound, false);
@@ -1115,7 +1121,7 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
         visit(line, [&](std::size_t at) {
             if (line.function) usedInFunctions[words[at]] = true;
             else pinned[words[at]] = true;
-        }, [&](std::uint32_t id) { pinned[id] = true; });
+        });
     }
     const auto scalar = [](spv::Op op) {
         return op == spv::OpConstant || op == spv::OpConstantTrue || op == spv::OpConstantFalse;
@@ -1152,10 +1158,6 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
         const auto& line = lines[index];
         if (dropped[index]) continue;
         if (!moved[index] && line.result != 0u) occupied[words[line.at + line.result]] = true;
-        if (line.exact) continue;
-        for (std::size_t word = 1; word < line.count; ++word) {
-            if (words[line.at + word] < bound) occupied[words[line.at + word]] = true;
-        }
     }
     std::uint32_t free = 1u;
     for (auto& [key, id] : allocated) {
@@ -1193,9 +1195,9 @@ std::vector<std::uint32_t> NormalizeSpirvConstants(std::span<const std::uint32_t
         if (line.result != 0u) highest = std::max(highest, words[line.at + line.result]);
         const auto start = normalized.size();
         normalized.insert(normalized.end(), words.begin() + static_cast<std::ptrdiff_t>(line.at), words.begin() + static_cast<std::ptrdiff_t>(line.at + line.count));
-        if (line.function && line.exact) visit(line, [&](std::size_t at) {
+        if (line.function) visit(line, [&](std::size_t at) {
             if (remap[words[at]] != 0u) normalized[start + (at - line.at)] = remap[words[at]];
-        }, [](std::uint32_t) {});
+        });
     }
     if (!inserted && !allocated.empty()) throw std::runtime_error("specialized SPIR-V uses constants outside a function");
     normalized[3] = highest + 1u;

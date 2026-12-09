@@ -65,9 +65,24 @@ struct Port {
     Clock::time_point next{};
     std::int32_t mode = 0;
     bool opening = false;
+    std::uint32_t freq = 0;
+    Format format{};
+    std::string defaultInput;
+    Clock::time_point nextDefaultInputCheck{};
 };
 
 bool isOpen(const Port& port) { return port.used && !port.opening; }
+
+constexpr auto DEFAULT_INPUT_CHECK = std::chrono::seconds(1);
+
+std::string defaultInputName() {
+    char* name = nullptr;
+    SDL_AudioSpec spec{};
+    if (SDL_GetDefaultAudioInfo(&name, &spec, 1) != 0 || name == nullptr) return {};
+    std::string result(name);
+    SDL_free(name);
+    return result;
+}
 
 std::mutex g_mutex;
 std::mutex g_openMutex;
@@ -88,7 +103,8 @@ bool formatOf(std::uint32_t param, Format& format) {
     return true;
 }
 
-SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Format& format, std::string_view requestedName) {
+SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Format& format, std::string_view requestedName, std::string& defaultInput) {
+    defaultInput.clear();
     if (!g_sdlAudio) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) return 0;
         g_sdlAudio = true;
@@ -112,6 +128,8 @@ SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Fo
         const char* name = SDL_GetAudioDeviceName(selection.index, 1);
         if (!name) return 0;
         selectedName = name;
+    } else {
+        selectedName = defaultInputName();
     }
     if (g_openStalled.load(std::memory_order_acquire)) return 0;
     std::chrono::milliseconds delay{};
@@ -124,17 +142,49 @@ SDL_AudioDeviceID openDevice(std::uint32_t freq, std::uint32_t samples, const Fo
         }
     }
     const auto opened = audioin::detail::openWithin(OPEN_LIMIT,
-        [selectedName, named, desired, delay]() mutable {
+        [selectedName, desired, delay]() mutable {
             SDL_AudioSpec obtained{};
             if (delay.count() != 0) std::this_thread::sleep_for(delay);
-            const SDL_AudioDeviceID device = SDL_OpenAudioDevice(named ? selectedName.c_str() : nullptr, 1, &desired, &obtained, 0);
+            const char* deviceName = !selectedName.empty() ? selectedName.c_str() : nullptr;
+            const SDL_AudioDeviceID device = SDL_OpenAudioDevice(deviceName, 1, &desired, &obtained, 0);
             if (device != 0) SDL_PauseAudioDevice(device, 0);
             return static_cast<std::uint32_t>(device);
         },
         [](std::uint32_t device) { SDL_CloseAudioDevice(device); },
         [] { g_openStalled.store(true, std::memory_order_release); },
         [] { g_openStalled.store(false, std::memory_order_release); });
+    if (opened.device != 0 && !named) defaultInput = selectedName;
     return opened.device;
+}
+
+void followDefaultInput(Port& port, std::unique_lock<std::mutex>& lock) {
+    if (port.device == 0 || port.defaultInput.empty()) return;
+    bool replace = SDL_GetAudioDeviceStatus(port.device) == SDL_AUDIO_STOPPED;
+    const auto now = Clock::now();
+    if (!replace && now >= port.nextDefaultInputCheck) {
+        port.nextDefaultInputCheck = now + DEFAULT_INPUT_CHECK;
+        const auto name = defaultInputName();
+        replace = !name.empty() && name != port.defaultInput;
+    }
+    if (!replace) return;
+    const SDL_AudioDeviceID oldDevice = port.device;
+    const std::uint32_t freq = port.freq;
+    const std::uint32_t samples = port.samples;
+    const Format format = port.format;
+    port.device = 0;
+    g_captureMuteGenerations.Forget(oldDevice);
+    lock.unlock();
+    std::string newDefaultInput;
+    SDL_AudioDeviceID newDevice = 0;
+    {
+        std::lock_guard openLock(g_openMutex);
+        SDL_CloseAudioDevice(oldDevice);
+        newDevice = openDevice(freq, samples, format, {}, newDefaultInput);
+    }
+    lock.lock();
+    port.device = newDevice;
+    port.defaultInput = std::move(newDefaultInput);
+    port.nextDefaultInputCheck = Clock::now() + DEFAULT_INPUT_CHECK;
 }
 
 int findPort(int handle, Port** port) {
@@ -213,10 +263,11 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     g_ports[slot].used = true;
     g_ports[slot].opening = true;
     lock.unlock();
+    std::string defaultInput;
     SDL_AudioDeviceID device = 0;
     {
         std::lock_guard openLock(g_openMutex);
-        device = openDevice(freq, len, format, requestedName);
+        device = openDevice(freq, len, format, requestedName, defaultInput);
     }
     lock.lock();
     if (explicitDevice && device == 0) {
@@ -225,7 +276,7 @@ int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     }
     const auto frameBytes = static_cast<std::uint32_t>(SDL_AUDIO_BITSIZE(format.format) / 8 * format.channels);
     const auto grain = std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(1000000ull * len / freq));
-    g_ports[slot] = {true, false, len, frameBytes, device, grain, {}, g_mode};
+    g_ports[slot] = {true, false, len, frameBytes, device, grain, {}, g_mode, false, freq, format, std::move(defaultInput), Clock::now() + DEFAULT_INPUT_CHECK};
     return static_cast<int>(HANDLE_BASE + slot);
 }
 
@@ -283,13 +334,14 @@ int APS5_VABI sceAudioInInput(int handle, void* dest) {
     }
     const std::size_t bytes = static_cast<std::size_t>(port->samples) * port->frameBytes;
     if (bytes > MAX_CAPTURE_BYTES) throw std::logic_error("AudioIn capture block exceeds supported format");
+    port->busy = true;
+    followDefaultInput(*port, lock);
     const SDL_AudioDeviceID device = port->device;
     const auto now = Clock::now();
     const auto wake = port->next > now ? port->next : now;
     port->next = wake + port->grain;
     const auto deadline = now + port->grain * MAX_QUEUED_BLOCKS;
     const int samples = static_cast<int>(port->samples);
-    port->busy = true;
     lock.unlock();
 
     std::array<std::uint8_t, MAX_CAPTURE_BYTES> block;
