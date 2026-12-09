@@ -12215,8 +12215,8 @@ void verifyBdaReadFallbackFunctions() {
             const auto adjacent = compile(5u, barrier, coherent, 4u);
             std::map<std::uint32_t, std::string> names;
             std::map<std::string, std::uint32_t> definitions;
-            const auto reader = std::string("read_bda_dword_bytes") + (barrier ? "" : "_stop") + (coherent ? "_coherent" : "");
-            const auto span = std::string("read_bda_span") + (barrier ? "" : "_stop") + (coherent ? "_coherent" : "");
+            const auto reader = std::string("read_bda_dword_bytes_stop") + (coherent ? "_coherent" : "");
+            const auto span = std::string("read_bda_span_stop") + (coherent ? "_coherent" : "");
             const auto loader = std::string("load_bda_span") + (coherent ? "_coherent" : "");
             std::string function;
             std::size_t faultClaims = 0;

@@ -385,7 +385,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
     if (state.splitState && state.loopGuardLimit == 0) state.loopGuardLimit = SplitLoopGuardLimit;
     const bool waveOperations = state.laneCount != 1u || state.requirements.subgroupBallot || state.requirements.subgroupShuffle;
-    state.bdaFaultMasksWrites = state.bdaStopsInvocations && faults && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel;
+    const bool barrierCompute = !state.bdaStopsInvocations && program.Resources().stage == IrShaderStage::Compute;
+    state.bdaFaultMasksWrites = faults && (barrierCompute || (state.bdaStopsInvocations && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel));
     if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave) {
         const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
         state.endedWavesStay = threads > program.WaveSize() && EndedWavesMayStay(program);
