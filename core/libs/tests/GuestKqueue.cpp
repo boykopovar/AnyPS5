@@ -552,6 +552,23 @@ static void UserEvents() {
     Require(close_nid_postfix(kq) == 0);
 }
 
+static void ReenabledUserEventFollowsQueuedEvents() {
+    const int kq = kqueue_nid_postfix();
+    Require(kq >= 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvAdd | EvClear)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, EvAdd | EvClear)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvDisable)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvEnable)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    KernelEvent event{};
+    Require(Poll(kq, &event, 1) == 1 && event.ident == 2);
+    Require(Poll(kq, &event, 1) == 1 && event.ident == 1);
+    Require(Poll(kq, &event, 1) == 0);
+    Require(close_nid_postfix(kq) == 0);
+}
+
 static void UserEventWakesEveryWaiter() {
     const int kq = kqueue_nid_postfix();
     Require(Apply(kq, Change(8, EvfiltUser, EvAdd)) == 0);
@@ -2249,6 +2266,7 @@ int main(int argc, char** argv) {
 #endif
     FilesystemEvents();
     UserEvents();
+    ReenabledUserEventFollowsQueuedEvents();
     UserEventWakesEveryWaiter();
     ProcessExitOnSelf();
     WatchKqueue();
