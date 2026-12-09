@@ -72,6 +72,19 @@ class WindowParsing(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 performance_capture.parse_window(value)
 
+    def test_invalid_windows_name_the_rule_they_break(self):
+        maximum = performance_capture.UINT64_MAX
+        for value, message in (("1.0:2", "window must be <start>:<length> in whole decimal numbers"),
+                               (None, "window must be <start>:<length> in whole decimal numbers"),
+                               ("1" * 21 + ":1", "window start and length must fit uint64"),
+                               ("0:" + "9" * 21, "window start and length must fit uint64"),
+                               (f"{maximum + 1}:1", "window start must fit uint64 and length must be between 1 and uint64 max"),
+                               ("1:0", "window start must fit uint64 and length must be between 1 and uint64 max")):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    performance_capture.parse_window(value)
+                self.assertEqual(str(raised.exception), message)
+
 
 class CaptureEnvironment(unittest.TestCase):
     def test_pad_recording_is_removed_while_replay_is_retained(self):
@@ -128,6 +141,20 @@ class CaptureEnvironment(unittest.TestCase):
                                            ({}, {}, "other", (1, 2)), ({}, {}, "frames", (True, 1))):
             with self.subTest(base=base, extra=extra, kind=kind), self.assertRaises(ValueError):
                 performance_capture.clean_environment(base, extra, ".", kind, window)
+
+    def test_invalid_environment_names_the_rule_it_breaks(self):
+        for base, extra, kind, window, message in (
+                ({}, {}, "other", (1, 2), "window kind must be frames or seconds"),
+                ({}, {}, "frames", (True, 1), "window must contain its parsed start and length"),
+                ({}, {}, "seconds", (1, 2, 3), "window must contain its parsed start and length"),
+                ({}, {}, "frames", (1, 0), "window start must fit uint64 and length must be between 1 and uint64 max"),
+                ([("PATH", "runtime")], {}, "frames", (1, 2), "environment must map names to strings"),
+                ({}, {"A=B": "x"}, "frames", (1, 2), "environment must contain valid string names and values"),
+                ({}, {"A": "x\x00"}, "frames", (1, 2), "environment must contain valid string names and values")):
+            with self.subTest(base=base, extra=extra, kind=kind, window=window):
+                with self.assertRaises(ValueError) as raised:
+                    performance_capture.clean_environment(base, extra, ".", kind, window)
+                self.assertEqual(str(raised.exception), message)
 
 
 class CompletedCapture(CaptureFixture):
@@ -333,6 +360,24 @@ class BoundsAndLinks(CaptureFixture):
                 self.assertEqual(self.capture_fixture()["state"], "invalid")
                 self.assertEqual(self.capture_fixture(metadata_only=True)["state"], "invalid")
 
+    def test_capture_directory_reached_through_a_junction_rejected(self):
+        if os.name != "nt":
+            self.skipTest("junctions are Windows-only")
+        import _winapi
+        self.write_summary()
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "complete")
+        links = tempfile.TemporaryDirectory()
+        self.addCleanup(links.cleanup)
+        link = Path(links.name).resolve() / "link"
+        _winapi.CreateJunction(str(self.directory), str(link))
+        self.addCleanup(os.rmdir, link)
+        for metadata_only in (False, True):
+            with self.subTest(metadata_only=metadata_only):
+                result = performance_capture.inspect_capture(link, "frames", (3, 2), "PPSA00001", "01.000.000", metadata_only)
+                self.assertEqual(result["state"], "invalid")
+                self.assertIn("reparse points", result["reason"])
+
 
 class LossEvidence(CaptureFixture):
     def test_loss_distinctions(self):
@@ -355,6 +400,58 @@ class LossEvidence(CaptureFixture):
                     expected = {"events": "unknown", "totals": "unknown"}
                 self.assertEqual(result["completeness"], expected)
                 self.assertTrue(result["warnings"])
+
+    def test_gpu_loss_without_first_loss_marker(self):
+        self.summary["trace_dropped"] = True
+        self.summary["trace_dropped_threads"] = {
+            "gpu": {"events_lost": 1, "totals_full": False},
+            "presenter": {"events_lost": 2, "totals_full": False},
+        }
+        gpu_track = {"name": "thread_name", "ph": "M", "ts": 0, "pid": 42, "tid": 2,
+                     "args": {"name": "gpu"}}
+        presenter_marker = {"name": "trace buffer full", "ph": "i", "ts": 10000,
+                            "pid": 42, "tid": 1, "args": {"events_lost": 2}}
+        self.trace["traceEvents"].extend((gpu_track, presenter_marker))
+        self.write_summary()
+        self.write_trace()
+        result = self.capture_fixture()
+        self.assertEqual(result["state"], "complete", result)
+        self.assertEqual(result["completeness"], {"events": "incomplete", "totals": "complete"})
+        self.assertTrue(result["warnings"])
+
+        for count, expected in ((performance_capture.UINT64_MAX, "complete"),
+                                (performance_capture.UINT64_MAX + 1, "invalid")):
+            with self.subTest(summary_gpu_loss_count=count):
+                self.summary["trace_dropped_threads"]["gpu"]["events_lost"] = count
+                self.write_summary()
+                self.assertEqual(self.capture_fixture()["state"], expected)
+        self.summary["trace_dropped_threads"]["gpu"]["events_lost"] = 1
+        self.write_summary()
+
+        presenter_marker["args"]["events_lost"] = 3
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "invalid")
+        presenter_marker["args"]["events_lost"] = 2
+
+        self.trace["traceEvents"].remove(gpu_track)
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "invalid")
+        self.trace["traceEvents"].append(gpu_track)
+
+        self.summary["trace_dropped_threads"]["gpu"]["events_full_after_s"] = 0.01
+        self.write_summary()
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "invalid")
+        del self.summary["trace_dropped_threads"]["gpu"]["events_full_after_s"]
+        self.write_summary()
+
+        gpu_marker = {**presenter_marker, "tid": 2}
+        self.trace["traceEvents"].append(gpu_marker)
+        for count, expected in ((0, "invalid"), (2, "invalid"), (1, "complete")):
+            with self.subTest(gpu_marker_count=count):
+                gpu_marker["args"] = {"events_lost": count}
+                self.write_trace()
+                self.assertEqual(self.capture_fixture()["state"], expected)
 
     def test_loss_counts_agree_for_threads_with_the_same_name(self):
         self.trace["traceEvents"].append({"name": "thread_name", "ph": "M", "ts": 0, "pid": 42, "tid": 2,

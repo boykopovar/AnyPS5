@@ -36,9 +36,10 @@ class ProgressTests(unittest.TestCase):
         calls = []
         with patch.object(pr_overlap, "git", side_effect=lambda *args: calls.append(args) or (
                 "f" * 40 + "\trefs/heads/main\n" if args[0] == "ls-remote" else "")), \
+                patch.object(pr_overlap, "partial_clone_filter", return_value=""), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             _, lines = self.capture(pr_overlap.fetch, "main", prs)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(sum(call[0] == "fetch" for call in calls), 3)
         self.assertEqual(lines, [
             "pr_overlap: fetched 99/250 pull request heads",
             "pr_overlap: fetched 199/250 pull request heads",
@@ -58,7 +59,7 @@ class ProgressTests(unittest.TestCase):
                 if ref == "refs/heads/main":
                     return "f" * 40 + "\trefs/heads/main\n"
                 return pulls[ref] + "\t" + ref + "\n"
-            shas = args[5:]
+            shas = args[6:]
             if missing & set(shas):
                 raise pr_overlap.subprocess.CalledProcessError(128, ["git", *args], stderr="did not send all necessary objects")
             fetched.extend(shas)
@@ -103,7 +104,7 @@ class ProgressTests(unittest.TestCase):
                 patch.object(pr_overlap, "git", side_effect=lambda *args: calls.append(args) or ""), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             _, lines = self.capture(pr_overlap.fetch_heads, "f" * 40, prs, True)
-        fetched = [commit for call in calls for commit in call[5:]]
+        fetched = [commit for call in calls for commit in call[6:]]
         self.assertEqual(fetched, ["f" * 40] + [f"{n:040x}" for n in range(1, 151) if n % 3 == 0])
         self.assertEqual(lines, ["pr_overlap: fetched 51/51 missing commits"])
         self.assertTrue(all(pr["ref"] == pr["sha"] for pr in prs.values()))
@@ -115,8 +116,97 @@ class ProgressTests(unittest.TestCase):
                 patch.object(pr_overlap, "git", side_effect=lambda *args: calls.append(args) or ""), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             _, lines = self.capture(pr_overlap.fetch_heads, "f" * 40, prs, True)
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, [("rev-parse", "--is-shallow-repository")])
         self.assertEqual(lines, [])
+
+    def test_a_partial_clone_fetches_with_its_filter(self):
+        prs = {1: {"ref": "refs/pr/1", "sha": "1" * 40}, 2: {"ref": "refs/pr/2", "sha": "2" * 40}}
+        config = {("config", "--get", "extensions.partialClone"): "origin\n",
+                  ("config", "--get", "remote.origin.partialCloneFilter"): "blob:none\n"}
+        fetches = []
+
+        def git(*args):
+            if args[0] == "rev-parse":
+                return "false\n"
+            if args in config:
+                return config[args]
+            fetches.append(args)
+            if len(fetches) == 1:
+                raise pr_overlap.subprocess.CalledProcessError(1, ["git", *args])
+            return ""
+
+        with patch.object(pr_overlap, "git", side_effect=git), \
+                patch.object(pr_overlap, "REPO", "owner/project", create=True):
+            self.capture(pr_overlap.fetch_heads, "f" * 40, prs)
+        self.assertEqual(len(fetches), 4)
+        self.assertTrue(all("--filter=blob:none" in call for call in fetches), fetches)
+
+    def test_a_partial_clone_fetches_a_moved_head_with_its_filter(self):
+        prs = {1: {"ref": "refs/pr/1", "sha": "1" * 40}}
+        config = {("config", "--get", "extensions.partialClone"): "origin\n",
+                  ("config", "--get", "remote.origin.partialCloneFilter"): "blob:none\n"}
+        fetches = []
+
+        def git(*args):
+            if args[0] == "rev-parse":
+                return "false\n"
+            if args in config:
+                return config[args]
+            if args[0] == "ls-remote":
+                return "9" * 40 + "\trefs/pull/1/head\n"
+            fetches.append(args)
+            if "9" * 40 not in args and "f" * 40 not in args or len(fetches) == 1:
+                raise pr_overlap.subprocess.CalledProcessError(1, ["git", *args])
+            return ""
+
+        with patch.object(pr_overlap, "git", side_effect=git), \
+                patch.object(pr_overlap, "REPO", "owner/project", create=True):
+            self.capture(pr_overlap.fetch_heads, "f" * 40, prs)
+        self.assertEqual(prs[1]["sha"], "9" * 40)
+        self.assertEqual(fetches[-1][-1], "9" * 40)
+        self.assertTrue(all("--filter=blob:none" in call for call in fetches), fetches)
+
+    def test_a_full_clone_fetches_without_a_filter(self):
+        prs = {1: {"ref": "refs/pr/1", "sha": "1" * 40}}
+        fetches = []
+
+        def git(*args):
+            if args[0] == "rev-parse":
+                return "false\n"
+            if args[0] == "config":
+                raise pr_overlap.subprocess.CalledProcessError(1, ["git", *args])
+            fetches.append(args)
+            return ""
+
+        with patch.object(pr_overlap, "git", side_effect=git), \
+                patch.object(pr_overlap, "REPO", "owner/project", create=True):
+            self.capture(pr_overlap.fetch_heads, "f" * 40, prs)
+        self.assertEqual(fetches, [("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", "https://github.com/owner/project.git", "f" * 40, "1" * 40)])
+
+    def test_unshallow_keeps_the_partial_clone_filter_when_head_objects_are_cached(self):
+        base = "f" * 40
+        with patch.object(pr_overlap, "git", side_effect=["true\n", "", "false\n"]) as git, \
+                patch.object(pr_overlap, "partial_clone_filter", return_value="blob:none"), \
+                patch.object(pr_overlap, "missing_commits", return_value=[]), \
+                patch.object(pr_overlap, "REPO", "owner/project", create=True):
+            self.capture(pr_overlap.fetch_heads, base, {}, True)
+        self.assertEqual(git.call_args_list[1].args, (
+            "fetch", "--unshallow", "--no-recurse-submodules", "--no-write-fetch-head",
+            "--no-tags", "-q", "--filter=blob:none", "https://github.com/owner/project.git", base,
+        ))
+        self.assertEqual(git.call_args_list[-1].args, ("rev-parse", "--is-shallow-repository"))
+
+    def test_detects_a_promisor_remote_without_the_partial_clone_extension(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            with patch.object(pr_overlap, "_repository_root", return_value=Path(directory)):
+                pr_overlap.git("config", "--local", "remote.origin.promisor", "false")
+                pr_overlap.git("config", "--local", "remote.origin.partialCloneFilter", "tree:0")
+                self.assertEqual(pr_overlap.partial_clone_filter(), "")
+                pr_overlap.git("config", "--local", "remote.up.stream.promisor", "yes")
+                self.assertEqual(pr_overlap.partial_clone_filter(), "")
+                pr_overlap.git("config", "--local", "remote.up.stream.partialCloneFilter", "blob:none")
+                self.assertEqual(pr_overlap.partial_clone_filter(), "blob:none")
 
     def test_missing_commits_reports_only_commits_absent_from_the_repository(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -128,6 +218,32 @@ class ProgressTests(unittest.TestCase):
             absent = "0123456789abcdef" * 2 + "01234567"
             with patch.object(pr_overlap, "_repository_root", return_value=Path(directory)):
                 self.assertEqual(pr_overlap.missing_commits([head, absent, tree]), [absent, tree])
+
+    def holds_without_fetching(self, repository, commit):
+        return subprocess.run(["git", "-C", str(repository), "cat-file", "-e", commit],
+                              env=dict(os.environ, GIT_NO_LAZY_FETCH="1"), capture_output=True).returncode == 0
+
+    def test_missing_commits_leaves_a_promised_commit_on_the_remote(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+            server = Path(directory) / "server"
+            clone = Path(directory) / "clone"
+            probe = Path(directory) / "probe"
+            subprocess.run(["git", "init", "-q", str(server)], check=True, env=environment)
+            subprocess.run(["git", "-C", str(server), "config", "uploadpack.allowFilter", "true"], check=True)
+            subprocess.run(["git", "-C", str(server), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+            subprocess.run(["git", "-C", str(server), "commit", "-q", "--allow-empty", "-m", "first"], check=True, env=environment)
+            for repository in (clone, probe):
+                subprocess.run(["git", "clone", "-q", "--filter=blob:none", server.as_uri(), str(repository)], check=True, env=environment)
+            subprocess.run(["git", "-C", str(server), "commit", "-q", "--allow-empty", "-m", "second"], check=True, env=environment)
+            first, second = subprocess.run(["git", "-C", str(server), "rev-parse", "HEAD~1", "HEAD"], check=True, capture_output=True, text=True).stdout.split()
+            if self.holds_without_fetching(probe, second):
+                self.skipTest("this Git ignores GIT_NO_LAZY_FETCH")
+            promisor = subprocess.run(["git", "-C", str(clone), "config", "remote.origin.promisor"], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(promisor, "true")
+            with patch.object(pr_overlap, "_repository_root", return_value=clone):
+                self.assertEqual(pr_overlap.missing_commits([first, second]), [second])
+            self.assertFalse(self.holds_without_fetching(clone, second))
 
     def test_missing_commits_fetches_everything_when_git_fails(self):
         with patch.object(pr_overlap.subprocess, "run", side_effect=OSError("no git")), \

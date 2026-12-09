@@ -30,7 +30,12 @@ namespace {
 
 std::mutex shutdownMutex;
 std::condition_variable shutdownChanged;
+struct ShutdownWaitHook {
+    void (*beforeWait)();
+    void (*afterWait)();
+};
 std::vector<void (*)()> shutdownCallbacks;
+std::vector<ShutdownWaitHook> shutdownWaitHooks;
 std::thread::id shutdownThread;
 bool shutdownStarted = false;
 bool shutdownFinished = false;
@@ -76,12 +81,41 @@ extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)()) {
     shutdownCallbacks.push_back(callback);
 }
 
+extern "C" void LibcRegisterShutdownWaitHook_nid_no_patch(void (*beforeWait)(), void (*afterWait)()) {
+    std::lock_guard lock(shutdownMutex);
+    if (beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
+    shutdownWaitHooks.push_back({beforeWait, afterWait});
+}
+
 extern "C" void LibcRunShutdown_nid_postfix() {
     std::unique_lock lock(shutdownMutex);
     if (shutdownStarted) {
         if (!shutdownFinished && shutdownThread == std::this_thread::get_id()) throw std::runtime_error("libc: recursive shutdown");
-        shutdownChanged.wait(lock, [] { return shutdownFinished; });
-        if (shutdownFailure) std::rethrow_exception(shutdownFailure);
+        if (!shutdownFinished) {
+            const auto hooks = shutdownWaitHooks;
+            lock.unlock();
+            std::size_t entered = 0;
+            struct RestoreHooks {
+                const std::vector<ShutdownWaitHook>& hooks;
+                std::size_t& entered;
+                ~RestoreHooks() {
+                    while (entered > 0) {
+                        --entered;
+                        hooks[entered].afterWait();
+                    }
+                }
+            } restore{hooks, entered};
+            for (; entered < hooks.size(); ++entered) hooks[entered].beforeWait();
+            lock.lock();
+            shutdownChanged.wait(lock, [] { return shutdownFinished; });
+            const auto failure = shutdownFailure;
+            lock.unlock();
+            if (failure) std::rethrow_exception(failure);
+            return;
+        }
+        const auto failure = shutdownFailure;
+        lock.unlock();
+        if (failure) std::rethrow_exception(failure);
         return;
     }
     shutdownStarted = true;
@@ -129,6 +163,20 @@ extern "C" void LibcSetEndFlush_nid_no_patch(void (*flush)()) {
     if (!endFlush.compare_exchange_strong(registered, flush) && registered != flush) throw std::runtime_error("libc: end flush already registered");
     static std::once_flag installed;
     std::call_once(installed, [] { previousAbortHandler = std::signal(SIGABRT, FlushOnAbort); });
+}
+
+namespace {
+
+std::atomic<const char*> crashHint{nullptr};
+
+}
+
+extern "C" void LibcSetCrashHint_nid_no_patch(const char* text) {
+    crashHint.store(text, std::memory_order_release);
+}
+
+extern "C" const char* LibcCrashHint_nid_no_patch() {
+    return crashHint.load(std::memory_order_acquire);
 }
 
 extern "C" void LibcRunEndFlush_nid_no_patch() {
@@ -287,10 +335,9 @@ int APS5_VABI at_quick_exit_nid_postfix(GuestExitCallback func) {
 }
 
 int APS5_VABI daemon_nid_postfix(int noChdir, int noClose) {
-    (void)noChdir;
     (void)noClose;
-    NotImplemented_nid_no_patch("daemon: forking into the background");
-    return -1;
+    if (!noChdir && chdir_nid_postfix("/") != 0) return -1;
+    return 0;
 }
 
 #ifdef _WIN32

@@ -96,6 +96,30 @@ class PresentMonCompareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"runs\[0\]\.capture contains a NUL"):
             presentmon_compare.read_presentmon_plan(json.dumps(plan).encode("utf-8"))
 
+    def test_plan_rejects_another_format_bad_status_and_duplicate_run_ids(self):
+        for label, change, message in (
+            ("format", lambda plan: plan.update(format="aps5-presentmon-series/2"),
+             r"^expected PresentMon manifest format aps5-presentmon-series/1$"),
+            ("status", lambda plan: plan["runs"][1].update(status="skipped"),
+             r"^runs\[1\]\.status must be captured, failed or excluded$"),
+            ("duplicate id", lambda plan: plan["runs"][1].update(id="A1"),
+             r"^runs\[1\]: duplicate run id 'A1'$"),
+        ):
+            with self.subTest(case=label):
+                plan = self.series(self.captured_pair())
+                change(plan)
+                with self.assertRaisesRegex(ValueError, message):
+                    presentmon_compare.read_presentmon_plan(json.dumps(plan).encode("utf-8"))
+
+    def test_selected_stream_must_keep_one_runtime(self):
+        runs = self.captured_pair()
+        rows = present_rows(BASELINE_TICKS, 100, "0x0", "Game.exe")
+        rows[3][3] = "DXGI"
+        capture = self.csv(runs[0]["capture"], rows)
+        runs[0]["sha256"] = sha256(capture)
+        with self.assertRaisesRegex(ValueError, "selected PID and swapchain have multiple Runtime values"):
+            self.compare(self.series(runs))
+
     def test_csv_accepts_blank_lines_before_the_header(self):
         run = self.captured_pair()[0]
         raw = (self.root / run["capture"]).read_bytes()
@@ -103,6 +127,17 @@ class PresentMonCompareTests(unittest.TestCase):
         baseline = list(presentmon_compare.presentmon_stream(raw, run))
         self.assertTrue(baseline)
         self.assertEqual(list(presentmon_compare.presentmon_stream(bom + b"\r\n" + csv_data, run)), baseline)
+
+    def test_csv_ignores_empty_data_lines(self):
+        run = self.captured_pair()[0]
+        raw = (self.root / run["capture"]).read_bytes()
+        header, separator, rows = raw.partition(b"\r\n")
+        self.assertTrue(separator)
+        expected = list(presentmon_compare.presentmon_stream(raw, run))
+        first, between, remaining = rows.partition(separator)
+        self.assertTrue(between and remaining)
+        with_blanks = header + separator * 2 + first + separator * 2 + remaining + separator
+        self.assertEqual(list(presentmon_compare.presentmon_stream(with_blanks, run)), expected)
 
     def test_exact_window_and_intervals_from_selected_process_and_swapchain(self):
         runs = self.captured_pair()

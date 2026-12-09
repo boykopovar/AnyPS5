@@ -124,7 +124,6 @@ FT_Face FallbackFaceForCode(const FontState& state, std::uint32_t code, FT_UInt*
 FT_Face FaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
 
 bool IsSystemFontSet(std::uint32_t fontSetType);
-std::vector<SystemFontFile> SystemFontCandidates(std::uint32_t fontSetType);
 std::filesystem::path SystemFontDirectory();
 std::optional<SystemFontFile> FindSystemFontFile(std::uint32_t fontSetType);
 std::vector<SystemFontFile> FindSystemFontFallbackFiles(std::uint32_t fontSetType);

@@ -11,6 +11,10 @@
 #include <stdexcept>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -230,6 +234,188 @@ static void Equality() {
     CHECK(FcPatternEqual(first, first));
     FcPatternDestroy_nid_postfix(first);
     FcPatternDestroy_nid_postfix(second);
+}
+
+static int Count(const FcPattern* pattern, const char* object) {
+    FcValue value{};
+    int count = 0;
+    while (FcPatternGet_nid_postfix(pattern, object, count, &value) == FcResultMatch) ++count;
+    return count;
+}
+
+static bool HasInteger(const FcPattern* pattern, const char* object, int expected) {
+    int value = 0;
+    return Count(pattern, object) == 1 && FcPatternGetInteger_nid_postfix(pattern, object, 0, &value) == FcResultMatch
+        && value == expected;
+}
+
+static bool HasBool(const FcPattern* pattern, const char* object, FcBool expected) {
+    FcBool value = 2;
+    return Count(pattern, object) == 1 && FcPatternGetBool_nid_postfix(pattern, object, 0, &value) == FcResultMatch
+        && value == expected;
+}
+
+static bool HasDouble(const FcPattern* pattern, const char* object, double expected) {
+    FcValue value{};
+    return Count(pattern, object) == 1 && FcPatternGet_nid_postfix(pattern, object, 0, &value) == FcResultMatch
+        && value.type == FcTypeDouble && value.u.d == expected;
+}
+
+static bool HasString(const FcPattern* pattern, const char* object, int id, const char* expected) {
+    FcChar8* value = nullptr;
+    return FcPatternGetString_nid_postfix(pattern, object, id, &value) == FcResultMatch
+        && std::strcmp(reinterpret_cast<const char*>(value), expected) == 0;
+}
+
+static void DefaultSubstitute() {
+    auto* pattern = FcPatternCreate();
+    CHECK(pattern);
+    FcDefaultSubstitute(pattern);
+    CHECK(HasInteger(pattern, "weight", 80));
+    CHECK(HasInteger(pattern, "slant", 0));
+    CHECK(HasInteger(pattern, "width", 100));
+    CHECK(HasBool(pattern, "hinting", 1));
+    CHECK(HasBool(pattern, "verticallayout", 0));
+    CHECK(HasBool(pattern, "autohint", 0));
+    CHECK(HasBool(pattern, "globaladvance", 1));
+    CHECK(HasBool(pattern, "embeddedbitmap", 1));
+    CHECK(HasBool(pattern, "decorative", 0));
+    CHECK(HasBool(pattern, "symbol", 0));
+    CHECK(HasBool(pattern, "variable", 0));
+    CHECK(HasDouble(pattern, "size", 12.0));
+    CHECK(HasDouble(pattern, "scale", 1.0));
+    CHECK(HasDouble(pattern, "dpi", 75.0));
+    CHECK(HasDouble(pattern, "pixelsize", 12.0 * 1.0 * (75.0 / 72.0)));
+    CHECK(HasInteger(pattern, "fontversion", 0x7fffffff));
+    CHECK(HasInteger(pattern, "hintstyle", 3));
+    CHECK(Count(pattern, "namelang") == 1 && HasString(pattern, "namelang", 0, "en"));
+    for (const char* object : {"familylang", "stylelang", "fullnamelang"}) {
+        CHECK(Count(pattern, object) == 2);
+        CHECK(HasString(pattern, object, 0, "en") && HasString(pattern, object, 1, "en-us"));
+    }
+    CHECK(HasInteger(pattern, "order", 0));
+    CHECK(Count(pattern, "prgname") == 0);
+    CHECK(Count(pattern, "desktop") == 0);
+    auto* again = FcPatternDuplicate_nid_postfix(pattern);
+    CHECK(again);
+    FcDefaultSubstitute(again);
+    CHECK(FcPatternEqual(pattern, again));
+    FcPatternDestroy_nid_postfix(again);
+    FcPatternDestroy_nid_postfix(pattern);
+
+    pattern = FcPatternCreate();
+    CHECK(pattern);
+    CHECK(FcPatternAddInteger_nid_postfix(pattern, "weight", 200));
+    CHECK(FcPatternAddBool_nid_postfix(pattern, "hinting", 0));
+    CHECK(FcPatternAddInteger_nid_postfix(pattern, "size", 20));
+    CHECK(FcPatternAddDouble(pattern, "scale", 2.0));
+    CHECK(FcPatternAddDouble(pattern, "dpi", 144.0));
+    CHECK(FcPatternAddString(pattern, "namelang", Text("ja")));
+    CHECK(FcPatternAddString(pattern, "stylelang", Text("de")));
+    CHECK(FcPatternAddBool_nid_postfix(pattern, "variable", 1));
+    CHECK(FcPatternAddInteger_nid_postfix(pattern, "order", 7));
+    FcDefaultSubstitute(pattern);
+    CHECK(HasBool(pattern, "variable", 1));
+    CHECK(HasInteger(pattern, "order", 7));
+    CHECK(HasInteger(pattern, "weight", 200));
+    CHECK(HasBool(pattern, "hinting", 0));
+    CHECK(HasDouble(pattern, "size", 20.0));
+    CHECK(HasDouble(pattern, "scale", 2.0));
+    CHECK(HasDouble(pattern, "dpi", 144.0));
+    CHECK(HasDouble(pattern, "pixelsize", 80.0));
+    CHECK(Count(pattern, "familylang") == 2);
+    CHECK(HasString(pattern, "familylang", 0, "ja") && HasString(pattern, "familylang", 1, "en-us"));
+    CHECK(Count(pattern, "stylelang") == 1 && HasString(pattern, "stylelang", 0, "de"));
+    FcPatternDestroy_nid_postfix(pattern);
+
+    pattern = FcPatternCreate();
+    CHECK(pattern);
+    CHECK(FcPatternAddDouble(pattern, "size", 50.0));
+    CHECK(FcPatternAddDouble(pattern, "pixelsize", 30.0));
+    CHECK(FcPatternAddDouble(pattern, "dpi", 96.0));
+    FcDefaultSubstitute(pattern);
+    CHECK(HasDouble(pattern, "pixelsize", 30.0));
+    CHECK(HasDouble(pattern, "size", 30.0 / 96.0 * 72.0 / 1.0));
+    CHECK(HasDouble(pattern, "dpi", 96.0));
+    CHECK(Count(pattern, "scale") == 0);
+    FcPatternDestroy_nid_postfix(pattern);
+}
+
+template <typename Fn>
+static bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    return false;
+}
+
+static void NullArgumentFaults() {
+    auto* pattern = FcPatternCreate();
+    auto* charset = FcCharSetCreate();
+    auto* langset = FcLangSetCreate();
+    CHECK(pattern && charset && langset);
+    CHECK(FcCharSetAddChar(charset, 'A') && FcLangSetAdd(langset, Text("en")));
+    const FcMatrix matrix{1, 0, 0, 1};
+    CHECK(Faults([&] { FcPatternAddInteger_nid_postfix(nullptr, "weight", 80); }));
+    CHECK(Faults([&] { FcPatternAddInteger_nid_postfix(pattern, nullptr, 80); }));
+    CHECK(Faults([&] { FcPatternAddBool_nid_postfix(nullptr, "scalable", 1); }));
+    CHECK(Faults([&] { FcPatternAddBool_nid_postfix(pattern, nullptr, 1); }));
+    CHECK(Faults([&] { FcPatternAddDouble(nullptr, "size", 12.0); }));
+    CHECK(Faults([&] { FcPatternAddDouble(pattern, nullptr, 12.0); }));
+    CHECK(Faults([&] { FcPatternAddString(nullptr, "family", Text("Sans")); }));
+    CHECK(Faults([&] { FcPatternAddString(nullptr, "family", nullptr); }));
+    CHECK(Faults([&] { FcPatternAddString(pattern, nullptr, Text("Sans")); }));
+    CHECK(Faults([&] { FcPatternAddCharSet(nullptr, "charset", charset); }));
+    CHECK(Faults([&] { FcPatternAddCharSet(pattern, nullptr, nullptr); }));
+    CHECK(Faults([&] { FcPatternAddLangSet(nullptr, "lang", langset); }));
+    CHECK(Faults([&] { FcPatternAddLangSet(pattern, nullptr, nullptr); }));
+    CHECK(Faults([&] { FcPatternAddMatrix(nullptr, "matrix", &matrix); }));
+    CHECK(Faults([&] { FcPatternAddMatrix(pattern, nullptr, nullptr); }));
+    FcValue value{};
+    CHECK(FcPatternGet_nid_postfix(pattern, "weight", 0, &value) == FcResultNoMatch);
+
+    CHECK(FcPatternAddInteger_nid_postfix(pattern, "weight", 80));
+    CHECK(FcPatternAddBool_nid_postfix(pattern, "scalable", 1));
+    CHECK(FcPatternAddString(pattern, "family", Text("Sans")));
+    CHECK(FcPatternAddMatrix(pattern, "matrix", &matrix));
+    CHECK(FcPatternAddCharSet(pattern, "charset", charset));
+    CHECK(FcPatternAddLangSet(pattern, "lang", langset));
+    int integer = 0;
+    FcBool boolean = 0;
+    FcChar8* string = nullptr;
+    FcMatrix* storedMatrix = nullptr;
+    FcCharSet* storedCharSet = nullptr;
+    FcLangSet* storedLangSet = nullptr;
+    void* face = nullptr;
+    CHECK(Faults([&] { FcPatternGetInteger_nid_postfix(pattern, nullptr, 0, &integer); }));
+    CHECK(Faults([&] { FcPatternGetInteger_nid_postfix(nullptr, nullptr, 0, &integer); }));
+    CHECK(Faults([&] { FcPatternGetInteger_nid_postfix(pattern, "weight", 0, nullptr); }));
+    CHECK(Faults([&] { FcPatternGetBool_nid_postfix(pattern, nullptr, 0, &boolean); }));
+    CHECK(Faults([&] { FcPatternGetBool_nid_postfix(pattern, "scalable", 0, nullptr); }));
+    CHECK(Faults([&] { FcPatternGetString_nid_postfix(pattern, nullptr, 0, &string); }));
+    CHECK(Faults([&] { FcPatternGetString_nid_postfix(pattern, "family", 0, nullptr); }));
+    CHECK(Faults([&] { FcPatternGetMatrix(pattern, nullptr, 0, &storedMatrix); }));
+    CHECK(Faults([&] { FcPatternGetMatrix(pattern, "matrix", 0, nullptr); }));
+    CHECK(Faults([&] { FcPatternGetCharSet(pattern, nullptr, 0, &storedCharSet); }));
+    CHECK(Faults([&] { FcPatternGetCharSet(pattern, "charset", 0, nullptr); }));
+    CHECK(Faults([&] { FcPatternGetLangSet(pattern, nullptr, 0, &storedLangSet); }));
+    CHECK(Faults([&] { FcPatternGetLangSet(pattern, "lang", 0, nullptr); }));
+    CHECK(Faults([&] { FcPatternGetFTFace_nid_postfix(pattern, nullptr, 0, &face); }));
+    CHECK(Faults([&] { FcPatternGetFTFace_nid_postfix(nullptr, nullptr, 0, &face); }));
+    CHECK(FcPatternGetInteger_nid_postfix(pattern, "slant", 0, nullptr) == FcResultNoMatch);
+    CHECK(FcPatternGetInteger_nid_postfix(pattern, "weight", 1, nullptr) == FcResultNoId);
+    CHECK(FcPatternGetBool_nid_postfix(pattern, "family", 0, nullptr) == FcResultTypeMismatch);
+    CHECK(FcPatternGetString_nid_postfix(nullptr, "family", 0, nullptr) == FcResultNoMatch);
+    CHECK(integer == 0 && boolean == 0 && !string && !storedMatrix && !storedCharSet && !storedLangSet && !face);
+    CHECK(FcPatternGetInteger_nid_postfix(pattern, "weight", 0, &integer) == FcResultMatch && integer == 80);
+    CHECK(FcPatternGet_nid_postfix(pattern, "weight", 1, &value) == FcResultNoId);
+
+    CHECK(Faults([] { FcDefaultSubstitute(nullptr); }));
+    FcLangSetDestroy(langset);
+    FcCharSetDestroy(charset);
+    FcPatternDestroy_nid_postfix(pattern);
 }
 
 static void FontSets() {
@@ -554,6 +740,27 @@ static void GuestPointerChecks() {
     EXPECT_REJECTED(FcPatternGetMatrix(pattern, "matrix", 0, static_cast<FcMatrix**>(roPage)));
     EXPECT_REJECTED(FcPatternGetCharSet(pattern, "charset", 0, static_cast<FcCharSet**>(roPage)));
     EXPECT_REJECTED(FcPatternGetLangSet(pattern, "lang", 0, static_cast<FcLangSet**>(roPage)));
+
+    auto* badLang = reinterpret_cast<FcLangSet*>(noAccessPage);
+    auto* badPattern = reinterpret_cast<FcPattern*>(noAccessPage);
+    auto* badCharSet = reinterpret_cast<FcCharSet*>(noAccessPage);
+    EXPECT_REJECTED(FcLangSetAdd(badLang, Text("en")));
+    EXPECT_REJECTED(FcLangSetHasLang(badLang, Text("en")));
+    EXPECT_REJECTED(FcLangSetDestroy(badLang));
+    EXPECT_REJECTED(FcPatternDestroy_nid_postfix(badPattern));
+    EXPECT_REJECTED(FcPatternReference(badPattern));
+    EXPECT_REJECTED(FcPatternDuplicate_nid_postfix(badPattern));
+    EXPECT_REJECTED(FcPatternFilter(badPattern, &boundaryEntrySet));
+    EXPECT_REJECTED(FcPatternEqual(badPattern, pattern));
+    EXPECT_REJECTED(FcPatternEqual(pattern, badPattern));
+    EXPECT_REJECTED(FcPatternDel_nid_postfix(badPattern, "family"));
+    EXPECT_REJECTED(FcPatternRemove(badPattern, "family", 0));
+    EXPECT_REJECTED(FcPatternGet_nid_postfix(badPattern, "family", 0, &foundValue));
+    EXPECT_REJECTED(FcPatternAddInteger_nid_postfix(badPattern, "weight", 80));
+    EXPECT_REJECTED(FcPatternAddLangSet(pattern, "lang", badLang));
+    EXPECT_REJECTED(FcPatternAddCharSet(pattern, "charset", badCharSet));
+    EXPECT_REJECTED(FcFontRenderPrepare(nullptr, badPattern, pattern));
+    EXPECT_REJECTED(FcFontRenderPrepare(nullptr, pattern, badPattern));
 #ifdef _WIN32
     VirtualFree(guardedPages, 0, MEM_RELEASE);
     VirtualFree(roPage, 0, MEM_RELEASE);
@@ -575,4 +782,6 @@ int main() {
     FontSets();
     FreeTypeFaceGetter();
     GuestPointerChecks();
+    DefaultSubstitute();
+    NullArgumentFaults();
 }
