@@ -194,6 +194,16 @@ def invalid_tls_segment_large_memsz(image):
     struct.pack_into("<H", image, 56, phnum + 1)
     return image
 
+def invalid_tls_segment_overflow_align(image):
+    image = bytearray(image)
+    phnum, = struct.unpack_from("<H", image, 56)
+    insert_at = 64 + phnum * 56
+    if insert_at + 56 > len(image):
+        image.extend(bytes(insert_at + 56 - len(image)))
+    struct.pack_into("<IIQQQQQQ", image, insert_at, 7, 4, 0x2700, 0x2700, 0x2700, 0, 0x8000000000000001, 0x8000000000000000)
+    struct.pack_into("<H", image, 56, phnum + 1)
+    return image
+
 def invalid_tls_outside_load(image):
     image = bytearray(image)
     phnum, = struct.unpack_from("<H", image, 56)
@@ -385,10 +395,13 @@ def invalid_cases(sce):
 def invalid_cases_macos(sce):
     yield "invalid-tls-segment-large-align", invalid_tls_segment_large_align(module([NOOP], sce=sce)), "Invalid or unsupported ELF TLS layout"
     yield "invalid-tls-segment-large-memsz", invalid_tls_segment_large_memsz(module([NOOP], sce=sce)), "Invalid or unsupported ELF TLS layout"
+    yield "invalid-tls-tpoff64-overflow-align", invalid_tls_segment_overflow_align(module([(TARGET, 18, 0)], sce=sce)), "Invalid or unsupported ELF TLS layout"
 
 def invalid_cases_windows(sce):
     yield "invalid-tls-segment-large-memsz", invalid_tls_segment_large_memsz(module([NOOP], sce=sce)), "Invalid or unsupported ELF TLS layout"
     yield "invalid-tls-segment-large-align", invalid_tls_segment_large_align(module([NOOP], sce=sce)), "Invalid or unsupported ELF TLS layout"
+    yield "invalid-tls-tpoff64-overflow-align", invalid_tls_segment_overflow_align(module([(TARGET, 18, 0)], sce=sce)), "Invalid or unsupported ELF TLS layout"
+    yield "invalid-tls-tpoff64-large-align", invalid_tls_segment_large_align(module([(TARGET, 18, 0)], sce=sce)), "Invalid or unsupported ELF TLS layout"
     yield "invalid-tls-segment-outside-load", invalid_tls_outside_load(module([NOOP], sce=sce)), "PT_TLS initialization image is outside PT_LOAD memory"
     yield "invalid-tls-segment-outside-file", invalid_tls_outside_file(module([NOOP], sce=sce)), "PT_TLS initialization image is outside the file"
 

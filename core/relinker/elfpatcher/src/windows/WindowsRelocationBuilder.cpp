@@ -67,7 +67,7 @@ PeRelocations WindowsRelocationBuilder::Apply(WindowsLoadImage& image, const Dom
                 if (tls == headers.end() || tls->MemorySize == 0)
                     throw Domain::RelinkerException("TLS relocation without a non-empty PT_TLS segment", target);
                 const auto alignment = std::max<std::uint64_t>(tls->Alignment, 1);
-                if (!std::has_single_bit(alignment) || tls->MemorySize > 0x7fff0000u)
+                if (tls->FileSize > tls->MemorySize || !std::has_single_bit(alignment) || alignment > 8192 || tls->MemorySize > 0x7fff0000u)
                     throw Domain::RelinkerException("Invalid or unsupported ELF TLS layout", tls->Offset);
                 image.RequireWritable(target, 8);
                 if (type == 16) {

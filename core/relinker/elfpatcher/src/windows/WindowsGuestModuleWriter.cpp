@@ -9,6 +9,7 @@
 #include <io/BufferUtils.hpp>
 #include <io/NativePath.hpp>
 #include <algorithm>
+#include <bit>
 #include <map>
 
 namespace Elfpatcher {
@@ -55,7 +56,10 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
             } else if (type == 18) {
                 const auto tls = std::find_if(guest.Headers.begin(), guest.Headers.end(), [](const auto& header) { return header.Type == 7; });
                 if (tls == guest.Headers.end() || (!ownTls && (imported || (symbol.Info & 15) != 6))) throw Domain::RelinkerException("Unsupported external static TLS relocation", target);
-                const auto threadPointerOffset = Io::AlignUp64(tls->MemorySize, std::max<std::uint64_t>(tls->Alignment, 1));
+                const auto alignment = std::max<std::uint64_t>(tls->Alignment, 1);
+                if (tls->FileSize > tls->MemorySize || !std::has_single_bit(alignment) || alignment > 8192 || tls->MemorySize > 0x7fff0000u)
+                    throw Domain::RelinkerException("Invalid or unsupported ELF TLS layout", tls->Offset);
+                const auto threadPointerOffset = Io::AlignUp64(tls->MemorySize, alignment);
                 image.WritePointer(target, symbol.Value + addend - threadPointerOffset);
             } else if (type == 1 || type == 6 || type == 7) {
                 if (symbol.Section == Relinker::AbsoluteSection) image.WritePointer(target, symbol.Value + addend);

@@ -457,6 +457,61 @@ void baseRelocations() {
     require(Io::ReadU16(spanning, 8) == 0xaffc && Io::ReadU16(spanning, 10) == 0xafff, "Wrong page-spanning base relocation entries");
 }
 
+void windowsRelocationTlsBounds() {
+    const auto bytes = fixture();
+    Domain::ProgramHeader codeLoad{};
+    codeLoad.Type = 1;
+    codeLoad.Flags = 5;
+    codeLoad.Offset = 0x1000;
+    codeLoad.MappedAddress = 0x1000;
+    codeLoad.PhysicalAddress = 0x1000;
+    codeLoad.FileSize = 8;
+    codeLoad.MemorySize = 8;
+    codeLoad.Alignment = 0x1000;
+    Domain::ProgramHeader load{};
+    load.Type = 1;
+    load.Flags = 6;
+    load.Offset = 0x2000;
+    load.MappedAddress = 0x2000;
+    load.PhysicalAddress = 0x2000;
+    load.FileSize = 0x1000;
+    load.MemorySize = 0x1000;
+    load.Alignment = 0x1000;
+    Domain::SysVDynamicSection dynamic;
+    dynamic.DynSymData.resize(24, 0);
+    dynamic.DynStrData.push_back(0);
+    Io::AppendU64(dynamic.RelaData, 0x2100);
+    Io::AppendU64(dynamic.RelaData, 18);
+    Io::AppendU64(dynamic.RelaData, 0);
+    Elfpatcher::Windows::WindowsRelocationBuilder builder;
+    const auto runWithTls = [&](std::uint64_t fileSize, std::uint64_t memSize, std::uint64_t alignment) {
+        Domain::ProgramHeader tls{};
+        tls.Type = 7;
+        tls.Flags = 4;
+        tls.Offset = 0x2200;
+        tls.MappedAddress = 0x2200;
+        tls.PhysicalAddress = 0x2200;
+        tls.FileSize = fileSize;
+        tls.MemorySize = memSize;
+        tls.Alignment = alignment;
+        Elfpatcher::Windows::WindowsLoadImage image(bytes, {codeLoad, load, tls}, false);
+        builder.Apply(image, dynamic, {codeLoad, load, tls}, false);
+    };
+    runWithTls(0, 8, 8192);
+    for (const auto& [fileSize, memSize, alignment] : std::vector<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>>{
+        {0, 8, 16384},
+        {0, 8, std::uint64_t{1} << 63},
+        {16, 8, 8},
+    }) {
+        try {
+            runWithTls(fileSize, memSize, alignment);
+            throw std::runtime_error("Unsupported PT_TLS layout was accepted by WindowsRelocationBuilder");
+        } catch (const Domain::RelinkerException& error) {
+            require(std::string(error.what()) == "Invalid or unsupported ELF TLS layout", "Wrong error for unsupported PT_TLS layout");
+        }
+    }
+}
+
 std::size_t fileOffset(const std::vector<std::uint8_t>& pe, std::uint32_t address) {
     const auto header = Io::ReadU32(pe, 0x3c);
     const auto sections = header + 24 + Io::ReadU16(pe, header + 20);
@@ -771,6 +826,7 @@ int main() {
         diagnosticContext();
         cancellation();
         baseRelocations();
+        windowsRelocationTlsBounds();
         runtimeDirectories();
         relocationValidation();
         sysvHashBoundsInCodeInstructionCollector();
