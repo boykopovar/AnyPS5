@@ -1552,6 +1552,34 @@ void TestAutoStartKeepsStartedPlayback() {
     Check(startedByTitle, "auto-start won every race against the title's own start");
 }
 
+void TestNonzeroMediaOrigin() {
+    auto movie = WebmMovie;
+    constexpr std::array<std::uint8_t, 9> clusterTimestamp{0x1f, 0x43, 0xb6, 0x75, 0x43, 0xca, 0xe7, 0x81, 0x00};
+    const auto timestamp = std::search(movie.begin(), movie.end(), clusterTimestamp.begin(), clusterTimestamp.end());
+    Check(timestamp != movie.end(), "the WebM fixture has no cluster timestamp");
+    timestamp[clusterTimestamp.size() - 1] = 240;
+    {
+        std::ofstream file("app0/avplayer-offset.webm", std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        Check(static_cast<bool>(file), "cannot write the edited WebM fixture");
+    }
+    for (const std::uint64_t position : {0u, 100u}) {
+        Events events;
+        AvPlayerInitData init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "offset media init failed");
+        Check(sceAvPlayerAddSource(player, "/app0/avplayer-offset.webm") == 0, "offset media add source failed");
+        Check(sceAvPlayerEnableStream(player, 0) == 0, "enable offset media video failed");
+        Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "offset media no-sync mode rejected");
+        if (position != 0) Check(sceAvPlayerJumpToTime(player, position) == 0, "seek within offset media failed");
+        Check(sceAvPlayerStart(player) == 0, "offset media start failed");
+        AvPlayerFrameInfoEx frame{};
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "offset media did not present a frame");
+        Check(frame.timestamp <= position + 35 && frame.timestamp + 35 >= position, "video timestamp is outside the source-relative frame interval");
+        Check(sceAvPlayerClose(player) == 0, "offset media close failed");
+    }
+}
+
 void TestRestartAfterPausedJumpKeepsClockRunning() {
     Events events;
     AvPlayerInitData init = InitData(&events);
@@ -2891,6 +2919,7 @@ int main(int argc, char** argv) {
         TestHandedOutFramesStayIntact();
         TestPs5ExtendedInitLayout();
         TestAutoStartKeepsStartedPlayback();
+        TestNonzeroMediaOrigin();
         TestRestartAfterPausedJumpKeepsClockRunning();
         TestJumpPastTheLatestTimeReportsTheDuration();
         TestUnsyncedVideoKeepsUpWithAudio();
