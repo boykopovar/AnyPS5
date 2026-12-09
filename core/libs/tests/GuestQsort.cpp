@@ -2,11 +2,14 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -149,14 +152,21 @@ bool ExpectQsortRValidation() {
     int direction = 1;
     qsort_r_nid_postfix(nullptr, 0, sizeof(Element), &direction, CompareKeysWithThunk);
     qsort_r_nid_postfix(pair, 1, sizeof(Element), &direction, CompareKeysWithThunk);
+    const auto faults = [&direction](void* base, std::size_t count, std::size_t size) {
+        errno = 71;
+        try {
+            qsort_r_nid_postfix(base, count, size, &direction, nullptr);
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            return message.starts_with("qsort_r_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+        }
+        return false;
+    };
+    if (!faults(pair, 2, sizeof(Element)) || pair[0].tag != 0 || pair[1].tag != 1) return false;
+    if (!faults(nullptr, 2, sizeof(Element))) return false;
+    Element zeroSize[7] = {};
+    if (!faults(zeroSize, 7, 0)) return false;
     bool threw = false;
-    try {
-        qsort_r_nid_postfix(pair, 2, sizeof(Element), &direction, nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    if (!threw) return false;
-    threw = false;
     try {
         qsort_r_nid_postfix(nullptr, 2, sizeof(Element), &direction, CompareKeysWithThunk);
     } catch (const std::invalid_argument&) {
