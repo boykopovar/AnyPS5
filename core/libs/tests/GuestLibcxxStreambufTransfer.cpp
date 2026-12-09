@@ -144,7 +144,7 @@ void TestUflowWithoutReadableBuffer() {
     auto* const unreadable = buffer.At<char>(1) + 1;
     stream.getCurrent = unreadable;
     stream.getEnd = unreadable + 1;
-    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == 0xfe);
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == -1);
     Require(stream.getCurrent == unreadable);
 }
 
