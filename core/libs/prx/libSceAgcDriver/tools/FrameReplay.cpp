@@ -1938,6 +1938,7 @@ void configureEnvironment(const Options& options, ColdDriverCacheGuard& coldDriv
     _putenv_s("APS5_FRAME_CAPTURE", "");
     _putenv_s("APS5_HEADLESS_PIPELINE_CACHE", options.coldPipelines ? "" : "1");
     if (options.coldPipelines) {
+        _putenv_s("APS5_NO_PIPELINE_BINARIES", "1");
         _putenv_s("__GL_SHADER_DISK_CACHE", "0");
         if (!cachePath.empty()) _putenv_s("__GL_SHADER_DISK_CACHE_PATH", cachePath.c_str());
     }
@@ -1945,6 +1946,7 @@ void configureEnvironment(const Options& options, ColdDriverCacheGuard& coldDriv
     unsetenv("APS5_FRAME_CAPTURE");
     if (options.coldPipelines) {
         unsetenv("APS5_HEADLESS_PIPELINE_CACHE");
+        setenv("APS5_NO_PIPELINE_BINARIES", "1", 1);
         setenv("__GL_SHADER_DISK_CACHE", "0", 1);
         if (!cachePath.empty()) setenv("__GL_SHADER_DISK_CACHE_PATH", cachePath.c_str(), 1);
     } else {
