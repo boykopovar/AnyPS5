@@ -1,4 +1,4 @@
-import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT } from "./batch.mjs";
+import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "./batch.mjs";
 import { Archive, CONVERSION_LIMIT, createPackageWriter, packageArchive } from "./archive.mjs";
 import { translate } from "./i18n.mjs";
 
@@ -138,7 +138,8 @@ self.onmessage = async ({ data }) => {
           }
           self.postMessage({ type: "inspected", index, count: inputs.length, name: item.name, summary });
         } catch (error) {
-          throw new Error(translate(locale, "errorPrefixed", { name: item.name, message: error instanceof Error ? error.message : String(error) }));
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(inputs.length > 1 ? translate(locale, "errorPrefixed", { name: item.name, message }) : message);
         } finally {
           if (!keepOpen) await current.close();
         }
@@ -152,7 +153,7 @@ self.onmessage = async ({ data }) => {
       if (inputs.length > 1 && data.mode === "disk") throw new Error(translate(locale, "batchRequiresZip"));
       if (data.patchFile !== undefined) {
         if (inputs.length !== 1) throw new Error(translate(locale, "patchRequiresSingleApp"));
-        if (data.patchFile.size > 1024 * 1024) throw new Error(translate(locale, "patchTooLarge"));
+        if (data.patchFile.size > PATCH_LIMIT) throw new Error(translate(locale, "patchTooLarge"));
         try {
           data.patch = new TextDecoder("utf-8", { fatal: true }).decode(await data.patchFile.arrayBuffer());
         } catch {
