@@ -645,10 +645,22 @@ void toStream(VkCommandBuffer commands, A... arguments) {
     Streamer<Id>::Append(stream, arguments...);
 }
 
+template<CommandId Id, typename... A>
+void toInterposer(CommandStream& stream, typename Command<Id>::Pfn interposer, A... arguments) {
+    if constexpr (Id == CommandId::CmdExecuteCommands) refuseStreamSecondaries(arguments...);
+    interposer(stream.Demote(Command<Id>::text), arguments...);
+}
+
 template<CommandId Id, std::size_t K, typename... A>
 VKAPI_ATTR void VKAPI_CALL thunk(VkCommandBuffer commands, A... arguments) {
+    const auto real = reinterpret_cast<typename Command<Id>::Pfn>(realSlots[indexOf(Id)][K].load(std::memory_order_relaxed));
     if (!CommandStream::IsHandle(commands)) [[likely]] {
-        reinterpret_cast<typename Command<Id>::Pfn>(realSlots[indexOf(Id)][K].load(std::memory_order_relaxed))(commands, arguments...);
+        real(commands, arguments...);
+        return;
+    }
+    auto& stream = CommandStream::From(commands);
+    if (real != stream.Functions().*Command<Id>::member) [[unlikely]] {
+        toInterposer<Id>(stream, real, arguments...);
         return;
     }
     toStream<Id>(commands, arguments...);
