@@ -13,6 +13,7 @@ Set a switch before starting the emulator. Unless noted, any value enables it. M
 | `APS5_TRACE_AUDIOOUT2` | AudioOut2 context and port parameters, attributes, pushes, queue polls and periodic queue summaries; the fixed values system state, speaker info, mastering and 3D latency calls return, at the first occurrence and each power of two. |
 | `APS5_TRACE_CALLS` | On Windows, Linux and macOS, records calls to the imports selected by this comma-separated library list (or `all`); crash and abort reports include the last 64 calls and most-called imports. The executable must be converted with `--trace-imports`; see [Usage](../user/USAGE.md#tracing-system-library-calls). |
 | `APS5_TRACE_CALLS_FILE` | With `APS5_TRACE_CALLS`, a file rewritten every 10 seconds with every traced import called so far, most called first: number of calls, library and import name. |
+| `APS5_TRACE_CALLS_GRAPH_FILE` | With `APS5_TRACE_CALLS`, a versioned JSON file rewritten every 10 seconds with bounded per-import callsite counts, consumer and actual provider image names and offsets. Use `tools/runtime_call_graph.py` to summarize it. |
 | `APS5_TRACE_EQUEUE` | Pending events an equeue drops past its 64-event cap, and waits whose event count is capped at 1024, at the first occurrence and each power of two. |
 | `APS5_TRACE_EXIT` | Guest `exit` and `_Exit` calls and process-exit backtraces. |
 | `APS5_TRACE_FIBER` | Fiber initialization, switches and returns. |
@@ -48,6 +49,8 @@ python3 tools/frame_timing_report.py "/path/to/title working directory/frame-tim
 ```
 
 
+Use `--from` and `--to` for inclusive offsets in seconds from the first logged flip. Exit status 1 means the
+window contains no logged flips. A window with flips can still report no stages if `--match` filters them all out.
 The match is a case-sensitive substring of the stage name and limits the displayed stages. The denominator for
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
@@ -97,6 +100,10 @@ python tools/symbolize_samples.py later.collapsed.txt --libs path/to/runtime --s
 
 `--require-matching-window` requires matching module records in both snapshots and rejects decreasing sample counters.
 Take both snapshots from the same process because these checks cannot establish that the snapshots came from one run.
+Add `--out window.stacks.txt` to write the symbolized stack counts for that interval. This needs collapsed-stack
+input. Keep the output path separate from both sample snapshots and the runtime modules. An interval with no
+new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
+Omit `--out` to inspect the sample count for that interval.
 
 ## Performance captures
 
@@ -110,7 +117,7 @@ See [Build](BUILD.md#performance-trace) for the trace format, summary fields and
 | `APS5_TRACE_EVENTS=<count>` | Sets the per-thread event-buffer capacity for a frame or seconds window (1–4,194,304; default 262,144). |
 | `APS5_PROFILE_GPU_EVERY=<n>` | Times the recorder's command classes in one present of `<n>` (`[gputime]` on stderr); inside a window the `gpu` track holds the class slices of those presents' batches, and `python tools/trace_digest.py <trace>` lists their time per present with the mean batch time with and without class ranges. Not a capture switch for a performance report: the sampled presents run slower. |
 | `APS5_TRACE_DIR=<path>` | Writes performance capture and summary files to this directory instead of the working directory. |
-| `APS5_AB=<seconds>:<switch>[+<switch>...]` | Alternates phase A (the environment's settings) and phase B (the listed switches toggled) at flip packets within one run, each phase at least `<seconds>` long. Every phase change prints `[ab] phase A\|B <k> begins at present <n> (t <s> s)` and, `APS5_AB_SETTLE` seconds (default 2) later, `[ab] phase A\|B <k> settled at present <n> (t <s> s)`; `t` counts from the first flip. `APS5_AB_START=<n>` starts at flip `<n>`, `APS5_AB_START=<n>s` `<n>` seconds after the first flip. Only runtime switches (`RuntimeSwitch` in `core/libs/prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp`; their rows in `docs/dev/ENVIRONMENT.md` say that `APS5_AB` can toggle them) can be listed; any other name fails the first flip. `APS5_AB=<seconds>:<arm>|<arm>[|...]` runs more than two arms in turn (phase `k` uses arm `k` modulo the arm count; with `APS5_AB_ROTATE` set, cycle `c` of that many phases begins with arm `c` modulo the arm count, so no arm always comes first, and the `[ab]` header says so): `A` is the environment's settings, `<name>=<switch>[+<switch>...]` defines a group that is toggled, a name defined earlier is reused, and a bare switch list is an arm too; the `[ab]` lines then carry the arm's name in place of `A` or `B`, and `tools/ab_split.py` gives every arm other than `A` its own rows. `python tools/ab_split.py <log>` prints the mean of each periodic report (`[present]`, `[gputime]`, `[draw] pipelined`, `[syncwait]`) per phase, counting only reports that lie wholly inside a settled phase, and each B phase against its neighbouring A phases (with more than two arms or a rotation, each phase of an arm against the A phases of its own cycle). |
+| `APS5_AB=<seconds>:<switch>[+<switch>...]` | Alternates phase A (the environment's settings) and phase B (the listed switches toggled) at flip packets within one run, each phase at least `<seconds>` long. Every phase change prints `[ab] phase A\|B <k> begins at present <n> (t <s> s)` and, `APS5_AB_SETTLE` seconds (default 2) later, `[ab] phase A\|B <k> settled at present <n> (t <s> s)`; `t` counts from the first flip. `APS5_AB_START=<n>` starts at flip `<n>`, `APS5_AB_START=<n>s` `<n>` seconds after the first flip. Only runtime switches (`RuntimeSwitch` in `core/libs/prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp`; their rows in `docs/dev/ENVIRONMENT.md` say that `APS5_AB` can toggle them) can be listed; any other name fails the first flip. `APS5_AB=<seconds>:<arm>\|<arm>[\|...]` runs more than two arms in turn (phase `k` uses arm `k` modulo the arm count; with `APS5_AB_ROTATE` set, cycle `c` of that many phases begins with arm `c` modulo the arm count, so no arm always comes first, and the `[ab]` header says so): `A` is the environment's settings, `<name>=<switch>[+<switch>...]` defines a group that is toggled, a name defined earlier is reused, and a bare switch list is an arm too; the `[ab]` lines then carry the arm's name in place of `A` or `B`, and `tools/ab_split.py` gives every arm other than `A` its own rows. `python tools/ab_split.py <log>` prints the mean of each periodic report (`[present]`, `[gputime]`, `[draw] pipelined`, `[syncwait]`) per phase, counting only reports that lie wholly inside a settled phase, and each B phase against its neighbouring A phases (with more than two arms or a rotation, each phase of an arm against the A phases of its own cycle). |
 | `APS5_VIDEOOUT_TELEMETRY_DIR=<path>` | Writes the presents and the pad changes of a run to `<path>/videoout.jsonl`; see [Usage](../user/USAGE.md#video-out-and-pad-telemetry). |
 
 For an event trace, repeat `--thread <name>` with exact track names to focus the digest on selected threads.
@@ -149,9 +156,15 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
   On Windows PowerShell 5.1, capture the log through `cmd /d /c "<command> 2> run.log"`. PowerShell's own
   `2>` can write UTF-16 and wrap long report lines, which the A/B tools cannot use.
 
+Use `--baseline-line` and `--candidate-line` to select periodic summaries whose `trace` fields are empty.
+Line numbers start at 1 and count blank lines. Use one selector per input.
+
 For a performance CSV from JSONL files with multiple captures, select the exact `trace` value for either input.
 Each selector must match exactly one row. For example:
 
 ```sh
 python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-trace-before.json.gz --candidate-trace aps5-trace-after.json.gz
 ```
+
+A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
+both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
