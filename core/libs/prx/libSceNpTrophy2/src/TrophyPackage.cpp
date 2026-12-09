@@ -369,8 +369,10 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules) {
         stat.aggregation = StatAggregation::Latest;
     } else if (named(aggregation, "max")) {
         stat.aggregation = StatAggregation::Max;
+    } else if (named(aggregation, "count")) {
+        stat.aggregation = StatAggregation::Count;
     } else {
-        rules.skipped.push_back(name + " has aggregation " + (aggregation != nullptr ? describe(*aggregation) : std::string("none")) + "; only \"latest\" and \"max\" are supported");
+        rules.skipped.push_back(name + " has aggregation " + (aggregation != nullptr ? describe(*aggregation) : std::string("none")) + "; only \"latest\", \"max\" and \"count\" are supported");
         return;
     }
     const auto* type = definition.Find("dataType");
@@ -404,7 +406,7 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules) {
         stat.maximum = *value;
     }
     stat.initial = stat.minimum;
-    if (const auto* initial = definition.Find("initialValue"); initial != nullptr && stat.aggregation == StatAggregation::Max) {
+    if (const auto* initial = definition.Find("initialValue"); initial != nullptr && stat.aggregation != StatAggregation::Latest) {
         const auto value = initial->Unsigned();
         if (!value || *value < stat.minimum || *value > stat.maximum) {
             rules.skipped.push_back(name + " has initialValue " + describe(*initial) + ", which is not from its minValue to its maxValue");
@@ -502,6 +504,10 @@ void readRule(const Json& rule, std::size_t index, const StatLabels& labels, Sta
     }
     const auto* input = action->Find("input");
     const auto path = input != nullptr && input->kind == Json::Kind::String ? propertyPath(input->text) : std::nullopt;
+    if (!input && rules.stats.at(*statId).aggregation == StatAggregation::Count) {
+        rules.events[event->text].push_back({{}, *statId, std::move(filter)});
+        return;
+    }
     if (!path) {
         rules.skipped.push_back(where + " for " + event->text + " reads " + (input != nullptr ? describe(*input) : std::string("no input")) + "; only \"$.name\" property paths are supported");
         return;

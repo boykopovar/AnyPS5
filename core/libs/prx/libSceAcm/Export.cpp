@@ -10,12 +10,17 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
+#include <complex>
+#include <memory>
 #include <mutex>
+#include <numbers>
 #include <numeric>
 #include <unordered_map>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -25,9 +30,22 @@ constexpr int SCE_ACM_ERROR_BATCH_FULL = static_cast<int>(0x81940009);
 constexpr int SCE_ACM_ERROR_ALIGNMENT = static_cast<int>(0x8194000A);
 constexpr std::size_t ReverbDescriptorSize = 0x280;
 
+struct AcmContext {
+    std::mutex mutex;
+    std::uint64_t completed = 0;
+    bool destroyed = false;
+};
+
 std::mutex g_mutex;
-std::unordered_map<AcmContextId, std::uint64_t> g_contexts;
+std::unordered_map<AcmContextId, std::shared_ptr<AcmContext>> g_contexts;
 std::atomic<AcmContextId> g_nextContext{1};
+std::atomic<void (*)()> g_destroyWaitHook{nullptr};
+
+std::shared_ptr<AcmContext> FindContext(AcmContextId id) {
+    std::lock_guard lock(g_mutex);
+    const auto found = g_contexts.find(id);
+    return found == g_contexts.end() ? nullptr : found->second;
+}
 
 struct ReverbEntry {
     const void* samples;
@@ -111,8 +129,347 @@ int PublishBatchId(std::uint64_t& completed, AcmBatchId* result) {
     return 0;
 }
 
-int SubmitBatch(const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
-    if (!ReadableBatch(info)) return SCE_ACM_ERROR_BAD_POINTER;
+std::uint64_t TransformHeader(bool inverse, std::uint32_t pairing, bool real, std::uint32_t inputFormat, std::uint32_t outputFormat, std::uint32_t sizeIndex, std::uint64_t count) {
+    return (inverse ? 0 : std::uint64_t{1} << 16) | (static_cast<std::uint64_t>(pairing) << 20) | (real ? std::uint64_t{1} << (inverse ? 23 : 24) : 0) | (std::uint64_t{1} << (inputFormat == 1 ? 25 : 27)) | (std::uint64_t{1} << (outputFormat == 1 ? 26 : 28)) | (std::uint64_t{1} << (17 + sizeIndex)) | (std::min<std::uint64_t>(count, 64000) << 29);
+}
+
+enum class BatchResult { Done, BadPointer, Unsupported };
+
+struct Span {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct TransformJob {
+    std::uint32_t sizeIndex = 0;
+    std::uint32_t points = 0;
+    bool inverse = false;
+    bool halfInput = false;
+    bool pairedInput = false;
+    bool splitOutput = false;
+    std::uint32_t inputFormat = 0;
+    std::uint32_t outputFormat = 0;
+    std::vector<std::array<Span, 4>> transforms;
+};
+
+struct ParsedBatch {
+    std::vector<TransformJob> transforms;
+};
+
+struct CommandReader {
+    std::uintptr_t base;
+    std::uint64_t bytes;
+    std::uint64_t position = 0;
+    BatchResult status = BatchResult::Done;
+
+    bool More() const { return position < bytes; }
+    bool Read(std::uint64_t& word, bool advance) {
+        if (position >= bytes) {
+            status = BatchResult::Unsupported;
+            return false;
+        }
+        if (!loadGuest(word, reinterpret_cast<const void*>(base + position))) {
+            status = BatchResult::BadPointer;
+            return false;
+        }
+        if (advance) position += sizeof(word);
+        return true;
+    }
+    bool Next(std::uint64_t& word) { return Read(word, true); }
+    bool Peek(std::uint64_t& word) { return Read(word, false); }
+};
+
+bool OpWord(std::uint64_t word, std::uint32_t& op) {
+    op = static_cast<std::uint32_t>((word >> 8) & 0xFF);
+    return (word & 0xFF) == 0x0A && (word >> 16) == 0;
+}
+
+bool RecordWord(std::uint64_t word, std::uint32_t first, std::uint32_t last) {
+    const auto type = static_cast<std::uint32_t>(word & 0xFF);
+    return type >= first && type <= last && ((word >> 8) & 0xFFFFFF) == 0;
+}
+
+std::uint64_t ScalarBytes(std::uint32_t format) {
+    return format == 1 ? 2 : 4;
+}
+
+bool DecodeTransformShape(TransformJob& job, const std::array<std::uint64_t, 5>& words) {
+    std::uint32_t input = 0;
+    std::uint32_t transform = 0;
+    std::uint32_t output = 0;
+    if (!OpWord(words[1], input) || !OpWord(words[2], transform) || !OpWord(words[3], output)) return false;
+    if (job.sizeIndex == 3) {
+        if (transform != 6 && transform != 7) return false;
+        job.inverse = transform == 7;
+        if (input > 3 || (input & 1) != (job.inverse ? 1u : 0u) || (output & ~1u) != 4) return false;
+        job.inputFormat = input >> 1;
+        job.halfInput = !job.inverse;
+    } else if (transform == 0xA || transform == 0xB) {
+        job.halfInput = transform == 0xA;
+        if ((input & ~1u) != (job.halfInput ? 0u : 2u) || (output & ~1u) != 8) return false;
+        job.inputFormat = input & 1;
+    } else if (transform == 0xC) {
+        job.inverse = true;
+        if ((input & ~1u) != 4 || (output & ~1u) != 6) return false;
+        job.inputFormat = input & 1;
+    } else {
+        return false;
+    }
+    job.outputFormat = output & 1;
+    job.pairedInput = (words[0] & 0xFF) == 7;
+    job.splitOutput = (words[4] & 0xFF) == 9;
+    if (job.pairedInput && job.halfInput) return false;
+    const std::uint64_t inputBytes = job.points * ScalarBytes(job.inputFormat);
+    const std::uint64_t outputBytes = job.points * ScalarBytes(job.outputFormat);
+    const std::uint64_t readBytes = job.halfInput ? inputBytes / 2 : inputBytes;
+    return (words[0] >> 32) == ((readBytes >> 8) | (job.pairedInput ? (inputBytes / 2) << 16 : 0)) && (words[4] >> 32) == ((outputBytes >> 8) | (job.splitOutput ? (outputBytes / 2) << 16 : 0));
+}
+
+BatchResult ParseTransformJob(CommandReader& reader, std::uint64_t header, ParsedBatch& batch) {
+    TransformJob job;
+    job.sizeIndex = static_cast<std::uint32_t>((header >> 8) & 0xFF) - 7;
+    job.points = 256u << job.sizeIndex;
+    std::uint64_t setup = 0;
+    if (!reader.Next(setup)) return reader.status;
+    if (setup != (0x0Au | ((job.sizeIndex == 3 ? 8u : 0xDu) << 8))) return BatchResult::Unsupported;
+    std::array<std::uint64_t, 5> shape{};
+    std::uint64_t next = 0;
+    while (reader.More()) {
+        if (!reader.Peek(next)) return reader.status;
+        if (!RecordWord(next, 6, 7)) break;
+        std::array<std::uint64_t, 5> words{};
+        std::array<std::uint64_t, 4> addresses{};
+        words[0] = next;
+        reader.position += sizeof(next);
+        const bool pairedInput = (words[0] & 0xFF) == 7;
+        if (!reader.Next(addresses[0]) || (pairedInput && !reader.Next(addresses[1])) || !reader.Next(words[1]) || !reader.Next(words[2]) || !reader.Next(words[3]) || !reader.Next(words[4])) return reader.status;
+        if (!RecordWord(words[4], 8, 9)) return BatchResult::Unsupported;
+        const bool splitOutput = (words[4] & 0xFF) == 9;
+        if (!reader.Next(addresses[2]) || (splitOutput && !reader.Next(addresses[3]))) return reader.status;
+        if (job.transforms.empty()) {
+            shape = words;
+            if (!DecodeTransformShape(job, words)) return BatchResult::Unsupported;
+        } else if (words != shape) {
+            return BatchResult::Unsupported;
+        }
+        if (((addresses[0] | addresses[1] | addresses[2] | addresses[3]) & 127) || (!pairedInput && addresses[0] == 0)) return BatchResult::Unsupported;
+        const std::uint64_t inputBytes = job.points * ScalarBytes(job.inputFormat);
+        const std::uint64_t outputBytes = job.points * ScalarBytes(job.outputFormat);
+        std::array<Span, 4> spans{};
+        spans[0] = {addresses[0], pairedInput ? inputBytes / 2 : job.halfInput ? inputBytes / 2 : inputBytes};
+        if (pairedInput) spans[1] = {addresses[1], inputBytes / 2};
+        spans[2] = {addresses[2], splitOutput ? outputBytes / 2 : outputBytes};
+        if (splitOutput) spans[3] = {addresses[3], outputBytes / 2};
+        job.transforms.push_back(spans);
+    }
+    if (job.transforms.empty() || (!job.inverse && !job.halfInput)) return BatchResult::Unsupported;
+    if (header >> 16) {
+        bool real = job.halfInput;
+        bool pairedOutput = job.splitOutput;
+        if (job.inverse) {
+            real = (header >> 23) & 1;
+            pairedOutput = (header >> 22) & 1;
+            if (job.splitOutput != (real || pairedOutput) || (real && pairedOutput)) return BatchResult::Unsupported;
+            for (const auto& spans : job.transforms) {
+                if (real && spans[2].address != 0) return BatchResult::Unsupported;
+            }
+        }
+        const std::uint32_t pairing = (job.pairedInput ? 2u : 0u) | (pairedOutput ? 4u : 0u);
+        if (header != (TransformHeader(job.inverse, pairing, real, job.inputFormat, job.outputFormat, job.sizeIndex, job.transforms.size()) | (std::uint64_t{7 + job.sizeIndex} << 8))) return BatchResult::Unsupported;
+    }
+    batch.transforms.push_back(std::move(job));
+    return BatchResult::Done;
+}
+
+BatchResult ParseCommands(const AcmBatchInfo& info, ParsedBatch& batch) {
+    constexpr std::size_t MaxCommandBytes = 64u << 20;
+    if (!ReadableBatch(info)) return BatchResult::BadPointer;
+    if (info.offset % sizeof(std::uint64_t) != 0 || info.offset > MaxCommandBytes) return BatchResult::Unsupported;
+    CommandReader reader{static_cast<std::uintptr_t>(Address(info.buffer)), info.offset};
+    while (reader.More()) {
+        std::uint64_t word = 0;
+        if (!reader.Next(word)) return reader.status;
+        const auto kind = (word >> 8) & 0xFF;
+        if ((word & 0xFF) == 0x10 && (word >> 8) < 4) continue;
+        if ((word & 0xFF) != 0 || kind < 7 || kind > 10) return BatchResult::Unsupported;
+        const auto result = ParseTransformJob(reader, word, batch);
+        if (result != BatchResult::Done) return result;
+    }
+    return BatchResult::Done;
+}
+
+float HalfToFloat(std::uint16_t value) {
+    const auto exponent = (value >> 10) & 0x1F;
+    const auto mantissa = value & 0x3FF;
+    float magnitude = 0.0f;
+    if (exponent == 0) {
+        magnitude = std::ldexp(static_cast<float>(mantissa), -24);
+    } else if (exponent == 0x1F) {
+        magnitude = mantissa ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    } else {
+        magnitude = std::ldexp(static_cast<float>(mantissa | 0x400), exponent - 25);
+    }
+    return value & 0x8000 ? -magnitude : magnitude;
+}
+
+std::uint16_t FloatToHalf(float value) {
+    std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+    const auto sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000);
+    bits &= 0x7FFFFFFF;
+    if (bits > 0x7F800000) return sign | 0x7E00;
+    if (bits >= 0x477FF000) return sign | 0x7C00;
+    if (bits < 0x38800000) return sign | static_cast<std::uint16_t>(std::nearbyint(std::bit_cast<float>(bits) * 16777216.0f));
+    std::uint32_t half = ((((bits >> 23) - 112) << 10) | ((bits & 0x7FFFFF) >> 13));
+    const std::uint32_t rest = bits & 0x1FFF;
+    if (rest > 0x1000 || (rest == 0x1000 && (half & 1))) ++half;
+    return sign | static_cast<std::uint16_t>(half);
+}
+
+double LoadScalar(const std::byte* at, std::uint32_t format) {
+    if (format == 1) {
+        std::uint16_t value = 0;
+        std::memcpy(&value, at, sizeof(value));
+        return HalfToFloat(value);
+    }
+    float value = 0.0f;
+    std::memcpy(&value, at, sizeof(value));
+    return value;
+}
+
+void StoreScalar(std::byte* at, std::uint32_t format, double value) {
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    const float single = std::fabs(value) > std::numeric_limits<float>::max() ? (value > 0 ? infinity : -infinity) : static_cast<float>(value);
+    if (format == 1) {
+        const auto half = FloatToHalf(single);
+        std::memcpy(at, &half, sizeof(half));
+    } else {
+        std::memcpy(at, &single, sizeof(single));
+    }
+}
+
+constexpr std::size_t MaxPoints = 2048;
+
+const std::array<std::complex<double>, MaxPoints / 2>& Twiddles() {
+    static const auto table = [] {
+        std::array<std::complex<double>, MaxPoints / 2> values{};
+        for (std::size_t index = 0; index < values.size(); ++index) values[index] = std::polar(1.0, -2.0 * std::numbers::pi * static_cast<double>(index) / static_cast<double>(MaxPoints));
+        return values;
+    }();
+    return table;
+}
+
+void Fft(std::vector<std::complex<double>>& data, bool inverse) {
+    const std::size_t count = data.size();
+    const auto& twiddles = Twiddles();
+    for (std::size_t index = 1, swapped = 0; index < count; ++index) {
+        std::size_t bit = count >> 1;
+        for (; swapped & bit; bit >>= 1) swapped ^= bit;
+        swapped ^= bit;
+        if (index < swapped) std::swap(data[index], data[swapped]);
+    }
+    for (std::size_t length = 2; length <= count; length <<= 1) {
+        const std::size_t stride = MaxPoints / length;
+        for (std::size_t step = 0; step < length / 2; ++step) {
+            const auto twiddle = inverse ? std::conj(twiddles[step * stride]) : twiddles[step * stride];
+            for (std::size_t start = 0; start < count; start += length) {
+                const auto even = data[start + step];
+                const auto odd = data[start + step + length / 2] * twiddle;
+                data[start + step] = even + odd;
+                data[start + step + length / 2] = even - odd;
+            }
+        }
+    }
+}
+
+BatchResult ExecuteTransformJob(const TransformJob& job) {
+    const std::uint32_t points = job.points;
+    const auto inputSize = ScalarBytes(job.inputFormat);
+    const auto outputSize = ScalarBytes(job.outputFormat);
+    std::vector<std::byte> raw(points * 4);
+    std::vector<double> values(points);
+    std::vector<std::complex<double>> data(points);
+    for (const auto& spans : job.transforms) {
+        std::fill(raw.begin(), raw.end(), std::byte{0});
+        std::uint64_t filled = 0;
+        for (std::size_t slot = 0; slot < 2; ++slot) {
+            const auto& span = spans[slot];
+            if (span.address != 0) {
+                if (!GuestCopyIn_nid_no_patch(raw.data() + filled, reinterpret_cast<const void*>(span.address), span.bytes)) return BatchResult::BadPointer;
+            }
+            filled += span.bytes;
+        }
+        std::fill(values.begin(), values.end(), 0.0);
+        for (std::uint64_t index = 0; index < filled / inputSize; ++index) {
+            values[index] = LoadScalar(raw.data() + index * inputSize, job.inputFormat);
+        }
+        if (job.inverse) {
+            data[0] = values[0];
+            data[points / 2] = values[1];
+            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
+                data[bin] = {values[2 * bin], values[2 * bin + 1]};
+                data[points - bin] = std::conj(data[bin]);
+            }
+            Fft(data, true);
+            for (std::uint32_t index = 0; index < points; ++index) values[index] = data[index].real() / points;
+        } else {
+            for (std::uint32_t index = 0; index < points; ++index) data[index] = values[index];
+            Fft(data, false);
+            values[0] = data[0].real();
+            values[1] = data[points / 2].real();
+            for (std::uint32_t bin = 1; bin < points / 2; ++bin) {
+                values[2 * bin] = data[bin].real();
+                values[2 * bin + 1] = data[bin].imag();
+            }
+        }
+        for (std::uint32_t index = 0; index < points; ++index) StoreScalar(raw.data() + index * outputSize, job.outputFormat, values[index]);
+        std::uint64_t written = 0;
+        for (std::size_t slot = 2; slot < 4; ++slot) {
+            const auto& span = spans[slot];
+            if (span.address != 0) {
+                if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(span.address), raw.data() + written, span.bytes)) return BatchResult::BadPointer;
+            }
+            written += span.bytes;
+        }
+    }
+    return BatchResult::Done;
+}
+
+bool GuestAccessible(std::uint64_t address, std::uint64_t bytes, bool write, std::vector<std::byte>& scratch) {
+    auto* pointer = reinterpret_cast<void*>(address);
+    if (write) {
+        const GuestArena::HostWrite guard(pointer, bytes);
+        return guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+    }
+    scratch.resize(bytes);
+    return GuestCopyIn_nid_no_patch(scratch.data(), pointer, bytes);
+}
+
+bool JobAccessible(const TransformJob& job, std::vector<std::byte>& scratch) {
+    for (const auto& spans : job.transforms) {
+        if (job.splitOutput && spans[2].address == 0 && spans[3].address == 0) return false;
+        for (std::size_t slot = 0; slot < spans.size(); ++slot) {
+            const auto& span = spans[slot];
+            const bool output = slot >= 2;
+            if (span.bytes == 0 || (span.address == 0 && (output ? job.splitOutput : job.pairedInput))) continue;
+            if (!GuestAccessible(span.address, span.bytes, output, scratch)) return false;
+        }
+    }
+    return true;
+}
+
+int SubmitBatch(const char* function, const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
+    ParsedBatch batch;
+    const auto status = ParseCommands(info, batch);
+    if (status == BatchResult::Unsupported) NotImplemented_nid_no_patch(function);
+    if (status == BatchResult::BadPointer) return SCE_ACM_ERROR_BAD_POINTER;
+    std::vector<std::byte> scratch;
+    if (!GuestAccessible(Address(result), sizeof(*result), true, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
+    for (const auto& job : batch.transforms) {
+        if (!JobAccessible(job, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    for (const auto& job : batch.transforms) {
+        if (ExecuteTransformJob(job) != BatchResult::Done) return SCE_ACM_ERROR_BAD_POINTER;
+    }
     return PublishBatchId(completed, result);
 }
 
@@ -561,22 +918,24 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput_2() {
 
 int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_commands, size_t batch_size, AcmBatchError* batch_error, AcmBatchId* batch) {
     if (!batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto state = g_contexts.find(context);
-    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
-    return SubmitBatch({const_cast<void*>(batch_commands), batch_size, batch_size}, state->second, batch);
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    return SubmitBatch(__func__, {const_cast<void*>(batch_commands), batch_size, batch_size}, state->completed, batch);
 }
 
 int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const AcmBatchInfo* const batch_info[], AcmBatchError* batch_error, AcmBatchId* batch) {
     if (!batch_info || !batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto state = g_contexts.find(context);
-    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
     if (mode == 0) {
         const AcmBatchInfo* address = nullptr;
         AcmBatchInfo descriptor{};
         if (!loadGuest(address, batch_info) || (address && !loadGuest(descriptor, address))) return SCE_ACM_ERROR_BAD_POINTER;
-        return SubmitBatch(descriptor, state->second, batch);
+        return SubmitBatch(__func__, descriptor, state->completed, batch);
     }
     const auto arrayBytes = static_cast<std::size_t>(mode) * sizeof(*batch_info);
     if (!GuestReadable_nid_no_patch(batch_info, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;
@@ -585,15 +944,16 @@ int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const
         AcmBatchInfo descriptor{};
         if (!loadGuest(address, batch_info + index) || !loadGuest(descriptor, address) || !ReadableBatch(descriptor)) return SCE_ACM_ERROR_BAD_POINTER;
     }
-    return PublishBatchId(state->second, batch);
+    return PublishBatchId(state->completed, batch);
 }
 
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
     (void)timeout;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const auto state = g_contexts.find(context);
-    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
-    if (batch == 0 || batch > state->second) NotImplemented_nid_no_patch(__func__);
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (batch == 0 || batch > state->completed) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -603,7 +963,7 @@ int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
     while (id == 0) id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_contexts.emplace(id, 0);
+        g_contexts.emplace(id, std::make_shared<AcmContext>());
     }
     const bool copied = GuestCopyOut_nid_no_patch(context, &id, sizeof(id));
     if (!copied) {
@@ -614,12 +974,21 @@ int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
     return 0;
 }
 
+void AcmSetDestroyWaitHook_nid_no_patch(void (*hook)()) {
+    g_destroyWaitHook.store(hook, std::memory_order_release);
+}
+
 int APS5_VABI sceAcmContextDestroy(AcmContextId context) {
     if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_contexts.find(context);
-    if (it == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
-    g_contexts.erase(it);
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::unique_lock contextLock(state->mutex, std::defer_lock);
+    if (const auto hook = g_destroyWaitHook.load(std::memory_order_acquire); hook && !contextLock.try_lock()) hook();
+    if (!contextLock.owns_lock()) contextLock.lock();
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard registryLock(g_mutex);
+    state->destroyed = true;
+    g_contexts.erase(context);
     return 0;
 }
 

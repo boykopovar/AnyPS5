@@ -74,7 +74,9 @@ def timeline_sequence(command, header):
 
 def previous_sequence(path):
     try:
-        with path.open("rb") as source:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"{path}: command file must be a regular file")
             contents = source.read(COMMAND_FILE_BYTES + 1)
     except FileNotFoundError:
         return 0

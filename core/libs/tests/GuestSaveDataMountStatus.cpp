@@ -1059,6 +1059,34 @@ void CheckMountCapacityAndLifecycle() {
     }
 }
 
+
+void CheckNewSaveDoesNotInheritOrphanedBlocks() {
+    std::filesystem::create_directories("_sd");
+    WriteText(std::filesystem::path("_sd") / "fresh-quota.blocks", "96\n");
+    SceSaveDataDirName directory{};
+    std::memcpy(directory.data, "fresh-quota", sizeof("fresh-quota"));
+    SaveDataMount3 request{};
+    request.dir_name = &directory;
+    request.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult result{};
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "CREATE2 with an orphaned block count succeeds");
+        return;
+    }
+    SaveDataMountInfo info{};
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "a new save created with zero blocks gets the default quota despite orphaned size metadata");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the new save");
+    request.mount_mode = MountReadWrite;
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "reopen the new save");
+        return;
+    }
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "reopening the new save retains its default quota");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the reopened save");
+}
+
 void CheckHostMountFailures() {
     const auto previous = std::filesystem::current_path();
     const auto root = previous / "mount-host-failures";
@@ -1113,6 +1141,31 @@ void CheckHostMountFailures() {
     Check(std::filesystem::is_regular_file("_sd/metadata.blocks/keep"), "failed size persistence preserves the blocking directory");
     std::filesystem::remove_all("_sd/metadata.blocks");
     MountAndCheck("metadata", MountReadWrite | MountCreate2, 1u, "mount after repairing host storage");
+
+    const auto refuseResult = [&](const char* name, std::uint32_t mode) {
+        SceSaveDataDirName directory{};
+        std::snprintf(directory.data, sizeof(directory.data), "%s", name);
+        SaveDataMount3 request{};
+        request.dir_name = &directory;
+        request.mount_mode = mode;
+        request.blocks = 128;
+        Check(sceSaveDataMount3(&request, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter,
+              "mount with an unwritable result returns PARAMETER");
+    };
+    refuseResult("fresh-refused", MountReadWrite | MountCreate2);
+    Check(!std::filesystem::exists("_sd/fresh-refused") && !std::filesystem::exists("_sd/fresh-refused.blocks"),
+          "refused CREATE2 does not create a save or its size metadata");
+    std::filesystem::create_directory("_sd/existing-refused");
+    refuseResult("existing-refused", MountReadWrite);
+    Check(std::filesystem::is_directory("_sd/existing-refused") && !std::filesystem::exists("_sd/existing-refused.blocks"),
+          "refused mount does not add size metadata to an existing save");
+    writeFixture("_sd/old-size.blocks", "96\n");
+    refuseResult("old-size", MountReadWrite | MountCreate2);
+    std::ifstream oldSize("_sd/old-size.blocks");
+    unsigned blocks = 0;
+    Check((oldSize >> blocks) && blocks == 96 && !std::filesystem::exists("_sd/old-size"),
+          "refused CREATE2 preserves pre-existing size metadata");
+    oldSize.close();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
 }
@@ -1139,6 +1192,7 @@ int main() {
     Check(MountedCountThrows(0x7fffffff, &mounted), "mounted count throws for a nonzero first argument");
     Check(mounted == 0x5a5a5a5a, "mounted count writes nothing before throwing");
     CheckHostMountFailures();
+    CheckNewSaveDoesNotInheritOrphanedBlocks();
     CheckMountCapacityAndLifecycle();
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 1u, "CREATE2 of a missing save");
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 0u, "CREATE2 of an existing save");

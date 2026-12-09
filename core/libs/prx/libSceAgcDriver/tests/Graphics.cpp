@@ -8009,6 +8009,16 @@ void pushConstantTests() {
     shaders[1].pushConstantOffset = 999;
     Require(AgcDriver::Graphics::PushConstantStages(shaders) == VK_SHADER_STAGE_VERTEX_BIT, "empty push constants contributed a stage");
     {
+        ShaderRecompiler::RecompileResult plain;
+        const std::array<AgcDriver::Graphics::CompiledShader, 4> captured{{{ShaderRecompiler::ShaderStage::Local, &plain, 0}, {ShaderRecompiler::ShaderStage::TessellationControl, &plain, 0}, {ShaderRecompiler::ShaderStage::TessellationEvaluation, &plain, 0}, {ShaderRecompiler::ShaderStage::Geometry, &plain, 0}}};
+        const auto shaderStages = AgcDriver::Graphics::PushConstantStages(captured);
+        Require((shaderStages & VK_SHADER_STAGE_GEOMETRY_BIT) == 0u, "a geometry stage without push data counted as a push constant stage");
+        const auto layout = AgcDriver::Graphics::DrawPushStages(shaderStages, true);
+        const auto write = AgcDriver::Graphics::DrawPushStages(shaderStages, true);
+        Require((layout & VK_SHADER_STAGE_GEOMETRY_BIT) != 0u && (write & ~layout) == 0u, "a tessellation capture draw writes push constants to a stage its layout omits");
+        Require(AgcDriver::Graphics::DrawPushStages(shaderStages, false) == shaderStages, "a draw without a tessellation capture gained a push constant stage");
+    }
+    {
         ShaderRecompiler::RecompileResult reading;
         reading.readsDepthRemapPush = true;
         std::vector<std::byte> encoded;

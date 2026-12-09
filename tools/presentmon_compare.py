@@ -106,6 +106,8 @@ def presentmon_stream(raw, run):
     chain = parse_swapchain(run["swapchain"])
     application = run["application"].casefold()
     for row in reader:
+        if not row:
+            continue
         if len(row) != len(header):
             raise ValueError(f"CSV line {reader.line_num} has the wrong column count")
         for field, index in loss_columns:

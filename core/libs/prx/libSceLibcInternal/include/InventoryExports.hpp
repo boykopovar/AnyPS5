@@ -184,7 +184,6 @@ void APS5_VABI libSceLibcInternalInventory_233_nid_no_patch(void* self);
 void APS5_VABI libSceLibcInternalInventory_234_nid_no_patch(void* self);
 [[noreturn]] void APS5_VABI libSceLibcInternalInventory_237_nid_no_patch(const char* message);
 int APS5_VABI libSceLibcInternalInventory_239_nid_no_patch();
-double APS5_VABI libSceLibcInternalInventory_244_nid_no_patch();
 [[noreturn]] void APS5_VABI libSceLibcInternalInventory_245_nid_no_patch(const LibcException::ExceptionObject* error);
 std::size_t APS5_VABI libSceLibcInternalInventory_252_nid_no_patch(char* first1, char* last1, const char* first2, const char* last2, const void* collvec);
 std::size_t APS5_VABI libSceLibcInternalInventory_253_nid_no_patch(char16_t* first1, char16_t* last1, const char16_t* first2, const char16_t* last2, const void* collvec);

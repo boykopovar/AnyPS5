@@ -3605,7 +3605,12 @@ struct Ps4FilterResult {
     std::vector<float> out;
 };
 
-static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<std::uint8_t>>& params, std::uint32_t rate = 48000) {
+static int APS5_VABI WriteConstantFilterInput(Ngs2UserFxProcessContext* context) {
+    std::fill_n(context->channel_data[0], context->num_grain_samples, 0.25f);
+    return SCE_NGS2_OK;
+}
+
+static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<std::uint8_t>>& params, std::uint32_t rate = 48000, bool filterAfterUserFx = false) {
     const auto system = CreateSystem();
     if (rate != 48000) Require(sceNgs2SystemSetSampleRate(system, rate) == SCE_NGS2_OK);
     const auto master = Mastering(system, 1);
@@ -3619,8 +3624,9 @@ static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<s
         option.custom_rack_option.rack_option.max_matrices = 1;
         option.custom_rack_option.rack_option.max_ports = 1;
         option.custom_rack_option.num_buffers = 1;
-        option.custom_rack_option.num_modules = 1;
-        option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_FILTER;
+        option.custom_rack_option.num_modules = filterAfterUserFx ? 2 : 1;
+        option.custom_rack_option.module[0].module_id = filterAfterUserFx ? SCE_NGS2_CUSTOM_MODULE_ID_USER_FX : SCE_NGS2_CUSTOM_MODULE_ID_FILTER;
+        if (filterAfterUserFx) option.custom_rack_option.module[1].module_id = SCE_NGS2_CUSTOM_MODULE_ID_FILTER;
         option.max_channel_works = 1;
         option.max_waveform_blocks = 1;
         Ngs2ContextBufferInfo query{};
@@ -3629,6 +3635,9 @@ static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<s
         Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, &option.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_OK);
         voice = Voice(rack);
         Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
+        if (filterAfterUserFx) {
+            Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | 1, Ngs2CustomVoiceUserFxParam{{}, WriteConstantFilterInput, 0, 0, 0});
+        }
     } else {
         voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
         Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
@@ -3788,6 +3797,19 @@ static void TestPs4FilterParams() {
 
     const auto customCanonical = Ps4FilterRun(true, {Ps4CustomFilter(0, 1, 1000.0f)});
     Require(customCanonical.codes == std::vector<int>{SCE_NGS2_OK} && customCanonical.out == canonical.out);
+    const auto ordered = Ps4FilterRun(true, {Ps4CustomFilter(1, 1, 1000.0f)}, 48000, true);
+    const auto bypassed = Ps4FilterRun(true, {Ps4CustomFilter(1, 1, 1000.0f), Ps4CustomFilter(1, 0, 1000.0f)}, 48000, true);
+    Require(ordered.codes == std::vector<int>{SCE_NGS2_OK});
+    Require(bypassed.codes == std::vector<int>({SCE_NGS2_OK, SCE_NGS2_OK}));
+    constexpr std::size_t firstPcmFrame = 3;
+    Require(none[firstPcmFrame] > 0.0f);
+    const auto onset = std::find_if(bypassed.out.begin(), bypassed.out.end(), [](float sample) { return sample > 0.0f; });
+    Require(onset != bypassed.out.end());
+    Require(std::abs(bypassed.out.back() - 0.25f) < 0.0001f);
+    const float orderedStep = ordered.out[onset - bypassed.out.begin()] / *onset;
+    const float referenceStep = canonical.out[firstPcmFrame] / none[firstPcmFrame];
+    Require(std::abs(orderedStep - referenceStep) < 0.0001f);
+    Require(std::abs(ordered.out.back() - bypassed.out.back()) < 0.005f);
     Require(Ps4FilterRun(true, {}).out == none);
     for (std::size_t size = 0x10; size <= 0x40; size += 4) {
         if (size == 0x28 || size == 0x30) continue;

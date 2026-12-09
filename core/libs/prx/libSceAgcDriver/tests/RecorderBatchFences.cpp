@@ -205,6 +205,10 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphor
 
 VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, std::uint64_t) {
     if (!Owner()) {
+        {
+            std::lock_guard lock(mockLock);
+            if (mock.timelineValue >= info->pValues[0]) return VK_SUCCESS;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return VK_TIMEOUT;
     }
@@ -665,6 +669,27 @@ std::vector<std::string> Walk(Mode mode) {
     return trace;
 }
 
+void BusyCheckFollowsTheWatcher() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        Batch(*recorder, 1);
+        mock.counterReads = 0;
+        Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "two unfinished batches did not count as running without a timeline read");
+        Complete(1);
+        Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "a finished first batch hid the unfinished last one");
+        Complete(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (recorder->SubmittedWorkRunning() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Expect(mode, !recorder->SubmittedWorkRunning() && mock.counterReads == 0, "the finished last batch was not seen through the progress watcher without a timeline read");
+        Expect(mode, recorder->Reap() && recorder->Idle(), "the finished batches were not retired");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void WalksAgree() {
     const auto reference = Walk(Mode::NoTimeline);
     for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {
@@ -803,6 +828,7 @@ int main() {
             FailedPoll(mode);
         }
         TimelineCreationFails();
+        BusyCheckFollowsTheWatcher();
         WalksAgree();
         SampleQueryPoolsOutliveLateHandlers();
         SampleQueryBatchesNeedNoFenceOffMoltenVk();

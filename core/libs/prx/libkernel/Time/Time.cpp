@@ -22,9 +22,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -134,6 +138,33 @@ GuestClockPause& ClockPause() {
     return pause;
 }
 
+struct HostStall {
+    std::mutex mutex;
+    TimedWait::Condition ended;
+    std::uint64_t next = 1;
+    std::map<std::uint64_t, std::uint64_t> open;
+    std::uint64_t held = 0;
+    std::uint64_t holding = 0;
+};
+
+struct HoldingSleep {
+    std::uint64_t& count;
+    explicit HoldingSleep(std::uint64_t& value) : count(value) { ++count; }
+    ~HoldingSleep() { --count; }
+};
+
+HostStall& Stall() {
+    static HostStall stall;
+    return stall;
+}
+
+constexpr std::uint64_t HELD_SLEEP_NANOS = 500000000ULL;
+
+bool HoldSleepsForHostStalls() {
+    static const bool enabled = std::getenv("APS5_SLEEP_HOLD") != nullptr;
+    return enabled;
+}
+
 }
 
 static std::uint64_t PausedRawMonotonicNanos() {
@@ -161,6 +192,27 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
     pause.pausedAt.store(RawMonotonicNanos() - pause.pausedNanos.load());
     pause.paused.store(true);
     pause.sequence.fetch_add(1);
+}
+
+extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
+    if (!HoldSleepsForHostStalls()) return 0;
+    try {
+        auto& stall = Stall();
+        std::lock_guard lock(stall.mutex);
+        const auto id = stall.next;
+        stall.open.emplace(id, TimedWait::NowNanos());
+        ++stall.next;
+        return id;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+
+extern "C" void KernelEndHostStall_nid_no_patch(std::uint64_t id) {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    if (stall.open.erase(id) == 0) return;
+    stall.ended.NotifyAll();
 }
 
 extern "C" void KernelResumeGuestClock_nid_no_patch() {
@@ -405,14 +457,35 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
     for (auto& [name, s] : sites) s = Site{};
 }
 
+static std::uint64_t SleepDeadline(std::uint64_t start, std::uint64_t nanos) {
+    return start + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - start);
+}
+
+static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool cancellable) {
+    if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) return;
+    auto& stall = Stall();
+    std::unique_lock lock(stall.mutex);
+    bool waited = false;
+    while (!stall.open.empty() && stall.open.begin()->second <= deadline) {
+        waited = true;
+        const HoldingSleep holding(stall.holding);
+        if (!cancellable) {
+            stall.ended.Wait(lock);
+            continue;
+        }
+        if (ThreadCancel::Requested()) return;
+        ThreadCancel::Wait(stall.ended, lock, std::nullopt);
+    }
+    if (waited) ++stall.held;
+}
+
 static void CancellableSleep(std::uint64_t nanos) {
     ThreadCancel::Check();
     const int savedErrno = errno;
+    const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     if (nanos <= SleepWake::MAX_WAKEABLE_NANOS) {
         SleepWake::Sleep(nanos);
     } else {
-        const auto now = TimedWait::NowNanos();
-        const auto deadline = now + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - now);
         std::mutex mutex;
         TimedWait::Condition condition;
         std::unique_lock lock(mutex);
@@ -420,13 +493,16 @@ static void CancellableSleep(std::uint64_t nanos) {
             ThreadCancel::Wait(condition, lock, deadline);
         }
     }
+    HoldForHostStall(nanos, deadline, true);
     errno = savedErrno;
     ThreadCancel::Check();
 }
 
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
+    const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     SleepWake::Sleep(nanos);
+    HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }
 
@@ -630,6 +706,20 @@ static bool ProcessCpuTimeNanos(bool countSystem, std::uint64_t* nanos) {
 #endif
 
 static constexpr int SLOW_CLOCK_ID = 20;
+
+#ifdef APS5_SLEEP_HOLD_TESTING
+std::uint64_t HeldGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.held;
+}
+
+std::uint64_t HoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.holding;
+}
+#endif
 
 #ifdef APS5_MQUEUE_TESTING
 static std::atomic<RealtimeClockHookForTesting> g_realtimeClockHookForTesting{nullptr};

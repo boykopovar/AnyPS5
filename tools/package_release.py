@@ -221,6 +221,8 @@ def package(platform, build, output, version):
     if platform == "windows":
         runtime = windows_runtime(build)
         files.extend(runtime / name for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"))
+        winpthreads_notice = ROOT / "core/libs/Winpthreads-COPYING.txt"
+        licenses.append((winpthreads_notice, "libs/licenses/winpthreads.txt"))
     licenses.append((ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt"))
     if expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx", "libSceVdecCore.prx", "libSceVideodec2.prx"}:
         ffmpeg_manifest = build / "release-ffmpeg-notices.txt"
@@ -262,6 +264,9 @@ def package(platform, build, output, version):
         f"prx-{platform}-unpatched-{version}": unpatched,
     }
     names = [stem + suffix for stem in archives for suffix in (".zip", ".tar.gz")] + [asset]
+    if platform == "windows":
+        companion = asset + ".winpthreads-license.txt"
+        names.append(companion)
     for name in names:
         destination = output / name
         if destination.exists() and not destination.is_file():
@@ -291,6 +296,8 @@ def package(platform, build, output, version):
                     add_zip_file(archive, source, destination, epoch)
             write_tar_archive(staging / (stem + ".tar.gz"), entries + licenses, epoch)
         shutil.copy2(binary, staging / asset)
+        if platform == "windows":
+            shutil.copy2(winpthreads_notice, staging / companion)
         if needs_freetype_notices:
             attribution.unlink()
         if needs_jpeg_notices:

@@ -77,13 +77,15 @@ static const char ActionConf[] = R"({"defaultLanguage":"en-US","trophies":[
 
 static const char ActionDefinition[] = R"({"statDefinitionArray":[
     {"statId":10,"dataType":"uint32","aggregation":"latest"},
-    {"statId":20,"dataType":"uint64","aggregation":"max"}]})";
+    {"statId":20,"dataType":"uint64","aggregation":"max"},
+    {"statId":30,"dataType":"uint32","aggregation":"count"}]})";
 
 static const char ActionExtraction[] = R"({"statsExtractionRuleArray":[
     {"condition":{"eventName":"ACTION"},"action":{"input":"$.steps","conversion":null,"output":{"statId":10}}},
     {"condition":{"eventName":"OUTPUT"},"action":{"input":"$.steps","output":{"statId":20,"extension":null}}},
     {"condition":{"eventName":"LATEST"},"action":{"input":"$.steps","output":{"statId":10}}},
-    {"condition":{"eventName":"MAX","property":{"path":"$.mode","comparator":"==","value":1}},"action":{"input":"$.steps","output":{"statId":20}}}
+    {"condition":{"eventName":"MAX","property":{"path":"$.mode","comparator":"==","value":1}},"action":{"input":"$.steps","output":{"statId":20}}},
+    {"condition":{"eventName":"_UnlockTrophy","property":{"path":"$._trophy_id","comparator":"==","value":3}},"action":{"output":{"statId":30}}}
 ]})";
 
 static void Require(bool value, const char* message) {
@@ -357,7 +359,7 @@ static void IgnoreOtherAggregations(Unlocks& unlocks) {
         Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt32(properties, "counter", 10) == 0, "counter was not set");
     });
     const auto log = capture.Finish();
-    Require(log.find("[trophy] /app0/sce_sys/uds/uds05.ucp: stat 10 has aggregation \"sum\"; only \"latest\" and \"max\" are supported") != std::string::npos,
+    Require(log.find("[trophy] /app0/sce_sys/uds/uds05.ucp: stat 10 has aggregation \"sum\"; only \"latest\", \"max\" and \"count\" are supported") != std::string::npos,
             "a stat with a sum aggregation was not reported");
     Require(!Trophy(context, 1).unlocked && !Exists("_trophy/268435456_5.stats.txt") && unlocks.trophies.size() == 6, "a stat with a sum aggregation was stored or unlocked a trophy");
 }
@@ -427,6 +429,7 @@ static void RejectUnsupportedActions(Unlocks& unlocks) {
     };
     direct();
     Require(Trophy(context, 3).unlocked && unlocks.trophies.size() == before + 1, "unsupported extraction rules disabled direct unlocks");
+    Require(Read("_trophy/268435456_7.stats.txt") == "10 3\n20 4\n30 1\n", "a posted trophy unlock did not advance the count");
     steps("LATEST", 5);
     steps("MAX", 7);
     const std::vector<std::pair<std::uint32_t, std::int32_t>> expected{{7, 3}, {7, 1}, {7, 2}, {7, 0}};

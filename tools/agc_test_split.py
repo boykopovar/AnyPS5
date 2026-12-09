@@ -867,8 +867,10 @@ def apply_change(base, change, lists, read, execution=()):
         if before == after:
             continue
         path = fragment_path(name)
-        merged, clash = merge(before, read(path), after, path)
-        written[path] = merged
+        current = read(path)
+        merged, clash = merge(before, current or "", after, path)
+        if current is not None or merged:
+            written[path] = merged
         if clash:
             conflicted.append(path)
     return written, conflicted
@@ -886,10 +888,13 @@ def command_resolve(root):
     if is_split(base) or is_split(ours) == is_split(theirs):
         sys.exit(f"{LISTS}: the conflict is not between a change made before the split and the split; resolve it by hand")
     lists, change = (ours, theirs) if is_split(ours) else (theirs, ours)
+    deleted_fragments = set(git(root, "ls-files", "--deleted", "-z", "--", FRAGMENTS).split("\0"))
 
     def read(path):
         file = root / path
-        return file.read_text(encoding="utf-8") if file.exists() else ""
+        if file.exists():
+            return file.read_text(encoding="utf-8")
+        return "" if path in deleted_fragments else None
 
     try:
         written, conflicted = apply_change(base, change, lists, read, known_targets(root))

@@ -59,7 +59,7 @@ class ProgressTests(unittest.TestCase):
                 if ref == "refs/heads/main":
                     return "f" * 40 + "\trefs/heads/main\n"
                 return pulls[ref] + "\t" + ref + "\n"
-            shas = args[5:]
+            shas = args[6:]
             if missing & set(shas):
                 raise pr_overlap.subprocess.CalledProcessError(128, ["git", *args], stderr="did not send all necessary objects")
             fetched.extend(shas)
@@ -104,7 +104,7 @@ class ProgressTests(unittest.TestCase):
                 patch.object(pr_overlap, "git", side_effect=lambda *args: calls.append(args) or ""), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             _, lines = self.capture(pr_overlap.fetch_heads, "f" * 40, prs, True)
-        fetched = [commit for call in calls for commit in call[5:]]
+        fetched = [commit for call in calls for commit in call[6:]]
         self.assertEqual(fetched, ["f" * 40] + [f"{n:040x}" for n in range(1, 151) if n % 3 == 0])
         self.assertEqual(lines, ["pr_overlap: fetched 51/51 missing commits"])
         self.assertTrue(all(pr["ref"] == pr["sha"] for pr in prs.values()))
@@ -181,7 +181,7 @@ class ProgressTests(unittest.TestCase):
         with patch.object(pr_overlap, "git", side_effect=git), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             self.capture(pr_overlap.fetch_heads, "f" * 40, prs)
-        self.assertEqual(fetches, [("fetch", "--no-write-fetch-head", "--no-tags", "-q", "https://github.com/owner/project.git", "f" * 40, "1" * 40)])
+        self.assertEqual(fetches, [("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", "https://github.com/owner/project.git", "f" * 40, "1" * 40)])
 
     def test_unshallow_keeps_the_partial_clone_filter_when_head_objects_are_cached(self):
         base = "f" * 40

@@ -164,13 +164,13 @@ static const ChunkTable& Chunks() {
         std::ifstream file(ResolvePath_nid_no_patch("/app0/playgo-chunkdefs.xml"));
         if (!file) {
             if (ReadPackageChunks(table)) return table;
+            if (ReadExplicitChunks(table)) return table;
             table.scenario = std::ifstream(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-scenario.json")).good();
             if (table.scenario) {
                 for (uint32_t id = 1; id < PLAYGO_SCENARIO_CHUNK_COUNT; ++id) table.ids.insert(static_cast<uint16_t>(id));
                 return table;
             }
             RejectUnreadablePlayGoFiles();
-            ReadExplicitChunks(table);
             return table;
         }
         ReadChunkDefinitions(table, file);
@@ -207,7 +207,7 @@ static bool IsKnownChunk(uint16_t id) {
     case UnlistedChunkAnswer::Stop: break;
     }
     if (chunks.scenario)
-        throw std::runtime_error("scePlayGo: sce_sys/playgo-chunk.dat is missing and sce_sys/playgo-scenario.json lists no chunks, so chunk ID " + std::to_string(id) + " outside the listed ids 0 to " + std::to_string(PLAYGO_SCENARIO_CHUNK_COUNT - 1) + " cannot be checked; set APS5_PLAYGO_UNLISTED_CHUNKS=installed or =absent to answer for this dump");
+        throw std::runtime_error("scePlayGo: sce_sys/playgo-chunk.dat is missing and sce_sys/playgo-scenario.json lists no chunks, so chunk ID " + std::to_string(id) + " outside the listed ids 0 to " + std::to_string(PLAYGO_SCENARIO_CHUNK_COUNT - 1) + " cannot be checked; set APS5_PLAYGO_UNLISTED_CHUNKS=installed or =absent, or give a comma-separated list of installed chunk ids");
     return id < NoPlayGoFilesChunkBound;
 }
 

@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import copy
 import hashlib
 import json
@@ -363,6 +364,20 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
     if ".." in supplied.parts:
         raise ValueError("tree root may not contain parent traversal")
     root = Path(os.path.abspath(supplied))
+    share = root.drive.replace("\\", "/").casefold()
+    wsl_share = os.name == "nt" and share.startswith((
+        "//wsl.localhost/", "//wsl$/", "//?/unc/wsl.localhost/", "//?/unc/wsl$/",
+    ))
+
+    def file_signature(info):
+        if os.name == "nt":
+            mode = info.st_mode & ~0o111
+            changed = None if wsl_share else getattr(info, "st_birthtime_ns", None)
+        else:
+            mode = info.st_mode
+            changed = info.st_ctime_ns
+        return info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns, changed
+
     ancestors = {}
     for path in (root, *root.parents):
         info = path.lstat()
@@ -384,7 +399,8 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(info.st_mode):
                 raise ValueError(f"tree contains an aliased directory: {directory}")
             relative = directory.relative_to(root).as_posix()
-            current[relative] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            directory_changed = None if wsl_share else info.st_ctime_ns
+            current[relative] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, directory_changed)
             identity = (info.st_dev, info.st_ino)
             if identity in identities:
                 raise ValueError("tree contains duplicate directory identities")
@@ -419,20 +435,20 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
                 total += info.st_size
                 if files > max_files or total > max_bytes:
                     raise ValueError("tree exceeds its file or byte limit")
-                mode = info.st_mode & ~0o111 if os.name == "nt" else info.st_mode
-                created = getattr(info, "st_birthtime_ns", None) if os.name == "nt" else info.st_ctime_ns
-                signature = (info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns, created)
+                signature = file_signature(info)
                 current[relative] = signature
-                if phase == 0:
-                    digest = hashlib.sha256()
+                if phase == 0 or wsl_share:
                     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
                     descriptor = os.open(path, flags)
                     with os.fdopen(descriptor, "rb") as stream:
                         before = os.fstat(stream.fileno())
-                        before_mode = before.st_mode & ~0o111 if os.name == "nt" else before.st_mode
-                        before_created = getattr(before, "st_birthtime_ns", None) if os.name == "nt" else before.st_ctime_ns
-                        if (before.st_dev, before.st_ino, before_mode, before.st_size, before.st_mtime_ns, before_created) != signature:
+                        if file_signature(before) != signature:
                             raise ValueError(f"tree file changed before hashing: {relative}")
+                        if wsl_share:
+                            current[relative] += (before.st_ctime_ns,)
+                        if phase != 0:
+                            continue
+                        digest = hashlib.sha256()
                         size = 0
                         while block := stream.read(1024 * 1024):
                             size += len(block)
@@ -440,9 +456,7 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
                                 raise ValueError(f"tree file grew during hashing: {relative}")
                             digest.update(block)
                         after = os.fstat(stream.fileno())
-                    after_mode = after.st_mode & ~0o111 if os.name == "nt" else after.st_mode
-                    after_created = getattr(after, "st_birthtime_ns", None) if os.name == "nt" else after.st_ctime_ns
-                    if size != info.st_size or after.st_ctime_ns != before.st_ctime_ns or (after.st_dev, after.st_ino, after_mode, after.st_size, after.st_mtime_ns, after_created) != signature:
+                    if size != info.st_size or after.st_ctime_ns != before.st_ctime_ns or file_signature(after) != signature:
                         raise ValueError(f"tree file changed during hashing: {relative}")
                     manifest.append({"path": relative, "bytes": size, "sha256": digest.hexdigest()})
         if phase == 0:
@@ -635,12 +649,19 @@ def replay_comparison_report(report, markdown=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Summarize the passes after the first of one agc_frame_replay result.")
-    parser.add_argument("result", type=Path, help="file holding the replay's standard output")
+    parser.add_argument("result", type=Path, help="saved replay stdout (UTF-8 or BOM-marked UTF-16)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         with args.result.open("rb") as stream:
-            native = load_native_result(stream.read(MAX_JSON_BYTES + 1))
+            saved = stream.read(MAX_JSON_BYTES + 1)
+        if len(saved) > MAX_JSON_BYTES:
+            raise ValueError("native replay stdout exceeds its byte limit")
+        if saved.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            stdout = saved.decode("utf-16")
+        else:
+            stdout = saved.removeprefix(codecs.BOM_UTF8)
+        native = load_native_result(stdout)
         if not isinstance(native, dict):
             raise ValueError("native replay result must be one JSON object")
         print(json.dumps(warm_pass_summary(native)) if args.json else warm_pass_summary_line(native))

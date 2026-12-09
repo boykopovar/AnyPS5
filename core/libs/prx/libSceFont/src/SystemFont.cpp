@@ -122,6 +122,32 @@ std::optional<Font::SystemFontFile> FirstExisting(const std::filesystem::path& d
     return std::nullopt;
 }
 
+std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& directory, Family family, std::size_t weight) {
+    if (auto file = FirstExisting(directory, FamilyCandidates(family, weight))) return file;
+#ifdef _WIN32
+    if (const wchar_t* configured = _wgetenv(L"ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    constexpr std::array<std::array<std::wstring_view, 4>, FAMILY_FILES.size()> HostFonts{{
+        {L"arial.ttf", L"arial.ttf", L"arial.ttf", L"arialbd.ttf"},
+        {L"ariali.ttf", L"ariali.ttf", L"ariali.ttf", L"arialbi.ttf"},
+        {L"cour.ttf", L"cour.ttf", L"cour.ttf", L"courbd.ttf"},
+        {L"arial.ttf", L"arial.ttf", L"arial.ttf", L"arialbd.ttf"},
+        {L"LeelUIsl.ttf", L"LeelawUI.ttf", L"LeelawUI.ttf", L"LeelaUIb.ttf"},
+        {L"YuGothL.ttc", L"YuGothR.ttc", L"YuGothM.ttc", L"YuGothB.ttc"},
+        {L"msyhl.ttc", L"msyh.ttc", L"msyh.ttc", L"msyhbd.ttc"},
+        {L"malgunsl.ttf", L"malgun.ttf", L"malgun.ttf", L"malgunbd.ttf"},
+        {L"tahoma.ttf", L"tahoma.ttf", L"tahoma.ttf", L"tahomabd.ttf"},
+    }};
+    std::array<wchar_t, MAX_PATH> systemDirectory{};
+    const auto length = GetSystemWindowsDirectoryW(systemDirectory.data(), static_cast<UINT>(systemDirectory.size()));
+    if (length == 0 || length >= systemDirectory.size()) return std::nullopt;
+    const auto& familyFiles = HostFonts[static_cast<std::size_t>(family)];
+    const auto fontDirectory = std::filesystem::path(systemDirectory.data()) / L"Fonts";
+    return FirstExisting(fontDirectory, {{std::filesystem::path(familyFiles[weight]), 0}, {std::filesystem::path(familyFiles[1]), 0}});
+#else
+    return std::nullopt;
+#endif
+}
+
 std::filesystem::path ExecutableDirectory() {
 #ifdef _WIN32
     return HostExecutable::Own("libSceFont").parent_path();
@@ -145,11 +171,6 @@ bool Font::IsSystemFontSet(std::uint32_t fontSetType) {
     return std::find(SYSTEM_FONT_SET_TYPES.begin(), SYSTEM_FONT_SET_TYPES.end(), fontSetType) != SYSTEM_FONT_SET_TYPES.end();
 }
 
-std::vector<Font::SystemFontFile> Font::SystemFontCandidates(std::uint32_t fontSetType) {
-    if (!IsSystemFontSet(fontSetType)) return {};
-    return FamilyCandidates(FamilyOf(fontSetType), WeightOf(fontSetType));
-}
-
 std::filesystem::path Font::SystemFontDirectory() {
 #ifdef _WIN32
     const wchar_t* configured = _wgetenv(L"ANYPS5_SYSTEM_FONTS");
@@ -164,9 +185,8 @@ std::filesystem::path Font::SystemFontDirectory() {
 }
 
 std::optional<Font::SystemFontFile> Font::FindSystemFontFile(std::uint32_t fontSetType) {
-    const std::vector<SystemFontFile> candidates = SystemFontCandidates(fontSetType);
-    if (candidates.empty()) return std::nullopt;
-    return FirstExisting(SystemFontDirectory(), candidates);
+    if (!IsSystemFontSet(fontSetType)) return std::nullopt;
+    return FindFamilyFile(SystemFontDirectory(), FamilyOf(fontSetType), WeightOf(fontSetType));
 }
 
 std::vector<Font::SystemFontFile> Font::FindSystemFontFallbackFiles(std::uint32_t fontSetType) {
@@ -174,13 +194,13 @@ std::vector<Font::SystemFontFile> Font::FindSystemFontFallbackFiles(std::uint32_
     const std::filesystem::path directory = SystemFontDirectory();
     const std::size_t weight = WeightOf(fontSetType);
     std::vector<SystemFontFile> files;
-    const std::optional<SystemFontFile> primary = FirstExisting(directory, SystemFontCandidates(fontSetType));
+    const auto primary = FindFamilyFile(directory, FamilyOf(fontSetType), weight);
     const auto opened = [&](const SystemFontFile& file) {
         const auto same = [&](const SystemFontFile& other) { return other.path == file.path && other.subFontIndex == file.subFontIndex; };
         return (primary && same(*primary)) || std::any_of(files.begin(), files.end(), same);
     };
     for (const Family family : FallbackFamilies(fontSetType)) {
-        auto file = FirstExisting(directory, FamilyCandidates(family, weight));
+        auto file = FindFamilyFile(directory, family, weight);
         if (file && !opened(*file)) files.push_back(std::move(*file));
     }
     return files;

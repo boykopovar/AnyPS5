@@ -49,6 +49,7 @@ if(NOT ANYPS5_VULKAN_HEADERS_INCLUDE_DIR)
     message(FATAL_ERROR "ANYPS5_USE_SYSTEM_DEPS: Vulkan::Headers exposes no INTERFACE_INCLUDE_DIRECTORIES")
 endif()
 set(CMAKE_REQUIRED_INCLUDES ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+unset(ANYPS5_VULKAN_HAS_AGC_DECLARATIONS CACHE)
 check_cxx_source_compiles([=[
     #include <vulkan/vulkan.h>
     int main() {

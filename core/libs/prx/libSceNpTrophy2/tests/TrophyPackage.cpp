@@ -341,7 +341,7 @@ void testStatRules() {
         return false;
     };
     check(rules.skipped.size() == 13, "unsupported definitions and rules were not all reported");
-    check(reported("stat 50 has aggregation \"sum\"; only \"latest\" and \"max\" are supported") && reported("stat 70 has maxValue \"5000000000\"") && reported("statDefinitionArray[7] has no unsigned statId") &&
+    check(reported("stat 50 has aggregation \"sum\"; only \"latest\", \"max\" and \"count\" are supported") && reported("stat 70 has maxValue \"5000000000\"") && reported("statDefinitionArray[7] has no unsigned statId") &&
               reported("stat 100 has initialValue \"-1\"") && reported("stat 110 has minValue \"-5\", which is not from 0 to its int32 limit"),
           "unsupported definitions were not reported");
     check(reported("for SUM writes stat 50") && reported("filters FILTERED") && reported("for COUNT reads no input") && reported("for BRACKETS reads \"$['counter']\"") && reported("[8] has no condition") &&
@@ -581,6 +581,35 @@ void testGreaterFilters() {
           "a value not above the bound changed a latest statistic");
 }
 
+void testCountStatistics() {
+    const char definitions[] = R"({"statDefinitionArray":[
+        {"statId":10,"dataType":"uint32","aggregation":"count","initialValue":2,"maxValue":4},
+        {"statId":20,"dataType":"uint64","aggregation":"count","initialValue":"18446744073709551614"}]})";
+    const char extraction[] = R"({"statsExtractionRuleArray":[
+        {"condition":{"eventName":"MATCH","property":{"path":"$.mode","comparator":"==","value":1}},"action":{"output":{"statId":10}}},
+        {"condition":{"eventName":"ITEM"},"action":{"input":"$.category","output":{"statId":20}}}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
+    check(rules.skipped.empty() && rules.stats.at(10).aggregation == NpTrophy2::StatAggregation::Count, "count definitions or rules were not read");
+
+    NpTrophy2::StatStore stats("count");
+    const auto apply = [&](const NpTrophy2Event& posted, std::uint32_t serviceLabel = 0) {
+        return NpTrophy2::ApplyStatRules(rules, posted, stats, InitialUser, serviceLabel);
+    };
+    check(apply(event("MATCH", {{"mode", 2, "2"}})).updates.empty() && !stats.Value(InitialUser, 0, 10), "an excluded event counted");
+    const auto match = event("MATCH", {{"mode", 1, "1"}});
+    check(apply(match).updates.at(0).value == 3 && apply(match).updates.at(0).value == 4, "matching events did not increment the initial count");
+    check(apply(match).updates.at(0).value == 4 && apply(match, 1).updates.at(0).value == 3, "a count exceeded its limit or crossed service labels");
+    check(apply(event("ITEM", {})).problems.size() == 1 && !stats.Value(InitialUser, 0, 20), "a missing count input was counted");
+    const auto arrayItem = apply(event("ITEM", {{"category", std::nullopt, "[1]", false}}));
+    check(arrayItem.updates.empty() && arrayItem.problems.size() == 1 && arrayItem.problems.at(0).reason == "[1] is not a scalar property" && !stats.Value(InitialUser, 0, 20),
+          "an array count input was counted");
+    const auto item = event("ITEM", {{"category", std::nullopt, "collectible"}});
+    check(apply(item).updates.at(0).value == UINT64_MAX && apply(item).updates.at(0).value == UINT64_MAX, "the count of a present input failed or wrapped");
+    NpTrophy2::StatStore restarted("count");
+    check(restarted.Value(InitialUser, 0, 10) == 4 && restarted.Value(InitialUser, 1, 10) == 3 && restarted.Value(InitialUser, 0, 20) == UINT64_MAX,
+          "counts were not persisted");
+}
+
 int main() {
     const auto previous = std::filesystem::current_path();
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-package-" + std::to_string(std::random_device{}()));
@@ -598,6 +627,7 @@ int main() {
     testApplyStatRules();
     testProgressRules();
     testGreaterFilters();
+    testCountStatistics();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
     std::puts("Trophy package tests passed");

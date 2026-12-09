@@ -1554,7 +1554,6 @@ static void TestCustomMastering() {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
-#ifndef APS5_NGS2_PS4_LIBRARY
 struct MasteringModule {
     std::uint32_t id;
     std::uint32_t offset;
@@ -1578,6 +1577,7 @@ static Ngs2CustomMasteringRackOption TitleRackOption(std::uint32_t channels) {
     return ModulesRackOption(channels, 172, {{SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER, 0, 0}, {SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER, 16, 156}});
 }
 
+#ifndef APS5_NGS2_PS4_LIBRARY
 static Ngs2CustomMasteringRackOption OutputRackOption(std::uint32_t channels) {
     return ModulesRackOption(channels, 172, {{SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER, 0, 0}, {SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER, 16, 156}, {SCE_NGS2_CUSTOM_MODULE_ID_OUTPUT, 0, 0}});
 }
@@ -1595,6 +1595,7 @@ static bool MasteringQueryThrows(const Ngs2CustomMasteringRackOption& option) {
     }
     return false;
 }
+#endif
 
 static uintptr_t MasteringModulesRack(uintptr_t system, const Ngs2CustomMasteringRackOption& option) {
     Ngs2ContextBufferInfo query{};
@@ -1605,6 +1606,7 @@ static uintptr_t MasteringModulesRack(uintptr_t system, const Ngs2CustomMasterin
     return rack;
 }
 
+#ifndef APS5_NGS2_PS4_LIBRARY
 static int MasteringCreate(uintptr_t system, const Ngs2CustomMasteringRackOption& option) {
     const auto good = TitleRackOption(2);
     Ngs2ContextBufferInfo query{};
@@ -1613,6 +1615,7 @@ static int MasteringCreate(uintptr_t system, const Ngs2CustomMasteringRackOption
     uintptr_t rack = 0;
     return sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &option.custom_rack_option.rack_option, &info, &rack);
 }
+#endif
 
 template <typename TParam>
 static int MasteringControl(uintptr_t voice, std::uint32_t id, TParam param) {
@@ -1659,6 +1662,21 @@ struct MasteringFixture {
     }
 };
 
+#ifdef APS5_NGS2_PS4_LIBRARY
+static void TestLegacyMasteringModules() {
+    const MasteringFixture fixture(TitleRackOption(2), 2, 0);
+    auto out = RenderChannels(fixture.system, 2);
+    Require(out[(Grain - 1) * 2] == 0.5f && out[(Grain - 1) * 2 + 1] == 0.0f);
+
+    Ngs2CustomVoiceChannelMixerParam matrix{};
+    matrix.level[1][0] = 0.5f;
+    Require(MasteringControl(fixture.voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER | 2, matrix) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
+    Require(MasteringControl(fixture.voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER, matrix) == SCE_NGS2_OK);
+    out = RenderChannels(fixture.system, 2);
+    Require(out[(Grain - 1) * 2] == 0.0f && out[(Grain - 1) * 2 + 1] == 0.25f);
+    fixture.Destroy();
+}
+#else
 static void TestCustomMasteringCreation() {
     const auto system = CreateSystem();
     const auto title = [](std::uint32_t state) { return ModulesRackOption(2, state, {{0x17, 0, 0}, {0x18, 16, 156}}); };
@@ -1896,7 +1914,9 @@ int main() {
     TestCustomFilterCodes();
 #endif
     TestCustomMastering();
-#ifndef APS5_NGS2_PS4_LIBRARY
+#ifdef APS5_NGS2_PS4_LIBRARY
+    TestLegacyMasteringModules();
+#else
     TestCustomMasteringModules();
 #endif
     return 0;

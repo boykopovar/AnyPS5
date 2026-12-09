@@ -2575,7 +2575,7 @@ int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* l
         return Fail(12);
     }
 }
-static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::uint64_t length, int flags) {
+static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::uint64_t length, int flags, std::shared_ptr<Socket>& sender) {
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
         if ((flags & ~GuestSendFlags) != 0) return Fail(45);
         if (length > INT_MAX) return Fail(40);
@@ -2584,7 +2584,8 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
         const auto sent = forwards->sendto(descriptor, buffer, length, flags, nullptr, 0, &error);
         return error == 0 ? sent : Fail(error);
     }
-    const auto socket = Lookup(descriptor);
+    sender = Lookup(descriptor);
+    const auto socket = sender;
     if (!socket) return -1;
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
@@ -2852,7 +2853,7 @@ int APS5_VABI _ioctl_nid_postfix(int descriptor, std::uint64_t request, void* ar
     return ioctl_nid_postfix(descriptor, request, argument);
 }
 static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std::uint64_t length,
-    int flags, const void* address, std::uint32_t addressLength) {
+    int flags, const void* address, std::uint32_t addressLength, std::shared_ptr<Socket>& sender) {
     std::array<unsigned char, 255> destinationCopy;
     if (address) {
         if (const int error = AddressLengthError(address, addressLength)) return Fail(error);
@@ -2870,7 +2871,8 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
         const auto sent = forwards->sendto(descriptor, buffer, length, flags, address, addressLength, &error);
         return error == 0 ? sent : Fail(error);
     }
-    const auto socket = Lookup(descriptor);
+    sender = Lookup(descriptor);
+    const auto socket = sender;
     if (!socket) return -1;
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
@@ -3200,7 +3202,7 @@ public:
 };
 #endif
 static bool ReadGuest(void* destination, const void* source, std::size_t bytes);
-static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* message, int flags) {
+static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* message, int flags, std::shared_ptr<Socket>& sender) {
     GuestMsghdr header{};
     if (!message || !ReadGuest(&header, message, sizeof(header))) return Fail(14);
     if (header.iovLength < 0 || header.iovLength > 1024) return Fail(40);
@@ -3234,24 +3236,15 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
         if (!ReadGuest(buffer.data() + offset, vector.base, vector.length)) return Fail(14);
         offset += vector.length;
     }
-    if (passing) return SendPassing(*passing, header, buffer, flags);
-    return SendToWithoutSignal(descriptor, buffer.data(), buffer.size(), flags, header.name ? name : nullptr, header.name ? header.nameLength : 0u);
+    if (passing) {
+        sender = passing;
+        return SendPassing(*passing, header, buffer, flags);
+    }
+    return SendToWithoutSignal(descriptor, buffer.data(), buffer.size(), flags, header.name ? name : nullptr, header.name ? header.nameLength : 0u, sender);
 }
-static std::shared_ptr<Socket> SignallingSocket(int descriptor, int flags) {
+static std::int64_t SignalBrokenPipe(const std::shared_ptr<Socket>& socket, int flags, std::int64_t result) {
 #ifdef _WIN32
-    if ((flags & GuestNoSignal) != 0) return {};
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? nullptr : found->second;
-#else
-    static_cast<void>(descriptor);
-    static_cast<void>(flags);
-    return {};
-#endif
-}
-static std::int64_t SignalBrokenPipe(const std::shared_ptr<Socket>& socket, std::int64_t result) {
-#ifdef _WIN32
-    if (!socket || result >= 0 || *__error_nid_postfix() != 32) return result;
+    if (!socket || (flags & GuestNoSignal) != 0 || result >= 0 || *__error_nid_postfix() != 32) return result;
     {
         std::lock_guard lock(socket->modeMutex);
         if (socket->options.noSignal) return result;
@@ -3260,21 +3253,25 @@ static std::int64_t SignalBrokenPipe(const std::shared_ptr<Socket>& socket, std:
     *__error_nid_postfix() = 32;
 #else
     static_cast<void>(socket);
+    static_cast<void>(flags);
 #endif
     return result;
 }
 std::int64_t APS5_VABI send_nid_postfix(int descriptor, const void* buffer, std::uint64_t length, int flags) {
-    const auto socket = SignallingSocket(descriptor, flags);
-    return SignalBrokenPipe(socket, SendWithoutSignal(descriptor, buffer, length, flags));
+    std::shared_ptr<Socket> sender;
+    const auto result = SendWithoutSignal(descriptor, buffer, length, flags, sender);
+    return SignalBrokenPipe(sender, flags, result);
 }
 std::int64_t APS5_VABI sendto_nid_postfix(int descriptor, const void* buffer, std::uint64_t length,
     int flags, const void* address, std::uint32_t addressLength) {
-    const auto socket = SignallingSocket(descriptor, flags);
-    return SignalBrokenPipe(socket, SendToWithoutSignal(descriptor, buffer, length, flags, address, addressLength));
+    std::shared_ptr<Socket> sender;
+    const auto result = SendToWithoutSignal(descriptor, buffer, length, flags, address, addressLength, sender);
+    return SignalBrokenPipe(sender, flags, result);
 }
 std::int64_t APS5_VABI sendmsg_nid_postfix(int descriptor, const GuestMsghdr* message, int flags) {
-    const auto socket = SignallingSocket(descriptor, flags);
-    return SignalBrokenPipe(socket, SendMessageWithoutSignal(descriptor, message, flags));
+    std::shared_ptr<Socket> sender;
+    const auto result = SendMessageWithoutSignal(descriptor, message, flags, sender);
+    return SignalBrokenPipe(sender, flags, result);
 }
 #ifdef _WIN32
 static bool GuestPagesAllow(std::uintptr_t start, std::size_t bytes, DWORD allowed) {

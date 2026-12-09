@@ -13,7 +13,7 @@ const configurationText = () => serialize(entries, settings, controllerRemaps);
 const settingValue = name => settings.find(setting => setting.name === name)?.value ?? '';
 const controllerRemapValue = button => controllerRemaps.find(remap => remap.button === button)?.destination ?? '';
 const mappingSnapshot = () => JSON.stringify([
-    entries,
+    actions.flatMap(action => entries.filter(entry => entry.action === action)),
     settingDefinitions.map(({name}) => settingValue(name)),
     sdlControllerButtons.map(controllerRemapValue)
 ]);
@@ -551,6 +551,8 @@ byId('file').addEventListener('change', async event => {
         if (result.errors.length) {
             importReport = result;
             saveRequest++;
+            currentStatus = undefined;
+            byId('status').textContent = '';
             renderImportReport();
             report.focus();
             return;

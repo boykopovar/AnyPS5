@@ -665,6 +665,8 @@ class ReleasePackageTests(unittest.TestCase):
         self.allocator_license = self.source / "3rdparty/mimalloc/LICENSE"
         self.allocator_license.parent.mkdir(parents=True)
         self.allocator_license.write_bytes(b"allocator license")
+        self.winpthreads_notice = self.source / "core/libs/Winpthreads-COPYING.txt"
+        self.winpthreads_notice.write_bytes(b"winpthreads notice\n")
         (libraries / "unpatched").mkdir()
         self.unpatched = libraries / "unpatched/libc.prx"
         self.unpatched.write_bytes(b"original exports")
@@ -1063,19 +1065,25 @@ class ReleasePackageTests(unittest.TestCase):
         (self.build / "CMakeCache.txt").write_text("CMAKE_CXX_COMPILER:STRING=" + compiler.as_posix() + "\n", encoding="utf-8")
         (self.build / "core/relinker/relinker.exe").write_bytes(b"Windows executable")
         package_release.package("windows", self.build, self.output, "v1")
+        notice = "libs/licenses/winpthreads.txt"
         with zipfile.ZipFile(self.output / "prx-windows-v1.zip") as archive:
-            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/licenses/mimalloc.txt", *("libs/" + name for name in names + allocator)})
+            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/licenses/mimalloc.txt", notice, *("libs/" + name for name in names + allocator)})
+            self.assertEqual(archive.read(notice), self.winpthreads_notice.read_bytes())
             for name in names + allocator:
                 self.assertEqual(archive.read("libs/" + name), name.encode())
         with tarfile.open(self.output / "prx-windows-v1.tar.gz") as archive:
+            self.assertEqual(archive.extractfile(notice).read(), self.winpthreads_notice.read_bytes())
             for name in names + allocator:
                 self.assertEqual(archive.extractfile("libs/" + name).read(), name.encode())
         self.assertEqual((self.output / "relinker-v1.exe").read_bytes(), b"Windows executable")
+        self.assertEqual((self.output / "relinker-v1.exe.winpthreads-license.txt").read_bytes(), self.winpthreads_notice.read_bytes())
         with zipfile.ZipFile(self.output / "prx-windows-unpatched-v1.zip") as archive:
             self.assertEqual(archive.read("libs/libc.prx"), b"original exports")
             self.assertEqual(archive.read("libs/implib/libc.dll.a"), b"import archive")
-            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/implib/libc.dll.a", "libs/licenses/mimalloc.txt", *("libs/" + name for name in names + allocator)})
+            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/implib/libc.dll.a", "libs/licenses/mimalloc.txt", notice, *("libs/" + name for name in names + allocator)})
+            self.assertEqual(archive.read(notice), self.winpthreads_notice.read_bytes())
         with tarfile.open(self.output / "prx-windows-unpatched-v1.tar.gz") as archive:
+            self.assertEqual(archive.extractfile(notice).read(), self.winpthreads_notice.read_bytes())
             self.assertEqual(archive.extractfile("libs/libc.prx").read(), b"original exports")
             self.assertEqual(archive.extractfile("libs/implib/libc.dll.a").read(), b"import archive")
 
@@ -1288,6 +1296,7 @@ class ReleasePackageTests(unittest.TestCase):
                 if platform == "windows":
                     runtime = self.root / "toolchain"
                     runtime.mkdir()
+                    expected.add("libs/licenses/winpthreads.txt")
                     for runtime_name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"):
                         (runtime / runtime_name).write_bytes(runtime_name.encode())
                         expected.add("libs/" + runtime_name)
