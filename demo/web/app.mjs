@@ -372,6 +372,7 @@ async function onMessage({ data }, currentWorker) {
       outputDirectory = null;
       outputTransaction?.commit();
       outputTransaction = null;
+      $("result-announcement").textContent = translate(locale, "readyToRun") + " " + $("result-info").textContent;
       selectedInputs = [];
       summaries = [];
       inspectionComplete = false;
@@ -424,6 +425,7 @@ async function selectInputs(inputs) {
   logs = [];
   $("log").textContent = "";
   for (const id of ["error", "done", "download", "warnings", "selection"]) $(id).hidden = true;
+  $("result-announcement").textContent = "";
   $("acknowledge").checked = false;
   $("status").hidden = false;
   $("cancel").hidden = false;
@@ -462,6 +464,7 @@ $("change").onclick = () => {
   $("patch").value = "";
   $("app-list").replaceChildren();
   for (const id of ["selection", "warnings", "error", "done", "download", "app-list"]) $(id).hidden = true;
+  $("result-announcement").textContent = "";
   $("acknowledge").checked = false;
   $("drop").hidden = false;
   update();
@@ -599,6 +602,7 @@ $("theme").onclick = () => {
 $("locale").onclick = () => {
   const index = locales.findIndex(item => item.code === locale);
   locale = locales[(index + 1) % locales.length].code;
+  $("result-announcement").textContent = "";
   setLocale(locale);
   updateLocaleButton();
   if (inspectionComplete && selectedInputs.length > 1) renderSelection();
