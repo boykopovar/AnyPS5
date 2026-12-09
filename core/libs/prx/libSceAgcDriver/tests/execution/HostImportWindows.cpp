@@ -244,6 +244,16 @@ Outcome MixedBlocksImportInSmallerRuns() {
             Require(shared != nullptr && shared->base == address(1) && shared->bytes == piece, "the shared range of a block that mixes it with resident memory was not imported on its own");
             const auto* joined = imported(8);
             Require(joined != nullptr && joined->base == address(8) && joined->bytes == 2 * piece, "neighbouring shared ranges were not imported as one block");
+
+            Graphics::SetHostImportRangeWindow(piece);
+            const auto* direct = imported(16);
+            Graphics::SetHostImportRangeWindow(WindowBytes);
+            Require(direct != nullptr && direct->bytes == piece && direct->alias == nullptr, "the resident half of the mixed range was not imported directly");
+            const auto across = address(17) - ProbeBytes;
+            Require(Graphics::HostImportFor(context, across, 2 * ProbeBytes, Graphics::ImportRequester::Build) == nullptr, "a wider import moved a still-imported resident run");
+            Require(Graphics::ExistingHostImportFor(context, address(16), ProbeBytes) == direct && type(at(16)) == MEM_PRIVATE, "the wider request invalidated the resident import");
+            Graphics::ClearHostImports(device->Device());
+
             const auto* single = imported(16);
             Require(single != nullptr && single->base == address(16) && single->bytes == 2 * piece, "a range that mixes resident memory with a shared view was not imported whole");
         }

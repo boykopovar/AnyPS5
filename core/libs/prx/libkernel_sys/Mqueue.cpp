@@ -6,13 +6,16 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -49,10 +52,19 @@ constexpr std::int64_t DefaultMessages = 10;
 constexpr std::int64_t DefaultMessageSize = 1024;
 constexpr unsigned PriorityMax = 64;
 constexpr std::size_t NameBytes = 256;
+constexpr std::size_t StackMessageBytes = 1024;
+constexpr std::size_t DirectOpenLimit = 4096;
+
+struct PooledBuffer {
+    std::uint32_t capacity = 0;
+    std::unique_ptr<char[]> data;
+};
 
 struct Message {
-    unsigned priority;
-    std::vector<char> bytes;
+    unsigned priority = 0;
+    std::uint32_t size = 0;
+    std::uint32_t capacity = 0;
+    std::unique_ptr<char[]> data;
 };
 
 struct Queue {
@@ -62,6 +74,43 @@ struct Queue {
     std::int64_t maxmsg = DefaultMessages;
     std::int64_t msgsize = DefaultMessageSize;
     std::vector<Message> messages;
+    std::vector<PooledBuffer> freeBuffers;
+    std::size_t head = 0;
+
+    std::size_t Count() const {
+        return messages.size() - head;
+    }
+
+    Message TakeEntry(std::size_t length, unsigned priority, const char* source, PooledBuffer& scratch) {
+        Message entry;
+        entry.priority = priority;
+        entry.size = static_cast<std::uint32_t>(length);
+        if (length == 0) return entry;
+        if (scratch.data) {
+            entry.capacity = scratch.capacity;
+            entry.data = std::move(scratch.data);
+            return entry;
+        }
+        while (!freeBuffers.empty()) {
+            PooledBuffer pooled = std::move(freeBuffers.back());
+            freeBuffers.pop_back();
+            if (pooled.capacity >= length) {
+                entry.capacity = pooled.capacity;
+                entry.data = std::move(pooled.data);
+                std::memcpy(entry.data.get(), source, length);
+                return entry;
+            }
+        }
+        entry.capacity = static_cast<std::uint32_t>(length);
+        entry.data = std::make_unique_for_overwrite<char[]>(length);
+        std::memcpy(entry.data.get(), source, length);
+        return entry;
+    }
+
+    void RecycleBuffer(std::uint32_t capacity, std::unique_ptr<char[]> buffer) {
+        if (!buffer || freeBuffers.size() >= static_cast<std::size_t>(maxmsg)) return;
+        freeBuffers.push_back({capacity, std::move(buffer)});
+    }
 };
 
 struct Open {
@@ -71,8 +120,31 @@ struct Open {
 };
 
 std::mutex g_mqueueLock;
-std::map<int, std::shared_ptr<Open>> g_opens;
-std::map<std::string, std::shared_ptr<Queue>> g_queues;
+std::vector<std::shared_ptr<Open>> g_directOpens;
+std::vector<std::pair<int, std::shared_ptr<Open>>> g_overflowOpens;
+std::vector<std::pair<std::string, std::shared_ptr<Queue>>> g_queues;
+
+auto FindOverflowOpenSlot(int descriptor) {
+    return std::lower_bound(g_overflowOpens.begin(), g_overflowOpens.end(), descriptor,
+        [](const auto& entry, int key) { return entry.first < key; });
+}
+
+void SetOpenSlot(int descriptor, std::shared_ptr<Open> open) {
+    if (descriptor >= 0 && static_cast<std::size_t>(descriptor) < DirectOpenLimit) {
+        const auto index = static_cast<std::size_t>(descriptor);
+        if (index >= g_directOpens.size()) g_directOpens.resize(index + 1);
+        g_directOpens[index] = std::move(open);
+        return;
+    }
+    const auto slot = FindOverflowOpenSlot(descriptor);
+    if (slot != g_overflowOpens.end() && slot->first == descriptor) slot->second = std::move(open);
+    else g_overflowOpens.emplace(slot, descriptor, std::move(open));
+}
+
+auto FindQueueSlot(std::string_view name) {
+    return std::lower_bound(g_queues.begin(), g_queues.end(), name,
+        [](const auto& entry, std::string_view key) { return entry.first < key; });
+}
 
 int Fail(int error) {
     *__error_nid_postfix() = error;
@@ -91,9 +163,12 @@ bool ReadDeadline(const GuestTimespec* abstime, GuestTimespec& deadline) {
 }
 
 std::shared_ptr<Open> Find(int descriptor) {
+    if (descriptor < 0) return {};
     std::lock_guard lock(g_mqueueLock);
-    const auto found = g_opens.find(descriptor);
-    return found != g_opens.end() ? found->second : std::shared_ptr<Open>{};
+    const auto index = static_cast<std::size_t>(descriptor);
+    if (index < g_directOpens.size()) return g_directOpens[index];
+    const auto found = FindOverflowOpenSlot(descriptor);
+    return found != g_overflowOpens.end() && found->first == descriptor ? found->second : std::shared_ptr<Open>{};
 }
 
 int ReserveDescriptor() {
@@ -105,8 +180,15 @@ int ReserveDescriptor() {
 }
 
 void DescriptorClosed(int descriptor) {
+    if (descriptor < 0) return;
     std::lock_guard lock(g_mqueueLock);
-    g_opens.erase(descriptor);
+    const auto index = static_cast<std::size_t>(descriptor);
+    if (index < g_directOpens.size()) {
+        g_directOpens[index].reset();
+        return;
+    }
+    const auto found = FindOverflowOpenSlot(descriptor);
+    if (found != g_overflowOpens.end() && found->first == descriptor) g_overflowOpens.erase(found);
 }
 
 const bool g_observerRegistered = [] {
@@ -114,12 +196,23 @@ const bool g_observerRegistered = [] {
     return true;
 }();
 
-int CheckName(const char* path, std::string& name) {
+struct QueueName {
+    std::array<char, NameBytes> storage{};
+    std::size_t length = 0;
+
+    std::string_view View() const {
+        return {storage.data(), length};
+    }
+};
+
+int CheckName(const char* path, QueueName& name) {
     if (path == nullptr) return GuestEfault;
     const std::size_t length = strnlen(path, NameBytes);
     if (length == NameBytes) return GuestEnametoolong;
-    name.assign(path, length);
-    if (length < 2 || name[0] != '/' || name.find('/', 1) != std::string::npos) return GuestEinval;
+    if (length > 0) std::memcpy(name.storage.data(), path, length);
+    name.length = length;
+    const std::string_view view = name.View();
+    if (length < 2 || view[0] != '/' || view.find('/', 1) != std::string_view::npos) return GuestEinval;
     return 0;
 }
 
@@ -166,12 +259,14 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
         if (localAttr.maxmsg <= 0 || localAttr.maxmsg > MaxMessages) return Fail(GuestEinval);
         if (localAttr.msgsize <= 0 || localAttr.msgsize > MaxMessageSize) return Fail(GuestEinval);
     }
-    std::string name;
-    if (const int error = CheckName(path, name)) return Fail(error);
+    QueueName nameBuffer;
+    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
+    const std::string_view name = nameBuffer.View();
     std::lock_guard lock(g_mqueueLock);
     std::shared_ptr<Queue> queue;
-    const auto found = g_queues.find(name);
-    if (found == g_queues.end()) {
+    const auto found = FindQueueSlot(name);
+    const bool exists = found != g_queues.end() && found->first == name;
+    if (!exists) {
         if (!create) return Fail(GuestEnoent);
         queue = std::make_shared<Queue>();
         if (attr != nullptr) {
@@ -184,20 +279,23 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
     }
     const int descriptor = ReserveDescriptor();
     if (descriptor < 0) return Fail(errno == ENFILE ? GuestEnfile : GuestEmfile);
-    if (found == g_queues.end()) g_queues[name] = queue;
+    if (!exists) g_queues.emplace(found, std::string(name), queue);
     auto open = std::make_shared<Open>();
     open->queue = std::move(queue);
     open->access = flags & GuestOAccmode;
     open->nonblocking = (flags & GuestONonblock) != 0;
-    g_opens[descriptor] = std::move(open);
+    SetOpenSlot(descriptor, std::move(open));
     return descriptor;
 }
 
 int APS5_VABI kmq_unlink_nid_postfix(const char* path) {
-    std::string name;
-    if (const int error = CheckName(path, name)) return Fail(error);
+    QueueName nameBuffer;
+    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
+    const std::string_view name = nameBuffer.View();
     std::lock_guard lock(g_mqueueLock);
-    if (g_queues.erase(name) == 0) return Fail(GuestEnoent);
+    const auto found = FindQueueSlot(name);
+    if (found == g_queues.end() || found->first != name) return Fail(GuestEnoent);
+    g_queues.erase(found);
     return 0;
 }
 
@@ -215,7 +313,7 @@ int APS5_VABI kmq_setattr_nid_postfix(int descriptor, const GuestMqAttr* attr, G
     std::lock_guard lock(open->queue->lock);
     if (oattr != nullptr) {
         const GuestMqAttr previous{open->nonblocking ? GuestONonblock : 0, open->queue->maxmsg, open->queue->msgsize,
-                                   static_cast<std::int64_t>(open->queue->messages.size()), {}};
+                                   static_cast<std::int64_t>(open->queue->Count()), {}};
         const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(oattr, &previous, sizeof(previous));
         errno = savedErrno;
@@ -233,14 +331,38 @@ int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std
     auto& queue = *open->queue;
     if (priority >= PriorityMax) return Fail(GuestEinval);
     if (length > static_cast<std::size_t>(queue.msgsize)) return Fail(GuestEmsgsize);
-    Message entry{priority, std::vector<char>(length)};
-    if (!CopyIn(entry.bytes.data(), message, length)) return Fail(GuestEfault);
+    std::array<char, StackMessageBytes> stackBuffer;
+    PooledBuffer heapScratch{};
+    const char* copiedSource = stackBuffer.data();
+    if (length > 0) {
+        char* copyDest = stackBuffer.data();
+        if (length > StackMessageBytes) {
+            heapScratch.capacity = static_cast<std::uint32_t>(length);
+            heapScratch.data = std::make_unique_for_overwrite<char[]>(length);
+            copyDest = heapScratch.data.get();
+            copiedSource = copyDest;
+        }
+        if (!CopyIn(copyDest, message, length)) return Fail(GuestEfault);
+    }
     std::unique_lock lock(queue.lock);
-    const auto space = [&] { return static_cast<std::int64_t>(queue.messages.size()) < queue.maxmsg; };
+    const auto space = [&] { return static_cast<std::int64_t>(queue.Count()) < queue.maxmsg; };
     if (const int error = WaitFor(*open, lock, queue.writable, abstime != nullptr ? &deadline : nullptr, space)) return Fail(error);
-    auto position = queue.messages.begin();
-    while (position != queue.messages.end() && position->priority >= priority) ++position;
-    queue.messages.insert(position, std::move(entry));
+    if (queue.head == queue.messages.size()) {
+        queue.messages.clear();
+        queue.head = 0;
+    } else if (queue.head > 0 && queue.messages.size() >= static_cast<std::size_t>(queue.maxmsg)) {
+        queue.messages.erase(queue.messages.begin(), queue.messages.begin() + static_cast<std::ptrdiff_t>(queue.head));
+        queue.head = 0;
+    }
+    Message entry = queue.TakeEntry(length, priority, copiedSource, heapScratch);
+    if (queue.head == queue.messages.size() || queue.messages.back().priority >= priority) {
+        queue.messages.push_back(std::move(entry));
+    } else {
+        const auto first = queue.messages.begin() + static_cast<std::ptrdiff_t>(queue.head);
+        const auto position = std::upper_bound(first, queue.messages.end(), priority,
+            [](unsigned key, const Message& queued) { return key > queued.priority; });
+        queue.messages.insert(position, std::move(entry));
+    }
     queue.readable.NotifyOne();
     return 0;
 }
@@ -254,15 +376,25 @@ std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer
     if (length < static_cast<std::size_t>(queue.msgsize)) return Fail(GuestEmsgsize);
     if (buffer == nullptr) return Fail(GuestEfault);
     std::unique_lock lock(queue.lock);
-    const auto available = [&] { return !queue.messages.empty(); };
+    const auto available = [&] { return queue.Count() > 0; };
     if (const int error = WaitFor(*open, lock, queue.readable, abstime != nullptr ? &deadline : nullptr, available)) return Fail(error);
-    Message entry = std::move(queue.messages.front());
-    queue.messages.erase(queue.messages.begin());
+    Message entry = std::move(queue.messages[queue.head++]);
+    if (queue.head == queue.messages.size()) {
+        queue.messages.clear();
+        queue.head = 0;
+    }
+    std::array<char, StackMessageBytes> stackBuffer;
+    const char* copySource = entry.data.get();
+    if (entry.size > 0 && entry.size <= StackMessageBytes) {
+        std::memcpy(stackBuffer.data(), entry.data.get(), entry.size);
+        copySource = stackBuffer.data();
+        queue.RecycleBuffer(entry.capacity, std::move(entry.data));
+    }
     queue.writable.NotifyOne();
     lock.unlock();
-    if (!entry.bytes.empty() && !GuestCopyOut_nid_no_patch(buffer, entry.bytes.data(), entry.bytes.size())) return Fail(GuestEfault);
+    if (entry.size > 0 && !GuestCopyOut_nid_no_patch(buffer, copySource, entry.size)) return Fail(GuestEfault);
     if (priority != nullptr && !GuestCopyOut_nid_no_patch(priority, &entry.priority, sizeof(entry.priority))) return Fail(GuestEfault);
-    return static_cast<std::int64_t>(entry.bytes.size());
+    return static_cast<std::int64_t>(entry.size);
 }
 
 }
