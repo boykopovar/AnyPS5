@@ -164,10 +164,46 @@ add_library(unbuilt STATIC EXCLUDE_FROM_ALL source.c)
         self.assertIn("1 stale, 1 missing", stale.stderr)
         self.assertIn("has no compile configuration with a valid recorded Ninja dependency", stale.stderr)
 
+    def test_ninja_multi_config_checks_each_configuration_and_its_headers(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.17)
+project(MultiConfigSyntax C)
+add_library(unit STATIC source.c)
+target_compile_definitions(unit PRIVATE $<$<CONFIG:Release>:USE_RELEASE>)
+""")
+        self.source("source.c", '#ifdef USE_RELEASE\n#include "release.h"\n#endif\nint x;\n')
+        self.source("release.h", "#define RELEASE_HEADER 1\n")
+
+        for export, cross in (("OFF", ""), ("OFF", "all"), ("ON", "")):
+            with self.subTest(export=export, cross=cross):
+                build = self.root / f"multi-{export}-{cross}"
+                subprocess.run([cmake, "-S", str(self.root), "-B", str(build), "-G", "Ninja Multi-Config",
+                                f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                                "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+                                "-DCMAKE_CONFIGURATION_TYPES=Debug;Release", f"-DCMAKE_CROSS_CONFIGS={cross}",
+                                f"-DCMAKE_EXPORT_COMPILE_COMMANDS={export}"], check=True, capture_output=True)
+                subprocess.run([cmake, "--build", str(build), "--config", "Release"], check=True, capture_output=True)
+
+                direct = self.tool("--build", build, "--dry-run", "source.c")
+                self.assertEqual(direct.returncode, 0, direct.stderr)
+                commands = json.loads(direct.stdout)["translation_units"][0]["commands"]
+                self.assertEqual(len(commands), 2)
+                self.assertEqual(sum("-DUSE_RELEASE" in command["arguments"] for command in commands), 1)
+
+                header = self.tool("--build", build, "--headers", "--dry-run", "release.h")
+                self.assertEqual(header.returncode, 0, header.stderr)
+                owners = json.loads(header.stdout)["translation_units"][0]["commands"]
+                self.assertEqual(len(owners), 1)
+                self.assertIn("-DUSE_RELEASE", owners[0]["arguments"])
+
     def test_source_only_request_does_not_require_ninja(self):
         self.source("source.c")
         self.manifest([self.entry("source.c", "cc -c source.c")])
-        with patch.object(check_compile, "ninja_for_build", side_effect=AssertionError("unexpected Ninja lookup")):
+        with patch.object(check_compile, "ninja_build", side_effect=AssertionError("unexpected Ninja lookup")):
             tasks = check_compile.compile_tasks(self.root, self.build, [self.root / "source.c"], headers=True)
         self.assertEqual(len(tasks[0][-1]), 1)
 
