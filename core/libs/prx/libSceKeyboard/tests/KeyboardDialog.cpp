@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include "prx/libSceIme/include/ImeInput.hpp"
 
 namespace {
 
@@ -31,6 +32,9 @@ SDL_Event Key(Uint32 type, SDL_Scancode scancode, Uint8 repeat = 0) {
 
 int Read(KeyboardData* data) {
     return sceKeyboardRead(KEYBOARD_HANDLE, data, 16);
+}
+
+void IgnoreText(ImeHostInputKind, const char16_t*, std::size_t) {
 }
 
 void OpenDialog() {
@@ -90,6 +94,20 @@ int main() {
     Require(Read(data) == 1 && data[0].length == 1 && data[0].key_code[0] == 0x04, "normal key press did not resume after the dialog closed");
     input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_A), Window);
     Require(Read(data) == 1 && data[0].length == 1 && data[0].key_code[0] == 0, "normal key release did not resume after the dialog closed");
+
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_B), Window);
+    Require(Read(data) == 1 && data[0].key_code[0] == 0x05, "a key press did not reach the title before the IME dialog took the keyboard");
+    ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_A), Window);
+    Require(Read(data) == 1 && data[0].length == 1 && data[0].key_code[0] == 0, "the held key was not released when the IME dialog took the keyboard");
+    input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_B), Window);
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_ESCAPE), Window);
+    Require(Read(data) == 0, "a key press or release reached the title while the IME dialog held the keyboard");
+    ImeSetHostTextSink_nid_no_patch(nullptr);
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_A), Window);
+    Require(Read(data) == 1 && data[0].key_code[0] == 0x04, "a key press did not reach the title after the IME dialog released the keyboard");
+    input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_A), Window);
+    Require(Read(data) == 1 && data[0].key_code[0] == 0, "a key release did not reach the title after the IME dialog released the keyboard");
 
     ModalDialogSetPresenter_nid_postfix(false);
     Require(sceKeyboardClose(KEYBOARD_HANDLE) == KEYBOARD_OK, "close failed");
