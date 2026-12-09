@@ -1,10 +1,11 @@
+import errno
 import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -158,8 +159,64 @@ class SelectionTests(FeatureRequired):
         output = trace.render_events(self.events, "run.log", 0x4000, 1, 40)
         self.assertIn("No traced mapping operations overlap", output)
 
+    def test_overlaps_checks_boundary_conditions(self):
+        event = trace.MappingEvent(1, "map anon", 0x1000, 0x1000, "detail")
+        self.assertFalse(trace.overlaps(event, 0x0, 0x1000))
+        self.assertTrue(trace.overlaps(event, 0x0, 0x1001))
+        self.assertTrue(trace.overlaps(event, 0x1500, 0x100))
+        self.assertTrue(trace.overlaps(event, 0x500, 0x2000))
+        self.assertTrue(trace.overlaps(event, 0x1800, 0x1000))
+        self.assertFalse(trace.overlaps(event, 0x2000, 0x1000))
+
+    def test_render_without_limit_truncation(self):
+        output = trace.render_events(self.events, "run.log", 0x1800, 0x100, 10)
+        self.assertNotIn("Showing the last", output)
+        self.assertIn("APS5_TRACE_MEMORY events overlapping 0x1800+0x100 in run.log", output)
+        self.assertIn("line 1: map anon 0x1000+0x1000 prot=0x3 flags=0x0", output)
+        self.assertIn("line 2: protect 0x1800+0x100 prot=0x1", output)
+
 
 class CliTests(FeatureRequired):
+    def test_cli_exits_cleanly_when_the_output_pipe_is_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            for count in (1, 1000):
+                with self.subTest(count=count):
+                    path.write_text("[memory] map anon 0x1000+0x1000 prot=0x3 flags=0x0\n" * count,
+                                    encoding="utf-8")
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run(
+                            [sys.executable, str(TOOL), str(path), "--address", "0x1000", "--limit", str(count)],
+                            stdout=write_fd, stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=10)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+
+    def test_cli_reports_other_output_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_text("[memory] unmap 0x1000+0x1000\n", encoding="utf-8")
+            for operation in ("write", "flush"):
+                output, diagnostic = io.StringIO(), io.StringIO()
+                with self.subTest(operation=operation):
+                    with redirect_stdout(output), redirect_stderr(diagnostic):
+                        with patch.object(output, operation, side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                            with self.assertRaises(SystemExit) as result:
+                                trace.main([str(path), "--address", "0x1000"])
+                    self.assertEqual(result.exception.code, 2)
+                    self.assertIn("No space left on device", diagnostic.getvalue())
+
+    def test_cli_reports_a_broken_pipe_while_reading_the_trace(self):
+        diagnostic = io.StringIO()
+        with patch.object(Path, "open", side_effect=BrokenPipeError(errno.EPIPE, "Broken pipe")):
+            with redirect_stderr(diagnostic), self.assertRaises(SystemExit) as result:
+                trace.main(["run.log", "--address", "0x1000"])
+        self.assertEqual(result.exception.code, 2)
+        self.assertIn("Broken pipe", diagnostic.getvalue())
+
     def test_cli_streams_the_trace_when_limiting_matches(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.log"
@@ -192,6 +249,38 @@ class CliTests(FeatureRequired):
                                     encoding="utf-8", timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("line 1: protect 0x1000+0x10", result.stdout)
+
+    def test_cli_counts_only_line_feeds_as_line_breaks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_bytes(b"loading 10%\rloading 100%\n"
+                             b"[memory] map anon 0x1000+0x1000 prot=0x3 flags=0x0\n"
+                             b"progress\r[memory] protect 0x1000+0x10 prot=0x1\r\n")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("line 2: map anon", result.stdout)
+            self.assertIn("line 3: protect 0x1000+0x10 prot=0x1\n", result.stdout)
+
+    def test_cli_keeps_events_before_a_carriage_return(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_bytes(b"loading\n[memory] map anon 0x1000+0x10 prot=0x3 flags=0x0\rprogress\n")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("line 2: map anon 0x1000+0x10 prot=0x3 flags=0x0\n", result.stdout)
+
+    def test_cli_counts_every_event_between_carriage_returns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_bytes(b"[memory] map anon 0x1000+0x10 prot=0x3 flags=0x0\r"
+                             b"[memory] protect 0x1000+0x10 prot=0x1\n")
+            result = subprocess.run([sys.executable, str(TOOL), str(path), "--address", "0x1000", "--limit", "1"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Showing the last 1 of 2 matching events.", result.stdout)
+            self.assertIn("line 1: protect 0x1000+0x10 prot=0x1\n", result.stdout)
 
     def test_cli_ignores_empty_ranges_when_limiting_matches(self):
         with tempfile.TemporaryDirectory() as directory:
