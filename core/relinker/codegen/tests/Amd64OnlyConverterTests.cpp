@@ -825,6 +825,27 @@ void converterClzero() {
     require(failureOffset([&] { (void)converter->Convert(segmentRelative, {segmentHeader(text.size())}); }, "FS-relative CLZERO was accepted") == 0x20A, "CLZERO operand failure does not carry the file offset");
 }
 
+void rosettaHostFeatureReporting() {
+    using Codegen::Amd64OnlyLowering;
+    const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto features = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta, true);
+    const Bytes cpuid{0x0F, 0xA2};
+    require(!rosetta->Match(cpuid.data(), cpuid.size()).has_value(), "CPUID was converted without --rosetta-report-host-features");
+    const auto match = features->Match(cpuid.data(), cpuid.size());
+    require(match.has_value() && match->Lowering == Amd64OnlyLowering::Trampoline, "CPUID was not moved to a feature-reporting stub");
+    const auto& body = match->StubBody;
+    const auto has = [&](const Bytes& bytes) { return std::search(body.begin(), body.end(), bytes.begin(), bytes.end()) != body.end(); };
+    require(has(Bytes{0x0F, 0xA2}), "the CPUID stub does not run CPUID");
+    require(has(Bytes{0x81, 0xC9, 0x00, 0x10, 0x40, 0x7C}), "the CPUID stub does not set the leaf 1 features");
+    require(has(Bytes{0x81, 0xCB, 0x28, 0x01, 0x00, 0x00}), "the CPUID stub does not set the leaf 7 features");
+    require(has(Bytes{0x83, 0xC9, 0x20}), "the CPUID stub does not set LZCNT");
+    require(has(Bytes{0x9C}) && has(Bytes{0x9D}), "the CPUID stub does not preserve the flags");
+    const Bytes rex{0x48, 0x0F, 0xA2};
+    require(features->Match(rex.data(), rex.size()).has_value(), "a REX-prefixed CPUID was not converted");
+    const Bytes segment{0x65, 0x0F, 0xA2};
+    require(!features->Match(segment.data(), segment.size()).has_value(), "a segment-prefixed CPUID was converted");
+}
+
 void rosettaSubstitutions() {
     using Codegen::Amd64OnlyLowering;
     const auto intel = Codegen::MakeAmd64OnlyInstructionMatcher();
@@ -2331,8 +2352,9 @@ void clzeroExecution() {
     }
     for (const auto& item : cases) {
         require(item.Match.has_value(), item.Name);
-        auto* buffer = static_cast<std::uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (item.Low ? MAP_32BIT : 0), -1, 0));
+        auto* buffer = static_cast<std::uint8_t*>(mmap(item.Low ? reinterpret_cast<void*>(std::uintptr_t{0x40000000}) : nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (item.Low ? MAP_32BIT : 0), -1, 0));
         require(buffer != MAP_FAILED, "cannot map the CLZERO buffer");
+        require(!item.Low || reinterpret_cast<std::uintptr_t>(buffer) + 4096 <= (std::uintptr_t{1} << 32), "the CLZERO buffer for the 32-bit address form is not below 4 GiB");
         for (const std::size_t offset : {std::size_t{0x80}, std::size_t{0xAD}, std::size_t{0xFF}}) {
             std::memset(buffer, 0xA5, 4096);
             const auto address = reinterpret_cast<std::uint64_t>(buffer + offset);
@@ -3169,6 +3191,7 @@ int main() {
         converterInPlaceFollower();
         converterClzero();
         rosettaSubstitutions();
+        rosettaHostFeatureReporting();
         xsaveoptExecution();
         converterRosetta();
         cacheFlushSubstitutions();
