@@ -755,22 +755,30 @@ int APS5_VABI sceAudioOutSetVolume(int handle, std::uint32_t flag, int* vol) {
         return -2144993261;
     }
     const bool isStd = formatIsStd(port->format);
-    for (int i = 0; port->type == PORT_TYPE_MAIN && i < port->channels; i++) {
-        const std::uint32_t srcIdx = isStd ? STD_8CH_MAP[i] : static_cast<std::uint32_t>(i);
-        if ((flag >> srcIdx & 1u) == 0) {
-            continue;
-        }
-        const int value = vol[srcIdx];
-        if (value < 0 || value > 32768) {
-            return -2144993271;
-        }
-    }
+    std::array<int, 8> updatedVolumes{};
+    std::array<bool, 8> hasUpdated{};
     for (int i = 0; i < port->channels; i++) {
         const std::uint32_t srcIdx = isStd ? STD_8CH_MAP[i] : static_cast<std::uint32_t>(i);
         if ((flag >> srcIdx & 1u) == 0) {
             continue;
         }
-        port->volume[i] = vol[srcIdx];
+        int value = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&value, vol + srcIdx, sizeof(value));
+        errno = savedErrno;
+        if (!copied) {
+            return -2144993276;
+        }
+        if (port->type == PORT_TYPE_MAIN && (value < 0 || value > 32768)) {
+            return -2144993271;
+        }
+        updatedVolumes[i] = value;
+        hasUpdated[i] = true;
+    }
+    for (int i = 0; i < port->channels; i++) {
+        if (hasUpdated[i]) {
+            port->volume[i] = updatedVolumes[i];
+        }
     }
     return 0;
 }
