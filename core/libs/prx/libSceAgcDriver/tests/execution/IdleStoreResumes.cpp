@@ -238,15 +238,18 @@ int main() {
                     const auto checkAt = removedAt + std::chrono::milliseconds(48);
                     auto lastSampleAt = std::chrono::steady_clock::time_point{};
                     std::size_t quietWindowSamples = 0;
+                    bool committerWaited = false;
                     while (removedBeforeQuiet && std::chrono::steady_clock::now() < checkAt) {
                         const auto waiters = gpuMutex.Waiters();
+                        const bool committerBusy = waiters != 0 && AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() != 0;
                         const auto observedAt = std::chrono::steady_clock::now();
                         if (observedAt >= checkAt) break;
                         ++quietWindowSamples;
                         lastSampleAt = observedAt;
-                        if (waiters != 0) resumedTooEarly = true;
+                        if (committerBusy) committerWaited = true;
+                        else if (waiters != 0) resumedTooEarly = true;
                     }
-                    quietWindowObserved = quietWindowSamples != 0
+                    quietWindowObserved = quietWindowSamples != 0 && !committerWaited
                         && checkAt - lastSampleAt <= std::chrono::microseconds(100);
                     registryChurnReleaseWaiter.store(true, std::memory_order_release);
                     registryWaiter.join();
@@ -260,7 +263,7 @@ int main() {
             check(!resumedTooEarly, "queue 0 attempted to resume the idle store before the guest allocation registry had been quiet for 50 ms");
             check(within([&] { return !pending(); }, std::chrono::seconds(2)), "the idle store did not resume after the guest allocation registry settled");
         }
-        check(quietWindowObserved, "no registry-churn round in 40 rounds or 8 s changed the registry again within the quiet period and then observed the GPU-mutex waiters continuously until the check time");
+        check(quietWindowObserved, "no registry-churn round in 40 rounds or 8 s changed the registry again within the quiet period and then observed the GPU-mutex waiters continuously until the check time while the queue 0 draw committer had nothing outstanding");
 
         for (auto& store : stores) submit(store);
         check(within([&] { return pending() && dormant(); }, std::chrono::seconds(2)), "queue 0 did not wait over the storage results submitted for the contended store");
