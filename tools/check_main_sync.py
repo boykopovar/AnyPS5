@@ -15,7 +15,7 @@ PATHSPEC_CHARS = 24000
 
 
 def command_units(command):
-    return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
+    return len(subprocess.list2cmdline(command).encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def pathspec_chunks(paths, fixed=()):
@@ -34,7 +34,7 @@ def pathspec_chunks(paths, fixed=()):
 
 def git(repo, *args, check=True):
     result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
-    result.stdout = result.stdout.decode("utf-8", errors="replace")
+    result.stdout = result.stdout.decode("utf-8", errors="surrogateescape")
     result.stderr = result.stderr.decode("utf-8", errors="replace")
     if check and result.returncode:
         raise RuntimeError(f"git {' '.join(args[:2])} failed: {result.stderr.strip()}")

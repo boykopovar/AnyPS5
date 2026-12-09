@@ -123,6 +123,28 @@ class CheckMainSyncFixture(unittest.TestCase):
 
 
 class CheckMainSyncTests(CheckMainSyncFixture):
+    @unittest.skipUnless(os.name == "posix", "requires byte-oriented filenames")
+    def test_non_utf8_git_paths_keep_their_distinct_identities(self):
+        shared = os.fsdecode(b"source-\xff.txt")
+        distinct = os.fsdecode(b"source-\xfe.txt")
+        self.repo.write(shared, "first\nkeep\nlast\n")
+        self.repo.commit("add a file with a byte-oriented name")
+        self.branch("feature")
+        self.repo.write(shared, "feature\nkeep\nlast\n")
+        self.repo.commit("edit the shared file")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write(distinct, "unrelated\n")
+        self.repo.commit("fix(test): add an unrelated file (#17)")
+        self.repo.write(shared, "main\nkeep\nlast\n")
+        self.repo.commit("fix(test): edit the shared file (#18)")
+
+        result = run_tool(self.repo.path, "--head", "feature", "--json")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["conflicts"], [shared])
+        self.assertEqual(data["shared"], [shared])
+        self.assertEqual(set(data["pulls"]), {"18"})
+
     def test_branch_level_with_main_is_clean_and_not_behind(self):
         self.branch("feature")
         self.repo.write("other.txt", "y\n")
