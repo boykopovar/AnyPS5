@@ -16,7 +16,9 @@ namespace {
 using namespace std::chrono_literals;
 using AgcDriver::BackgroundCompileLimitFor;
 using AgcDriver::BackgroundCompileMemoryFor;
-using AgcDriver::Cgroup2MountIn;
+using AgcDriver::BackgroundCompileBudgets;
+using AgcDriver::Cgroup2MountFor;
+using AgcDriver::Cgroup2MountsIn;
 using AgcDriver::CgroupHeadroomUnder;
 using AgcDriver::CgroupPathUnderMount;
 using AgcDriver::CompileBudget;
@@ -30,14 +32,13 @@ constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
 
 void CheckLimitPolicy() {
     Require(!BackgroundCompileLimitFor(nullptr, VK_DRIVER_ID_NVIDIA_PROPRIETARY).has_value(), "an unset APS5_BACKGROUND_COMPILE_KIB set a byte limit on NVIDIA's driver");
-    Require(!BackgroundCompileLimitFor("", VK_DRIVER_ID_NVIDIA_PROPRIETARY).has_value(), "an empty APS5_BACKGROUND_COMPILE_KIB set a byte limit on NVIDIA's driver");
     for (const auto driver : {VK_DRIVER_ID_AMD_PROPRIETARY, VK_DRIVER_ID_AMD_OPEN_SOURCE, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, VK_DRIVER_ID_MOLTENVK, VK_DRIVER_ID_MESA_LLVMPIPE, VK_DRIVER_ID_MESA_NVK}) {
         Require(BackgroundCompileLimitFor(nullptr, driver) == 8192u * 1024u, "an unset APS5_BACKGROUND_COMPILE_KIB is not 8 MiB on driver " + std::to_string(static_cast<int>(driver)));
-        Require(BackgroundCompileLimitFor("", driver) == 8192u * 1024u, "an empty APS5_BACKGROUND_COMPILE_KIB is not 8 MiB on driver " + std::to_string(static_cast<int>(driver)));
     }
     for (const auto driver : {VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_DRIVER_ID_AMD_PROPRIETARY}) {
         Require(BackgroundCompileLimitFor("16", driver) == 16u * 1024u, "APS5_BACKGROUND_COMPILE_KIB=16 is not 16 KiB on driver " + std::to_string(static_cast<int>(driver)));
         Require(BackgroundCompileLimitFor("0", driver) == 0u, "APS5_BACKGROUND_COMPILE_KIB=0 leaves room on driver " + std::to_string(static_cast<int>(driver)));
+        Require(BackgroundCompileLimitFor("", driver) == 0u, "an empty APS5_BACKGROUND_COMPILE_KIB is not a zero limit on driver " + std::to_string(static_cast<int>(driver)));
     }
 }
 
@@ -69,15 +70,15 @@ std::uint64_t MostHeldAtOnce(CompileBudget& budget, const std::vector<std::uint6
     for (const auto bytes : sizes) {
         threads.emplace_back([&, bytes] {
             const CompileBudget::Hold hold(budget, bytes);
-            ++holders;
             const auto now = held.fetch_add(bytes) + bytes;
             auto seen = most.load();
             while (seen < now && !most.compare_exchange_weak(seen, now)) {}
+            ++holders;
             const auto deadline = std::chrono::steady_clock::now() + 300ms;
             while (holders.load() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
             std::this_thread::sleep_for(20ms);
-            held.fetch_sub(bytes);
             --holders;
+            held.fetch_sub(bytes);
         });
     }
     for (auto& thread : threads) thread.join();
@@ -235,8 +236,8 @@ void CheckCgroupHeadroom() {
     Require(!HeadroomIn(unlimitedLeaf, "/").has_value(), "the root cgroup without limit files gave a room");
     const std::map<std::string, std::string> limitedRoot{{"/cg/memory.max", "4000"}, {"/cg/memory.current", "1000"}};
     Require(HeadroomIn(limitedRoot, "/") == 3000u, "a namespace root with a limit was not read");
-    Require(HeadroomIn(limitedRoot, "/../outside/app.scope") == 3000u, "a path outside the cgroup namespace was not read from the mount root");
-    Require(HeadroomIn(limitedRoot, "/a/../b") == 3000u, "a path with a .. component was not read from the mount root");
+    Require(!HeadroomIn(limitedRoot, "/../outside/app.scope").has_value(), "a path outside the cgroup namespace was read from the mount root");
+    Require(!HeadroomIn(limitedRoot, "/a/../b").has_value(), "a path with a .. component was read from the mount root");
     const std::map<std::string, std::string> dottedName{{"/cg/..foo/app/memory.max", "500"}, {"/cg/..foo/app/memory.current", "100"}, {"/cg/memory.max", "4000"}, {"/cg/memory.current", "1000"}};
     Require(HeadroomIn(dottedName, "/..foo/app") == 400u, "a group named ..foo was taken for a path outside the namespace");
     Require(!HeadroomIn({}, "/a/b").has_value(), "no readable limit gave a room instead of none");
@@ -244,29 +245,54 @@ void CheckCgroupHeadroom() {
 
 void CheckCgroupMount() {
     const std::string usual = "22 1 0:21 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n30 22 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
-    const auto mount = Cgroup2MountIn(usual);
-    Require(mount.has_value() && mount->mountPoint == "/sys/fs/cgroup" && mount->root == "/", "the usual cgroup2 mount was not found");
+    const auto mounts = Cgroup2MountsIn(usual);
+    Require(mounts.size() == 1 && mounts[0].mountPoint == "/sys/fs/cgroup" && mounts[0].root == "/", "the usual cgroup2 mount was not found");
     const std::string unified = "33 25 0:28 / /sys/fs/cgroup/systemd rw,nosuid shared:9 - cgroup cgroup rw,xattr,name=systemd\n32 25 0:27 / /sys/fs/cgroup/unified rw,nosuid shared:10 - cgroup2 cgroup2 rw,nsdelegate\n";
-    const auto hybrid = Cgroup2MountIn(unified);
-    Require(hybrid.has_value() && hybrid->mountPoint == "/sys/fs/cgroup/unified", "a cgroup2 mount at /sys/fs/cgroup/unified was not found");
+    const auto hybrid = Cgroup2MountsIn(unified);
+    Require(hybrid.size() == 1 && hybrid[0].mountPoint == "/sys/fs/cgroup/unified", "a cgroup2 mount at /sys/fs/cgroup/unified was not found");
     const std::string container = "1205 1190 0:30 /docker/abc /sys/fs/cgroup ro,nosuid master:9 - cgroup2 cgroup rw\n";
-    const auto inner = Cgroup2MountIn(container);
-    Require(inner.has_value() && inner->root == "/docker/abc", "a container's cgroup2 mount root was not read");
-    const auto escaped = Cgroup2MountIn("40 22 0:31 / /mnt/my\\040groups rw - cgroup2 none rw\n");
-    Require(escaped.has_value() && escaped->mountPoint == "/mnt/my groups", "an escaped space in the mount point was not decoded");
-    Require(!Cgroup2MountIn("22 1 0:21 / /sys rw - sysfs sysfs rw\n").has_value(), "a host without cgroup2 gave a mount");
-    Require(!Cgroup2MountIn("").has_value(), "an empty mountinfo gave a mount");
+    const auto inner = Cgroup2MountsIn(container);
+    Require(inner.size() == 1 && inner[0].root == "/docker/abc", "a container's cgroup2 mount root was not read");
+    const auto escaped = Cgroup2MountsIn("40 22 0:31 / /mnt/my\\040groups rw - cgroup2 none rw\n");
+    Require(escaped.size() == 1 && escaped[0].mountPoint == "/mnt/my groups", "an escaped space in the mount point was not decoded");
+    Require(Cgroup2MountsIn("22 1 0:21 / /sys rw - sysfs sysfs rw\n").empty(), "a host without cgroup2 gave a mount");
+    Require(Cgroup2MountsIn("").empty(), "an empty mountinfo gave a mount");
+    const auto both = Cgroup2MountsIn("50 22 0:40 /unrelated /mnt/other rw - cgroup2 none rw\n30 22 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
+    const auto chosen = Cgroup2MountFor(both, "/user.slice/app.scope");
+    Require(chosen.has_value() && chosen->mountPoint == "/sys/fs/cgroup", "an unrelated cgroup2 mount listed first hid the mount that contains the process");
+    const auto nested = Cgroup2MountsIn("51 22 0:40 /user.slice /mnt/slice rw - cgroup2 none rw\n30 22 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
+    const auto widest = Cgroup2MountFor(nested, "/user.slice/app.scope");
+    Require(widest.has_value() && widest->root == "/", "a mount that shows fewer ancestors was chosen over the root mount");
+    Require(!Cgroup2MountFor(Cgroup2MountsIn("50 22 0:40 /unrelated /mnt/other rw - cgroup2 none rw\n"), "/user.slice/app.scope").has_value(), "a mount that does not contain the process was chosen");
     Require(CgroupPathUnderMount("/user.slice/app.scope", "/") == "/user.slice/app.scope", "a path under a root mount changed");
     Require(CgroupPathUnderMount("/docker/abc", "/docker/abc") == "/", "the mount root itself was not mapped to /");
     Require(CgroupPathUnderMount("/docker/abc/worker", "/docker/abc") == "/worker", "a path under a container mount root was not made relative");
-    Require(CgroupPathUnderMount("/docker/abcd", "/docker/abc") == "/..", "a sibling of the mount root was taken as inside it");
+    Require(!CgroupPathUnderMount("/docker/abcd", "/docker/abc").has_value(), "a sibling of the mount root was taken as inside it");
+    Require(!CgroupPathUnderMount("/../outside/app.scope", "/").has_value(), "a path outside the cgroup namespace was mapped under the mount");
     const std::map<std::string, std::string> files{{"/mnt/cg/worker/memory.max", "2000"}, {"/mnt/cg/worker/memory.current", "500"}};
-    const auto room = CgroupHeadroomUnder("/mnt/cg", CgroupPathUnderMount("/docker/abc/worker", "/docker/abc"), [&](const std::string& path) -> std::optional<std::string> {
+    const auto room = CgroupHeadroomUnder("/mnt/cg", *CgroupPathUnderMount("/docker/abc/worker", "/docker/abc"), [&](const std::string& path) -> std::optional<std::string> {
         const auto found = files.find(path);
         if (found == files.end()) return std::nullopt;
         return found->second;
     });
     Require(room == 1500u, "a limit under a container's own mount root was not read");
+}
+
+void CheckBudgetPerPolicy() {
+    CompileBudget::Memory memory;
+    memory.builds = 8;
+    memory.unreadableLimit = 8 * MiB;
+    memory.headroom = [] { return std::optional<std::uint64_t>{100 * GiB}; };
+    BackgroundCompileBudgets automatic(nullptr, memory);
+    auto& nvidia = automatic.For(VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+    auto& amd = automatic.For(VK_DRIVER_ID_AMD_PROPRIETARY);
+    Require(&nvidia != &amd, "NVIDIA's driver and AMD's driver share one background compile budget");
+    Require(&automatic.For(VK_DRIVER_ID_MESA_RADV) == &amd, "two drivers on the 8 MiB rule use different budgets");
+    Require(&automatic.For(VK_DRIVER_ID_NVIDIA_PROPRIETARY) == &nvidia, "NVIDIA's driver got a second budget");
+    Require(MostHeldAtOnce(amd, {6 * MiB, 6 * MiB}) == 6 * MiB, "two 6 MiB builds on AMD's driver overlapped after NVIDIA's driver took a budget first");
+    Require(MostHeldAtOnce(nvidia, {6 * MiB, 6 * MiB}) == 12 * MiB, "two 6 MiB builds on NVIDIA's driver did not overlap with memory free after AMD's driver took a budget");
+    BackgroundCompileBudgets configured("16", memory);
+    Require(&configured.For(VK_DRIVER_ID_NVIDIA_PROPRIETARY) == &configured.For(VK_DRIVER_ID_AMD_PROPRIETARY), "a configured APS5_BACKGROUND_COMPILE_KIB gave NVIDIA's driver its own budget");
 }
 
 void CheckFailedAdmissionLeavesTheLine() {
@@ -365,6 +391,7 @@ int main() {
         CheckMemoryPolicy();
         CheckCgroupHeadroom();
         CheckCgroupMount();
+        CheckBudgetPerPolicy();
         CheckBuildCountLimit();
         CheckUnreadableHeadroomUsesByteLimit();
         CheckLargeModuleDoesNotRunAlone();

@@ -143,7 +143,7 @@ private:
 inline constexpr std::uint64_t DefaultBackgroundCompileKiB = 8192;
 
 inline std::optional<std::uint64_t> BackgroundCompileLimitFor(const char* configured, VkDriverId driver) {
-    if (configured != nullptr && *configured != '\0') return std::strtoull(configured, nullptr, 10) * 1024u;
+    if (configured != nullptr) return std::strtoull(configured, nullptr, 10) * 1024u;
     if (driver != VK_DRIVER_ID_NVIDIA_PROPRIETARY) return DefaultBackgroundCompileKiB * 1024u;
     return std::nullopt;
 }
@@ -158,16 +158,34 @@ inline CompileBudget::Memory BackgroundCompileMemoryFor(unsigned hardwareThreads
     return memory;
 }
 
+class BackgroundCompileBudgets {
+public:
+    BackgroundCompileBudgets(const char* configured, CompileBudget::Memory memory)
+        : configured(configured == nullptr ? std::nullopt : std::optional<std::string>{configured}),
+          byteBudget(*BackgroundCompileLimitFor(configured, VK_DRIVER_ID_MAX_ENUM)),
+          memoryBudget(std::move(memory)) {}
+
+    CompileBudget& For(VkDriverId driver) {
+        return BackgroundCompileLimitFor(configured.has_value() ? configured->c_str() : nullptr, driver).has_value() ? byteBudget : memoryBudget;
+    }
+
+private:
+    std::optional<std::string> configured;
+    CompileBudget byteBudget;
+    CompileBudget memoryBudget;
+};
+
+inline bool HasParentComponent(const std::string& path) {
+    for (std::size_t start = 0; start < path.size();) {
+        const auto end = std::min(path.find('/', start), path.size());
+        if (path.compare(start, end - start, "..") == 0) return true;
+        start = end + 1;
+    }
+    return false;
+}
+
 inline std::optional<std::uint64_t> CgroupHeadroomUnder(const std::string& mount, std::string leaf, const std::function<std::optional<std::string>(const std::string&)>& readFirstWord) {
-    const auto outside = [&] {
-        for (std::size_t start = 0; start < leaf.size();) {
-            const auto end = std::min(leaf.find('/', start), leaf.size());
-            if (leaf.compare(start, end - start, "..") == 0) return true;
-            start = end + 1;
-        }
-        return false;
-    };
-    if (leaf.empty() || leaf.front() != '/' || outside()) leaf = "/";
+    if (leaf.empty() || leaf.front() != '/' || HasParentComponent(leaf)) return std::nullopt;
     while (leaf.size() > 1 && leaf.back() == '/') leaf.pop_back();
     std::optional<std::uint64_t> lowest;
     for (;;) {
@@ -207,7 +225,8 @@ inline std::string UnescapeMountField(const std::string& field) {
     return text;
 }
 
-inline std::optional<CgroupMount> Cgroup2MountIn(const std::string& mountinfo) {
+inline std::vector<CgroupMount> Cgroup2MountsIn(const std::string& mountinfo) {
+    std::vector<CgroupMount> mounts;
     for (std::size_t start = 0; start < mountinfo.size();) {
         const auto end = std::min(mountinfo.find('\n', start), mountinfo.size());
         std::vector<std::string> fields;
@@ -219,16 +238,26 @@ inline std::optional<CgroupMount> Cgroup2MountIn(const std::string& mountinfo) {
         start = end + 1;
         const auto separator = std::find(fields.begin(), fields.end(), "-");
         if (fields.size() < 5 || separator == fields.end() || separator + 1 == fields.end() || separator - fields.begin() < 5) continue;
-        if (*(separator + 1) == "cgroup2") return CgroupMount{UnescapeMountField(fields[4]), UnescapeMountField(fields[3])};
+        if (*(separator + 1) == "cgroup2") mounts.push_back(CgroupMount{UnescapeMountField(fields[4]), UnescapeMountField(fields[3])});
     }
+    return mounts;
+}
+
+inline std::optional<std::string> CgroupPathUnderMount(const std::string& membership, const std::string& root) {
+    if (membership.empty() || membership.front() != '/' || HasParentComponent(membership)) return std::nullopt;
+    if (root.empty() || root == "/") return membership;
+    if (membership == root) return std::string("/");
+    if (membership.size() > root.size() && membership.compare(0, root.size(), root) == 0 && membership[root.size()] == '/') return membership.substr(root.size());
     return std::nullopt;
 }
 
-inline std::string CgroupPathUnderMount(const std::string& membership, const std::string& root) {
-    if (root.empty() || root == "/") return membership;
-    if (membership == root) return "/";
-    if (membership.size() > root.size() && membership.compare(0, root.size(), root) == 0 && membership[root.size()] == '/') return membership.substr(root.size());
-    return "/..";
+inline std::optional<CgroupMount> Cgroup2MountFor(const std::vector<CgroupMount>& mounts, const std::string& membership) {
+    std::optional<CgroupMount> chosen;
+    for (const auto& mount : mounts) {
+        if (!CgroupPathUnderMount(membership, mount.root).has_value()) continue;
+        if (!chosen.has_value() || mount.root.size() < chosen->root.size()) chosen = mount;
+    }
+    return chosen;
 }
 
 CompileBudget& BackgroundCompileBudget(VkDriverId driver);

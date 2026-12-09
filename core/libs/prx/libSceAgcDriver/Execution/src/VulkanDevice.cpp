@@ -165,25 +165,33 @@ std::optional<std::uint64_t> ReadNumberAfter(const std::string& path, std::strin
     return std::nullopt;
 }
 
-std::optional<std::uint64_t> CgroupHeadroom() {
+struct CgroupRoom {
+    bool hidden = false;
+    std::optional<std::uint64_t> room;
+};
+
+CgroupRoom CgroupHeadroom() {
     const auto cgroup = [] {
         std::ifstream file("/proc/self/cgroup");
         std::string line;
         while (std::getline(file, line)) if (line.starts_with("0::")) return std::optional<std::string>{line.substr(3)};
         return std::optional<std::string>{};
     }();
-    if (!cgroup.has_value()) return std::nullopt;
-    const auto mount = [] {
+    if (!cgroup.has_value()) return {};
+    auto mounts = [] {
         std::ifstream file("/proc/self/mountinfo");
         const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-        return Cgroup2MountIn(text).value_or(CgroupMount{"/sys/fs/cgroup", "/"});
+        return Cgroup2MountsIn(text);
     }();
-    return CgroupHeadroomUnder(mount.mountPoint, CgroupPathUnderMount(*cgroup, mount.root), [](const std::string& path) -> std::optional<std::string> {
+    if (mounts.empty()) mounts.push_back(CgroupMount{"/sys/fs/cgroup", "/"});
+    const auto mount = Cgroup2MountFor(mounts, *cgroup);
+    if (!mount.has_value()) return {true, std::nullopt};
+    return {false, CgroupHeadroomUnder(mount->mountPoint, *CgroupPathUnderMount(*cgroup, mount->root), [](const std::string& path) -> std::optional<std::string> {
         std::ifstream file(path);
         std::string text;
         if (!(file >> text)) return std::nullopt;
         return text;
-    });
+    })};
 }
 #endif
 
@@ -196,7 +204,9 @@ std::optional<std::uint64_t> BackgroundCompileHeadroom() {
 #else
     auto headroom = ReadNumberAfter("/proc/meminfo", "MemAvailable:");
     if (headroom.has_value()) *headroom *= 1024u;
-    if (const auto cgroup = CgroupHeadroom(); cgroup.has_value()) headroom = headroom.has_value() ? std::min(*headroom, *cgroup) : *cgroup;
+    const auto cgroup = CgroupHeadroom();
+    if (cgroup.hidden) return std::nullopt;
+    if (cgroup.room.has_value()) headroom = headroom.has_value() ? std::min(*headroom, *cgroup.room) : *cgroup.room;
     return headroom;
 #endif
 }
@@ -204,12 +214,12 @@ std::optional<std::uint64_t> BackgroundCompileHeadroom() {
 }
 
 CompileBudget& BackgroundCompileBudget(VkDriverId driver) {
-    static CompileBudget budget(BackgroundCompileLimitFor(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), driver), [] {
+    static BackgroundCompileBudgets budgets(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), [] {
         auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), InstalledHostMemory());
         memory.headroom = BackgroundCompileHeadroom;
         return memory;
     }());
-    return budget;
+    return budgets.For(driver);
 }
 
 std::string SoftwareFallbackWarning(VkPhysicalDeviceType selectedType, std::string_view selectedName, std::string_view hardwareName, PresentationRejection rejection, bool requested) {
