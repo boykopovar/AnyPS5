@@ -2375,9 +2375,14 @@ void testReleaseDeltaKeepsControl(const std::filesystem::path&) {
     AgcDriverWaitIdle_nid_postfix();
     const auto capture = checkCapture(1);
     const FrameCaptureReader reader(capture);
-    const auto releaseDelta = std::find_if(reader.Calls().begin(), reader.Calls().end(), [&](const auto& call) {
-        return call.kind == FrameCallKind::Memory && call.completed < call.accepted && call.values.size() >= 3 &&
-               std::find(call.values.begin() + 2, call.values.end(), at(control)) != call.values.end();
+    const auto computeSubmit = std::find_if(reader.Calls().begin(), reader.Calls().end(), [&](const auto& call) { return call.kind == FrameCallKind::Submit && call.queue == ComputeQueue; });
+    check(computeSubmit != reader.Calls().end(), "the capture did not record the compute submission");
+    const auto releaseDelta = std::find_if(computeSubmit, reader.Calls().end(), [&](const auto& call) {
+        if (call.kind != FrameCallKind::Memory || call.completed >= call.accepted || call.values.size() < 2) return false;
+        for (std::size_t index = 2; index + 4 <= call.values.size(); index += 4) {
+            if (call.values[index] == at(control) && call.values[index + 3] == 0) return true;
+        }
+        return false;
     });
     check(releaseDelta != reader.Calls().end(), "the capture did not write the memory delta before resuming the REWIND");
     const auto group = releaseDelta->values[0];

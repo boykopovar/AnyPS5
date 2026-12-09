@@ -1060,10 +1060,24 @@ void testMapperWindowAccessUpgrade(const std::filesystem::path& directory) {
             cpuBytes += chunk.bytes;
         }
         if (chunk.kind == FrameMemoryKind::Delta) {
-            check(chunk.address >= address(begin) && chunk.address + chunk.bytes <= address(begin + bytes), "delta includes a CPU-only neighbor");
+            const auto low = address(begin) & ~std::uint64_t{4095};
+            const auto high = (address(begin + bytes) + 4095) & ~std::uint64_t{4095};
+            const bool slice = chunk.address >= address(begin) && chunk.address + chunk.bytes <= address(begin + bytes);
+            const bool lowEdge = chunk.address >= low && chunk.address + chunk.bytes <= address(begin);
+            const bool highEdge = chunk.address >= address(begin + bytes) && chunk.address + chunk.bytes <= high;
+            check(slice || lowEdge || highEdge, "delta includes a CPU-only neighbor page the upgraded slice does not share");
         }
     }
     check(upgraded && cpuBytes == Size - bytes, "missing range metadata after the slice upgrade");
+    std::vector<std::byte> window(Size, std::byte{0x11});
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Delta || chunk.address >= address(memory + Size) || chunk.address + chunk.bytes <= address(memory)) continue;
+        const auto first = std::max(chunk.address, address(memory));
+        const auto end = std::min(chunk.address + chunk.bytes, address(memory + Size));
+        const auto data = reader.Read(chunk);
+        std::copy_n(data.begin() + (first - chunk.address), end - first, window.begin() + (first - address(memory)));
+    }
+    check(std::equal(window.begin(), window.end(), memory), "the deltas do not replay the CPU stores to the slice and its CPU-only neighbors");
     std::vector<std::byte> replayed(bytes, std::byte{0x11});
     for (std::size_t suspend = 0; suspend < 2; ++suspend) {
         const auto group = groupBeforeSuspend(reader, suspend);
