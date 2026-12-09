@@ -96,10 +96,13 @@ class CommentRuleTests(unittest.TestCase):
         self.addCleanup(os.environ.update, saved)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            hooks = root / "hooks"
+            hooks.mkdir()
 
             def git(*args):
                 return subprocess.run(["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                                       "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
+                                       "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                                       "-c", f"core.hooksPath={hooks.as_posix()}", *args],
                                       cwd=root, capture_output=True, check=True, encoding="utf-8").stdout
 
             source = root / SOURCE
