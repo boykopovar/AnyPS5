@@ -756,6 +756,18 @@ void CheckMakecontextPointers() {
     Require(lenOnly->mcontext.len == 0 && lenOnly->mcontext.rip == captured.mcontext.rip && lenOnly->mcontext.rsp == captured.mcontext.rsp,
         "makecontext invalidates a context by clearing mc_len and nothing else");
 
+    std::uint8_t* const registersOnly = AllocatePages(page * 2);
+    UserUcontext* const beforeFpstate = reinterpret_cast<UserUcontext*>(registersOnly + page - offsetof(UserUcontext, mcontext) - offsetof(UserMcontext, fpstate));
+    std::memcpy(beforeFpstate, &captured, sizeof(captured));
+    ProtectPages(registersOnly + page, page, true);
+    Require(!Faults([&] { makecontext_nid_postfix(beforeFpstate, &EntryThunk, 0); }),
+        "makecontext stores only the seven registers it changes, so a context whose fpstate is read-only still works");
+    Require(beforeFpstate->mcontext.rdi == reinterpret_cast<std::uint64_t>(beforeFpstate) && beforeFpstate->mcontext.rip != captured.mcontext.rip &&
+            beforeFpstate->mcontext.rsp == beforeFpstate->mcontext.rbx && beforeFpstate->mcontext.rbp == 0,
+        "makecontext sets the registers of a context whose fpstate is read-only");
+    Require(std::memcmp(beforeFpstate->mcontext.fpstate, captured.mcontext.fpstate, sizeof(captured.mcontext.fpstate)) == 0,
+        "makecontext leaves the fpstate of the context as it was");
+
     std::uint8_t* const frozenStack = AllocatePages(page);
     ProtectPages(frozenStack, page, true);
     UserUcontext context = captured;
