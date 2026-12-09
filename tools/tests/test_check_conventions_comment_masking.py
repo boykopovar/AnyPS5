@@ -109,7 +109,7 @@ class CommentRuleTests(unittest.TestCase):
             source.parent.mkdir(parents=True)
             source.write_text("int existing = 1;\n", encoding="utf-8")
             git("init", "-q")
-            git("add", ".")
+            git("add", "-f", "--", SOURCE)
             git("commit", "-qm", "test: add fixture")
             source.write_text("int existing = 1;\n" + after, encoding="utf-8")
             git("commit", "-qam", "test: add a comment")
