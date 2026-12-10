@@ -374,5 +374,13 @@ int main(int argc, char** argv) {
     SetDriverReadable(pagedDriver, true);
     Require(sceFontDestroyLibrary(&pagedLibrary) == SCE_FONT_OK && pagedLibrary == nullptr);
     ReleaseDriverPage(pagedDriver);
+
+    FontMemory badDestroyMemory{};
+    badDestroyMemory.mem_kind = 0x0F00;
+    badDestroyMemory.attr_bits = 0x0080;
+    badDestroyMemory.iface = reinterpret_cast<const FontMemoryInterface*>(0x10);
+    errno = 71;
+    Require(sceFontMemoryTerm(&badDestroyMemory) == SCE_FONT_ERROR_INVALID_MEMORY && badDestroyMemory.mem_kind == 0x0F00);
+    Require(errno == 71);
     return 0;
 }

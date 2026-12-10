@@ -1,3 +1,4 @@
+#include "AllocationCounter.hpp"
 #include "GraphicsTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -142,6 +143,11 @@ static void RunR128TextureTests() {
     const auto view = DecodeTextureResource(streamed);
     Require(view.baseAddress == 0xa0c1880000ull && view.format == 173u && view.tileMode == TextureTileMode::kStandard4KB && view.width == 512u && view.height == 512u && view.baseLevel == 0u && view.lastLevel == 9u && view.mipCount == 10u && view.allocatedMipCount == 10u && view.minLod == 0u,
         "a 128-bit BC3 T# (2048x2048, levels 2..11, words 4-7 zero) must read as the 512x512 chain of its 10 resident levels, got " + std::to_string(view.width) + "x" + std::to_string(view.height) + " levels " + std::to_string(view.baseLevel) + ".." + std::to_string(view.lastLevel) + " of " + std::to_string(view.mipCount));
+    auto pitched = streamed;
+    pitched[5] = 1u;
+    const auto pitchedView = DecodeTextureResource(pitched);
+    Require(pitchedView.baseAddress == view.baseAddress && pitchedView.width == view.width && pitchedView.height == view.height && pitchedView.baseLevel == view.baseLevel && pitchedView.lastLevel == view.lastLevel && pitchedView.mipCount == view.mipCount && pitchedView.allocatedMipCount == view.allocatedMipCount,
+        "ARRAY_PITCH 1 on the streamed 2D T# must still read as its 512x512 chain of resident levels, since only 3D images read ARRAY_PITCH, got " + std::to_string(pitchedView.width) + "x" + std::to_string(pitchedView.height) + " of " + std::to_string(pitchedView.mipCount));
     auto chainWords = streamed;
     chainWords[3] &= ~(0xfu << 12u);
     chainWords[5] = 11u << 4u;
@@ -183,7 +189,35 @@ static void RunR128TextureTests() {
     Require(DecodeTextureResource(pack(clamped)).minLod == 0u, "a MIN_LOD clamp below the base level must vanish when read from the resident levels");
 }
 
+void RunGuestTextureResourceMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    Fields linear;
+    linear.depth = 4;
+    Fields oneDArray;
+    oneDArray.typeRaw = 12;
+    oneDArray.height = 1;
+    oneDArray.depth = 3;
+    Fields volume;
+    volume.typeRaw = 10;
+    volume.height = 4;
+    volume.depth = 4;
+    Fields multisample;
+    multisample.typeRaw = 14;
+    multisample.lastLevel = 1;
+    multisample.maxMip = 1;
+    const std::array<std::array<std::uint32_t, 8>, 4> descriptors{pack(linear), pack(oneDArray), pack(volume), pack(multisample)};
+    for (const auto& words : descriptors) static_cast<void>(DecodeTextureResource(words));
+    BeginAllocationCount_nid_no_patch();
+    for (std::uint32_t pass = 0; pass < 16; ++pass) {
+        for (const auto& words : descriptors) static_cast<void>(DecodeTextureResource(words));
+    }
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0, "a guest texture descriptor that decodes must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
+#endif
+}
+
 void RunGuestTextureResourceTests() {
+    RunGuestTextureResourceMessageTests();
     Fields base;
     const auto baseWords = pack(base);
     Require(!IsNullTextureResource(baseWords), "a nonzero 2D texture was classified as null");
@@ -649,9 +683,56 @@ void RunGuestTextureResourceTests() {
     badPrt.prtDefColor = true;
     rejectFields(badPrt, "partially resident default color");
 
-    Fields badPitch = base;
-    badPitch.arrayPitch = 1;
-    rejectFields(badPitch, "nonzero array pitch");
+    const auto sameDecode = [](const Fields& left, const Fields& right) {
+        const auto a = DecodeTextureResource(pack(left));
+        const auto b = DecodeTextureResource(pack(right));
+        return a.baseAddress == b.baseAddress && a.width == b.width && a.height == b.height && a.depthOrLastArray == b.depthOrLastArray && a.baseArray == b.baseArray
+            && a.mipCount == b.mipCount && a.baseLevel == b.baseLevel && a.lastLevel == b.lastLevel && a.tileMode == b.tileMode && a.dimension == b.dimension && a.format == b.format;
+    };
+    for (std::uint32_t pitch = 1; pitch < 16u; ++pitch) {
+        Fields flatPitch = base;
+        flatPitch.arrayPitch = pitch;
+        Require(sameDecode(flatPitch, base), "ARRAY_PITCH changed a 2D T#, where only 3D images read it");
+        Fields arrayPitch = base;
+        arrayPitch.typeRaw = 13;
+        arrayPitch.depth = 3;
+        arrayPitch.baseArray = 1;
+        Fields arrayWithPitch = arrayPitch;
+        arrayWithPitch.arrayPitch = pitch;
+        Require(sameDecode(arrayWithPitch, arrayPitch), "ARRAY_PITCH changed a 2D array T#, where only 3D images read it");
+    }
+
+    Fields volume = base;
+    volume.typeRaw = 10;
+    volume.width = 32;
+    volume.height = 32;
+    volume.depth = 15;
+    volume.maxMip = 5;
+    volume.lastLevel = 5;
+    Fields uavVolume = volume;
+    uavVolume.arrayPitch = 1;
+    const auto uav = DecodeTextureResource(pack(uavVolume));
+    Require(uav.dimension == TextureDimension::k3D && uav.depthOrLastArray == 15u && uav.baseArray == 0u && uav.baseLevel == 0u, "a 3D T# in UAV mode at level 0 lost its 16 slices");
+    Require(sameDecode(uavVolume, volume), "a 3D T# in UAV mode at level 0 and slice 0 must decode as its SRV mode does");
+    uavVolume.baseLevel = 1;
+    rejectFields(uavVolume, "UAV mode (ARRAY_PITCH 1) binds a level other than 0");
+    uavVolume.baseLevel = 0;
+    uavVolume.baseArray = 2;
+    rejectFields(uavVolume, "nonzero base array");
+    uavVolume.baseArray = 0;
+    uavVolume.arrayPitch = 2;
+    rejectFields(uavVolume, "ARRAY_PITCH other than 0 (SRV) or 1 (UAV)");
+
+    Fields gcnPitch = base;
+    gcnPitch.arrayPitch = 1;
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    try {
+        rejectFields(gcnPitch, "nonzero array pitch");
+    } catch (...) {
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        throw;
+    }
+    ShaderRecompiler::SetGcnGuestShaders(false);
 
     Fields badMsaa = base;
     badMsaa.msaaDepth = true;
