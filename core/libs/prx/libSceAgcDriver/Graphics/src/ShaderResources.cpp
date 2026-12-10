@@ -3016,8 +3016,9 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
                 bindlessReads.emplace_back(base, base + bytes);
             }
-            std::uint64_t stageStorageBuffers = 0;
-            std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0;
+            const std::uint64_t heapHeader = shader.program->bindlessHeap ? 1u : 0u;
+            std::uint64_t stageStorageBuffers = heapHeader;
+            std::uint64_t stageResources = heapHeader + (shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0);
             Require(stageResources <= context.limits.maxPerStageResources, "shader descriptors exceed per-stage limits");
             std::vector<std::size_t> offsetsInData;
             std::int64_t shaderData = -1;
