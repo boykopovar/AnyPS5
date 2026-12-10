@@ -14136,8 +14136,11 @@ void verifyMultisamplePlaneReadMode() {
         expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(access, descriptor, ResourceMaterializer::RuntimeImageModes(access))); }, "incompatible with the static runtime image interface", what);
     };
     auto other = image;
+    other.multisamplePlaneCompatible = false;
+    refused(other, "a 2D read of a 2D MSAA T# through a mip, depth comparison, query, packed or A16 access was accepted");
+    other = image;
     other.cubeFaceCompatible = false;
-    refused(other, "a 2D read of a 2D MSAA T# through a mip, gather, bias, gradient or offset access was accepted");
+    require(modes[ResourceMaterializer::RuntimeImageMode(other, descriptor, ResourceMaterializer::RuntimeImageModes(other))].dimension == RdnaImageDimension::Dim2D, "a 2D bias, gradient, offset or gather of a 2D MSAA T# did not select the 2D runtime mode");
     other = image;
     other.adjustedSample = true;
     require(modes[ResourceMaterializer::RuntimeImageMode(other, descriptor, ResourceMaterializer::RuntimeImageModes(other))].dimension == RdnaImageDimension::Dim2D, "a 2D image_sample_a of a 2D MSAA T# did not select the 2D runtime mode");
@@ -14163,6 +14166,7 @@ void verifyMsaaDimensionQueryModes() {
     query.dimension = RdnaImageDimension::Dim2D;
     query.dimensionQueryOnly = true;
     query.cubeFaceCompatible = false;
+    query.multisamplePlaneCompatible = false;
     const auto modes = ResourceMaterializer::RuntimeImageModes(query);
     for (const std::uint32_t log2Fragments : {1u, 2u, 3u}) {
         const auto selected = ResourceMaterializer::RuntimeImageMode(query, msaaDescriptor(log2Fragments), modes);
@@ -14174,6 +14178,7 @@ void verifyMsaaDimensionQueryModes() {
     read.dimensionQueryOnly = false;
     read.read = true;
     read.cubeFaceCompatible = true;
+    read.multisamplePlaneCompatible = true;
     const auto readModes = ResourceMaterializer::RuntimeImageModes(read);
     require(readModes[ResourceMaterializer::RuntimeImageMode(read, msaaDescriptor(2u), readModes)].dimension == RdnaImageDimension::Dim2D, "a 2D read of a 2D MSAA T# no longer selects the 2D runtime mode");
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(read, msaaDescriptor(4u), readModes)); }, "image descriptor is invalid", "a 2D read of a 16-fragment 2D MSAA T# was accepted");

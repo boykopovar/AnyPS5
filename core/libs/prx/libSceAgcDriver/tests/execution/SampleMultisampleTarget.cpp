@@ -613,6 +613,117 @@ void CheckFirstSampleReads(AgcDriver::VulkanDevice& device, const std::array<std
     Require(!distinct || differs, "no pixel's sample 0 differs from its other samples " + what);
 }
 
+constexpr std::uint32_t FormOffset = 1u << 0u;
+constexpr std::uint32_t FormBias = 1u << 1u;
+constexpr std::uint32_t FormDerivatives = 1u << 2u;
+constexpr std::uint32_t FormLod = 1u << 3u;
+constexpr std::uint32_t FormClamp = 1u << 4u;
+constexpr std::uint32_t FormGather = 1u << 5u;
+constexpr std::uint32_t FormOffsetWord = 2u | (1u << 8u);
+constexpr std::uint32_t FormOffsetX = 2u;
+constexpr std::uint32_t FormOffsetY = 1u;
+constexpr std::uint32_t FormInputs = 8u;
+
+struct PlaneForm {
+    const char* name;
+    std::uint32_t opcode;
+    std::uint32_t modifiers;
+};
+
+struct alignas(256) FormProgram {
+    std::array<std::uint32_t, 30> words{};
+};
+
+constexpr std::array<PlaneForm, 12> PlaneForms{{
+    {"image_sample_cl", 0x21u, FormClamp},
+    {"image_sample_d", 0x22u, FormDerivatives},
+    {"image_sample_b", 0x25u, FormBias},
+    {"image_sample_o", 0x30u, FormOffset},
+    {"image_sample_d_cl_o", 0x33u, FormDerivatives | FormClamp | FormOffset},
+    {"image_sample_b_cl_o", 0x36u, FormBias | FormClamp | FormOffset},
+    {"image_sample_cd", 0x68u, FormDerivatives},
+    {"image_gather4", 0x40u, FormGather},
+    {"image_gather4_l", 0x44u, FormGather | FormLod},
+    {"image_gather4_b", 0x45u, FormGather | FormBias},
+    {"image_gather4_lz", 0x47u, FormGather},
+    {"image_gather4_o", 0x50u, FormGather | FormOffset},
+}};
+
+FormProgram MakeFormProgram(const PlaneForm& form) {
+    FormProgram program;
+    auto& words = program.words;
+    const std::uint32_t dmask = (form.modifiers & FormGather) != 0u ? 0x1u : 0xfu;
+    words[0] = 0x34020087u;
+    for (std::uint32_t input = 0; input < FormInputs; ++input) {
+        words[1u + input * 2u] = 0xe0301000u | (input * 4u);
+        words[2u + input * 2u] = 0x80000001u | ((2u + input) << 8u);
+    }
+    words[17] = 0xbf8c3f70u;
+    words[18] = 0xf0000008u | ((form.opcode & 0x7fu) << 18u) | (form.opcode >> 7u) | (dmask << 8u);
+    words[19] = 0x00611002u;
+    words[20] = 0xbf8c3f70u;
+    for (std::uint32_t result = 0; result < 4u; ++result) {
+        words[21u + result * 2u] = 0xe0701030u + result * 4u;
+        words[22u + result * 2u] = 0x80001001u + (result << 8u);
+    }
+    words[29] = 0xbf810000u;
+    return program;
+}
+
+std::vector<std::uint32_t> FormOperands(const PlaneForm& form, std::uint32_t x, std::uint32_t y) {
+    const auto real = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    const float center = (form.modifiers & FormGather) != 0u ? 1.0f : 0.5f;
+    std::vector<std::uint32_t> operands;
+    if ((form.modifiers & FormOffset) != 0u) operands.push_back(FormOffsetWord);
+    if ((form.modifiers & FormBias) != 0u) operands.push_back(real(2.0f));
+    if ((form.modifiers & FormDerivatives) != 0u) operands.insert(operands.end(), {real(32.0f), 0u, 0u, real(32.0f)});
+    operands.push_back(real((static_cast<float>(x) + center) / Side));
+    operands.push_back(real((static_cast<float>(y) + center) / Side));
+    if ((form.modifiers & FormLod) != 0u) operands.push_back(real(1.0f));
+    if ((form.modifiers & FormClamp) != 0u) operands.push_back(real(3.0f));
+    return operands;
+}
+
+std::array<std::uint32_t, 4> FormExpected(const PlaneForm& form, const std::vector<std::array<float, 4>>& samples, std::uint32_t x, std::uint32_t y) {
+    const bool offset = (form.modifiers & FormOffset) != 0u;
+    const auto first = [&](std::uint32_t dx, std::uint32_t dy) {
+        const auto pixel = ((y + dy + (offset ? FormOffsetY : 0u)) % Side) * Side + (x + dx + (offset ? FormOffsetX : 0u)) % Side;
+        return std::bit_cast<std::array<std::uint32_t, 4>>(samples[pixel * Samples]);
+    };
+    if ((form.modifiers & FormGather) == 0u) return first(0u, 0u);
+    return {first(0u, 1u)[0], first(1u, 1u)[0], first(1u, 0u)[0], first(0u, 0u)[0]};
+}
+
+void CheckFirstSampleForms(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, const std::vector<std::array<float, 4>>& samples, const std::string& what) {
+    static std::array<FormProgram, PlaneForms.size()> programs;
+    for (std::size_t index = 0; index < PlaneForms.size(); ++index) {
+        const auto& form = PlaneForms[index];
+        programs[index] = MakeFormProgram(form);
+        const auto& code = programs[index].words;
+        std::vector<std::uint32_t> userData;
+        const auto program = CompileProgram(device, code, texture, userData, PointMipSampler);
+        for (std::uint32_t first = 0; first < Side * Side; first += Threads) {
+            Buffer.fill(0xdeadbeefu);
+            for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+                const auto operands = FormOperands(form, (first + tid) % Side, (first + tid) / Side);
+                std::copy(operands.begin(), operands.end(), &Buffer[tid * Words]);
+            }
+            device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            device.WaitIdle();
+            for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+                const auto x = (first + tid) % Side;
+                const auto y = (first + tid) / Side;
+                const auto expected = FormExpected(form, samples, x, y);
+                std::array<std::uint32_t, 4> texel{};
+                std::copy_n(&Buffer[tid * Words + LoadResult], texel.size(), texel.begin());
+                char where[200];
+                std::snprintf(where, sizeof(where), "a DIM 2D %s of pixel (%u, %u) read %08x %08x %08x %08x, sample 0 gives %08x %08x %08x %08x", form.name, x, y, texel[0], texel[1], texel[2], texel[3], expected[0], expected[1], expected[2], expected[3]);
+                Require(texel == expected, std::string(where) + " " + what);
+            }
+        }
+    }
+}
+
 std::array<std::uint32_t, 8> CompressedDescriptor(const Block& block, std::uint32_t tileMode, std::uint64_t htile) {
     auto texture = TargetDescriptor(block, SampleShift, Format16161616Float, tileMode);
     const auto meta = htile >> 8u;
@@ -2988,6 +3099,8 @@ int main(int argc, char** argv) {
         CheckFirstSampleReads(*device, TargetDescriptor(block, SampleShift), drawn, true, "from the drawn 4x target");
         CheckFirstSampleReads(*device, TargetDescriptor(block, SampleShift), drawn, true, "from the drawn 4x target", AdjustedPlaneCode, "image_sample_a");
         std::puts("a DIM 2D image_sample_a read of a 4x color target returns each pixel's sample 0");
+        CheckFirstSampleForms(*device, TargetDescriptor(block, SampleShift), drawn, "from the drawn 4x target");
+        std::puts("DIM 2D clamped, biased, gradient and offset samples and gathers of a 4x color target return each pixel's sample 0");
         Draw(*device, state, 0, 2u, Unorm8PixelCode);
         const auto redrawn = LoadSamples(*device, block);
         Require(redrawn != drawn, "drawing the 4x target again with another color left its samples unchanged");
