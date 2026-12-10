@@ -134,6 +134,7 @@ public:
     bool CanPersistPipelineJournal() const;
     void SavePipelineCache();
     [[nodiscard]] Graphics::PipelineCacheSaveOutcome PublishPipelineCache();
+    void SealPipelineCache();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
     ~VulkanDevice();

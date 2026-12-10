@@ -219,7 +219,7 @@ public:
 
     bool Stopped() const { return stopped.load(std::memory_order_acquire); }
     std::uint64_t LowestBytes() const { return lowest.load(std::memory_order_acquire); }
-    bool SamplingFailed() const { return samplingFailed; }
+    bool SamplingFailed() const { return samplingFailed.load(std::memory_order_acquire); }
 
 private:
     void cancelDevice() {
@@ -237,7 +237,7 @@ private:
                 available = AvailableBytes();
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "pipeline warm: memory sampling failed: %s\n", error.what());
-                samplingFailed = true;
+                samplingFailed.store(true, std::memory_order_release);
                 stopped.store(true, std::memory_order_release);
                 cancelDevice();
                 return;
@@ -249,7 +249,7 @@ private:
                     bounds.Kill();
                 case AgcDriver::PipelineWarm::MemoryAction::Stop:
                     if (!stopped.exchange(true, std::memory_order_acq_rel)) {
-                        std::fprintf(stdout, "[pipeline-warm] %llu MiB free is under --stop-free-mib %llu: no new pipelines start; the ones being built finish and the cache is saved\n", static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(options.stopMiB));
+                        std::fprintf(stdout, "[pipeline-warm] %llu MiB free is under --stop-free-mib %llu: no new pipelines start; the ones being built finish and the cache is published\n", static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(options.stopMiB));
                         std::fflush(stdout);
                         cancelDevice();
                     }
@@ -267,7 +267,7 @@ private:
     std::mutex mutex;
     std::condition_variable wake;
     bool finished = false;
-    bool samplingFailed = false;
+    std::atomic<bool> samplingFailed{false};
     std::atomic<bool> stopped{false};
     std::atomic<std::uint64_t> lowest{UINT64_MAX};
     std::thread thread;
@@ -375,8 +375,10 @@ int Run(const Options& options) {
             if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, sourcePath, device, options.workers, [&] { return watchdog.Stopped(); });
             else totals = device.WarmPipelineJournal();
         }
-        if (!watchdog.Stopped() && !options.dryRun && (captured || AgcDriver::Graphics::PipelineJournalTotals().loadedHeaderValid)) {
+        if (!options.dryRun && !watchdog.SamplingFailed() && (captured || AgcDriver::Graphics::PipelineJournalTotals().loadedHeaderValid)) {
             publication = device.PublishPipelineCache();
+        } else {
+            device.SealPipelineCache();
         }
     }
     watchdog.Finish();
@@ -438,6 +440,7 @@ int main(int argc, char** argv) {
                          "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
+                         "The tool writes the pipeline cache only once, at the end, and prints whether it was saved, unchanged or failed; a run stopped for memory still writes what it built, and one whose memory sampling failed writes nothing.\n"
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs or journal records rejected and left unbuilt, 6 deferred inputs.\n";
             return Done;
         }

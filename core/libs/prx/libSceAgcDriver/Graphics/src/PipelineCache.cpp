@@ -386,6 +386,7 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
 PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, bool verifyUnchanged) try {
     using enum PipelineCacheSaveOutcome;
     if (path.empty() || readOnly || !saving) return Failed;
+    if (!verifyUnchanged && sealed.load(std::memory_order_acquire)) return Failed;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
         if (waitForPipelines) return;
@@ -396,6 +397,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         wake.notify_all();
     };
     std::lock_guard pathLock(pathMutex(path));
+    if (!verifyUnchanged && sealed.load(std::memory_order_acquire)) return Failed;
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
     std::size_t liveBytes = 0;
@@ -643,7 +645,12 @@ void PipelineCache::SaveNow() {
 }
 
 PipelineCacheSaveOutcome PipelineCache::Publish() {
+    Seal();
     return save(false, true, true);
+}
+
+void PipelineCache::Seal() {
+    sealed.store(true, std::memory_order_release);
 }
 
 void PipelineCache::SaveUnlessBusy() {

@@ -3315,6 +3315,10 @@ Graphics::PipelineCacheSaveOutcome VulkanDevice::PublishPipelineCache() {
     return Graphics::PipelineCacheSaveOutcome::Failed;
 }
 
+void VulkanDevice::SealPipelineCache() {
+    if (state->pipelineCache) state->pipelineCache->Seal();
+}
+
 bool VulkanDevice::ProbesPipelineCompiles() const {
     return state->probeCompiles;
 }

@@ -86,6 +86,7 @@ public:
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
     void SaveNow();
     [[nodiscard]] PipelineCacheSaveOutcome Publish();
+    void Seal();
     void SaveUnlessBusy();
     static std::uint64_t MappedSaves();
     static std::uint64_t MappedSaveWindows();
@@ -136,6 +137,7 @@ private:
     std::condition_variable wake;
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
+    std::atomic<bool> sealed{false};
     std::thread saver;
 };
 

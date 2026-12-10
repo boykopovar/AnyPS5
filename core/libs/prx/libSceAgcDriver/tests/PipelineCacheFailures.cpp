@@ -645,6 +645,15 @@ int main(int argc, char** argv) {
         Check(creations == before, "a cache read back and merged the file its own first save wrote");
         cache.reset();
         Check(caches.empty(), "the first-save test leaked Vulkan objects");
+        const auto kept = Read(file);
+        {
+            PipelineCache shrunk(context, properties);
+            Grow(shrunk.Handle(), 64);
+            Check(shrunk.Publish() == SaveOutcome::Failed, "publishing a cache smaller than the file it loaded was not reported failed");
+            Check(Read(file) == kept, "publishing a smaller cache replaced the file it loaded");
+        }
+        Check(Read(file) == kept, "a published cache saved again at teardown");
+        Check(caches.empty(), "the minimum-size publication test leaked Vulkan objects");
         std::puts("first-save: the save after a cache's first one in a new folder wrote the file without reading it back");
         return 0;
     }
