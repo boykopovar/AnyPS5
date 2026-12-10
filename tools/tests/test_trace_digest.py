@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 from functools import lru_cache
 import gzip
@@ -366,6 +367,16 @@ class TraceJsonNestingTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), original)
 
 class TraceDigestTests(unittest.TestCase):
+    def test_standalone_capture_includes_the_final_present_interval(self):
+        events = [
+            complete(1, "Driver.Packet", 1000, 4000),
+            {"name": "present", "ph": "i", "ts": 0, "args": {"present": 600}},
+            {"name": "present window end", "ph": "i", "ts": 16000},
+        ]
+        result = trace_digest.digest(trace_digest.Trace(events))
+        self.assertEqual((result["frames"], result["window_ms"]), (1, 16.0))
+        self.assertEqual(result["slowest_frames"][0]["present"], 600)
+
 
     def test_summary_symlink_loop_is_reported_without_traceback(self):
         loop = Path(self.directory.name) / "loop.jsonl"
@@ -884,6 +895,18 @@ class TraceDigestTests(unittest.TestCase):
                     data = text.encode(encoding)
                     trace.write_bytes(gzip.compress(data) if trace.suffix == ".gz" else data)
                     self.assertEqual(self.json_output(trace), expected)
+
+    def test_utf16_bom_plain_trace_matches_native_gzip(self):
+        events = [dict(event, args={"name": "worker \u03a9"}) if event["name"] == "thread_name" and event["tid"] == 1
+                  else event for event in EVENTS]
+        text = json.dumps({"traceEvents": events}, ensure_ascii=False)
+        self.trace.write_bytes(gzip.compress(text.encode("utf-8")))
+        expected = self.json_output(self.trace)
+        plain = self.trace.with_suffix("")
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            with self.subTest(encoding=encoding):
+                plain.write_bytes(bom + (text + "\r\n").encode(encoding))
+                self.assertEqual(self.json_output(plain), expected)
 
     def test_utf8_bom_summary_preserves_the_digest(self):
         expected = self.json_output(self.trace)

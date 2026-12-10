@@ -1,6 +1,7 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include "Ngs2Test.hpp"
 
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -698,7 +699,6 @@ static void TestCustomRackChecks() {
     option.custom_rack_option.module[1] = good.custom_rack_option.module[0];
     option.custom_rack_option.module[1].dest_buffer_id = 1;
     Require(create(option) == SCE_NGS2_ERROR_INVALID_BUFFER_INDEX);
-    Require(CreateThrows<std::runtime_error>(BuiltInRackOption(userFx2, 0x1d, nullptr, 0)));
 
     option = good;
     option.custom_rack_option.num_buffers = 0;
@@ -970,10 +970,13 @@ static void TestCustomDelayOptionErrors(std::uint32_t count) {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
-static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
+static void TestCustomDelay(std::uint32_t count, const DelayOption& delay, bool useDefault = false) {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
     auto option = DelayRackOption(delay, count);
+    if (useDefault) {
+        for (std::uint32_t index = 0; index < count; ++index) option.custom_rack_option.module[index].option = nullptr;
+    }
     const auto rack = CustomRack(system, option);
     const auto custom = Voice(rack);
     Control(custom, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
@@ -1026,12 +1029,14 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
             const auto delaySystem = CreateSystem();
             const auto delayMaster = Mastering(delaySystem, 2);
             auto delayOpt = DelayRackOption(delay, 1);
+            if (useDefault) delayOpt.custom_rack_option.module[0].option = nullptr;
             const auto delayRack = CustomRack(delaySystem, delayOpt);
             const auto delayVoice = Voice(delayRack);
             Control(delayVoice, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
             Patch(delayVoice, delayMaster);
             Event(delayVoice, SCE_NGS2_VOICE_EVENT_PLAY);
-            Control(delayVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY, Ngs2CustomVoiceDelayParam{{}, 0, delayMs, 0.0f, 0.5f, 0.0f});
+            const auto tapIndex = useDefault ? 7u : 0u;
+            Control(delayVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY, Ngs2CustomVoiceDelayParam{{}, tapIndex, delayMs, 0.0f, 0.5f, 0.0f});
             std::vector<std::int16_t> impulse(Grain * 2 * 2, 0);
             impulse[0] = 16384;
             impulse[1] = 16384;
@@ -1052,9 +1057,6 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
     Require(CreateThrows<std::runtime_error>(option));
     option.custom_rack_option.module[0].state_size = 0;
     option.custom_rack_option.module[0].state_offset = 4;
-    Require(CreateThrows<std::runtime_error>(option));
-    option.custom_rack_option.module[0].state_offset = 0;
-    option.custom_rack_option.module[0].option = nullptr;
     Require(CreateThrows<std::runtime_error>(option));
     Ngs2CustomSamplerRackOption samplerOption{};
     samplerOption.custom_rack_option = DelayRackOption(delay, count).custom_rack_option;
@@ -1821,14 +1823,42 @@ static void TestMasteringPeakMeterState() {
     }
     Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 1, 0}) == SCE_NGS2_OK);
     Require(sceNgs2VoiceGetState(voice, header, 8) == SCE_NGS2_OK);
-    bool threw = false;
-    try {
-        sceNgs2VoiceGetState(voice, header, 172);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    const auto readWord = [&](std::size_t offset) {
+        std::uint32_t word = 0;
+        std::memcpy(&word, state.data() + offset, sizeof(word));
+        return word;
+    };
+    const auto readLevel = [&](std::size_t index) { return std::bit_cast<float>(readWord(16 + index * sizeof(float))); };
+    const auto peakOutput = RenderChannels(fixture.system, 2);
+    Require(peakOutput[(Grain - 1) * 2] == 0.5f);
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 2 && readLevel(0) == 0.5f && readLevel(1) == 0.0f && readLevel(2) == 0.5f);
+    Require(readLevel(3) == 0.0f);
+    Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 2, 0}) == SCE_NGS2_OK);
+    const auto rmsOutput = RenderChannels(fixture.system, 2);
+    float squares = 0.0f;
+    for (std::uint32_t sample = 0; sample < Grain; ++sample) squares += rmsOutput[2 * sample] * rmsOutput[2 * sample];
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 2 && std::abs(readLevel(0) - std::sqrt(squares / Grain)) < 1e-6f);
+    Require(readLevel(1) == 0.0f && readLevel(2) == readLevel(0));
+    Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 0, 0}) == SCE_NGS2_OK);
+    RenderChannels(fixture.system, 2);
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 0 && readLevel(0) == 0.0f && readLevel(2) == 0.0f);
     fixture.Destroy();
+
+    const MasteringFixture upstreamMeter(ModulesRackOption(2, 176, {{0x18, 20, 156}, {0x17, 0, 0}}), 2, 0);
+    Ngs2CustomVoiceChannelMixerParam matrix{};
+    matrix.level[0][0] = 0.25f;
+    Require(MasteringControl(upstreamMeter.voice, 0x40001701, matrix) == SCE_NGS2_OK);
+    Require(MasteringControl(upstreamMeter.voice, 0x40001800, Ngs2VoicePeakMeterParam{{}, 1, 0}) == SCE_NGS2_OK);
+    const auto attenuated = RenderChannels(upstreamMeter.system, 2);
+    Require(attenuated[(Grain - 1) * 2] == 0.125f);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 172) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 176) == SCE_NGS2_OK);
+    Require(readWord(16) == 0 && std::bit_cast<float>(readWord(20)) == 0.5f && readWord(24) == 0);
+    Require(readWord(172) == 2);
+    upstreamMeter.Destroy();
 
     const MasteringFixture plain(ModulesRackOption(2, 16, {{0x17, 0, 0}}), 2, 0);
     Require(sceNgs2VoiceGetState(plain.voice, header, 172) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
@@ -1887,6 +1917,7 @@ int main() {
             TestCustomDelay(count, delay);
         }
     }
+    TestCustomDelay(1, DelayOption{20, 1, 8, 20000.0f, 0}, true);
     TestCustomConvolution(Grain);
     TestCustomConvolution(192);
     TestUserFxChain();

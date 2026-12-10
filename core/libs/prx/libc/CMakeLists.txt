@@ -250,6 +250,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtmsg.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Uuid.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Getwd.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Confstr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/StringList.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtcheck.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Ftok.cpp

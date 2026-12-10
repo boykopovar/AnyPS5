@@ -1150,15 +1150,24 @@ std::uint64_t TextureService::currentBudget() {
 
 bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::span<const std::uint64_t> kept) {
     std::set<DeviceImageKeys::Key> protectedKeys;
+    std::set<DeviceImageKeys::Key> protectedImages;
+    const auto imageOf = [](DeviceImageKeys::Key key) {
+        std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
+        return key;
+    };
     for (const auto& [id, tracked] : tables) {
         if (tracked.lastUsed < idleBefore && std::find(kept.begin(), kept.end(), id) == kept.end()) continue;
         for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-            for (const auto& key : recordKeys(tracked, record)) protectedKeys.insert(key);
+            for (const auto& key : recordKeys(tracked, record)) {
+                protectedKeys.insert(key);
+                if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass) protectedImages.insert(imageOf(key));
+            }
         }
     }
     std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> idle;
     for (const auto& [key, entry] : entries) {
         if (entry.lastUsed >= idleBefore || protectedKeys.contains(key) || retiring.contains(key)) continue;
+        if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass && protectedImages.contains(imageOf(key))) continue;
         if (keepRecent && frame - entry.createdFrame < options.keepPresents) {
             ++totals.keptRecent;
             continue;
@@ -1363,8 +1372,8 @@ std::uint64_t TextureService::PresentSerial(Recorder& recorder) {
     const auto counts = table.Totals();
     std::lock_guard lock(mutex);
     if (counts.rings == lastRings) return 0u;
-    lastRings = counts.rings;
     recorder.Submit();
+    lastRings = counts.rings;
     return recorder.Submissions();
 }
 
