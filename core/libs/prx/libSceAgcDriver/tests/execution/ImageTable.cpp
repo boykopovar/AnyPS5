@@ -1185,6 +1185,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Keys[0] = 1;
             Keys[1] = 0;
             const auto activeFloatSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
+            Require(activeFloatSampler.bindlessHeap == BindlessHeap(), pair + ": the border table pair did not use the requested image path");
             if (activeFloatSampler.bindlessHeap && border == 2u) {
                 requireFault(activeFloatSampler, "opaque white border needs texture-format-aware border conversion", pair + " single-channel float border");
                 continue;
@@ -1208,6 +1209,8 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         }
         SetRecord(0, PointClamp, floatImage);
         SetRecord(1, sampler, floatImage);
+        Keys[0] = 1;
+        Keys[1] = 0;
         const auto inactiveExec = Run(device, TableCutCode, 1, Lanes, 64);
         Require(inactiveExec.bindlessHeap || Holds(inactiveExec.samplerTable, sampler), name + ": the EXEC-clear border S# was not included in the snapshot");
         Require(!Faulted(inactiveExec) && std::all_of(inactiveExec.words.begin(), inactiveExec.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), name + ": the EXEC-clear border S# faulted or wrote output:\n" + inactiveExec.log);
