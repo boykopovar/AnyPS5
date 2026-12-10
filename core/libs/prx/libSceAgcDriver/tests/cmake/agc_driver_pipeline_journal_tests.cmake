@@ -51,4 +51,28 @@ if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIS
     if(WIN32)
         set_tests_properties(agc_driver_pipeline_journal_bindless_switch PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_pipeline_journal_cache_switches COMMAND agc_driver_pipeline_journal_tests --cache-switches)
+    set_tests_properties(agc_driver_pipeline_journal_cache_switches PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_journal_cache_switches PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
+    add_test(NAME agc_driver_pipeline_retranslate_compute COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -P "${CMAKE_CURRENT_LIST_DIR}/../PipelineRetranslate.cmake")
+    add_test(NAME agc_driver_pipeline_retranslate_graphics COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -DKIND=graphics
+        -P "${CMAKE_CURRENT_LIST_DIR}/../PipelineRetranslate.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()

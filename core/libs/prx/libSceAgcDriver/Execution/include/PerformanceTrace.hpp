@@ -670,6 +670,10 @@ public:
             event("present", "i", presents[index], presenter + 1);
             output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index) + "}}";
         }
+        if (presents.size() > 1) {
+            event("present window end", "i", presents.back(), presenter + 1);
+            output += ",\"s\":\"g\"}";
+        }
         output += "\n]}\n";
         return output;
     }
