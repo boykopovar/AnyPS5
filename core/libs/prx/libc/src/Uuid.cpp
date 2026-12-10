@@ -279,7 +279,14 @@ extern "C" void APS5_VABI uuid_to_string_nid_postfix(const GuestUuid* guestUuid,
             static_cast<unsigned int>(uuid->node[5]));
     }
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(text, &buffer, sizeof(buffer));
+    bool copied = false;
+    try {
+        copied = GuestCopyOut_nid_no_patch(text, &buffer, sizeof(buffer));
+    } catch (...) {
+        errno = savedErrno;
+        if (buffer != nullptr) free_nid_postfix(buffer);
+        throw;
+    }
     errno = savedErrno;
     if (!copied) {
         if (buffer != nullptr) free_nid_postfix(buffer);
