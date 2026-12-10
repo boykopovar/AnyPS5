@@ -9422,6 +9422,11 @@ void verifyMeshConfiguration() {
     ShaderMeshInputInfo points;
     points.inputPrimitive = 1u;
     require(lines.InputPrimitiveSize() == 2u && lines.InputPrimitiveStep() == 2u && points.InputPrimitiveSize() == 1u && points.InputVertexCount(5u) == 5u, "line or point subgroup sizes changed");
+    for (const std::uint32_t primitive : {7u, 17u}) {
+        ShaderMeshInputInfo rect;
+        rect.inputPrimitive = primitive;
+        require(rect.InputPrimitiveSize() == 3u && rect.InputPrimitiveStep() == 3u && rect.InputVertexCount(21u) == 63u && rect.InputPrimitiveCount(63u) == 21u && rect.InputPrimitiveCount(2u) == 0u && rect.InputVertexCount(0u) == 0u, "rect-list subgroup sizes changed");
+    }
 
     static constexpr std::array<std::uint32_t, 1> code{0xbf810000u};
     RecompileRequest request{};
