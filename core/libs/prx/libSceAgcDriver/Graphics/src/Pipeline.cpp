@@ -1925,9 +1925,12 @@ void reportPipelines(PipelineStore& store) {
     store.hits = store.misses = store.uncached = store.evicted = 0;
 }
 
+constexpr std::size_t TracedFirstUses = 65536;
+
 struct PipelineIdUses {
     std::mutex mutex;
     std::unordered_set<std::string> ids;
+    bool full = false;
 };
 
 thread_local bool deferredBuildWorker = false;
@@ -1947,6 +1950,14 @@ void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) noexcep
     try {
         auto& uses = pipelineIdUses();
         std::lock_guard lock(uses.mutex);
+        if (uses.ids.size() >= TracedFirstUses) {
+            if (uses.full) return;
+            uses.full = true;
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "(%zu graphics IDs tracked; later first uses are not traced)", TracedFirstUses);
+            TracePipelineId("first-use", "unknown", "untracked", detail);
+            return;
+        }
         if (uses.ids.insert(std::string(id.data())).second) TracePipelineId("first-use", id.data(), result);
     } catch (...) {
     }
@@ -2462,6 +2473,7 @@ void ClearCachedPipelines(VkDevice device) {
     if (auto* uses = createdPipelineIdUses.load(std::memory_order_acquire)) {
         std::lock_guard usesLock(uses->mutex);
         uses->ids.clear();
+        uses->full = false;
     }
 }
 

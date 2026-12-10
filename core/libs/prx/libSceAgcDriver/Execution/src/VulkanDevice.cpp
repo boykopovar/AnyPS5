@@ -606,17 +606,37 @@ Graphics::PipelineIdText ComputePipelineIdOf(const ComputePipelineKey& key) noex
     return Graphics::ComputePipelineId(key.identity.high, key.identity.low, key.pushConstants);
 }
 
-const char* ComputeFirstUse(std::set<ComputePipelineKey>& used, bool probing, const ComputePipelineKey& key, const char* outcome) noexcept {
+constexpr std::size_t TracedComputeFirstUses = 65536;
+constexpr char ComputeFirstUsesFull[] = "untracked";
+
+struct ComputeFirstUses {
+    std::set<ComputePipelineKey> keys;
+    bool full = false;
+};
+
+const char* ComputeFirstUse(ComputeFirstUses& used, bool probing, const ComputePipelineKey& key, const char* outcome) noexcept {
     if (probing || !Graphics::PipelineIdsTraced() || key.identity.Empty() || buildingAhead) return nullptr;
+    if (used.keys.size() >= TracedComputeFirstUses) {
+        if (used.full) return nullptr;
+        used.full = true;
+        return ComputeFirstUsesFull;
+    }
     try {
-        return used.insert(key).second ? outcome : nullptr;
+        return used.keys.insert(key).second ? outcome : nullptr;
     } catch (...) {
         return nullptr;
     }
 }
 
 void TraceComputeFirstUse(const ComputePipelineKey& key, const char* outcome) noexcept {
-    if (outcome != nullptr) Graphics::TracePipelineId("first-use", ComputePipelineIdOf(key).data(), outcome);
+    if (outcome == nullptr) return;
+    if (outcome == ComputeFirstUsesFull) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "(%zu compute IDs tracked on this device; later first uses are not traced)", TracedComputeFirstUses);
+        Graphics::TracePipelineId("first-use", "unknown", "untracked", detail);
+        return;
+    }
+    Graphics::TracePipelineId("first-use", ComputePipelineIdOf(key).data(), outcome);
 }
 
 void TraceComputeLoad(const ComputePipelineKey& key, const char* outcome, const char* detail) noexcept {
@@ -950,7 +970,7 @@ struct VulkanDevice::State {
     std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesFailed;
-    std::set<ComputePipelineKey> computeFirstUses;
+    ComputeFirstUses computeFirstUses;
     std::set<ComputePipelineKey> computeReplayJoins;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
