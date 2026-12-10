@@ -23,10 +23,10 @@ std::uint32_t* WriteDma(CommandBuffer* buffer, bool compute, std::uint8_t engine
     dst &= 0xfu;
     dstCachePolicy &= 3u;
     srcCachePolicy &= 3u;
-    CheckBits(waitForPrevious, 1, function);
-    CheckBits(writeConfirm, 1, function);
-    CheckBits(blockEngine, 1, function);
-    CheckBits(numBytes, 0x3ffffffu, function);
+    waitForPrevious &= 1u;
+    writeConfirm &= 1u;
+    blockEngine &= 1u;
+    numBytes &= 0x3ffffffu;
     if (src == 0x14u || src == 0x24u || (!compute && src == 0x64u) || (compute && src == 0x25u)) {
         const auto slot = src == 0x14u ? 0u : src == 0x24u ? 1u : 2u;
         srcAddress = (engine == 1 ? 0x30148u : 0x30174u) + slot * 8u;

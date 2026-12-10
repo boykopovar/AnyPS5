@@ -104,7 +104,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/AppMetadata/src/ParamSfoParser.cpp
 )
 if(BUILD_TESTING)
-    target_compile_definitions(libkernel PRIVATE APS5_MQUEUE_TESTING)
+    target_compile_definitions(libkernel PRIVATE APS5_MQUEUE_TESTING APS5_SLEEP_HOLD_TESTING)
 endif()
 if(APPLE)
     target_link_libraries(libkernel PRIVATE "-framework CoreFoundation")
