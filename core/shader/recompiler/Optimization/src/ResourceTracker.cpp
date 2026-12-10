@@ -1129,13 +1129,25 @@ private:
     }
 
     bool ReadAtHandle(IrValue& value) const {
+        constexpr std::size_t MaxOffsetChecks = 4096;
         std::vector<IrValue*> leaves;
         std::vector<IrValue*> phis;
         DwordLeaves(value, leaves, phis);
+        if (leaves.empty()) return true;
+        std::vector<IrValue*> offsets;
+        for (const IrValue* leaf : leaves) {
+            IrValue* at = leaf->Argument(1)->Resolve();
+            if (at->Parent() != nullptr && std::ranges::find(offsets, at) == offsets.end()) offsets.push_back(at);
+        }
+        std::vector<decltype(value.Parent())> blocks;
         for (const IrValue* phi : phis) {
-            for (const IrValue* leaf : leaves) {
-                IrValue* at = leaf->Argument(1)->Resolve();
-                if (phi->Parent() == nullptr || (at->Parent() != nullptr && (at->Parent() == phi->Parent() || !AvailableAt(at, phi->Parent())))) return false;
+            if (phi->Parent() == nullptr) return false;
+            if (std::ranges::find(blocks, phi->Parent()) == blocks.end()) blocks.push_back(phi->Parent());
+        }
+        if (offsets.size() * blocks.size() > MaxOffsetChecks) return false;
+        for (const auto block : blocks) {
+            for (IrValue* at : offsets) {
+                if (at->Parent() == block || !AvailableAt(at, block)) return false;
             }
         }
         return true;
@@ -2802,11 +2814,16 @@ private:
                 }
             }
         }
+        std::unordered_map<const IrValue*, bool> tableFeeds;
         for (const auto& plan : m_tableColumns) {
             for (std::size_t index = 0; index < plan.reads.size(); index++) {
                 const IrValue* read = plan.reads[index];
-                std::vector<const IrValue*> visited;
-                if (FeedsOnlyTables(*read, visited) && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
+                std::unordered_set<const IrValue*> visited;
+                const bool onlyTables = FeedsOnlyTables(*read, visited, tableFeeds);
+                if (onlyTables) {
+                    for (const IrValue* phi : visited) tableFeeds.emplace(phi, true);
+                }
+                if (onlyTables && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
                     m_tablePlanningReads.push_back(read);
                     m_tablePlanningMemory.push_back(plan.memory[index]);
                 }
@@ -2839,11 +2856,12 @@ private:
 
     void RemoveDeadPhiWebs(const std::vector<IrValue*>& roots) {
         std::vector<IrValue*> web;
+        std::unordered_set<const IrValue*> inWeb;
         std::vector<IrValue*> pending = roots;
         while (!pending.empty()) {
             IrValue* phi = pending.back()->Resolve();
             pending.pop_back();
-            if (!phi->IsPhi() || phi->Parent() == nullptr || std::ranges::find(web, phi) != web.end()) continue;
+            if (!phi->IsPhi() || phi->Parent() == nullptr || !inWeb.insert(phi).second) continue;
             web.push_back(phi);
             for (IrValue* argument : phi->Arguments()) {
                 if (argument != nullptr) pending.push_back(argument);
@@ -2856,7 +2874,7 @@ private:
         }
         std::vector<IrValue*> observed;
         for (IrValue* phi : web) {
-            if (controls.contains(phi) || std::ranges::any_of(phi->Uses(), [&](const IrValue* user) { return std::ranges::find(web, user) == web.end(); })) observed.push_back(phi);
+            if (controls.contains(phi) || std::ranges::any_of(phi->Uses(), [&](const IrValue* user) { return !inWeb.contains(user); })) observed.push_back(phi);
         }
         std::unordered_set<const IrValue*> live(observed.begin(), observed.end());
         while (!observed.empty()) {
@@ -2864,7 +2882,7 @@ private:
             observed.pop_back();
             for (IrValue* argument : phi->Arguments()) {
                 IrValue* resolved = argument != nullptr ? argument->Resolve() : nullptr;
-                if (resolved != nullptr && std::ranges::find(web, resolved) != web.end() && live.insert(resolved).second) observed.push_back(resolved);
+                if (resolved != nullptr && inWeb.contains(resolved) && live.insert(resolved).second) observed.push_back(resolved);
             }
         }
         std::vector<IrValue*> dead;
@@ -2880,13 +2898,15 @@ private:
         }
     }
 
-    bool FeedsOnlyTables(const IrValue& value, std::vector<const IrValue*>& visited) const {
+    bool FeedsOnlyTables(const IrValue& value, std::unordered_set<const IrValue*>& visited, std::unordered_map<const IrValue*, bool>& known) const {
         return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
             if (FindTableColumn(*user) != nullptr) return true;
             if (!user->IsPhi()) return false;
-            if (std::ranges::find(visited, user) != visited.end()) return true;
-            visited.push_back(user);
-            return FeedsOnlyTables(*user, visited);
+            if (const auto found = known.find(user); found != known.end()) return found->second;
+            if (!visited.insert(user).second) return true;
+            const bool only = FeedsOnlyTables(*user, visited, known);
+            if (!only) known.emplace(user, false);
+            return only;
         });
     }
 
