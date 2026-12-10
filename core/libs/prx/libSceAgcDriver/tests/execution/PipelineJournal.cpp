@@ -400,6 +400,30 @@ Totals Snapshot() {
     return {AgcDriver::Graphics::PipelineJournalTotals(), AgcDriver::Graphics::PipelineStoreTotals()};
 }
 
+void DeviceFingerprintTests() {
+    VkPhysicalDeviceProperties properties{};
+    properties.vendorID = 0x10deu;
+    properties.deviceID = 0x2684u;
+    properties.driverVersion = 0x12345678u;
+    properties.pipelineCacheUUID[0] = 0x12u;
+    properties.pipelineCacheUUID[VK_UUID_SIZE - 1u] = 0x9cu;
+    const auto fingerprint = AgcDriver::Graphics::PipelineJournalDeviceFingerprint(properties);
+    for (std::uint32_t byte = 0; byte < VK_UUID_SIZE; ++byte) {
+        auto otherUuid = properties;
+        otherUuid.pipelineCacheUUID[byte] ^= 0xffu;
+        Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherUuid) == fingerprint, "the journal fingerprint changed with the pipeline cache UUID");
+    }
+    auto otherVendor = properties;
+    otherVendor.vendorID ^= 1u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherVendor) != fingerprint, "the journal fingerprint did not change with the vendor ID");
+    auto otherDevice = properties;
+    otherDevice.deviceID ^= 1u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDevice) != fingerprint, "the journal fingerprint did not change with the device ID");
+    auto otherDriver = properties;
+    otherDriver.driverVersion ^= 1u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDriver) != fingerprint, "the journal fingerprint did not change with the driver version");
+}
+
 void JournalTests() {
     using namespace NarrowConstantStoreFixture;
     Require(AgcDriver::Graphics::PipelineJournalEnabled(), "the pipeline journal is disabled although the shader cache directory is set");
@@ -1246,6 +1270,11 @@ int PipelineCacheSwitchTests() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--fingerprint") {
+            DeviceFingerprintTests();
+            std::puts("pipeline journal device fingerprint passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--background-fallback") {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
