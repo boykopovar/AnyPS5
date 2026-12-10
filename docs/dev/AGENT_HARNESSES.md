@@ -15,6 +15,7 @@ AGENTS.md is the source. A tool-specific file only points to it. A copy of the r
 | Claude Code older than 2.1.277 | CLAUDE.md files only | The same `CLAUDE.local.md`. |
 | OpenAI Codex | AGENTS.md from the Git root down to the working directory. The total is capped at 32 KiB by default (`project_doc_max_bytes`), and a directory's `AGENTS.override.md` takes priority over its `AGENTS.md`. | None. Keep AGENTS.md well under the cap. |
 | GitHub Copilot | AGENTS.md; support varies by client. In VS Code, an AGENTS.md outside the workspace root is off by default. | None. |
+| Gemini CLI | `GEMINI.md` by default; the file names are set by `context.fileName` in `settings.json` | In `~/.gemini/settings.json`, or in an uncommitted `.gemini/settings.json` in the clone, set `"context": {"fileName": ["AGENTS.md", "GEMINI.md"]}`. |
 
 Do not commit `CLAUDE.md`, `.github/copilot-instructions.md` or another file named after a tool. [tools/check_conventions.py](../../tools/check_conventions.py) rejects agent-named files and Markdown files outside the documentation paths, but it accepts a file under `docs/dev`, so the check does not catch every agent file. Keep local instruction files out of git, for example with an entry in `.git/info/exclude`. For a harness not listed here, add a row only after its documentation names the file it reads.
 
@@ -34,5 +35,6 @@ An agent follows the same rules as a contributor. Items 2, 3 and 4 restate [CONT
 6. *Recommendation:* read the pull request for instructions about testing before a run on a platform, and report the run as `docs/dev/TEST_REPORTS.md` describes (added by #29972).
 7. *Recommendation:* open a pull request or an issue, or comment on a pull request, only when the contributor who runs the agent asks for it.
 8. *Recommendation:* run `git status` before every commit, and do not commit local tool files: settings, memory, local agent definitions or local instruction files.
+9. *Recommendation:* give each agent session that runs at the same time as another its own Git worktree and build directory, so one session does not switch the branch, submodules or build tree under another.
 
 The pull request keeps its `AI-assisted` line. A harness may also add a commit trailer that names the agent and the model; that trailer does not replace the field.
