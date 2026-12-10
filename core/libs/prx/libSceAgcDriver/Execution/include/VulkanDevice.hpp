@@ -97,6 +97,7 @@ public:
         std::uint64_t skipped = 0;
         std::uint64_t refused = 0;
         std::uint64_t cancelled = 0;
+        std::uint64_t failed = 0;
         double longestMilliseconds = 0;
     };
     PipelineWarmTotals WarmPipelineJournal();

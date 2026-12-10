@@ -94,6 +94,36 @@ class AbSplitTests(unittest.TestCase):
                         self.assertEqual(run.stdout, "")
                         self.assertIn("profiling output dropped chunks", run.stderr)
 
+    def test_missing_begin_before_a_future_settlement_is_rejected(self):
+        original = log()
+        missing = next(index for index, line in enumerate(original) if line.startswith("[ab] phase B 1 begins"))
+        settlement = next(index for index, line in enumerate(original) if line.startswith("[ab] phase B 1 settled"))
+        for end in (settlement + 1, len(original)):
+            lines = original[:missing] + original[missing + 1:end]
+            with self.subTest(end=end):
+                with self.assertRaisesRegex(ValueError, "phase B 1 settled does not match active phase A 0"):
+                    ab_split.split(lines)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "missing-begin.log"
+                    path.write_text("".join(lines), encoding="utf-8")
+                    for script, flags in (("ab_split.py", []), ("ab_split.py", ["--json"]), ("ab_split_csv.py", [])):
+                        with self.subTest(script=script, flags=flags):
+                            run = subprocess.run([sys.executable, str(Path(ab_split.__file__).with_name(script)), str(path), *flags],
+                                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+                            self.assertEqual(run.returncode, 2)
+                            self.assertEqual(run.stdout, "")
+                            self.assertIn("phase B 1 settled does not match active phase A 0", run.stderr)
+                            self.assertNotIn("Traceback", run.stderr)
+
+    def test_a_late_settlement_from_an_earlier_phase_is_ignored(self):
+        original = log()
+        current = next(index for index, line in enumerate(original) if line.startswith("[ab] phase A 2 settled"))
+        for marker in ("[ab] phase B 1 settled at present 142 (t 42.000 s)\n",
+                       "[ab] phase B 2 settled at present 182 (t 72.000 s)\n"):
+            with self.subTest(marker=marker):
+                lines = original[:current + 1] + [marker] + original[current + 1:]
+                self.assertEqual(ab_split.split(lines), ab_split.split(original))
+
     def test_noise_uses_only_consecutive_phase_indices(self):
         for indices, expected in (((0, 1, 2), 30.0), ((0, 3, 4), 20.0),
                                   ((0, 1, 4), 40.0), ((0, 3, 6), None),

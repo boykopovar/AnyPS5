@@ -114,6 +114,36 @@ Key Combined(const Key& part, const Key& context) {
 
 }
 
+std::string_view PipelineLibraryPathName(PipelineLibraryPath path) {
+    constexpr std::array<std::string_view, static_cast<std::size_t>(PipelineLibraryPath::Count)> names{
+        "library",
+        "unsupported",
+        "rasterizer-discard",
+        "executable-info",
+        "tessellation-without-cache",
+        "depth-bias-per-face",
+        "rect-list",
+        "barycentric-patches",
+        "alternate-alpha",
+        "function-lds-buffer",
+        "mesh-window",
+        "interlock-epilog",
+        "geometry-stage",
+        "empty-identity",
+    };
+    const auto index = static_cast<std::size_t>(path);
+    Require(index < names.size(), "unknown pipeline library path");
+    return names[index];
+}
+
+void CountPipelineLibraryPath(VkDevice device, PipelineLibraryPath path) {
+    const auto index = static_cast<std::size_t>(path);
+    Require(index < static_cast<std::size_t>(PipelineLibraryPath::Count), "unknown pipeline library path");
+    auto& store = Libraries();
+    std::lock_guard lock(store.mutex);
+    ++store.devices[device].counters.paths[index];
+}
+
 std::span<const VkDynamicState> PipelineLibraryDynamicStates() {
     return dynamicStates;
 }
@@ -121,7 +151,8 @@ std::span<const VkDynamicState> PipelineLibraryDynamicStates() {
 VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPipelineCreateInfo& info, const VkPipelineRenderingCreateInfoKHR& rendering, const VkPipelineLayoutCreateInfo& layout, const PipelineLibraryKeys& keys, PipelineLibraryShaderBytes shaderBytes, std::shared_ptr<OptimizedPipeline>* optimized, bool partsOnly, std::span<VkShaderModule> modules) {
     Require(info.renderPass == VK_NULL_HANDLE && info.pDynamicState != nullptr, "pipeline library parts need dynamic rendering and the library dynamic states");
     const bool split = (layout.flags & VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT) != 0;
-    Require(!split || (layout.setLayoutCount == 2u && layout.pSetLayouts != nullptr && ((keys.preRasterizationSets | keys.fragmentSets) & ~3u) == 0u), "split pipeline library layout requires two descriptor set slots and a valid mask");
+    const auto librarySets = keys.preRasterizationSets | keys.fragmentSets;
+    Require(!split || (layout.setLayoutCount >= 2u && layout.setLayoutCount < 32u && layout.pSetLayouts != nullptr && librarySets == (1u << layout.setLayoutCount) - 1u), "split pipeline library layout requires at least two descriptor set slots, each declared by a library");
     auto& store = Libraries();
     std::unique_lock lock(store.mutex);
     ++store.activeBuilds[context.device];
@@ -144,9 +175,10 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         auto found = device.layouts.find(key);
         if (found != device.layouts.end()) return found->second;
         auto info = layout;
-        std::array<VkDescriptorSetLayout, 2> sets{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        std::vector<VkDescriptorSetLayout> sets;
         if (mask.has_value()) {
-            for (std::uint32_t set = 0; set < sets.size(); ++set) {
+            sets.assign(info.setLayoutCount, VK_NULL_HANDLE);
+            for (std::uint32_t set = 0; set < info.setLayoutCount; ++set) {
                 if ((*mask & (1u << set)) != 0u) sets[set] = layout.pSetLayouts[set];
             }
             info.pSetLayouts = sets.data();
@@ -262,7 +294,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         }
         VkPipeline handle = VK_NULL_HANDLE;
         lock.unlock();
-        const VkResult created = PipelineCompileMemory().Compile(partBytes[part], "vkCreateGraphicsPipelines library", [&] {
+        const VkResult created = PipelineCompileMemory(context.compileMemory).Compile(partBytes[part], "vkCreateGraphicsPipelines library", [&] {
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
             return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
         });
@@ -307,7 +339,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
     create.layout = info.layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     lock.unlock();
-    Check(PipelineCompileMemory().Compile(0, "vkCreateGraphicsPipelines link", [&] {
+    Check(PipelineCompileMemory(context.compileMemory).Compile(0, "vkCreateGraphicsPipelines link", [&] {
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
         return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &pipeline);
     }), "vkCreateGraphicsPipelines link");
@@ -323,8 +355,11 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         const auto cache = context.pipelineCache;
         const auto cacheSynchronization = context.pipelineCacheSynchronization;
         const auto libraryLayout = fullLayout;
-        std::function<void()> relink = [slot, createPipelines, cache, cacheSynchronization, libraryLayout, libraries, sampleCounts, attachmentSamples, &store, devicePointer = &device] {
+        const auto relinkBytes = shaderBytes.preRasterization + shaderBytes.fragment;
+        std::function<void()> relink = [slot, createPipelines, cache, cacheSynchronization, libraryLayout, libraries, sampleCounts, attachmentSamples, relinkBytes, compileMemory = context.compileMemory, &store, devicePointer = &device] {
             if (slot->released.load()) return;
+            const CompileMemory::Background admission(PipelineCompileMemory(compileMemory), relinkBytes);
+            if (!admission.Admitted() || slot->released.load()) return;
             auto linkedSamples = sampleCounts ? attachmentSamples(*sampleCounts) : VkAttachmentSampleCountInfoNV{};
             VkPipelineLibraryCreateInfoKHR linked{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
             linked.libraryCount = static_cast<std::uint32_t>(libraries.size());

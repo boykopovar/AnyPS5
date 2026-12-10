@@ -524,7 +524,6 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineLibrary.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderRequestJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputRecording.cpp
@@ -1217,28 +1216,6 @@ configure_windows_unwind(agc_pipeline_inputs_check)
 if(MINGW)
     target_link_options(agc_pipeline_inputs_check PRIVATE -municode)
 endif()
-
-add_executable(agc_shader_precompile EXCLUDE_FROM_ALL tools/ShaderPrecompile.cpp)
-target_include_directories(agc_shader_precompile PRIVATE
-        ${LIBS_INCLUDE_DIR}
-        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
-        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
-        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
-)
-target_link_libraries(agc_shader_precompile PRIVATE libSceAgcDriver libc)
-set_target_properties(agc_shader_precompile PROPERTIES CXX_EXTENSIONS OFF)
-if(MINGW)
-    target_link_options(agc_shader_precompile PRIVATE -municode)
-    add_custom_command(TARGET agc_shader_precompile POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${replayCompilerDirectory}/libgcc_s_seh-1.dll"
-            "${replayCompilerDirectory}/libstdc++-6.dll"
-            "${replayCompilerDirectory}/libwinpthread-1.dll"
-            "$<TARGET_FILE_DIR:agc_shader_precompile>"
-            VERBATIM
-    )
-endif()
-configure_windows_unwind(agc_shader_precompile)
 
 add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL
         tools/PipelineWarm.cpp tools/PipelineRetranslate.cpp tools/PipelineInputsCheck.cpp)
