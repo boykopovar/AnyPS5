@@ -3765,7 +3765,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 kqueues.push_back(i);
                 continue;
             }
-            if (IsKsemDescriptor_nid_no_patch(entry.descriptor)) {
+            if (IsKsemDescriptor_nid_no_patch(entry.descriptor) || File::IsNullDevice(entry.descriptor)) {
                 entry.revents = unknownEvents ? GuestPollInvalid : static_cast<short>(entry.events & GuestPollVnodeReady);
                 if (entry.revents) ++ready;
                 continue;

@@ -359,6 +359,17 @@ int main() {
         ksemOnlyExcept.Add(ksem);
         Require(select_nid_postfix(ksem + 1, nullptr, nullptr, ksemOnlyExcept.words.data(), &zero) == 0 && !ksemOnlyExcept.Has(ksem));
         Require(ksem_destroy_nid_postfix(semaphore) == 0);
+        const int null = open_nid_postfix("/dev/null", 2, 0);
+        Require(null >= 0);
+        GuestDescriptorSet nullRead{};
+        GuestDescriptorSet nullWrite{};
+        GuestDescriptorSet nullExcept{};
+        nullRead.Add(null);
+        nullWrite.Add(null);
+        nullExcept.Add(null);
+        Require(select_nid_postfix(null + 1, nullRead.words.data(), nullWrite.words.data(), nullExcept.words.data(), &zero) == 2);
+        Require(nullRead.Has(null) && nullWrite.Has(null) && !nullExcept.Has(null));
+        Require(close_nid_postfix(null) == 0);
         GuestDescriptorSet destroyed{};
         destroyed.Add(ksem);
         Require(select_nid_postfix(ksem + 1, destroyed.words.data(), nullptr, nullptr, &zero) == -1 && *__error_nid_postfix() == 9);

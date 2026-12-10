@@ -164,6 +164,15 @@ static void PollsKsemIds() {
     GuestPollDescriptor extended{ksem, static_cast<short>(In | 0x2000), -1};
     Require(poll_nid_postfix(&extended, 1, 0) == 1 && extended.revents == Invalid);
     Require(ksem_destroy_nid_postfix(semaphore) == 0);
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    Require(null >= 0);
+    GuestPollDescriptor nullStandard{null, static_cast<short>(In | ReadNormal | Out | Priority | ReadBand | WriteBand), -1};
+    Require(poll_nid_postfix(&nullStandard, 1, 0) == 1 && nullStandard.revents == (In | ReadNormal | Out));
+    GuestPollDescriptor nullBand{null, static_cast<short>(Priority | ReadBand), -1};
+    Require(poll_nid_postfix(&nullBand, 1, 0) == 0 && nullBand.revents == 0);
+    GuestPollDescriptor nullExtended{null, static_cast<short>(In | 0x2000), -1};
+    Require(poll_nid_postfix(&nullExtended, 1, 0) == 1 && nullExtended.revents == Invalid);
+    Require(close_nid_postfix(null) == 0);
     Require(poll_nid_postfix(&standard, 1, 0) == 1 && standard.revents == Invalid);
 }
 
