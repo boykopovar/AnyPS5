@@ -361,11 +361,18 @@ void UnreadableAndReadOnlyContext() {
     }
     Require(thrown);
     Require(liveAllocations == 0);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(reinterpret_cast<LibreSsl3SslCtx*>(std::uintptr_t{1}), "BOGUS") == 0);
+    RequireNoCipherMatch();
+    Require(liveAllocations == 0);
 
     LibreSsl3SslCtx sentinelPrototype{};
     std::memset(&sentinelPrototype, 0xa5, sizeof(sentinelPrototype));
     const ReadOnlyPage sentinelPage(&sentinelPrototype, sizeof(sentinelPrototype));
     auto* const sentinelCtx = sentinelPage.As<LibreSsl3SslCtx>();
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(sentinelCtx, "BOGUS") == 0);
+    RequireNoCipherMatch();
+    Require(std::memcmp(sentinelPage.As<void>(), &sentinelPrototype, sizeof(sentinelPrototype)) == 0);
+    Require(liveAllocations == 0);
     g_cipherHostWriteAddr = reinterpret_cast<std::uintptr_t>(&sentinelCtx->cipherListTls13);
     g_cipherHostWriteHits = 0;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CipherHostWriteHook);
