@@ -12,4 +12,4 @@
 
 ## add Functional
 
-- [ACM batch execution](../../../core/libs/prx/libSceAcm/Export.cpp) (libSceAcm) - `sceAcmBatchStartBuffer` and mode-zero `sceAcmBatchStartBuffers` execute forward FFT jobs whose flags include 1 (real input). Forward FFT jobs without flag 1 (complex input), inverse FFT, panner, reverb and other commands throw before any transform is executed. Priority records have no scheduling effect for synchronous execution. Readable command spans larger than 64 MiB throw.
+- [ACM batch execution](../../../core/libs/prx/libSceAcm/Export.cpp) (libSceAcm) - `sceAcmBatchStartBuffer` and mode-zero `sceAcmBatchStartBuffers` execute inverse FFT jobs and forward FFT jobs whose flags include 1 (real input). Forward FFT jobs without flag 1 (complex input), panner, reverb and other commands throw before any transform is executed. Priority records have no scheduling effect for synchronous execution. Readable command spans larger than 64 MiB throw. Numeric precision and packing have not been independently measured on the console.

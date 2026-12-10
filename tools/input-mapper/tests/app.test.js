@@ -683,6 +683,38 @@ test('restoring an imported controller override clears the discard prompt', asyn
     assert.equal(app.get('preview').value, '');
 });
 
+for (const {name, original, restored, prompts} of [
+    {
+        name: 'restoring a binding after another action does not prompt for discard',
+        original: 'Cross = KEY:F10\nCircle = KEY:F11\n',
+        restored: 'Cross = KEY:F10\nCircle = KEY:F11\n',
+        prompts: 0
+    },
+    {
+        name: 'reordering alternatives for the same action still prompts for discard',
+        original: 'Cross = KEY:F10\nCross = KEY:F12\nCircle = KEY:F11\n',
+        restored: 'Cross = KEY:F12\nCross = KEY:F10\nCircle = KEY:F11\n',
+        prompts: 1
+    }
+]) {
+    test(name, async t => {
+        const app = await setup(t, 'restore-binding-' + prompts);
+        await app.importFile('anyps5-input.ini', original);
+        const cross = () => app.get('mappings').querySelector('[data-action="Cross"]');
+        cross().querySelector('.binding').children.at(-1).click();
+        cross().querySelector('.add-binding').click();
+        const replacement = cross().querySelectorAll('.binding').at(-1).querySelectorAll('select')[1];
+        replacement.value = 'F10';
+        replacement.dispatchEvent(new Event('change'));
+        assert.equal(app.get('preview').value, restored);
+
+        app.get('reset').click();
+        await setImmediate();
+        assert.equal(app.dialogOpens(), prompts);
+        assert.equal(app.get('preview').value, prompts ? restored : '');
+    });
+}
+
 function inputSetting(app, name) {
     const row = app.get('input-setting-values').children.find(item => item.querySelector('span').textContent === name);
     assert.ok(row, name);
