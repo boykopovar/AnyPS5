@@ -226,14 +226,8 @@ int APS5_VABI sceVideoOutSetFlipRate(int handle, int rate) try {
 }
 
 int APS5_VABI sceVideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) try {
-    const bool open = VideoOutDriver::Get().HasConfig(handle);
-    if (status == nullptr) {
-        if (!open) {
-            throw std::runtime_error(std::string(__func__) + ": a null output with an invalid handle is not measured");
-        }
-        return VIDEO_OUT_ERROR_INVALID_ADDRESS;
-    }
-    if (!open) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
