@@ -589,17 +589,21 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     const auto stamp = [&] { return std::array<std::uint64_t, 4>{victimEpoch, surfaceEpoch, evictionEpoch, recorder.OpenSerial()}; };
     if (noVictim != stamp()) {
         const auto serial = recorder.OpenSerial();
-        std::set<DeviceImageKeys::Key> protectedKeys;
-        std::set<DeviceImageKeys::Key> batchKeys;
+        ActiveKeys protectedKeys;
+        ActiveKeys batchKeys;
         std::set<DeviceImageKeys::Key> unservedKeys;
         for (const auto& [id, tracked] : tables) {
             const bool served = std::ranges::find(serving, id) != serving.end();
             if (!served && serving.empty() && tracked.lastUsed < serial) continue;
             for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
                 for (const auto& candidate : recordKeys(tracked, record)) {
-                    if (served) protectedKeys.insert(candidate);
+                    const auto keep = [&](ActiveKeys& into) {
+                        into.keys.insert(candidate);
+                        if (candidate[Abi::SamplerClassWord] == Heap::TableSamplerClass) into.images.insert(ImageOf(candidate));
+                    };
+                    if (served) keep(protectedKeys);
                     else if (!serving.empty()) unservedKeys.insert(candidate);
-                    if (tracked.lastUsed >= serial) batchKeys.insert(candidate);
+                    if (tracked.lastUsed >= serial) keep(batchKeys);
                 }
             }
         }
@@ -607,8 +611,8 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
         using Candidate = std::pair<std::uint64_t, DeviceImageKeys::Key>;
         std::array<std::vector<Candidate>, 2> candidates;
         for (const auto& [candidate, entry] : entries) {
-            if (protectedKeys.contains(candidate) || retiring.contains(candidate)) continue;
-            if (entry.lastUsed < serial && !batchKeys.contains(candidate)) candidates[0].emplace_back(entry.lastUsed, candidate);
+            if (protectedKeys.Holds(candidate) || retiring.contains(candidate)) continue;
+            if (entry.lastUsed < serial && !batchKeys.Holds(candidate)) candidates[0].emplace_back(entry.lastUsed, candidate);
             else if (unservedKeys.contains(candidate)) candidates[1].emplace_back(entry.lastUsed, candidate);
         }
 
