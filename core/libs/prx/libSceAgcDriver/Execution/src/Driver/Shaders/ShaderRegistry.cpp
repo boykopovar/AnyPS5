@@ -1586,6 +1586,7 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
 }
 
 constexpr std::size_t ParallelStackBytes = 64u << 20u;
+constexpr std::size_t SpeculativeTasksPerThread = 8u;
 
 struct ParallelRun {
     std::function<void(std::size_t)> work;
@@ -2539,7 +2540,7 @@ public:
 
     bool TrySubmit(std::function<void()>& task, bool budgeted, std::uint64_t program) {
         std::unique_lock lock(mutex);
-        if (threads == 0 || closed) return false;
+        if (threads == 0 || closed || tasks.size() >= std::size_t{threads} * SpeculativeTasksPerThread) return false;
         const auto sequence = submitted + 1;
         const auto entry = unfinished.insert(sequence);
         try {
