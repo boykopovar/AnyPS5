@@ -656,6 +656,7 @@ class ReleasePackageTests(unittest.TestCase):
         self.output = self.root / "output"
         (self.source / "core/libs/prx/libc").mkdir(parents=True)
         (self.source / "core/libs/prx/libc/Export.cpp").write_text("", encoding="utf-8")
+        (self.source / "LICENSE").write_bytes(b"project license")
         libraries = self.build / "core/libs/libs"
         libraries.mkdir(parents=True)
         self.library = libraries / "libc.prx"
@@ -1814,7 +1815,9 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertEqual(json.loads(archive.read("web-release.json")), {"tag": "v1", "revision": revision})
             for entry in archive.infolist():
                 self.assertEqual(entry.date_time, time.gmtime(epoch - 1)[:6])
-                if entry.filename != "web-release.json":
+                if entry.filename == "LICENSE":
+                    self.assertEqual(archive.read(entry), b"project license")
+                elif entry.filename != "web-release.json":
                     self.assertEqual(archive.read(entry), entry.filename.encode())
 
     def test_invalid_reproducible_epoch_leaves_existing_assets_alone(self):
