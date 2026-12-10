@@ -4305,6 +4305,7 @@ bool ShaderResources::recordsEveryTexture() const {
 // Turns the lookups' records into this object's per-texture validation records (see
 // ValidatedSurface); the last record of an object is the freshest.
 void ShaderResources::captureValidation(bool spaceReusable) {
+    depthSerialSeen = 0;
     if (!keepsTemplateRecords() && !(spaceReusable && !RuntimeSwitches::Set(RuntimeSwitch::NoSpaceReuseRecords))) {
         validatedTextures.clear();
         lookupLog().clear();
@@ -4393,6 +4394,8 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
     overlapping.clear();
     accepted = false;
     if (!EpochRevalidate()) return fastRevalidateEach();
+    const auto depthSerial = DepthSurfacesSerial();
+    const bool depthMoved = depthSerialSeen != depthSerial;
     const auto elementCount = only != nullptr ? only->size() : textures.size();
     const auto elementAt = [only](std::size_t k) { return only != nullptr ? (*only)[k] : k; };
     const auto fail = [&reason](FastFail why) {
@@ -4436,6 +4439,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         if (textures[i]->Released()) return fail(FastFail::Replaced);
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
+        if (depthMoved && DepthSurfaceAt(address)) return fail(FastFail::Depth);
         if (!FlushDepthPlanes(address, bytes).empty()) return fail(FastFail::Changed);
         surface.collected = GuestMemory::CollectWrites(address, bytes);
         if (surface.collected == 0 && surface.generation == 0 && surface.committedGeneration != 0 && surface.source == nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) {
@@ -4575,11 +4579,14 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         }
         surface.keys = scannedKeys[i];
     }
+    if (only == nullptr) depthSerialSeen = depthSerial;
     return true;
 }
 
 bool ShaderResources::fastRevalidateEach() {
     if (validatedTextures.size() != textures.size()) return false;
+    const auto depthSerial = DepthSurfacesSerial();
+    const bool depthMoved = depthSerialSeen != depthSerial;
     for (std::size_t i = 0; i < textures.size(); ++i) {
         auto& surface = validatedTextures[i];
         if (!surface.valid) return false;
@@ -4590,6 +4597,7 @@ bool ShaderResources::fastRevalidateEach() {
         if (textures[i]->Released()) return false;
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
+        if (depthMoved && DepthSurfaceAt(address)) return false;
         if (!FlushDepthPlanes(address, bytes).empty()) return false;
         surface.collected = GuestMemory::CollectWrites(address, bytes);
         if (surface.collected == 0) return false;
@@ -4640,6 +4648,7 @@ bool ShaderResources::fastRevalidateEach() {
     for (auto& surface : validatedTextures) {
         if (surface.source == nullptr) surface.generation = surface.collected;
     }
+    depthSerialSeen = depthSerial;
     return true;
 }
 
@@ -5019,6 +5028,7 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
         return result;
     };
     const auto fallback = [&] { return outcome(IndexOutcome::Fallback); };
+    if (depthSerialSeen != DepthSurfacesSerial()) return fallback();
     auto& subscription = *writeSubscription;
     for (const auto& [begin, end] : GuestMemory::SubscriptionSpans(subscription)) {
         if (!FlushDepthPlanes(begin, static_cast<std::size_t>(end - begin)).empty()) return fallback();
@@ -5125,7 +5135,8 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         const auto proof = GuestMemory::ProofSerial();
         const auto pending = StorageTexture::PendingSerial();
         const auto retired = RetiredImportSerial();
-        if (epoch != 0 && provedEpoch == epoch && provedProof == proof && provedPending == pending && provedRetired == retired) {
+        const auto depth = DepthSurfacesSerial();
+        if (epoch != 0 && provedEpoch == epoch && provedProof == proof && provedPending == pending && provedRetired == retired && provedDepth == depth) {
             static const bool verify = std::getenv("APS5_VERIFY_DRAW_PIPELINE") != nullptr;
             thread_local std::uint64_t reuses = 0;
             if (verify && ++reuses % 64u == 0u) {
@@ -5144,6 +5155,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
             provedProof = proof;
             provedPending = pending;
             provedRetired = retired;
+            provedDepth = depth;
         } else {
             provedEpoch = 0;
         }
@@ -5198,6 +5210,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         bool storage = false;
     } mismatch;
     const auto fullWalk = [&](bool partial) {
+        const auto walkDepthSerial = partial ? 0 : DepthSurfacesSerial();
         walkMismatch.reset();
         if (!partial) {
             lastFullWalk = std::chrono::steady_clock::now();
@@ -5357,8 +5370,12 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         // The walk proved every object current again: the records move to what it proved, or one
         // spurious stamp (a label sharing a 64 KiB block with a surface's edge) would keep this
         // object on the full walk for good.
-        if (partial) lookupLog().clear();
-        else captureValidation(spaceReuse);
+        if (partial) {
+            lookupLog().clear();
+        } else {
+            captureValidation(spaceReuse);
+            depthSerialSeen = walkDepthSerial;
+        }
         return true;
     };
     struct OverlappingTag {};
