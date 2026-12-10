@@ -152,13 +152,21 @@ static void CheckMerge() {
     FcCharSetDestroy(target);
 }
 
-static bool Throws(void (*action)()) {
+static bool ThrowsWith(void (*action)(), const char* message) {
     try {
         action();
-    } catch (const std::exception&) {
-        return true;
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
     }
     return false;
+}
+
+static bool Faults(void (*action)()) {
+    return ThrowsWith(action, "called with an input the console module faults on");
+}
+
+static bool Unimplemented(void (*action)()) {
+    return ThrowsWith(action, "not implemented");
 }
 
 static FcPattern* queryPattern = nullptr;
@@ -182,9 +190,10 @@ static void CheckConfigurationQueries() {
     }
     FcResult result = FcResultOutOfMemory;
     Check(FcFontSetMatch(FcConfigGetCurrent(), sets, 1, pattern, &result) == nullptr && result == FcResultNoMatch);
-    Check(Throws([] { FcFontSet* none[] = {nullptr}; FcFontSetMatch(nullptr, none, 1, queryPattern, nullptr); }));
-    Check(Throws([] { FcResult unused; FcFontSetMatch(nullptr, nullptr, 0, queryPattern, &unused); }));
-    Check(Throws([] { FcFontSet* none[] = {nullptr}; FcResult unused; FcFontSetMatch(nullptr, none, 1, nullptr, &unused); }));
+    Check(Faults([] { FcFontSet* none[] = {nullptr}; FcFontSetMatch(nullptr, none, 1, queryPattern, nullptr); }));
+    Check(Faults([] { FcFontSetMatch(nullptr, nullptr, 0, nullptr, nullptr); }));
+    Check(Unimplemented([] { FcResult unused; FcFontSetMatch(nullptr, nullptr, 0, queryPattern, &unused); }));
+    Check(Unimplemented([] { FcFontSet* none[] = {nullptr}; FcResult unused; FcFontSetMatch(nullptr, none, 1, nullptr, &unused); }));
     {
         FcResult initial = FcResultMatch;
         void* page = nullptr;
@@ -241,10 +250,12 @@ static void CheckConfigurationQueries() {
             Check(FcFontSort(config, pattern, trim, nullptr, &sorted) == nullptr && sorted == FcResultNoMatch);
         }
     }
-    Check(Throws([] { FcFontMatch(nullptr, queryPattern, nullptr); }));
-    Check(Throws([] { FcResult unused; FcFontMatch(nullptr, nullptr, &unused); }));
-    Check(Throws([] { FcFontSort(nullptr, queryPattern, 1, nullptr, nullptr); }));
-    Check(Throws([] { FcResult unused; FcFontSort(nullptr, nullptr, 1, nullptr, &unused); }));
+    Check(Faults([] { FcFontMatch(nullptr, queryPattern, nullptr); }));
+    Check(Faults([] { FcFontMatch(nullptr, nullptr, nullptr); }));
+    Check(Unimplemented([] { FcResult unused; FcFontMatch(nullptr, nullptr, &unused); }));
+    Check(Faults([] { FcFontSort(nullptr, queryPattern, 1, nullptr, nullptr); }));
+    Check(Faults([] { FcFontSort(nullptr, nullptr, 0, nullptr, nullptr); }));
+    Check(Unimplemented([] { FcResult unused; FcFontSort(nullptr, nullptr, 1, nullptr, &unused); }));
     for (const int kind : {-1, 0, 1, 2, 3, 0x7fffffff}) {
         Check(FcConfigSubstitute(nullptr, pattern, kind) == 0);
         Check(FcConfigSubstitute(nullptr, nullptr, kind) == 0);
@@ -252,6 +263,28 @@ static void CheckConfigurationQueries() {
     FcFontSetDestroy(set);
     FcObjectSetDestroy(objects);
     FcPatternDestroy_nid_postfix(pattern);
+}
+
+static void CheckFaultedCharSets() {
+    FcCharSet* valid = FcCharSetCreate();
+    Check(valid != nullptr);
+    Check(FcCharSetAddChar(valid, 'a') == 1);
+    auto* bad = reinterpret_cast<FcCharSet*>(0x10);
+    int changed = 7;
+    errno = 71;
+    FcCharSetDestroy(bad);
+    Check(FcCharSetAddChar(bad, 'a') == 0);
+    Check(FcCharSetSubtractCount(bad, valid) == 0);
+    Check(FcCharSetSubtractCount(valid, bad) == 0);
+    Check(FcCharSetMerge(bad, valid, &changed) == 0 && changed == 7);
+    Check(FcCharSetMerge(valid, bad, &changed) == 0 && changed == 7);
+    Check(FcCharSetMerge(valid, valid, reinterpret_cast<int*>(0x10)) == 0);
+    Check(errno == 71);
+    FcCharSetDestroy(valid);
+    errno = 71;
+    FcCharSetDestroy(valid);
+    Check(FcCharSetAddChar(valid, 'b') == 0);
+    Check(errno == 71);
 }
 
 int main() {
@@ -262,5 +295,6 @@ int main() {
     CheckCharacterAliasesExistingLeaf();
     CheckMerge();
     CheckConfigurationQueries();
+    CheckFaultedCharSets();
     return 0;
 }

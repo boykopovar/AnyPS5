@@ -82,6 +82,7 @@ class LibraryPublicationTests(unittest.TestCase):
             for name in ("copyright", "SOURCE.txt"):
                 (ffmpeg_notices / name).write_bytes(name.encode())
             (build / "release-ffmpeg-notices.txt").write_text(ffmpeg_notices.as_posix() + "\n", encoding="utf-8")
+            (source / "core/libs/Winpthreads-COPYING.txt").write_bytes(b"winpthreads notice")
             runtime = root / "compiler"
             runtime.mkdir()
             for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"):
@@ -118,6 +119,9 @@ class LibraryPublicationTests(unittest.TestCase):
                             self.assertEqual(packaged.read("libs/licenses/ffmpeg/" + name), name.encode())
                         if platform == "windows":
                             self.assertEqual(packaged.read("libs/libstdc++-6.dll"), b"compiler runtime")
+                            self.assertEqual(packaged.read("libs/licenses/winpthreads.txt"), b"winpthreads notice")
+                        else:
+                            self.assertNotIn("libs/licenses/winpthreads.txt", packaged.namelist())
             self.publish(archives["windows"], archives["linux"])
             manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
             self.assertEqual(manifest["tag"], "v1")
@@ -806,6 +810,14 @@ class WebReleaseValidationTests(unittest.TestCase):
                 patch.object(build_web.urllib.request, "urlopen", return_value="response") as urlopen:
             build_web.request("https://api.github.com/repos/x/releases")
             self.assertIsNone(urlopen.call_args[0][0].get_header("Authorization"))
+
+
+class MetadataAcceptTests(unittest.TestCase):
+    def test_valid_asset_and_release_metadata_are_returned_unchanged(self):
+        asset = {'name': 'a.zip', 'size': 5, 'browser_download_url': 'https://example.invalid/a.zip', 'digest': 'sha256:' + '0' * 64}
+        self.assertEqual(build_web.asset_metadata(asset, 10), asset)
+        release = {'tag_name': 'v1.0', 'html_url': 'https://example.invalid/r', 'assets': [asset]}
+        self.assertEqual(build_web.release_metadata(release), release)
 
 
 if __name__ == "__main__":
