@@ -1979,6 +1979,15 @@ private:
     static std::uint64_t TreeBytes(const std::filesystem::path& folder) {
         std::uint64_t bytes = 0;
         std::error_code error;
+#ifdef _WIN32
+        File::ForEachDirectoryEntry(folder, error, [&](const std::filesystem::path& entry) {
+            WIN32_FILE_ATTRIBUTE_DATA data{};
+            if (!GetFileAttributesExW(entry.c_str(), GetFileExInfoStandard, &data)) return;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) bytes += TreeBytes(entry);
+            else bytes += (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        });
+#else
         for (std::filesystem::recursive_directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, error), end;
              !error && it != end; it.increment(error)) {
             std::error_code statusError;
@@ -1987,6 +1996,7 @@ private:
             const auto size = it->file_size(statusError);
             if (!statusError) bytes += size;
         }
+#endif
         return bytes;
     }
 
@@ -2013,6 +2023,7 @@ private:
             struct OtherVersion {
                 std::filesystem::path path;
                 std::chrono::system_clock::time_point used;
+                bool stamped;
             };
             std::vector<OtherVersion> others;
             File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
@@ -2021,10 +2032,11 @@ private:
                 if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
                     !std::filesystem::is_directory(entry, entryError)) return;
                 auto used = lastWriteTime(entry / "last-used");
+                const bool stamped = used.has_value();
                 if (!used) used = lastWriteTime(entry);
-                if (used) others.push_back({entry, *used});
+                if (used) others.push_back({entry, *used, stamped});
             });
-            std::ranges::sort(others, [](const OtherVersion& left, const OtherVersion& right) { return left.used > right.used; });
+            std::ranges::sort(others, [](const OtherVersion& left, const OtherVersion& right) { return left.stamped != right.stamped ? left.stamped : left.used > right.used; });
             std::vector<OtherVersion> kept;
             for (const auto& version : others) {
                 std::error_code entryError;

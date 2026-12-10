@@ -174,6 +174,12 @@ def cap_scenario(executable):
         extra = version_folder(others[1], 1, 100)
         run()
         assert extra.exists(), 'APS5_SHADER_CACHE_MAX_MB=0 still applied a cap'
+        shutil.rmtree(native(extra))
+        stamped = version_folder(others[0], 2, 100)
+        leftover = version_folder(others[2], 3, 100)
+        (leftover / 'last-used').unlink()
+        run()
+        assert stamped.exists() and not leftover.exists(), 'a version without a stamp outranked a stamped one'
         print('plain-cap: one other version kept, size cap removes other versions only')
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
