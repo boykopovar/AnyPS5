@@ -21,9 +21,9 @@ int GraphicsFieldsRequest(const std::filesystem::path& directory, bool formats) 
     using namespace ShaderRecompiler;
     const char* mode = formats ? "1" : "stride";
 #ifdef _WIN32
-    const bool set = _putenv_s(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, mode) == 0;
+    const bool set = _putenv_s(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, mode) == 0 && _putenv_s(PipelineSpecialization::RuntimeDescriptorFieldsSwitch, "") == 0;
 #else
-    const bool set = setenv(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, mode, 1) == 0;
+    const bool set = setenv(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, mode, 1) == 0 && unsetenv(PipelineSpecialization::RuntimeDescriptorFieldsSwitch) == 0;
 #endif
     if (!set || !PipelineSpecialization::RuntimeGraphicsFields(false) || PipelineSpecialization::RuntimeGraphicsFormats(false) != formats || PipelineSpecialization::RuntimeDescriptorFields(true)) throw std::runtime_error(std::string("cannot set run-time graphics fields to ") + mode + " alone to write a request captured with them");
     std::filesystem::create_directories(directory);

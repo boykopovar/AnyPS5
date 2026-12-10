@@ -182,6 +182,7 @@ ShaderRecompiler::SpirvContentHash Run(AgcDriver::VulkanDevice& device, const Bi
             Require(actual == expected[slot], "buffer unaligned base " + run + ": lane " + std::to_string(lane) + " " + Names[slot] + " is " + Hex(actual) + ", expected " + Hex(expected[slot]));
         }
     }
+    const auto subgroup = device.Target().subgroupSize;
     for (std::size_t offset = ResultBytes; offset < Output.size() * 4u; ++offset) {
         const auto relative = static_cast<std::int64_t>(offset) - static_cast<std::int64_t>(ResultBytes + storeOffset);
         const auto dword = relative + static_cast<std::int64_t>(storeOffset & 3u);
@@ -193,7 +194,9 @@ ShaderRecompiler::SpirvContentHash Run(AgcDriver::VulkanDevice& device, const Bi
             else if (byte == 5u) expected = static_cast<std::uint8_t>(0x3cu + lane);
             else expected = static_cast<std::uint8_t>((0xbe00u + lane) >> ((byte - 6u) * 8u));
         } else if (relative >= 0 && dword < StoredBytes && dword % 8 < 4) expected = static_cast<std::uint8_t>((0xa1b2c300u + static_cast<std::uint32_t>(dword / 8)) >> ((dword % 8) * 8u));
-        Require(output[offset] == expected, "buffer unaligned base " + run + ": stored byte " + std::to_string(offset - ResultBytes) + " is " + Hex(output[offset]) + ", expected " + Hex(expected));
+        const auto unordered = subgroup < Lanes && relative >= 0 && relative < StoredBytes && relative % 8 >= 4 && dword < StoredBytes && dword % 8 < 4;
+        const auto earlier = unordered ? static_cast<std::uint8_t>((0xa1b2c300u + static_cast<std::uint32_t>(dword / 8)) >> ((dword % 8) * 8u)) : expected;
+        Require(output[offset] == expected || output[offset] == earlier, "buffer unaligned base " + run + ": stored byte " + std::to_string(offset - ResultBytes) + " is " + Hex(output[offset]) + ", expected " + Hex(expected));
     }
     return result.spirv.ContentHash();
 }

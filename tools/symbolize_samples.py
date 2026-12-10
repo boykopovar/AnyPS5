@@ -328,22 +328,43 @@ def is_ascii_digits(value):
     return value.isascii() and value.isdigit()
 
 
+MODULE_HEADER_HEX = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
+MODULE_HEADER_PREFIX = re.compile(r"^[ \t]*#[ \t]+module(?=[ \t]|$)")
+MODULE_HEADER = re.compile(
+    rf"(.*\S)[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]*", re.ASCII
+)
+SAMPLE_OFFSET = re.compile(r"0x[0-9a-fA-F]+")
+SAMPLE_ADDRESS = re.compile(rf"(.*\S)[ \t]+({SAMPLE_OFFSET.pattern})[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]*", re.ASCII)
+
+
 def is_hex(value):
-    return re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", value) is not None
+    return MODULE_HEADER_HEX.fullmatch(value) is not None
 
 
 def read_headers(lines, path=None):
     headers = {}
     for number, line in enumerate(lines, 1):
-        parts = line.split(None, 2)
-        if len(parts) < 2 or parts[:2] != ["#", "module"]:
-            continue
-        fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
-        if len(fields) != 3 or not (is_hex(fields[1]) and is_hex(fields[2])):
-            location = f"{path}:{number}" if path is not None else f"line {number}"
-            raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
-        name = fields[0].lower()
-        identity = (int(fields[1], 16), int(fields[2], 16))
+        prefix = MODULE_HEADER_PREFIX.match(line)
+        header = None
+        if prefix is not None:
+            if line.startswith("# module ") and "\t" not in line:
+                record = line[len("# module "):]
+            else:
+                record = line[prefix.end():].lstrip(" \t")
+            header = MODULE_HEADER.fullmatch(record)
+        if header is not None:
+            fields = header.groups()
+        else:
+            parts = line.split(None, 2)
+            if parts[:2] != ["#", "module"]:
+                continue
+            fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
+            if len(fields) != 3 or not all(is_hex(value) for value in fields[1:]):
+                location = f"{path}:{number}" if path is not None else f"line {number}"
+                raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
+        name, size, timestamp = fields
+        name = name.lower()
+        identity = (int(size, 16), int(timestamp, 16))
         headers[name] = False if name in headers else identity
     return headers
 
@@ -362,7 +383,7 @@ class Samples:
 
 
 def load(path, thread=None):
-    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    lines = Path(path).read_text(encoding="utf-8-sig").split("\n")
     samples = Samples()
     samples.headers = read_headers(lines, path)
     current = None
@@ -390,9 +411,17 @@ def load(path, thread=None):
             if thread is None or current == thread:
                 samples.total["threads"] += int(parts[3])
             continue
-        fields = line.strip().rsplit(None, 3)
-        if len(fields) == 4 and ((fields[2].isdigit() and fields[3].isdigit()) or re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is not None):
-            if re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is None:
+        record = line
+        if "\t" in line or (current is not None and not line.startswith("  ")):
+            record = line.lstrip(" \t")
+        elif current is not None:
+            record = line[2:]
+        address = SAMPLE_ADDRESS.fullmatch(record)
+        fields = address.groups() if address is not None else line.strip().rsplit(None, 3)
+        address_offset = len(fields) == 4 and SAMPLE_OFFSET.fullmatch(fields[1]) is not None
+        address_counts = len(fields) == 4 and fields[2].isdigit() and fields[3].isdigit()
+        if address_offset or address_counts:
+            if not address_offset:
                 raise ValueError(f"{path}:{number}: expected a hexadecimal offset after the module name")
             if not (is_ascii_digits(fields[2]) and is_ascii_digits(fields[3])):
                 raise ValueError(f"{path}:{number}: expected 'frame;...;frame count', 'module offset self inclusive' or 'thread <id> samples <n>'")

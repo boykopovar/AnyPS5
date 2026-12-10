@@ -182,6 +182,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.shaderDataDwords == right.shaderDataDwords && left.imageMetadataDword == right.imageMetadataDword && left.runtimeImageCount == right.runtimeImageCount && left.runtimeImageResources == right.runtimeImageResources, prefix + "compact data layout differs");
     require(left.hostSubgroupSize == right.hostSubgroupSize && left.fullSubgroups == right.fullSubgroups, prefix + "host subgroup size differs");
     require(left.windowSelects == right.windowSelects, prefix + "window-select form flag differs");
+    require(left.groupMultiplier == right.groupMultiplier, prefix + "workgroup multiplier differs");
     require(left.vertexInputs == right.vertexInputs, prefix + "vertex inputs differ");
     require(left.vertexInputPatches == right.vertexInputPatches, prefix + "vertex type patches differ");
     require(left.registrationModule == right.registrationModule, prefix + "registration module flags differ");
@@ -290,6 +291,7 @@ RecompileResult sampleResult() {
     result.hostSubgroupSize = 32;
     result.fullSubgroups = true;
     result.windowSelects = true;
+    result.groupMultiplier = 3u;
     result.workgroupMemoryDwords = 32769u;
     result.vertexInputs = {{1, 4, 2}, {5, 2, 0}};
     result.vertexInputPatches = {{1, 20, {7, 8, 9}}, {5, 40, {10, 11, 12}}};
@@ -1725,7 +1727,8 @@ void verifyRuntimeDescriptorFields() {
     require(ShaderDiskCache::SwitchKey(environment("0")).empty() && ShaderDiskCache::SwitchKey(environment("")).empty() && ShaderDiskCache::SwitchKey(environment(nullptr)).empty(), "APS5_RUNTIME_DESCRIPTOR_FIELDS set to 0 or to nothing entered the shader cache key");
     require(PipelineSpecialization::SwitchValueOn("1") && PipelineSpecialization::SwitchValueOn("yes") && !PipelineSpecialization::SwitchValueOn("0") && !PipelineSpecialization::SwitchValueOn("") && !PipelineSpecialization::SwitchValueOn(nullptr), "a switch value other than a non-empty value that is not 0 turned a switch on");
     const auto journal = ShaderDiskCache::PipelineJournalName();
-    require(runtime ? journal.starts_with("pipelines-") && journal.ends_with(".journal") && journal != "pipelines.journal" : journal == "pipelines.journal", "the pipeline journal name is " + journal + ", which does not follow APS5_RUNTIME_DESCRIPTOR_FIELDS alone");
+    const bool keyedJournal = runtime || PipelineSpecialization::RuntimeGraphicsFields(false);
+    require(keyedJournal ? journal.starts_with("pipelines-") && journal.ends_with(".journal") && journal != "pipelines.journal" : journal == "pipelines.journal", "the pipeline journal name is " + journal + ", which does not follow the run-time field switches");
     constexpr std::uint32_t Wide = 1u << 20u;
     IrBindingLayout storageTable{};
     storageTable.descriptors = {{static_cast<DescriptorBindingKind>(FirstStorageImageBinding), std::vector<std::uint32_t>(28u)}, {DescriptorBindingKind::ImageStorageTable, {}}};

@@ -474,8 +474,13 @@ int32_t APS5_VABI sceKernelMapNamedFlexibleMemoryInternal(void** addr_in_out, si
 
 int APS5_VABI sceKernelMprotect(const void* addr, size_t len, int prot) {
  constexpr int DefinedProtection = 0x3F7;
+ constexpr uintptr_t lastPage = UINTPTR_MAX - (PS5_PAGE_SIZE - 1);
  if (len == 0) return 0;
- return DoMprotect(addr, len, prot & DefinedProtection, false);
+ const auto first = reinterpret_cast<uintptr_t>(addr);
+ if (first > lastPage || len > lastPage - first) return SCE_KERNEL_ERROR_EINVAL;
+ const auto start = std::max<uintptr_t>(first, PS5_PAGE_SIZE);
+ if (start >= first + len) return 0;
+ return DoMprotect(reinterpret_cast<const void*>(start), first + len - start, prot & DefinedProtection, false);
 }
 
 int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
