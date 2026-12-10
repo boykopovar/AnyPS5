@@ -105,6 +105,7 @@ void Retiring(const Region& region) {
         mutation.Add(region.base, 0x10000, true, true, false);
     }
     const auto before = Generation();
+    Require(!GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range is retiring before any mutation");
     auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(region.At(0x1000), 0x3000);
     Require(pin != nullptr && pin->address == region.At(0), "the readable pin misses its registered range");
     std::atomic<bool> done{false};
@@ -120,10 +121,12 @@ void Retiring(const Region& region) {
         if (!refused) std::this_thread::yield();
     }
     Require(refused, "changes are answered while a range waits for its lease");
+    Require(GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range waiting for its lease is not reported retiring");
     Require(!done.load(), "a leased range was removed");
     Require(GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(region.At(0x1000), 0x1000) == nullptr, "a retiring range accepts a new pin");
     pin.reset();
     remover.join();
+    Require(!GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range stays retiring after its mutation ended");
     Require(Since(before, spans, current) && Covers(spans, region.At(0), region.At(0x10000)), "the removal after the lease is not logged");
 }
 

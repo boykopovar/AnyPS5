@@ -1072,6 +1072,10 @@ std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintp
     return range;
 }
 
+bool GuestAllocationsRetiring_nid_no_patch() {
+    return retiringRanges.load(std::memory_order_acquire) != 0;
+}
+
 Lease GuestAllocationsAcquireAll_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().allLease) return Lease(std::move(shared));

@@ -344,9 +344,17 @@ struct UnwatchLog {
     std::uint64_t incompleteThrough = 0;
 };
 
-UnwatchLog& unwatchLog() {
-    static auto* log = new UnwatchLog;
-    return *log;
+UnwatchLog* makeUnwatchLog() noexcept {
+    try {
+        return new UnwatchLog;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+
+UnwatchLog* unwatchLog() noexcept {
+    static auto* const log = makeUnwatchLog();
+    return log;
 }
 
 void bumpUnwatchSerial(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
@@ -356,7 +364,12 @@ void bumpUnwatchSerial(std::span<const std::pair<std::uint64_t, std::uint64_t>> 
 #else
     const auto page = std::max<std::uint64_t>(4096, ::getpagesize());
 #endif
-    auto& log = unwatchLog();
+    auto* const history = unwatchLog();
+    if (history == nullptr) {
+        unwatchSerial.fetch_add(1, std::memory_order_release);
+        return;
+    }
+    auto& log = *history;
     const std::lock_guard lock(log.mutex);
     const auto serial = unwatchSerial.fetch_add(1, std::memory_order_release) + 1;
     try {
@@ -2794,7 +2807,12 @@ std::uint64_t UnwatchSerial() {
 }
 
 bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
-    auto& log = unwatchLog();
+    auto* const history = unwatchLog();
+    if (history == nullptr) {
+        current = UnwatchSerial();
+        return false;
+    }
+    auto& log = *history;
     const std::lock_guard lock(log.mutex);
     current = UnwatchSerial();
     if (since < log.incompleteThrough || since > current) return false;
@@ -3140,6 +3158,16 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || first < tracker.base || stop - tracker.base > tracker.size || tracker.coverage.Covers(first, span)) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncovered;
+    try {
+        for (auto page = first; page < stop; page += WritePageBytes) {
+            if (tracker.coverage.Covers(page, WritePageBytes)) continue;
+            if (!uncovered.empty() && uncovered.back().second == page) uncovered.back().second = page + WritePageBytes;
+            else uncovered.emplace_back(page, page + WritePageBytes);
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(blockFirst, blockBytes) || !GuestArena::GuestArenaCompareWhenUnshared_nid_no_patch(blockFirst, blockBytes)) return false;
     const auto refuse = [&] {
         for (auto block = tracker.blockOf(first); block <= tracker.blockOf(stop - 1); ++block) tracker.clearHint(block);
@@ -3153,7 +3181,7 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
     }
     if (!tracker.coverage.Restore(first, span)) return false;
     if (GuestArena::GuestArenaSharedViewsOverlap_nid_no_patch(blockFirst, blockBytes)) {
-        unwatchLocked(tracker, first, span);
+        for (const auto& [begin, end] : uncovered) unwatchLocked(tracker, begin, static_cast<std::size_t>(end - begin));
         return false;
     }
     StampRewatchedPages(tracker, first, stop);
