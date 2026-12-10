@@ -2047,7 +2047,6 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
         requireNoTextureHost(context, target);
     }
     if (target.dccAddress != 0u || target.cmaskFastClear) return;
-    Require(target.cmaskAddress == 0u, "initial multisample color contents with CMASK require a modeled metadata import");
     Require(singleSliceAtBase(target), "initial multisample array, volume or mip contents are not implemented");
     Require(FindGuestColorTargetFormat(target.format, target.elementBytes).has_value(), "initial multisample color format or element size is unsupported");
     Require(target.elementBytes != 0u && target.elementBytes <= 16u && 16u % target.elementBytes == 0u, "initial multisample color texel size is not implemented");
@@ -2080,6 +2079,7 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
     }
     std::shared_ptr<Buffer> upload;
     if (!clear) {
+        Require(target.cmaskAddress == 0u, "initial multisample color contents with CMASK require a modeled metadata import");
         Require(!target.fmaskCompression, "nonuniform compressed multisample color import is not implemented");
         Require(target.tileMode == ColorTileMode::RenderTarget, "nonuniform initial multisample color tiling is not implemented");
         const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, target.elementBytes, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);

@@ -37,6 +37,69 @@ REPORT_FILE = "anyps5-report.json"
 FRAME_PERCENTILES = ("p50", "p90", "p99")
 SHADER_COUNTS = ("compiled", "failed", "cacheHits")
 UNSUPPORTED_KEYS = ("encoding", "opcode", "opcodeValue", "modifiers")
+CANCELLED_EXIT = 130
+KILLED_EXIT = 1
+STOP_SIGNALS = ("SIGBREAK", "SIGINT") if os.name == "nt" else ("SIGTERM", "SIGINT")
+LOCKED_ERRORS = (5, 32, 33, 145)
+LOCKED_SECONDS = 30
+cancellation = {"deferred": 0, "pending": False}
+
+
+@contextlib.contextmanager
+def cancel_on_stop_signals():
+    numbers = [getattr(signal, name) for name in STOP_SIGNALS if hasattr(signal, name)]
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def cancel(number, frame):
+        for stop in numbers:
+            signal.signal(stop, signal.SIG_IGN)
+        if cancellation["deferred"]:
+            cancellation["pending"] = True
+        else:
+            raise KeyboardInterrupt
+
+    previous = {number: signal.signal(number, cancel) for number in numbers}
+    try:
+        yield
+    finally:
+        cancellation["pending"] = False
+        for number, handler in previous.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+@contextlib.contextmanager
+def deferred_cancellation():
+    cancellation["deferred"] += 1
+    try:
+        yield
+    finally:
+        cancellation["deferred"] -= 1
+        if cancellation["pending"] and not cancellation["deferred"]:
+            cancellation["pending"] = False
+            raise KeyboardInterrupt
+
+
+def retry_while_locked(action, what):
+    deadline, delay = time.monotonic() + LOCKED_SECONDS, 0.1
+    while True:
+        if cancellation["pending"]:
+            cancellation["pending"] = False
+            raise KeyboardInterrupt
+        try:
+            return action()
+        except OSError as error:
+            if getattr(error, "winerror", None) not in LOCKED_ERRORS:
+                raise
+            if time.monotonic() >= deadline:
+                raise OSError(f"{what}: still in use by another process after {LOCKED_SECONDS} s, for example an antivirus scan "
+                              f"or a run that has not ended: {error}") from error
+            if cancellation["pending"]:
+                cancellation["pending"] = False
+                raise KeyboardInterrupt from error
+        time.sleep(delay)
+        delay = min(delay * 2, 1.0)
 
 
 def pad_text(pad, sequence):
@@ -563,6 +626,10 @@ def render_markdown(summary, previous=None):
     lacking = [f"{title['name']} ({title_id}) {', '.join(title['missing_content'])}" for title_id, title in sorted(summary["titles"].items()) if title.get("missing_content")]
     if lacking:
         lines += [f"Ran without content: {'; '.join(lacking)}", ""]
+    cancelled = summary.get("cancelled")
+    if cancelled:
+        stage = f"run {cancelled['run']}" if cancelled.get("run") else "preparation"
+        lines += [f"Cancelled: {cancelled['name']} ({cancelled['title']}) during {stage}", ""]
     columns = ["Title", "ID", "Version", "Cold", "Warm", "FPS", "First error"] + (["Before"] if previous else [])
     if previous:
         regressions, improvements = compare(summary, previous)
@@ -709,9 +776,11 @@ def lock_work(path):
         else:
             import fcntl
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as error:
         handle.close()
-        return None
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise SystemExit(f"cannot acquire work lock {path}: {error}") from error
     return handle
 
 
@@ -765,7 +834,7 @@ def stage_inputs(package, entry, source):
         unwrap_or_copy(package / executable, source / executable)
 
 
-def stage_other_modules(package, entry, source, kept):
+def stage_other_modules(package, entry, source, kept, shipped=frozenset()):
     staged = {}
     if not scans_modules(entry):
         return staged
@@ -780,6 +849,8 @@ def stage_other_modules(package, entry, source, kept):
             module = Path(folder) / name
             target = source / relative / name
             if not name.lower().endswith(MODULE_SUFFIXES) or target.exists():
+                continue
+            if name.lower().endswith((".prx", ".sprx")) and Path(name).stem.lower() in shipped:
                 continue
             try:
                 if not module.is_file() or not is_module(module) or any(module.samefile(executable) for executable in executables):
@@ -1041,7 +1112,8 @@ def reset_work(work):
     if linked_path(work):
         raise OSError(f"unsafe linked work directory: {work}")
     if work.exists():
-        shutil.rmtree(work, **{"onexc" if sys.version_info >= (3, 12) else "onerror": remove_read_only})
+        retry_while_locked(lambda: shutil.rmtree(work, **{"onexc" if sys.version_info >= (3, 12) else "onerror": remove_read_only}),
+                           f"cannot clear {work}")
     work.mkdir(parents=True)
 
 
@@ -1050,28 +1122,44 @@ def prepare(title_id, found, entry, platform, build, work):
     source = work / "input"
     stage_inputs(package, entry, source)
     kept = staged_folders(source)
-    others = stage_other_modules(package, entry, source, kept)
+    shipped = {library.stem.lower() for library in (build / "core/libs/libs").glob("*.prx")}
+    remaining = stage_other_modules(package, entry, source, kept, shipped)
     executable = work / (title_id + (".exe" if platform == "windows" else ""))
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
     log_path = work / "relink.log"
     with log_path.open("w", encoding="utf-8") as log:
-        relinked = subprocess.run([str(relinker), *relink_args(entry, platform, host_is_intel()), str(source / "eboot.elf"), str(executable)],
-                                  stdout=log, stderr=subprocess.STDOUT)
+        command = [str(relinker), *relink_args(entry, platform, host_is_intel()), str(source / "eboot.elf"), str(executable)]
+        relinked = retry_while_locked(lambda: subprocess.run(command, stdout=log, stderr=subprocess.STDOUT), f"cannot start {relinker}")
     if relinked.returncode != 0:
         return None
-    needed = needed_module_dirs(log_path.read_text(encoding="utf-8", errors="replace"), others) if others else []
-    for directory, paths in others.items():
-        if directory not in needed:
-            unstage(paths, source, kept)
-    if needed:
-        flags = [argument for directory in needed for argument in ("--module-dir", directory)]
+    discovered = []
+    log_offset = 0
+    while remaining:
+        with log_path.open("rb") as log:
+            log.seek(log_offset)
+            round_log = log.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        needed = needed_module_dirs(round_log, remaining)
+        if not needed:
+            break
+        for directory in needed:
+            remaining.pop(directory)
+            discovered.append(directory)
+        flags = [argument for directory in discovered for argument in ("--module-dir", directory)]
         with log_path.open("a", encoding="utf-8") as log:
             log.write(f"Relinking with {' '.join(flags)}\n")
             log.flush()
-            relinked = subprocess.run([str(relinker), *relink_args({**entry, "relink": [*flags, *entry.get("relink", [])]}, platform, host_is_intel()),
-                                       str(source / "eboot.elf"), str(executable)], stdout=log, stderr=subprocess.STDOUT)
+            log_offset = os.fstat(log.fileno()).st_size
+            second_command = [
+                str(relinker),
+                *relink_args({**entry, "relink": [*flags, *entry.get("relink", [])]}, platform, host_is_intel()),
+                str(source / "eboot.elf"),
+                str(executable),
+            ]
+            relinked = retry_while_locked(lambda: subprocess.run(second_command, stdout=log, stderr=subprocess.STDOUT), f"cannot start {relinker}")
         if relinked.returncode != 0:
             return None
+    for paths in remaining.values():
+        unstage(paths, source, kept)
     link_tree(package, work / "app0", {"sce_module"})
     libs = work / "libs"
     libs.mkdir()
@@ -1097,6 +1185,8 @@ if os.name == "nt":
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     kernel32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE, *(ctypes.POINTER(ctypes.c_ulonglong),) * 4)
     kernel32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
@@ -1128,8 +1218,9 @@ class Session:
     def __init__(self, command, cwd, env, stdout, stderr, owned=None, interactive=False):
         self.owned = os.path.normcase(os.path.realpath(owned or Path(command[0]).parent))
         if os.name == "nt":
-            self.process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
-                                            creationflags=0 if interactive else subprocess.CREATE_NO_WINDOW)
+            self.process = retry_while_locked(lambda: subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
+                                                                       creationflags=0 if interactive else subprocess.CREATE_NO_WINDOW),
+                                              f"cannot start {command[0]}")
             self.handles, self.images = {}, {}
             self.job = kernel32.CreateJobObjectW(None, None)
             if not self.job or (not kernel32.AssignProcessToJobObject(self.job, int(self.process._handle)) and self.process.poll() is None):
@@ -1143,7 +1234,8 @@ class Session:
                 threading.Thread(target=self.watch_windows, args=(ready,), daemon=True).start()
                 ready.wait()
         else:
-            self.process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+            self.process = retry_while_locked(lambda: subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
+                                              f"cannot start {command[0]}")
 
     def job_process_ids(self):
         listing = ProcessIdList()
@@ -1153,7 +1245,7 @@ class Session:
     def process_ids(self):
         ids = self.job_process_ids()
         for pid in ids - self.handles.keys():
-            self.handles[pid] = kernel32.OpenProcess(0x1000, False, pid)
+            self.handles[pid] = kernel32.OpenProcess(0x101000, False, pid)
             self.images[pid] = self.image_path(self.handles[pid]) if self.handles[pid] else ""
         return ids
 
@@ -1224,7 +1316,7 @@ class Session:
             last = None
             for pid, handle in self.handles.items():
                 code, times = wintypes.DWORD(), [ctypes.c_ulonglong() for _ in range(4)]
-                if (handle and self.images[pid].startswith(self.owned) and kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259
+                if (handle and self.images[pid].startswith(self.owned) and kernel32.WaitForSingleObject(handle, 0) == 0 and kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
                         and kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)) and (last is None or times[0].value >= last[0])):
                     last = (times[0].value, code.value)
             if last:
@@ -1249,7 +1341,7 @@ class Session:
 
     def kill(self):
         if os.name == "nt":
-            kernel32.TerminateJobObject(self.job, 1)
+            kernel32.TerminateJobObject(self.job, KILLED_EXIT)
             if self.watcher is not None:
                 user32.PostThreadMessageW(self.watcher, 0x12, 0, 0)
         else:
@@ -1258,6 +1350,22 @@ class Session:
             except (ProcessLookupError, PermissionError):
                 pass
         self.process.wait()
+
+
+@contextlib.contextmanager
+def running(command, cwd, env, stdout, stderr, **options):
+    started = []
+
+    def start():
+        with deferred_cancellation():
+            started.append(Session(command, cwd, env, stdout, stderr, **options))
+
+    try:
+        start()
+        yield started[0]
+    finally:
+        for session in started:
+            session.kill()
 
 
 CLOSE_SECONDS = 15
@@ -1293,27 +1401,24 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
         pad_file.unlink(missing_ok=True)
         env["APS5_PAD_INPUT_FILE"] = str(pad_file)
         recording = prepare_pad_recording(work, env)
-    started = time.monotonic()
-    with (run_dir / "stdout.log").open("wb") as stdout, (run_dir / "stderr.log").open("wb") as stderr:
-        session = Session([str(executable)], work, env, stdout, stderr, owned=work)
-        try:
-            while session.alive() and time.monotonic() - started < seconds:
-                if pad and queued is None and time.monotonic() - started >= pad.get("after_s", PAD_AFTER_SECONDS) and pad_record_ready(*recording):
-                    pad_timeline.queue_timeline(pad_file, pad_text(pad, pad_input.next_sequence(pad_file)))
-                    queued = round(time.monotonic() - started, 1)
-                session.send_new_windows_to_back()
-                time.sleep(0.1 if time.monotonic() - started < 10 else 0.5)
-            elapsed = round(time.monotonic() - started, 1)
-            note_unqueued_pad(pad, queued, elapsed, stderr)
-            alive, ended = session.alive(), time.time()
-            exit_code = None if alive else session.exit_code()
-            if alive:
-                session.close()
-                deadline = time.monotonic() + CLOSE_SECONDS
-                while session.alive() and time.monotonic() < deadline:
-                    time.sleep(0.5)
-        finally:
-            session.kill()
+    with (run_dir / "stdout.log").open("wb") as stdout, (run_dir / "stderr.log").open("wb") as stderr, \
+            running([str(executable)], work, env, stdout, stderr, owned=work) as session:
+        started = time.monotonic()
+        while session.alive() and time.monotonic() - started < seconds:
+            if pad and queued is None and time.monotonic() - started >= pad.get("after_s", PAD_AFTER_SECONDS) and pad_record_ready(*recording):
+                pad_timeline.queue_timeline(pad_file, pad_text(pad, pad_input.next_sequence(pad_file)))
+                queued = round(time.monotonic() - started, 1)
+            session.send_new_windows_to_back()
+            time.sleep(0.1 if time.monotonic() - started < 10 else 0.5)
+        elapsed = round(time.monotonic() - started, 1)
+        note_unqueued_pad(pad, queued, elapsed, stderr)
+        alive, ended = session.alive(), time.time()
+        exit_code = None if alive else session.exit_code()
+        if alive:
+            session.close()
+            deadline = time.monotonic() + CLOSE_SECONDS
+            while session.alive() and time.monotonic() < deadline:
+                time.sleep(0.5)
     text = "".join((run_dir / name).read_text(encoding="utf-8", errors="replace") for name in ("stdout.log", "stderr.log"))
     summary_path = run_dir / "aps5-summary.jsonl"
     summary = read_summary(summary_path)
@@ -1336,13 +1441,12 @@ def performance_phase(executable, work, env, console, seconds, pad=None, capture
         pad_file.unlink(missing_ok=True)
         env = dict(env, APS5_PAD_INPUT_FILE=str(pad_file))
         recording = prepare_pad_recording(work, env)
-    session = Session([str(executable)], work, env, console.stdout, console.stderr, owned=work, interactive=True)
-    started = time.monotonic()
     result = {"state": "pending", "reason": "capture window has not completed", "warnings": []}
     requested_close, forced, exit_code = False, False, None
     elapsed = 0
-    observed_processes = {session.process.pid}
-    try:
+    with running([str(executable)], work, env, console.stdout, console.stderr, owned=work, interactive=True) as session:
+        started = time.monotonic()
+        observed_processes = {session.process.pid}
         while session.alive() and time.monotonic() - started < seconds:
             if pad and queued is None and time.monotonic() - started >= pad.get("after_s", PAD_AFTER_SECONDS) and pad_record_ready(*recording):
                 pad_timeline.queue_timeline(pad_file, pad_text(pad, pad_input.next_sequence(pad_file)))
@@ -1378,8 +1482,6 @@ def performance_phase(executable, work, env, console, seconds, pad=None, capture
             forced = session.alive()
             if not forced:
                 exit_code = session.exit_code()
-    finally:
-        session.kill()
     if capture:
         if os.name == "nt":
             for process, image in session.images.items():
@@ -1483,7 +1585,7 @@ def source_root(build):
 
 def git(root, *args):
     try:
-        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as error:
         raise SystemExit(f"cannot run git {' '.join(args)} in {root}: {error}")
     if done.returncode:
@@ -1688,11 +1790,30 @@ def run_cli(argv, capture_resources):
                        window={"kind": args.capture_kind, "spec": list(args.capture_window)})
     progress = sys.stderr if args.json else sys.stdout
     capture_console = None
+    current = {}
+
+    def record_cancellation(kind, error, trace):
+        if kind is None or not issubclass(kind, KeyboardInterrupt) or "title" not in current:
+            return False
+        title_id, number = current["title"], current["run"]
+        if current["runs"]:
+            summary["titles"][title_id] = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": current["seconds"],
+                                           "missing_content": current["missing"], "runs": current["runs"]}
+        summary["cancelled"] = {"title": title_id, "name": found[title_id]["name"], "run": number}
+        write_summary(output, summary)
+        if args.profile != "performance":
+            (output / "summary.md").write_text(render_markdown(summary, previous), encoding="utf-8")
+        print(f"{title_id} {f'run{number}' if number else 'preparation'}: cancelled", file=progress, flush=True)
+        print(f"written to {output}", file=progress, flush=True)
+        return False
+
+    capture_resources.push(record_cancellation)
     for title_id in ids:
         entry = titles.get(title_id, {})
         seconds = args.seconds or entry.get("seconds", 60)
         work = args.out.resolve() / "work" / title_id
         missing = []
+        current.update(title=title_id, seconds=seconds, run=None, runs=[], missing=missing)
         try:
             reset_work(work)
         except OSError as error:
@@ -1709,7 +1830,9 @@ def run_cli(argv, capture_resources):
         (output / title_id).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(work / "relink.log", output / title_id / "relink.log")
         runs = []
+        current.update(runs=runs, missing=missing)
         for number in range(1, args.runs + 1):
+            current["run"] = number
             if args.profile == "performance" and executable is None:
                 failed = {"state": "incomplete", "reason": "title conversion failed", "warnings": [],
                           "relink_log": "../relink.log"}
@@ -1751,6 +1874,7 @@ def run_cli(argv, capture_resources):
             print(f"{title_id} run{number}: {result['outcome']}", file=progress, flush=True)
         summary["titles"][title_id] = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": seconds, "missing_content": missing, "runs": runs}
         write_summary(output, summary)
+        current.clear()
     write_summary(output, summary)
     if args.profile == "performance":
         print(f"written to {output}", file=progress)
@@ -1767,8 +1891,12 @@ def run_cli(argv, capture_resources):
 
 
 def main(argv=None):
-    with contextlib.ExitStack() as resources:
-        return run_cli(argv, resources)
+    with cancel_on_stop_signals():
+        try:
+            with contextlib.ExitStack() as resources:
+                return run_cli(argv, resources)
+        except KeyboardInterrupt:
+            return CANCELLED_EXIT
 
 
 if __name__ == "__main__":

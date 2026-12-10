@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -47,16 +48,78 @@ long long APS5_VABI strtonum_nid_postfix(const char* text, long long minimum, lo
 
 char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     if (buffer == nullptr) throw std::invalid_argument("basename_r: null buffer");
-    std::string_view name = path && *path ? path : ".";
-    while (name.size() > 1 && name.back() == '/') name.remove_suffix(1);
-    if (name != "/") {
-        const auto separator = name.find_last_of('/');
-        if (separator != std::string_view::npos) name.remove_prefix(separator + 1);
+    const int savedError = errno;
+    std::string component;
+    std::string previous;
+    bool componentTooLong = false;
+    bool previousTooLong = false;
+    bool sawByte = false;
+    bool sawNonSlash = false;
+    const auto finishComponent = [&] {
+        if (component.empty() && !componentTooLong) return;
+        previous = std::move(component);
+        previousTooLong = componentTooLong;
+        component.clear();
+        componentTooLong = false;
+    };
+    const auto consume = [&](char value) {
+        if (value == '\0') return true;
+        sawByte = true;
+        if (value == '/') {
+            finishComponent();
+            return false;
+        }
+        sawNonSlash = true;
+        if (!componentTooLong) {
+            if (component.size() == 1023) componentTooLong = true;
+            else component.push_back(value);
+        }
+        return false;
+    };
+    const auto copyIn = [](void* destination, const void* source, std::size_t bytes) {
+        try {
+            return GuestCopyIn_nid_no_patch(destination, source, bytes);
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    std::string_view name = ".";
+    if (path != nullptr) {
+        const auto start = reinterpret_cast<std::uintptr_t>(path);
+        std::size_t offset = 0;
+        bool complete = false;
+        while (!complete) {
+            if (start > UINTPTR_MAX - offset) { errno = 14; return nullptr; }
+            const auto address = start + offset;
+            char value = 0;
+            if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+                errno = 14;
+                return nullptr;
+            }
+            complete = consume(value);
+            ++offset;
+        }
+        if (!sawByte) name = ".";
+        else if (!sawNonSlash) name = "/";
+        else if (!component.empty() || componentTooLong) {
+            if (componentTooLong) { errno = 63; return nullptr; }
+            name = component;
+        } else {
+            if (previousTooLong) { errno = 63; return nullptr; }
+            name = previous;
+        }
     }
     if (name.size() >= 1024) { errno = 63; return nullptr; }
     const std::string text(name);
-    if (!GuestCopyOut_nid_no_patch(buffer, text.c_str(), text.size() + 1)) { errno = 14; return nullptr; }
-    return buffer;
+    const auto bytes = text.size() + 1;
+    bool copied = false;
+    try {
+        copied = GuestWritable_nid_no_patch(buffer, bytes) && GuestCopyOut_nid_no_patch(buffer, text.c_str(), bytes);
+    } catch (const std::exception&) {
+        copied = false;
+    }
+    errno = copied ? savedError : 14;
+    return copied ? buffer : nullptr;
 }
 
 char* APS5_VABI basename_nid_postfix(const char* path) {
@@ -82,33 +145,85 @@ char* APS5_VABI __inet_ntoa_nid_postfix(unsigned int address) {
 
 char* APS5_VABI dirname_nid_postfix(const char* path) {
     thread_local char buffer[1024];
-    if (path == nullptr || *path == '\0') {
+    if (path == nullptr) {
         buffer[0] = '.';
         buffer[1] = '\0';
         return buffer;
     }
 
-    auto length = std::strlen(path);
-    while (length > 0 && path[length - 1] == '/') --length;
-    if (length == 0) {
-        buffer[0] = '/';
-        buffer[1] = '\0';
-        return buffer;
+    std::array<char, 1024> copied{};
+    const auto start = reinterpret_cast<std::uintptr_t>(path);
+    std::size_t offset = 0;
+    std::size_t slashRunStart = 0;
+    std::size_t parentStart = 0;
+    bool slashRun = false;
+    bool hasParent = false;
+    bool sawNonSlash = false;
+    bool sawByte = false;
+    bool complete = false;
+    bool overflow = false;
+    const auto consume = [&](char value) {
+        if (value == '\0') return true;
+        if (offset == std::numeric_limits<std::size_t>::max()) {
+            overflow = true;
+            return true;
+        }
+        sawByte = true;
+        if (offset < copied.size()) copied[offset] = value;
+        if (value == '/') {
+            if (!slashRun) slashRunStart = offset;
+            slashRun = true;
+        } else {
+            sawNonSlash = true;
+            if (slashRun) {
+                parentStart = slashRunStart;
+                hasParent = true;
+                slashRun = false;
+            }
+        }
+        ++offset;
+        return false;
+    };
+    const auto copyIn = [](void* destination, const void* source, std::size_t bytes) {
+        try {
+            return GuestCopyIn_nid_no_patch(destination, source, bytes);
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    while (!complete) {
+        if (start > UINTPTR_MAX - offset) { errno = 14; return nullptr; }
+        const auto address = start + offset;
+        char value = 0;
+        if (!copyIn(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+            errno = 14;
+            return nullptr;
+        }
+        complete = consume(value);
+        if (overflow) { errno = 14; return nullptr; }
     }
-    auto separator = length;
-    while (separator > 0 && path[separator - 1] != '/') --separator;
-    if (separator == 0) {
+    if (!sawByte) {
         buffer[0] = '.';
         buffer[1] = '\0';
         return buffer;
     }
-    while (separator > 1 && path[separator - 1] == '/') --separator;
-    if (separator >= sizeof(buffer)) {
+    if (!sawNonSlash) {
+        buffer[0] = '/';
+        buffer[1] = '\0';
+        return buffer;
+    }
+    if (!hasParent) {
+        buffer[0] = '.';
+        buffer[1] = '\0';
+        return buffer;
+    }
+    const auto length = (std::max)(parentStart, std::size_t{1});
+    if (length >= sizeof(buffer)) {
         errno = 63;
         return nullptr;
     }
-    std::memcpy(buffer, path, separator);
-    buffer[separator] = '\0';
+    std::memmove(buffer, copied.data(), length);
+    buffer[length] = '\0';
     return buffer;
 }
 

@@ -1485,7 +1485,8 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     if (slot == -1) {
         return SAVE_DATA_ERROR_MOUNT_FULL;
     }
-    if (!exists && (create || create2) && freeSpace == FreeSpaceMode::Host) {
+    const bool newSave = !exists && (create || create2);
+    if (newSave && freeSpace == FreeSpaceMode::Host) {
         const std::uint64_t blocks = localMount.blocks == 0 ? SAVE_DATA_BLOCKS_MAX : std::min(localMount.blocks, SAVE_DATA_BLOCKS_MAX);
         const std::uint64_t required = blocks * SAVE_DATA_BLOCK_BYTES;
         std::uint64_t available = 0;
@@ -1496,16 +1497,27 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
             return SAVE_DATA_ERROR_NO_SPACE_FS;
         }
     }
-    bool keepSize = localMount.blocks != 0 && (create || (create2 && !exists));
-    if (localMount.blocks != 0 && !keepSize) {
-        keepSize = !std::filesystem::exists(blocks_path(real_path), error);
+    const bool defaultNewSave = newSave && localMount.blocks == 0;
+    bool keepSize = newSave && localMount.blocks != 0;
+    if (defaultNewSave || (localMount.blocks != 0 && !keepSize)) {
+        const bool hasSize = std::filesystem::exists(blocks_path(real_path), error);
         if (error) return SAVE_DATA_ERROR_INTERNAL;
+        keepSize = defaultNewSave ? hasSize : !hasSize;
     }
     const auto absolutePath = std::filesystem::absolute(real_path, error).string();
     if (error) return SAVE_DATA_ERROR_INTERNAL;
+    const int savedErrno = errno;
+    bool resultWritable = false;
+    {
+        const GuestArena::HostWrite access(mount_result, sizeof(*mount_result));
+        resultWritable = access.Open() && GuestWritable_nid_no_patch(mount_result, sizeof(*mount_result));
+    }
+    errno = savedErrno;
+    if (!resultWritable) return SAVE_DATA_ERROR_PARAMETER;
     const bool created = (create || create2) && std::filesystem::create_directories(real_path, error);
     if (error) return SAVE_DATA_ERROR_INTERNAL;
-    if (keepSize && !keep_save_blocks(real_path, localMount.blocks)) {
+    const auto blocksToStore = defaultNewSave ? SAVE_DATA_BLOCKS_MAX : localMount.blocks;
+    if (keepSize && !keep_save_blocks(real_path, blocksToStore)) {
         if (created) {
             std::error_code ignored;
             std::filesystem::remove(real_path, ignored);

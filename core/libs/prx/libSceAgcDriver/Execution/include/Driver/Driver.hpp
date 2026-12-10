@@ -81,6 +81,7 @@ public:
     void SubmitFlip(const FlipInfo& info);
     void SuspendPoint();
     void WaitDeviceIdle();
+    void ResetReplayQueueState();
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
     std::vector<std::uint32_t> PendingEopFlipTokens();
@@ -148,6 +149,7 @@ public:
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
     static void SetCaptureCheckHook(void (*hook)());
+    void HotReloadShaders();
     static void SetDispatchItemHook(void (*hook)(std::span<const Graphics::GuestMemorySnapshot>));
 
 private:
@@ -162,9 +164,11 @@ private:
     friend struct PendingView;
     friend struct PacketTimer;
     friend struct DriverTestAccess;
+    void checkShaderHotReload();
     void stop();
     Driver();
     void rethrowFailure() const;
+    void raiseIndirectFault();
     void checkStopping() const;
     std::uint32_t reserveEopFlip(const FlipInfo& info, std::uint32_t token);
     static bool& onWorkerThread();
@@ -189,6 +193,13 @@ private:
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
     std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
+    static void noteCensusCommands(Submission& submission);
+    static QueueCensusSegment censusSegment(const Submission& submission);
+    static void censusFailureReport() noexcept;
+    void startQueueCensus();
+    void runQueueCensus();
+    void stopQueueCensus();
+    void reportQueueCensus(const char* reason, bool failing);
     void reserveOutputs(Submission& submission);
     void executeRewindTail(const Submission& stalled);
     void enqueue(Submission submission);
@@ -236,6 +247,11 @@ private:
     static bool drawCacheIndirect();
     static bool drawCachePushWord();
     static bool verifyDrawPushWord();
+    void chargeDrawEntry(DrawEntry& entry);
+    void dischargeDrawEntry(DrawEntry& entry);
+    void replaceDrawEntry(std::shared_ptr<DrawEntry>& entry, std::shared_ptr<DrawEntry> replacement);
+    void promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks, std::span<const std::shared_ptr<DispatchVariant>> matched);
+    void trimDrawCache();
     void accountDrawVariant(const DispatchVariant& variant, bool added);
     void insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape = 0, bool replaceShape = false);
     bool admitDrawKey(std::uint64_t key, std::uint64_t shape);
@@ -310,6 +326,7 @@ private:
     static int indirectArgumentsPath(std::span<const std::uint32_t> packet, std::uint64_t arguments);
     enum class IndirectDispatchResult { DispatchPath, SkippedEmpty };
     IndirectDispatchResult dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission);
+    void stopOverLimit(QueueState& queue, const std::array<std::uint32_t, 5>& counts, std::uint64_t arguments, const Submission& submission);
     enum class AheadArguments { None, Matched, Differed };
     struct IndirectSource {
         std::uint64_t arguments = 0;
@@ -351,7 +368,7 @@ private:
     void noteForeignWriter(std::uint64_t begin, std::uint64_t end, std::uint32_t queue);
     void noteDrawWriters(std::span<const Graphics::CompiledShader> stages, std::uint32_t queue);
     static std::vector<std::pair<std::uint64_t, std::uint64_t>> drawWriteRanges(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages);
-    void commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace = {}, std::uint64_t shape = 0, const std::vector<std::uint32_t>* contentKey = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt);
+    void commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace = {}, std::uint64_t shape = 0, const Graphics::PreparedDraw* prepared = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt);
     bool labelPacketQueues(std::span<const std::uint32_t> packet, std::uint32_t opcode);
     bool enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, std::optional<std::uint32_t> interrupt);
     bool copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint32_t queue);
@@ -434,6 +451,7 @@ private:
     static bool packetEpoch();
     static bool labelTryEachPacket();
     static std::chrono::microseconds labelFlushDeadline();
+    static std::chrono::microseconds labelIdleDeadline();
     static std::chrono::microseconds labelFlushBusyDeadline();
     static bool labelFlushDue();
     static bool completionsPending();
@@ -594,6 +612,11 @@ private:
     std::atomic<std::uint32_t> flipHolders{0};
     std::shared_ptr<FlipWork> lastFlipWork;
     std::atomic<bool> queue0AwaitsTitle{false};
+    std::once_flag censusStarted;
+    std::thread censusThread;
+    std::mutex censusMutex;
+    std::condition_variable censusChanged;
+    bool censusStopping = false;
 
     std::atomic<std::uint64_t> evidenceReads{0};
     std::atomic<std::uint64_t> evidenceValidations{0};

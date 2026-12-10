@@ -36,6 +36,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -270,9 +271,9 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
 RecompileResult sampleResult() {
     RecompileResult result;
     result.meshWindowBuffer = true;
-    std::vector<std::uint32_t> words(1000);
-    for (std::size_t i = 0; i < words.size(); ++i) words[i] = static_cast<std::uint32_t>(i * 2654435761u);
-    words[0] = 0x07230203u;
+    constexpr std::array<std::uint32_t, 5> header{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u};
+    std::vector<std::uint32_t> words(1000, (1u << 16u) | spv::OpNop);
+    std::ranges::copy(header, words.begin());
     result.spirv = std::move(words);
     result.bindings = {sampleBinding(1), sampleBinding(2)};
     result.bindings[1].kind = DescriptorKind::StorageBuffer;
@@ -542,6 +543,13 @@ void verifyEntryRoundTrip() {
     require(ShaderDiskCache::DecodeEntry(file, key, decoded) == ShaderDiskCache::LoadStatus::Loaded, "an encoded entry does not decode");
     requireSameVariant(variant, decoded, "entry round trip");
     require(decoded.artifact.variantId == 0, "the artifact stored a per-process id");
+
+    for (const auto count : {0u, 2u}) {
+        auto malformed = variant;
+        malformed.artifact.spirv = std::vector<std::uint32_t>{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u, (count << 16u) | spv::OpNop};
+        const auto malformedFile = ShaderDiskCache::EncodeEntry(key, malformed);
+        require(ShaderDiskCache::DecodeEntry(malformedFile, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an invalid SPIR-V instruction word count loads");
+    }
 
     for (std::size_t size = 0; size < file.size(); size += size < 512 ? 1 : 131) {
         CompiledVariant partial;
@@ -947,6 +955,7 @@ void verifyKeySensitivity() {
     changes("spanned shuffles through workgroup memory", [](SampleRequest& sample) { sample.request.target.spannedShuffleThroughMemory = true; });
     changes("spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableStays = true; });
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
+    changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });
     changes("the invocation limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupInvocations = 512; });
     changes("the shared memory limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSharedMemoryBytes = 32768; });
@@ -1287,28 +1296,31 @@ void verifySpecializedStore() {
 const std::vector<std::byte> SwitchedSpecializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x03}};
 const std::vector<std::uint32_t> SwitchedSpecializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 2u};
 
-int runSwitchedSpecialized() {
+int runSwitchedSpecialized(const std::string& name) {
     const auto before = ShaderDiskCache::Totals();
     std::vector<std::uint32_t> loaded;
-    require(!ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded), "a specialized module stored without APS5_NO_NAN_PAYLOAD_ELIMINATION loads with it");
+    require(!ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded), "a specialized module stored without " + name + " loads with it");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedMisses == before.specializedMisses + 1 && after.specializedLoadFailures == before.specializedLoadFailures, "the switched lookup was not a miss");
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, std::vector<std::uint32_t>(SwitchedSpecializedWords.begin(), SwitchedSpecializedWords.end() - 1));
     ShaderDiskCache::Flush();
-    std::cout << "APS5_NO_NAN_PAYLOAD_ELIMINATION=1 keeps its own specialized modules\n";
+    std::cout << name << "=1 keeps its own specialized modules\n";
     return 0;
 }
 
 void verifySpecializedSwitch(const char* self) {
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, SwitchedSpecializedWords);
     ShaderDiskCache::Flush();
-    setEnvironment("APS5_NO_NAN_PAYLOAD_ELIMINATION", "1");
-    const std::string command = "\"" + std::string(self) + "\" --specialized-switch";
-    const auto status = std::system(command.c_str());
-    clearEnvironment("APS5_NO_NAN_PAYLOAD_ELIMINATION");
-    require(status == 0, "the process with APS5_NO_NAN_PAYLOAD_ELIMINATION=1 failed");
-    std::vector<std::uint32_t> loaded;
-    require(ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded) && loaded == SwitchedSpecializedWords, "a run with APS5_NO_NAN_PAYLOAD_ELIMINATION=1 replaced the default specialized module");
+    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT"}) {
+        if (std::getenv(name.c_str()) != nullptr) continue;
+        setEnvironment(name.c_str(), "1");
+        const std::string command = "\"" + std::string(self) + "\" --specialized-switch " + name;
+        const auto status = std::system(command.c_str());
+        clearEnvironment(name.c_str());
+        require(status == 0, "the process with " + name + "=1 failed");
+        std::vector<std::uint32_t> loaded;
+        require(ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded) && loaded == SwitchedSpecializedWords, "a run with " + name + "=1 replaced the default specialized module");
+    }
 }
 
 void verifyPersist() {
@@ -1363,6 +1375,18 @@ void verifyReleaseMapped() {
     ShaderDiskCache::ReleaseMapped(persisted->artifact.spirv);
     ShaderDiskCache::ReleaseMapped(persisted->artifact.spirv);
     requireSameArtifact(variant.artifact, persisted->artifact, "a mapped entry whose pages were released");
+}
+
+void verifyMappedBytes() {
+    SampleRequest sample;
+    const auto key = sample.Key();
+    const auto before = ShaderDiskCache::MappedBytes();
+    auto persisted = ShaderDiskCache::Persist(key, sampleVariant());
+    require(persisted != nullptr && persisted->artifact.spirv.Mapped(), "a persisted entry is not mapped from its cache file");
+    const auto size = std::filesystem::file_size(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key));
+    require(ShaderDiskCache::MappedBytes() == before + size, "the mapped bytes do not count the persisted entry's file");
+    persisted.reset();
+    require(ShaderDiskCache::MappedBytes() == before, "the mapped bytes still count a released entry");
 }
 
 #ifdef _WIN32
@@ -1568,6 +1592,43 @@ void verifyFailureMemoSwitch(const std::filesystem::path& self) {
     require(RunSelf(self, "--no-failure-memo") == 0, "the process with APS5_NO_FAILURE_MEMO=1 failed");
 }
 
+std::string computeEntryName() {
+    ComputeRequest request(false);
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(request.request, 32u, key);
+    return ShaderDiskCache::EntryName(key);
+}
+
+void verifyTraceSwitchKeepsKey(const std::filesystem::path& self) {
+    clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
+    const auto expected = computeEntryName();
+    setEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS", "1");
+    const auto command = "--entry-name " + expected;
+    const auto status = RunSelf(self, command.c_str());
+    clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
+    require(status == 0, "APS5_TRACE_SPECIALIZATION_VARIANTS=1 changed the shader disk-cache key");
+}
+
+void verifySpecializationConstantNames() {
+    using namespace PipelineSpecialization;
+    require(SpecializationConstantName(MeshLayerCount) == "mesh-layer-count", "the mesh layer count constant was not named");
+    require(SpecializationConstantName(StorePages) == "store-pages", "the store-pages constant was traced as " + SpecializationConstantName(StorePages));
+    require(SpecializationConstantName(GatherImageShapeBase + 1u) == "gather-image-shape[1]", "a gather image shape constant was not named");
+    require(SpecializationConstantName(StorageReadBase + 1u) == "storage-read[1]", "a storage read constant was traced as " + SpecializationConstantName(StorageReadBase + 1u));
+    require(SpecializationConstantName(NormalizedImageBase) == "normalized-image[0]", "a normalized image constant was not named");
+    require(SpecializationConstantName(D16TowardZeroBase + 2u) == "d16-toward-zero[2]", "a D16 toward-zero constant was traced as " + SpecializationConstantName(D16TowardZeroBase + 2u));
+}
+
+void verifyPartialDwordTail() {
+    ComputeRequest request(true);
+    const auto original = request.userData;
+    request.userData[2] = (original[2] & ~3u) | 1u;
+    const auto oneTailByte = Recompile(request.request);
+    request.userData[2] = (original[2] & ~3u) | 2u;
+    const auto twoTailBytes = Recompile(request.request);
+    require(oneTailByte.spirv.data() == twoTailBytes.spirv.data() && oneTailByte.PipelineVariantId() == twoTailBytes.PipelineVariantId(), "byte buffers whose partial last dword holds a different number of bytes made different specialized modules");
+}
+
 void verifyInvocationIsolation() {
     ComputeRequest request(true);
     const auto first = Recompile(request.request);
@@ -1600,10 +1661,6 @@ void verifyInvocationIsolation() {
         require(changed.cacheHit && first.variantId == changed.variantId, "buffer metadata changed the compiled variant");
         if ((descriptor[0] & 3u) == (original[0] & 3u) && (descriptor[1] & 0xffff0000u) == (original[1] & 0xffff0000u) && descriptor[3] == original[3] && (descriptor[0] != 0u || (descriptor[1] & 0xffffu) != 0u)) {
             require(first.spirv.data() == changed.spirv.data() && first.PipelineVariantId() == changed.PipelineVariantId(), "buffer address or size rebuilt the specialized module");
-        }
-        if (descriptor[2] == 0u) {
-            require(first.spirv.data() == changed.spirv.data() && first.PipelineVariantId() == changed.PipelineVariantId(), "a null V# did not specialize with the bound slot's substitute");
-            continue;
         }
         ComputeRequest fresh(false);
         fresh.userData = descriptor;
@@ -1642,7 +1699,8 @@ void verifyBufferAlignmentSpecialization() {
         request.userData[0] = 0x10000000u + offset;
         const auto unaligned = Recompile(request.request);
         require(unaligned.variantId == aligned.variantId && diskMisses() == misses, "base alignment repeated static shader preparation");
-        require(countAtomics(unaligned) == 2u, "unaligned DWORD store did not split into two atomic updates");
+        require(countAtomics(unaligned) == 0u, "unaligned DWORD store kept unaligned atomic updates");
+        require(unaligned.spirv.data() == aligned.spirv.data(), "unaligned raw DWORD store specialized the module");
         request.userData[0] += 0x10000u;
         const auto relocated = Recompile(request.request);
         require(unaligned.spirv.data() == relocated.spirv.data(), "relocation with unchanged alignment rebuilt the buffer specialization");
@@ -1708,7 +1766,8 @@ void verifyBindingPlanSelection() {
     };
     snapshot.buffers[0].dwords[0] |= 2u;
     const auto atomicPlan = builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot);
-    require(std::ranges::any_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 3u && constant.value == 2u; }), "a buffer atomic V# off a DWORD boundary did not record its misalignment");
+    if (PipelineSpecialization::RuntimeBufferAlignment(true, false)) require(std::ranges::none_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 2u || constant.id == PipelineSpecialization::BufferBase + 3u; }), "a buffer atomic V# whose misalignment is read at run time still has it as a constant");
+    else require(std::ranges::any_of(atomicPlan.specialization, [](const PipelineSpecializationConstant& constant) { return constant.id == PipelineSpecialization::BufferBase + 3u && constant.value == 2u; }), "a buffer atomic V# off a DWORD boundary did not record its misalignment");
     snapshot.buffers[0].dwords[0] &= ~3u;
     info.buffers[1].typedAlignment = 2u;
     snapshot.buffers[1].dwords[0] |= 2u;
@@ -2538,6 +2597,13 @@ void verifyMalformedPlans() {
     rejects("an image table parent that is not a buffer", [](IrResourcePlan& plan) { plan.descriptorSources[2].tableColumn = *plan.descriptorSources[1].tableColumn; });
     rejects("an image table selection past the sources", [](IrResourcePlan& plan) { plan.descriptorSources[1].tableColumn->selection = 4u; });
     rejects("a pointer-keyed table that is not indirect", [](IrResourcePlan& plan) { plan.descriptorSources[1].tableColumn->pointerKeyed = true; });
+    rejects("a direct pointer chase with a buffer read", [](IrResourcePlan& plan) {
+        auto& column = *plan.descriptorSources[1].tableColumn;
+        column.indirect = true;
+        column.pointerKeyed = true;
+        column.pointerChaseDepth = 1u;
+        column.pointerChases = {PointerChase{8u, 0x60u, 4u, 0u, 0x64u, {}, true}};
+    });
     auto foreign = handBuiltPlan();
     IrValue stray(IrOpcode::Void, IrType::U32, 99u);
     foreign.srtReads[0].value = &stray;
@@ -2619,6 +2685,24 @@ void verifyPlanRoundTrip() {
     const auto pointerBytes = encodedPlan(pointerTable);
     IrResourcePlan pointerDecoded;
     require(pointerBytes != handBytes && ShaderDiskCache::DecodePlan(pointerBytes, pointerDecoded) && samePlan(pointerTable, pointerDecoded) && pointerDecoded.descriptorSources[1].tableColumn->pointerKeyed, "the pointer-keyed column changed in a disk-cache round trip");
+    auto chaseTable = handBuiltPlan();
+    auto& chaseColumn = *chaseTable.descriptorSources[1].tableColumn;
+    chaseColumn.indirect = true;
+    chaseColumn.pointerKeyed = true;
+    chaseColumn.pointerChaseDepth = 1u;
+    chaseColumn.pointerChases = {PointerChase{8u, 16u, 4u, 24u, 40u, {}}};
+    const auto chaseBytes = encodedPlan(chaseTable);
+    IrResourcePlan chaseDecoded;
+    require(chaseBytes != pointerBytes && ShaderDiskCache::DecodePlan(chaseBytes, chaseDecoded) && samePlan(chaseTable, chaseDecoded) && chaseDecoded.descriptorSources[1].tableColumn->pointerChases == chaseColumn.pointerChases, "a pointer chase whose high word has its own immediate changed in a disk-cache round trip");
+    auto directTable = handBuiltPlan();
+    auto& directColumn = *directTable.descriptorSources[1].tableColumn;
+    directColumn.indirect = true;
+    directColumn.pointerKeyed = true;
+    directColumn.pointerChaseDepth = 1u;
+    directColumn.pointerChases = {PointerChase{8u, 0x60u, 0u, 0u, 0x64u, {}, true}};
+    const auto directBytes = encodedPlan(directTable);
+    IrResourcePlan directDecoded;
+    require(directBytes != chaseBytes && ShaderDiskCache::DecodePlan(directBytes, directDecoded) && samePlan(directTable, directDecoded) && directDecoded.descriptorSources[1].tableColumn->pointerChases == directColumn.pointerChases, "a direct pointer chase changed in a disk-cache round trip");
     PlanFixture handFixture;
     handFixture.userData = {static_cast<std::uint32_t>(PlanSrtAddress), static_cast<std::uint32_t>(PlanSrtAddress >> 32u), 0u, 0u};
     std::vector<std::uint32_t> handSrt(16, 0u);
@@ -3185,8 +3269,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--load") return runLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
-        if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
+        if (argc == 3 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized(argv[2]);
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
+        if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
+        verifyTraceSwitchKeepsKey(ArgumentPath(argv, 0));
+        verifySpecializationConstantNames();
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-disk-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(directory);
         verifyDefaultDirectory(ArgumentPath(argv, 0));
@@ -3212,12 +3299,14 @@ int main(int argc, char** argv) {
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
         verifyReleaseMapped();
+        verifyMappedBytes();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
         verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();
         verifyFailureMemoSwitch(ArgumentPath(argv, 0));
+        verifyPartialDwordTail();
         verifyInvocationIsolation();
         verifyBufferAlignmentSpecialization();
         verifyBindingPlanSelection();

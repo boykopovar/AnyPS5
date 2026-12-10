@@ -1,3 +1,5 @@
+import argparse
+import codecs
 import copy
 import hashlib
 import json
@@ -7,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import statistics
+import sys
 
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -35,6 +38,8 @@ HOST_KEYS = {
 }
 HOST_SOURCES = {"redactions", "os", "cpu", "cpu_threads", "memory", "cpu_gate",
                 "sdl_linked", "sdl_compiled", "shader_cache", "environment"}
+WARM_METRICS = {"warm_ms_per_frame": "ms_per_frame", "warm_gpu_ms_per_frame": "gpu_ms_per_frame"}
+METRICS = ("replay_s", "fps", "p50_ms", *WARM_METRICS)
 LIMITATIONS = (
     "Replay throughput is not title FPS or a measurement of unrecorded title work.",
     "Replay times are printed to 0.001 s; per-frame each values are truncated whole milliseconds.",
@@ -208,24 +213,28 @@ def _record_skipped_memory(native, issues):
         issues.append(issue)
 
 
-def parse_replay_result(stdout, stderr="", expected_commit=None):
+def load_native_result(stdout):
+    try:
+        return load_replay_json(stdout)
+    except ValueError:
+        if isinstance(stdout, bytes):
+            source = stdout.decode("utf-8")
+        elif isinstance(stdout, str):
+            source = stdout
+        else:
+            raise ValueError("native replay stdout must be UTF-8 text or bytes")
+        if len(source.encode("utf-8")) > MAX_JSON_BYTES:
+            raise ValueError("native replay stdout exceeds its byte limit")
+        candidates = [line for line in source.splitlines() if line.lstrip().startswith("{")]
+        if len(candidates) != 1:
+            raise ValueError("native replay stdout must contain exactly one result JSON object")
+        return load_replay_json(candidates[0])
+
+
+def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
     result = {"native": None, "host": None, "issues": [], "unknowns": list(LIMITATIONS)}
     try:
-        try:
-            native = load_replay_json(stdout)
-        except ValueError:
-            if isinstance(stdout, bytes):
-                source = stdout.decode("utf-8")
-            elif isinstance(stdout, str):
-                source = stdout
-            else:
-                raise ValueError("native replay stdout must be UTF-8 text or bytes")
-            if len(source.encode("utf-8")) > MAX_JSON_BYTES:
-                raise ValueError("native replay stdout exceeds its byte limit")
-            candidates = [line for line in source.splitlines() if line.lstrip().startswith("{")]
-            if len(candidates) != 1:
-                raise ValueError("native replay stdout must contain exactly one result JSON object")
-            native = load_replay_json(candidates[0])
+        native = load_native_result(stdout)
         if not isinstance(native, dict):
             raise ValueError("native replay result must be one JSON object")
         for key in INTEGER_FIELDS:
@@ -268,10 +277,12 @@ def parse_replay_result(stdout, stderr="", expected_commit=None):
         for key in ("stale_registrations", "failed_registrations", "pace_timeouts", "of_them_synthesized", "unfinished"):
             if native[key]:
                 result["issues"].append(f"native replay {key} is nonzero ({native[key]})")
-        if len(passes) != 1:
+        if repeat == 1 and len(passes) != 1:
             result["issues"].append("native replay used multiple passes instead of a fresh process with repeat 1")
-        if native["frames"] < 2:
-            result["issues"].append("native replay has fewer than two ready frames; frame percentiles are unavailable")
+        elif len(passes) != repeat:
+            result["issues"].append(f"native replay completed {len(passes)} of {repeat} requested passes")
+        if not each:
+            result["issues"].append("native replay has fewer than two ready frames in every measured pass; frame percentiles are unavailable")
         if native["replay_s"] == 0:
             result["unknowns"].append("rounded replay duration is zero; throughput cannot be independently recomputed")
             result["issues"].append("native replay duration is not positive")
@@ -307,6 +318,43 @@ def parse_replay_result(stdout, stderr="", expected_commit=None):
     return result
 
 
+def _pass_rate(entry, total, count, scale):
+    total = entry.get(total)
+    count = entry.get(count)
+    if type(total) not in (int, float) or type(count) is not int or not 0 <= total <= MAX_REPLAY_MEASUREMENT or count <= 0:
+        return None
+    return total * scale / count
+
+
+def warm_pass_summary(native):
+    passes = native.get("passes") if isinstance(native, dict) else None
+    if not isinstance(passes, list) or not passes or any(not isinstance(entry, dict) for entry in passes):
+        raise ValueError("native replay result has no passes")
+    warm = passes[1:] if len(passes) > 1 else passes
+    result = {"passes": len(passes), "warm_passes": len(warm), "first_pass_excluded": len(passes) > 1}
+    for key, total, count, scale in (
+            ("ms_per_frame", "replay_s", "frames", 1000.0),
+            ("gpu_ms_per_frame", "gpu_busy_ms", "frames", 1.0),
+            ("us_per_draw", "draw_packet_ms", "draws", 1000.0),
+            ("us_per_dispatch", "dispatch_packet_ms", "dispatches", 1000.0)):
+        values = [_pass_rate(entry, total, count, scale) for entry in warm]
+        result[key] = None if None in values else statistics.median(values)
+    for key in ("draws", "dispatches"):
+        values = [_pass_rate(entry, key, "frames", 1.0) for entry in warm]
+        result[key + "_per_frame"] = None if None in values else statistics.median(values)
+    return result
+
+
+def warm_pass_summary_line(native):
+    summary = warm_pass_summary(native)
+    shown = lambda value, digits: "unavailable" if value is None else f"{value:.{digits}f}"
+    first = 2 if summary["first_pass_excluded"] else 1
+    return (f"passes {first}-{summary['passes']} median: {shown(summary['ms_per_frame'], 3)} ms per frame, "
+            f"GPU {shown(summary['gpu_ms_per_frame'], 3)} ms per frame, "
+            f"{shown(summary['us_per_draw'], 2)} us per draw ({shown(summary['draws_per_frame'], 1)} per frame), "
+            f"{shown(summary['us_per_dispatch'], 2)} us per dispatch ({shown(summary['dispatches_per_frame'], 1)} per frame)")
+
+
 def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILES, *, exclude=()):
     if type(max_bytes) is not int or max_bytes < 0 or type(max_files) is not int or max_files < 1:
         raise ValueError("tree limits must be nonnegative bytes and positive file count")
@@ -316,6 +364,20 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
     if ".." in supplied.parts:
         raise ValueError("tree root may not contain parent traversal")
     root = Path(os.path.abspath(supplied))
+    share = root.drive.replace("\\", "/").casefold()
+    wsl_share = os.name == "nt" and share.startswith((
+        "//wsl.localhost/", "//wsl$/", "//?/unc/wsl.localhost/", "//?/unc/wsl$/",
+    ))
+
+    def file_signature(info):
+        if os.name == "nt":
+            mode = info.st_mode & ~0o111
+            changed = None if wsl_share else getattr(info, "st_birthtime_ns", None)
+        else:
+            mode = info.st_mode
+            changed = info.st_ctime_ns
+        return info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns, changed
+
     ancestors = {}
     for path in (root, *root.parents):
         info = path.lstat()
@@ -337,7 +399,8 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(info.st_mode):
                 raise ValueError(f"tree contains an aliased directory: {directory}")
             relative = directory.relative_to(root).as_posix()
-            current[relative] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            directory_changed = None if wsl_share else info.st_ctime_ns
+            current[relative] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, directory_changed)
             identity = (info.st_dev, info.st_ino)
             if identity in identities:
                 raise ValueError("tree contains duplicate directory identities")
@@ -372,20 +435,20 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
                 total += info.st_size
                 if files > max_files or total > max_bytes:
                     raise ValueError("tree exceeds its file or byte limit")
-                mode = info.st_mode & ~0o111 if os.name == "nt" else info.st_mode
-                created = getattr(info, "st_birthtime_ns", None) if os.name == "nt" else info.st_ctime_ns
-                signature = (info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns, created)
+                signature = file_signature(info)
                 current[relative] = signature
-                if phase == 0:
-                    digest = hashlib.sha256()
+                if phase == 0 or wsl_share:
                     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
                     descriptor = os.open(path, flags)
                     with os.fdopen(descriptor, "rb") as stream:
                         before = os.fstat(stream.fileno())
-                        before_mode = before.st_mode & ~0o111 if os.name == "nt" else before.st_mode
-                        before_created = getattr(before, "st_birthtime_ns", None) if os.name == "nt" else before.st_ctime_ns
-                        if (before.st_dev, before.st_ino, before_mode, before.st_size, before.st_mtime_ns, before_created) != signature:
+                        if file_signature(before) != signature:
                             raise ValueError(f"tree file changed before hashing: {relative}")
+                        if wsl_share:
+                            current[relative] += (before.st_ctime_ns,)
+                        if phase != 0:
+                            continue
+                        digest = hashlib.sha256()
                         size = 0
                         while block := stream.read(1024 * 1024):
                             size += len(block)
@@ -393,9 +456,7 @@ def replay_tree_manifest(root, max_bytes=MAX_TREE_BYTES, max_files=MAX_TREE_FILE
                                 raise ValueError(f"tree file grew during hashing: {relative}")
                             digest.update(block)
                         after = os.fstat(stream.fileno())
-                    after_mode = after.st_mode & ~0o111 if os.name == "nt" else after.st_mode
-                    after_created = getattr(after, "st_birthtime_ns", None) if os.name == "nt" else after.st_ctime_ns
-                    if size != info.st_size or after.st_ctime_ns != before.st_ctime_ns or (after.st_dev, after.st_ino, after_mode, after.st_size, after.st_mtime_ns, after_created) != signature:
+                    if size != info.st_size or after.st_ctime_ns != before.st_ctime_ns or file_signature(after) != signature:
                         raise ValueError(f"tree file changed during hashing: {relative}")
                     manifest.append({"path": relative, "bytes": size, "sha256": digest.hexdigest()})
         if phase == 0:
@@ -435,7 +496,13 @@ def verify_replay_bundle(root, manifest, *, exclude=(), max_bytes=MAX_TREE_BYTES
 def comparison_metric(native, key):
     if key == "p50_ms":
         frame_ms = native.get("frame_ms")
-        value = frame_ms.get("p50") if isinstance(frame_ms, dict) else None
+        value = frame_ms.get("p50") if isinstance(frame_ms, dict) and isinstance(frame_ms.get("each"), list) and frame_ms["each"] else None
+    elif key in WARM_METRICS:
+        passes = native.get("passes")
+        try:
+            value = warm_pass_summary(native)[WARM_METRICS[key]] if isinstance(passes, list) and len(passes) > 1 else None
+        except ValueError:
+            value = None
     else:
         value = native.get(key)
     return value if type(value) in (int, float) and 0 <= value <= MAX_REPLAY_MEASUREMENT else None
@@ -475,7 +542,7 @@ def replay_comparison_report(report, markdown=False):
         eligible = [row for row in runs if row.get("returncode") == 0 and not row.get("timed_out") and not row.get("log_limit") and isinstance(row.get("assessment"), dict) and not row["assessment"].get("issues") and isinstance(row["assessment"].get("native"), dict)]
         healthy[arm] = eligible
         metrics = {}
-        for key in ("replay_s", "fps", "p50_ms"):
+        for key in METRICS:
             values = []
             for row in eligible:
                 value = comparison_metric(row["assessment"]["native"], key)
@@ -518,7 +585,7 @@ def replay_comparison_report(report, markdown=False):
                     ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))})
             if len(contexts) == 2 and contexts[0] != contexts[1]:
                 pair["issues"].append("observed invocation host contexts differ")
-            for key in ("replay_s", "fps", "p50_ms"):
+            for key in METRICS:
                 values = [comparison_metric(members[arm]["assessment"]["native"], key)
                           for arm in ("baseline", "candidate")]
                 before, after = values
@@ -531,7 +598,7 @@ def replay_comparison_report(report, markdown=False):
         pairs.append(pair)
     result["pairs"] = pairs
     paired = {}
-    for key in ("replay_s", "fps", "p50_ms"):
+    for key in METRICS:
         values = [pair["metrics"][key]["change_pct"] for pair in pairs if key in pair["metrics"] and pair["metrics"][key]["change_pct"] is not None]
         median = statistics.median(values) if values else None
         if median is not None and not math.isfinite(median):
@@ -555,8 +622,8 @@ def replay_comparison_report(report, markdown=False):
         return result
     escape = lambda value: str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|").replace("`", "\\`").replace("\r", " ").replace("\n", " ")
     lines = ["# Frame replay observations", "", f"Self-baseline: {'yes' if self_baseline else 'no'}.", "",
-             "| Arm | Completed healthy / attempted trials | Replay seconds median [min, max] | Replay throughput median [min, max] | Ready-frame p50 ms median [min, max] |",
-             "| --- | --- | --- | --- | --- |"]
+             "| Arm | Completed healthy / attempted trials | Replay seconds median [min, max] | Replay throughput median [min, max] | Ready-frame p50 ms median [min, max] | Warm ms per frame median [min, max] | Warm GPU ms per frame median [min, max] |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
     for arm, observation in observations.items():
         cells = []
         for metric in observation["metrics"].values():
@@ -566,11 +633,11 @@ def replay_comparison_report(report, markdown=False):
     for index, row in enumerate(result["runs"], 1):
         issues = row.get("assessment", {}).get("issues", [])
         lines.append("| " + " | ".join(escape(value) for value in (index, row.get("arm", "unavailable"), row.get("phase", "unavailable"), row.get("returncode", "unavailable"), "; ".join(issues) or "none recorded")) + " |")
-    lines.extend(["", "| Trial pair | Replay seconds change | Throughput change | Ready-frame p50 change | Evidence issues |",
-                  "| --- | --- | --- | --- | --- |"])
+    lines.extend(["", "| Trial pair | Replay seconds change | Throughput change | Ready-frame p50 change | Warm ms per frame change | Warm GPU ms per frame change | Evidence issues |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"])
     for pair in pairs:
         cells = []
-        for key in ("replay_s", "fps", "p50_ms"):
+        for key in METRICS:
             value = pair["metrics"].get(key, {}).get("change_pct")
             cells.append("unavailable" if value is None else f"{value:+.3g}%")
         lines.append(f"| {pair['iteration']} | " + " | ".join(cells) + " | " + escape("; ".join(pair["issues"]) or "none recorded") + " |")
@@ -578,3 +645,31 @@ def replay_comparison_report(report, markdown=False):
         lines.extend(["", f"{label.capitalize()}:", ""])
         lines.extend(f"- {escape(value)}" for value in result.get(label, []))
     return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Summarize the passes after the first of one agc_frame_replay result.")
+    parser.add_argument("result", type=Path, help="saved replay stdout (UTF-8 or BOM-marked UTF-16)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        with args.result.open("rb") as stream:
+            saved = stream.read(MAX_JSON_BYTES + 1)
+        if len(saved) > MAX_JSON_BYTES:
+            raise ValueError("native replay stdout exceeds its byte limit")
+        if saved.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            stdout = saved.decode("utf-16")
+        else:
+            stdout = saved.removeprefix(codecs.BOM_UTF8)
+        native = load_native_result(stdout)
+        if not isinstance(native, dict):
+            raise ValueError("native replay result must be one JSON object")
+        print(json.dumps(warm_pass_summary(native)) if args.json else warm_pass_summary_line(native))
+        return 0
+    except (OSError, ValueError) as error:
+        print(f"frame_replay_report: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -89,6 +89,7 @@ public:
         remove(_ranges, begin, end);
         remove(_fresh, begin, end);
         cut(begin, end);
+        _topology.fetch_add(1, std::memory_order_release);
         uffdio_register registration{};
         registration.range.start = begin;
         registration.range.len = end - begin;
@@ -105,18 +106,20 @@ public:
         }
         insert(_ranges, begin, end);
         insert(_fresh, begin, end);
+        _topology.fetch_add(1, std::memory_order_release);
     }
 
     static const char* RegistrationFailure() {
         return t_registrationFailure;
     }
 
-    bool Unregister(std::uintptr_t begin, std::uintptr_t end) {
+    bool Unregister(std::uintptr_t begin, std::uintptr_t end, bool keepAliases) {
         if (!Available() || end <= begin) return false;
         std::unique_lock lock(_lock);
         const bool watched = remove(_ranges, begin, end);
         remove(_fresh, begin, end);
-        cut(begin, end);
+        if (!keepAliases) cut(begin, end);
+        _topology.fetch_add(1, std::memory_order_release);
         return watched;
     }
 
@@ -126,6 +129,68 @@ public:
         if (!covers(first, first + bytes) || !covers(second, second + bytes)) return false;
         link(first, first + bytes, second);
         link(second, second + bytes, first);
+        return true;
+    }
+
+    std::uint64_t Topology() const {
+        return _topology.load(std::memory_order_acquire);
+    }
+
+    bool AliasRanges(std::uintptr_t begin, std::uintptr_t end, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
+        *count = 0;
+        if (!Available() || end <= begin || capacity == 0) return false;
+        std::shared_lock lock(_lock);
+        if (!covers(begin, end) && translations(begin, end).empty()) return false;
+        if (stamp != nullptr) *stamp = _linkVersion.load(std::memory_order_relaxed);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found{{begin, end}};
+        const auto limit = 4 * capacity;
+        for (std::size_t next = 0; next < found.size(); ++next) {
+            const auto [from, to] = found[next];
+            if (!covers(from, to)) {
+                ranges[0] = begin;
+                ranges[1] = end;
+                *count = 1;
+                return false;
+            }
+            for (const auto& [left, right, partner] : translations(from, to)) {
+                std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces{{partner, partner + (right - left)}};
+                for (const auto& [low, high] : found) {
+                    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> remaining;
+                    for (const auto& [first, last] : pieces) {
+                        if (high <= first || last <= low) {
+                            remaining.emplace_back(first, last);
+                            continue;
+                        }
+                        if (first < low) remaining.emplace_back(first, low);
+                        if (high < last) remaining.emplace_back(high, last);
+                    }
+                    pieces = std::move(remaining);
+                }
+                for (const auto& piece : pieces) {
+                    if (found.size() == limit) {
+                        *count = capacity;
+                        return false;
+                    }
+                    found.push_back(piece);
+                }
+            }
+        }
+        std::sort(found.begin(), found.end());
+        std::size_t merged = 0;
+        for (const auto& [first, last] : found) {
+            if (merged != 0 && first <= ranges[2 * merged - 1]) {
+                ranges[2 * merged - 1] = std::max<std::uintptr_t>(ranges[2 * merged - 1], last);
+                continue;
+            }
+            if (merged == capacity) {
+                *count = capacity;
+                return false;
+            }
+            ranges[2 * merged] = first;
+            ranges[2 * merged + 1] = last;
+            ++merged;
+        }
+        *count = merged;
         return true;
     }
 
@@ -306,6 +371,7 @@ private:
         _links.emplace(begin, Link{end, partner});
         _linkBytes = std::max(_linkBytes, end - begin);
         _linkVersion.fetch_add(1, std::memory_order_release);
+        _topology.fetch_add(1, std::memory_order_release);
     }
 
     void cut(std::uintptr_t begin, std::uintptr_t end) {
@@ -329,6 +395,7 @@ private:
             const auto partner = it->second.partner;
             _links.erase(it);
             _linkVersion.fetch_add(1, std::memory_order_release);
+            _topology.fetch_add(1, std::memory_order_release);
             std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces{{0, bytes}};
             for (const auto base : {from, partner}) {
                 const auto low = std::min(bytes, begin > base ? begin - base : 0);
@@ -537,6 +604,7 @@ private:
     std::multimap<std::uintptr_t, Link> _links;
     std::uintptr_t _linkBytes = 0;
     std::atomic<std::uint64_t> _linkVersion{0};
+    std::atomic<std::uint64_t> _topology{1};
 };
 
 const bool g_opened = (Watch::Get(), true);
@@ -728,6 +796,29 @@ public:
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.first < last && first < trap.last; })) return false;
         _hostWrites.emplace_back(first, last);
         return true;
+    }
+
+    int TrapProtection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
+        *runEnd = limit;
+        if (!_trapping.load(std::memory_order_acquire)) return -1;
+        const auto page = pageStart(address);
+        const std::lock_guard lock(_lock);
+        if (!closed(page)) {
+            for (const auto& trap : _traps) {
+                for (auto at = std::max(trap.first, page); at < trap.last && at < *runEnd; at += PageBytes) {
+                    if (trap.open[(at - trap.first) / PageBytes] == 0) {
+                        *runEnd = at;
+                        break;
+                    }
+                }
+            }
+            return -1;
+        }
+        const bool known = protectionIs(page, page + PageBytes, PROT_READ | PROT_WRITE);
+        auto end = page + PageBytes;
+        while (end < limit && closed(end) && protectionIs(end, end + PageBytes, PROT_READ | PROT_WRITE) == known) end += PageBytes;
+        *runEnd = std::min(end, limit);
+        return known ? PROT_READ | PROT_WRITE : -1;
     }
 
 private:
@@ -2302,13 +2393,17 @@ void GuestWriteWatchRegister_nid_postfix(const void* pointer, std::size_t bytes)
 #endif
 }
 
-bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes) {
+bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes, [[maybe_unused]] bool keepAliases) {
 #ifdef APS5_GUEST_WRITE_WATCH
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
 #if defined(APS5_LINUX_READ_TRAPS)
     ReadTraps::Get().Forget(begin, begin + bytes);
 #endif
+#if defined(APS5_LINUX_READ_TRAPS)
+    return Watch::Get().Unregister(begin, begin + bytes, keepAliases);
+#else
     return Watch::Get().Unregister(begin, begin + bytes);
+#endif
 #elif defined(APS5_WINDOWS_READ_TRAPS)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     ReadTraps::Get().Forget(begin, begin + bytes);
@@ -2328,6 +2423,32 @@ bool GuestWriteWatchAlias_nid_postfix(const void* first, const void* second, std
     static_cast<void>(second);
     static_cast<void>(bytes);
     return false;
+#endif
+}
+
+bool GuestWriteWatchAliasRanges_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
+    *count = 0;
+    if (stamp != nullptr) *stamp = 0;
+    if (bytes == 0 || address + bytes < address || capacity == 0) return false;
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    return Watch::Get().AliasRanges(address, address + bytes, ranges, capacity, count, stamp);
+#elif defined(APS5_GUEST_WRITE_WATCH)
+    if (!Watch::Get().Covers(address, address + bytes)) return false;
+    ranges[0] = address;
+    ranges[1] = address + bytes;
+    *count = 1;
+    return true;
+#else
+    static_cast<void>(ranges);
+    return false;
+#endif
+}
+
+std::uint64_t GuestWriteWatchAliasSerial_nid_postfix() {
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    return Watch::Get().Topology();
+#else
+    return 0;
 #endif
 }
 
@@ -2464,6 +2585,8 @@ int GuestWriteWatchProtect_nid_postfix(void* pointer, std::size_t bytes, int pro
 int GuestWriteWatchProtection_nid_postfix(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
 #if defined(__APPLE__)
     return Watch::Get().Protection(address, limit, runEnd);
+#elif defined(APS5_LINUX_READ_TRAPS)
+    return ReadTraps::Get().TrapProtection(address, limit, runEnd);
 #else
     static_cast<void>(address);
     *runEnd = limit;

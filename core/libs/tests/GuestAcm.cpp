@@ -1,12 +1,19 @@
 #include "prx/libSceAcm/include/Api.hpp"
 #include "prx/libSceAcm/include/InventoryExports.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <chrono>
 #include <cstddef>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -17,6 +24,155 @@
 
 static void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename TCall>
+static void RequireNotImplemented(TCall call, const std::string& function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        Require(error.what() == function + " not implemented");
+        return;
+    }
+    std::abort();
+}
+
+static void TestForwardTransformExecution() {
+    std::uint32_t context = 0;
+    Require(sceAcmContextCreate(&context) == 0);
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float input[512]{};
+    alignas(128) float spectrum[513]{};
+    input[0] = 1.0f;
+    input[256] = 100.0f;
+    spectrum[512] = -9.0f;
+    const void* sources[] = {input};
+    void* outputs[] = {spectrum};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, outputs, 1) == 0);
+    const AcmBatchInfo* infos[] = {&info};
+    std::uint32_t id = 0;
+    Require(sceAcmBatchStartBuffers(context, 0, infos, nullptr, &id) == 0 && id != 0);
+    Require(sceAcmBatchWait(context, id, 0) == 0);
+    for (std::size_t bin = 0; bin < 256; ++bin) {
+        Require(std::abs(spectrum[2 * bin] - 1.0f) <= 1e-6f);
+        Require(std::abs(spectrum[2 * bin + 1] - (bin == 0 ? 1.0f : 0.0f)) <= 1e-6f);
+    }
+    Require(spectrum[512] == -9.0f);
+#ifdef __linux__
+    const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* const writeOnly = static_cast<std::byte*>(mmap(nullptr, pageSize, PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(writeOnly != MAP_FAILED);
+    auto* const writeOnlyId = reinterpret_cast<AcmBatchId*>(writeOnly + sizeof(spectrum));
+    outputs[0] = writeOnly;
+    info.offset = 0;
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, outputs, 1) == 0);
+    Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, writeOnlyId) == 0);
+    Require(mprotect(writeOnly, pageSize, PROT_READ) == 0);
+    Require(*writeOnlyId == id + 1 && sceAcmBatchWait(context, *writeOnlyId, 0) == 0);
+    Require(std::memcmp(writeOnly, spectrum, 512 * sizeof(float)) == 0);
+    Require(munmap(writeOnly, pageSize) == 0);
+#endif
+    Require(sceAcmContextDestroy(context) == 0);
+}
+
+static void TestInverseTransformExecution() {
+    std::uint32_t context = 0;
+    Require(sceAcmContextCreate(&context) == 0);
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float input[512]{};
+    alignas(128) float spectrum[512]{};
+    alignas(128) float pcm[513]{};
+    input[0] = 0.125f;
+    input[100] = 0.5f;
+    input[255] = -0.75f;
+    pcm[512] = -9.0f;
+    const void* sources[] = {input};
+    void* forwardOutputs[] = {spectrum};
+    const void* inverseInputs[] = {spectrum};
+    void* inverseOutputs[] = {pcm};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, forwardOutputs, 1) == 0);
+    Require(sceAcm_IFFT(&info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 0) == 0);
+    std::uint32_t id = 0;
+    Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0 && id != 0);
+    Require(sceAcmBatchWait(context, id, 0) == 0);
+    for (std::size_t sample = 0; sample < 512; ++sample) {
+        Require(std::abs(pcm[sample] - (sample < 256 ? input[sample] : 0.0f)) <= 1e-6f);
+    }
+    Require(pcm[512] == -9.0f);
+    Require(sceAcmContextDestroy(context) == 0);
+}
+
+struct PausedAcmWrite {
+    std::uintptr_t output;
+    unsigned writes = 0;
+    std::promise<void> entered;
+    std::promise<void> destroyBlocked;
+    std::future<void> resume;
+};
+
+static PausedAcmWrite* pausedWrite;
+
+static void AcmDestroyBlocked() {
+    pausedWrite->destroyBlocked.set_value();
+}
+
+static void PauseAcmWrite(std::uintptr_t address, std::size_t) {
+    if (address != pausedWrite->output || ++pausedWrite->writes != 2) return;
+    pausedWrite->entered.set_value();
+    pausedWrite->resume.wait();
+}
+
+static void TestIndependentContexts(bool useBuffers) {
+    using namespace std::chrono_literals;
+    AcmContextId submitting = 0, independent = 0;
+    Require(sceAcmContextCreate(&submitting) == 0 && sceAcmContextCreate(&independent) == 0);
+    AcmBatchId completed = 0;
+    Require(sceAcmBatchStartBuffer(independent, nullptr, 0, nullptr, &completed) == 0 && completed != 0);
+
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float spectrum[512]{};
+    alignas(128) float output[257]{};
+    spectrum[0] = 512.0f;
+    output[256] = -9.0f;
+    const void* inputs[]{spectrum};
+    void* outputs[]{output};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_IFFT(&info, 512, 1, 0, inputs, 0, outputs, 1) == 0);
+    const AcmBatchInfo* infos[]{&info};
+
+    std::promise<void> resume;
+    PausedAcmWrite pause{reinterpret_cast<std::uintptr_t>(output), 0, {}, {}, resume.get_future()};
+    auto entered = pause.entered.get_future();
+    auto destroyBlocked = pause.destroyBlocked.get_future();
+    pausedWrite = &pause;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PauseAcmWrite);
+    AcmSetDestroyWaitHook_nid_no_patch(AcmDestroyBlocked);
+    AcmBatchId submitted = 0;
+    auto submit = std::async(std::launch::async, [&] {
+        return useBuffers ? sceAcmBatchStartBuffers(submitting, 0, infos, nullptr, &submitted)
+                          : sceAcmBatchStartBuffer(submitting, commands, info.offset, nullptr, &submitted);
+    });
+    const auto reached = entered.wait_for(5s);
+    auto destroy = std::async(std::launch::async, [&] { return sceAcmContextDestroy(submitting); });
+    auto wait = std::async(std::launch::async, [&] { return sceAcmBatchWait(independent, completed, 0); });
+    const auto independentWait = wait.wait_for(2s);
+    const auto sameContextDestroy = destroyBlocked.wait_for(2s);
+    resume.set_value();
+    const auto submitResult = submit.get();
+    const auto destroyResult = destroy.get();
+    const auto waitResult = wait.get();
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    AcmSetDestroyWaitHook_nid_no_patch(nullptr);
+    pausedWrite = nullptr;
+
+    Require(reached == std::future_status::ready && independentWait == std::future_status::ready && sameContextDestroy == std::future_status::ready);
+    Require(submitResult == 0 && submitted != 0 && destroyResult == 0 && waitResult == 0);
+    for (std::size_t i = 0; i < 256; ++i) Require(output[i] == 1.0f);
+    Require(output[256] == -9.0f);
+    Require(sceAcmBatchWait(submitting, submitted, 0) == static_cast<int>(0x81940002));
+    Require(sceAcmContextDestroy(independent) == 0);
 }
 
 static std::uintptr_t AdvanceRing(std::byte* ring, std::uint32_t capacity, std::uint32_t count, std::uint32_t index, std::uint32_t& nextCount, std::uint32_t& next) {
@@ -370,6 +526,10 @@ static void TestAudio3dChainEncoders() {
 }
 
 int main() {
+    TestForwardTransformExecution();
+    TestInverseTransformExecution();
+    TestIndependentContexts(false);
+    TestIndependentContexts(true);
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
     auto* badBatch = reinterpret_cast<AcmBatchId*>(static_cast<std::uintptr_t>(0x10));
     auto* badError = reinterpret_cast<AcmBatchError*>(static_cast<std::uintptr_t>(0x10));
@@ -409,6 +569,8 @@ int main() {
 
     std::uint32_t batch2 = 0;
     const AcmBatchInfo* const noInfos[1] = {nullptr};
+    const AcmBatchInfo emptyInfo{};
+    const AcmBatchInfo* const emptyInfos[1] = {&emptyInfo};
     Require(sceAcmBatchStartBuffers(0, 0, nullptr, nullptr, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
     Require(sceAcmBatchStartBuffers(context2, 1, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
@@ -418,18 +580,29 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, badError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, &validError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 != 0);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 == 1);
     errno = 0;
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchWait(context2, batch2, 0) == 0);
+    std::uint32_t nextBatch = 0;
+    Require(sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, &nextBatch) == BadPointer && nextBatch == 0);
+    Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &nextBatch) == 0 && nextBatch == batch1 + 1);
+    bool unknownBatch = false;
+    try {
+        static_cast<void>(sceAcmBatchWait(context2, nextBatch, 0));
+    } catch (const std::exception&) {
+        unknownBatch = true;
+    }
+    Require(unknownBatch);
+    Require(sceAcmBatchStartBuffers(context2, 0, emptyInfos, nullptr, &batch2) == 0 && batch2 == 2);
 
     Require(sceAcm_ConvReverb_SharedInput(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr) == BadPointer);
     Require(sceAcm_FFT(nullptr, 0, 0, 0, nullptr, 0, nullptr, 0) == BadPointer);
     alignas(128) std::byte commands[256]{};
-    alignas(128) std::uint32_t sourceData[32]{};
+    alignas(128) std::uint32_t sourceData[512]{};
     alignas(128) const void* sources[16]{sourceData};
     alignas(128) void* outputs[16]{sourceData};
     AcmBatchInfo commandBatch{commands, 0, sizeof(commands)};
@@ -473,7 +646,15 @@ int main() {
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
     AcmBatchId submitted = 0;
-    Require(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
+    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted)); }, "sceAcmBatchStartBuffer");
+    Require(submitted == 0);
+    const AcmBatchInfo* const complexDescriptors[]{&commandBatch};
+    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffers(context1, 0, complexDescriptors, nullptr, &submitted)); }, "sceAcmBatchStartBuffers");
+    Require(submitted == 0);
+    alignas(128) std::byte realCommands[128]{};
+    AcmBatchInfo realBatch{realCommands, 0, sizeof(realCommands)};
+    Require(sceAcm_FFT(&realBatch, 512, 1, 0, sources, 0, outputs, 1) == 0 && realBatch.offset == 72);
+    Require(sceAcmBatchStartBuffer(context1, realBatch.buffer, realBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
     Require(sceAcmBatchWait(context1, submitted, 0) == 0);
     const AcmBatchInfo emptyDescriptor{};
     const AcmBatchInfo* const validDescriptors[]{&commandBatch, &emptyDescriptor};

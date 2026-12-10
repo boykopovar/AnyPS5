@@ -815,6 +815,31 @@ class ExportGapTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("FAIL:", error)
 
+    def test_unwritable_output_and_unreadable_database_are_reported(self):
+        nid = nid_of("sceExampleAlpha")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            write_module(prx, MODULE, {"Export.cpp": "int helper(void) { return 0; }\n"})
+            write_table(tables, MODULE, [nid])
+            db = write_db(directory, [(nid, "sceExampleAlpha")])
+            folder = Path(directory) / "folder"
+            folder.mkdir()
+            absent = Path(directory) / "absent"
+            base = ["--module", MODULE, "--export-table", str(tables)]
+            for extra, expected in (
+                (["--db", str(db), "--out", str(folder)], f"FAIL: {folder}: output is a directory\n"),
+                (["--db", str(db), "--out", str(absent / "out.txt")], f"FAIL: {absent / 'out.txt'}: cannot write output: "),
+                (["--db", str(folder)], f"FAIL: {folder}: cannot read NID database: "),
+            ):
+                with self.subTest(expected=expected):
+                    code, output, error = run_tool_with_stderr(root, prx, base + extra)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(output, "")
+                    self.assertTrue(error.startswith(expected), error)
+                    self.assertEqual(error.count("\n"), 1)
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse(absent.exists())
+
     def test_out_refuses_to_overwrite_db(self):
         first = nid_names.compute_nid("sceExampleAlpha")
         with tempfile.TemporaryDirectory() as directory:

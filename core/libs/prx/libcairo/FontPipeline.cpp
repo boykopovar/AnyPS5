@@ -1,5 +1,6 @@
 #include "prx/libcairo/include/ScaledFontOptions.hpp"
 #include "prx/libcairo/include/FontFace.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <CairoBackend.h>
@@ -51,7 +52,14 @@ void Write(T* destination, const T& value, const char* function) {
 
 template<typename T>
 void Writable(T* destination, const char* function) {
-    if (destination && !GuestWritable_nid_no_patch(destination, sizeof(T))) NotImplemented_nid_no_patch(function);
+    if (!destination) return;
+    bool writable = false;
+    {
+        PreserveErrno preserved;
+        const GuestArena::HostWrite guard(destination, sizeof(T));
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, sizeof(T));
+    }
+    if (!writable) NotImplemented_nid_no_patch(function);
 }
 
 int NullArguments(int* numGlyphs, int* numClusters, const char* function) {
