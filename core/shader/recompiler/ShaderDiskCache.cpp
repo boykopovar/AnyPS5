@@ -224,9 +224,11 @@ SharedPlanTable& sharedPlans() {
     return table;
 }
 
+std::atomic<std::uint64_t> mappedFileBytes{0};
+
 class MappedFile {
 public:
-    MappedFile(const void* data, std::size_t size) : data(data), size(size) {}
+    MappedFile(const void* data, std::size_t size) : data(data), size(size) { mappedFileBytes.fetch_add(size, std::memory_order_relaxed); }
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
     ~MappedFile() {
@@ -235,6 +237,7 @@ public:
 #else
         munmap(const_cast<void*>(data), size);
 #endif
+        mappedFileBytes.fetch_sub(size, std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::span<const std::byte> Bytes() const { return {static_cast<const std::byte*>(data), size}; }
@@ -2302,6 +2305,10 @@ void Shutdown() {
 
 unsigned Writers() {
     return runningWriters.load(std::memory_order_acquire);
+}
+
+std::uint64_t MappedBytes() {
+    return mappedFileBytes.load(std::memory_order_relaxed);
 }
 
 Counters Totals() {

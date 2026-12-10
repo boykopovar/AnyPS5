@@ -324,6 +324,46 @@ static void TestExtraChainCerts() {
     f.Throws([&] { SSL_CTX_ctrl_nid_postfix(f.Context(), 82, 0, nullptr); });
 }
 
+static void TestCertificateAuto() {
+    Fixture f;
+    LibreSslCert certificate {};
+    auto* bytes = reinterpret_cast<unsigned char*>(&certificate);
+    for (std::size_t i = 0; i < sizeof certificate; ++i) bytes[i] = static_cast<unsigned char>(i * 5 + 1);
+    f.SetInternal<void*>(ContextCertificate, &certificate);
+    LibreSslCert expected = certificate;
+    f.Ctrl(94, 1, nullptr, 1);
+    expected.ecdhTemporaryAuto = 1;
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    f.Ctrl(118, 0x100000002, nullptr, 1);
+    expected.dhTemporaryAuto = 2;
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    f.Ctrl(94, 0, nullptr, 1);
+    expected.ecdhTemporaryAuto = 0;
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    for (int cmd : {3, 4}) {
+        try {
+            SSL_CTX_ctrl_nid_postfix(f.Context(), cmd, 0, nullptr);
+            Require(false);
+        } catch (const std::exception& error) {
+            Require(std::strstr(error.what(), "not implemented") != nullptr);
+        }
+        Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    }
+    for (void* unusable : {static_cast<void*>(nullptr), Pointer(0x10)}) {
+        f.SetInternal<void*>(ContextCertificate, unusable);
+        for (int cmd : {94, 118}) {
+            try {
+                SSL_CTX_ctrl_nid_postfix(f.Context(), cmd, 1, nullptr);
+                Require(false);
+            } catch (const std::exception& error) {
+                Require(std::strstr(error.what(), "faults on") != nullptr);
+            }
+        }
+        f.VerifyBytes();
+    }
+    Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+}
+
 static void TestTemporaryKeys() {
     Fixture f;
     f.Ctrl(1, 0, nullptr, 0);
@@ -589,6 +629,7 @@ int main() {
     TestTicketKeys();
     TestExtraChainCerts();
     TestTemporaryKeys();
+    TestCertificateAuto();
     TestOtherCtrlCommands();
     TestCallbackCtrl();
     TestSetMsgCallback();

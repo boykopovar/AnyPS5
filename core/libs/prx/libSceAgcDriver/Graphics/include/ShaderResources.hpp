@@ -143,6 +143,7 @@ public:
     // The layout for `key` (binding, type, count, stage flags per binding, as ShaderResources builds
     // it from `bindings`), created on first use.
     VkDescriptorSetLayout Layout(std::span<const std::uint32_t> key, std::span<const VkDescriptorSetLayoutBinding> bindings, bool updateAfterBind = false, std::span<const VkDescriptorBindingFlags> flags = {});
+    std::optional<std::vector<VkDescriptorBindingFlags>> BindingFlags(VkDescriptorSetLayout layout) const;
     struct SetAllocation {
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -178,6 +179,7 @@ private:
     PFN_vkFreeDescriptorSets freeDescriptorSets = nullptr;
     mutable AgcDriver::Mutex mutex;
     std::map<std::vector<std::uint32_t>, VkDescriptorSetLayout> layouts;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorBindingFlags>> layoutFlags;
     struct Pool {
         VkDescriptorPool handle = VK_NULL_HANDLE;
         std::size_t liveSets = 0;

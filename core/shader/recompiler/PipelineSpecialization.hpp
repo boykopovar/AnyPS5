@@ -2,6 +2,7 @@
 #define CORE_SHADER_RECOMPILER_PIPELINESPECIALIZATION_HPP
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace ShaderRecompiler {
 
@@ -83,6 +84,22 @@ inline constexpr bool IsDispatchSupplied(std::uint32_t id) {
 
 inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
     return id >= AtomicLockTableBase && id < AtomicLockTableBase + AtomicLockTableWords;
+}
+
+inline bool RuntimeBufferStride(bool compute) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr;
+    return compute && enabled;
+}
+
+inline bool RuntimeBufferFormat(bool compute, bool unformatted) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
+    return compute && unformatted && enabled;
+}
+
+inline bool RuntimeBufferAlignment(bool compute, bool readOnly) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") == nullptr;
+    static const bool written = std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr;
+    return compute && enabled && (readOnly || written);
 }
 
 }

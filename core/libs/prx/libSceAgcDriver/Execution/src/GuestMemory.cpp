@@ -4213,6 +4213,30 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes) {
     return std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
 }
 
+#ifdef _WIN32
+namespace {
+
+template <class Visit>
+void splitKnownZero(std::uintptr_t source, std::size_t bytes, Visit&& visit) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> zero;
+    GuestArena::GuestArenaKnownZero_nid_no_patch(source, bytes, [](void* context, std::uintptr_t first, std::uintptr_t last) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(first, last); }, &zero);
+    std::size_t done = 0;
+    for (const auto& [first, last] : zero) {
+        const auto offset = static_cast<std::size_t>(first - source);
+        if (offset > done) visit(done, offset - done, false);
+        visit(offset, static_cast<std::size_t>(last - first), true);
+        done = static_cast<std::size_t>(last - source);
+    }
+    if (done < bytes) visit(done, bytes - done, false);
+}
+
+bool zeroBytes(const std::byte* bytes, std::size_t count) {
+    return std::all_of(bytes, bytes + count, [](std::byte value) { return value == std::byte{0}; });
+}
+
+}
+#endif
+
 #ifdef ANYPS5_ENABLE_ASAN
 [[gnu::no_sanitize_address]] void CopyGuestBytes(void* destination, const void* source, std::size_t bytes) {
     using UnalignedWord [[gnu::aligned(1), gnu::may_alias]] = std::uint64_t;
@@ -4227,7 +4251,16 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes) {
 }
 #else
 void CopyGuestBytes(void* destination, const void* source, std::size_t bytes) {
+#ifdef _WIN32
+    auto* to = static_cast<unsigned char*>(destination);
+    const auto* from = static_cast<const unsigned char*>(source);
+    splitKnownZero(reinterpret_cast<std::uintptr_t>(source), bytes, [&](std::size_t offset, std::size_t count, bool zero) {
+        if (zero) std::memset(to + offset, 0, count);
+        else std::memcpy(to + offset, from + offset, count);
+    });
+#else
     std::memcpy(destination, source, bytes);
+#endif
 }
 #endif
 
@@ -4262,13 +4295,39 @@ void visitReadablePages(std::byte* destination, std::uint64_t source, std::size_
         offset += chunk;
     }
 }
+
+template <class Visit>
+void visitZeroRegions(std::uint64_t source, std::size_t bytes, Visit&& visit) {
+    for (std::size_t offset = 0; offset < bytes;) {
+        const auto cursor = source + offset;
+        MEMORY_BASIC_INFORMATION memory{};
+        require(VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) == sizeof(memory), "cannot query known-zero guest memory");
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        require(regionEnd > cursor, "known-zero guest memory query did not advance");
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(regionEnd - cursor, bytes - offset));
+        visit(offset, count, memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && readableProtection(memory.Protect & 0xffu));
+        offset += count;
+    }
+}
 #endif
 
 void copyCommittedBytes(std::byte* destination, std::uint64_t source, std::size_t bytes) {
 #ifdef _WIN32
-    if (GuestArena::GuestArenaCopyOwned_nid_no_patch(source, destination, bytes)) return;
-    visitReadablePages(destination, source, bytes, [&](std::size_t offset, std::size_t count, bool read) {
-        if (!read) std::memset(destination + offset, 0, count);
+    const auto copy = [&](std::size_t at, std::size_t length) {
+        if (GuestArena::GuestArenaCopyOwned_nid_no_patch(source + at, destination + at, length)) return;
+        visitReadablePages(destination + at, source + at, length, [&](std::size_t offset, std::size_t count, bool read) {
+            if (!read) std::memset(destination + at + offset, 0, count);
+        });
+    };
+    splitKnownZero(static_cast<std::uintptr_t>(source), bytes, [&](std::size_t at, std::size_t length, bool zero) {
+        if (!zero) {
+            copy(at, length);
+            return;
+        }
+        visitZeroRegions(source + at, length, [&](std::size_t offset, std::size_t count, bool readable) {
+            if (readable) std::memset(destination + at + offset, 0, count);
+            else copy(at + offset, count);
+        });
     });
 #else
     std::memcpy(destination, reinterpret_cast<const void*>(source), bytes);
@@ -4277,21 +4336,37 @@ void copyCommittedBytes(std::byte* destination, std::uint64_t source, std::size_
 
 bool equalsCommittedBytes(std::uint64_t address, const std::byte* expected, std::size_t bytes) {
 #ifdef _WIN32
-    bool same = false;
-    if (GuestArena::GuestArenaCompareOwned_nid_no_patch(address, expected, bytes, &same)) return same;
     constexpr std::size_t ChunkBytes = 64 * PageBytes;
     struct CompareChunkStorage {};
     auto& current = HostThreadLocal<std::vector<std::byte>, CompareChunkStorage>();
     if (current.size() < ChunkBytes) current.resize(ChunkBytes);
-    for (std::size_t done = 0; done < bytes; done += ChunkBytes) {
-        const auto count = std::min(ChunkBytes, bytes - done);
-        bool equal = true;
-        visitReadablePages(current.data(), address + done, count, [&](std::size_t offset, std::size_t length, bool read) {
-            if (read && equal && std::memcmp(current.data() + offset, expected + done + offset, length) != 0) equal = false;
+    bool equal = true;
+    const auto compare = [&](std::size_t at, std::size_t span) {
+        bool same = false;
+        if (GuestArena::GuestArenaCompareOwned_nid_no_patch(address + at, expected + at, span, &same)) {
+            equal = same;
+            return;
+        }
+        for (std::size_t done = at; equal && done < at + span; done += ChunkBytes) {
+            const auto count = std::min(ChunkBytes, at + span - done);
+            visitReadablePages(current.data(), address + done, count, [&](std::size_t offset, std::size_t length, bool read) {
+                if (read && equal && std::memcmp(current.data() + offset, expected + done + offset, length) != 0) equal = false;
+            });
+        }
+    };
+    splitKnownZero(static_cast<std::uintptr_t>(address), bytes, [&](std::size_t at, std::size_t span, bool zero) {
+        if (!equal) return;
+        if (!zero) {
+            compare(at, span);
+            return;
+        }
+        visitZeroRegions(address + at, span, [&](std::size_t offset, std::size_t count, bool readable) {
+            if (!equal) return;
+            if (readable) equal = zeroBytes(expected + at + offset, count);
+            else compare(at + offset, count);
         });
-        if (!equal) return false;
-    }
-    return true;
+    });
+    return equal;
 #else
     return std::memcmp(reinterpret_cast<const void*>(address), expected, bytes) == 0;
 #endif
@@ -4439,6 +4514,10 @@ void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes)
     compareMappedHook = hook;
 }
 
+void NoteCompareMapped(std::uint64_t address, std::size_t bytes) {
+    if (compareMappedHookArmed()) compareMappedHook(address, bytes);
+}
+
 Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return Compare::Equal;
     if (address == 0 || bytes.size() > std::numeric_limits<std::uintptr_t>::max() - address) return Compare::Unmapped;
@@ -4448,9 +4527,25 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
     if (address >= arenaBase && bytes.size() <= arenaBytes && address - arenaBase <= arenaBytes - bytes.size() && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes.size())) {
         if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
-        bool same = false;
-        if (!GuestArena::GuestArenaCompareOwned_nid_no_patch(address, bytes.data(), bytes.size(), &same)) return Compare::Unmapped;
-        return same ? Compare::Equal : Compare::Differs;
+        auto compared = Compare::Equal;
+        const auto compare = [&](std::size_t at, std::size_t count) {
+            bool same = false;
+            if (!GuestArena::GuestArenaCompareOwned_nid_no_patch(address + at, bytes.data() + at, count, &same)) compared = Compare::Unmapped;
+            else if (!same) compared = Compare::Differs;
+        };
+        splitKnownZero(static_cast<std::uintptr_t>(address), bytes.size(), [&](std::size_t at, std::size_t span, bool zero) {
+            if (compared != Compare::Equal) return;
+            if (!zero) {
+                compare(at, span);
+                return;
+            }
+            visitZeroRegions(address + at, span, [&](std::size_t offset, std::size_t count, bool readable) {
+                if (compared != Compare::Equal) return;
+                if (!readable) compared = Compare::Unmapped;
+                else if (!zeroBytes(bytes.data() + at + offset, count)) compared = Compare::Differs;
+            });
+        });
+        return compared;
     }
 #elif defined(__linux__) || defined(__APPLE__)
     if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());

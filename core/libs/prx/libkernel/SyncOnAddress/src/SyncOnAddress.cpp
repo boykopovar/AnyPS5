@@ -473,6 +473,9 @@ int SemWait(UserSemaphore* semaphore, const void* sizeArgument, const void* time
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
     }
+    if (!TryLoadAddressValue(&semaphore->hasWaiters) || !TryLoadAddressValue(&semaphore->count)) {
+        return GUEST_EFAULT;
+    }
     const bool woken = WaitOnKeyUntil(reinterpret_cast<std::uintptr_t>(semaphore), [&] {
         std::uint32_t idle = 0;
         std::atomic_ref<std::uint32_t>(semaphore->hasWaiters).compare_exchange_strong(idle, 1);
@@ -487,6 +490,9 @@ int SemWake(UserSemaphore* semaphore) {
     }
     if (!IsAlignedAddress<std::uint32_t>(reinterpret_cast<std::uintptr_t>(semaphore))) {
         APS5_INVALID_ARG_EX;
+    }
+    if (!TryLoadAddressValue(&semaphore->hasWaiters)) {
+        return GUEST_EFAULT;
     }
     const auto key = reinterpret_cast<std::uintptr_t>(semaphore);
     DeferringDelivery([&] { WakeSemaphoreLocked(key, semaphore); });

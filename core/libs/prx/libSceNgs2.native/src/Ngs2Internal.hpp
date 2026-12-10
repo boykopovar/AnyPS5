@@ -216,9 +216,9 @@ struct Ngs2VoiceCustomDelayTap {
 };
 
 struct Ngs2VoiceCustomDelay {
-    std::uint32_t type = 0;
-    std::uint32_t maxTaps = 0;
-    float maxLengthMs = 0.0f;
+    std::uint32_t type = 1;
+    std::uint32_t maxTaps = 8;
+    float maxLengthMs = 20000.0f;
     float dryLevel = 1.0f;
     bool configured = false;
     std::array<Ngs2VoiceCustomDelayTap, 8> taps{};

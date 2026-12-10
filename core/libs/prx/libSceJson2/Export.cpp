@@ -1395,7 +1395,7 @@ void AssignPayload(Node& destination, const Node& source) {
     if (source.type == TypeReal) { AssignReal(destination, source.real); return; }
     if (source.type == TypeString) {
         const auto* string = source.string;
-        if (!string) NotImplemented_nid_no_patch(__func__);
+        if (!string) return;
         if (!string->text) return;
         SetType(destination, TypeString);
         if (destination.string && destination.string->text != string->text) AssignText(*destination.string, View(*string), true);
@@ -1403,7 +1403,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeArray) {
         const auto* array = source.array;
-        if (!array) NotImplemented_nid_no_patch(__func__);
+        if (!array) return;
         if (!array->items) return;
         SetType(destination, TypeArray);
         if (destination.array) AssignArray(*destination.array, *array);
@@ -1411,7 +1411,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeObject) {
         const auto* object = source.object;
-        if (!object) NotImplemented_nid_no_patch(__func__);
+        if (!object) return;
         if (!object->items) return;
         SetType(destination, TypeObject);
         if (destination.object) AssignObject(*destination.object, *object);
@@ -3540,6 +3540,15 @@ Value* APS5_VABI _ZN3sce4Json5ValueaSERKS1_(Value* self, const Value* other) {
     AssignNode(NodeOf(*self), NodeOf(*other));
     return self;
 }
+bool DegenerateCollectionSource(const Value& value) {
+    switch (value.type) {
+    case TypeString: return value.string == nullptr;
+    case TypeArray: return value.array == nullptr;
+    case TypeObject: return value.object == nullptr;
+    default: return false;
+    }
+}
+
 void APS5_VABI _ZN3sce4Json5Value4swapERS1_(Value* self, Value* other) {
     RequireGuestValueReadableWritable(self, __func__);
     RequireGuestValueReadableWritable(other, __func__);
@@ -3549,6 +3558,7 @@ void APS5_VABI _ZN3sce4Json5Value4swapERS1_(Value* self, Value* other) {
         if (parent == self) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     for (auto* parent = self->parent; parent; parent = parent->parent)
         if (parent == other) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (DegenerateCollectionSource(*self) || DegenerateCollectionSource(*other)) return;
     Node temporary{};
     try {
         AssignNode(temporary, NodeOf(*self));

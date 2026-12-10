@@ -260,6 +260,17 @@ function(add_shader_recompiler target runtimeTarget)
     if(ANYPS5_USE_SYSTEM_DEPS)
         string(APPEND shaderCacheExtra " system-deps=${ANYPS5_SYSTEM_DEPS_STAMP}")
     endif()
+    get_property(shaderCacheMultiConfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(shaderCacheMultiConfig)
+        set(shaderCacheVersionSource "${shaderCacheGeneratedDir}/$<CONFIG>/ShaderCacheVersion.cpp")
+        set(shaderCacheConfigFlagsHash)
+        foreach(configuration IN LISTS CMAKE_CONFIGURATION_TYPES)
+            string(TOUPPER "${configuration}" configUpper)
+            string(SHA256 configFlagsHash "${CMAKE_CXX_FLAGS_${configUpper}}")
+            string(APPEND shaderCacheConfigFlagsHash "$<$<CONFIG:${configuration}>:${configFlagsHash}>")
+        endforeach()
+        string(APPEND shaderCacheExtra " config=$<CONFIG> config-flags-sha256=${shaderCacheConfigFlagsHash}")
+    endif()
     set(shaderCacheReviewedNames
             BdaAbi::OtherFaults
             BdaAbi::RangesOrdered
@@ -343,6 +354,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
+            ShaderDiskCache::MappedBytes
             ShaderDiskCache::SourceVersion
             SrgbDecodeBit
             SrgbUnormFormat
