@@ -67,4 +67,8 @@ Add `--checkpoint /path/to/bisect-checkpoint.json` to the search command to save
 
 Repeat the same command with `--resume` to reuse the checkpoint. The tool checks the endpoint commits, first-parent history, normalized recipe, title catalog and the contents of `performance_bisect.py` and `title_run.py`. It also builds the good endpoint and takes one fresh sample. The sample must match the saved machine, title and game content identity and keep the combined good-endpoint samples within `max_spread_pct`. The reported bracket uses the original good endpoint measurements. Keep the same game files, compiler, build settings and run conditions.
 
-The checkpoint is a local file holding measured samples and configuration hashes. Use a separate path for `--output`, which is written after the search completes. The neighboring `.lock` file prevents concurrent searches from writing the same checkpoint. The file can remain after the process exits and releases the lock. Leave it in place while a search is active, since removing it can let a second process lock a different file for the same checkpoint.
+The checkpoint is a local file holding measured samples and configuration hashes. Use a separate path for `--output`, which is written after the search completes. Keep the
+checkpoint on a writable local filesystem. If report publication to a shared folder fails after
+the search has finished, rerun with `--resume` and set `--output` to a new local filename. The
+good-endpoint validation still runs, but completed measurements can be reused. Copy the completed
+report to the shared folder afterward. The neighboring `.lock` file prevents concurrent searches from writing the same checkpoint. The file can remain after the process exits and releases the lock. Leave it in place while a search is active, since removing it can let a second process lock a different file for the same checkpoint.

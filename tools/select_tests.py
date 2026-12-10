@@ -64,10 +64,9 @@ class Build:
 
     def absolute(self, path):
         absolute = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.path, path))
-        for root in (self.path, self.source):
-            real = real_path(root)
-            if inside(absolute, real) and not inside(absolute, root):
-                return root.rstrip(os.sep) + absolute[len(real.rstrip(os.sep)):]
+        for root in sorted((self.path, self.source), key=len, reverse=True):
+            if inside(absolute, root):
+                return real_path(root).rstrip(os.sep) + absolute[len(root.rstrip(os.sep)):]
         return absolute
 
     def key(self, path):
@@ -75,9 +74,12 @@ class Build:
 
     def repo(self, path):
         absolute = self.absolute(path)
-        if inside(absolute, self.path) or not inside(absolute, self.source):
+        source, build = real_path(self.source), real_path(self.path)
+        if not inside(absolute, source):
             return None
-        return relative(absolute, self.source)
+        if inside(build, source) and inside(absolute, build):
+            return None
+        return relative(absolute, source)
 
     def query(self, targets):
         found = {}
@@ -158,9 +160,10 @@ class Build:
 
     def output(self, path):
         absolute = self.absolute(path)
-        if not inside(absolute, self.path):
+        build = real_path(self.path)
+        if not inside(absolute, build):
             return None
-        return relative(absolute, self.path)
+        return relative(absolute, build)
 
     def target(self, test):
         command = test.get("command") or []
@@ -525,7 +528,9 @@ def main(argv=None):
             parser.error(f"ctest -R {args.regex}: {diagnostic}")
         if not listed:
             parser.error(f"no test matches {args.regex}")
-        wanted = {build.output(path) for test in listed for path in paths(test.get("command") or [])} - {None}
+        wanted = {build.target(test) for test in listed}
+        wanted.update(build.output(path) for test in listed for path in paths(test.get("command") or []))
+        wanted.discard(None)
         for target in build.outputs(sorted(wanted)):
             print(target)
         return 0

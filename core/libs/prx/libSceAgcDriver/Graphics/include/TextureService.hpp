@@ -111,6 +111,7 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
     };
 
@@ -168,6 +169,7 @@ public:
         std::uint64_t earlyPrepared = 0;
         std::uint64_t earlyUsed = 0;
         std::uint64_t earlyDropped = 0;
+        std::uint64_t keptRecent = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -234,6 +236,7 @@ private:
         DeviceImageValue value;
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
+        std::uint64_t createdFrame = 0;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -269,7 +272,7 @@ private:
     void holdBackings(const BindlessResolution& resolution);
     void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::span<const std::uint64_t> kept = {});
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::span<const std::uint64_t> kept = {});
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
