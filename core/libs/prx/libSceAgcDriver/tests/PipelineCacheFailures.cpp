@@ -668,6 +668,9 @@ int main(int argc, char** argv) {
         Check(external.size() == 24 + 96 && external[24 + 40] == static_cast<char>(0xb1), "the second writer did not update the cache file");
         Mark(cache->Handle(), 48, std::byte{0xa1});
         auto before = creations.load();
+        cache->SaveNow();
+        Check(creations == before + 1 && Read(file) == external, "a smaller cache did not merge and keep the other writer's file");
+        before = creations.load();
         Check(cache->Publish() == PipelineCacheSaveOutcome::Saved, "equal-sized changed cache content was not published");
         const auto combined = Read(file);
         Check(creations == before + 1 && combined.size() == external.size() &&
