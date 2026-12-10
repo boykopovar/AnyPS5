@@ -373,8 +373,8 @@ std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts);
 bool SplitTableCallContinues(const SplitTableCallParts& parts);
 std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts, std::uint64_t target);
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts);
-SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request);
-std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemory* const> memories, SplitTableCallParts& parts, std::span<const std::size_t> which, const ShaderRecompiler::RecompileRequest& request);
+SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation);
+std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemory* const> memories, SplitTableCallParts& parts, std::span<const std::size_t> which, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation);
 void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work);
 struct OwnedRecompileRequest {
     ShaderRecompiler::RecompileRequest request;

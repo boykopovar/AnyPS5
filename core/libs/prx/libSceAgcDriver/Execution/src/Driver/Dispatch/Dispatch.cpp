@@ -191,14 +191,13 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         return std::runtime_error(where + reason + describeIndirectSource());
     };
     const auto compile = [&](std::span<const std::size_t> which) {
-        const PipelineBuildClockPause pause(true);
         try {
             std::vector<ShaderMemory*> memoryViews;
             for (const auto part : which) {
                 partMemories[part] = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 memoryViews.push_back(partMemories[part].get());
             }
-            auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request);
+            auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request, true);
             static std::mutex reportedMutex;
             static std::set<std::uint64_t> reported;
             std::lock_guard reportedLock(reportedMutex);
