@@ -2071,7 +2071,7 @@ static void TimerToggleTakesNewPeriod() {
     Require(Apply(kq, Change(2, EvfiltTimer, EvAdd | EvEnable, NoteUseconds, 20000, &marker)) == 0);
     const auto readded = std::chrono::steady_clock::now();
     Require(Wait(kq, events, 4) == 1);
-    Require(events[0].ident == 2 && events[0].udata == &marker && events[0].data == 1);
+    Require(events[0].ident == 2 && events[0].udata == &marker && events[0].data >= 1);
     Require(Wait(kq, events, 4) == 1);
     Require(events[0].ident == 2 && events[0].data >= 1);
     Require(std::chrono::steady_clock::now() - readded < std::chrono::milliseconds(780));

@@ -7515,13 +7515,11 @@ std::uint64_t StorageTexture::PublishIntoMirror(const MirrorTarget& target, std:
     const auto hullEnd = ranges.back().second;
     std::uint64_t publishedBytes = 0;
     for (const auto& [from, to] : ranges) publishedBytes += to - from;
-    auto linear = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(sliceLinearBytes * arrayLayers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    auto scratch = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(guestBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto linear = recorder->UploadScratchBuffer(Recorder::UploadScratch::Linear, static_cast<std::size_t>(sliceLinearBytes * arrayLayers));
+    auto scratch = recorder->UploadScratchBuffer(Recorder::UploadScratch::Tiled, static_cast<std::size_t>(guestBytes));
     detiler.BeginBatch();
     const auto commands = recorder->Commands();
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::MirrorPublish);
-    recorder->Keep(linear, linear->Size());
-    recorder->Keep(scratch, scratch->Size());
     if (target.keep != nullptr) recorder->Keep(target.keep);
     if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
     Recorder::CountBarriers(Recorder::CommandClass::MirrorPublish, 5);

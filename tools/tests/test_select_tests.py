@@ -144,6 +144,57 @@ class SelectTests(SelectFixture):
                 self.assertIsNone(selected)
                 self.assertIn(changed, output)
 
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                     "needs CMake, Ninja and a C compiler")
+class NestedBuildTests(unittest.TestCase):
+    def assert_header_selected(self, directory, source, build):
+        graph = directory / "graph.json"
+        for name, content in PROJECT.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        compiler = (shutil.which("gcc") or shutil.which("cc")).replace("\\", "/")
+        subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+        subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True)
+        SelectFixture.tool("dump", build, graph)
+        (source / "alpha/alpha.h").write_text("#define ALPHA 7\n", encoding="utf-8")
+        changed = directory / "changed.txt"
+        changed.write_text("alpha/alpha.h\n", encoding="utf-8")
+
+        SelectFixture.tool("select", build, graph, changed)
+
+        tests = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+        self.assertEqual(set(tests.values()), {"alpha", "alpha_data", "script"})
+
+    def test_selects_changed_header_when_build_contains_source(self):
+        for in_source in (True, False):
+            with self.subTest(in_source=in_source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                build = root / "build"
+                source = build if in_source else build / "source"
+                self.assert_header_selected(root, source, build)
+
+    def test_selects_changed_header_with_aliased_cmake_roots(self):
+        cases = (("real", "alias"), ("alias", "real"), ("real/source", "alias"), ("real", "alias/build"))
+        for source_name, build_name in cases:
+            with self.subTest(source=source_name, build=build_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                real, alias = root / "real", root / "alias"
+                real.mkdir()
+                try:
+                    alias.symlink_to(real, target_is_directory=True)
+                except OSError as error:
+                    if getattr(error, "winerror", None) != 1314:
+                        raise
+                    import _winapi
+                    _winapi.CreateJunction(str(real), str(alias))
+                self.assert_header_selected(root, root / source_name, root / build_name)
+                if build_name == "alias/build":
+                    build = select_tests.Build(root / build_name)
+                    self.assertIsNone(build.repo(real / "build" / "CMakeFiles" / "generated.h"))
+
+
 class DuplicateGraphKeyTests(unittest.TestCase):
     def test_rejects_duplicate_graph_object_keys(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -437,6 +488,8 @@ class SelectArgumentTests(SelectFixture):
             graph = self.build / "relative-env-graph.json"
             self.tool("dump", self.build, graph)
             subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+            targets = self.tool("targets", self.build, "^alpha_data$").splitlines()
+            self.assertEqual([Path(target).stem for target in targets], ["alpha_tests"])
             self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
             subprocess.run(["ninja", "-C", str(self.build), "-f", "select.ninja", "selected"],
                            check=True, capture_output=True)
@@ -564,6 +617,21 @@ class FixtureBuildTests(unittest.TestCase):
         self.assertIn("beta_cleanup", output)
         self.assertNotIn("alpha", output)
         self.assertFalse(any(path.is_file() for path in (self.build / "alpha").glob("alpha_tests*")))
+
+    def test_targets_builds_cleanup_for_an_exact_regex(self):
+        marker = self.build / "cleanup/cleanup.ran"
+        marker.unlink(missing_ok=True)
+        subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+
+        regex = "^beta$"
+        targets = SelectTests.tool("targets", self.build, regex).splitlines()
+        self.assertCountEqual([Path(target).stem for target in targets],
+                              ["beta_tests", "fixture_prepare_tests", "cleanup_tests"])
+        subprocess.run(["ninja", "-C", str(self.build), *targets], check=True, capture_output=True)
+        result = subprocess.run(["ctest", "--test-dir", str(self.build), "-R", regex, "--output-on-failure"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.is_file(), "CTest did not execute the fixture cleanup")
 
     def test_changed_setup_builds_and_runs_its_consumer(self):
         output = self.run_selected("beta/setup.c", self.graph)

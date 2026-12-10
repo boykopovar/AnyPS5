@@ -20,6 +20,8 @@ def run(executable, affinity, scale, select):
         if len(words) < 2 or "=" not in words[1]:
             continue
         rows[words[0]] = {key: float(value) for key, value in (word.split("=", 1) for word in words[1:])}
+    if not rows:
+        raise ValueError(f"{executable}: no benchmark scenarios matched {select!r}")
     return rows
 
 
@@ -40,10 +42,21 @@ def main():
     if args.runs < 1:
         parser.error("use at least one run")
     samples = {"base": [], "change": []}
+    expected = None
     for pair in range(args.runs):
         arms = ("base", "change") if pair % 2 == 0 else ("change", "base")
         for arm in arms:
-            samples[arm].append(run(getattr(args, arm).resolve(), args.affinity, args.scale, args.filter))
+            executable = getattr(args, arm).resolve()
+            try:
+                rows = run(executable, args.affinity, args.scale, args.filter)
+                shape = {name: set(metrics) for name, metrics in rows.items()}
+                if expected is None:
+                    expected = shape
+                elif shape != expected:
+                    raise ValueError(f"{executable}: scenario or metric set differs from the first baseline run")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                parser.exit(2, f"run {pair + 1}/{args.runs} {arm}: {error}\n")
+            samples[arm].append(rows)
             print(f"run {pair + 1}/{args.runs} {arm} done", file=sys.stderr, flush=True)
     names = list(samples["base"][0])
     cpu = next(key for key in samples["base"][0][names[0]] if key.startswith("cpu_"))
