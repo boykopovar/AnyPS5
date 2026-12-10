@@ -1239,7 +1239,7 @@ if(NOT ANYPS5_USE_SYSTEM_DEPS)
         get_directory_property(ANYPS5_SDL_X11_XRANDR DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_X11_XRANDR)
         if(NOT ANYPS5_SDL_X11_XRANDR)
             message(FATAL_ERROR "SDL has no XRandR support, so X11 display refresh rates cannot be queried. "
-                "Install libxrandr-dev (Debian, Ubuntu) or libXrandr-devel (Fedora), "
+                "Install libxrandr-dev (Debian, Ubuntu) or libXrandr-devel (Fedora, openSUSE), "
                 "enable SDL_X11_XRANDR, then rerun configuration.")
         endif()
         get_directory_property(ANYPS5_SDL_PIPEWIRE DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_PIPEWIRE)
@@ -1247,8 +1247,9 @@ if(NOT ANYPS5_USE_SYSTEM_DEPS)
         get_directory_property(ANYPS5_SDL_ALSA DIRECTORY 3rdparty/SDL2 DEFINITION HAVE_ALSA)
         if(NOT ANYPS5_SDL_PIPEWIRE AND NOT ANYPS5_SDL_PULSEAUDIO AND NOT ANYPS5_SDL_ALSA)
             message(FATAL_ERROR "SDL found no PipeWire, PulseAudio or ALSA development files, so audio output would be silent. "
-                "Install libpipewire-0.3-dev, libpulse-dev and libasound2-dev (Debian, Ubuntu) "
-                "or pipewire-devel, pulseaudio-libs-devel and alsa-lib-devel (Fedora), then rerun configuration.")
+                "Install libpipewire-0.3-dev, libpulse-dev and libasound2-dev (Debian, Ubuntu), "
+                "pipewire-devel, pulseaudio-libs-devel and alsa-lib-devel (Fedora), or "
+                "pipewire-devel, libpulse-devel and alsa-devel (openSUSE), then rerun configuration.")
         endif()
     endif()
 endif()
