@@ -242,6 +242,11 @@ private:
         std::uint32_t slot = 0;
         std::uint32_t references = 0;
     };
+    struct ActiveKeys {
+        std::set<DeviceImageKeys::Key> keys;
+        std::set<DeviceImageKeys::Key> images;
+        bool Holds(const DeviceImageKeys::Key& key) const;
+    };
     struct BackingRef {
         std::uint64_t bytes = 0;
         std::uint32_t references = 0;
@@ -274,9 +279,12 @@ private:
     void holdBackings(const BindlessResolution& resolution, Recorder& recorder);
     void discard(const BindlessResolution& resolution, Recorder& recorder, bool outstanding);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageKeys::MakeValue& makeValue, Recorder& recorder);
+    ActiveKeys activeKeys(std::uint64_t idleBefore, std::span<const std::uint64_t> kept) const;
     void evictIdle(Recorder& recorder, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent);
     void retainRetiringEntry(const Entry& entry, Recorder& recorder);
     void retireEntry(const DeviceImageKeys::Key& key, Recorder& recorder);
+    bool relieveSlots(Recorder& recorder);
+    void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
@@ -321,6 +329,8 @@ private:
     std::uint64_t evictionEpoch = 0;
     std::uint64_t victimEpoch = 0;
     std::optional<std::array<std::uint64_t, 4>> noVictim;
+    std::array<std::pair<std::uint64_t, bool>, 2> slotRelief{};
+    std::optional<DescriptorHeap::Array> exhausted;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
     std::uint64_t refusalMappingSerial = 0;
