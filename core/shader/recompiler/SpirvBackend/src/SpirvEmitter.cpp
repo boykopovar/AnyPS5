@@ -6,6 +6,7 @@
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvModuleSetup.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
@@ -19,6 +20,8 @@
 namespace ShaderRecompiler {
 
 namespace {
+
+constexpr std::uint32_t SplitLoopGuardLimit = 1u << 12u;
 
 std::string FailureText(const IrProgram& program) {
     char hash[24];
@@ -289,6 +292,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.float16WidenNans = target.float16WidenNans;
     state.float16NarrowNans = target.float16NarrowNans;
     state.hostSubgroupSize = target.subgroupSize;
+    state.windowSelectsRequested = target.windowSelects;
     if (target.largePixelFunctionLdsBuffer && program.Resources().stage == IrShaderStage::Pixel && state.requirements.functionLds && state.requirements.functionLdsDwords > target.pixelFunctionStorageDwords) {
         state.pixelFunctionLdsBuffer = true;
         state.requirements.subgroupLocalInvocationId = true;
@@ -303,10 +307,19 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.requirements.bufferInt64Atomics = false;
         state.requirements.bufferInt64AtomicsSplit = true;
     }
-    state.requirements.bufferAtomicLocks = state.requirements.bufferInt64Atomics && !state.requirements.addressInt64Atomics && !int64Atomics;
+    state.requirements.bufferAtomicLocks = state.requirements.bufferInt64Atomics && !int64Atomics;
     state.requirements.bufferU64View = (state.requirements.bufferInt64Atomics && !state.requirements.bufferAtomicLocks) || (state.requirements.coherentBufferPairs && int64Atomics);
     state.requirements.imageAtomicLocks = state.requirements.imageInt64Atomics && std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityInt64ImageEXT)) == state.supportedCapabilities.end();
-    if (state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks) state.requirements.subgroupBallot = true;
+    state.requirements.narrowImageAtomicLocks = std::ranges::any_of(program.Info().images, [](const ImageResource& image) { return image.narrowAtomicCompatible; });
+    if (state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks) state.requirements.subgroupBallot = true;
+    state.bindlessImages = target.bindlessImages && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
+    const auto supports = [&](spv::Capability capability) { return std::ranges::find(target.supportedCapabilities, static_cast<std::uint32_t>(capability)) != target.supportedCapabilities.end(); };
+    state.bindlessWaveUniform = state.bindlessImages && program.Resources().stage == IrShaderStage::Compute && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformBallot);
+    state.bindlessQuadUniform = state.bindlessImages && program.Resources().stage == IrShaderStage::Pixel && !HostSubgroupSingleLane(state) && supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot);
+    if (state.bindlessQuadUniform) {
+        state.requirements.subgroupBallot = true;
+        state.requirements.subgroupLocalInvocationId = true;
+    }
     if (HostSubgroupSingleLane(state)) {
         state.requirements.subgroupBallot = false;
         state.requirements.subgroupShuffle = false;
@@ -319,6 +332,16 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.spannedWave = halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives && std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) == 64u;
     state.laneCount = halfHost && !state.spannedWave ? 2u : 1u;
     state.spannedAnySubgroup = state.spannedWave && target.spannedAnySubgroup;
+    state.spannedShuffleThroughMemory = state.spannedWave && target.spannedShuffleThroughMemory;
+    const auto workgroupThreads = workgroup != nullptr ? [&] {
+        const auto size = WorkgroupLocalSize(state, *workgroup);
+        return size[0] * size[1] * size[2];
+    }() : 0u;
+    const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
+    state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !faults &&
+        program.Resources().stage == IrShaderStage::Compute && program.WaveSize() == 32u &&
+        target.subgroupSize > 0u && target.subgroupSize < 32u && workgroupThreads > target.subgroupSize;
+    state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
     if (state.spannedWave) {
         state.requirements.subgroupLocalInvocationId = true;
         state.requirements.subgroupBallot = true;
@@ -336,26 +359,48 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.waveLdsScope = WaveLdsScope(program, workgroup, state.laneCount);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
-    state.bdaStopsInvocations = state.waveLdsScope == 0 && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
+    state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
     state.meshWindowBuffer = target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u && state.laneCount * MeshWindowInvocations(state) * program.Metadata().vectorWindowSize <= MeshWindowSlotDwords;
     if (target.meshInlineFunctions && program.Resources().stage == IrShaderStage::Mesh) state.module.InlineFunctions();
+    state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
+    if (state.splitState && state.loopGuardLimit == 0) state.loopGuardLimit = SplitLoopGuardLimit;
     const bool waveOperations = state.laneCount != 1u || state.requirements.subgroupBallot || state.requirements.subgroupShuffle;
-    const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
     state.bdaFaultMasksWrites = state.bdaStopsInvocations && faults && (waveOperations || state.spannedWave) && program.Resources().stage != IrShaderStage::Pixel;
+    if (program.Resources().stage == IrShaderStage::Compute && workgroup != nullptr && !state.spannedWave) {
+        const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
+        state.endedWavesStay = threads > program.WaveSize() && EndedWavesMayStay(program);
+    }
+    if (state.endedWavesStay) {
+        state.endedWaveVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeBool(state)), spv::StorageClassPrivate, ConstantBool(state, false));
+        state.module.AddName(state.endedWaveVariable, "ended_wave");
+    }
     EmitModuleHeader(state, bindings);
     EmitProgram(state);
     state.module.EmitEntryPoint(ExecutionModelForStage(state.program.Resources().stage), state.mainFunc, "main", state.interfaceVariables);
     auto words = state.module.Finalize();
+    if (info != nullptr) info->keptPastUnreachable.clear();
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
         const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
         const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
-        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots)) throw SpannedWaveUnsupported(*reason);
+        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays)) throw SpannedWaveUnsupported(*reason);
+        if (target.spannedUnreachableStays) {
+            if (auto exits = SpannedBarrierInDivergentFlow(words, snapshots)) {
+                if (target.spannedUnreachableVerify) {
+                    if (auto stray = SpannedUnreachableOutsideSpecializedSwitch(words)) throw std::runtime_error("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS: a spanned wave kept past an OpUnreachable, but " + *stray);
+                }
+                if (info != nullptr) info->keptPastUnreachable = *exits;
+            }
+        }
+    } else if (state.usedNarrowReadFirstLaneExchange) {
+        if (auto reason = SpannedBarrierInDivergentFlow(words)) throw NarrowReadFirstLaneUnsupported(*reason);
     }
     if (info != nullptr) {
         info->fullSubgroups = state.spannedWave;
+        info->windowSelects = state.vectorWindowSelects;
         info->functionLdsBuffer = state.pixelFunctionLdsBuffer;
         info->meshWindowBuffer = state.meshWindowBuffer;
+        info->splitStateLanes = state.splitState ? state.laneCount * MeshWindowInvocations(state) : 0u;
         info->scratchPoolSlotDwords = ScratchPoolActive(state) ? ScratchPoolSlotDwords(state) : 0u;
         info->anySubgroupSize = state.spannedAnySubgroup;
     }

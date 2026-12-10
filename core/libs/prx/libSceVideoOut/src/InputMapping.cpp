@@ -57,6 +57,7 @@ constexpr auto actions = std::array{
     InputAction{"Shake", Pad::InputControl::Shake, Pad::PadButton::None},
     InputAction{"ToggleMouse", Pad::InputControl::ToggleMouse, Pad::PadButton::None},
     InputAction{"ToggleFullscreen", Pad::InputControl::ToggleFullscreen, Pad::PadButton::None},
+    InputAction{"ToggleBorderless", Pad::InputControl::ToggleBorderless, Pad::PadButton::None},
     InputAction{"TogglePerformanceOverlay", Pad::InputControl::TogglePerformanceOverlay, Pad::PadButton::None},
     InputAction{"Screenshot", Pad::InputControl::Screenshot, Pad::PadButton::None},
     InputAction{"ShowPadStatus", Pad::InputControl::ShowPadStatus, Pad::PadButton::None},
@@ -154,7 +155,26 @@ std::uint32_t parsePadChord(std::string_view value) {
     return mask;
 }
 
-Pad::InputBinding parseBinding(const InputAction& action, std::string_view source) {
+std::uint32_t parseToggleActions(std::string_view value) {
+    std::uint32_t mask = 0;
+    std::size_t start = 0;
+    while (true) {
+        const auto comma = value.find(',', start);
+        const auto part = trim(value.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start));
+        if (part.empty()) throw std::runtime_error("ToggleActions has an empty action name");
+        const auto* action = findAction(part);
+        if (action == nullptr) throw std::runtime_error("unknown action '" + std::string(part) + "' in ToggleActions");
+        if (action->control != Pad::InputControl::Button) {
+            throw std::runtime_error("ToggleActions only lists pad buttons, not '" + std::string(part) + "'");
+        }
+        mask |= static_cast<std::uint32_t>(action->button);
+        if (comma == std::string_view::npos) break;
+        start = comma + 1;
+    }
+    return mask;
+}
+
+Pad::InputBinding parseSource(const InputAction& action, std::string_view source) {
     const auto separator = source.find(':');
     if (separator == std::string_view::npos) throw std::runtime_error("source must use TYPE:VALUE format");
     const auto type = upper(trim(source.substr(0, separator)));
@@ -170,6 +190,9 @@ Pad::InputBinding parseBinding(const InputAction& action, std::string_view sourc
     if (type == "MOUSE") {
         if (action.control == Pad::InputControl::ToggleFullscreen) {
             throw std::runtime_error("ToggleFullscreen can only use a keyboard key");
+        }
+        if (action.control == Pad::InputControl::ToggleBorderless) {
+            throw std::runtime_error("ToggleBorderless can only use a keyboard key");
         }
         if (action.control == Pad::InputControl::TogglePerformanceOverlay) {
             throw std::runtime_error("TogglePerformanceOverlay can only use a keyboard key");
@@ -210,6 +233,16 @@ Pad::InputBinding parseBinding(const InputAction& action, std::string_view sourc
     throw std::runtime_error("source type must be KEY, MOUSE, WHEEL or PAD");
 }
 
+Pad::InputBinding parseBinding(const InputAction& action, std::string_view source) {
+    const auto space = source.find_first_of(" \t");
+    if (space == std::string_view::npos || upper(source.substr(0, space)) != "TURBO") return parseSource(action, source);
+    if (action.control != Pad::InputControl::Button) throw std::runtime_error("Turbo can only be used on a pad button");
+    auto binding = parseSource(action, trim(source.substr(space + 1)));
+    if (binding.wheelDirection != 0 || binding.wheelTilt != 0) throw std::runtime_error("Turbo cannot use the mouse wheel");
+    binding.mode = Pad::InputMode::Turbo;
+    return binding;
+}
+
 enum class InputSetting {
     LeftStickDeadzone,
     RightStickDeadzone,
@@ -223,6 +256,7 @@ enum class InputSetting {
     StickModifierScale,
     KeyboardRampMs,
     TriggerRampMs,
+    TurboRateHz,
     MouseControlsRightStick
 };
 
@@ -244,6 +278,7 @@ constexpr auto settingNames = std::array{
     InputSettingName{"StickModifierScale", InputSetting::StickModifierScale},
     InputSettingName{"KeyboardRampMs", InputSetting::KeyboardRampMs},
     InputSettingName{"TriggerRampMs", InputSetting::TriggerRampMs},
+    InputSettingName{"TurboRateHz", InputSetting::TurboRateHz},
     InputSettingName{"MouseStickTarget", InputSetting::MouseControlsRightStick}
 };
 
@@ -261,6 +296,16 @@ int parseDeadzonePercent(std::string_view value) {
     const auto result = std::from_chars(value.data(), end, parsed);
     if (result.ec != std::errc{} || result.ptr != end || parsed < 0 || parsed > Pad::MaxStickDeadzonePercent) {
         throw std::runtime_error("deadzone must be a whole percentage from 0 to " + std::to_string(Pad::MaxStickDeadzonePercent));
+    }
+    return parsed;
+}
+
+int parseTurboRate(std::string_view value) {
+    int parsed = 0;
+    const auto end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, parsed);
+    if (result.ec != std::errc{} || result.ptr != end || parsed < 1 || parsed > Pad::MaxTurboRateHz) {
+        throw std::runtime_error("turbo rate must be a whole number from 1 to " + std::to_string(Pad::MaxTurboRateHz));
     }
     return parsed;
 }
@@ -312,6 +357,7 @@ void applySetting(Pad::InputSettings& settings, InputSetting setting, std::strin
         case InputSetting::StickModifierScale: settings.stickModifierScale = parseNumber(value, "stick modifier scale", 0.05, 1.0); break;
         case InputSetting::KeyboardRampMs: settings.keyboardRampMs = parseNumber(value, "keyboard ramp", 0.0, 2000.0); break;
         case InputSetting::TriggerRampMs: settings.triggerRampMs = parseNumber(value, "trigger ramp", 0.0, 2000.0); break;
+        case InputSetting::TurboRateHz: settings.turboRateHz = parseTurboRate(value); break;
         case InputSetting::MouseControlsRightStick: settings.mouseControlsRightStick = (parseStickId(value) == 1); break;
     }
 }
@@ -354,6 +400,7 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
     std::unordered_set<std::string> overriddenActions;
     std::array<bool, settingNames.size()> configuredSettings{};
     std::array<bool, SDL_CONTROLLER_BUTTON_MAX> configuredControllerButtons{};
+    bool configuredToggleActions = false;
     std::string line;
     std::size_t lineNumber = 0;
     while (std::getline(file, line)) {
@@ -382,6 +429,16 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
             configuredControllerButtons[index] = true;
             continue;
         }
+        if (upper(actionName) == "TOGGLEACTIONS") {
+            if (configuredToggleActions) invalidLine(source, lineNumber, "ToggleActions is set more than once");
+            configuredToggleActions = true;
+            try {
+                configuration.toggleButtons = parseToggleActions(value);
+            } catch (const std::runtime_error& error) {
+                invalidLine(source, lineNumber, error.what());
+            }
+            continue;
+        }
         if (const auto* setting = findSetting(actionName)) {
             auto& configured = configuredSettings[static_cast<std::size_t>(setting->setting)];
             if (configured) invalidLine(source, lineNumber, std::string(setting->name) + " is set more than once");
@@ -407,7 +464,7 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
                 return existing.key == binding.key && existing.mouseButton == binding.mouseButton &&
                     existing.control == binding.control && existing.button == binding.button &&
                     existing.wheelDirection == binding.wheelDirection && existing.wheelTilt == binding.wheelTilt &&
-                    existing.padButtons == binding.padButtons;
+                    existing.padButtons == binding.padButtons && existing.mode == binding.mode;
             });
             if (!duplicate) bindings.push_back(binding);
         } catch (const std::runtime_error& error) {

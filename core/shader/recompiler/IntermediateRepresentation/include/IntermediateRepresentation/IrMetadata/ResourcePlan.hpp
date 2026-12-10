@@ -61,6 +61,7 @@ public:
     explicit SharedValues(std::vector<T> values) : block(values.empty() ? nullptr : std::make_shared<const Block>(std::move(values))) {}
 
     [[nodiscard]] std::size_t size() const { return block != nullptr ? block->values.size() : 0u; }
+    [[nodiscard]] std::size_t capacity() const { return block != nullptr ? block->values.capacity() : 0u; }
     [[nodiscard]] bool empty() const { return block == nullptr; }
     [[nodiscard]] const T* data() const { return block != nullptr ? block->values.data() : nullptr; }
     [[nodiscard]] const T* begin() const { return data(); }
@@ -132,6 +133,7 @@ struct ImageTableColumnSnapshot {
     std::uint32_t fault = 0;
     bool outside = false;
     bool nested = false;
+    bool pointerKeyed = false;
     SharedValues<std::uint64_t> pointers;
     SharedValues<std::uint32_t> codes;
     SharedValues<DescriptorValue> words;
@@ -144,6 +146,13 @@ struct ImageTableColumnSnapshot {
         bool operator==(const ResourceView& other) const = default;
     };
     std::vector<ResourceView> resourceViews;
+    bool pointer = false;
+    bool indirect = false;
+    std::uint32_t addend = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t offset = 0;
+    std::uint32_t dwords = 0;
+    std::vector<std::uint64_t> addresses;
 
     bool operator==(const ImageTableColumnSnapshot& other) const = default;
 };
