@@ -77,6 +77,31 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertIn(str(path), error.getvalue())
                     self.assertEqual(output.getvalue(), '')
 
+    def test_cli_rejects_invalid_filters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG), encoding='utf-8')
+            for options, message in (
+                (['--top', '-1'], '--top must be non-negative'),
+                (['--from', '1', '--to', '0'], '--to must be greater than or equal to --from'),
+            ):
+                with self.subTest(options=options):
+                    with contextlib.redirect_stderr(io.StringIO()) as error, \
+                            contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                        frame_timing_report.main([str(path), '--json', *options])
+                    self.assertEqual(status.exception.code, 2)
+                    self.assertIn(message, error.getvalue())
+                    self.assertEqual(output.getvalue(), '')
+
+    def test_cli_zero_top_keeps_frame_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG), encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = frame_timing_report.main([str(path), '--top', '0', '--json'])
+            self.assertEqual(status, 0)
+            self.assertEqual(json.loads(output.getvalue()), {'frames': 3, 'stages': []})
+
     def test_cli_json_and_match(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'

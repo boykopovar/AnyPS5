@@ -23,6 +23,9 @@ const char* Usage() {
            "  --windows-gui                  Select the Windows GUI subsystem. Requires --windows.\n"
            "  --to-intel                     Convert supported AMD-only instructions for Intel CPUs.\n"
            "  --to-rosetta                   Convert as --to-intel and lower what Rosetta lacks too. Implies --to-intel.\n"
+           "  --rosetta-report-host-features With --to-rosetta, make CPUID report the features Rosetta executes although it\n"
+           "                                 reports them clear. Output assumes a tested Rosetta host and can fault on older\n"
+           "                                 ones.\n"
            "  --to-avx                       Convert as --to-intel and lower BMI1, BMI2, LZCNT, MOVBE, CLWB and RDPID for\n"
            "                                 CPUs with AVX but without AVX2. Implies --to-intel. Requires --macos.\n"
            "  --frame-red-zone               Windows: give leaf functions a frame so an exception on a guest thread can unwind.\n"
@@ -77,6 +80,7 @@ constexpr std::string_view kVerifyRejectedOptions[] = {
     "--dry-run", "--dry-run-json",
     "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--macos-fixed-base",
     "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
+    "--rosetta-report-host-features",
     "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
 
@@ -164,7 +168,8 @@ Args ParseArgs(int argc, char* argv[]) {
                 throw std::runtime_error("--exclude-sce-module requires a file name");
             args.excludedSceModules.insert(argv[++i]);
         } else if (arg == "--executable-module") {
-            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).find_first_of("/\\:$\r\n") != std::string_view::npos)
+            const std::string_view name = i + 1 < argc ? argv[i + 1] : "";
+            if (name.empty() || name.starts_with("--") || name.find_first_of("/\\:$\r\n") != std::string_view::npos)
                 throw std::runtime_error("--executable-module requires a module name");
             args.executableModules.insert(argv[++i]);
         } else if (arg == "--module-dir") {
@@ -181,6 +186,8 @@ Args ParseArgs(int argc, char* argv[]) {
         } else if (arg == "--to-rosetta") {
             args.toRosetta = true;
             args.toIntel = true;
+        } else if (arg == "--rosetta-report-host-features") {
+            args.toRosettaReportHostFeatures = true;
         } else if (arg == "--to-avx") {
             args.toAvx = true;
             args.toIntel = true;
@@ -274,6 +281,10 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--windows conflicts with --macos");
     if (args.toRosetta && args.toWindows)
         throw std::runtime_error("--to-rosetta conflicts with --windows");
+    if (args.toRosettaReportHostFeatures && !args.toRosetta)
+        throw std::runtime_error("--rosetta-report-host-features requires --to-rosetta");
+    if (args.toRosettaReportHostFeatures && args.toAvx)
+        throw std::runtime_error("--rosetta-report-host-features conflicts with --to-avx");
     if (args.toAvx && !args.toMacos)
         throw std::runtime_error("--to-avx requires --macos");
     if (args.windowsDiagnostics && !args.toWindows)

@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
@@ -1352,6 +1353,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) { errno = 22; return -1; }
+    if (origin == SEEK_SET && offset == -1) return -1;
 #ifdef _WIN32
     auto* native = GetNativeStream(stream);
     if (IsPipeStream(native)) { errno = 29; return -1; }
@@ -1434,7 +1436,7 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
 }
 
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
-    if (!str) throw std::runtime_error("fputs: null string");
+    if (!str) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
     auto* native = GetNativeStream(stream);
@@ -1533,6 +1535,31 @@ void* APS5_VABI reallocarray_nid_postfix(void* ptr, size_t nmemb, size_t size) {
     return realloc_nid_postfix(ptr, nmemb * size);
 }
 
+static bool CopyGuestRange(void* destination, const void* source, std::size_t bytes) {
+    try {
+        return GuestCopyIn_nid_no_patch(destination, source, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool ZeroGuestBuffer(void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > UINTPTR_MAX - start) return false;
+    unsigned char zeros[4096] = {};
+    for (std::size_t offset = 0; offset < bytes;) {
+        const std::size_t step = std::min<std::size_t>(sizeof(zeros), bytes - offset);
+        try {
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(start + offset), zeros, step)) return false;
+        } catch (...) {
+            return false;
+        }
+        offset += step;
+    }
+    return true;
+}
+
 /*
  * Copyright (c) 2008, 2017 Otto Moerbeek <otto@drijf.net>
  *
@@ -1567,8 +1594,15 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
     if (newsize <= oldsize) {
         const size_t d = oldsize - newsize;
         if (d < oldsize / 2 && d < 16384) {
-            auto* bytes = static_cast<volatile unsigned char*>(ptr);
-            for (size_t index = 0; index < d; ++index) bytes[newsize + index] = 0;
+            const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+            if (d != 0 && newsize > UINTPTR_MAX - address) {
+                errno = 14;
+                return nullptr;
+            }
+            if (!ZeroGuestBuffer(reinterpret_cast<void*>(address + newsize), d)) {
+                errno = 14;
+                return nullptr;
+            }
             return ptr;
         }
     }
@@ -1577,14 +1611,35 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
         errno = 12;
         return nullptr;
     }
+    struct NewAllocation {
+        void* pointer;
+        ~NewAllocation() noexcept {
+            if (!pointer) return;
+            const int savedErrno = errno;
+            try {
+                free_nid_postfix(pointer);
+            } catch (...) {
+            }
+            errno = savedErrno;
+        }
+    } allocation{newptr};
     if (newsize > oldsize) {
-        std::memcpy(newptr, ptr, oldsize);
+        if (oldsize != 0 && !CopyGuestRange(newptr, ptr, oldsize)) {
+            errno = 14;
+            return nullptr;
+        }
         std::memset(static_cast<char*>(newptr) + oldsize, 0, newsize - oldsize);
     } else {
-        std::memcpy(newptr, ptr, newsize);
+        if (newsize != 0 && !CopyGuestRange(newptr, ptr, newsize)) {
+            errno = 14;
+            return nullptr;
+        }
     }
-    auto* oldbytes = static_cast<volatile unsigned char*>(ptr);
-    for (size_t index = 0; index < oldsize; ++index) oldbytes[index] = 0;
+    if (!ZeroGuestBuffer(ptr, oldsize)) {
+        errno = 14;
+        return nullptr;
+    }
+    allocation.pointer = nullptr;
     free_nid_postfix(ptr);
     return newptr;
 }
@@ -1697,15 +1752,21 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
     errno = savedErrno;
     if (!readable) throw std::invalid_argument("lsearch: unreadable element count");
     auto* bytes = static_cast<unsigned char*>(base);
+    std::vector<unsigned char> element;
     if (size != 0) {
         if (elements > std::numeric_limits<size_t>::max() / size)
             throw std::overflow_error("lsearch: array size overflow");
         for (size_t index = 0; index < elements; ++index) {
-            auto* element = bytes + index * size;
-            if (compare(key, element) == 0) return element;
+            auto* candidate = bytes + index * size;
+            if (compare(key, candidate) == 0) return candidate;
         }
         if (elements >= std::numeric_limits<size_t>::max() / size)
             throw std::overflow_error("lsearch: append capacity overflow");
+        element.resize(size);
+        const int keyErrno = errno;
+        const bool readable = CopyGuestRange(element.data(), key, size);
+        errno = keyErrno;
+        if (!readable) throw std::invalid_argument("lsearch: unreadable key");
     }
     const size_t appended = elements + 1;
     const int appendErrno = errno;
@@ -1714,7 +1775,19 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
     if (!writable) throw std::invalid_argument("lsearch: unwritable element count");
     if (size == 0) return base;
     auto* tail = bytes + elements * size;
-    std::memcpy(tail, key, size);
+    for (size_t offset = 0; offset < size;) {
+        const size_t step = std::min<size_t>(4096, size - offset);
+        const int copyErrno = errno;
+        bool written = false;
+        try {
+            written = GuestCopyOut_nid_no_patch(tail + offset, element.data() + offset, step);
+        } catch (...) {
+            written = false;
+        }
+        errno = copyErrno;
+        if (!written) throw std::invalid_argument("lsearch: unwritable element");
+        offset += step;
+    }
     return tail;
 }
 
