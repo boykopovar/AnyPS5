@@ -1591,6 +1591,55 @@ std::uint32_t EmitFPSqrt64(SpirvEmitterState& state, std::uint32_t arg0) {
     return Join(state, SelectBits(state, in.cls.nan, Quiet(state, in.cls.bits), result));
 }
 
+namespace {
+
+std::uint32_t HardwareRoot32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback, bool reciprocal) {
+    Datapath path(state);
+    const auto bits = Unary(state, spv::OpBitcast, path.u32, value);
+    const auto field = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, bits, path.Constant(23u)), path.Constant(0xffu));
+    const auto exponent = path.Op(spv::OpISub, field, path.Constant(127u));
+    const auto mantissa = path.Op(spv::OpBitwiseAnd, bits, path.Constant(0x7fffffu));
+    const auto parity = Parity(path, exponent);
+    const auto half = HalfExponent(path, exponent);
+    const auto segmentBits = reciprocal ? RootReciprocalUnit.segmentBits : RootUnit.segmentBits;
+    const auto segment = path.Op(spv::OpShiftRightLogical, mantissa, path.Constant(segmentBits));
+    const auto step = path.Op(spv::OpBitwiseAnd, mantissa, path.Constant((1u << segmentBits) - 1u));
+    const auto zero = path.Constant(0u);
+    F64Bits internal{};
+    std::uint32_t exact = 0;
+    std::uint32_t power = 0;
+    if (reciprocal) {
+        const auto row = path.Row(1u, RootReciprocalRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(5u)), segment));
+        const auto even = path.Test(spv::OpIEqual, parity, zero);
+        internal = SelectBits(state, path.And(even, path.Test(spv::OpIEqual, mantissa, zero)), {zero, path.Constant(16u)}, path.Internal(row, RootReciprocalUnit, step, zero, zero));
+        exact = path.Test(spv::OpIEqual, segment, zero);
+        power = path.Op(spv::OpISub, Negate(path, half), path.Constant(1u));
+    } else {
+        const auto row = path.Row(2u, RootRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(4u)), segment));
+        internal = path.Internal(row, RootUnit, step, zero, zero);
+        exact = path.Test(spv::OpIEqual, segment, path.Constant(15u));
+        power = half;
+    }
+    const auto offset = path.Pick(exact, zero, path.Constant(static_cast<std::uint32_t>(-512)));
+    const auto rounded = path.RoundShift(path.Add(internal, path.Widen(offset)), path.Constant(12u));
+    const auto carry = path.Op(spv::OpShiftRightLogical, rounded, path.Constant(24u));
+    const auto significand = path.Op(spv::OpShiftRightLogical, rounded, carry);
+    const auto biased = path.Op(spv::OpIAdd, path.Op(spv::OpIAdd, power, carry), path.Constant(127u));
+    const auto result = path.Op(spv::OpBitwiseOr, path.Op(spv::OpShiftLeftLogical, biased, path.Constant(23u)), path.Op(spv::OpBitwiseAnd, significand, path.Constant(0x7fffffu)));
+    const auto normal = path.And(path.Test(spv::OpINotEqual, field, zero), path.Test(spv::OpINotEqual, field, path.Constant(0xffu)));
+    return Select(state, TypeF32(state), normal, Unary(state, spv::OpBitcast, TypeF32(state), result), fallback);
+}
+
+}
+
+std::uint32_t HardwareRootReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback) {
+    return HardwareRoot32(state, value, fallback, true);
+}
+
+std::uint32_t HardwareRoot32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback) {
+    return HardwareRoot32(state, value, fallback, false);
+}
+
 std::uint32_t EmitFPTrigPreop64(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
     static constexpr std::array<std::uint32_t, 40> TwoOverPi{
         0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u, 0xdb629599u, 0x3c439041u, 0xfe5163abu, 0xdebbc561u,

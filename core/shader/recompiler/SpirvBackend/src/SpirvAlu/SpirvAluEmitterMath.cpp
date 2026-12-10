@@ -1617,11 +1617,13 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
 }
 
 std::uint32_t EmitFPRecipSqrt32(SpirvEmitterState& state, std::uint32_t arg0) {
-    return EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0});
+    const auto device = EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt, {arg0});
+    return ExactReciprocal() ? HardwareRootReciprocal32(state, arg0, device) : device;
 }
 
 std::uint32_t EmitFPSqrt(SpirvEmitterState& state, std::uint32_t arg0) {
-    return EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0});
+    const auto device = EmitExt(state, TypeF32(state), GLSLstd450Sqrt, {arg0});
+    return ExactReciprocal() ? HardwareRoot32(state, arg0, device) : device;
 }
 
 std::uint32_t EmitFPExp2(SpirvEmitterState& state, std::uint32_t arg0) {
