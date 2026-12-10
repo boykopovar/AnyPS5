@@ -15,6 +15,9 @@ struct PipelineInputsCheckReport {
     bool readable = false;
     std::size_t compute = 0;
     std::size_t matched = 0;
+    std::size_t graphics = 0;
+    std::size_t graphicsMatched = 0;
+    std::size_t graphicsSubstituted = 0;
 };
 
 [[nodiscard]] PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& options);

@@ -38,7 +38,10 @@ int main(int argc, char** argv) {
             return 4;
         }
         std::printf("%zu of %zu journaled compute pipelines have matching recorded inputs\n", report.matched, report.compute);
-        return report.matched == report.compute ? 0 : 5;
+        std::printf("%zu of %zu journaled graphics pipelines have matching recorded inputs (%zu substituted, %zu missing)\n",
+                    report.graphicsMatched, report.graphics, report.graphicsSubstituted,
+                    report.graphics - report.graphicsMatched - report.graphicsSubstituted);
+        return report.matched == report.compute && report.graphicsMatched == report.graphics ? 0 : 5;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_pipeline_inputs_check: %s\n", error.what());
         return 1;
