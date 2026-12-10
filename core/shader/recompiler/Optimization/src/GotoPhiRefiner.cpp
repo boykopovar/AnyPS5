@@ -134,7 +134,7 @@ private:
     IrValue* Restricted(IrValue& value, std::size_t use) {
         const auto undefined = UndefinedOpcode(value.Type());
         const auto junction = value.IsPhi() && value.Parent() != nullptr ? m_index.find(value.Parent()) : m_index.end();
-        if (!undefined || junction == m_index.end() || junction->second == use) return nullptr;
+        if (!undefined || junction == m_index.end() || junction->second == use || !SpendFeasibilityWork(value.ArgumentCount())) return nullptr;
         std::vector<bool> dead(value.ArgumentCount(), false);
         bool changed = false;
         for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
