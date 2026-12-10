@@ -1429,7 +1429,7 @@ LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
 }
 
 bool SameString(const Asn1String* first, const Asn1String* second) {
-    if (!first || !second) return first == second;
+    if (!first || !second) return false;
     if (first->type != second->type || first->length != second->length) return false;
     if (first->length <= 0) return true;
     if (!first->data || !second->data) throw std::invalid_argument("X509_CRL_get0_by_cert: null string data");
@@ -1515,10 +1515,8 @@ void APS5_VABI X509_CRL_free_nid_postfix(LibreSsl3X509Crl* crl) {
 
 int APS5_VABI X509_CRL_get0_by_cert_nid_postfix(LibreSsl3X509Crl* crl, LibreSsl3Revoked** revoked,
     const LibreSsl3Certificate* certificate) {
-    if (!crl || !crl->crl) return -1;
-    if (!certificate || !certificate->certInfo) return -1;
+    if (!certificate || !certificate->certInfo || !crl || !crl->crl) GuestFault_nid_no_patch(__func__);
     const auto* serial = static_cast<const Asn1String*>(certificate->certInfo->serialNumber);
-    if (!serial) return -1;
     const auto* issuer = static_cast<const LibreSslX509Name*>(certificate->certInfo->issuer);
     const LibreSsl3Stack* entries = crl->crl->revoked;
     if (!entries) return 0;
