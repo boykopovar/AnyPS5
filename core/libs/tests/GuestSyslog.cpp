@@ -143,10 +143,10 @@ int main(int argc, char** argv) {
     CallVsyslog(7, nullptr);
     CallVsyslog(3, "direct %m");
     int maskedWrite = -1;
-    Require(setlogmask_nid_postfix(1 << 7) == 0xff);
+    Require(setlogmask_nid_postfix(0xff & ~(1 << 7)) == 0xff);
     CallVsyslog(7, "masked vsyslog %n", &maskedWrite);
     Require(maskedWrite == -1 && *__error_nid_postfix() == 2);
-    Require(setlogmask_nid_postfix(0xff) == (1 << 7));
+    Require(setlogmask_nid_postfix(0xff) == (0xff & ~(1 << 7)));
     openlog_nid_postfix("worker", 1, 16 << 3);
     syslog_nid_postfix(6, "configured default facility");
     openlog_nid_postfix(nullptr, 1, 0);
