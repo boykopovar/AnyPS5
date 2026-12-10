@@ -672,7 +672,7 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     StorageTexture::FlushPending(address, bytes, nullptr, "fast-clear materialization");
     if (AnyShadowedOverlaps(address, bytes)) PublishShadow(address, bytes, PublishScope::Whole, PublishReason::Keys);
     recorder.FlushKeyStoresOverlapping(address, bytes);
-    const auto commands = recorder.Commands();
+    const auto commands = recorder.Commands(PassBreak::Metadata);
     if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->BudgetBytes()));
     recorder.Keep(resident);
     context.detiler->DispatchCmaskClear(commands, import.buffer, HostImportOffset(import, address), bytes, view, color.extent.width, color.extent.height, color.elementBytes, color.clearWords, color.dccAddress == 0, color.cmaskSlice);
@@ -1549,6 +1549,48 @@ std::array<std::uint64_t, PassBreakCount> DrawPassBreaks() {
     auto& stats = Profile();
     std::lock_guard lock(stats.mutex);
     return stats.passBreaks;
+}
+
+DirectCensusReason ClassifyDirectDraw(const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool primitiveListRestart) {
+    using DescriptorBinding = ShaderRecompiler::DescriptorBinding;
+    using ShaderRecompiler::RecompileResult;
+    using Role = ShaderRecompiler::DescriptorRole;
+    using Shape = ShaderRecompiler::DescriptorImageShape;
+    const auto anyBinding = [&](const auto& test) {
+        return std::ranges::any_of(shaders, [&](const CompiledShader& shader) {
+            return shader.program != nullptr && std::ranges::any_of(shader.program->bindings, [&](const DescriptorBinding& binding) { return test(*shader.program, binding); });
+        });
+    };
+    const auto multisample = [](Shape shape) { return shape == Shape::Image2DMultisample || shape == Shape::Image2DMultisampleArray; };
+    const auto unservedImage = [&](const RecompileResult& program, const DescriptorBinding& binding) {
+        if (binding.role == Role::ImageStorageTable) return true;
+        if (binding.role == Role::ImageTable) return !program.bindlessHeap;
+        if (binding.role != Role::GuestImages) return false;
+        if (binding.kind != ShaderRecompiler::DescriptorKind::SampledImage) return true;
+        return (binding.imageShape.has_value() && multisample(*binding.imageShape)) || std::ranges::any_of(binding.imageShapes, multisample);
+    };
+    const auto writesBeyondTargets = [](const RecompileResult&, const DescriptorBinding& binding) {
+        if (binding.role == Role::Gds) return true;
+        if (binding.role != Role::GuestBuffers) return false;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            if (element >= binding.bufferWritten.size() || binding.bufferWritten[element]) return true;
+        }
+        return false;
+    };
+    const bool listTopology = state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    if (draw.indirect) return DirectCensusReason::Indirect;
+    if (anyBinding([](const RecompileResult&, const DescriptorBinding& binding) { return binding.role == Role::BdaPagetable; })) return DirectCensusReason::Address;
+    if (anyBinding(unservedImage)) return DirectCensusReason::Image;
+    if (anyBinding(writesBeyondTargets)) return DirectCensusReason::Writes;
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->vertexAttributes.empty(); })) return DirectCensusReason::Fetch;
+    if (state.quadList) return DirectCensusReason::QuadList;
+    if (draw.indexed && state.primitiveRestart && !primitiveListRestart && !state.stages.mesh && listTopology) return DirectCensusReason::Restart;
+    if (state.stages.mesh) return DirectCensusReason::Mesh;
+    return DirectCensusReason::Qualifies;
+}
+
+void CountDirectDraw(DirectCensusReason reason) {
+    PerformanceTrace::Amount(DirectCensusScopeNames[static_cast<std::size_t>(reason)], 1);
 }
 
 void CountDrawSkip(DrawSkip kind, double us) {
@@ -3431,7 +3473,7 @@ void pushDrawConstants(const Pipeline& pipeline, VkCommandBuffer commands, const
             const std::array<std::uint32_t, 4> words{static_cast<std::uint32_t>(capturedItems), static_cast<std::uint32_t>(capturedItems >> 32u), static_cast<std::uint32_t>(header), static_cast<std::uint32_t>(header >> 32u)};
             static_assert(ShaderRecompiler::MeshDrawPushOffsetBytes + sizeof(std::uint32_t) * 4 <= ShaderRecompiler::TessellationLevelPushOffsetBytes);
             std::memcpy(block.data() + ShaderRecompiler::MeshDrawPushOffsetBytes, words.data(), sizeof(words));
-            stages |= VK_SHADER_STAGE_GEOMETRY_BIT;
+            stages = DrawPushStages(stages, true);
         }
         pipeline.PushConstants(commands, stages, block);
         return;
@@ -3868,7 +3910,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get());
     timer.phase(PhaseKeep);
     if (!record.staged.empty()) {
-        const auto merged = recorder->Commands();
+        const auto merged = recorder->Commands(PassBreak::Draw);
         for (auto& write : record.staged) {
             RecordStagedMerge(context, merged, *write.temporary, write.target, write.mask, write.samples, write.area);
             recorder->Keep(write.temporary);
@@ -5349,7 +5391,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (recorded && recorder->HasQueuedKeyStores() && (resources->HoldsLease() || recorder->AnyQueuedKeyStore(touches))) recorder->FlushKeyStores();
     // A queued label store over such memory likewise (Recorder::RecordStore).
     if (recorded && recorder->HasQueuedStores() && (resources->HoldsLease() || recorder->AnyQueuedStore(touches))) recorder->FlushStores();
-    const auto commands = recorded ? recorder->Commands() : batch->Handle();
+    const auto commands = recorded ? recorder->Commands(PassBreak::Draw) : batch->Handle();
     if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, *resources);
     std::optional<CommandState> batchRecording;
     if (!recorded) batchRecording.emplace().Begin(commands, false);

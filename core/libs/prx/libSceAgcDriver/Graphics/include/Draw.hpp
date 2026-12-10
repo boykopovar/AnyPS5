@@ -196,6 +196,12 @@ struct DrawPassCounts {
 };
 std::array<DrawPassCounts, 2> DrawPassTotals();
 std::array<std::uint64_t, PassBreakCount> DrawPassBreaks();
+
+enum class DirectCensusReason : std::uint8_t { Qualifies, Indirect, Address, Image, Writes, Fetch, QuadList, Restart, Mesh, Count };
+constexpr std::size_t DirectCensusReasonCount = static_cast<std::size_t>(DirectCensusReason::Count);
+constexpr std::array<const char*, DirectCensusReasonCount> DirectCensusScopeNames{"Graphics.DirectCensus.qualifies", "Graphics.DirectCensus.indirect", "Graphics.DirectCensus.address", "Graphics.DirectCensus.image", "Graphics.DirectCensus.writes", "Graphics.DirectCensus.fetch", "Graphics.DirectCensus.quad-list", "Graphics.DirectCensus.restart", "Graphics.DirectCensus.mesh"};
+DirectCensusReason ClassifyDirectDraw(const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool primitiveListRestart);
+void CountDirectDraw(DirectCensusReason reason);
 const char* IndirectDrawPathName(IndirectDrawPath path);
 
 // Draw packets that drew nothing, for the [draws] line: Nothing (an empty count, or no color writes

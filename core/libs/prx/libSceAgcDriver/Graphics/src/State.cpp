@@ -2675,8 +2675,13 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
         case 12u: color.tileMode = ColorTileMode::GcnDisplay2DPrt; break;
         case 16u: color.tileMode = ColorTileMode::GcnThinPrt; break;
         case 17u: color.tileMode = ColorTileMode::GcnThin2DPrt; break;
+        case 19u: color.tileMode = ColorTileMode::GcnThick1D; break;
         default: throw std::runtime_error("AGC graphics: PS4 color target tile mode index " + std::to_string(attrib & 0x1fu) + " is not implemented");
     }
+    const bool thick = color.tileMode == ColorTileMode::GcnThick1D;
+    Require(!thick || (color.coverageSamples == 1u && fragments == 1u), "a multisampled PS4 thick color target is not implemented");
+    Require(!thick || slice == 0u, "a PS4 thick color view that starts past slice 0 is not implemented");
+    Require(!thick || (info & 0x6000u) == 0u, "a fast-cleared or compressed PS4 thick color target (CMASK or FMASK) is not implemented");
     const bool macroTiled = IsGcnMacroTiled(ColorTextureTileMode(color.tileMode));
     Require(slice == 0 || !macroTiled || color.samples == 1u, "GCN multisampled color views of a later slice of a 2D-tiled array are not implemented");
     if (macroTiled) color.pipeBankXor = GcnLayerBankXor(GcnTiling(ColorTextureTileMode(color.tileMode), color.elementBytes), slice);
@@ -2686,7 +2691,7 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     color.surfaceAddress = (static_cast<std::uint64_t>(read(cx, 0x318 + stride)) << 8u) + static_cast<std::uint64_t>(slice) * layout.Bytes() * fragments;
     color.address = color.surfaceAddress;
     color.bytes = layout.Bytes();
-    if (layered) {
+    if (layered && !thick) {
         color.arrayAddress = static_cast<std::uint64_t>(read(cx, 0x318 + stride)) << 8u;
         color.arraySlice = slice;
         color.arrayLastSlice = lastSlice;
@@ -2695,6 +2700,12 @@ ColorTarget DecodeGcnColorBuffer(const Registers& cx, std::uint32_t slot) {
     color.format = decoded.format;
     color.componentMapping = decoded.componentMapping;
     color.packing = decoded.packing;
+    if (thick) {
+        color.volume = true;
+        color.depth = lastSlice + 1u;
+        color.layers = layered ? color.depth : 1u;
+        color.bytes = SurfaceGuestBytes(SurfaceForTarget(color));
+    }
     for (std::uint32_t word = 0; word < 2; ++word) {
         const auto clear = find(cx, 0x323 + word + stride);
         color.clearWords[word] = clear == cx.end() ? 0u : clear->second;

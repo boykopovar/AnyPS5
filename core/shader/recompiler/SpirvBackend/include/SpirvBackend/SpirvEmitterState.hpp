@@ -125,6 +125,7 @@ struct SpirvEmitterState {
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
+    std::uint32_t splitWaves = 1;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -224,6 +225,7 @@ struct SpirvEmitterState {
     std::array<std::uint32_t, 4> roundedAddF64Functions {};
     std::array<std::uint32_t, 4> roundedMulF64Functions {};
     std::array<std::uint32_t, 8> roundedFmaF64Functions {};
+    std::array<std::uint32_t, 8> roundedFmaScaleF64Functions {};
     std::uint32_t integerF64FromF32Function = 0;
     std::uint32_t integerF32FromF64Function = 0;
     std::array<std::array<std::uint32_t, 2>, 2> bdaDwordReadFunctions {};
