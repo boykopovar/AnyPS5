@@ -213,6 +213,53 @@ class TopInsertTests(unittest.TestCase):
 
 
 class FetchTests(unittest.TestCase):
+    def test_fetches_parent_commits_with_an_unavailable_submodule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            dependency = root / "dependency"
+            consumer = root / "consumer"
+
+            def run(where, *args):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com",
+                     "-c", "protocol.file.allow=always", *args],
+                    cwd=where, capture_output=True, text=True, check=True, encoding="utf-8",
+                ).stdout.strip()
+
+            for repository in (source, dependency):
+                run(root, "init", "-q", "-b", "main", str(repository))
+            run(dependency, "commit", "-qm", "first", "--allow-empty")
+            initial = run(dependency, "rev-parse", "HEAD")
+            run(source, "submodule", "add", "-q", str(dependency), "dependency")
+            run(source, "commit", "-qm", "base")
+            base = run(source, "rev-parse", "HEAD")
+            run(root, "clone", "-q", "--recurse-submodules", str(source), str(consumer))
+            run(dependency, "commit", "-qm", "second", "--allow-empty")
+            changed = run(dependency, "rev-parse", "HEAD")
+            run(source, "update-index", "--cacheinfo", f"160000,{changed},dependency")
+            run(source, "commit", "-qm", "change dependency")
+            head = run(source, "rev-parse", "HEAD")
+            run(source, "update-ref", "refs/pull/7/head", head)
+            dependency.rename(root / "unavailable")
+            redirect = {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{source.as_posix()}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/owner/project.git",
+            }
+            with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
+                    patch.object(pr_overlap, "_repository_root", return_value=consumer), patch.dict(os.environ, redirect):
+                for recurse in ("on-demand", "true"):
+                    run(consumer, "config", "fetch.recurseSubmodules", recurse)
+                    for stale in (False, True):
+                        with self.subTest(recurse=recurse, stale_head=stale):
+                            prs = {7: {"ref": "refs/pr/7", "sha": "f" * 40 if stale else head}}
+                            self.assertEqual(pr_overlap.fetch_heads(base, prs), base)
+                            self.assertEqual(prs[7]["ref"], head)
+                            self.assertEqual(run(consumer, "cat-file", "-t", head), "commit")
+                            self.assertEqual(run(consumer / "dependency", "rev-parse", "HEAD"), initial)
+                            self.assertEqual(run(consumer, "config", "fetch.recurseSubmodules"), recurse)
+
     def test_fetch_completes_shallow_history_before_comparing_paths(self):
         def run(where, *args):
             return subprocess.check_output(
@@ -372,7 +419,7 @@ class FetchTests(unittest.TestCase):
         self.assertEqual([call.args for call in git.call_args_list], [
             ("ls-remote", "--exit-code", "https://github.com/owner/project.git", "refs/heads/main"),
             ("rev-parse", "--is-shallow-repository"),
-            ("fetch", "--no-write-fetch-head", "--no-tags", "-q", "https://github.com/owner/project.git",
+            ("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", "https://github.com/owner/project.git",
              "c" * 40, "a" * 40, "b" * 40),
         ])
         self.assertEqual([prs[7]["ref"], prs[9]["ref"]], ["a" * 40, "b" * 40])
@@ -390,8 +437,8 @@ class FetchTests(unittest.TestCase):
                 patch.object(pr_overlap, "git", side_effect=[f"{'f' * 40}\trefs/heads/main\n", "false\n", "", "", ""]) as git:
             pr_overlap.fetch("main", prs)
         self.assertEqual(git.call_count, 5)
-        self.assertEqual([len(call.args) - 5 for call in git.call_args_list[2:]], [100, 100, 51])
-        self.assertEqual(git.call_args_list[2].args[5], "f" * 40)
+        self.assertEqual([len(call.args) - 6 for call in git.call_args_list[2:]], [100, 100, 51])
+        self.assertEqual(git.call_args_list[2].args[6], "f" * 40)
         self.assertEqual(git.call_args_list[-1].args[-1], "00000000000000000000000000000000000000f9")
 
 

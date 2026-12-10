@@ -17,7 +17,7 @@ target_sources(libSceIcu PRIVATE Utf8.cpp)
 target_sources(libSceIcu PRIVATE Resource.cpp StringPiece.cpp)
 target_sources(libSceIcu PRIVATE Char16Ptr.cpp StringPieceInline.cpp)
 target_sources(libSceIcu PRIVATE DataInfo.cpp DataOpen.cpp DataSwapper.cpp)
-target_sources(libSceIcu PRIVATE LocaleByteSink.cpp)
+target_sources(libSceIcu PRIVATE LocaleByteSink.cpp LocaleTagSink.cpp)
 target_sources(libSceIcu PRIVATE ResourceCount.cpp)
 
 if(BUILD_TESTING)
@@ -26,9 +26,22 @@ if(BUILD_TESTING)
     target_link_libraries(guest_icu_locale_byte_sink_tests PRIVATE libSceIcu icu_common)
     configure_windows_unwind(guest_icu_locale_byte_sink_tests)
     add_test(NAME guest_icu_locale_byte_sink COMMAND guest_icu_locale_byte_sink_tests)
-    set_tests_properties(guest_icu_locale_byte_sink PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_icu_locale_byte_sink_data COMMAND guest_icu_locale_byte_sink_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata")
+    set_tests_properties(guest_icu_locale_byte_sink guest_icu_locale_byte_sink_data PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_icu_locale_byte_sink PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_icu_locale_byte_sink guest_icu_locale_byte_sink_data PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
+    add_test_executable(guest_icu_locale_tag_sink_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/LocaleTagSink.cpp)
+    target_include_directories(guest_icu_locale_tag_sink_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_locale_tag_sink_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_locale_tag_sink_tests)
+    add_test(NAME guest_icu_locale_tag_sink COMMAND guest_icu_locale_tag_sink_tests)
+    set_tests_properties(guest_icu_locale_tag_sink PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_locale_tag_sink PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -115,9 +128,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_icu_locale_display_tests PRIVATE libSceIcu libc icu_common)
     configure_windows_unwind(guest_icu_locale_display_tests)
     add_test(NAME guest_icu_locale_display COMMAND guest_icu_locale_display_tests)
-    set_tests_properties(guest_icu_locale_display PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_icu_locale_display_data COMMAND guest_icu_locale_display_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/langdata/src/main/resources/com/ibm/icu/impl/data/icudata/lang")
+    set_tests_properties(guest_icu_locale_display guest_icu_locale_display_data PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_icu_locale_display PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_icu_locale_display guest_icu_locale_display_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -949,6 +964,7 @@ set(ICU_RECOVERED_SOURCES
     PluralRules.cpp
     PluralRulesBackend.cpp
     RelativeDateTimeFormatter.cpp
+    RelativeDateTimeFormatterBackend.cpp
     ResourceBundle.cpp
     ResourceUtf8.cpp
     StringSearch.cpp
@@ -986,6 +1002,18 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_recovered_signatures PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_recovered_signatures PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_relative_date_time_formatter_behavior_tests
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/RelativeDateTimeFormatterBehavior.cpp)
+    target_include_directories(guest_icu_relative_date_time_formatter_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_relative_date_time_formatter_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_relative_date_time_formatter_behavior_tests)
+    add_test(NAME guest_icu_relative_date_time_formatter_behavior
+             COMMAND guest_icu_relative_date_time_formatter_behavior_tests)
+    set_tests_properties(guest_icu_relative_date_time_formatter_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_relative_date_time_formatter_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()

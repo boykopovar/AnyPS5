@@ -1056,6 +1056,9 @@ void TestPlayback() {
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
     CheckVideoFrame(frame);
     Check(frame.timestamp >= 700 && frame.timestamp <= 767, "jump landed at " + std::to_string(frame.timestamp));
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "no audio after the jump");
+    Check(sound.timestamp >= 700, "audio before the jump target: " + std::to_string(sound.timestamp));
+    CheckEnglishAudio(sound);
 
     events.Clear();
     const auto forward = sceAvPlayerCurrentTime(player);
