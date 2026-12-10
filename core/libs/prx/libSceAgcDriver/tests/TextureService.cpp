@@ -1092,6 +1092,44 @@ void backingTests(const Device& device) {
     std::cout << "one backing charge across two live owners, held while one owner retires, one retired charge for the last owner, then released after completion\n";
 }
 
+void backingDiscardTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+    service.Serve(served, recorder);
+    Require(service.Owner(fixture.Key(0u)) != nullptr, "the test did not create the sampled owner");
+    const std::weak_ptr<void> backing = fixture.resolver->FixtureBacking(0u);
+    const auto owner = fixture.resolver->ReleaseFixtureOwner(0u);
+    Advance(recorder);
+    Require(recorder.InFlightKeptBytes() == 0u && service.Totals().pinnedBytes == TextureService::PageBytes, "the live entry did not hold its backing charge in the service");
+    fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
+    service.Revalidate(recorder);
+    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == TextureService::PageBytes && recorder.InFlightKeptBytes() == 0u, "retiring the owner used by a batch in flight did not charge the backing once to the open batch");
+    Recorder::FailNextSubmitsForTest(1u);
+    bool failed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Recorder::FailNextSubmitsForTest(0u);
+    Require(failed, "the injected submit failure did not discard the batch that retired the owner");
+    Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == TextureService::PageBytes, "discarding the retiring batch dropped the backing charge while the batch in flight still holds the backing");
+    Require(!owner.expired() && !backing.expired(), "the batch in flight did not keep the retired owner and its backing");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    Require(recorder.InFlightKeptBytes() == 0u, "the moved backing charge survived the completion of the batch that held it");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!backing.expired() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(owner.expired() && backing.expired(), "the retired backing outlived the completion of the batch that held it");
+    std::cout << "a retired backing charge moves to the batch in flight when the retiring batch is discarded, then is released after that batch completes\n";
+}
+
 void fullTests(const Device& device) {
     Fixture fixture(device, 64u, 128u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -2302,6 +2340,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--backing") {
             backingTests(*device);
+            backingDiscardTests(*device);
             return 0;
         }
         if (mode == "--driver") {

@@ -500,11 +500,13 @@ void TextureService::holdBackings(const BindlessResolution& resolution) {
     }
 }
 
-void TextureService::discard(const BindlessResolution& resolution, Recorder& recorder) {
+void TextureService::discard(const BindlessResolution& resolution, Recorder& recorder, bool outstanding) {
     if (resolution.owner != nullptr) {
         recorder.Retain(resolution.owner);
         for (const auto& backing : resolution.backings) {
-            if (!backings.contains(backing.allocation)) recorder.KeepBytes(backing.allocation, backing.bytes);
+            if (backings.contains(backing.allocation)) continue;
+            if (outstanding) recorder.KeepBytesWithOutstanding(backing.allocation, backing.bytes);
+            else recorder.KeepBytes(backing.allocation, backing.bytes);
         }
     }
     recorder.Retain(resolution.samplerOwner);
@@ -539,7 +541,7 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
             }
         }
     }
-    discard(resolution, recorder);
+    discard(resolution, recorder, true);
 }
 
 namespace {
@@ -622,7 +624,7 @@ BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
 
 void TextureService::install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder) {
     if (entries.contains(key)) {
-        discard(resolution, recorder);
+        discard(resolution, recorder, false);
         return;
     }
     place(key, std::move(resolution), recorder, recorder.OpenSerial());
@@ -664,7 +666,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (reused) ++totals.earlyUsed;
     auto found = entries.find(key);
     if (found == entries.end()) {
-        discard(fresh, recorder);
+        discard(fresh, recorder, false);
         return;
     }
     if (refusal.empty() && fresh.view == found->second.resolution.view && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
@@ -697,7 +699,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         value.slot = acquireImage(fresh.view, fresh.layout, recorder);
     } catch (...) {
         found->second.lastUsed = lastUsed;
-        discard(fresh, recorder);
+        discard(fresh, recorder, false);
         throw;
     }
     try {
