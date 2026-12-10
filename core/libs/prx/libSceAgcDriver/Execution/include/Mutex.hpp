@@ -3,18 +3,59 @@
 
 #include <atomic>
 #include <cstdint>
+#ifdef _WIN32
+#include <thread>
+#include "prx/libc/include/HostAddressWait.hpp"
+#endif
 
 namespace AgcDriver {
 
+#ifdef _WIN32
+namespace MutexDetail {
+
+static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) && std::atomic<std::uint32_t>::is_always_lock_free);
+
+inline volatile std::uint32_t* WordAddress(const std::atomic<std::uint32_t>& word) noexcept {
+    return reinterpret_cast<volatile std::uint32_t*>(const_cast<std::atomic<std::uint32_t>*>(&word));
+}
+
+inline bool AddressWaits() noexcept {
+    static const bool available = HostAddressWait::HostAddressWaitAvailable_nid_no_patch();
+    return available;
+}
+
+}
+#endif
+
 inline void WaitWhile(const std::atomic<std::uint32_t>& word, std::uint32_t value) noexcept {
+#ifdef _WIN32
+    if (MutexDetail::AddressWaits()) {
+        while (word.load(std::memory_order_relaxed) == value) {
+            if (!HostAddressWait::HostAddressWait_nid_no_patch(MutexDetail::WordAddress(word), value)) std::this_thread::yield();
+        }
+        return;
+    }
+#endif
     word.wait(value, std::memory_order_relaxed);
 }
 
 inline void WakeOne(std::atomic<std::uint32_t>& word) noexcept {
+#ifdef _WIN32
+    if (MutexDetail::AddressWaits()) {
+        HostAddressWait::HostAddressWakeOne_nid_no_patch(MutexDetail::WordAddress(word));
+        return;
+    }
+#endif
     word.notify_one();
 }
 
 inline void WakeAll(std::atomic<std::uint32_t>& word) noexcept {
+#ifdef _WIN32
+    if (MutexDetail::AddressWaits()) {
+        HostAddressWait::HostAddressWakeAll_nid_no_patch(MutexDetail::WordAddress(word));
+        return;
+    }
+#endif
     word.notify_all();
 }
 

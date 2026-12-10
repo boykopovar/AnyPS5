@@ -210,6 +210,39 @@ class WebReleaseTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), previous)
         self.assertEqual(list(self.build.glob(".web-release-*")), [])
 
+    def test_interruption_after_backup_restores_the_previous_site(self):
+        self.seed_previous()
+        previous = self.snapshot()
+        rename = Path.rename
+
+        def interrupted_rename(path, destination):
+            moved = rename(path, destination)
+            if path == self.output:
+                raise KeyboardInterrupt
+            return moved
+
+        with patch.object(Path, "rename", interrupted_rename), self.assertRaises(KeyboardInterrupt):
+            self.publish()
+        self.assertEqual(self.snapshot(), previous)
+        self.assertEqual(list(self.build.glob(".web-release-*")), [])
+
+    def test_interruption_after_promotion_keeps_the_new_site(self):
+        self.seed_previous()
+        rename = Path.rename
+
+        def interrupted_rename(path, destination):
+            moved = rename(path, destination)
+            if path.name == "site":
+                raise KeyboardInterrupt
+            return moved
+
+        with patch.object(Path, "rename", interrupted_rename), self.assertRaises(KeyboardInterrupt):
+            self.publish()
+        self.assertEqual((self.output / "index.html").read_bytes(), self.contents["index.html"])
+        self.assertEqual(json.loads((self.output / "web-release.json").read_text()), self.metadata)
+        self.assertFalse((self.output / "libraries/old.zip").exists())
+        self.assertEqual(list(self.build.glob(".web-release-*")), [])
+
     def test_publication_retries_a_briefly_locked_rename(self):
         self.seed_previous()
         rename = Path.rename

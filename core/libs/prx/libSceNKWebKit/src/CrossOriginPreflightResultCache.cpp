@@ -326,8 +326,7 @@ void PlanRelease(StringImpl* impl, const char* function, std::vector<PlannedRele
         planned.push_back({impl, header.refCount, header.hashAndFlags, false});
     }
     if (planned[index].destroyed) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (planned[index].refCount < 2u || (planned[index].refCount & 1u) != 0u)
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (planned[index].refCount < 2u) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     if (planned[index].refCount != 2u) {
         planned[index].refCount -= 2u;
         return;
