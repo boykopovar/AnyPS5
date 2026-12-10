@@ -50,6 +50,12 @@ NOTES = {".md", ".markdown", ".rst", ".log", ".patch", ".diff"}
 AGENT_FILES = {
     "agents.md", "claude.md", "gemini.md", ".cursorrules", "copilot-instructions.md",
     ".windsurfrules", "windsurf.md", "chatgpt.md", ".chatgptrules", ".aider.conf.yml",
+    "agent.md", "agents.override.md", "claude.local.md", "qwen.md", "warp.md",
+    ".clinerules", ".goosehints", ".rules",
+}
+AGENT_FOLDERS = {
+    ".claude", ".clinerules", ".cursor", ".devin", ".gemini", ".junie", ".kiro", ".qwen", ".windsurf",
+    ".github/instructions",
 }
 DEBT = "docs/dev/TechnicalDebt.md"
 DEBT_DIR = "docs/dev/debt/"
@@ -1147,6 +1153,9 @@ def allowed_notes(path):
     p = PurePosixPath(path)
     if p.name.lower() in AGENT_FILES:
         return path == "AGENTS.md"
+    parent = f"/{p.parent.as_posix().lower()}/"
+    if any(f"/{folder}/" in parent for folder in AGENT_FOLDERS):
+        return False
     if p.suffix.lower() not in NOTES:
         return None
     return path in ("README.md", "CONTRIBUTING.md") or p.parts[0] == ".github" or p.parts[:2] in (("docs", "dev"), ("docs", "user"))
