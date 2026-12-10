@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -411,7 +412,7 @@ void Errors() {
     Check(cairo_scaled_font_text_to_glyphs(font.get(), 0, 0, "A", -1, &glyphs, &glyphCount,
         &clusters, &clusterCount, nullptr) == 7, "cluster flags are mandatory with clusters");
     Check(cairo_scaled_font_status(font.get()) == 0, "argument errors do not poison font");
-    Rejects([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
+    Faults([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
         reinterpret_cast<const char*>(1), -1, &glyphs, &glyphCount, nullptr, nullptr, nullptr); });
     Rejects([&] { cairo_scaled_font_text_to_glyphs(font.get(), 0, 0,
         "A", 1, reinterpret_cast<CairoGlyph**>(1), &glyphCount, nullptr, nullptr, nullptr); });
@@ -446,6 +447,14 @@ void Errors() {
         "counts are ignored when the caller provides no arrays");
     cairo_glyph_free(glyphs);
     std::free(clusters);
+
+    const std::string longText((std::size_t{1} << 20) + 3, 'A');
+    glyphs = nullptr;
+    glyphCount = 0;
+    Check(cairo_scaled_font_text_to_glyphs(font.get(), 0, 0, longText.c_str(), -1, &glyphs, &glyphCount,
+        nullptr, nullptr, nullptr) == 0 && glyphCount == static_cast<int>(longText.size()),
+        "terminated text longer than 1 MiB converts in full");
+    cairo_glyph_free(glyphs);
 
     Rejects([&] { cairo_scaled_font_glyph_extents(font.get(), reinterpret_cast<const CairoGlyph*>(1), 1,
         reinterpret_cast<CairoTextExtents*>(1)); });
