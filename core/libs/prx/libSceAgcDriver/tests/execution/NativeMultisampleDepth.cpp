@@ -2643,7 +2643,7 @@ void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool
     std::printf("Native depth-stencil samples=%u clear=%u fill=%u: imported, stencil-tested, sampled%s\n", fragments, one, filling, filling ? " and refilled three times" : "");
 }
 
-enum class PlaneFault { None, StencilByte, StencilWrite, UnwatchedStencil, HtileWord, PartialStencilFill, UnmappedPartialStencilFill, StencilFillPattern, StencilFillUnstored, StencilFillCpuWrite, StencilFillStoredFirst, StencilSameValueStore, StencilOtherValueStore, UnmappedPartialHtileFill };
+enum class PlaneFault { None, StencilByte, StencilWrite, UnwatchedStencil, HtileWord, PartialStencilFill, UnmappedPartialStencilFill, StencilFillPattern, StencilFillUnstored, StencilFillCpuWrite, StencilFillStoredFirst, StencilSameValueStore, StencilOtherValueStore, UnmappedPartialHtileFill, ReleasedStencil };
 enum class PlaneFill { None, Htile, Stencil, Both };
 
 void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool one, PlaneFill fill, PlaneFault fault = PlaneFault::None, bool pipeAligned = true) {
@@ -2743,6 +2743,37 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
         sample(fetch, nullptr, 0.0f, 0.25f);
         NoteDepthMetadataFill(target.htileAddress, metadataBytes, clearWord);
         Require(CachedSampledTexture(context, words) == texture, "a whole fill over an unmapped HTILE plane replaced the sampled view");
+        sample(fetch, nullptr, 0.0f, 0.25f);
+        sample(bareFetch, nullptr, 0.0f, 0.25f);
+    }
+    if (fault == PlaneFault::ReleasedStencil) {
+        struct Released {
+            void* pointer;
+            std::size_t bytes;
+            Released(void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes) {
+#ifdef _WIN32
+                DWORD previous = 0u;
+                Require(VirtualProtect(pointer, bytes, PAGE_NOACCESS, &previous) != 0, "cannot protect the released stencil plane");
+#else
+                Require(mprotect(pointer, bytes, PROT_NONE) == 0, "cannot protect the released stencil plane");
+#endif
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+            }
+            ~Released() {
+#ifdef _WIN32
+                DWORD previous = 0u;
+                VirtualProtect(pointer, bytes, PAGE_READWRITE, &previous);
+#else
+                mprotect(pointer, bytes, PROT_READ | PROT_WRITE);
+#endif
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+            }
+        };
+        RetireUnmappedDepth_nid_no_patch(stencil.Address(), stencilBytes);
+        const Released released(stencil.Data(), stencilBytes);
+        Require(!AgcDriver::GuestMemory::Accessible(stencil.Data(), stencilBytes) && AgcDriver::GuestMemory::Watched(stencil.Address(), stencilBytes), "a released stencil plane fixture must stay watched and become inaccessible");
+        Require(DepthSurfaceAt(target.address), "a released stencil plane retired the native depth owner");
+        Require(CachedSampledTexture(context, words) == texture, "a released stencil plane replaced the sampled view");
         sample(fetch, nullptr, 0.0f, 0.25f);
         sample(bareFetch, nullptr, 0.0f, 0.25f);
     }
@@ -7227,6 +7258,8 @@ int main(int argc, char** argv) {
             std::puts("Native depth with a separate stencil plane ignored a partial fill over its unmapped stencil plane");
             CheckSeparateStencilTarget(context, 4u, true, PlaneFill::None, PlaneFault::UnmappedPartialHtileFill, false);
             std::puts("Native depth with a separate stencil plane ignored a partial fill over its unmapped HTILE");
+            for (const bool pipeAligned : {true, false}) CheckSeparateStencilTarget(context, 4u, true, PlaneFill::None, PlaneFault::ReleasedStencil, pipeAligned);
+            std::puts("Native depth with a separate stencil plane stayed sampled after the guest released its stencil plane");
             for (const auto samples : {2u, 4u, 8u}) {
                 if (!supported(samples)) { unavailable += 4u; continue; }
                 for (const auto path : {GhostFill::Stored, GhostFill::QueuedAfterNote, GhostFill::QueuedBeforeNote, GhostFill::QueuedNotedTwice}) { CheckGhostSequence(context, samples, path); ++checked; }
