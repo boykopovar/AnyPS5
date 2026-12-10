@@ -57,11 +57,12 @@ def main():
             same = match is not None and match.group(0) == text
             print(f"{name}: {'matches' if same else 'differs from'} {EMITTER.name}")
             failed += not same
+        count = (args.data / "samples.txt").read_text().strip()
         table = work / "rows.txt"
         table.write_text("".join(f"{op} {parity} {' '.join(map(str, row))}\n" for sets in solved.values() for op, parity, rows in sets for row in rows))
         for op in ("rcp", "rsq", "sqrt"):
             for mode in ("keep", "flush"):
-                failed += subprocess.run([str(binary), "check", str(table), op, mode, str(args.data / f"{op}_{mode}.bin")]).returncode != 0
+                failed += subprocess.run([str(binary), "check", str(table), op, mode, str(args.data / f"{op}_{mode}.bin"), count]).returncode != 0
         return 1 if failed else 0
 
 

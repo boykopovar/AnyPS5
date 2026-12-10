@@ -57,7 +57,8 @@ def sample_inputs(count, seed):
 
 
 def record(op, inputs, keep, path, pairs):
-    with path.open("wb") as out:
+    partial = path.with_name(path.name + ".partial")
+    with partial.open("wb") as out:
         for start in range(0, len(inputs), CHUNK):
             chunk = inputs[start:start + CHUNK]
             results = run(op, chunk, keep)
@@ -65,6 +66,7 @@ def record(op, inputs, keep, path, pairs):
                 out.write(b"".join(struct.pack("<2Q", x, y) for x, y in zip(chunk, results)))
             else:
                 out.write(b"".join(struct.pack("<Q", y) for y in results))
+    partial.replace(path)
     print(f"recorded {path}", flush=True)
 
 
@@ -75,12 +77,14 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / "samples.txt").unlink(missing_ok=True)
     for op, parity in FULL:
         record(op, full_inputs(parity), True, args.output / f"{op}_e{parity}.bin", False)
     samples = sample_inputs(args.samples, args.seed)
     for op in OPS:
         for keep in (True, False):
             record(op, samples, keep, args.output / f"{op}_{'keep' if keep else 'flush'}.bin", True)
+    (args.output / "samples.txt").write_text(f"{len(samples)}\n")
 
 
 if __name__ == "__main__":

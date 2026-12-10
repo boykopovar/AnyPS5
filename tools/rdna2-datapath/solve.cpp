@@ -246,7 +246,12 @@ std::vector<std::uint64_t> ReadWords(const char* path) {
     std::vector<std::uint64_t> words;
     std::uint64_t word = 0;
     while (std::fread(&word, sizeof(word), 1, file) == 1) words.push_back(word);
+    const bool complete = std::feof(file) && !std::ferror(file) && std::ftell(file) == static_cast<long>(words.size() * sizeof(word));
     std::fclose(file);
+    if (!complete) {
+        std::fprintf(stderr, "%s: read error or partial word\n", path);
+        std::exit(2);
+    }
     return words;
 }
 
@@ -394,9 +399,13 @@ Tables ReadTables(const char* path) {
     return tables;
 }
 
-int CheckCommand(const char* tablePath, const std::string& op, bool keep, const char* recording) {
+int CheckCommand(const char* tablePath, const std::string& op, bool keep, const char* recording, std::size_t samples) {
     const Tables tables = ReadTables(tablePath);
     const auto words = ReadWords(recording);
+    if (samples == 0 || words.size() != samples * 2) {
+        std::fprintf(stderr, "%s: expected %zu input and result pairs, found %zu words\n", recording, samples, words.size());
+        return 2;
+    }
     long mismatches = 0;
     for (std::size_t i = 0; i + 1 < words.size(); i += 2) {
         const std::uint64_t expected = EvaluateMode(tables, op, words[i], keep);
@@ -413,7 +422,7 @@ int CheckCommand(const char* tablePath, const std::string& op, bool keep, const 
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::strcmp(argv[1], "solve") == 0) return SolveCommand(argv[2], argv[3]);
-    if (argc == 6 && std::strcmp(argv[1], "check") == 0) return CheckCommand(argv[2], argv[3], std::strcmp(argv[4], "keep") == 0, argv[5]);
-    std::fprintf(stderr, "usage: solve solve <rcp|rsq|sqrt> <recording> | solve check <tables> <rcp|rsq|sqrt> <keep|flush> <pairs>\n");
+    if (argc == 7 && std::strcmp(argv[1], "check") == 0) return CheckCommand(argv[2], argv[3], std::strcmp(argv[4], "keep") == 0, argv[5], std::strtoull(argv[6], nullptr, 10));
+    std::fprintf(stderr, "usage: solve solve <rcp|rsq|sqrt> <recording> | solve check <tables> <rcp|rsq|sqrt> <keep|flush> <pairs> <count>\n");
     return 2;
 }
