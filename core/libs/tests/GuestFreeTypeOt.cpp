@@ -5,6 +5,7 @@
 #include "FontFixture.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeTypeOt/libSceFreeTypeOt.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
@@ -36,6 +37,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 using FreeType::GuestOutline;
@@ -95,6 +98,20 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "libSceFreeTypeOt: %s\n", message);
     std::exit(1);
+}
+
+bool IsGuestFault(const std::exception& error) {
+    return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+}
+
+void ValidatorRun(decltype(&ft_validator_run_nid_postfix) run) {
+    std::array<std::uint8_t, 120> validator;
+    validator.fill(0xA5);
+    const auto original = validator;
+    Require(run(validator.data()) == -1, "validator run returns failure");
+    Require(validator == original, "validator run leaves its argument unchanged");
+    Require(run(nullptr) == -1, "validator run ignores a null argument");
+    Require(run(reinterpret_cast<void*>(1)) == -1, "validator run ignores an inaccessible argument");
 }
 
 struct ForwardedExports {
@@ -165,13 +182,46 @@ void ValidatorErrors(decltype(&ft_validator_error_nid_postfix) report) {
         Require(fixture.before == canary && fixture.after == canary, "validator error preserves surrounding storage");
     }
     for (auto* bad : {static_cast<void*>(nullptr), reinterpret_cast<void*>(1)}) {
+        bool faulted = false;
         try {
             report(bad, 3);
-        } catch (const std::exception&) {
-            continue;
+        } catch (const std::exception& error) {
+            faulted = IsGuestFault(error);
         }
-        Require(false, "validator error rejects an inaccessible record");
+        Require(faulted, "validator error faults on an inaccessible record");
     }
+}
+
+void ValidatorErrorStoresBeforeFault(decltype(&ft_validator_error_nid_postfix) report) {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr, "allocate validator pages");
+    DWORD previous = 0;
+    Require(VirtualProtect(base + page, page, PAGE_NOACCESS, &previous) != 0, "protect the jump buffer page");
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED, "allocate validator pages");
+    auto* base = static_cast<std::uint8_t*>(mapped);
+    Require(mprotect(base + page, page, PROT_NONE) == 0, "protect the jump buffer page");
+#endif
+    auto* validator = reinterpret_cast<ValidatorFixture*>(base + page - offsetof(ValidatorFixture, jumpBuffer));
+    validator->error = 0;
+    bool faulted = false;
+    try {
+        report(validator, 9);
+    } catch (const std::exception& error) {
+        faulted = IsGuestFault(error);
+    }
+    Require(faulted && validator->error == 9, "validator error stores the error before reading the jump buffer");
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, 2 * page);
+#endif
 }
 
 void* APS5_VABI Allocate(FreeType::GuestMemoryRec* memory, std::int64_t size) {
@@ -446,7 +496,8 @@ void Variations() {
     FT_Long nativeDesign = design;
     Require(variations.mmDesign(face, 1, &design) == FT_Set_MM_Design_Coordinates(oracle, 1, &nativeDesign), "MM design result");
     FT_Fixed nativeBlend = blend;
-    Require(variations.mmBlend(face, 1, &blend) == FT_Set_MM_Blend_Coordinates(oracle, 1, &nativeBlend), "MM blend result");
+    Require(variations.mmBlend(face, 1, &blend) == 0 && FT_Set_Var_Blend_Coordinates(oracle, 1, &nativeBlend) == 0, "MM blend result");
+    Require((face->face_flags & FT_FACE_FLAG_VARIATION) && (oracle->face_flags & FT_FACE_FLAG_VARIATION), "MM blend variation flag");
     Require(FT_Done_Face(oracle) == 0 && FT_Done_FreeType(native) == 0, "release native variation face and library");
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release variation face and library");
 }
@@ -817,12 +868,15 @@ void ValidatorInitialization(decltype(&ft_validator_init_nid_postfix) initialize
     Require(validator.base == nullptr && validator.limit == nullptr && validator.level == 0 && validator.error == 0,
             "validator stores null bounds");
     Require(validator.jumpBuffer == originalJumpBuffer, "reinitialization preserves jump buffer");
-    try {
-        initialize(nullptr, table.data(), table.data() + table.size(), 0);
-    } catch (const std::exception&) {
-        return;
+    for (auto* bad : {static_cast<void*>(nullptr), reinterpret_cast<void*>(1)}) {
+        bool faulted = false;
+        try {
+            initialize(bad, table.data(), table.data() + table.size(), 0);
+        } catch (const std::exception& error) {
+            faulted = IsGuestFault(error);
+        }
+        Require(faulted, "validator init faults on an inaccessible destination");
     }
-    Require(false, "validator rejects an inaccessible destination");
 }
 
 }
@@ -884,7 +938,7 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    void* library = LoadLibraryA(argv[1]);
+    void* library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) std::fprintf(stderr, "%s\n", dlerror());
@@ -922,6 +976,7 @@ int main(int argc, char** argv) {
     decltype(&ft_validator_error_nid_postfix) validatorError = nullptr;
     Resolve(validatorError, library, patched, "CfkNVHnT78w", "ft_validator_error_nid_postfix");
     ValidatorErrors(validatorError);
+    ValidatorErrorStoresBeforeFault(validatorError);
     if (forwards) {
         Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "FT_Library_Version_nid_postfix");
         Resolve(forwarded.pixelSizes, library, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
@@ -1030,6 +1085,9 @@ int main(int argc, char** argv) {
     Trigonometry();
     Outlines();
     if (forwards) Strokers();
+    decltype(&ft_validator_run_nid_postfix) runValidator = nullptr;
+    Resolve(runValidator, library, patched, "5DQUuOYK190", "ft_validator_run_nid_postfix");
+    ValidatorRun(runValidator);
     std::puts("libSceFreeTypeOt: trigonometry, outline helpers and forwarded exports match FreeType");
     return 0;
 }

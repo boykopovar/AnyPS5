@@ -150,6 +150,7 @@ struct VideoOutConfig {
     bool closing = false;
     bool ps4 = false;
     bool buffersEverRegistered = false;
+    bool shownBufferUnregistered = false;
     std::exception_ptr failure;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     int flipRate = 0;

@@ -1418,6 +1418,71 @@ void AppendGuestBytes(std::vector<unsigned char>& destination, const unsigned ch
     }
 }
 
+bool CopyGuestDerObject(const unsigned char* source, std::int64_t available, std::vector<unsigned char>& destination, const char* function) {
+    constexpr std::uint64_t MaxPublicKeyDerBytes = 1024 * 1024;
+    if (available <= 0) return false;
+    std::int64_t remaining = available;
+    std::size_t offset = 0;
+    const auto readByte = [&]() {
+        const unsigned char byte = CopyGuestRecord(source + offset, function, "DER input");
+        destination.push_back(byte);
+        ++offset;
+        return byte;
+    };
+    const unsigned char first = readByte();
+    const bool constructed = (first & 0x20) != 0;
+    const int tagClass = first & 0xC0;
+    int tag = first & 0x1F;
+    if (tagClass != 0 || !constructed) return false;
+    if (tag == 0x1F) {
+        if (--remaining == 0) return false;
+        long value = 0;
+        unsigned char byte = readByte();
+        while (byte & 0x80) {
+            value = value << 7 | (byte & 0x7F);
+            if (--remaining == 0) return false;
+            if (value > (INT_MAX >> 7)) return false;
+            byte = readByte();
+        }
+        value = value << 7 | (byte & 0x7F);
+        tag = static_cast<int>(value);
+        if (--remaining == 0) return false;
+    } else {
+        if (--remaining == 0) return false;
+    }
+    if (tag != 16) return false;
+    int lengthBytes = static_cast<int>(remaining);
+    if (lengthBytes-- < 1) return false;
+    const unsigned char lengthFirst = readByte();
+    if (lengthFirst == 0x80) {
+        return true;
+    }
+    std::uint64_t contentLength = 0;
+    if (lengthFirst & 0x80) {
+        unsigned count = lengthFirst & 0x7F;
+        if (lengthBytes < static_cast<int>(count)) return false;
+        unsigned char byte = 0;
+        while (count) {
+            byte = readByte();
+            --count;
+            if (byte) {
+                contentLength = byte;
+                break;
+            }
+        }
+        if (count >= sizeof(std::uint64_t)) return false;
+        while (count-- > 0) contentLength = (contentLength << 8) | readByte();
+    } else {
+        contentLength = lengthFirst;
+    }
+    if (contentLength > static_cast<std::uint64_t>(INT64_MAX)) return false;
+    const auto header = static_cast<std::int64_t>(offset);
+    if (contentLength > static_cast<std::uint64_t>(available - header)) return false;
+    if (contentLength > MaxPublicKeyDerBytes) NotImplemented_nid_no_patch(function);
+    AppendGuestBytes(destination, source + offset, static_cast<std::size_t>(contentLength), function, "DER input");
+    return true;
+}
+
 int ByteCount(const LibreSslBignum* guestNumber, const char* function) {
     if (!guestNumber) throw std::invalid_argument(std::string(function) + ": null modulus");
     const LibreSslBignum number = CopyGuestRecord(guestNumber, function, "modulus");
@@ -1627,11 +1692,13 @@ int APS5_VABI RSA_verify_nid_postfix(int type, const unsigned char* digest, unsi
 
 LibreSslRsa* APS5_VABI d2i_RSA_PUBKEY_nid_postfix(LibreSslRsa** out, const unsigned char** input, std::int64_t length) {
     if (!input) throw std::invalid_argument(std::string(__func__) + ": null input pointer");
-    const unsigned char* data = *input;
+    const unsigned char* data = CopyGuestRecord(input, __func__, "input pointer");
     if (length <= 0) return nullptr;
     if (!data) throw std::invalid_argument(std::string(__func__) + ": null input");
+    std::vector<unsigned char> der;
+    if (!CopyGuestDerObject(data, length, der, __func__)) return nullptr;
     Element publicKey;
-    if (!ReadTop(data, length, 16, publicKey) || !publicKey.constructed) return nullptr;
+    if (!ReadTop(der.data(), static_cast<std::int64_t>(der.size()), 16, publicKey) || !publicKey.constructed) return nullptr;
     if (publicKey.indefinite) UnsupportedEncoding(__func__, "indefinite-length SEQUENCE");
     Cursor fields {publicKey.content, publicKey.length};
     Algorithm algorithm;
@@ -1647,10 +1714,50 @@ LibreSslRsa* APS5_VABI d2i_RSA_PUBKEY_nid_postfix(LibreSslRsa** out, const unsig
     }
     auto* rsa = DecodeRsaPublicKey(key.data(), static_cast<long>(key.size()), __func__);
     if (!rsa) return nullptr;
-    *input = publicKey.end;
+    const unsigned char* next = data + (publicKey.end - der.data());
+    LibreSslRsa* previous = nullptr;
     if (out) {
-        RSA_free_nid_postfix(*out);
-        *out = rsa;
+        try {
+            previous = CopyGuestRecord(out, __func__, "output pointer");
+        } catch (...) {
+            RSA_free_nid_postfix(rsa);
+            throw;
+        }
+    }
+    const int savedErrno = errno;
+    if (out) {
+        const bool wroteOut = GuestCopyOut_nid_no_patch(out, &rsa, sizeof(rsa));
+        if (!wroteOut) {
+            errno = savedErrno;
+            RSA_free_nid_postfix(rsa);
+            throw std::invalid_argument(std::string(__func__) + ": unwritable output pointer");
+        }
+        if (!GuestCopyOut_nid_no_patch(input, &next, sizeof(next))) {
+            GuestCopyOut_nid_no_patch(out, &previous, sizeof(previous));
+            errno = savedErrno;
+            RSA_free_nid_postfix(rsa);
+            throw std::invalid_argument(std::string(__func__) + ": unwritable input pointer");
+        }
+        errno = savedErrno;
+        if (previous) {
+            try {
+                RSA_free_nid_postfix(previous);
+            } catch (...) {
+                const int rollbackErrno = errno;
+                GuestCopyOut_nid_no_patch(out, &previous, sizeof(previous));
+                GuestCopyOut_nid_no_patch(input, &data, sizeof(data));
+                errno = rollbackErrno;
+                RSA_free_nid_postfix(rsa);
+                throw;
+            }
+        }
+        return rsa;
+    }
+    const bool wroteInput = GuestCopyOut_nid_no_patch(input, &next, sizeof(next));
+    errno = savedErrno;
+    if (!wroteInput) {
+        RSA_free_nid_postfix(rsa);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable input pointer");
     }
     return rsa;
 }

@@ -23,10 +23,10 @@ std::uint32_t* WriteDma(CommandBuffer* buffer, bool compute, std::uint8_t engine
     dst &= 0xfu;
     dstCachePolicy &= 3u;
     srcCachePolicy &= 3u;
-    CheckBits(waitForPrevious, 1, function);
-    CheckBits(writeConfirm, 1, function);
-    CheckBits(blockEngine, 1, function);
-    CheckBits(numBytes, 0x3ffffffu, function);
+    waitForPrevious &= 1u;
+    writeConfirm &= 1u;
+    blockEngine &= 1u;
+    numBytes &= 0x3ffffffu;
     if (src == 0x14u || src == 0x24u || (!compute && src == 0x64u) || (compute && src == 0x25u)) {
         const auto slot = src == 0x14u ? 0u : src == 0x24u ? 1u : 2u;
         srcAddress = (engine == 1 ? 0x30148u : 0x30174u) + slot * 8u;
@@ -41,12 +41,12 @@ std::uint32_t* WriteDma(CommandBuffer* buffer, bool compute, std::uint8_t engine
 std::uint32_t* WriteCopyData(CommandBuffer* buffer, bool compute, std::uint8_t dst, std::uint8_t dstCachePolicy, std::uint64_t dstAddress, std::uint8_t src, std::uint8_t srcCachePolicy, std::uint64_t srcAddressOrImmediate, std::uint8_t itemSize, std::uint8_t writeConfirm, const char* function) {
     dstCachePolicy &= 3u;
     srcCachePolicy &= 3u;
-    CheckBits(itemSize, 1, function);
-    CheckBits(writeConfirm, 1, function);
+    itemSize &= 1u;
+    writeConfirm &= 1u;
     const auto srcSelect = compute ? static_cast<std::uint32_t>(src) & 0xfu : (static_cast<std::uint32_t>(src) >> 1u) & 0xfu;
     const auto dstSelect = compute ? static_cast<std::uint32_t>(dst) & 0xfu : (static_cast<std::uint32_t>(dst) >> 1u) & 0xfu;
     const auto engine = compute ? 0u : static_cast<std::uint32_t>(src) & 1u;
-    Require(srcSelect != 5 || itemSize != 0 || (srcAddressOrImmediate >> 32u) == 0, function, "immediate exceeds the 32-bit item size");
+    Require(compute || srcSelect != 5 || itemSize != 0 || (srcAddressOrImmediate >> 32u) == 0, function, "immediate exceeds the 32-bit item size");
     const auto control = srcSelect | (dstSelect << 8u) | (static_cast<std::uint32_t>(srcCachePolicy) << 13u) | (static_cast<std::uint32_t>(itemSize) << 16u) | (static_cast<std::uint32_t>(writeConfirm) << 20u) | (static_cast<std::uint32_t>(dstCachePolicy) << 25u) | (engine << 30u);
     return Emit(buffer, 0x40u, {control, static_cast<std::uint32_t>(srcAddressOrImmediate), static_cast<std::uint32_t>(srcAddressOrImmediate >> 32u), static_cast<std::uint32_t>(dstAddress), static_cast<std::uint32_t>(dstAddress >> 32u)}, function);
 }

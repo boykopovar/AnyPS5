@@ -109,6 +109,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
+    add_test_executable(guest_uncaught_exceptions_tests ${LIBS_INCLUDE_DIR}/tests/GuestUncaughtExceptions.cpp)
+    target_include_directories(guest_uncaught_exceptions_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_uncaught_exceptions_tests PRIVATE libc)
+    configure_windows_unwind(guest_uncaught_exceptions_tests)
+    add_test(NAME guest_uncaught_exceptions COMMAND guest_uncaught_exceptions_tests)
+    set_tests_properties(guest_uncaught_exceptions PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_uncaught_exceptions PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
     add_test_executable(guest_safe_error_tests ${LIBS_INCLUDE_DIR}/tests/GuestSafeErrors.cpp)
     target_include_directories(guest_safe_error_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_safe_error_tests PRIVATE libc)
@@ -214,8 +225,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedMultiprecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexTanh.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexArctangent.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexInverseTrig.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPrefix.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostAddressWait.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostEntropy.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Backtrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareAtomics.cpp
@@ -228,6 +240,8 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamExtract.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilebuf.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxOstringstreamVtable.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstringstreamVtable.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxThreadState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Time.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/TimeExtras.cpp
@@ -236,8 +250,13 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtmsg.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Uuid.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Getwd.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Confstr.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/StringList.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtcheck.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Ftok.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIntegerToString.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilesystemAbsolute.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HashSearch.cpp
@@ -302,6 +321,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/NumericLimits.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedMutex.cpp
 )
 
 find_package(Git QUIET)
@@ -810,7 +830,7 @@ if(BUILD_TESTING)
         add_test(NAME windows_guest_main_stack COMMAND windows_guest_main_stack_tests)
         set_tests_properties(windows_guest_main_stack PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        if(Python3_Interpreter_FOUND)
+        if(Python3_Interpreter_FOUND AND ANYPS5_RELINKER_CLI)
             add_test(NAME windows_guest_main_stack_entry COMMAND ${Python3_EXECUTABLE}
                 ${LIBS_INCLUDE_DIR}/tests/test_windows_guest_main_stack.py $<TARGET_FILE:relinker> $<TARGET_FILE_DIR:libc>)
             set(relinkerTestTemp ${CMAKE_BINARY_DIR}/core/relinker/test-temp)
@@ -881,6 +901,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libcxx_plain_mutex PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_libcxx_plain_mutex PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+    add_test_executable(guest_libcxx_shared_mutex_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxSharedMutex.cpp)
+    target_include_directories(guest_libcxx_shared_mutex_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libcxx_shared_mutex_tests PRIVATE libc libkernel)
+    configure_windows_unwind(guest_libcxx_shared_mutex_tests)
+    add_test(NAME guest_libcxx_shared_mutex COMMAND guest_libcxx_shared_mutex_tests)
+    set_tests_properties(guest_libcxx_shared_mutex PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libcxx_shared_mutex PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_libcxx_to_time_t_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxToTimeT.cpp)
@@ -1284,7 +1314,7 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(guest_random_device_seed_tests ${LIBS_INCLUDE_DIR}/tests/GuestRandomDeviceSeed.cpp src/Random.cpp)
     target_include_directories(guest_random_device_seed_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_random_device_seed_tests PRIVATE libc libSceLibcInternal)
+    target_link_libraries(guest_random_device_seed_tests PRIVATE libc)
     configure_windows_unwind(guest_random_device_seed_tests)
     add_test(NAME guest_random_device_seed COMMAND guest_random_device_seed_tests)
     if(WIN32)
@@ -2153,6 +2183,7 @@ if(BUILD_TESTING)
         target_link_libraries(guest_call_trace_tests PRIVATE libc)
         configure_windows_unwind(guest_call_trace_tests)
         add_test(NAME guest_call_trace COMMAND guest_call_trace_tests)
+        set_tests_properties(guest_call_trace PROPERTIES TIMEOUT 30)
         add_test(NAME guest_call_trace_abort COMMAND guest_call_trace_tests abort)
         if(WIN32)
             set_tests_properties(guest_call_trace guest_call_trace_abort PROPERTIES ENVIRONMENT_MODIFICATION
@@ -2736,6 +2767,10 @@ if(BUILD_TESTING)
         add_test(NAME thread_name COMMAND thread_name_tests)
         set_tests_properties(thread_name PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test_executable(thread_name_tests ${LIBS_INCLUDE_DIR}/tests/ThreadName.cpp)
+        target_include_directories(thread_name_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        add_test(NAME thread_name COMMAND thread_name_tests)
     endif()
 
     add_test_executable(guest_strcmp_boundary_tests ${LIBS_INCLUDE_DIR}/tests/GuestStrcmpBoundary.cpp)
@@ -3005,6 +3040,11 @@ if(MINGW)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
             PASS_REGULAR_EXPRESSION "kept failure report ran[^~]*aborting[^~]*SIGABRT. on thread[^~]*all threads:"
             FAIL_REGULAR_EXPRESSION "kept failure report ran[^~]*kept failure report ran")
+        add_test(NAME windows_crash_repeated_fatal COMMAND windows_backtrace_report_tests repeat-fatal)
+        set_tests_properties(windows_crash_repeated_fatal PROPERTIES TIMEOUT 20
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>"
+            PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*repeated fatal exceptions reached the next handler"
+            FAIL_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*FATAL: unhandled exception 0xc000001d")
         add_test(NAME windows_crash_stack_words COMMAND windows_backtrace_report_tests fault)
         set_tests_properties(windows_crash_stack_words PROPERTIES TIMEOUT 20
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_CRASH_STACK_BYTES=set:2048"

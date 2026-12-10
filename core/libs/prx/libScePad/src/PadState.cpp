@@ -642,6 +642,7 @@ void Pad::ResetOrientation(int port) {
     std::lock_guard lock(stateMutex);
     slots[port].orientation = Quat{};
     slots[port].biasIntegral[0] = slots[port].biasIntegral[1] = slots[port].biasIntegral[2] = 0.0f;
+    slots[port].lastFuseTime = std::max(slots[port].lastFuseTime, static_cast<std::uint64_t>(sceKernelGetProcessTime()));
 }
 
 void Pad::SetTiltCorrection(int port, bool enabled) {
@@ -753,6 +754,9 @@ extern "C" bool PadFetchOutputForPort_nid_postfix(int port, std::uint32_t* seenS
     if (seenSequence == nullptr || out == nullptr || *seenSequence == slot.output.sequence) return false;
     *seenSequence = slot.output.sequence;
     *out = slot.output;
+    if (out->triggerDisabled) {
+        for (auto& trigger : out->trigger) trigger.fallback = 0;
+    }
     return true;
 }
 

@@ -552,6 +552,7 @@ int Fcntl(int fd, int command, std::intptr_t argument) {
         case SetOwner: {
             const auto kind = Classify(fd, "fcntl");
             if (!kind) return Fail(GuestEbadf);
+            if (*kind == Kind::RandomDevice || *kind == Kind::File || *kind == Kind::Directory || *kind == Kind::ArchivedFile) return Fail(GuestEnotty);
             if (*kind != Kind::Pipe) Unsupported("fcntl", command == GetOwner ? "F_GETOWN" : "F_SETOWN", *kind, fd);
             std::lock_guard lock(g_mutex);
             auto& owner = Materialize(fd).owner;
@@ -631,8 +632,24 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         return 0;
     }
     if (((command >> 8) & 0xff) == TerminalGroup) return Fail(GuestEnotty);
-    if (*kind == Kind::Pipe && fd > 2 && command != SetOwnerRequest && command != GetOwnerRequest) return Fail(GuestEnotty);
+    if (*kind == Kind::Pipe && fd > 2 && (command == SetOwnerRequest || command == GetOwnerRequest)) {
+        int value = 0;
+        {
+            std::lock_guard lock(g_mutex);
+            auto& owner = Materialize(fd).owner;
+            if (!owner) owner = std::make_shared<int>(0);
+            if (command == SetOwnerRequest) {
+                std::memcpy(owner.get(), input.data(), sizeof(int));
+                return 0;
+            }
+            value = *owner;
+        }
+        if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
+        return 0;
+    }
+    if (*kind == Kind::Pipe && fd > 2) return Fail(GuestEnotty);
     if (*kind == Kind::RandomDevice && command != DeviceTypeRequest && command != DeviceNameRequest) return Fail(GuestEnotty);
+    if ((*kind == Kind::File || *kind == Kind::Directory || *kind == Kind::ArchivedFile) && (command == SetOwnerRequest || command == GetOwnerRequest)) return Fail(GuestEnotty);
     char hex[11];
     std::snprintf(hex, sizeof(hex), "0x%08X", command);
     Unsupported("ioctl", std::string("request ") + hex, *kind, fd);
