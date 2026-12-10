@@ -148,8 +148,11 @@ public:
                 queues(physical, &queueCount, nullptr);
                 std::vector<VkQueueFamilyProperties> families(queueCount);
                 queues(physical, &queueCount, families.data());
-                std::uint32_t candidateFamily = 0;
-                while (candidateFamily < queueCount && (families[candidateFamily].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) ++candidateFamily;
+                std::uint32_t candidateFamily = queueCount;
+                for (std::uint32_t index = 0; index < queueCount; ++index) {
+                    if ((families[index].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) continue;
+                    if (candidateFamily == queueCount || (families[candidateFamily].timestampValidBits == 0u && families[index].timestampValidBits != 0u)) candidateFamily = index;
+                }
                 if (candidateFamily >= queueCount) continue;
                 context.physical = physical;
                 properties = candidate;
