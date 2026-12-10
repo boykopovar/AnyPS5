@@ -391,24 +391,31 @@ class OutputTests(unittest.TestCase):
     def test_show_into_a_closed_pipe_exits_cleanly_without_traceback(self):
         import os
         import subprocess
-        read_fd, write_fd = os.pipe()
-        os.close(read_fd)
-        try:
-            process = subprocess.Popen(
-                [sys.executable, str(Path(debt_fold.__file__).resolve()), "--show", "libc"],
-                stdout=write_fd,
-                stderr=subprocess.PIPE,
-            )
-        finally:
-            os.close(write_fd)
-        try:
-            _, stderr_bytes = process.communicate(timeout=60)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            _, stderr_bytes = process.communicate()
-            raise
-        self.assertEqual(process.returncode, 0)
-        self.assertEqual(stderr_bytes.decode("utf-8", errors="replace"), "")
+        # A temporary root, so pending fragments in the real checkout cannot change the exit code.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs/dev/debt/changes").mkdir(parents=True)
+            line = f"- [sceExampleA]({LINK}) (libc) - returns 0\n"
+            (root / "docs/dev/debt/libc.md").write_text("# libc technical debt\n\n### Silent stubs\n\n" + line * 4096, encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, str(Path(debt_fold.__file__).resolve()), "--root", str(root), "--show", "libc"],
+                    stdout=write_fd,
+                    stderr=subprocess.PIPE,
+                )
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr_bytes = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _, stderr_bytes = process.communicate()
+                raise
+            stderr = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertEqual(stderr, "")
 
 
 class SpaceTests(unittest.TestCase):

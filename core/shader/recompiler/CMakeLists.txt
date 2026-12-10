@@ -255,8 +255,22 @@ function(add_shader_recompiler target runtimeTarget)
     get_target_property(shaderCacheIncludeDirectories ${target} INCLUDE_DIRECTORIES)
     string(TOUPPER "${CMAKE_BUILD_TYPE}" shaderCacheBuildType)
     set(shaderCacheExtra "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_BUILD_TYPE} spirv-tools=${ANYPS5_ENABLE_SPIRV_TOOLS} ${CMAKE_SYSTEM_PROCESSOR} flags=${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${shaderCacheBuildType}}")
+    if(ANYPS5_MARCH)
+        string(APPEND shaderCacheExtra " march=${ANYPS5_MARCH}")
+    endif()
     if(ANYPS5_USE_SYSTEM_DEPS)
         string(APPEND shaderCacheExtra " system-deps=${ANYPS5_SYSTEM_DEPS_STAMP}")
+    endif()
+    get_property(shaderCacheMultiConfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(shaderCacheMultiConfig)
+        set(shaderCacheVersionSource "${shaderCacheGeneratedDir}/$<CONFIG>/ShaderCacheVersion.cpp")
+        set(shaderCacheConfigFlagsHash)
+        foreach(configuration IN LISTS CMAKE_CONFIGURATION_TYPES)
+            string(TOUPPER "${configuration}" configUpper)
+            string(SHA256 configFlagsHash "${CMAKE_CXX_FLAGS_${configUpper}}")
+            string(APPEND shaderCacheConfigFlagsHash "$<$<CONFIG:${configuration}>:${configFlagsHash}>")
+        endforeach()
+        string(APPEND shaderCacheExtra " config=$<CONFIG> config-flags-sha256=${shaderCacheConfigFlagsHash}")
     endif()
     set(shaderCacheReviewedNames
             BdaAbi::OtherFaults
@@ -341,6 +355,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
+            ShaderDiskCache::MappedBytes
             ShaderDiskCache::SourceVersion
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
