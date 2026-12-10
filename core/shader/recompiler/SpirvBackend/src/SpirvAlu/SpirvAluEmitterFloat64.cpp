@@ -1347,7 +1347,7 @@ public:
     std::uint32_t Msb(std::uint32_t value) { return Glsl(state, u32, GLSLstd450FindUMsb, value); }
 
     template<std::size_t Rows>
-    std::array<std::uint32_t, 6> Row(const std::array<DatapathRow, Rows>& rows, std::uint32_t index) {
+    std::uint32_t DefineRows(const std::array<DatapathRow, Rows>& rows) {
         std::array<std::uint32_t, Rows * 6u> words{};
         for (std::size_t row = 0; row < Rows; ++row) {
             const auto base = static_cast<std::uint64_t>(rows[row].base);
@@ -1356,8 +1356,14 @@ public:
             for (std::size_t column = 0; column < values.size(); ++column) words[row * 6u + column] = Constant(values[column]);
         }
         const auto arrayType = state.module.Type(spv::OpTypeArray, u32, Constant(static_cast<std::uint32_t>(words.size())));
-        const auto table = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, arrayType), spv::StorageClassPrivate);
-        state.module.AddFunction(spv::OpStore, table, state.module.Constant(spv::OpConstantComposite, arrayType, std::span<const std::uint32_t>(words)));
+        return state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, arrayType), spv::StorageClassPrivate,
+                                                            state.module.Constant(spv::OpConstantComposite, arrayType, std::span<const std::uint32_t>(words)));
+    }
+
+    template<std::size_t Rows>
+    std::array<std::uint32_t, 6> Row(std::uint32_t slot, const std::array<DatapathRow, Rows>& rows, std::uint32_t index) {
+        auto& table = state.datapathTables[slot];
+        if (table == 0u) table = DefineRows(rows);
         std::array<std::uint32_t, 6> result{};
         const auto first = Op(spv::OpIMul, index, Constant(6u));
         for (std::uint32_t column = 0; column < result.size(); ++column) {
@@ -1535,7 +1541,7 @@ std::uint32_t EmitFPRcp64(SpirvEmitterState& state, std::uint32_t arg0) {
     const auto in = ReadDatapathInput(path, arg0);
     const auto allOnes = path.And(path.Test(spv::OpIEqual, in.high, path.Constant(0x000fffffu)), path.Test(spv::OpIEqual, in.low, path.Constant(0xffffffffu)));
     const auto extension = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, in.low, path.Constant(23u)), path.Constant(63u));
-    const auto row = path.Row(ReciprocalRows, path.Op(spv::OpShiftRightLogical, in.top, path.Constant(18u)));
+    const auto row = path.Row(0u, ReciprocalRows, path.Op(spv::OpShiftRightLogical, in.top, path.Constant(18u)));
     const auto internal = path.Internal(row, ReciprocalUnit, path.Op(spv::OpBitwiseAnd, in.top, path.Constant(0x3ffffu)), extension, extension);
     const auto nudged = path.Or(in.lowOnly, allOnes);
     auto value = SelectBits(state, in.zeroFraction, {path.Constant(0u), path.Constant(8u)}, internal);
@@ -1558,7 +1564,7 @@ std::uint32_t EmitFPRsq64(SpirvEmitterState& state, std::uint32_t arg0) {
     const auto segment = path.Op(spv::OpShiftRightLogical, in.top, path.Constant(18u));
     const auto extension = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, in.low, path.Constant(23u)), path.Constant(63u));
     const auto linearExtension = path.Pick(path.Test(spv::OpIEqual, segment, path.Constant(31u)), path.Op(spv::OpBitwiseAnd, extension, path.Constant(15u)), extension);
-    const auto row = path.Row(RootReciprocalRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(5u)), segment));
+    const auto row = path.Row(1u, RootReciprocalRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(5u)), segment));
     const auto internal = path.Internal(row, RootReciprocalUnit, path.Op(spv::OpBitwiseAnd, in.top, path.Constant(0x3ffffu)), extension, linearExtension);
     const auto nudged = path.And(even, in.lowOnly);
     auto value = SelectBits(state, path.And(even, in.zeroFraction), {path.Constant(0u), path.Constant(16u)}, internal);
@@ -1576,7 +1582,7 @@ std::uint32_t EmitFPSqrt64(SpirvEmitterState& state, std::uint32_t arg0) {
     const auto in = ReadDatapathInput(path, arg0);
     const auto parity = Parity(path, in.exponent);
     const auto extension = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, in.low, path.Constant(24u)), path.Constant(31u));
-    const auto row = path.Row(RootRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(4u)), path.Op(spv::OpShiftRightLogical, in.top, path.Constant(19u))));
+    const auto row = path.Row(2u, RootRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(4u)), path.Op(spv::OpShiftRightLogical, in.top, path.Constant(19u))));
     const auto internal = path.Internal(row, RootUnit, path.Op(spv::OpBitwiseAnd, in.top, path.Constant(0x7ffffu)), extension, extension);
     auto result = path.Make(path.Constant(0u), internal, path.Op(spv::OpIAdd, path.Constant(static_cast<std::uint32_t>(-35)), HalfExponent(path, in.exponent)));
     result = SelectBits(state, in.cls.negative, {path.Constant(0u), path.Constant(0xfff80000u)}, result);

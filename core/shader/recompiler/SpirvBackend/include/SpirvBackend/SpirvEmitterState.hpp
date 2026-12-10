@@ -214,6 +214,7 @@ struct SpirvEmitterState {
     std::uint32_t fmaScaleF32Function = 0;
     std::uint32_t reciprocalCorrectionFunction = 0;
     std::array<std::uint32_t, 3> reciprocalTables {};
+    std::array<std::uint32_t, 3> datapathTables {};
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
     bool integerInterpolation = false;
