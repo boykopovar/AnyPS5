@@ -294,6 +294,15 @@ int main() {
     Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&ecKey, &firstRsa) == 1);
     Require(replacedEc.references == 1 && firstRsa.references == 2);
 
+    LibreSsl3Rsa replacedPss{};
+    replacedPss.references = 2;
+    LibreSsl3EvpPkey pssKey{};
+    pssKey.references = 1;
+    pssKey.type = 912;
+    pssKey.key = &replacedPss;
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&pssKey, &firstRsa) == 1);
+    Require(replacedPss.references == 1 && firstRsa.references == 3 && pssKey.type == 6);
+
     LibreSsl3PkeyAsn1Method customMethod{};
     customMethod.keyFree = FreeCustom;
     LibreSsl3EvpPkey customKey{};
@@ -302,7 +311,7 @@ int main() {
     customKey.key = &customKey;
     Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&customKey, &firstRsa) == 1);
     Require(customFreeCalls == 1 && customKey.type == 6 && customKey.key == &firstRsa);
-    Require(firstRsa.references == 3);
+    Require(firstRsa.references == 4);
 
     LibreSsl3EvpPkey overflowKey{};
     overflowKey.references = 1;

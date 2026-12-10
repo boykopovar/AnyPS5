@@ -372,7 +372,7 @@ void ReleasePkeyData(LibreSsl3EvpPkey* key) {
     if (key->method) {
         const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(key->method);
         if (method->keyFree) method->keyFree(key);
-    } else if (key->type == RsaType) {
+    } else if (key->type == RsaType || key->type == LibreSsl3PkeyRsaPss) {
         RSA_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3Rsa*>(key->key));
     } else if (key->type == EcType) {
         EC_KEY_free_nid_postfix(static_cast<EcKey*>(key->key));
