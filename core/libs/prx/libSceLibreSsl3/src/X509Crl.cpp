@@ -5,6 +5,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1490,8 +1491,18 @@ LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(
 
 void* APS5_VABI X509_CRL_get_ext_d2i_nid_postfix(const LibreSsl3X509Crl* crl, int nid, int* crit, int* idx) {
     if (!crl) throw std::invalid_argument(std::string(__func__) + ": null CRL");
-    if (!crl->crl) throw std::invalid_argument(std::string(__func__) + ": null CRL info");
-    return GetExtension(crl->crl->extensions, nid, crit, idx);
+    LibreSsl3CrlInfo* info = nullptr;
+    int savedErrno = errno;
+    bool readable = GuestCopyIn_nid_no_patch(&info, &crl->crl, sizeof(info));
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(__func__);
+    if (!info) throw std::invalid_argument(std::string(__func__) + ": null CRL info");
+    const LibreSsl3Stack* extensions = nullptr;
+    savedErrno = errno;
+    readable = GuestCopyIn_nid_no_patch(&extensions, &info->extensions, sizeof(extensions));
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(__func__);
+    return GetExtension(extensions, nid, crit, idx);
 }
 
 void APS5_VABI X509_CRL_free_nid_postfix(LibreSsl3X509Crl* crl) {
