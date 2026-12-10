@@ -235,6 +235,7 @@ constexpr std::int32_t errorInvalidParamPointer = static_cast<std::int32_t>(0x80
 constexpr std::int32_t errorInvalidBsiInfoPointer = static_cast<std::int32_t>(0x807F000A);
 constexpr std::int32_t errorInvalidAuInfoPointer = static_cast<std::int32_t>(0x807F000B);
 constexpr std::int32_t errorInvalidAuPointer = static_cast<std::int32_t>(0x807F000D);
+constexpr std::int32_t errorInvalidPcmPointer = static_cast<std::int32_t>(0x807F000E);
 constexpr std::int32_t errorInvalidHandle = static_cast<std::int32_t>(0x807F000F);
 constexpr std::int32_t errorInvalidWordLength = static_cast<std::int32_t>(0x807F0010);
 constexpr std::int32_t errorInvalidAuSize = static_cast<std::int32_t>(0x807F0011);
@@ -525,6 +526,37 @@ void TestRetriesAfterSmallPcm() {
     AudiodecParamM4aac aacAdts{sizeof(aacAdts), 1, 1, 3, 2, 0};
     AudiodecM4aacInfo adtsInfo{sizeof(adtsInfo), 0, 0, 0, 0};
     TestRetryAfterSmallPcm(3, aacAdts, adtsInfo, AAC_ADTS, sizeof(AAC_ADTS), 1024 * 2 * 2);
+}
+
+void TestUnwritablePcmDestination() {
+    AudiodecParamM4aac param{sizeof(param), 1, 1, 3, 2, 0};
+    AudiodecM4aacInfo info{sizeof(info), 0, 0, 0, 0};
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    const std::int32_t reference = sceAudiodecCreateDecoder(&ctrl, 3);
+    Require(reference > 0);
+    Streams streams;
+    Require(Decode(reference, ctrl, streams, AAC_ADTS, sizeof(AAC_ADTS)) == 0);
+    const std::uint32_t referenceBytes = streams.pcm.ui_pcm_size;
+    Require(referenceBytes == 1024 * 2 * 2);
+    const std::vector<std::uint8_t> expected(streams.output.begin(), streams.output.begin() + referenceBytes);
+    Require(sceAudiodecDeleteDecoder(reference) == 0);
+
+    const std::int32_t retried = sceAudiodecCreateDecoder(&ctrl, 3);
+    Require(retried > 0);
+    std::vector<std::uint8_t> recovered(16384, 0xA5);
+    streams.au.p_au_addr = const_cast<std::uint8_t*>(AAC_ADTS);
+    streams.au.ui_au_size = static_cast<std::uint32_t>(sizeof(AAC_ADTS));
+    streams.pcm.p_pcm_addr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    streams.pcm.ui_pcm_size = static_cast<std::uint32_t>(recovered.size());
+    ctrl.pAuInfo = &streams.au;
+    ctrl.pPcmItem = &streams.pcm;
+    Require(sceAudiodecDecode(retried, &ctrl) == errorInvalidPcmPointer);
+    Require(streams.au.ui_au_size == sizeof(AAC_ADTS));
+    streams.pcm.p_pcm_addr = recovered.data();
+    Require(sceAudiodecDecode(retried, &ctrl) == 0);
+    Require(streams.pcm.ui_pcm_size == referenceBytes);
+    Require(std::memcmp(recovered.data(), expected.data(), referenceBytes) == 0);
+    Require(sceAudiodecDeleteDecoder(retried) == 0);
 }
 
 void TestLargePcmCapacity() {
@@ -840,5 +872,6 @@ int main(int argc, char** argv) {
     TestLargePcmCapacity();
     TestRetriesAfterSmallPcm();
     TestAuEndsAtUnreadablePage();
+    TestUnwritablePcmDestination();
     for (std::uint32_t type = 1; type <= 3; ++type) Require(sceAudiodecTermLibrary(type) == 0);
 }
