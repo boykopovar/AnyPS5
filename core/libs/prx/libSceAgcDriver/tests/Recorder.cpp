@@ -32,6 +32,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayFormat.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -194,7 +195,7 @@ bool partialWatchRestorationTests() {
 #endif
 }
 
-std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperties> devices, std::string_view request) {
+std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperties> devices, std::string_view request, std::optional<std::size_t> requestedIndex = std::nullopt) {
     const auto rankDeviceType = [](VkPhysicalDeviceType type) {
         switch (type) {
             case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 3;
@@ -208,11 +209,12 @@ std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperti
     for (std::size_t index = 0; index < devices.size(); ++index) {
         const auto& candidate = devices[index];
         if (candidate.apiVersion < VK_API_VERSION_1_1) continue;
+        if (requestedIndex.has_value() && index != *requestedIndex) continue;
         const std::string_view name(candidate.deviceName);
         if (!request.empty() && std::search(name.begin(), name.end(), request.begin(), request.end(), [](char left, char right) {
             return std::tolower(static_cast<unsigned char>(left)) == std::tolower(static_cast<unsigned char>(right));
         }) == name.end()) continue;
-        const int rank = request.empty() ? rankDeviceType(candidate.deviceType) : 4;
+        const int rank = request.empty() && !requestedIndex.has_value() ? rankDeviceType(candidate.deviceType) : 4;
         if (rank <= selectedRank) continue;
         selected = index;
         selectedRank = rank;
@@ -405,6 +407,10 @@ void deviceSelectionTests() {
         properties("CPU", VK_PHYSICAL_DEVICE_TYPE_CPU),
     };
     Require(!selectDevice({}, {}).has_value(), "an empty device list selected a device");
+    Require(selectDevice(devices, {}, 0u) == 0u, "ANYPS5_GPU_INDEX=0 did not select the first device over the discrete GPU");
+    Require(selectDevice(devices, "rtx 5080", 1u) == 1u, "ANYPS5_GPU_INDEX with a matching name did not select the device");
+    Require(!selectDevice(devices, "rtx 5080", 0u).has_value(), "ANYPS5_GPU_INDEX selected a device whose name does not match ANYPS5_GPU");
+    Require(!selectDevice(devices, {}, devices.size()).has_value(), "an out-of-range ANYPS5_GPU_INDEX selected a device");
     Require(selectDevice(devices, {}) == 1u, "default selection did not prefer the discrete GPU");
     Require(selectDevice(devices, "aMd rAdEoN") == 0u, "a requested integrated GPU lost to an unrelated discrete GPU");
     Require(selectDevice(devices, "rtx 5080") == 1u, "a partial GPU name did not match without regard to case");
@@ -458,7 +464,9 @@ public:
             std::vector<VkPhysicalDeviceProperties> deviceProperties(devices.size());
             for (std::size_t index = 0; index < devices.size(); ++index) physicalProperties(devices[index], &deviceProperties[index]);
             const char* requestedName = std::getenv("ANYPS5_GPU");
-            const auto selectedIndex = selectDevice(deviceProperties, requestedName != nullptr ? requestedName : "");
+            const auto requestedIndex = AgcDriver::RequestedGpuIndex();
+            const auto selectedIndex = selectDevice(deviceProperties, requestedName != nullptr ? requestedName : "", requestedIndex);
+            Require(selectedIndex.has_value() || !requestedIndex.has_value(), "no Vulkan 1.1 device at ANYPS5_GPU_INDEX=" + std::to_string(requestedIndex.value_or(0)) + (requestedName != nullptr && *requestedName != '\0' ? std::string(" matching ANYPS5_GPU=\"") + requestedName + "\"" : std::string()));
             Require(selectedIndex.has_value(), requestedName != nullptr && *requestedName != '\0' ? std::string("no Vulkan 1.1 device matching ANYPS5_GPU=\"") + requestedName + "\"" : "no Vulkan 1.1 device");
             context.physical = devices[*selectedIndex];
             const auto& selected = deviceProperties[*selectedIndex];
@@ -9425,6 +9433,23 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         GpuMutex().lock();
         Require(fresh, "a read while a trapped image waited for its store did not see the stored results");
 
+        rewrite(0x81);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(PageInaccessible(memory + offset), "a label did not trap the small tiled image before its store failed");
+        StorageTexture::SetStoreFailureForTest(true);
+        bool storeThrew = false;
+        try {
+            static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None));
+        } catch (const std::runtime_error&) {
+            storeThrew = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(storeThrew, "the injected store failure did not reach the flush");
+        Require(PageInaccessible(memory + offset), "a store of a trapped image that threw gave back its pages");
+        Require(StorageTexture::FindPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes)) != nullptr, "a store of a trapped image that threw did not leave it pending");
+        Require(readUnlocked([&] { return holds(0x81); }), "a read of a trapped image whose store threw did not see its results");
+        Require(!PageInaccessible(memory + offset), "the store a read made after a failed store did not release the trap");
+
 #ifdef _WIN32
         const std::uint64_t page = 4096;
 #else
@@ -9465,6 +9490,24 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
         Require(PageInaccessible(pageBytes), "a label did not trap the image a neighbouring CPU store left pending");
         Require(readUnlocked([&] { return holdsIn(linearA, static_cast<std::size_t>(layoutA.guestBytes), 0x63); }), "a read of the re-trapped image did not see its pending results");
+        rewriteImage(imageA, 8u, 0x65);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(PageInaccessible(pageBytes), "a label did not trap a lone pending linear image before its store failed");
+        rewriteImage(imageB, 8u, 0x66);
+        StorageTexture::SetStoreFailureForTest(true);
+        bool sharedStoreThrew = false;
+        try {
+            static_cast<void>(StorageTexture::FlushPending(linearA.baseAddress, static_cast<std::size_t>(linearB.baseAddress + layoutB.guestBytes - linearA.baseAddress), nullptr, "idle", PublishScope::None));
+        } catch (const std::runtime_error&) {
+            sharedStoreThrew = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(sharedStoreThrew, "the injected store failure did not reach the flush of two images on a shared page");
+        Require(StorageTexture::FindPending(linearB.baseAddress, static_cast<std::size_t>(layoutB.guestBytes)) == nullptr, "a flush whose first store threw did not store the image next to it");
+        Require(StorageTexture::FindPending(linearA.baseAddress, static_cast<std::size_t>(layoutA.guestBytes)) != nullptr, "a store of a trapped image that threw next to a CPU store did not leave it pending");
+        Require(PageInaccessible(pageBytes), "a CPU store next to a trapped image whose store threw left that image pending without its trap");
+        Require(readUnlocked([&] { return holdsIn(linearA, static_cast<std::size_t>(layoutA.guestBytes), 0x65) && holdsIn(linearB, static_cast<std::size_t>(layoutB.guestBytes), 0x66); }), "a read of a trapped image whose store threw next to a CPU store did not see both images' results");
+        Require(!PageInaccessible(pageBytes), "the store a read made after a failed store next to a CPU store did not release the trap");
 
         auto outer = resource;
         outer.baseAddress = address;
@@ -15009,8 +15052,8 @@ public:
     CoverPass(const CoverPass&) = delete;
     CoverPass& operator=(const CoverPass&) = delete;
 
-    bool Draw(Recorder& recorder) const {
-        const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{});
+    bool Draw(Recorder& recorder, bool forced = false) const {
+        const auto start = recorder.StartDrawPass(PassKey, forced, false, PassAccess{});
         const bool continued = start.continued;
         const auto commands = start.commands;
         if (!continued) {
@@ -15923,6 +15966,94 @@ void passContentsTests(const Device& device) {
     Require(cover.Draw(recorder), "an inline draw did not continue the inline pass begun after a secondary one");
     recorder.Submit();
     recorder.Sync();
+}
+
+constexpr const char* PassCloseThread = "pass close reasons";
+
+std::array<std::uint64_t, PassBreakCount> passCloses() {
+    const auto threads = AgcDriver::PerformanceTrace::ThreadTotals();
+    Require(threads.has_value(), "the trace totals cannot be read");
+    std::array<std::uint64_t, PassBreakCount> closes{};
+    for (const auto& thread : *threads) {
+        if (thread.name != PassCloseThread) continue;
+        for (const auto& entry : thread.totals) {
+            for (std::size_t i = 0; i < PassBreakCount; ++i) {
+                if (std::string_view(entry.scope) == PassBreakScopeNames[i]) closes[i] += entry.count;
+            }
+        }
+    }
+    return closes;
+}
+
+void expectClosedBy(const std::array<std::uint64_t, PassBreakCount>& before, PassBreak reason, const std::string& what) {
+    const auto after = passCloses();
+    std::string counted;
+    for (std::size_t i = 0; i < PassBreakCount; ++i) {
+        if (after[i] != before[i]) counted += std::string(" ") + PassBreakScopeNames[i] + " " + std::to_string(after[i] - before[i]);
+    }
+    for (std::size_t i = 0; i < PassBreakCount; ++i) {
+        const std::uint64_t expected = i == static_cast<std::size_t>(reason) ? 1u : 0u;
+        Require(after[i] - before[i] == expected, what + " was not counted once as " + PassBreakScopeNames[static_cast<std::size_t>(reason)] + ":" + (counted.empty() ? std::string(" nothing") : counted));
+    }
+}
+
+void passCloseReasonTests(const Device& device) {
+    using AgcDriver::PerformanceTrace;
+    Require(!PerformanceTrace::Configured(), "the pass close reason test runs with APS5_TRACE_* set");
+    PerformanceTrace::SetOverlayTotals(true);
+    PerformanceTrace::BindThread(PassCloseThread);
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    Require(!cover.Draw(recorder), "the first draw of a batch continued a pass");
+    auto before = passCloses();
+    Require(!cover.Draw(recorder, true), "a forced draw continued the open pass");
+    expectClosedBy(before, PassBreak::Forced, "the close of a pass by a forced draw");
+    before = passCloses();
+    recorder.Commands();
+    expectClosedBy(before, PassBreak::Command, "the close of a pass by a command");
+    Require(!cover.Draw(recorder), "a draw after a command continued a pass");
+    before = passCloses();
+    bool overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, {}, {}, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "a dispatch joined a run while none was open");
+    expectClosedBy(before, PassBreak::Dispatch, "the close of a pass by a dispatch");
+    Require(!cover.Draw(recorder), "a draw after a dispatch continued a pass");
+    constexpr std::uint64_t KeyAddress = 0x7e0000000000ull;
+    auto keys = std::make_shared<Buffer>(context, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    recorder.Keep(keys);
+    recorder.QueueKeyStore(keys->Handle(), 0, 256, nullptr, KeyAddress, KeyAddress + 256);
+    Require(recorder.RenderPassOpen(), "queueing a DCC key store closed the open pass");
+    before = passCloses();
+    recorder.FlushKeyStores();
+    expectClosedBy(before, PassBreak::Metadata, "the close of a pass by a DCC key store run");
+    for (const auto kind : {PassBreak::Copy, PassBreak::Fill, PassBreak::WriteBack, PassBreak::Upload, PassBreak::Draw}) {
+        Require(!cover.Draw(recorder), std::string("a draw after a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command continued a pass");
+        before = passCloses();
+        recorder.Commands(kind);
+        expectClosedBy(before, kind, std::string("the close of a pass by a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command");
+    }
+    recorder.Submit();
+    recorder.Sync();
+    recorder.CountSamples();
+    Require(!cover.Draw(recorder), "the first counted draw of a batch continued a pass");
+    bool segmentClosed = false;
+    for (int draw = 0; draw < 1024 && !segmentClosed; ++draw) {
+        recorder.EndPassSamples();
+        before = passCloses();
+        segmentClosed = !cover.Draw(recorder);
+    }
+    if (recorder.CountsSamplesInSegments()) {
+        Require(segmentClosed, "occlusion samples are counted in segments, but 1024 counted draws never closed the pass for want of a free segment");
+        expectClosedBy(before, PassBreak::Segment, "the close of a pass by a draw with no free occlusion segment");
+    } else {
+        Require(!segmentClosed, "a counted draw closed the pass for want of a free segment although occlusion samples are not counted in segments");
+        std::cout << "occlusion samples are not counted in segments: the segment close is not tested\n";
+    }
+    recorder.EndPassSamples();
+    recorder.Submit();
+    recorder.Sync();
+    PerformanceTrace::SetOverlayTotals(false);
 }
 
 void cmaskPassTests(const Device& device, Recorder& recorder) {
@@ -17160,6 +17291,110 @@ void metadataPassOverMultisampleMemoryTests(const Device& device, Recorder& reco
     }
     Require(!MultisampleColorTargetOverlaps(address, targetBytes), "a CB metadata pass over a single-sample target in a multisampled target's memory left the multisampled target guarded");
     std::cout << "CB metadata pass over a multisampled target's memory tests passed\n";
+}
+
+void recipeDrawOverMultisampleMemoryTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (!device.Graphics() || (base.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+        std::cout << "graphics or 4x color targets unavailable: a draw recorded from its recipe over multisampled memory not tested\n";
+        return;
+    }
+    constexpr std::uint32_t side = 64;
+    constexpr std::size_t bytes = 65536u;
+    constexpr std::size_t multisampledBytes = 4u * bytes;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, multisampledBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, multisampledBytes);
+#endif
+    Require(block != nullptr, "cannot allocate the recipe draw reuse block");
+    std::memset(block, 0, multisampledBytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, multisampledBytes, true, true, true);
+    }
+    TextureDetiler detiler(base);
+    auto context = base;
+    context.detiler = &detiler;
+    context.recorder = &recorder;
+    struct Unregister {
+        const Context& context;
+        Recorder& recorder;
+        void* block;
+        ~Unregister() {
+            recorder.Sync();
+            WaitForOptimizedPipelines(context.device);
+            SharedResourceCache().Clear();
+            ClearMultisampleTargets(context.device);
+            ClearCachedTextures(context.device);
+            recorder.Sync();
+            ClearCachedPipelines(context.device);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+#ifdef _WIN32
+            VirtualFree(block, 0, MEM_RELEASE);
+#else
+            std::free(block);
+#endif
+        }
+    } unregister{context, recorder, block};
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = std::vector<std::uint32_t>(std::begin(COVER_VERT_SPV), std::end(COVER_VERT_SPV));
+    vertex.variantId = 101;
+    ShaderRecompiler::RecompileResult pixel;
+    pixel.spirv = std::vector<std::uint32_t>(std::begin(COVER_FRAG_SPV), std::end(COVER_FRAG_SPV));
+    pixel.variantId = 104;
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &pixel, 0}};
+    State state{};
+    state.stages.path = ShaderPath::Vertex;
+    state.color = {address, {side, side}, VK_FORMAT_R8G8B8A8_UNORM, bytes, 0xe4u, ColorTileMode::RenderTarget, 4};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = {side, side};
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, side, side, -static_cast<float>(side), 0, 1};
+    state.scissor = {{0, 0}, {side, side}};
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    ColorTarget multisampled{};
+    multisampled.address = address;
+    multisampled.surfaceAddress = address;
+    multisampled.extent = {side, side};
+    multisampled.surfaceExtent = multisampled.extent;
+    multisampled.format = VK_FORMAT_R8G8B8A8_UNORM;
+    multisampled.elementBytes = 4;
+    multisampled.bytes = bytes;
+    multisampled.samples = 4;
+    const AgcDriver::Pm4::DrawParameters triangle{0, 3, 0, 1, 0, false};
+    const auto settle = [&] {
+        WaitForOptimizedPipelines(context.device);
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    Draw(context, state, triangle, shaders, {}, &recipe);
+    settle();
+    Require(recipe != nullptr, "the draw that reuses multisampled memory built no recipe");
+    {
+        std::lock_guard gpu(GpuMutex());
+        Require(MultisampleTargetView(context, multisampled) != VK_NULL_HANDLE, "the multisampled target has no view");
+    }
+    settle();
+    Require(MultisampleColorTargetOverlaps(address, bytes), "the multisampled target does not guard the memory the recipe's draw reuses");
+    const auto hit = DrawWithRecipe(context, state, triangle, shaders, {}, *recipe);
+    settle();
+    Require(hit.recorded, std::string("the draw over a multisampled target's memory did not replay its recipe: ") + DrawRecipeMissName(hit.miss));
+    RequireNoMultisampleColorTarget(address, bytes, "a sampled image access");
+    Require(!MultisampleColorTargetOverlaps(address, bytes), "a read behind a draw recorded from its recipe in a multisampled target's memory left the multisampled target guarded");
+    std::vector<std::byte> texels(side * side * 4);
+    ReadColorTarget(state.color, texels);
+    Require(std::ranges::all_of(texels, [](std::byte value) { return value == std::byte{0xff}; }), "a draw recorded from its recipe in a multisampled target's memory did not reach guest memory");
+    std::cout << "Draw recorded from its recipe over a multisampled target's memory tests passed\n";
 }
 
 void tiledResolveTests(const Device& device, Recorder& recorder) {
@@ -18978,7 +19213,21 @@ struct PipelineCacheFileProbe {
     }
 };
 
-void pipelineCacheHeaderTests(const Device& device) {
+std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) files.push_back(entry.path());
+    const auto cache = std::ranges::find_if(files, [](const auto& file) {
+        return file.filename().string().starts_with("vk-pipelines-") && file.extension() == ".bin";
+    });
+    Require(cache != files.end(), "the shader cache directory is missing the pipeline cache file");
+    auto lock = *cache;
+    lock += ".lock";
+    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock; }),
+        "the shader cache directory contains unexpected files alongside the pipeline cache");
+    return *cache;
+}
+
+int pipelineCacheHeaderTests(const Device& device) {
     const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-header-test-" + std::to_string(std::random_device{}()));
     Require(root.native().size() < 225, "the pipeline cache header test requires a temporary root shorter than 225 characters");
 #ifdef _WIN32
@@ -19016,21 +19265,36 @@ void pipelineCacheHeaderTests(const Device& device) {
     auto context = device.GetContext();
     PipelineCacheFileProbe probe(context);
     PipelineCache cache(context, device.Properties());
-    cache.SaveNow();
-    std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) files.push_back(entry.path());
-    Require(files.size() == 1 && files.front().filename().string().starts_with("vk-pipelines-"), "the long pipeline cache directory does not hold exactly one cache file");
-    Require(files.front().native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
+    std::string firstSave;
+    {
+        StderrCapture capture;
+        cache.SaveNow();
+        firstSave = capture.Finish();
+    }
+    if (firstSave.find("[pipeline-cache] not saving to ") != std::string::npos) {
+        std::error_code listError;
+        bool persisted = false;
+        const bool present = std::filesystem::exists(versionDirectory, listError);
+        Require(!listError, "the pipeline cache version directory could not be examined: " + listError.message());
+        if (present) {
+            for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) persisted = persisted || entry.path().extension() == ".bin";
+        }
+        Require(!persisted, "a pipeline cache without a valid Vulkan header was persisted");
+        std::cout << "skipped, the device does not return a pipeline cache with a valid Vulkan header, so nothing is saved and the long-path reuse is not tested\n";
+        return 77;
+    }
+    const auto file = pipelineCacheFileIn(versionDirectory);
+    Require(file.native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
     std::vector<std::byte> stored;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), stored) && !stored.empty(), "the long pipeline cache file was not persisted");
+    Require(ShaderRecompiler::ReadWholeFile(file, stored) && !stored.empty(), "the long pipeline cache file was not persisted");
     const auto creations = probe.creations.load();
     for (int repeat = 0; repeat < 3; ++repeat) cache.SaveNow();
     Require(probe.creations.load() == creations, "an unchanged long-path pipeline cache was reloaded for an idle save");
     std::vector<std::byte> after;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), after) && after == stored, "an idle save changed the long pipeline cache file");
+    Require(ShaderRecompiler::ReadWholeFile(file, after) && after == stored, "an idle save changed the long pipeline cache file");
 #ifdef _WIN32
     std::error_code lockError;
-    const auto lockNative = ShaderRecompiler::NativeCachePath_nid_no_patch(files.front(), lockError);
+    const auto lockNative = ShaderRecompiler::NativeCachePath_nid_no_patch(file, lockError);
     Require(!lockError, "could not resolve long cache path");
     struct FileLockGuard {
         HANDLE handle = INVALID_HANDLE_VALUE;
@@ -19052,9 +19316,10 @@ void pipelineCacheHeaderTests(const Device& device) {
         lockGuard.handle = INVALID_HANDLE_VALUE;
     }
     std::vector<std::byte> retained;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), retained) && retained == stored, "an unreadable long pipeline cache file was overwritten");
+    Require(ShaderRecompiler::ReadWholeFile(file, retained) && retained == stored, "an unreadable long pipeline cache file was overwritten");
 #endif
     std::cout << "long-path pipeline cache header reused without reloading\n";
+    return 0;
 }
 
 int pipelineCacheFileTests(const Device& device) {
@@ -19143,10 +19408,7 @@ int pipelineCacheFileTests(const Device& device) {
         std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
         const auto versionDirectory = directory / version;
         Require(std::filesystem::is_directory(versionDirectory), "the current shader cache version has no directory");
-        std::vector<std::filesystem::path> found;
-        for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) found.push_back(entry.path());
-        Require(found.size() == 1 && found.front().filename().string().starts_with("vk-pipelines-"), "the current shader cache version's directory does not hold exactly one pipeline cache file");
-        return found.front();
+        return pipelineCacheFileIn(versionDirectory);
     };
     const auto contents = [](const std::filesystem::path& path) {
         std::ifstream stream(path, std::ios::binary);
@@ -20910,7 +21172,7 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     static_cast<void>(recorder.Commands());
     recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), accesses);
     bool overlapped = true;
-    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped));
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped, PassBreak::Dispatch));
     Require(!overlapped, "a dispatch rewriting the template's data joined a run whose earlier dispatch still reads it");
     recorder.Submit();
     recorder.Sync();
@@ -21097,8 +21359,7 @@ int main(int argc, char** argv) {
         }
 
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-cache-header-only") {
-            pipelineCacheHeaderTests(device);
-            return 0;
+            return pipelineCacheHeaderTests(device);
         }
 
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-pool-only") {
@@ -21536,6 +21797,15 @@ int main(int argc, char** argv) {
             std::cout << "Pass contents tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pass-close-reasons-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            passCloseReasonTests(device);
+            std::cout << "Pass close reason tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--uncounted-passes-only") {
             if (!device.Graphics()) {
                 std::cout << "skipped, the test queue has no graphics\n";
@@ -21617,6 +21887,7 @@ int main(int argc, char** argv) {
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
             metadataPassOverMultisampleMemoryTests(device, recorder);
+            recipeDrawOverMultisampleMemoryTests(device, recorder);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-descriptors-only") {
@@ -21714,6 +21985,7 @@ int main(int argc, char** argv) {
         msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
         msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
         metadataPassOverMultisampleMemoryTests(device, recorder);
+        recipeDrawOverMultisampleMemoryTests(device, recorder);
         misalignedSnapshotTests(device, recorder);
         misalignedRegionTests(device, recorder);
         pendingUploadGpuCopyTests(device, recorder);
