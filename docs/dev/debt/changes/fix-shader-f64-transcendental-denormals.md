@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [v_rcp_f64, v_rsq_f64 and v_sqrt_f64 denormals](../../../core/shader/recompiler/Translation/src/Float64Instructions.cpp) follow the `FLOAT_MODE` f16/f64 denormal field: a denormal input is read as a zero of its sign when bit 0 is clear (0 and 2), and a denormal result becomes a zero of its sign when bit 1 is clear (0 and 1), at IEEE=0 and IEEE=1. Measured on RDNA2 (gfx1036, AMD Windows driver 32.0.21042.62) with [tools/hw-oracle](../HW_ORACLE.md); the PS5's gfx1013 is not measured. The hardware results of all three are approximations, often only about 30 bits exact (`v_sqrt_f64(1.0)` is `0x3ff0000004000000`), where the translation returns the driver's correctly rounded value; only the exact rows are pinned by [Float64TranscendentalDenormals.cpp](../../../core/libs/prx/libSceAgcDriver/tests/execution/Float64TranscendentalDenormals.cpp).
+- [v_rcp_f64, v_rsq_f64 and v_sqrt_f64 denormals](../../../core/shader/recompiler/Translation/src/Float64Instructions.cpp) follow the `FLOAT_MODE` f16/f64 denormal field: a denormal input is read as a zero of its sign when bit 0 is clear (0 and 2), and a denormal result becomes a zero of its sign when bit 1 is clear (0 and 1), at IEEE=0 and IEEE=1. Measured on RDNA2 (gfx1036, AMD Windows driver 32.0.21042.62) with [tools/hw-oracle](../HW_ORACLE.md); the PS5's gfx1013 is not measured. Their results follow a model of the RDNA2 datapath (`v_sqrt_f64(1.0)` is `0x3ff0000004000000`) that matches all 723,517,440 outputs recorded from gfx1036; [Float64TranscendentalDenormals.cpp](../../../core/libs/prx/libSceAgcDriver/tests/execution/Float64TranscendentalDenormals.cpp) pins 64 inputs in all four modes.
 
 # libSceAgcDriver
 
