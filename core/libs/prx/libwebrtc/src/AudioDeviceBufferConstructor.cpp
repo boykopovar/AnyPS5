@@ -235,6 +235,10 @@ bool ConsistentSamples(const WebRtcAudioDeviceBufferSamples& samples) {
     return samples.size <= samples.capacity && (samples.capacity == 0 || samples.data != nullptr) && (samples.size == 0 || samples.data != nullptr);
 }
 
+constexpr std::size_t SamplesDataOffset = offsetof(WebRtcAudioDeviceBufferSamples, data);
+constexpr std::size_t SamplesCapacityOffset = offsetof(WebRtcAudioDeviceBufferSamples, capacity);
+constexpr std::size_t SamplesSizeOffset = offsetof(WebRtcAudioDeviceBufferSamples, size);
+
 std::int16_t MaxAbsValue(const std::int16_t* samples, const std::size_t count) {
     int maximum = 0;
     for (std::size_t index = 0; index < count; ++index) {
@@ -386,13 +390,16 @@ std::int32_t APS5_VABI SetRecordedBufferWithTimestamp_nid_no_patch(WebRtcAudioDe
         if (maxAbs > 0)
             onlySilence = false;
     }
-    if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recBuffer), recorded)) {
+    if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recBuffer) + SamplesDataOffset, recorded.data)) {
         if (grew)
             _ZdaPv_nid_postfix(recorded.data);
         throw std::invalid_argument(Message);
     }
     if (grew && previous)
         _ZdaPv_nid_postfix(const_cast<std::int16_t*>(previous));
+    if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recBuffer) + SamplesCapacityOffset, recorded.capacity) ||
+        !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recBuffer) + SamplesSizeOffset, recorded.size))
+        throw std::invalid_argument(Message);
     if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recStatCount), static_cast<std::int16_t>(recStatCount)) ||
         !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, onlySilenceRecorded), onlySilence) ||
         !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, captureTimestampNs), capture) ||
@@ -453,13 +460,16 @@ std::int32_t APS5_VABI RequestPlayoutData_nid_no_patch(WebRtcAudioDeviceBuffer* 
     if (playout.size != count) {
         if (!PrepareSamples(playout, count, grew))
             throw std::invalid_argument(Message);
-        if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, playBuffer), playout)) {
+        if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, playBuffer) + SamplesDataOffset, playout.data)) {
             if (grew)
                 _ZdaPv_nid_postfix(playout.data);
             throw std::invalid_argument(Message);
         }
         if (grew && previous)
             _ZdaPv_nid_postfix(const_cast<std::int16_t*>(previous));
+        if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, playBuffer) + SamplesCapacityOffset, playout.capacity) ||
+            !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, playBuffer) + SamplesSizeOffset, playout.size))
+            throw std::invalid_argument(Message);
     } else if (!ConsistentSamples(playout)) {
         throw std::invalid_argument(Message);
     }

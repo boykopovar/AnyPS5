@@ -817,15 +817,33 @@ private:
     std::size_t _size = 0;
 };
 
+struct WatchedHostWrite {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+};
+
 TwoPages* failingStorePages = nullptr;
-std::uintptr_t failingStoreAddress = 0;
-std::size_t failingStoreBytes = 0;
+WatchedHostWrite failingStoreWrites[2];
+int failingStoreWriteCount = 0;
 bool failingStoreProtected = false;
 
+void ArmFailingStore(TwoPages* pages, const WatchedHostWrite* writes, int count) {
+    failingStorePages = pages;
+    failingStoreWriteCount = count;
+    failingStoreProtected = false;
+    for (int index = 0; index < count; ++index)
+        failingStoreWrites[index] = writes[index];
+}
+
 void ProtectFailingStoreHook(std::uintptr_t address, std::size_t bytes) {
-    if (failingStorePages && !failingStoreProtected && address == failingStoreAddress && bytes == failingStoreBytes) {
-        failingStoreProtected = true;
-        failingStorePages->ProtectSecond(true);
+    if (!failingStorePages || failingStoreProtected)
+        return;
+    for (int index = 0; index < failingStoreWriteCount; ++index) {
+        if (address == failingStoreWrites[index].address && bytes == failingStoreWrites[index].bytes) {
+            failingStoreProtected = true;
+            failingStorePages->ProtectSecond(true);
+            return;
+        }
     }
 }
 
@@ -844,11 +862,8 @@ void TestPreviousRecordingBlockFreedOnFailedStore() {
     const std::int16_t* const first = buffer->recBuffer.data;
     Require(first != nullptr);
     const std::size_t liveBefore = live.size();
-
-    failingStorePages = &pages;
-    failingStoreAddress = reinterpret_cast<std::uintptr_t>(&buffer->recStatCount);
-    failingStoreBytes = sizeof(buffer->recStatCount);
-    failingStoreProtected = false;
+    const WatchedHostWrite watched[] = {{reinterpret_cast<std::uintptr_t>(&buffer->recStatCount), sizeof(buffer->recStatCount)}};
+    ArmFailingStore(&pages, watched, 1);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ProtectFailingStoreHook);
     RequireThrows<std::invalid_argument>([&] { setRecorded(buffer, samples.data(), 500); });
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
@@ -861,6 +876,81 @@ void TestPreviousRecordingBlockFreedOnFailedStore() {
     pages.ProtectSecond(false);
     reinterpret_cast<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(const_cast<void*>(vtable[0]))(buffer);
     Require(live.empty());
+}
+
+void TestSamplesDescriptorNeverTorn() {
+    {
+        TwoPages pages;
+        auto* const buffer = reinterpret_cast<WebRtcAudioDeviceBuffer*>(
+            pages.Boundary() - (offsetof(WebRtcAudioDeviceBuffer, recBuffer) + offsetof(WebRtcAudioDeviceBufferSamples, data)));
+        queue.deletes = 0;
+        nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+        Construct(buffer, &factory, false);
+        Require(_ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(buffer, 2) == 0);
+        const auto* const vtable = reinterpret_cast<const void* const*>(buffer->vtable);
+        const auto setRecorded = reinterpret_cast<SetRecordedFunction>(const_cast<void*>(vtable[2]));
+        std::array<std::int16_t, 2048> samples{};
+
+        Require(setRecorded(buffer, samples.data(), 480) == 0);
+        const std::int16_t* const first = buffer->recBuffer.data;
+        const std::uint64_t realCapacity = buffer->recBuffer.capacity;
+        Require(first != nullptr && realCapacity == 960);
+        const std::size_t liveBefore = live.size();
+        const auto recOffset = offsetof(WebRtcAudioDeviceBuffer, recBuffer);
+        const WatchedHostWrite watched[] = {
+            {reinterpret_cast<std::uintptr_t>(reinterpret_cast<unsigned char*>(buffer) + recOffset), sizeof(WebRtcAudioDeviceBufferSamples)},
+            {reinterpret_cast<std::uintptr_t>(&buffer->recBuffer.data), sizeof(buffer->recBuffer.data)}};
+        ArmFailingStore(&pages, watched, 2);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ProtectFailingStoreHook);
+        RequireThrows<std::invalid_argument>([&] { setRecorded(buffer, samples.data(), 500); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        failingStorePages = nullptr;
+
+        Require(failingStoreProtected);
+        Require(buffer->recBuffer.data == first);
+        Require(buffer->recBuffer.capacity <= realCapacity);
+        Require(buffer->recBuffer.size <= realCapacity);
+        Require(live.size() == liveBefore);
+        pages.ProtectSecond(false);
+        reinterpret_cast<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(const_cast<void*>(vtable[0]))(buffer);
+        Require(live.empty());
+    }
+
+    {
+        TwoPages pages;
+        auto* const buffer = reinterpret_cast<WebRtcAudioDeviceBuffer*>(
+            pages.Boundary() - (offsetof(WebRtcAudioDeviceBuffer, playBuffer) + offsetof(WebRtcAudioDeviceBufferSamples, data)));
+        queue.deletes = 0;
+        nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+        Construct(buffer, &factory, false);
+        Require(_ZN6webrtc17AudioDeviceBuffer18SetPlayoutChannelsEm_nid_postfix(buffer, 2) == 0);
+        const auto* const vtable = reinterpret_cast<const void* const*>(buffer->vtable);
+        const auto request = reinterpret_cast<RequestFunction>(const_cast<void*>(vtable[6]));
+
+        Require(request(buffer, 480) == 0);
+        const std::int16_t* const first = buffer->playBuffer.data;
+        const std::uint64_t realCapacity = buffer->playBuffer.capacity;
+        Require(first != nullptr && realCapacity == 960);
+        const std::size_t liveBefore = live.size();
+        const auto playOffset = offsetof(WebRtcAudioDeviceBuffer, playBuffer);
+        const WatchedHostWrite watched[] = {
+            {reinterpret_cast<std::uintptr_t>(reinterpret_cast<unsigned char*>(buffer) + playOffset), sizeof(WebRtcAudioDeviceBufferSamples)},
+            {reinterpret_cast<std::uintptr_t>(&buffer->playBuffer.data), sizeof(buffer->playBuffer.data)}};
+        ArmFailingStore(&pages, watched, 2);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ProtectFailingStoreHook);
+        RequireThrows<std::invalid_argument>([&] { request(buffer, 500); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        failingStorePages = nullptr;
+
+        Require(failingStoreProtected);
+        Require(buffer->playBuffer.data == first);
+        Require(buffer->playBuffer.capacity <= realCapacity);
+        Require(buffer->playBuffer.size <= realCapacity);
+        Require(live.size() == liveBefore);
+        pages.ProtectSecond(false);
+        reinterpret_cast<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(const_cast<void*>(vtable[0]))(buffer);
+        Require(live.empty());
+    }
 }
 
 void TestFactoryProtectingObjectLeavesItUntouched() {
@@ -975,6 +1065,7 @@ int main() {
     TestTimestampReuse();
     TestRecordingAndPlayoutRejections();
     TestPreviousRecordingBlockFreedOnFailedStore();
+    TestSamplesDescriptorNeverTorn();
     TestFactoryProtectingObjectLeavesItUntouched();
     TestInvalid();
 #ifdef _WIN32
