@@ -56,13 +56,13 @@ constexpr int TlsextNametypeHostName = 0;
 constexpr std::size_t SessionTlsextHostnameOffset = 192;
 
 const LibreSslSsl& Connection(const LibreSslSsl* ssl, const char* function) {
-    if (!ssl) throw std::invalid_argument(std::string(function) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(function);
     return *ssl;
 }
 
 const LibreSslSslInternal& Internal(const LibreSslSsl* ssl, const char* function) {
     const LibreSslSsl& connection = Connection(ssl, function);
-    if (!connection.internal) throw std::invalid_argument(std::string(function) + ": null internal state");
+    if (!connection.internal) GuestFault_nid_no_patch(function);
     return *connection.internal;
 }
 
@@ -179,13 +179,13 @@ constexpr std::int64_t MinimumSendFragment = 512;
 constexpr std::int64_t MaximumPlainLength = 16384;
 
 LibreSslSsl& Connection(LibreSslSsl* ssl, const char* function) {
-    if (!ssl) throw std::invalid_argument(std::string(function) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(function);
     return *ssl;
 }
 
 LibreSslSslInternal& Internal(LibreSslSsl* ssl, const char* function) {
     LibreSslSsl& connection = Connection(ssl, function);
-    if (!connection.internal) throw std::invalid_argument(std::string(function) + ": null internal state");
+    if (!connection.internal) GuestFault_nid_no_patch(function);
     return *connection.internal;
 }
 
