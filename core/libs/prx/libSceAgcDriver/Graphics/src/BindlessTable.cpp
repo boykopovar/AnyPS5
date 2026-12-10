@@ -277,19 +277,21 @@ void BindlessTable::ForgetReportedMisses() {
 }
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
-    std::lock_guard lock(rings->mutex);
-    for (auto item = rings->deferred.begin(); item != rings->deferred.end();) {
-        if (rings->holds.contains(item->get())) {
-            ++item;
-            continue;
+    std::vector<DeviceImageMiss> taken;
+    {
+        std::lock_guard lock(rings->mutex);
+        for (auto item = rings->deferred.begin(); item != rings->deferred.end();) {
+            if (rings->holds.contains(item->get())) {
+                ++item;
+                continue;
+            }
+            const auto held = std::move(*item);
+            item = rings->deferred.erase(item);
+            appendMisses(*rings, held);
         }
-        const auto held = std::move(*item);
-        item = rings->deferred.erase(item);
-        appendMisses(*rings, held);
+        taken.swap(rings->misses);
     }
-    auto result = DistinctDeviceImageMisses(rings->misses);
-    rings->misses.clear();
-    return result;
+    return DistinctDeviceImageMisses(taken);
 }
 
 BindlessTable::Counts BindlessTable::Totals() const {
