@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import contextlib
 import io
@@ -203,6 +204,26 @@ class CheckSkipsTests(unittest.TestCase):
                                      f'<system-out>{output}</system-out></testcase></testsuite>', encoding="utf-8")
                     result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            junit = Path(directory) / "junit.xml"
+            cases = "".join(f'<testcase name="guest_case_{index}"><skipped message="SKIP_RETURN_CODE=77"/><system-out>skipped, flaky {"x" * 200}</system-out></testcase>' for index in range(2000))
+            junit.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen([sys.executable, "-I", str(TOOL), str(junit), "--json"],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+            self.assertEqual(process.returncode, 1)
 
 
 class CtestSkipPolicyTests(unittest.TestCase):
