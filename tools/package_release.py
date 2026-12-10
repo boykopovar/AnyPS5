@@ -197,6 +197,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/opus/COPYING", "libs/licenses/opus.txt"))
     if "libSceNKWebKit.prx" in expected:
         licenses.append((ROOT / "3rdparty/quickjs/LICENSE", "libs/licenses/quickjs.txt"))
+    if "libSceJxr.prx" in expected:
+        licenses.append((ROOT / "3rdparty/jxrlib/LICENSE", "libs/licenses/jxrlib.txt"))
     needs_jpeg_notices = bool(expected & {"libSceAgcDriver.prx", "libSceImageUtil.prx", "libSceJpegDec.prx",
                                           "libSceJpegEnc.prx", "libSceJpegParser.prx",
                                           "libSceNKWebKitRequirements.prx", "libSceZlib.prx"})
