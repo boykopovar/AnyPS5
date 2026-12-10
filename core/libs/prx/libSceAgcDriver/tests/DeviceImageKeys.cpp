@@ -71,11 +71,13 @@ void testInsertFind() {
     Expect(keys.Insert(MakeKey(5u), {99u, 7u, 3u, 42u}) == DeviceImageKeys::Insertion::Updated && keys.Entries() == 20u, "inserting a present key rewrites its value without a new entry");
     Expect(keys.Find(MakeKey(5u)) == DeviceImageValue{99u, 7u, 3u, 42u}, "the rewritten value, sampler slot included, is found");
     std::size_t live = 0;
+    std::set<DeviceImageKeys::Key> visited;
     keys.ForEach([&](const DeviceImageKeys::Key& key, const DeviceImageValue& value) {
         ++live;
+        visited.insert(key);
         Expect(keys.Find(key) == value, "every visited entry is the one Find returns");
     });
-    Expect(live == 20u, "ForEach visits every entry once");
+    Expect(live == 20u && visited.size() == 20u, "ForEach visits every entry once");
 }
 
 void testLayout() {
