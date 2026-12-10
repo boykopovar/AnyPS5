@@ -508,6 +508,14 @@ def comparison_metric(native, key):
     return value if type(value) in (int, float) and 0 <= value <= MAX_REPLAY_MEASUREMENT else None
 
 
+def comparison_host_context(host):
+    if not isinstance(host, dict) or not all(isinstance(host.get(key), dict) for key in ("system", "gpu")):
+        return None
+    return {section: {key: host[section].get(key) for key in keys} for section, keys in (
+        ("system", ("os", "cpu", "cpu_threads", "memory_mib")),
+        ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))}
+
+
 def replay_comparison_report(report, markdown=False):
     if not isinstance(report, dict) or report.get("format") != "aps5-frame-replay-comparison/1" or not isinstance(report.get("runs"), list):
         raise ValueError("expected aps5-frame-replay-comparison/1 with runs")
@@ -576,13 +584,11 @@ def replay_comparison_report(report, markdown=False):
         if len(members) == 2:
             contexts = []
             for member in members.values():
-                host = member["assessment"].get("host")
-                if not isinstance(host, dict) or not all(isinstance(host.get(key), dict) for key in ("system", "gpu")):
+                context = comparison_host_context(member["assessment"].get("host"))
+                if context is None:
                     pair["issues"].append("observed invocation host context is unavailable")
                     continue
-                contexts.append({section: {key: host[section].get(key) for key in keys} for section, keys in (
-                    ("system", ("os", "cpu", "cpu_threads", "memory_mib")),
-                    ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))})
+                contexts.append(context)
             if len(contexts) == 2 and contexts[0] != contexts[1]:
                 pair["issues"].append("observed invocation host contexts differ")
             for key in METRICS:

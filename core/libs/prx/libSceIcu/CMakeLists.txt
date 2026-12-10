@@ -399,6 +399,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceIcu PRIVATE HashtableObject.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_hashtable_object_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/HashtableObject.cpp)
+    target_include_directories(guest_icu_hashtable_object_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_hashtable_object_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_hashtable_object_tests)
+    add_test(NAME guest_icu_hashtable_object COMMAND guest_icu_hashtable_object_tests)
+    set_tests_properties(guest_icu_hashtable_object PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_hashtable_object PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_icu_space_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Space.cpp)
     target_include_directories(guest_icu_space_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -959,12 +974,14 @@ set(ICU_RECOVERED_SOURCES
     ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
     NumberFormat.cpp
+    NumberFormatBackend.cpp
     NumberFormatter.cpp
     NumberingSystem.cpp
     PluralRules.cpp
     PluralRulesBackend.cpp
     RelativeDateTimeFormatter.cpp
     RelativeDateTimeFormatterBackend.cpp
+    ResourceAccess.cpp
     ResourceBundle.cpp
     ResourceUtf8.cpp
     StringSearch.cpp
@@ -1002,6 +1019,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_recovered_signatures PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_recovered_signatures PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_number_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatBehavior.cpp)
+    target_include_directories(guest_icu_number_format_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_number_format_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_number_format_behavior_tests)
+    add_test(NAME guest_icu_number_format_behavior COMMAND guest_icu_number_format_behavior_tests)
+    set_tests_properties(guest_icu_number_format_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_number_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_relative_date_time_formatter_behavior_tests

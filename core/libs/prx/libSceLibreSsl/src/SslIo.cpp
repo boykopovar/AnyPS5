@@ -739,12 +739,11 @@ int ReadApplicationData(LibreSslSsl& ssl, void* buffer, int length, bool peek, c
 
 void SetAcceptState(LibreSslSsl& ssl, LibreSslSslInternal& internal, const char* function) {
     const LibreSslMethodInternal& method = MethodOf(ssl, function);
-    if (ssl.encReadCtx || ssl.readHash || internal.encWriteCtx || internal.aeadReadCtx || internal.aeadWriteCtx || internal.writeHash)
-        Unmodelled(function, "freeing a live cipher or hash context");
     ssl.server = 1;
     internal.shutdown = 0;
     internal.state = StateAccept | StateBefore;
     internal.handshakeFunc = reinterpret_cast<void*>(method.sslAccept);
+    LibreSslClearCipherState_nid_no_patch(ssl, internal, function);
 }
 
 }

@@ -2927,12 +2927,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_memory_maps_scan PROPERTIES ENVIRONMENT "APS5_NO_PROCMAP_QUERY=1")
     endif()
     add_test(NAME guest_mmap_fixed_anonymous COMMAND guest_memory_tests fixed-anonymous)
+    add_test(NAME guest_memory_fixed_reservation COMMAND guest_memory_tests fixed-reservation)
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME guest_mmap_executable COMMAND guest_memory_tests executable-mappings)
         set_tests_properties(guest_mmap_executable PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     endif()
     if(WIN32)
-        set_tests_properties(guest_memory guest_mmap_fixed_anonymous guest_mmap_executable PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_memory guest_mmap_fixed_anonymous guest_memory_fixed_reservation guest_mmap_executable PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     if(NOT ANYPS5_ENABLE_ASAN AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
@@ -3774,6 +3775,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_kernel_socket_listen_backlog_state_bounds PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_kernel_socket_listen_backlog_state_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+
+    add_test_executable(guest_kernel_sysctl_security_nodes_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSysctlSecurityNodes.cpp)
+    target_include_directories(guest_kernel_sysctl_security_nodes_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_kernel_sysctl_security_nodes_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_kernel_sysctl_security_nodes_tests)
+    add_test(NAME guest_kernel_sysctl_security_nodes COMMAND guest_kernel_sysctl_security_nodes_tests)
+    set_tests_properties(guest_kernel_sysctl_security_nodes PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_kernel_sysctl_security_nodes PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 

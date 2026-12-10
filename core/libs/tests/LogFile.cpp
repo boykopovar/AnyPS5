@@ -292,6 +292,34 @@ void RotatesWhenFull() {
     Require(!tee.FileFailed(), "a rotation was recorded as a failure");
 }
 
+void RotationKeepsCarriedLineWhole() {
+    for (const bool ending : {false, true}) {
+        Rig rig(ending ? "rotate-exit.log" : "rotate-carry.log", false, false);
+        rig.tee->SetRotation(rig.path.string(), 65536, 1);
+        const std::string previous = std::string(65530, 'a') + "\n";
+        rig.tee->Note(previous.data(), previous.size());
+        rig.Write(StandardOutput, "12345");
+        Require(rig.tee->Flush(false), "buffer the line prefix");
+        if (!ending) rig.Write(StandardOutput, "6\n");
+        Require(rig.tee->Flush(ending), "flush the rest of the line");
+        Require(Slurp(RotatedName(rig.path.string(), 1)) == previous, "a carried fragment reached the rotated file");
+        Require(Slurp(rig.path) == (ending ? "12345\n" : "123456\n"), "rotation split the carried line");
+    }
+}
+
+void RotationChecksFollowingLinesSeparately() {
+    Rig rig("rotate-following-line.log", false, false);
+    rig.tee->SetRotation(rig.path.string(), 65536, 1);
+    const std::string previous = std::string(65528, 'a') + "\n";
+    rig.tee->Note(previous.data(), previous.size());
+    rig.Write(StandardOutput, "123");
+    Require(rig.tee->Flush(false), "buffer the prefix of the first line");
+    rig.Write(StandardOutput, "4\nnext\n");
+    Require(rig.tee->Flush(false), "flush both lines from the same read");
+    Require(Slurp(RotatedName(rig.path.string(), 1)) == previous + "1234\n", "rotation moved a line that still fit");
+    Require(Slurp(rig.path) == "next\n", "the following line was not rotated separately");
+}
+
 void RotatesNothingWithoutLimit() {
     const auto path = g_directory / "unlimited.log";
     Handle file = NoHandle;
@@ -849,6 +877,8 @@ int main(int argc, char** argv) {
     KeepValues();
     RotationPolicy();
     RotatesWhenFull();
+    RotationKeepsCarriedLineWhole();
+    RotationChecksFollowingLinesSeparately();
     RotatesNothingWithoutLimit();
     RotationFailureKeepsAppending();
     InvalidLimitsStopBeforeOpening();
