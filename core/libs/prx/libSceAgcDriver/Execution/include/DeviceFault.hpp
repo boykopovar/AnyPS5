@@ -592,7 +592,7 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
         const char* why = "";
         if (waited != 0 && firstUnfinished != 0 && firstUnfinished <= waited) {
             serial = firstUnfinished;
-            why = "the first batch the GPU had not finished";
+            why = progress.sampled ? "the first batch the GPU had not finished" : "the first batch not seen finished before a timed-out wait, inferred without a completion sample";
         } else if (waited != 0) {
             serial = waited;
             why = "the batch a timed-out wait was for";
@@ -609,15 +609,18 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
             std::snprintf(line, sizeof(line), "[device-fault] no recorded work for batch %llu (%s) in the fault-token ring", static_cast<unsigned long long>(serial), why);
             lines.emplace_back(line);
         }
+        const std::uint64_t attempted = progress.attempted > submitted ? progress.attempted : 0;
+        const std::uint64_t limit = attempted != 0 ? attempted : submitted;
         std::uint64_t newest = 0;
         for (const FaultTokenEntry& entry : work) {
-            if ((submitted == 0 || entry.submitSerial <= submitted) && entry.submitSerial > newest) newest = entry.submitSerial;
+            if ((limit == 0 || entry.submitSerial <= limit) && entry.submitSerial > newest) newest = entry.submitSerial;
         }
         if (newest == 0) {
             lines.emplace_back("[device-fault] last recorded work: no submitted batch in the fault-token ring");
             return lines;
         }
-        DeviceFaultAppendBatchWork(lines, work, newest, submitted != 0 ? "the newest submitted batch in the ring" : "the newest batch in the ring", progress);
+        const char* newestWhy = attempted != 0 && newest == attempted ? "the batch being submitted when the loss was reported, submit outcome unknown" : submitted != 0 ? "the newest submitted batch in the ring" : "the newest batch in the ring";
+        DeviceFaultAppendBatchWork(lines, work, newest, newestWhy, progress);
     } catch (...) {
     }
     return lines;

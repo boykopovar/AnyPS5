@@ -160,6 +160,8 @@ struct StalledProgress {
     std::uint64_t waited = 0;
     std::uint64_t firstUnfinished = 0;
     std::uint64_t submitted = 0;
+    std::uint64_t attempted = 0;
+    bool sampled = false;
 };
 
 class StalledBatches {
@@ -171,29 +173,38 @@ public:
         if (waited == 0) return;
         std::lock_guard lock(mutex);
         Advance(firstUnfinished);
-        if (waited >= firstUnfinishedSerial && (waitedSerial == 0 || waited < waitedSerial)) waitedSerial = waited;
+        if (firstUnfinished != 0 && firstUnfinished == firstUnfinishedSerial.load(std::memory_order_relaxed)) sampledSerial = firstUnfinished;
+        if (waited >= firstUnfinishedSerial.load(std::memory_order_relaxed) && (waitedSerial == 0 || waited < waitedSerial)) waitedSerial = waited;
     }
     void NoteReached(std::uint64_t completed) noexcept {
+        if (completed + 1 <= firstUnfinishedSerial.load(std::memory_order_relaxed)) return;
         std::lock_guard lock(mutex);
         Advance(completed + 1);
+    }
+    void NoteAttempted(std::uint64_t serial) noexcept {
+        attemptedSerial.store(serial, std::memory_order_release);
     }
     void NoteSubmitted(std::uint64_t serial) noexcept {
         submittedSerial.store(serial, std::memory_order_release);
     }
     StalledProgress Progress() const noexcept {
         std::lock_guard lock(mutex);
-        return {waitedSerial, firstUnfinishedSerial, submittedSerial.load(std::memory_order_acquire)};
+        const std::uint64_t firstUnfinished = firstUnfinishedSerial.load(std::memory_order_relaxed);
+        return {waitedSerial, firstUnfinished, submittedSerial.load(std::memory_order_acquire), attemptedSerial.load(std::memory_order_acquire), sampledSerial != 0 && sampledSerial == firstUnfinished};
     }
 private:
     void Advance(std::uint64_t serial) noexcept {
-        if (serial <= firstUnfinishedSerial) return;
-        firstUnfinishedSerial = serial;
+        if (serial <= firstUnfinishedSerial.load(std::memory_order_relaxed)) return;
+        firstUnfinishedSerial.store(serial, std::memory_order_relaxed);
         if (waitedSerial < serial) waitedSerial = 0;
+        if (sampledSerial < serial) sampledSerial = 0;
     }
     mutable std::mutex mutex;
     std::uint64_t waitedSerial = 0;
-    std::uint64_t firstUnfinishedSerial = 0;
+    std::uint64_t sampledSerial = 0;
+    std::atomic<std::uint64_t> firstUnfinishedSerial{0};
     std::atomic<std::uint64_t> submittedSerial{0};
+    std::atomic<std::uint64_t> attemptedSerial{0};
 };
 
 struct SubmissionSnapshot {

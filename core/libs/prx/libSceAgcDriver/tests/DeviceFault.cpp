@@ -1233,6 +1233,46 @@ void LastWorkLossBeforeTimeout() {
     Require(lines[1] == WorkLine(0x30, 6, token, 0x6000, "compute", "dispatch indirect"), "the batch not seen finished line changed");
 }
 
+void LastWorkInferredFirstUnfinished() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 6, 0, 0x6000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    ClaimWork(*ring, 7, 0, 0x7000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(7);
+    stalled.NoteReached(5);
+    stalled.NoteTimeout(7, 0);
+    Require(!stalled.Progress().sampled, "a timeout without a counter sample was taken as a sample");
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "an inferred first unfinished batch is not reported");
+    Require(lines[0] == "[device-fault] last recorded work in batch 6 (the first batch not seen finished before a timed-out wait, inferred without a completion sample; waited on 7, first unfinished 6, last submitted 7): 1 tokens on 1 queues, 1 tokens in later batches", "an inferred first unfinished batch was reported as sampled");
+    Require(lines[1] == WorkLine(0, 6, token, 0x6000, "compute", "dispatch 1x1x1"), "the inferred batch line changed");
+    stalled.NoteTimeout(7, 6);
+    Require(stalled.Progress().sampled, "a counter sample at the first unfinished batch was not kept");
+    stalled.NoteReached(6);
+    Require(!stalled.Progress().sampled && stalled.Progress().firstUnfinished == 7, "a sample survived its batch finishing");
+}
+
+void LastWorkSubmitAttempt() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    ClaimWork(*ring, 3, 0, 0x3000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    const AgcDriver::FaultToken token = ClaimWork(*ring, 4, 0, 0x4000, AgcDriver::FaultStage::compute, "dispatch 2x1x1", 0);
+    ClaimWork(*ring, 5, 0, 0x5000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    stalled.NoteSubmitted(3);
+    stalled.NoteAttempted(4);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 2, "the batch whose submit reported the loss is not reported");
+    Require(lines[0] == "[device-fault] last recorded work in batch 4 (the batch being submitted when the loss was reported, submit outcome unknown; waited on 0, first unfinished 0, last submitted 3): 1 tokens on 1 queues, 1 tokens in later batches", "the submit attempt header changed");
+    Require(lines[1] == WorkLine(0, 4, token, 0x4000, "compute", "dispatch 2x1x1"), "the submit attempt line changed");
+    stalled.NoteSubmitted(4);
+    const auto submitted = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(submitted.size() == 2 && submitted[0].find("(the newest submitted batch in the ring;") != std::string::npos, "a completed submit was still reported as an attempt");
+    stalled.NoteAttempted(0);
+    stalled.NoteSubmitted(3);
+    const auto cleared = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(cleared.size() == 2 && cleared[0].starts_with("[device-fault] last recorded work in batch 3 (the newest submitted batch in the ring;"), "a cleared attempt still selected its batch");
+}
+
 int main() {
     try {
         Diagnostics();
@@ -1295,6 +1335,8 @@ int main() {
         LastWorkFirstBatchPending();
         LastWorkLossBeforeTimeout();
         LastWorkFullBatchBound();
+        LastWorkInferredFirstUnfinished();
+        LastWorkSubmitAttempt();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_device_fault: %s\n", error.what());
         return 1;
