@@ -361,7 +361,7 @@ std::size_t FindText(const String& string, const char* needle, std::size_t posit
     const std::size_t length = string.text->length;
     if (!count) return position <= length ? position : missing;
     if (position >= length || count > length - position) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) GuestFault_nid_no_patch(__func__);
     const char* begin = string.text->characters;
     const char* cursor = begin + position;
     while (cursor < begin + length) {
@@ -379,7 +379,7 @@ std::size_t ReverseFindText(const String& string, const char* needle, std::size_
     const std::size_t length = string.text->length;
     if (!count) return std::min(position, length);
     if (count > length) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) GuestFault_nid_no_patch(__func__);
     std::size_t index = std::min(position, length - count);
     for (;;) {
         const char* candidate = string.text->characters + index;
