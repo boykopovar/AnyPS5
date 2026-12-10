@@ -5986,6 +5986,7 @@ void quadPixelMaskTests() {
 }
 
 void DepthRemapTests() {
+    using AgcDriver::Graphics::RasterDepthClamp;
     auto queue = makeState();
     queue.context[0x204] = 0;
     queue.context[0x113] = std::bit_cast<std::uint32_t>(1.0f);
@@ -5996,12 +5997,12 @@ void DepthRemapTests() {
     Require(state.negativeOneToOne && state.viewport.minDepth == -1 && state.viewport.maxDepth == 1 && state.depthRemap.mode == 0, "a negative-one-to-one depth transform decoded with a remap");
     AgcDriver::Graphics::ApplyDepthRemap(remapping, state);
     Require(state.depthRemap.mode == 2 && state.depthRemap.scale == 1.0f && state.depthRemap.offset == 0.0f, "the remap did not take the viewport's depth scale and offset");
-    Require(state.viewport.minDepth == 0 && state.viewport.maxDepth == 1 && !state.negativeOneToOne && state.depthClamp, "the remapped viewport does not clamp at the console's bounds in zero-to-one clip space");
+    Require(state.viewport.minDepth == 0 && state.viewport.maxDepth == 1 && !state.negativeOneToOne && state.depthClamp == RasterDepthClamp::WithoutClip, "the remapped viewport does not clamp at the console's bounds in zero-to-one clip space");
     AgcDriver::Graphics::Context unrestricted{};
     unrestricted.depthRangeUnrestricted = true;
     auto kept = AgcDriver::Graphics::DecodeState(queue);
     AgcDriver::Graphics::ApplyDepthRemap(unrestricted, kept);
-    Require(kept.depthRemap.mode == 0 && kept.viewport.minDepth == -1 && kept.negativeOneToOne && !kept.depthClamp, "an unrestricted device remapped the depth range");
+    Require(kept.depthRemap.mode == 0 && kept.viewport.minDepth == -1 && kept.negativeOneToOne && kept.depthClamp == RasterDepthClamp::Disabled, "an unrestricted device remapped the depth range");
     AgcDriver::Graphics::Context noClamp{};
     auto refused = AgcDriver::Graphics::DecodeState(queue);
     expectFailure([&] { AgcDriver::Graphics::ApplyDepthRemap(noClamp, refused); }, "depth clamping");
@@ -6009,7 +6010,7 @@ void DepthRemapTests() {
     queue.context[0x114] = std::bit_cast<std::uint32_t>(0.5f);
     auto inRange = AgcDriver::Graphics::DecodeState(queue);
     AgcDriver::Graphics::ApplyDepthRemap(remapping, inRange);
-    Require(inRange.depthRemap.mode == 0 && inRange.negativeOneToOne && !inRange.depthClamp, "an in-range depth transform was remapped");
+    Require(inRange.depthRemap.mode == 0 && inRange.negativeOneToOne && inRange.depthClamp == RasterDepthClamp::Disabled, "an in-range depth transform was remapped");
     queue.context[0x204] = 0x80000u;
     queue.context[0x113] = std::bit_cast<std::uint32_t>(2.0f);
     queue.context[0x114] = std::bit_cast<std::uint32_t>(-0.5f);
@@ -6033,7 +6034,7 @@ void DepthRemapTests() {
     floating.depth = AgcDriver::Graphics::DepthTarget{0x10000, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 0.0f, 0};
     floating.depthWrite = true;
     AgcDriver::Graphics::ApplyDepthRemap(remapping, floating);
-    Require(floating.depthRemap.mode == 1 && floating.viewport.minDepth == 0 && floating.viewport.maxDepth == 1 && floating.depthClamp, "a written float depth target refused clipped clamp bounds");
+    Require(floating.depthRemap.mode == 1 && floating.viewport.minDepth == 0 && floating.viewport.maxDepth == 1 && floating.depthClamp == RasterDepthClamp::WithoutClip, "a written float depth target refused clipped clamp bounds");
     auto tessellated = AgcDriver::Graphics::DecodeState(queue);
     tessellated.stages.path = AgcDriver::Graphics::ShaderPath::Tessellation;
     tessellated.stages.tessellation = ShaderRecompiler::TessellationConfiguration{3u, 3u, 1u, 2u, 2u};
@@ -6041,7 +6042,7 @@ void DepthRemapTests() {
     AgcDriver::Graphics::ApplyDepthRemap(unrestricted, nativeTessellation);
     Require(nativeTessellation.depthRemap.mode == 0 && nativeTessellation.viewport.minDepth == -0.5f && nativeTessellation.viewport.maxDepth == 1.5f, "an unrestricted tessellation draw was remapped");
     AgcDriver::Graphics::ApplyDepthRemap(remapping, tessellated);
-    Require(tessellated.depthRemap.mode == 1 && tessellated.depthRemap.scale == 2.0f && tessellated.depthRemap.offset == -0.5f && tessellated.depthClamp, "a tessellation draw did not remap its depth range");
+    Require(tessellated.depthRemap.mode == 1 && tessellated.depthRemap.scale == 2.0f && tessellated.depthRemap.offset == -0.5f && tessellated.depthClamp == RasterDepthClamp::WithoutClip, "a tessellation draw did not remap its depth range");
     auto combined = nativeTessellation;
     combined.stages.mesh = ShaderRecompiler::MeshConfiguration{};
     expectFailure([&] { AgcDriver::Graphics::ApplyDepthRemap(remapping, combined); }, "vertex and tessellation paths only");
@@ -6114,9 +6115,11 @@ void DepthBoundsEmulationTests() {
 }
 
 void ReadOnlyDepthBoundsComparisonTests() {
+    using AgcDriver::Graphics::RasterDepthClamp;
     auto base = AgcDriver::Graphics::DecodeState(makeState());
     base.depth = AgcDriver::Graphics::DepthTarget{0x10000, 0, {64, 64}, VK_FORMAT_D32_SFLOAT_S8_UINT, 0.0f, 0};
-    base.depthTest = base.depthWrite = base.stencilTest = base.depthBias = base.depthBiasPerFace = base.depthClamp = false;
+    base.depthTest = base.depthWrite = base.stencilTest = base.depthBias = base.depthBiasPerFace = false;
+    base.depthClamp = RasterDepthClamp::Disabled;
     base.depthBoundsTest = true;
     base.minDepthBounds = 0.25f;
     base.maxDepthBounds = 0.75f;
@@ -6153,7 +6156,7 @@ void ReadOnlyDepthBoundsComparisonTests() {
     unchanged([](auto& state) { state.minDepthBounds = 0.9f; });
     unchanged([](auto& state) { state.minDepthBounds = std::numeric_limits<float>::quiet_NaN(); });
     unchanged([](auto& state) { state.maxDepthBounds = std::numeric_limits<float>::infinity(); });
-    unchanged([](auto& state) { state.depthClamp = true; state.depthClampMax = 0.5f; });
+    unchanged([](auto& state) { state.depthClamp = RasterDepthClamp::WithoutClip; state.depthClampMax = 0.5f; });
     auto readsDepth = pixel;
     readsDepth.posZ = true;
     unchanged([](auto&) {}, readsDepth);
@@ -16089,6 +16092,16 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         GraphicsPipelineRecipe decoded;
         Require(DecodeGraphicsPipelineRecipe(bytes, decoded), "the recipe does not decode");
         Require(EncodeGraphicsPipelineRecipe(decoded) == bytes, "the recipe does not round-trip byte for byte");
+        for (auto mode : {RasterDepthClamp::WithoutClip, RasterDepthClamp::WithClip}) {
+            auto clampState = state;
+            clampState.depthClamp = mode;
+            const auto clamped = EncodeGraphicsPipelineRecipe(MakeGraphicsPipelineRecipe(clampState, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL));
+            GraphicsPipelineRecipe recovered;
+            Require(DecodeGraphicsPipelineRecipe(clamped, recovered) && recovered.state.depthClamp == mode, "the journal lost the raster depth clamp mode");
+            Require(clamped.size() == bytes.size(), "the clamp mode changed the existing recipe size");
+            const auto first = std::mismatch(bytes.begin(), bytes.end(), clamped.begin());
+            Require(first.first != bytes.end() && *first.first == std::byte{0} && *first.second == static_cast<std::byte>(mode) && std::equal(first.first + 1, bytes.end(), first.second + 1), "the clamp mode changed more than the existing depth clamp byte");
+        }
         for (std::size_t length = 0; length < bytes.size(); length += 7) {
             GraphicsPipelineRecipe scratch;
             Require(!DecodeGraphicsPipelineRecipe(std::span(bytes).first(length), scratch), "a truncated recipe decoded");

@@ -759,6 +759,7 @@ struct VulkanDevice::State {
     bool fmaFloat16 = false;
     bool primitiveListRestart = false;
     bool depthClipControl = false;
+    bool depthClipEnable = false;
     bool graphicsPipelineLibrary = false;
     bool pipelineLinkTimeOptimization = true;
     bool dynamicColorWriteMask = false;
@@ -2237,6 +2238,13 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     maintenance8Features.maintenance8 = VK_TRUE;
     state->pushDescriptors = hasExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     if (state->pushDescriptors) deviceExtensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT depthClipEnableFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT};
+    if (hasExtension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &depthClipEnableFeatures};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+        state->depthClipEnable = depthClipEnableFeatures.depthClipEnable == VK_TRUE;
+        if (state->depthClipEnable) deviceExtensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    }
     VkPhysicalDeviceDepthClipControlFeaturesEXT depthClipFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     if (hasExtension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &depthClipFeatures};
@@ -2570,6 +2578,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (state->meshShader) {
         meshFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
         deviceInfo.pNext = &meshFeatures;
+    }
+    if (state->depthClipEnable) {
+        depthClipEnableFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
+        deviceInfo.pNext = &depthClipEnableFeatures;
     }
     if (state->depthClipControl) {
         depthClipFeatures.pNext = const_cast<void*>(deviceInfo.pNext);
@@ -5563,6 +5575,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.sparseResidencyAliased = state->sparseResidencyAliased;
     context.sparseResidencyImage2D = state->sparseResidencyImage2D;
     context.sparseImageFormatProperties = state->sparseResidencyImage2D ? state->InstanceFunction<PFN_vkGetPhysicalDeviceSparseImageFormatProperties>("vkGetPhysicalDeviceSparseImageFormatProperties") : nullptr;
+    context.depthClipEnable = state->depthClipEnable;
     context.queueFamily = state->queueFamily;
     context.sparseFamily = state->sparseFamily;
     context.sparseQueue = state->sparseQueue;

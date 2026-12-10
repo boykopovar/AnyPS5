@@ -1682,7 +1682,7 @@ void ApplyReadOnlyDepthBoundsComparison(State& state, const ShaderRecompiler::Sh
     if (pixel.posZ || pixel.depthExportEnable) return;
     if (!std::isfinite(state.minDepthBounds) || !std::isfinite(state.maxDepthBounds) || state.minDepthBounds < 0.0f || state.maxDepthBounds > 1.0f || state.minDepthBounds > state.maxDepthBounds) return;
     if (!std::isfinite(state.viewport.minDepth) || !std::isfinite(state.viewport.maxDepth) || state.viewport.minDepth < 0.0f || state.viewport.minDepth > 1.0f || state.viewport.maxDepth < 0.0f || state.viewport.maxDepth > 1.0f) return;
-    if (state.depthClamp && (!std::isfinite(state.depthClampMin) || !std::isfinite(state.depthClampMax) || state.depthClampMin > 1.0f || state.depthClampMax < 1.0f)) return;
+    if (state.depthClamp != RasterDepthClamp::Disabled && (!std::isfinite(state.depthClampMin) || !std::isfinite(state.depthClampMax) || state.depthClampMin > 1.0f || state.depthClampMax < 1.0f)) return;
     state.depthTest = true;
     state.depthCompare = VK_COMPARE_OP_GREATER_OR_EQUAL;
     state.viewport.minDepth = 1.0f;
@@ -1714,6 +1714,25 @@ void ApplyDepthBoundsEmulation(const Context& context, State& state, const Shade
     }
 }
 
+void ApplyNativeRasterDepthClamp(const Context& context, const Registers& registers, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel) {
+    if (state.depthClamp == RasterDepthClamp::WithoutClip) return;
+    state.depthClamp = RasterDepthClamp::Disabled;
+    if (!state.depthBias || pixel.depthExportEnable || !context.depthClamp || !context.depthClipEnable) return;
+    const auto overrideControl = find(registers, 0x003);
+    if (overrideControl == registers.end() || (overrideControl->second & (1u << 16u)) != 0) return;
+    for (std::uint32_t index = 0; index < ViewportCount(state); ++index) {
+        const auto& scissor = state.viewportScissors.empty() ? state.scissor : state.viewportScissors[index];
+        if (scissor.extent.width == 0 || scissor.extent.height == 0) continue;
+        const auto& viewport = index == 0 ? state.viewport : state.extraViewports[index - 1];
+        const auto zmin = find(registers, 0x0b4 + index * 2);
+        const auto zmax = find(registers, 0x0b5 + index * 2);
+        if (zmin == registers.end() || zmax == registers.end()) return;
+        const auto [low, high] = std::minmax(viewport.minDepth, viewport.maxDepth);
+        if (std::bit_cast<float>(zmin->second) != low || std::bit_cast<float>(zmax->second) != high) return;
+    }
+    state.depthClamp = RasterDepthClamp::WithClip;
+}
+
 void ApplyDepthRemap(const Context& context, State& state) {
     const auto withinUnitRange = [](const VkViewport& viewport) { return viewport.minDepth >= 0 && viewport.minDepth <= 1 && viewport.maxDepth >= 0 && viewport.maxDepth <= 1; };
     const bool inRange = withinUnitRange(state.viewport) && std::ranges::all_of(state.extraViewports, withinUnitRange);
@@ -1740,7 +1759,7 @@ void ApplyDepthRemap(const Context& context, State& state) {
     state.viewport.minDepth = clampMin;
     state.viewport.maxDepth = clampMax;
     state.negativeOneToOne = false;
-    state.depthClamp = true;
+    state.depthClamp = RasterDepthClamp::WithoutClip;
 }
 
 std::optional<std::uint64_t> BorderColorTableBase(const Registers& registers, std::uint32_t low) {
@@ -1936,7 +1955,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     const auto viewportControl = read(cx, 0x206);
     if (viewportControl != 0x43fu && viewportControl != 0u) throw std::runtime_error(vteMessage(viewportControl));
     zero(cx, 0x204, clipControlMask(cx), "a PA_CL_CLIP_CNTL flag");
-    result.depthClamp = (read(cx, 0x204) & 0x0c000000u) != 0;
+    result.depthClamp = (read(cx, 0x204) & 0x0c000000u) != 0 ? RasterDepthClamp::WithoutClip : RasterDepthClamp::Disabled;
     result.negativeOneToOne = (read(cx, 0x204) & 0x80000u) == 0;
     const auto raster = read(cx, 0x205);
     // Bits 5-10 give the front/back polygon type (2 = filled triangles), which POLY_MODE (bit 3) turns on
