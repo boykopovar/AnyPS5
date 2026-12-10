@@ -189,6 +189,20 @@ struct Socket : KernelSocketPoll::NativeOwner {
 #endif
     }
 };
+int ReceiveError(const Socket& socket) {
+#ifdef _WIN32
+    if (socket.type == 2 && (socket.family == 2 || socket.family == 28) && WSAGetLastError() == WSAECONNRESET) return 61;
+#else
+    static_cast<void>(socket);
+#endif
+    return NativeError();
+}
+#ifdef _WIN32
+bool ReportUnreachable(const Socket& socket, BOOL report) {
+    DWORD returned = 0;
+    return WSAIoctl(socket.value, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr) == 0;
+}
+#endif
 struct Waker {
     NativeSocket value = Invalid;
     Waker() {
@@ -476,7 +490,12 @@ int Disconnect(Socket& socket) {
 #ifdef _WIN32
     sockaddr_storage unspecified{};
     unspecified.ss_family = local.ss_family;
-    if (::connect(socket.value, reinterpret_cast<sockaddr*>(&unspecified), localSize) != 0) return Fail(NativeError());
+    if (!ReportUnreachable(socket, FALSE)) return Fail(NativeError());
+    if (::connect(socket.value, reinterpret_cast<sockaddr*>(&unspecified), localSize) != 0) {
+        const int error = NativeError();
+        ReportUnreachable(socket, TRUE);
+        return Fail(error);
+    }
 #elif defined(__APPLE__)
     sockaddr unspecified{};
     unspecified.sa_family = AF_UNSPEC;
@@ -589,7 +608,8 @@ bool PendingFits(const Socket& socket, void* buffer, std::uint64_t usable, int f
             NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket.type), reinterpret_cast<sockaddr*>(&ignored), &ignoredSize);
         if (peeked >= 0) return true;
         if (WSAGetLastError() == WSAEMSGSIZE) return false;
-        error = NativeError();
+        error = ReceiveError(socket);
+        if (error == 61 && (flags & GuestPeek) == 0) error = 0;
         return true;
     }
     char probe[1];
@@ -2479,6 +2499,9 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
         socket->connectPending = socket->connectsInHost > 0;
     }
 #endif
+#ifdef _WIN32
+    if (socket->type == 2 && socket->family != GuestUnix && !ReportUnreachable(*socket, TRUE)) return Fail(NativeError());
+#endif
     if (socket->type == 2) socket->localAddressCleared = false;
     return 0;
 }
@@ -2649,6 +2672,7 @@ std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint6
         NativeReceiveFlags(flags, socket->type));
 #ifdef _WIN32
     if (result < 0 && (socket->type == 2 || socket->type == 5) && WSAGetLastError() == WSAEMSGSIZE) return static_cast<std::int64_t>(limit);
+    if (result < 0) return Fail(ReceiveError(*socket));
 #endif
     return result < 0 ? Fail(NativeError()) : result;
 }
@@ -2986,7 +3010,7 @@ std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::u
     if (result < 0 && (socket->type == 2 || socket->type == 5) && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(limit);
 #endif
     if (result < 0) {
-        const int error = NativeError();
+        const int error = ReceiveError(*socket);
 #ifdef __APPLE__
         if (error == 14) DropFaultedDatagram(*socket, flags);
 #endif
@@ -3462,7 +3486,7 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
             NativeReceiveFlags(flags, socket->type), reinterpret_cast<sockaddr*>(&native), &size);
         if (received < 0) {
 #ifdef _WIN32
-            if (!records || WSAGetLastError() != WSAEMSGSIZE) return Fail(NativeError());
+            if (!records || WSAGetLastError() != WSAEMSGSIZE) return Fail(ReceiveError(*socket));
             received = static_cast<std::int64_t>(buffer.size());
 #else
             return Fail(NativeError());

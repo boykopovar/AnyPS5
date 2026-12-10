@@ -312,6 +312,14 @@ static void Render(AudioOut2Context& context, const AudioOut2Grain& grain) {
     }
 }
 
+static void QueuePendingGrain(AudioOut2Context& context) {
+    Render(context, context.pendingGrains.front());
+    context.pendingGrains.pop_front();
+    context.pendingSince.pop_front();
+    if (PendingMs(context) > MAX_QUEUED_MS) ++context.dropped;
+    else context.output.insert(context.output.end(), context.mix.begin(), context.mix.end());
+}
+
 static void DeviceCallback(void* userdata, Uint8* stream, int length) {
     auto& context = *static_cast<AudioOut2Context*>(userdata);
     std::unique_lock lock(context.lock);
@@ -319,7 +327,11 @@ static void DeviceCallback(void* userdata, Uint8* stream, int length) {
     auto* out = reinterpret_cast<float*>(stream);
     const auto samples = static_cast<std::size_t>(length) / sizeof(float);
     const auto cushionSamples = static_cast<std::size_t>(CushionGrains(context)) * context.grain * AUDIO_OUT2_OUTPUT_CHANNELS;
-    if (context.priming && context.output.size() >= cushionSamples) context.priming = false;
+    const bool inputIdle = Clock::now() - context.lastPush >= std::chrono::milliseconds(CUSHION_MS);
+    if (inputIdle) {
+        while (!context.pendingGrains.empty()) QueuePendingGrain(context);
+    }
+    if (context.priming && (context.output.size() >= cushionSamples || (inputIdle && !context.output.empty()))) context.priming = false;
     const auto count = context.priming ? 0 : std::min(samples, context.output.size());
     std::copy_n(context.output.begin(), count, out);
     context.output.erase(context.output.begin(), context.output.begin() + static_cast<std::ptrdiff_t>(count));
@@ -513,6 +525,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
     auto grain = context->advancedMode ? std::move(context->advancedGrains.front()) : AudioOut2CaptureGrain(*context);
     if (context->advancedMode) context->advancedGrains.pop_front();
     const auto mixed = static_cast<std::uint32_t>(grain.size());
+    context->lastPush = Clock::now();
     if (context->device == 0) {
         Render(*context, grain);
     } else if (context->advancedMode) {
@@ -531,14 +544,7 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
                 lock.lock();
                 continue;
             }
-            Render(*context, context->pendingGrains.front());
-            context->pendingGrains.pop_front();
-            context->pendingSince.pop_front();
-            if (PendingMs(*context) > MAX_QUEUED_MS) {
-                context->dropped++;
-                continue;
-            }
-            context->output.insert(context->output.end(), context->mix.begin(), context->mix.end());
+            QueuePendingGrain(*context);
         }
     }
     if (blocking) now = WaitForRoom(*context, lock);
