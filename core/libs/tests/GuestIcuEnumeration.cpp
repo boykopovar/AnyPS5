@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 #ifdef _WIN32
@@ -21,6 +22,7 @@ namespace {
 
 constexpr std::int32_t Success = 0;
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t MemoryAllocation = 7;
 constexpr std::int32_t Unsupported = 16;
 
 struct Words {
@@ -231,6 +233,99 @@ void FaultedPointers() {
 #endif
 }
 
+void CheckResetAndStrings() {
+    std::int32_t status = Success;
+    const char* items[] = {"one", "two-long-entry", ""};
+    UEnumeration* charEnum = uenum_openCharStringsEnumeration_nid_postfix(items, 3, &status);
+    Require(status == Success && charEnum != nullptr, "openCharStringsEnumeration succeeds");
+    Require(uenum_count_nid_postfix(charEnum, &status) == 3 && status == Success, "char enum count");
+
+    std::int32_t len = -1;
+    const char* s0 = uenum_next_nid_postfix(charEnum, &len, &status);
+    Require(status == Success && s0 && len == 3 && std::strcmp(s0, "one") == 0, "char enum next 0");
+    const char16_t* u1 = uenum_unext_nid_postfix(charEnum, &len, &status);
+    Require(status == Success && u1 && len == 14 && u1[0] == u't' && u1[13] == u'y' && u1[14] == 0, "char enum unextDefault 1");
+    const char* s2 = uenum_next_nid_postfix(charEnum, &len, &status);
+    Require(status == Success && s2 && len == 0 && s2[0] == '\0', "char enum next 2");
+    Require(uenum_next_nid_postfix(charEnum, &len, &status) == nullptr && status == Success, "char enum end");
+
+    uenum_reset_nid_postfix(charEnum, &status);
+    Require(status == Success, "char enum reset");
+    const char* sAgain = uenum_next_nid_postfix(charEnum, &len, &status);
+    Require(status == Success && sAgain && len == 3 && std::strcmp(sAgain, "one") == 0, "char enum after reset");
+    uenum_close_nid_postfix(charEnum);
+
+    const char16_t* uItems[] = {u"hi", u"longer-wide-string"};
+    status = Success;
+    UEnumeration* ucharEnum = uenum_openUCharStringsEnumeration_nid_postfix(uItems, 2, &status);
+    Require(status == Success && ucharEnum != nullptr, "openUCharStringsEnumeration succeeds");
+    Require(uenum_count_nid_postfix(ucharEnum, &status) == 2 && status == Success, "uchar enum count");
+
+    const char* n0 = uenum_next_nid_postfix(ucharEnum, &len, &status);
+    Require(status == Success && n0 && len == 2 && std::strcmp(n0, "hi") == 0, "uchar enum nextDefault 0");
+    const char* n1 = uenum_next_nid_postfix(ucharEnum, &len, &status);
+    Require(status == Success && n1 && len == 18 && std::strcmp(n1, "longer-wide-string") == 0, "uchar enum nextDefault 1 grows buffer");
+    Require(uenum_unext_nid_postfix(ucharEnum, &len, &status) == nullptr && status == Success, "uchar enum end");
+    uenum_reset_nid_postfix(ucharEnum, &status);
+    Require(status == Success, "uchar enum reset");
+    const char16_t* w0 = uenum_unext_nid_postfix(ucharEnum, &len, &status);
+    Require(status == Success && w0 && len == 2 && w0[0] == u'h' && w0[1] == u'i', "uchar enum unext after reset");
+    uenum_close_nid_postfix(ucharEnum);
+
+    status = Success;
+    Require(uenum_openCharStringsEnumeration_nid_postfix(nullptr, 1, &status) == nullptr && status == IllegalArgument, "null char strings with positive count");
+    status = Success;
+    Require(uenum_openCharStringsEnumeration_nid_postfix(items, -1, &status) == nullptr && status == IllegalArgument, "negative char strings count");
+    status = Success;
+    Require(uenum_openUCharStringsEnumeration_nid_postfix(nullptr, 1, &status) == nullptr && status == IllegalArgument, "null uchar strings with positive count");
+    status = Success;
+    UEnumeration* emptyEnum = uenum_openCharStringsEnumeration_nid_postfix(nullptr, 0, &status);
+    Require(status == Success && emptyEnum != nullptr && uenum_count_nid_postfix(emptyEnum, &status) == 0, "empty char strings enum");
+    uenum_close_nid_postfix(emptyEnum);
+
+    UEnumeration noReset{};
+    status = Success;
+    uenum_reset_nid_postfix(&noReset, &status);
+    Require(status == Unsupported, "missing reset callback sets UnsupportedError");
+
+    const char16_t* nonInvariantItems[] = {u"a\u00e9b"};
+    status = Success;
+    UEnumeration* nonInvEnum = uenum_openUCharStringsEnumeration_nid_postfix(nonInvariantItems, 1, &status);
+    Require(status == Success && nonInvEnum != nullptr, "openUCharStringsEnumeration non-invariant succeeds");
+    const char* invOut = uenum_next_nid_postfix(nonInvEnum, &len, &status);
+    Require(status == Success && invOut != nullptr && len == 3, "nextDefault non-invariant returns length 3");
+    Require(invOut[0] == 'a' && invOut[1] == '\0' && invOut[2] == 'b' && invOut[3] == '\0', "nextDefault uses ICU invariant conversion");
+    uenum_close_nid_postfix(nonInvEnum);
+
+    auto* badLen = reinterpret_cast<std::int32_t*>(0x10);
+    status = Success;
+    UEnumeration* faultCharEnum = uenum_openCharStringsEnumeration_nid_postfix(items, 1, &status);
+    Require(status == Success && faultCharEnum != nullptr, "openCharStringsEnumeration for fault test");
+    Require(Rejects([&] { uenum_next_nid_postfix(faultCharEnum, badLen, &status); }), "CharStringsNext rejects faulted resultLength");
+    uenum_close_nid_postfix(faultCharEnum);
+
+    status = Success;
+    UEnumeration* faultUCharEnum = uenum_openUCharStringsEnumeration_nid_postfix(uItems, 1, &status);
+    Require(status == Success && faultUCharEnum != nullptr, "openUCharStringsEnumeration for fault test");
+    Require(Rejects([&] { uenum_unext_nid_postfix(faultUCharEnum, badLen, &status); }), "UCharStringsUNext rejects faulted resultLength");
+    uenum_close_nid_postfix(faultUCharEnum);
+
+    auto badNextLen = [](UEnumeration*, std::int32_t* outLen, std::int32_t*) APS5_VABI -> const char* {
+        *outLen = std::numeric_limits<std::int32_t>::max();
+        return "x";
+    };
+    auto badUNextLen = [](UEnumeration*, std::int32_t* outLen, std::int32_t*) APS5_VABI -> const char16_t* {
+        *outLen = std::numeric_limits<std::int32_t>::max();
+        return u"x";
+    };
+    UEnumeration overflowChar{nullptr, nullptr, nullptr, nullptr, uenum_unextDefault_nid_postfix, +badNextLen, nullptr};
+    status = Success;
+    Require(uenum_unext_nid_postfix(&overflowChar, &len, &status) == nullptr && status == MemoryAllocation, "unextDefault rejects overflowing length");
+    UEnumeration overflowUChar{nullptr, nullptr, nullptr, nullptr, +badUNextLen, uenum_nextDefault_nid_postfix, nullptr};
+    status = Success;
+    Require(uenum_next_nid_postfix(&overflowUChar, &len, &status) == nullptr && status == MemoryAllocation, "nextDefault rejects overflowing length");
+}
+
 }
 
 int main() {
@@ -244,5 +339,6 @@ int main() {
     MissingCallbacks();
     GuestMemory();
     FaultedPointers();
+    CheckResetAndStrings();
     return 0;
 }

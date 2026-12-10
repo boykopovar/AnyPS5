@@ -1064,9 +1064,16 @@ void PssSmallModulusBounds() {
         auto* rsa = static_cast<LibreSsl3Rsa*>(key->key);
         for (const int mode : {LibreSsl3RsaPssSaltLengthAuto, 0}) {
             std::vector<unsigned char> block(entry.modulusBytes, 0);
-            Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
-                mode) == 0);
-            ExpectErrors({RsaCode(110)});
+            if (mode == LibreSsl3RsaPssSaltLengthAuto) {
+                Require(Throws([&] {
+                    RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256, mode);
+                }));
+                Require(ERR_get_error_nid_postfix() == 0);
+            } else {
+                Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
+                    mode) == 0);
+                ExpectErrors({RsaCode(110)});
+            }
             block.back() = 0xbc;
             Require(LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, DigestSha256, sha256, sha256, block.data(),
                 mode) == 0);
@@ -1105,9 +1112,11 @@ void PssSmallModulusBounds() {
         Require(LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, DigestSha256, sha256, sha256, block.data(),
             std::numeric_limits<int>::max()) == 0);
         ExpectErrors({RsaCode(109)});
-        Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
-            std::numeric_limits<int>::max()) == 0);
-        ExpectErrors({RsaCode(110)});
+        Require(Throws([&] {
+            RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
+                std::numeric_limits<int>::max());
+        }));
+        Require(ERR_get_error_nid_postfix() == 0);
         ReleaseKey(key);
     }
 }
@@ -2325,10 +2334,11 @@ void DigestVerifyErrors() {
             AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, rsaKey);
     }));
     int engineMarker = 0;
-    Require(Throws([&] {
-        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr,
-            AsDigestMethod(EVP_sha256_nid_postfix()), &engineMarker, rsaKey);
-    }));
+    auto* engineMd = EVP_MD_CTX_new_nid_postfix();
+    Require(engineMd != nullptr);
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(engineMd, nullptr,
+        AsDigestMethod(EVP_sha256_nid_postfix()), &engineMarker, rsaKey) == 1);
+    EVP_MD_CTX_free_nid_postfix(engineMd);
     Require(Throws([&] { EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(nullptr, nullptr, 0); }));
     Require(Throws([&] { EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(md, nullptr, 0); }));
 

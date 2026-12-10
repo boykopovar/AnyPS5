@@ -196,6 +196,8 @@ void executableModules() {
     require(parse({"input.elf", "output.elf"}).executableModules.empty(), "--executable-module has a default");
     const std::string missing = "--executable-module requires a module name";
     expectThrows({"--executable-module"}, missing);
+    expectThrows({"--executable-module", "--windows", "input.elf", "output.exe"}, missing);
+    expectThrows({"--executable-module", "--dry-run", "--windows", "input.elf", "output.exe"}, missing);
     for (const auto* name : {"", "libs/GbxGame", "libs\\GbxGame", "C:GbxGame", "$ORIGIN", "Gbx\nGame", "Gbx\rGame"})
         expectThrows({"--executable-module", name, "input.elf", "output.elf"}, missing);
     expectThrows({"--skip-sce-module", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --skip-sce-module");
@@ -380,6 +382,13 @@ void targetSelection() {
     const std::string rosettaConflict = "--to-rosetta conflicts with --windows";
     expectThrows({"--windows", "--to-rosetta", "input.elf", "output.elf"}, rosettaConflict);
     expectThrows({"--to-rosetta", "--windows", "input.elf", "output.elf"}, rosettaConflict);
+    const auto reportFeatures = parse({"--to-rosetta", "--rosetta-report-host-features", "input.elf", "output.elf"});
+    require(reportFeatures.toRosetta && reportFeatures.toRosettaReportHostFeatures, "--rosetta-report-host-features was not recorded");
+    require(!rosetta.toRosettaReportHostFeatures, "--rosetta-report-host-features was enabled by default");
+    expectThrows({"--rosetta-report-host-features", "input.elf", "output.elf"}, "--rosetta-report-host-features requires --to-rosetta");
+    const std::string reportFeaturesAvxConflict = "--rosetta-report-host-features conflicts with --to-avx";
+    expectThrows({"--macos", "--to-rosetta", "--to-avx", "--rosetta-report-host-features", "input.elf", "output.elf"}, reportFeaturesAvxConflict);
+    expectThrows({"--macos", "--to-avx", "--to-rosetta", "--rosetta-report-host-features", "input.elf", "output.elf"}, reportFeaturesAvxConflict);
     const auto avx = parse({"--macos", "--to-avx", "input.elf", "output.elf"});
     require(avx.toMacos && avx.toAvx && avx.toIntel && !avx.toRosetta, "--to-avx did not imply --to-intel on macOS");
     expectThrows({"--to-avx", "input.elf", "output.elf"}, "--to-avx requires --macos");

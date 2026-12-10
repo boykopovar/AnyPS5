@@ -164,10 +164,46 @@ add_library(unbuilt STATIC EXCLUDE_FROM_ALL source.c)
         self.assertIn("1 stale, 1 missing", stale.stderr)
         self.assertIn("has no compile configuration with a valid recorded Ninja dependency", stale.stderr)
 
+    def test_ninja_multi_config_checks_each_configuration_and_its_headers(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.17)
+project(MultiConfigSyntax C)
+add_library(unit STATIC source.c)
+target_compile_definitions(unit PRIVATE $<$<CONFIG:Release>:USE_RELEASE>)
+""")
+        self.source("source.c", '#ifdef USE_RELEASE\n#include "release.h"\n#endif\nint x;\n')
+        self.source("release.h", "#define RELEASE_HEADER 1\n")
+
+        for export, cross in (("OFF", ""), ("OFF", "all"), ("ON", "")):
+            with self.subTest(export=export, cross=cross):
+                build = self.root / f"multi-{export}-{cross}"
+                subprocess.run([cmake, "-S", str(self.root), "-B", str(build), "-G", "Ninja Multi-Config",
+                                f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                                "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+                                "-DCMAKE_CONFIGURATION_TYPES=Debug;Release", f"-DCMAKE_CROSS_CONFIGS={cross}",
+                                f"-DCMAKE_EXPORT_COMPILE_COMMANDS={export}"], check=True, capture_output=True)
+                subprocess.run([cmake, "--build", str(build), "--config", "Release"], check=True, capture_output=True)
+
+                direct = self.tool("--build", build, "--dry-run", "source.c")
+                self.assertEqual(direct.returncode, 0, direct.stderr)
+                commands = json.loads(direct.stdout)["translation_units"][0]["commands"]
+                self.assertEqual(len(commands), 2)
+                self.assertEqual(sum("-DUSE_RELEASE" in command["arguments"] for command in commands), 1)
+
+                header = self.tool("--build", build, "--headers", "--dry-run", "release.h")
+                self.assertEqual(header.returncode, 0, header.stderr)
+                owners = json.loads(header.stdout)["translation_units"][0]["commands"]
+                self.assertEqual(len(owners), 1)
+                self.assertIn("-DUSE_RELEASE", owners[0]["arguments"])
+
     def test_source_only_request_does_not_require_ninja(self):
         self.source("source.c")
         self.manifest([self.entry("source.c", "cc -c source.c")])
-        with patch.object(check_compile, "ninja_for_build", side_effect=AssertionError("unexpected Ninja lookup")):
+        with patch.object(check_compile, "ninja_build", side_effect=AssertionError("unexpected Ninja lookup")):
             tasks = check_compile.compile_tasks(self.root, self.build, [self.root / "source.c"], headers=True)
         self.assertEqual(len(tasks[0][-1]), 1)
 
@@ -379,6 +415,30 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("src/foo.cpp:1:1: error: no", result.stderr)
 
+    def test_a_symlinked_source_matches_direct_compiler_invocation(self):
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not compiler:
+            self.skipTest("requires GCC or Clang")
+        source = self.source("src/unit.c", '#include "local.h"\nint value = LOCAL;\n')
+        self.source("overlay/local.h", "#define LOCAL 1\n")
+        alias = self.root / "overlay" / "unit.c"
+        try:
+            alias.symlink_to(source)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"symbolic links are unavailable: {error}")
+        for operand in (str(alias), os.path.relpath(alias, self.build)):
+            with self.subTest(operand=operand):
+                self.manifest([{"directory": str(self.build), "file": str(alias),
+                                "arguments": [compiler, "-c", operand, "-o", "unit.o"]}])
+                direct = subprocess.run([compiler, "-fsyntax-only", operand], cwd=self.build,
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace")
+                result = self.tool("overlay/unit.c")
+                self.assertEqual(result.returncode, direct.returncode, result.stdout + result.stderr + direct.stderr)
+                if direct.returncode == 0:
+                    self.assertIn("1 translation units compile", result.stdout)
+                else:
+                    self.assertIn(direct.stderr, result.stderr)
+
     def test_symbolic_link_loops_are_reported_without_a_traceback(self):
         loop = self.root / "loop.cpp"
         other = self.root / "other.cpp"
@@ -540,6 +600,22 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         result = self.tool("--base", "HEAD")
         self.assertEqual(result.returncode, 1)
         self.assertIn("changed.cpp:1:1: error: no", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
+    def test_automatic_selection_keeps_a_trailing_space_in_the_checkout(self):
+        root = self.root.with_name(self.root.name + " ")
+        self.root.rename(root)
+        self.addCleanup(root.rename, self.root)
+        self.root, self.build = root, root / "build"
+        self.failing("changed.cpp", "changed.cpp: error: selected source checked\n")
+        subprocess.run(["git", "add", "changed.cpp"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "add"], cwd=root, check=True)
+        self.source("changed.cpp", "int updated;\n")
+
+        result = self.tool("--base", "HEAD")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("changed.cpp: error: selected source checked", result.stderr)
 
     def test_files_changed_only_on_the_base_since_the_branch_point_are_not_checked(self):
         script = self.compiler("import sys\nsys.stderr.write(sys.argv[-1] + ': error: no\\n')\nsys.exit(1)\n")
@@ -890,6 +966,57 @@ class CheckCompileOutputTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("1 translation units compile", result.stdout)
 
+    def test_cmake_ninja_fallback_ignores_custom_commands(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        ninja, compiler = Path(ninja).as_posix(), Path(compiler).as_posix()
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(CustomRuleFilter C)
+add_library(unit STATIC unit.c)
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/unit.c" "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/unit.c"
+)
+add_custom_target(custom ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/custom.out")
+""")
+        cases = (
+            ("Ninja", [], 1),
+            ("Ninja Multi-Config", ["-DCMAKE_CONFIGURATION_TYPES=Debug;Release"], 2),
+        )
+        for generator, options, expected in cases:
+            with self.subTest(generator=generator):
+                unit = self.source("unit.c", "int x;\n")
+                build = self.build / generator
+                custom_output = build / "custom.out"
+                subprocess.run([cmake, "-S", str(self.root), "-B", str(build), "-G", generator,
+                                f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                                "-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF", *options], check=True, capture_output=True)
+                self.assertFalse((build / "compile_commands.json").exists())
+                self.assertFalse(custom_output.exists())
+
+                planned = self.tool("--build", str(build), "--dry-run", "unit.c")
+                self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+                result, = json.loads(planned.stdout)["translation_units"]
+                self.assertEqual(Path(result["source"]), unit)
+                self.assertEqual(len(result["commands"]), expected)
+                for command in result["commands"]:
+                    self.assertIn("-fsyntax-only", command["arguments"])
+                    self.assertFalse(any("custom.out" in argument for argument in command["arguments"]))
+
+                valid = self.tool("--build", str(build), "unit.c")
+                self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+                self.assertFalse(custom_output.exists())
+
+                self.source("unit.c", "#error cmake_custom_rule_regression\n")
+                invalid = self.tool("--build", str(build), "unit.c")
+                self.assertEqual(invalid.returncode, 1, invalid.stdout + invalid.stderr)
+                self.assertIn("cmake_custom_rule_regression", invalid.stderr)
+                self.assertFalse(custom_output.exists())
+
     def test_windows_ninja_output_is_decoded_in_its_declared_build_file_encoding(self):
         cases = (("Build file encoding: UTF-8\n", 0, "utf-8"), ("Build file encoding: ANSI\n", 0, "mbcs"),
                  ("Build file encoding: OEM\n", 0, None), ("", 1, None))
@@ -976,6 +1103,95 @@ class CheckCompileOutputTests(CheckCompileFixture):
                 self.assertTrue(invoked.exists(), result.stdout + result.stderr)
                 self.assertNotIn(option, json.loads(recorded.read_text(encoding="utf-8")))
                 self.assertFalse((self.build / "unit.o").exists(), result.stdout + result.stderr)
+
+    def test_gcc_write_dependency_aliases_preserve_outputs_and_check_syntax(self):
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("needs GCC")
+        identity = subprocess.run([compiler, "--version"], capture_output=True, text=True)
+        if "clang" in (identity.stdout + identity.stderr).lower():
+            self.skipTest("GCC dependency aliases are not supported by Clang")
+        source = self.source("unit.c")
+        valid = "#ifndef REQUIRED\n#error missing definition\n#endif\nint value;\n"
+        for option in ("--write-dependencies", "--write-user-dependencies"):
+            for field in ("arguments", "command"):
+                with self.subTest(option=option, field=field):
+                    source.write_text(valid, encoding="utf-8")
+                    object_file = self.build / "unit.o"
+                    dep_file = self.build / "unit.d"
+                    default_dep = self.build / "a-unit.d"
+                    for existing in (object_file, dep_file, default_dep):
+                        existing.unlink(missing_ok=True)
+                    arguments = [compiler, "-Werror", "-DREQUIRED", option, "-c", str(source),
+                                 "-o", str(object_file)]
+                    original = subprocess.run(arguments, cwd=self.build, capture_output=True, text=True)
+                    self.assertEqual(original.returncode, 0, original.stderr)
+                    self.assertTrue(dep_file.is_file(), original.stderr)
+                    dep_file.write_bytes(b"existing dependency output")
+                    object_file.write_bytes(b"existing object output")
+                    command = (subprocess.list2cmdline(arguments) if os.name == "nt" else
+                               " ".join(shlex.quote(value) for value in arguments))
+                    self.manifest([{"directory": str(self.build), "file": str(source),
+                                    field: arguments if field == "arguments" else command}])
+                    preserved = {path: path.read_bytes() for path in self.build.iterdir()}
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("1 translation units compile", result.stdout)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
+                    for path, content in preserved.items():
+                        self.assertEqual(path.read_bytes(), content, str(path))
+                    source.write_text("#error syntax_check_must_fail\n", encoding="utf-8")
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("syntax_check_must_fail", result.stderr)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
+                    dep_file.unlink()
+                    object_file.unlink()
+                    source.write_text(valid, encoding="utf-8")
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(dep_file.exists())
+                    self.assertFalse(default_dep.exists())
+                    self.assertFalse(object_file.exists())
+
+    def test_joined_and_long_output_options_drop_outputs_and_preserve_files(self):
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if compiler is None:
+            self.skipTest("needs a C compiler")
+        source = self.source("unit.c")
+        valid = "#ifndef REQUIRED\n#error missing definition\n#endif\nint value;\n"
+        object_file = self.build / "unit.o"
+        variants = (
+            [f"-o{object_file}"],
+            ["--output", str(object_file)],
+            [f"--output={object_file}"],
+        )
+        for output_args in variants:
+            for field in ("arguments", "command"):
+                with self.subTest(output_args=output_args, field=field):
+                    source.write_text(valid, encoding="utf-8")
+                    object_file.unlink(missing_ok=True)
+                    arguments = [compiler, "-Werror", "-DREQUIRED", "-c", str(source), *output_args]
+                    original = subprocess.run(arguments, cwd=self.build, capture_output=True, text=True)
+                    self.assertEqual(original.returncode, 0, original.stderr)
+                    self.assertTrue(object_file.is_file(), original.stderr)
+                    object_file.write_bytes(b"existing object output")
+                    command = (subprocess.list2cmdline(arguments) if os.name == "nt" else
+                               " ".join(shlex.quote(value) for value in arguments))
+                    self.manifest([{"directory": str(self.build), "file": str(source),
+                                    field: arguments if field == "arguments" else command}])
+                    preserved = {path: path.read_bytes() for path in self.build.iterdir()}
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("1 translation units compile", result.stdout)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
+                    for path, content in preserved.items():
+                        self.assertEqual(path.read_bytes(), content, str(path))
+                    source.write_text("#error syntax_check_must_fail\n", encoding="utf-8")
+                    result = self.tool("unit.c")
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("syntax_check_must_fail", result.stderr)
+                    self.assertEqual(set(self.build.iterdir()), set(preserved))
 
 
 class CheckCompileResponseTests(CheckCompileFixture):
@@ -1626,6 +1842,77 @@ class CheckCompileEntriesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 check_compile.entries(Path(directory) / "missing-build")
+
+
+class CheckCompileCompilationOutputTests(unittest.TestCase):
+    def test_reads_joined_long_nested_launcher_and_response_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            (build / "flags.rsp").write_text("-c unit.c --output=from_rsp.o", encoding="utf-8")
+            cases = (
+                (["gcc", "-c", "unit.c", "-ounit.o"], "unit.o"),
+                (["gcc", "-c", "unit.c", "-object"], "bject"),
+                (["gcc", "-c", "unit.c", "-object-file-name"], "bject-file-name"),
+                (["gcc", "-c", "unit.c", "-object-file-name=debug.obj"], "bject-file-name=debug.obj"),
+                (["C:\\clang-tools\\bin\\gcc.exe", "-c", "unit.c", "-object"], "bject"),
+                (["gcc", "-c", "unit.c", "--output", "long.o"], "long.o"),
+                (["gcc", "-c", "unit.c", "--output=eq.o"], "eq.o"),
+                (["cmake", "-E", "env", "FOO=1", "ccache", "gcc", "-c", "unit.c", "-onested.o"], "nested.o"),
+                (["gcc", "@flags.rsp"], "from_rsp.o"),
+                (["gcc", "-I", "-onot_output", "-c", "unit.c", "--output", "-E"], "-E"),
+                (["clang", "-c", "unit.c", "-o", "unit.o", "-object"], "unit.o"),
+                (["clang", "-c", "unit.c", "-object"], None),
+                (["ccache", "clang++-18", "-c", "unit.c", "-o", "unit.o", "-object"], "unit.o"),
+                (["clang++", "-c", "unit.c", "-ounit.o"], "unit.o"),
+                (["clang", "-c", "unit.c", "-o", "unit.o", "-object-file-name", "debug.obj"], "unit.o"),
+                (["clang", "-c", "unit.c", "-o", "unit.o", "-object-file-name=debug.obj"], "unit.o"),
+                (["gcc", "-c", "unit.c", "--output="], None),
+                (["gcc", "-c", "unit.c", "--", "-onot_output"], None),
+            )
+            for arguments, expected in cases:
+                with self.subTest(arguments=arguments):
+                    entry = {"directory": str(build), "file": "unit.c", "arguments": arguments}
+                    self.assertEqual(check_compile.compilation_output(entry), expected)
+
+    def test_windows_cl_compiler_path_response_files_are_rejected(self):
+        source = Path("unit.c").resolve()
+        for compiler in ("C:\\LLVM\\bin\\clang-cl.exe", "C:\\MSVC\\cl.exe"):
+            with self.subTest(compiler=compiler):
+                with self.assertRaisesRegex(ValueError, "cl-mode compiler response files"):
+                    check_compile.syntax_arguments([compiler, "@flags.rsp", str(source)], Path.cwd(), source)
+
+    def test_syntax_arguments_drops_joined_long_output_and_preserves_include_values(self):
+        source = Path("unit.c").resolve()
+        cases = (
+            (["gcc", "-c", "-ounit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object-file-name", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "-object-file-name=debug.obj", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["clang++", "-c", "-ounit.o", str(source)], ["clang++", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--output", "unit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--output=unit.o", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--output", "-E", str(source)], ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-c", "--write-dependencies", "--write-user-dependencies", str(source)],
+             ["gcc", "-fsyntax-only", str(source)]),
+            (["gcc", "-I", "-ounit.o", "-c", str(source)], ["gcc", "-fsyntax-only", "-I", "-ounit.o", str(source)]),
+            (["clang", "-c", "-o", "unit.o", "-object", str(source)],
+             ["clang", "-fsyntax-only", "-object", str(source)]),
+            (["clang", "-object", "-E", "-c", str(source)],
+             ["clang", "-fsyntax-only", "-object", str(source)]),
+            (["clang", "-c", "-o", "unit.o", "-object-file-name", "debug.obj", str(source)],
+             ["clang", "-fsyntax-only", "-object-file-name", "debug.obj", str(source)]),
+            (["clang", "-c", "-o", "unit.o", "-object-file-name=debug.obj", str(source)],
+             ["clang", "-fsyntax-only", "-object-file-name=debug.obj", str(source)]),
+            (["gcc", "-c", "--", "-ounit.o", str(source)],
+             ["gcc", "-fsyntax-only", "--", str(check_compile.real(Path.cwd() / "-ounit.o")), str(source)]),
+        )
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(check_compile.syntax_arguments(arguments, Path.cwd(), source), expected)
+        for bad in (["gcc", "--output"], ["gcc", "--output=", str(source)], ["clang", "-object-file-name"]):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "missing operand"):
+                    check_compile.syntax_arguments(bad, Path.cwd(), source)
 
 
 if __name__ == "__main__":
