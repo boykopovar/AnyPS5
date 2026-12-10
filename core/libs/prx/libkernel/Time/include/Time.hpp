@@ -37,6 +37,7 @@ extern "C" {
 #endif
 #ifdef APS5_SLEEP_HOLD_TESTING
     std::uint64_t HeldGuestSleepsForTesting();
+    std::uint64_t GuestSleepHoldEntriesForTesting();
     std::uint64_t HoldingGuestSleepsForTesting();
     std::uint64_t ChainHoldingGuestSleepsForTesting();
 #endif
@@ -66,16 +67,7 @@ inline bool KernelTraceWaitEnabled() {
 }
 
 template <class TSleep>
-void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
-    if (nanos == 0 || !KernelGuestClockPauseEnabled_nid_no_patch()) {
-        sleep(nanos);
-        return;
-    }
-    KernelNotifyGuestSleepObserver_nid_no_patch(false);
-    auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
-    const auto start = KernelGuestClockNanos_nid_no_patch();
-    const auto target = start + std::min(nanos, UINT64_MAX - start);
-    auto remaining = nanos;
+void SleepGuestToDeadline(std::uint64_t target, std::uint64_t remaining, std::uint64_t pausedBefore, bool cancellable, TSleep sleep) {
     bool held = false;
     for (;;) {
         sleep(remaining);
@@ -93,6 +85,30 @@ void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
         if (now >= target) return;
         remaining = target - now;
     }
+}
+
+template <class TSleep>
+void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
+    if (nanos == 0 || !KernelGuestClockPauseEnabled_nid_no_patch()) {
+        sleep(nanos);
+        return;
+    }
+    KernelNotifyGuestSleepObserver_nid_no_patch(false);
+    const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+    const auto start = KernelGuestClockNanos_nid_no_patch();
+    SleepGuestToDeadline(start + std::min(nanos, UINT64_MAX - start), nanos, pausedBefore, cancellable, sleep);
+}
+
+template <class TSleep>
+void SleepGuestUntil(std::uint64_t deadline, bool cancellable, TSleep sleep) {
+    const auto remainingAt = [deadline](std::uint64_t now) { return deadline > now ? deadline - now : 0; };
+    if (!KernelGuestClockPauseEnabled_nid_no_patch()) {
+        sleep(remainingAt(KernelGuestClockNanos_nid_no_patch()));
+        return;
+    }
+    KernelNotifyGuestSleepObserver_nid_no_patch(false);
+    const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+    SleepGuestToDeadline(deadline, remainingAt(KernelGuestClockNanos_nid_no_patch()), pausedBefore, cancellable, sleep);
 }
 
 #endif
