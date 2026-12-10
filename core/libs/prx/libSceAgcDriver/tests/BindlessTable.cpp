@@ -874,6 +874,12 @@ void growthTests(const Device& device) {
     for (auto& result : results) result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     const auto bucketsAtFirst = table.Totals().buckets;
+    const auto publishGrowth = [&](std::uint32_t previousBuckets) {
+        const auto keptBefore = recorder.OpenKeptBytes();
+        table.Publish(recorder);
+        const auto expected = (static_cast<std::size_t>(table.Totals().buckets) + previousBuckets) * ShaderRecompiler::DeviceImageTableAbi::BucketBytes;
+        Require(recorder.OpenKeptBytes() - keptBefore == expected, "a grown bindless table publication did not charge its staging upload and the retired table to the recorder");
+    };
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x711u), Groups);
     recorder.OweHostRead();
     recorder.Submit();
@@ -888,7 +894,7 @@ void growthTests(const Device& device) {
         grownImage[record] = record % DistinctImages;
         grownMode[record] = RecordMode(record);
         if (record + 1u != Middle) continue;
-        table.Publish(recorder);
+        publishGrowth(bucketsAtFirst);
         bucketsAtMiddle = table.Totals().buckets;
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[1], 0x722u), Groups);
         recorder.OweHostRead();
@@ -896,7 +902,7 @@ void growthTests(const Device& device) {
         middleImage = grownImage;
         middleMode = grownMode;
     }
-    table.Publish(recorder);
+    publishGrowth(bucketsAtMiddle);
     const auto bucketsAtEnd = table.Totals().buckets;
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[2], 0x733u), Groups);
     recorder.OweHostRead();
