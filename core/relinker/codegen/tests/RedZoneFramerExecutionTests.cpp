@@ -16,13 +16,20 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+#if defined(__x86_64__) && (defined(__linux__) || defined(__APPLE__))
 #include <signal.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
 #endif
+#endif
 
-#if (defined(__linux__) || defined(_WIN32)) && (defined(__x86_64__) || defined(_M_X64))
+#if (defined(__linux__) || defined(_WIN32) || defined(__APPLE__)) && (defined(__x86_64__) || defined(_M_X64))
 
 namespace {
 
@@ -75,6 +82,24 @@ LONG CALLBACK clobberBelowRsp(EXCEPTION_POINTERS* exception) {
 }
 #else
 
+#if defined(__APPLE__)
+void clobberBelowRsp(int, siginfo_t*, void* context) {
+    auto* ucontext = static_cast<ucontext_t*>(context);
+    if (ucontext == nullptr || ucontext->uc_mcontext == nullptr) return;
+    auto& registers = ucontext->uc_mcontext->__ss;
+    const auto rip = static_cast<std::uintptr_t>(registers.__rip);
+    const auto base = reinterpret_cast<std::uintptr_t>(arena);
+    if (rip < base || rip >= base + kArenaBytes) {
+        registers.__rflags &= ~static_cast<std::uint64_t>(0x100);
+        outsideSteps = outsideSteps + 1;
+        return;
+    }
+    if (!calibratingSingleStep)
+        std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(registers.__rsp) - 0x80), kClobber, 0x80);
+    steps = steps + 1;
+}
+#else
+
 void clobberBelowRsp(int, siginfo_t*, void* context) {
     auto& registers = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
     const auto rip = static_cast<std::uintptr_t>(registers[REG_RIP]);
@@ -89,6 +114,7 @@ void clobberBelowRsp(int, siginfo_t*, void* context) {
     steps = steps + 1;
 }
 #endif
+#endif
 
 class ExecutableArena {
 public:
@@ -96,7 +122,11 @@ public:
 #ifdef _WIN32
         arena = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
 #else
+#if defined(__APPLE__)
+        const auto mapped = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
         const auto mapped = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
         arena = mapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(mapped);
 #endif
     }
@@ -202,6 +232,19 @@ bool hostHasBmi1() {
     return __builtin_cpu_supports("bmi") != 0;
 }
 
+bool hostHasMovbe() {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    return __get_cpuid(1u, &eax, &ebx, &ecx, &edx) != 0 && (ecx & (1u << 22)) != 0;
+}
+
+bool hostHasAvx() {
+    return __builtin_cpu_supports("avx") != 0;
+}
+
+bool hostHasSse41() {
+    return __builtin_cpu_supports("sse4.1") != 0;
+}
+
 const std::vector<std::uint8_t> FramelessPushes{0x53, 0x41, 0x56, 0x41, 0x57};
 const std::vector<std::uint8_t> FramelessPops{0x41, 0x5f, 0x41, 0x5e, 0x5b, 0xc3};
 
@@ -250,17 +293,17 @@ std::vector<Leaf> skippedDirectRspLeaves() {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x48, 0x89, 0x74, 0x24, 0xf0,
             0xc4, 0xe1, 0xf9, 0x6e, 0xc4, 0xc4, 0xc1, 0xf9, 0x7e, 0xc0, 0x49, 0x8b, 0x00,
             0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3,
-        }, kA},
+        }, kA, hostHasAvx()},
         {"leaf reading rsp through pinsrq", {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x48, 0x89, 0x74, 0x24, 0xf0,
             0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc4, 0x01, 0x66, 0x49, 0x0f, 0x3a, 0x16, 0xc0, 0x01, 0x49, 0x8b, 0x00,
             0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3,
-        }, kA},
+        }, kA, hostHasSse41()},
         {"leaf reading rsp through movbe", {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x4c, 0x8d, 0x4c, 0x24, 0xf0,
             0x49, 0x0f, 0x38, 0xf1, 0x21, 0x4d, 0x0f, 0x38, 0xf0, 0x01, 0x48, 0x89, 0x74, 0x24, 0xf0, 0x49, 0x8b, 0x00,
             0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3,
-        }, kA},
+        }, kA, hostHasMovbe()},
         {"leaf writing rsp through immediate imul", {
             0x53, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x3c, 0x24, 0x4c, 0x8d, 0x4c, 0x24, 0xf0,
             0x4d, 0x8d, 0x41, 0x10, 0x4d, 0x89, 0x01, 0x49, 0x6b, 0x21, 0x01, 0x48, 0x8b, 0x04, 0x24,
@@ -495,7 +538,7 @@ Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std
     require(framing.Report.Framed == leaves.size(), "only " + std::to_string(framing.Report.Framed) + " of " + std::to_string(leaves.size()) + " leaves were framed");
     for (std::size_t index = 0; index < leaves.size(); ++index) {
         if (!leaves[index].HostRuns) {
-            std::cout << leaves[index].Name << ": framed but not executed, this CPU cannot execute an instruction in it\n";
+            std::cout << leaves[index].Name << ": framed but not executed, the host CPUID does not report bmi1\n";
             continue;
         }
         const auto calm = run(image.Starts[index], false);
@@ -512,6 +555,10 @@ void verifySkippedLeaves(const std::vector<Leaf>& leaves) {
     const auto image = place(leaves);
     const auto framing = load(image, true);
     for (std::size_t index = 0; index < leaves.size(); ++index) {
+        if (!leaves[index].HostRuns) {
+            std::cout << leaves[index].Name << ": left unframed but not executed, this CPU cannot execute an instruction in it\n";
+            continue;
+        }
         const auto executed = run(image.Starts[index], false);
         require(executed.Result == leaves[index].Expected,
                 std::string(leaves[index].Name) + ": returned " + hex(executed.Result) + " after framing pass, not " + hex(leaves[index].Expected));
@@ -555,7 +602,11 @@ int main() {
 #else
 
 int main() {
-    std::cout << "skipped: the red-zone framer execution tests require x86-64 Linux or Windows\n";
+#if defined(__APPLE__) && defined(__aarch64__)
+    std::cout << "skipped, an arm64 build cannot execute x86-64 guest code\n";
+#else
+    std::cout << "skipped, the red-zone framer execution tests require an x86-64 Linux, Windows or macOS build\n";
+#endif
     return 77;
 }
 

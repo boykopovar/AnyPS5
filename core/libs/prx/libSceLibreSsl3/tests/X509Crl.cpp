@@ -13,8 +13,21 @@
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -918,6 +931,80 @@ void TestTimes() {
     }
 }
 
+class TwoPages {
+public:
+    TwoPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        data = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0);
+        page = static_cast<std::size_t>(pageSize);
+        void* mapped = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        data = static_cast<unsigned char*>(mapped);
+#endif
+    }
+    ~TwoPages() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, page * 2);
+#endif
+    }
+    TwoPages(const TwoPages&) = delete;
+    TwoPages& operator=(const TwoPages&) = delete;
+    void Protect(std::size_t pageIndex, bool noAccess) {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data + page * pageIndex, page, noAccess ? PAGE_NOACCESS : PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data + page * pageIndex, page, noAccess ? PROT_NONE : PROT_READ) == 0);
+#endif
+    }
+    unsigned char* Data() const { return data; }
+    std::size_t PageSize() const { return page; }
+
+private:
+    unsigned char* data = nullptr;
+    std::size_t page = 0;
+};
+
+bool FreeFaults(LibreSsl3X509Crl* crl) {
+    try {
+        X509_CRL_free_nid_postfix(crl);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void TestFreeGuestPointer() {
+    Require(FreeFaults(reinterpret_cast<LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
+
+    {
+        TwoPages pages;
+        auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data() + pages.PageSize() - offsetof(LibreSsl3X509Crl, flags));
+        crl->references = 2;
+        pages.Protect(1, true);
+        X509_CRL_free_nid_postfix(crl);
+        Require(crl->references == 1);
+    }
+
+    {
+        TwoPages pages;
+        auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data());
+        crl->references = 2;
+        pages.Protect(0, false);
+        Require(FreeFaults(crl));
+        Require(crl->references == 2);
+    }
+}
+
 void TestArgumentErrors() {
     const Bytes der = BuildCrl(Join({TbsHead(), UtcTime("240201000000Z")}));
     const unsigned char* input = der.data();
@@ -1421,6 +1508,7 @@ int main() {
     TestMalformed();
     TestTimes();
     TestArgumentErrors();
+    TestFreeGuestPointer();
     TestReferenceCountedFree();
     TestReusedOutput();
     TestAllocationFailures();
