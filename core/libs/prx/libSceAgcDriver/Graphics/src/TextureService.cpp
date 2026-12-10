@@ -1236,8 +1236,8 @@ std::uint64_t TextureService::PresentSerial(Recorder& recorder) {
     const auto counts = table.Totals();
     std::lock_guard lock(mutex);
     if (counts.rings == lastRings) return 0u;
-    lastRings = counts.rings;
     recorder.Submit();
+    lastRings = counts.rings;
     return recorder.Submissions();
 }
 
