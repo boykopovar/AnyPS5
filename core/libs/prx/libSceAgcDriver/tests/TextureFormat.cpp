@@ -1,3 +1,4 @@
+#include "AllocationCounter.hpp"
 #include "GraphicsTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -418,7 +419,23 @@ void guestFormatLookupTests() {
 
 }
 
+void RunSampledFormatMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    Context context{};
+    static_cast<void>(SampledTextureFormat(context, 129));
+    static_cast<void>(TextureRepackFor(43));
+    BeginAllocationCount_nid_no_patch();
+    for (int index = 0; index < 32; ++index) {
+        static_cast<void>(SampledTextureFormat(context, 129));
+        static_cast<void>(TextureRepackFor(43));
+    }
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0, "a sampled texture format that resolves must build no failure message: 64 lookups allocated " + std::to_string(allocations) + " times");
+#endif
+}
+
 void RunTextureFormatTests() {
+    RunSampledFormatMessageTests();
     srgbDecodeTests();
     srgbTwinTests();
     scaledFormatTests();
