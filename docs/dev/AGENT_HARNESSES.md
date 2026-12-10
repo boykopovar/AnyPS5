@@ -16,8 +16,22 @@ AGENTS.md is the source. A tool-specific file only points to it. A copy of the r
 | OpenAI Codex | AGENTS.md from the Git root down to the working directory. The total is capped at 32 KiB by default (`project_doc_max_bytes`), and a directory's `AGENTS.override.md` takes priority over its `AGENTS.md`. | None. Keep AGENTS.md well under the cap. |
 | GitHub Copilot | AGENTS.md; support varies by client. In VS Code, an AGENTS.md outside the workspace root is off by default. | None. |
 | Gemini CLI | `GEMINI.md` by default; the file names are set by `context.fileName` in `settings.json` | In `~/.gemini/settings.json`, or in an uncommitted `.gemini/settings.json` in the clone, set `"context": {"fileName": ["AGENTS.md", "GEMINI.md"]}`. |
+| Aider | Only the files it is told to read | In an uncommitted `.aider.conf.yml` at the root of the clone, set `read: AGENTS.md`, or run `aider --read AGENTS.md`. |
+| Amp | AGENTS.md in the working directory and its parents, and in a subdirectory when it reads a file there | None. |
+| Cline | AGENTS.md, listed in the Rules panel, where each rule can be turned off | Check that the AGENTS.md rule is on. |
+| Goose | AGENTS.md and `.goosehints` at each level, the default of `CONTEXT_FILE_NAMES` | None. |
+| Jules | AGENTS.md at the root of the repository | None. |
+| JetBrains Junie | `.junie/AGENTS.md` first, then the root AGENTS.md | None. |
+| Kiro | AGENTS.md at the workspace root and in subdirectories, always included | None. |
+| opencode | AGENTS.md from the workspace down to the file it reads; `CLAUDE.md` in a directory without AGENTS.md | None. |
+| Qwen Code | `QWEN.md`, and AGENTS.md when the repository has one | None. |
+| Warp | AGENTS.md at the root and in the current directory; `WARP.md` takes priority in the same directory | None. |
+| Windsurf Cascade | AGENTS.md at the workspace root and in subdirectories | None. |
+| Zed | The first file found in this order: `.rules`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md`, `AGENT.md`, AGENTS.md, `CLAUDE.md`, `GEMINI.md` | None. |
 
-Do not commit `CLAUDE.md`, `.github/copilot-instructions.md` or another file named after a tool. [tools/check_conventions.py](../../tools/check_conventions.py) rejects agent-named files and Markdown files outside the documentation paths, but it accepts a file under `docs/dev`, so the check does not catch every agent file. Keep local instruction files out of git, for example with an entry in `.git/info/exclude`. For a harness not listed here, add a row only after its documentation names the file it reads.
+The repository holds one agent file, the root AGENTS.md. [tools/check_conventions.py](../../tools/check_conventions.py) reports any other as `notes-file`: "Notes, investigation and agent files go in the pull request, not in the repository; only the root AGENTS.md is allowed". The checker matches a list of names, so a tool file it does not list, such as `.cursor/rules/*.mdc`, `.gemini/settings.json` or `.clinerules`, passes the check and still breaks the rule. Keep tool files local, for example with an entry in `.git/info/exclude`. For a harness not listed here, add a row only after its documentation names the file it reads.
+
+A local tool file can take priority over AGENTS.md or replace it: `CLAUDE.md` or `CLAUDE.local.md` for Claude Code, `AGENTS.override.md` for Codex, `.junie/AGENTS.md` for Junie, `WARP.md` for Warp, and an earlier name in the Zed list. An agent with such a file works from different rules than the others. *Recommendation:* a local file adds setup to AGENTS.md and does not restate or change its rules; the `CLAUDE.local.md` above only imports it.
 
 ## Agent definitions
 
