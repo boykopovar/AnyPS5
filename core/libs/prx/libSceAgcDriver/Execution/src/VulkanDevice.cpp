@@ -3449,7 +3449,7 @@ bool VulkanDevice::CanWaitUnlocked() const {
 
 std::uint64_t VulkanDevice::SubmitAndEpoch() {
     if (!state->recorder) return 0;
-    if (OpportunisticReap()) state->recorder->ReapForSubmission();
+    if (OpportunisticReap()) state->recorder->Reap();
     return state->recorder->SubmitAndEpoch();
 }
 
