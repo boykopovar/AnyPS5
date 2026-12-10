@@ -93,6 +93,7 @@ PipelineInputRequest LoadRequest(const std::filesystem::path& path, const Pipeli
 struct BuildJob {
     const ShaderRecompiler::RecompileResult* shader = nullptr;
     Graphics::RecordedHeap heap;
+    bool attempted = false;
     VulkanDevice::RetranslatedBuild result{BuildOutcome::Cancelled, {}};
 };
 
@@ -429,13 +430,14 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             job.result = {BuildOutcome::Refused, "the compute module is above APS5_MAX_COMPUTE_SPIRV_WORDS"};
             return;
         }
+        job.attempted = true;
         try {
             job.result = device.BuildRetranslatedCompute(*job.shader, key.second, job.heap);
         } catch (const std::exception& error) {
             job.result = {BuildOutcome::Refused, error.what()};
         }
     });
-    report.builds = jobs.size();
+    report.builds = std::ranges::count_if(jobs, [](const auto* job) { return job->second.attempted; });
     std::vector<GraphicsBuild> graphics(source.graphics.size());
     RunParallel(graphics.size(), workers, [&](std::size_t index) {
         auto& build = graphics[index];
