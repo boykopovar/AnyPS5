@@ -618,6 +618,21 @@ class FixtureBuildTests(unittest.TestCase):
         self.assertNotIn("alpha", output)
         self.assertFalse(any(path.is_file() for path in (self.build / "alpha").glob("alpha_tests*")))
 
+    def test_targets_builds_cleanup_for_an_exact_regex(self):
+        marker = self.build / "cleanup/cleanup.ran"
+        marker.unlink(missing_ok=True)
+        subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+
+        regex = "^beta$"
+        targets = SelectTests.tool("targets", self.build, regex).splitlines()
+        self.assertCountEqual([Path(target).stem for target in targets],
+                              ["beta_tests", "fixture_prepare_tests", "cleanup_tests"])
+        subprocess.run(["ninja", "-C", str(self.build), *targets], check=True, capture_output=True)
+        result = subprocess.run(["ctest", "--test-dir", str(self.build), "-R", regex, "--output-on-failure"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.is_file(), "CTest did not execute the fixture cleanup")
+
     def test_changed_setup_builds_and_runs_its_consumer(self):
         output = self.run_selected("beta/setup.c", self.graph)
         for name in ("beta", "beta_setup", "beta_cleanup"):
