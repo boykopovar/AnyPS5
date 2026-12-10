@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/LogMacros.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -201,6 +202,7 @@ namespace {
 
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
     if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
+    const HostStall::Scope stall(prepared.pending);
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
@@ -1410,7 +1412,7 @@ std::uint64_t HashWords(std::uint64_t hash, std::span<const std::uint32_t> words
 
 }
 
-std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount) {
+std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead) {
     if (!SplitTableCallsEnabled() || request.shader.stage != ShaderRecompiler::ShaderStage::Compute) return nullptr;
     const auto code = request.shader.code;
     if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
@@ -1445,6 +1447,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
 #ifdef __APPLE__
     if (call.constantPointer && DriverDetail::RetargetPs5DriverMemory(*call.constantPointer) != *call.constantPointer) return nullptr;
 #endif
+    if (beforeRead) beforeRead();
     PerformanceTimer reading("Shader.SplitTableCallRead");
     std::vector<ShaderRecompiler::TableCallee> callees;
     try {
@@ -2192,6 +2195,7 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
 PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
+        const HostStall::Scope stall;
         prepared.settled.wait(lock, [&] { return !prepared.deferredPreparing; });
         return std::nullopt;
     }
@@ -2841,6 +2845,7 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
                 if (!prepared.pending) continue;
             }
             prepared.demanded.store(true);
+            const HostStall::Scope stall;
             if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitOwned(prepared);
         }
     }
