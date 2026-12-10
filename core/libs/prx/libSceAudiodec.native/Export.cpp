@@ -335,6 +335,13 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
         }
     }
 
+    const std::size_t bsiSize = instance.codecType == TypeAt9 ? sizeof(info.at9)
+                                : instance.codecType == TypeMp3 ? sizeof(info.mp3) : sizeof(info.m4aac);
+    if (!WritableGuest(localCtrl.pBsiInfo, bsiSize)) return AudiodecErrorInvalidBsiInfoPointer;
+    if (!WritableGuest(localCtrl.pAuInfo, sizeof(auInfo))) return AudiodecErrorInvalidAuInfoPointer;
+    if (!WritableGuest(localCtrl.pPcmItem, sizeof(pcmItem))) return AudiodecErrorInvalidPcmItemPointer;
+    if (!WritableGuest(pcmItem.p_pcm_addr, pcmItem.ui_pcm_size)) return AudiodecErrorInvalidPcmPointer;
+
     std::size_t totalConsumed = 0;
     std::vector<std::uint8_t> totalPcm;
     Audiodec::DecodeResult lastDecoded{};
