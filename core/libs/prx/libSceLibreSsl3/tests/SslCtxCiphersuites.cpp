@@ -15,6 +15,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #ifdef _WIN32
@@ -321,6 +322,21 @@ private:
     std::size_t _size = 0;
 };
 
+void LongList() {
+    MappedContext context;
+    const std::size_t before = liveAllocations;
+    std::string list;
+    while (list.size() <= (std::size_t{1} << 21)) list += "TLS_AES_128_CCM_SHA256:";
+    list += "TLS_AES_256_GCM_SHA384";
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), list.c_str()) == 1);
+    Require(liveAllocations == before + 2);
+    const auto* stack = Stored(context.Ref());
+    Require(stack != nullptr && stack->num == 1 && StoredId(stack, 0) == 0x03001302u);
+    RequireNoError();
+    sk_free_nid_postfix(Stored(context.Ref()));
+    Require(liveAllocations == before);
+}
+
 void UnreadableList() {
     MappedContext context;
     errno = 71;
@@ -429,6 +445,7 @@ int main() {
     AliasNames();
     NullArguments();
     ReallocationFailure();
+    LongList();
     UnreadableList();
     UnreadableAndReadOnlyContext();
     Require(liveAllocations == 0);
