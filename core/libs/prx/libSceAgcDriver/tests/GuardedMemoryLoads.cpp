@@ -104,16 +104,12 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         auto& base = constant(valid ? 0x100u + misalignment : 0u);
         auto& format = constant(FixtureBufferWord3);
         auto& handle = emit(IrOpcode::GetBufferResource, IrType::BufferResource, {&base, &zero, &size, &format});
-<<<<<<< HEAD
-        emit(test.opcode, test.type, {&handle, &zero, &address, &zero, &zero, &enabled});
-=======
         auto* byteOffset = &address;
         if (split) {
             auto& global = emit(IrOpcode::GetBuiltin, IrType::U32, {&constant(static_cast<std::uint32_t>(StageInputKind::GlobalInvocationId)), &constant(split->axis)});
             byteOffset = &emit(IrOpcode::IMul32, IrType::U32, {&global, &constant(4u)});
         }
-        emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
->>>>>>> origin/main
+        emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});
