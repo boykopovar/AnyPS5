@@ -802,6 +802,23 @@ static void TestGuestItems() {
     Clear();
 }
 
+static void TestStaticStringEntries() {
+    Clear();
+    static const unsigned char put[] = "PUT";
+    StringImpl staticPut{3, 3, put, 4};
+    std::vector<String> watched;
+    StringImpl** methods = MakeTable(watched, {"delete"});
+    methods[3] = &staticPut;
+    AppendGuest(Now() + 100, doNotUse, methods, nullptr);
+    Require(staticPut.refCount == 1);
+    Require(watched[0].impl->refCount == 2);
+    Require(CanSkip("PUT"));
+    Require(CanSkip("delete"));
+    Require(!CanSkip("PATCH"));
+    Clear();
+    Require(staticPut.refCount == 1);
+}
+
 static void TestNullArguments() {
     Clear();
     Request request;
@@ -976,7 +993,7 @@ static void TestGuestPointers() {
     }, kAppendSymbol));
     Require(terminatingTablePtr == &terminatingTableItem && terminatingEntry.refCount == 2);
 
-    for (const unsigned badRefCount : {0u, 1u, 3u}) {
+    for (const unsigned badRefCount : {0u, 1u}) {
         StringImpl badRefEntry{badRefCount, 0, nullptr, 4};
         fakeTable[0] = &badRefEntry;
         CrossOriginPreflightResultCacheItem badRefItem{Now() + 60, doNotUse, fakeTable, nullptr};
@@ -1095,6 +1112,7 @@ int main() {
     TestCacheKeys();
     TestExpiry();
     TestGuestItems();
+    TestStaticStringEntries();
     TestNullArguments();
     TestGuestPointers();
     std::puts("libSceNKWebKit CORS preflight tests passed");
