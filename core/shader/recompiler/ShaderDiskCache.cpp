@@ -1564,6 +1564,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_MB",
     "APS5_TRACE_SPECIALIZATION_VARIANTS",
+    "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
 };
 
 const std::vector<std::byte>& switchKey() {
