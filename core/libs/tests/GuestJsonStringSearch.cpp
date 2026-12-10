@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <initializer_list>
 
 using namespace SceJson2;
@@ -45,6 +46,16 @@ int main() {
                 _ZNK3sce4Json6String4findERKS1_m(&missing, &needle, 0) == none && _ZNK3sce4Json6String5rfindERKS1_m(&missing, &needle, none) == none,
             "Missing haystack storage must reject empty and non-empty needles");
     Require(_ZNK3sce4Json6String4findEPKcmm(&text, nullptr, 0, none) == none && _ZNK3sce4Json6String5rfindEPKcmm(&text, nullptr, none, none) == none, "Oversized counts must be rejected before touching the needle");
+    const auto faults = [](auto search) {
+        try {
+            search();
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "faults on") != nullptr;
+        }
+        return false;
+    };
+    Require(faults([&] { _ZNK3sce4Json6String4findEPKcmm(&text, nullptr, 0, 1); }) && faults([&] { _ZNK3sce4Json6String5rfindEPKcmm(&text, nullptr, none, 1); }),
+            "An admitted positive count with a null needle must fault where the reference dereferences it");
     Require(_ZNK3sce4Json6String4findEcm(&text, '\0', 0) == 3 && _ZNK3sce4Json6String4findEcm(&text, 'X', 3) == none && _ZNK3sce4Json6String5rfindEcm(&text, '\0', none) == 3, "Character search must preserve forward C-string and reverse byte semantics");
     Require(_ZNK3sce4Json6String4findEcm(&text, static_cast<char>(0xff), 4) == 5 && _ZNK3sce4Json6String5rfindEcm(&text, static_cast<char>(0xff), none) == 5, "Character search must preserve high-bit byte values");
     char tailBytes[]{'a', 'b', 'X', '\0'};

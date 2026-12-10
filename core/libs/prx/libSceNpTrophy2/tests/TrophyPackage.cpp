@@ -322,6 +322,55 @@ void testProgressAndPlatinum() {
     check(NpTrophy2::CountTrophies(package, 5, isUnlocked).trophies == 0 && NpTrophy2::CountTrophies(package, 5, isUnlocked).Percentage() == 0, "an empty group has trophies");
 }
 
+NpTrophy2Event event(const char* name, std::vector<NpTrophy2EventProperty> properties);
+
+void testEnumStats() {
+    const char definitions[] = R"({"statDefinitionArray":[
+        {"statId":10,"dataType":"enum","aggregation":"latest","enumDefinition":{"sourceId":"colors","enumId":1},"initialValue":"0"},
+        {"statId":20,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"sourceId":"colors","enumId":1},"initialValueArray":[]},
+        {"statId":30,"dataType":"enumStatusSet","aggregation":"eachLatest","enumDefinition":{"sourceId":"statuses","enumId":2},"initialValueArray":[]}]})";
+    const char extraction[] = R"({"statsExtractionRuleArray":[
+        {"condition":{"eventName":"COLOR"},"action":{"input":"$.color","output":{"statId":10}}},
+        {"condition":{"eventName":"COLLECT"},"action":{"input":"$.items","output":{"statId":20}}},
+        {"condition":{"eventName":"COLLECT_REVERSE"},"action":{"input":"$.items","convert":"reverse","output":{"statId":20}}},
+        {"condition":{"eventName":"STATUS"},"action":{"input":"$.available","convert":"default","output":{"statId":30}}},
+        {"condition":{"eventName":"STATUS"},"action":{"input":"$.unavailable","convert":"reverse","output":{"statId":30}}}]})";
+    const char enums[] = R"({"enumArray":[
+        {"enumId":1,"enumValueArray":[{"id":1,"name":"red"},{"id":2,"name":"blue"}]},
+        {"enumId":2,"enumValueArray":[{"id":1,"name":"on"},{"id":2,"name":"off"}]}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
+    check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues.at("blue") == 2,
+          "enum definitions or enum statistics were not read");
+    NpTrophy2::StatStore stats("enum");
+    const auto color = NpTrophy2::ApplyStatRules(rules, event("COLOR", {{"color", std::nullopt, "\"blue\"", true, {}, "blue"}}), stats, InitialUser, 0);
+    check(color.problems.empty() && color.updates.size() == 1 && color.updates[0].value == 2, "an enum value was not stored");
+    const auto collected = NpTrophy2::ApplyStatRules(rules, event("COLLECT", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
+    check(collected.problems.empty() && collected.updates.size() == 1 && collected.updates[0].value == 6 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(6), "a collection set was not stored");
+    const auto added = NpTrophy2::ApplyStatRules(rules, event("STATUS", {{"available", std::nullopt, "[off]", false, {"off"}}}), stats, InitialUser, 0);
+    check(added.problems.empty() && added.updates.size() == 1 && added.updates[0].value == 4, "a status set was not stored");
+    const auto removed = NpTrophy2::ApplyStatRules(rules, event("STATUS", {{"unavailable", std::nullopt, "[off]", false, {"off"}}}), stats, InitialUser, 0);
+    check(removed.problems.empty() && removed.updates.size() == 1 && removed.updates[0].value == 0 && stats.Value(InitialUser, 0, 30) == std::optional<std::uint64_t>(0), "a reverse status set was not cleared");
+    const auto inverse = NpTrophy2::ApplyStatRules(rules, event("COLLECT_REVERSE", {{"items", std::nullopt, "[red,blue]", false, {"red", "blue"}}}), stats, InitialUser, 0);
+    check(inverse.problems.empty() && inverse.updates.size() == 1 && inverse.updates[0].value == 0 && stats.Value(InitialUser, 0, 20) == std::optional<std::uint64_t>(0), "a reverse collection did not clear its ids");
+    const char numericDefinitions[] = R"({"statDefinitionArray":[{"statId":40,"dataType":"uint64","aggregation":"collection"}]})";
+    const char emptyRules[] = R"({"statsExtractionRuleArray":[]})";
+    const auto numericRules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", numericDefinitions}, {"stats_extraction.json", emptyRules}}));
+    bool numericRejected = false;
+    for (const auto& message : numericRules.skipped) if (message.find("stat 40 has aggregation \"collection\" for a non-enum data type") != std::string::npos) numericRejected = true;
+    check(numericRejected, "a numeric collection statistic was accepted");
+    const char scalarMax[] = R"({"statDefinitionArray":[{"statId":50,"dataType":"enum","aggregation":"max","enumDefinition":{"sourceId":"colors","enumId":1}}]})";
+    const auto scalarRules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", scalarMax}, {"stats_extraction.json", emptyRules}}));
+    bool scalarRejected = false;
+    for (const auto& message : scalarRules.skipped) if (message.find("stat 50 has aggregation \"max\" for a scalar enum data type") != std::string::npos) scalarRejected = true;
+    check(scalarRejected, "a scalar enum with the max aggregation was accepted");
+    const char numericLatest[] = R"({"statDefinitionArray":[{"statId":40,"dataType":"uint64","aggregation":"latest"}]})";
+    const char numericReverse[] = R"({"statsExtractionRuleArray":[{"condition":{"eventName":"MOVE"},"action":{"input":"$.points","convert":"reverse","output":{"statId":40}}}]})";
+    const auto reverseRules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", numericLatest}, {"stats_extraction.json", numericReverse}}));
+    bool reverseRejected = false;
+    for (const auto& message : reverseRules.skipped) if (message.find("for MOVE has convert \"reverse\" for a stat that is not an enum set") != std::string::npos) reverseRejected = true;
+    check(reverseRejected && reverseRules.events.empty(), "a reverse conversion on a numeric statistic was accepted");
+}
+
 void testStatRules() {
     const auto rules = NpTrophy2::ParseStatRules(statPackage());
     check(rules.stats.size() == 7 && rules.stats.at(10).type == NpTrophy2::StatType::UInt64 && rules.stats.at(30).type == NpTrophy2::StatType::UInt32 && rules.stats.at(30).maximum == UINT32_MAX &&
@@ -619,6 +668,7 @@ int main() {
     testJson();
     testPackage();
     testProgressAndPlatinum();
+    testEnumStats();
     testStatRules();
     testConditions();
     testStatStore();

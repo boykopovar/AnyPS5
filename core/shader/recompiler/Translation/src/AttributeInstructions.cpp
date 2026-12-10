@@ -67,7 +67,7 @@ void TranslationContext::writeInterpolatedF32(const RdnaInstruction& inst, IrVal
 }
 
 void TranslationContext::vInterpP1F32(const RdnaInstruction& inst) {
-    if (!fragmentShaderBarycentricEnabled && !directedF32Rounding()) {
+    if (hostInterpolated(inst.source1.value) && !directedF32Rounding()) {
         writeInterpolatedF32(inst, ir.Emit(IrOpcode::InterpolateHostP1, IrType::F32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), readOperand(inst.source0, IrType::F32)}));
         return;
     }
@@ -76,7 +76,7 @@ void TranslationContext::vInterpP1F32(const RdnaInstruction& inst) {
 }
 
 void TranslationContext::vInterpP2F32(const RdnaInstruction& inst) {
-    if (fragmentShaderBarycentricEnabled || directedF32Rounding()) {
+    if (!hostInterpolated(inst.source1.value) || directedF32Rounding()) {
         interpolateF32(inst, 1u, *readOperand(inst.destination, IrType::F32));
         return;
     }
