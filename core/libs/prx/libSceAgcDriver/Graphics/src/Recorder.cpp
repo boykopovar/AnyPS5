@@ -4002,7 +4002,50 @@ void Recorder::dropStaleHoldKept() {
 void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
     if (owner == nullptr || bytes == 0) return;
     ensureOpen();
-    if (open->keptOwners.insert(owner).second) open->keptBytes += bytes;
+    if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
+}
+
+void Recorder::KeepBytesWithOutstanding(const void* owner, std::size_t bytes) {
+    if (owner == nullptr || bytes == 0) return;
+    ensureOpen();
+    if (inFlight.empty()) {
+        KeepBytes(owner, bytes);
+        return;
+    }
+    auto& previous = *inFlight.back();
+    const auto [standby, added] = previous.keptOwners.try_emplace(owner, 0);
+    try {
+        open->outstandingKept.emplace_back(owner, previous.serial);
+        try {
+            if (open->keptOwners.try_emplace(owner, bytes).second) open->keptBytes += bytes;
+        } catch (...) {
+            open->outstandingKept.pop_back();
+            throw;
+        }
+    } catch (...) {
+        if (added) previous.keptOwners.erase(standby);
+        throw;
+    }
+    previous.keptBytes -= standby->second;
+    inFlightKeptBytes -= standby->second;
+    standby->second = 0;
+}
+
+void Recorder::ReleaseKeptBytes(const void* owner) noexcept {
+    if (owner == nullptr) return;
+    if (open != nullptr) {
+        if (const auto found = open->keptOwners.find(owner); found != open->keptOwners.end()) {
+            open->keptBytes -= found->second;
+            open->keptOwners.erase(found);
+        }
+    }
+    for (auto& batch : inFlight) {
+        if (const auto found = batch->keptOwners.find(owner); found != batch->keptOwners.end()) {
+            batch->keptBytes -= found->second;
+            inFlightKeptBytes -= found->second;
+            batch->keptOwners.erase(found);
+        }
+    }
 }
 
 void Recorder::BoundKeptBytes() {
@@ -6080,6 +6123,17 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
         }
     }
     batch->discards.clear();
+    for (const auto& [owner, serial] : batch->outstandingKept) {
+        const auto charged = batch->keptOwners.find(owner);
+        if (charged == batch->keptOwners.end() || charged->second == 0 || inFlight.empty() || inFlight.back()->serial != serial) continue;
+        auto& previous = *inFlight.back();
+        const auto standby = previous.keptOwners.find(owner);
+        if (standby == previous.keptOwners.end() || standby->second != 0) continue;
+        standby->second = charged->second;
+        previous.keptBytes += charged->second;
+        inFlightKeptBytes += charged->second;
+        charged->second = 0;
+    }
     removeLabels(*batch);
     if (batch->completionLabelCount != 0) SubtractCount(completionLabels, batch->completionLabelCount);
     if (batch->completionStoreCount != 0) SubtractCount(completionStores, batch->completionStoreCount);

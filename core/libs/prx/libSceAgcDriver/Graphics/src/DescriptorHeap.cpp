@@ -299,6 +299,26 @@ void DescriptorHeap::Release(Array array, std::uint32_t slot, std::uint64_t reti
     slots.live[index] = false;
 }
 
+void DescriptorHeap::Rollback(Array array, std::uint32_t slot) {
+    std::lock_guard lock(mutex);
+    auto& slots = arrays[static_cast<std::size_t>(array)];
+    const auto index = Abi::SlotIndex(slot);
+    if (index == Abi::NullSlot || index >= slots.entries.size() || !slots.live[index] || slots.generations[index] != Abi::SlotGeneration(slot)) {
+        Require(false, std::string("rolled back a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
+    }
+    slots.live[index] = false;
+    recycle(array, index);
+}
+
+void DescriptorHeap::recycle(Array array, std::uint32_t slot) {
+    auto& slots = arrays[static_cast<std::size_t>(array)];
+    slots.free.push_back(slot);
+    slots.entries[slot] = slots.entries[Abi::NullSlot];
+    for (const auto& item : views) write(item, array, slot, 1);
+    slots.generations[slot] = (slots.generations[slot] + 1u) & Abi::GenerationMask;
+    if (slots.generations[slot] == 0u) slots.generations[slot] = 1u;
+}
+
 std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
     std::lock_guard lock(mutex);
     std::uint32_t freed = 0;
@@ -307,12 +327,7 @@ std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
         const auto pending = std::upper_bound(slots.retired.begin(), slots.retired.end(), completedSerial,
             [](std::uint64_t serial, const Retired& item) { return serial < item.serial; });
         for (auto retired = slots.retired.cbegin(); retired != pending; ++retired) {
-            const auto slot = retired->slot;
-            slots.free.push_back(slot);
-            slots.entries[slot] = slots.entries[Abi::NullSlot];
-            for (const auto& item : views) write(item, static_cast<Array>(index), slot, 1);
-            slots.generations[slot] = (slots.generations[slot] + 1u) & Abi::GenerationMask;
-            if (slots.generations[slot] == 0u) slots.generations[slot] = 1u;
+            recycle(static_cast<Array>(index), retired->slot);
             ++freed;
         }
         slots.retired.erase(slots.retired.begin(), pending);
