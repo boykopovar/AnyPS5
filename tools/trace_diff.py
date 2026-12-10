@@ -24,19 +24,21 @@ def select_scene_presents(trace, path, window):
     if start < 0 or count <= 0:
         raise FrameWindowError(f"{path}: a frame window needs a nonnegative start and a positive count")
     end = start + count
-    available = max(0, len(trace.presents) - 1)
+    bounds = trace.frame_boundaries()
+    available = max(0, len(bounds) - 1)
     if end > available:
         raise FrameWindowError(f"{path}: frame window {start}:{count} exceeds the complete frame count of {available}")
-    selected = trace.presents[start:end + 1]
-    if any(selected[index - 1][0] >= selected[index][0] for index in range(1, len(selected))):
-        raise FrameWindowError(f"{path}: selected frames need strictly increasing present timestamps")
-    trace.presents = selected
-    return {"start": start, "count": count, "start_ms": selected[0][0] / 1000, "end_ms": selected[-1][0] / 1000}
+    trace.presents = trace.presents[start:end]
+    trace.window_end = bounds[end]
+    return {"start": start, "count": count, "start_ms": bounds[start] / 1000, "end_ms": bounds[end] / 1000}
 
 
 def digest_capture(path, window):
     trace = trace_digest.load_trace(path)
     selected = select_scene_presents(trace, path, window) if window is not None else None
+    bounds = trace.frame_boundaries()
+    if any(left >= right for left, right in zip(bounds, bounds[1:])):
+        raise FrameWindowError(f"{path}: compared frames need strictly increasing present timestamps")
     return trace_digest.digest(trace, None, None, 0, None), selected
 
 

@@ -3033,6 +3033,38 @@ static void CheckIntegerConversions() {
     *__error_nid_postfix() = 0;
 }
 
+static void CheckConversionEndPointers() {
+    const auto rejects = [](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    auto** const unmapped = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    static char* const readOnly = nullptr;
+    auto** const readOnlyEnd = const_cast<char**>(&readOnly);
+    *__error_nid_postfix() = 71;
+    Require(rejects([&] { strtod_nid_postfix("1.5", unmapped); }) && *__error_nid_postfix() == 71);
+    Require(rejects([&] { strtof_nid_postfix("1.5", unmapped); }));
+    Require(rejects([&] { strtold_nid_postfix("1.5", unmapped); }));
+    Require(rejects([&] { strtod_nid_postfix("nan(5)", unmapped); }));
+    Require(rejects([&] { strtof_nid_postfix("nan(5)", unmapped); }));
+    Require(rejects([&] { strtod_nid_postfix("1.5", readOnlyEnd); }));
+    Require(rejects([&] { strtol_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoul_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoll_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoull_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoimax_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtoumax_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { _Stoul_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { _Stoull_nid_postfix("12", unmapped, 10); }));
+    Require(rejects([&] { strtol_nid_postfix("12", unmapped, 1); }));
+    Require(rejects([&] { strtol_nid_postfix("0b1", unmapped, 0); }));
+    Require(rejects([&] { strtol_nid_postfix("12", readOnlyEnd, 10); }));
+}
+
 static bool Near(double value, double expected, double tolerance) { return std::abs(value - expected) <= tolerance * std::abs(expected); }
 
 static void CheckAsin() {
@@ -5396,6 +5428,7 @@ int main() {
     CheckMissingClassificationExports();
     CheckFloatMathExports();
     CheckIntegerConversions();
+    CheckConversionEndPointers();
     CheckCbrtfConsoleBits();
     CheckCbrtlConsoleBits();
     CheckHypotlConsoleBits();

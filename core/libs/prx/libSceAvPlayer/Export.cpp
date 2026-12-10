@@ -87,7 +87,7 @@ int SceAvPlayerWriteLog(const char* format, VaList* arguments) {
     if (callback) {
         return callback(user_data, format, arguments);
     }
-    return LibcDetail::PrintWindows(format, arguments);
+    return GuestStandardOutputPrint_nid_no_patch(format, arguments);
 }
 
 }

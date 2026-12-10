@@ -2,17 +2,10 @@
 
 #include "prx/libwebrtc/include/GuestString.hpp"
 #include "prx/libwebrtc/include/IpAddress.hpp"
+#include "prx/libwebrtc/include/Sigslot.hpp"
 
 #include <cstddef>
 #include <cstdint>
-
-struct WebRtcSigslotSignal {
-    void* slotDisconnect;
-    void* slotDuplicate;
-    void* connectedSlots[3];
-    void* currentIterator;
-    bool eraseCurrentIterator;
-};
 
 struct WebRtcInterfaceAddress {
     const void* vtable;

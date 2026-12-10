@@ -234,6 +234,25 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertFalse(result["available"])
         self.assertEqual(result["reason"], "API unavailable")
 
+    def test_estimate_cleanup_preserves_refs_owned_by_another_run(self):
+        other_ref = f"{progress_prs.REFS}/other-run/base"
+        self.git("update-ref", other_ref, self.base)
+        owned_refs = []
+
+        def collect(repo, root, namespace=progress_prs.REFS):
+            ref = f"{namespace}/base"
+            self.git("update-ref", ref, self.base)
+            owned_refs.append(ref)
+            raise RuntimeError("fetch stopped after base")
+
+        with patch.object(progress_prs, "collect_open_prs", side_effect=collect):
+            for _ in range(2):
+                result = progress_prs.estimate("owner/repo", self.root)
+                self.assertEqual(result["reason"], "fetch stopped after base")
+        self.assertEqual(self.git("rev-parse", other_ref).stdout.strip(), self.base)
+        self.assertNotEqual(*owned_refs)
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", progress_prs.REFS).stdout.splitlines(), [other_ref])
+
     def test_unavailable_estimate_survives_missing_checkout_cleanup(self):
         missing = self.root / "missing-checkout"
         self.assertFalse(missing.exists())
@@ -374,6 +393,16 @@ class TimestampTests(unittest.TestCase):
             self.assertEqual(progress_prs.timestamp(), "2026-01-02T03:04:05Z")
     def test_timestamp_on_the_live_clock_has_no_offset_suffix(self):
         self.assertRegex(progress_prs.timestamp(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+class MainTests(unittest.TestCase):
+    def test_a_directory_output_is_rejected_before_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(progress_prs, "estimate") as estimate, \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", directory])
+            self.assertEqual(raised.exception.code, 2)
+            estimate.assert_not_called()
 
 
 if __name__ == "__main__":
