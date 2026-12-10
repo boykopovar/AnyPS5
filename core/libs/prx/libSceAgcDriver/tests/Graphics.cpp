@@ -7098,6 +7098,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetQueryPoolResults(VkDevice, VkQueryPool poo
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL mockCmdCopyQueryPoolResults(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {}
+VKAPI_ATTR VkResult VKAPI_CALL mockDeviceWaitIdle(VkDevice) { return VK_SUCCESS; }
 
 PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
     static const std::map<std::string_view, PFN_vkVoidFunction> table{
@@ -7115,6 +7116,7 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkBeginCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockBeginCommandBuffer)},
         {"vkEndCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockEndCommandBuffer)},
         {"vkQueueSubmit", reinterpret_cast<PFN_vkVoidFunction>(mockQueueSubmit)},
+        {"vkDeviceWaitIdle", reinterpret_cast<PFN_vkVoidFunction>(mockDeviceWaitIdle)},
         {"vkCmdCopyBuffer", reinterpret_cast<PFN_vkVoidFunction>(mockCmdCopyBuffer)},
         {"vkCmdPipelineBarrier", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPipelineBarrier)},
         {"vkCmdBeginQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBeginQuery)},
@@ -16432,9 +16434,13 @@ VKAPI_ATTR VkResult VKAPI_CALL retentionQueueSubmit(VkQueue queue, std::uint32_t
     if (fence != VK_NULL_HANDLE) retentionFences.push_back(fence);
     return mockQueueSubmit(queue, count, submits, fence);
 }
+VKAPI_ATTR VkResult VKAPI_CALL retentionDeviceWaitIdle(VkDevice) {
+    return VK_SUCCESS;
+}
 
 PFN_vkVoidFunction VKAPI_CALL retentionProc(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(retentionQueueSubmit);
+    if (std::strcmp(name, "vkDeviceWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(retentionDeviceWaitIdle);
     if (std::strcmp(name, "vkDestroyBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(retentionDestroyBuffer);
     if (std::strcmp(name, "vkCmdBindIndexBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(retentionBindIndex);
     if (std::strcmp(name, "vkCmdBindVertexBuffers") == 0) return reinterpret_cast<PFN_vkVoidFunction>(retentionBindVertex);
@@ -16541,6 +16547,7 @@ void recordedDrawRetentionTests() {
     SharedResourceCache().Clear();
     Require(owned(), "recorded owners were released with their cache entries before completion");
     recorder.Submit();
+    recorder.DrainSubmits();
     Require(retentionFences.size() == 1, "the first replay batch was not submitted");
     const auto hit = DrawWithRecipe(context, state, draw, shaders, {}, *replayed);
     Require(hit.recorded, "the replay draw did not record from its recipe");
@@ -16549,6 +16556,7 @@ void recordedDrawRetentionTests() {
     Require(recorder.Reap(), "the first replay batch was not retired");
     Require(owned(), "recorded owners were released with the first batch while the second still used them");
     recorder.Submit();
+    recorder.DrainSubmits();
     Require(retentionFences.size() == 2, "the second replay batch was not submitted");
     Require(!recorder.Reap() && owned(), "recorded owners were released before the last batch that used them completed");
     mock.signaled.at(retentionFences.back()) = true;

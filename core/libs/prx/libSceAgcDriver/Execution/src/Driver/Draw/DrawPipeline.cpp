@@ -11,6 +11,9 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/OrderedAssembly.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RecordingPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -75,6 +78,10 @@ struct ClearOnExit {
 }
 
 namespace {
+thread_local DrawFinisher* activeFinisher = nullptr;
+thread_local std::uint64_t activeFinisherSeq = 0;
+thread_local bool activeFinisherTurnHeld = false;
+thread_local DrawFinisher::Job activeFinisherCommit;
 thread_local DrawPipeline* committerPipeline = nullptr;
 
 struct DrawThreadFlagsTag {};
@@ -136,29 +143,132 @@ bool DrawFinisher::Overlap() {
     return Graphics::DrawPipelineEnabled();
 }
 
+void DrawFinisher::notePendingWrites(const Pending& held, bool added) {
+    if (held.unknown) {
+        writeFilter.NoteUnknown(added);
+        return;
+    }
+    for (const auto& [first, last] : held.writeSpan()) writeFilter.NoteRange(first, last, added);
+}
+
 bool DrawFinisher::PendingOverlaps(std::uint64_t begin, std::uint64_t end) {
-    if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
+    if (!Busy() || !DrawThreadFlag(FinisherProducerBit) || !writeFilter.MayOverlap(begin, end)) return false;
     std::lock_guard lock(mutex);
-    for (const auto& held : pending) {
+    for (const auto& slot : slots) {
+        const auto& held = slot.held;
         if (held.unknown) return true;
-        for (const auto& [first, last] : held.writes) {
+        for (const auto& [first, last] : held.writeSpan()) {
             if (begin < last && first < end) return true;
         }
     }
     return false;
 }
 
+void DrawFinisher::EnsurePriorVisible(std::uint64_t begin, std::uint64_t end) {
+    if (!DrawThreadFlag(FinisherThreadBit) || activeFinisher == nullptr || activeFinisherTurnHeld) return;
+    if (!activeFinisher->writeFilter.MayOverlap(begin, end)) return;
+    bool needWait = false;
+    {
+        std::lock_guard lock(activeFinisher->mutex);
+        for (const auto& slot : activeFinisher->slots) {
+            if (slot.seq >= activeFinisherSeq) break;
+            if (slot.held.unknown) {
+                needWait = true;
+                break;
+            }
+            for (const auto& [first, last] : slot.held.writeSpan()) {
+                if (begin < last && first < end) {
+                    needWait = true;
+                    break;
+                }
+            }
+            if (needWait) break;
+        }
+    }
+    if (needWait) WaitTurn();
+}
+
+DrawFinisher::LabelLookup lookupFastLabelEntries(const std::array<DrawPipeline::FastLabelEntry, 4>& inlineLabels, std::uint8_t inlineCount, const std::vector<DrawPipeline::FastLabelEntry>& overflow, std::uint64_t address, std::size_t bytes, std::uint64_t& value) {
+    const auto end = address + bytes;
+    const auto check = [&](const DrawPipeline::FastLabelEntry& entry) -> DrawFinisher::LabelLookup {
+        const auto entryEnd = entry.address + entry.size;
+        if (address >= entryEnd || entry.address >= end) return DrawFinisher::LabelLookup::NotHeld;
+        if (address < entry.address || end > entryEnd) return DrawFinisher::LabelLookup::Unknown;
+        value = 0;
+        std::memcpy(&value, entry.bytes.data() + (address - entry.address), bytes);
+        return DrawFinisher::LabelLookup::Value;
+    };
+    for (auto it = overflow.rbegin(); it != overflow.rend(); ++it) {
+        const auto res = check(*it);
+        if (res != DrawFinisher::LabelLookup::NotHeld) return res;
+    }
+    for (std::size_t i = inlineCount; i > 0; --i) {
+        const auto res = check(inlineLabels[i - 1]);
+        if (res != DrawFinisher::LabelLookup::NotHeld) return res;
+    }
+    return DrawFinisher::LabelLookup::NotHeld;
+}
+
+template <typename Holder>
+bool appendFastLabelEntry(Holder& holder, const DrawPipeline::FastLabelEntry& entry) {
+    for (auto& existing : holder.overflowFastLabels) {
+        if (existing.address == entry.address && existing.size == entry.size) {
+            existing.bytes = entry.bytes;
+            existing.opcode = entry.opcode;
+            return false;
+        }
+    }
+    for (std::uint8_t i = 0; i < holder.inlineFastLabelCount; ++i) {
+        auto& existing = holder.inlineFastLabels[i];
+        if (existing.address == entry.address && existing.size == entry.size) {
+            existing.bytes = entry.bytes;
+            existing.opcode = entry.opcode;
+            if (holder.inlineFastLabelCount == 1u && holder.overflowFastLabels.empty()) holder.inlineLabel = entry.bytes;
+            return false;
+        }
+    }
+    if (holder.inlineFastLabelCount == 0u && holder.overflowFastLabels.empty()) {
+        holder.inlineFastLabels[0] = entry;
+        holder.inlineFastLabelCount = 1u;
+        holder.inlineWrite = {entry.address, entry.address + entry.size};
+        holder.hasInlineWrite = true;
+        holder.labelAddress = entry.address;
+        holder.inlineLabel = entry.bytes;
+        holder.inlineLabelSize = entry.size;
+        return true;
+    }
+    if (holder.hasInlineWrite) {
+        holder.writes.push_back(holder.inlineWrite);
+        holder.hasInlineWrite = false;
+    }
+    holder.writes.emplace_back(entry.address, entry.address + entry.size);
+    if (holder.inlineFastLabelCount < holder.inlineFastLabels.size()) {
+        holder.inlineFastLabels[holder.inlineFastLabelCount++] = entry;
+    } else {
+        holder.overflowFastLabels.push_back(entry);
+    }
+    return true;
+}
+
 DrawFinisher::LabelLookup DrawFinisher::PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t& value) {
-    if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return LabelLookup::NotHeld;
+    if (!Busy() || !DrawThreadFlag(FinisherProducerBit) || !writeFilter.MayOverlap(address, address + bytes)) return LabelLookup::NotHeld;
     const auto end = address + bytes;
     std::lock_guard lock(mutex);
-    for (auto held = pending.rbegin(); held != pending.rend(); ++held) {
-        if (held->unknown) return LabelLookup::Unknown;
-        const bool overlaps = std::any_of(held->writes.begin(), held->writes.end(), [&](const Range& range) { return address < range.second && range.first < end; });
+    for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+        const auto& held = it->held;
+        if (held.unknown) return LabelLookup::Unknown;
+        if (held.fastLabelFn != nullptr) {
+            const auto lookup = lookupFastLabelEntries(held.inlineFastLabels, held.inlineFastLabelCount, held.overflowFastLabels, address, bytes, value);
+            if (lookup != LabelLookup::NotHeld) return lookup;
+            continue;
+        }
+        const auto writes = held.writeSpan();
+        const bool overlaps = std::any_of(writes.begin(), writes.end(), [&](const Range& range) { return address < range.second && range.first < end; });
         if (!overlaps) continue;
-        if (held->labelBytes.empty() || address < held->labelAddress || end > held->labelAddress + held->labelBytes.size()) return LabelLookup::Unknown;
+        const auto label = held.labelSpan();
+        if (label.empty() || address < held.labelAddress || end > held.labelAddress + label.size()) return LabelLookup::Unknown;
         value = 0;
-        std::memcpy(&value, held->labelBytes.data() + (address - held->labelAddress), bytes);
+        std::memcpy(&value, label.data() + (address - held.labelAddress), bytes);
         return LabelLookup::Value;
     }
     return LabelLookup::NotHeld;
@@ -166,14 +276,8 @@ DrawFinisher::LabelLookup DrawFinisher::PendingLabel(std::uint64_t address, std:
 
 namespace {
 
-constexpr unsigned PendingWriteBlockShift = 20;
-constexpr std::uint64_t PendingWriteWideBlocks = 256;
 std::atomic<std::uint64_t> pendingBlocksAnswered{0};
 std::atomic<std::uint64_t> pendingBlocksVerified{0};
-
-bool pendingWriteWide(const DrawFinisher::Range& range) {
-    return ((range.second - 1u) >> PendingWriteBlockShift) - (range.first >> PendingWriteBlockShift) >= PendingWriteWideBlocks;
-}
 
 }
 
@@ -189,74 +293,13 @@ DrawFinisher::PendingBlockCounts DrawFinisher::PendingBlockTotals() {
     return {pendingBlocksAnswered.load(std::memory_order_relaxed), pendingBlocksVerified.load(std::memory_order_relaxed)};
 }
 
-void DrawFinisher::countPendingWrites(Pending& held) {
-    held.countedUnknown = held.unknown;
-    held.countedWrites.clear();
-    if (held.unknown) {
-        ++pendingUnknownJobs;
-        return;
-    }
-    held.countedWrites = held.writes;
-    for (const auto& range : held.countedWrites) {
-        if (range.second <= range.first) continue;
-        if (pendingWriteWide(range)) {
-            ++pendingWideRanges;
-            continue;
-        }
-        for (auto block = range.first >> PendingWriteBlockShift; block <= (range.second - 1u) >> PendingWriteBlockShift; ++block) ++pendingWriteBlocks[block];
-    }
-}
-
-void DrawFinisher::uncountPendingWrites(Pending& held) {
-    if (held.countedUnknown) {
-        --pendingUnknownJobs;
-        held.countedUnknown = false;
-        return;
-    }
-    for (const auto& range : held.countedWrites) {
-        if (range.second <= range.first) continue;
-        if (pendingWriteWide(range)) {
-            --pendingWideRanges;
-            continue;
-        }
-        for (auto block = range.first >> PendingWriteBlockShift; block <= (range.second - 1u) >> PendingWriteBlockShift; ++block) {
-            const auto found = pendingWriteBlocks.find(block);
-            if (found != pendingWriteBlocks.end() && --found->second == 0u) pendingWriteBlocks.erase(found);
-        }
-    }
-    held.countedWrites.clear();
-}
-
-bool DrawFinisher::pendingBlocksClear(std::span<const Range> ranges) const {
-    if (pendingUnknownJobs != 0 || pendingWideRanges != 0) return false;
-    for (const auto& range : ranges) {
-        if (range.second <= range.first) continue;
-        if (pendingWriteWide(range)) return false;
-        for (auto block = range.first >> PendingWriteBlockShift; block <= (range.second - 1u) >> PendingWriteBlockShift; ++block) {
-            if (pendingWriteBlocks.contains(block)) return false;
-        }
-    }
-    return true;
-}
-
 bool DrawFinisher::PendingOverlapsAny(std::span<const Range> ranges) {
-    if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
+    if (!Busy() || !DrawThreadFlag(FinisherProducerBit) || !writeFilter.MayOverlapAny(ranges)) return false;
     std::lock_guard lock(mutex);
-    if (PendingWriteBlocks() && pendingBlocksClear(ranges)) {
-        pendingBlocksAnswered.fetch_add(1, std::memory_order_relaxed);
-        if (!VerifyPendingWriteBlocks()) return false;
-        for (const auto& held : pending) {
-            const bool overlaps = held.unknown || std::any_of(held.writes.begin(), held.writes.end(), [&](const Range& written) {
-                return std::any_of(ranges.begin(), ranges.end(), [&](const Range& range) { return range.first < written.second && written.first < range.second; });
-            });
-            if (overlaps) throw std::runtime_error("APS5_VERIFY_PENDING_WRITE_BLOCKS: the pending write blocks answered no overlap, but a pending finisher job writes the ranges or has unknown writes");
-        }
-        pendingBlocksVerified.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    for (const auto& held : pending) {
+    for (const auto& slot : slots) {
+        const auto& held = slot.held;
         if (held.unknown) return true;
-        for (const auto& [first, last] : held.writes) {
+        for (const auto& [first, last] : held.writeSpan()) {
             for (const auto& [begin, end] : ranges) {
                 if (begin < last && first < end) return true;
             }
@@ -265,10 +308,19 @@ bool DrawFinisher::PendingOverlapsAny(std::span<const Range> ranges) {
     return false;
 }
 
+namespace {
+std::size_t pendingKeyBucket(std::uint64_t value) {
+    return static_cast<std::size_t>(((value ^ (value >> 32u)) * 0x9e3779b97f4a7c15ull) >> 56u);
+}
+}
+
 bool DrawFinisher::PendingKey(std::uint64_t key, std::uint64_t shape) {
     if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
+    const bool keyHit = key != 0 && pendingKeyBuckets[pendingKeyBucket(key)].load(std::memory_order_acquire) != 0;
+    const bool shapeHit = shape != 0 && pendingShapeBuckets[pendingKeyBucket(shape)].load(std::memory_order_acquire) != 0;
+    if (!keyHit && !shapeHit) return false;
     std::lock_guard lock(mutex);
-    return std::any_of(pending.begin(), pending.end(), [&](const Pending& held) { return held.key == key || (shape != 0 && held.shape == shape); });
+    return std::any_of(slots.begin(), slots.end(), [&](const Slot& slot) { return slot.held.key == key || (shape != 0 && slot.held.shape == shape); });
 }
 
 namespace {
@@ -315,65 +367,273 @@ bool DrawFinisher::OnFinisherThread() {
     return DrawThreadFlag(FinisherThreadBit);
 }
 
+void DrawFinisher::WaitTurn() {
+    if (!DrawThreadFlag(FinisherThreadBit) || activeFinisher == nullptr || activeFinisherTurnHeld) return;
+    activeFinisher->waitTurn(activeFinisherSeq);
+    activeFinisherTurnHeld = true;
+}
+
+void DrawFinisher::DeferCommit(Job commit) {
+    if (!DrawThreadFlag(FinisherThreadBit) || activeFinisher == nullptr || activeFinisherTurnHeld) {
+        commit();
+        return;
+    }
+    activeFinisherCommit = std::move(commit);
+}
+
+void DrawFinisher::waitTurn(std::uint64_t seq) {
+    if (nextCommitSeq.load(std::memory_order_acquire) == seq) return;
+    for (std::uint32_t spin = 0; spin < 1024u; ++spin) {
+        if (nextCommitSeq.load(std::memory_order_acquire) == seq) return;
+        SpinPause();
+    }
+    std::unique_lock lock(mutex);
+    ++turnWaiters;
+    turn.wait(lock, [&] { return nextCommitSeq.load(std::memory_order_acquire) == seq; });
+    --turnWaiters;
+}
+
+void DrawFinisher::ensureWorkers() {
+    if (running) return;
+    running = true;
+    static const bool robEnabled = std::getenv("APS5_NO_FINISHER_ROB") == nullptr;
+    const std::size_t count = robEnabled ? WorkerCount : 1u;
+    for (std::size_t i = 0; i < count; ++i) {
+        threads[i] = std::thread([this, i] {
+            SetDrawThreadFlag(FinisherThreadBit, true);
+            run(i);
+        });
+    }
+}
+
 void DrawFinisher::Enqueue(Job job) {
-    Enqueue(std::move(job), Pending{});
+    enqueueSlot(std::move(job), Pending{}, false);
 }
 
 void DrawFinisher::Enqueue(Job job, Pending held) {
+    enqueueSlot(std::move(job), std::move(held), false);
+}
+
+void DrawFinisher::EnqueueParallel(Job job, Pending held) {
+    static const bool robEnabled = std::getenv("APS5_NO_FINISHER_ROB") == nullptr;
+    enqueueSlot(std::move(job), std::move(held), robEnabled);
+}
+
+void DrawFinisher::enqueueSlot(Job job, Pending held, bool parallel) {
     SetDrawThreadFlag(FinisherProducerBit, true);
-    constexpr std::size_t depth = 16;
+    constexpr std::size_t depth = 512;
+    std::unique_lock lock(mutex);
+    if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
+    if (slots.size() >= depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
+    while (slots.size() >= depth) {
+        ++waiters;
+        idle.wait(lock);
+        --waiters;
+    }
+    if (held.key != 0) pendingKeyBuckets[pendingKeyBucket(held.key)].fetch_add(1, std::memory_order_release);
+    if (held.shape != 0) pendingShapeBuckets[pendingKeyBucket(held.shape)].fetch_add(1, std::memory_order_release);
+    notePendingWrites(held, true);
+    slots.push_back(Slot{nextEnqueueSeq++, std::move(job), Job{}, std::move(held), nullptr, parallel, false, false});
+    outstanding.fetch_add(1, std::memory_order_release);
+    unpickedAtomic.fetch_add(1, std::memory_order_release);
+    ensureWorkers();
+    if (sleepingWorkers != 0) wake.notify_one();
+}
+
+void DrawFinisher::EnqueueFastLabel(DrawPipeline::FastLabelBatchFn fn, void* context, std::uint32_t queue, std::uint8_t opcode, std::uint64_t address, std::span<const std::byte> bytes) {
+    SetDrawThreadFlag(FinisherProducerBit, true);
+    constexpr std::size_t depth = 512;
+    constexpr std::size_t maxCoalesced = 32;
+    DrawPipeline::FastLabelEntry entry;
+    entry.address = address;
+    entry.size = static_cast<std::uint8_t>(bytes.size());
+    entry.opcode = opcode;
+    if (entry.size != 0) std::memcpy(entry.bytes.data(), bytes.data(), entry.size);
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Job>, ReclaimStorage>();
     const ClearOnExit<Job> clearReclaim{reclaim};
     std::unique_lock lock(mutex);
     if (!ran.empty()) std::swap(ran, reclaim);
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
-    if (jobs.size() >= depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
-    idle.wait(lock, [&] { return jobs.size() < depth; });
-    jobs.push_back(std::move(job));
-    countPendingWrites(held);
-    pending.push_back(std::move(held));
-    outstanding.fetch_add(1, std::memory_order_release);
-    if (!running) {
-        running = true;
-        thread = std::thread([this] {
-            SetDrawThreadFlag(FinisherThreadBit, true);
-            run();
-        });
+    if (!slots.empty() && !slots.back().picked && slots.back().held.fastLabelFn == fn && slots.back().held.fastLabelContext == context && slots.back().held.fastLabelQueue == queue && slots.back().held.inlineFastLabelCount + slots.back().held.overflowFastLabels.size() < maxCoalesced) {
+        if (appendFastLabelEntry(slots.back().held, entry)) writeFilter.NoteRange(entry.address, entry.address + entry.size, true);
+        return;
     }
-    if (sleeping) wake.notify_one();
+    if (slots.size() >= depth && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher full while the enqueuing thread holds the GPU lock");
+    while (slots.size() >= depth) {
+        ++waiters;
+        idle.wait(lock);
+        --waiters;
+    }
+    Pending held;
+    held.unknown = false;
+    held.fastLabelFn = fn;
+    held.fastLabelContext = context;
+    held.fastLabelQueue = queue;
+    static_cast<void>(appendFastLabelEntry(held, entry));
+    notePendingWrites(held, true);
+    slots.push_back(Slot{nextEnqueueSeq++, Job{}, Job{}, std::move(held), nullptr, false, false, false});
+    outstanding.fetch_add(1, std::memory_order_release);
+    unpickedAtomic.fetch_add(1, std::memory_order_release);
+    ensureWorkers();
+    if (sleepingWorkers != 0) wake.notify_one();
 }
 
-void DrawFinisher::run() {
-    NameDriverThread("draw-finish");
-    PerformanceTrace::BindThread("draw finisher");
-    ReserveFinisherCore();
+void DrawFinisher::run(std::size_t workerIndex) {
+    if (workerIndex == 0) {
+        NameDriverThread("draw-finish");
+        PerformanceTrace::BindThread("draw finisher");
+        ReserveFinisherCore();
+    } else {
+        char name[24];
+        std::snprintf(name, sizeof(name), "draw-finish-%zu", workerIndex);
+        NameDriverThread(name);
+    }
+    std::vector<DrawPipeline::FastLabelEntry> batchScratch;
+    const auto runSlotWork = [&](Slot* s, bool isFailed) -> std::exception_ptr {
+        std::exception_ptr err;
+        try {
+            if (!isFailed) {
+                if (s->held.fastLabelFn != nullptr) {
+                    if (s->held.overflowFastLabels.empty()) {
+                        DrawPipeline::Queue0().EnqueueFastLabelBatch(s->held.fastLabelFn, s->held.fastLabelContext, s->held.fastLabelQueue, std::span<const DrawPipeline::FastLabelEntry>(s->held.inlineFastLabels.data(), s->held.inlineFastLabelCount));
+                    } else {
+                        batchScratch.clear();
+                        batchScratch.insert(batchScratch.end(), s->held.inlineFastLabels.begin(), s->held.inlineFastLabels.begin() + s->held.inlineFastLabelCount);
+                        batchScratch.insert(batchScratch.end(), s->held.overflowFastLabels.begin(), s->held.overflowFastLabels.end());
+                        DrawPipeline::Queue0().EnqueueFastLabelBatch(s->held.fastLabelFn, s->held.fastLabelContext, s->held.fastLabelQueue, batchScratch);
+                    }
+                } else if (s->job) {
+                    s->job();
+                }
+            }
+        } catch (...) {
+            err = std::current_exception();
+        }
+        return err;
+    };
+    const auto findPickable = [&]() -> Slot* {
+        if (!slots.empty() && !slots.front().picked) return &slots.front();
+        const std::size_t limit = std::min<std::size_t>(slots.size(), 128u);
+        for (std::size_t i = 1; i < limit; ++i) {
+            if (!slots[i].picked && slots[i].parallel) return &slots[i];
+        }
+        return nullptr;
+    };
     for (;;) {
-        Job* job = nullptr;
+        Slot* slot = nullptr;
+        std::uint64_t seq = 0;
+        bool parallel = false;
         bool failed = false;
-        SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
         {
+            SpinUntil(HandoffSpinWindow(), [&] { return unpickedAtomic.load(std::memory_order_acquire) != 0; });
             std::unique_lock lock(mutex);
-            sleeping = true;
-            wake.wait(lock, [&] { return !jobs.empty(); });
-            sleeping = false;
-            job = &jobs.front();
+            for (;;) {
+                slot = findPickable();
+                if (slot != nullptr) break;
+                ++sleepingWorkers;
+                wake.wait(lock);
+                --sleepingWorkers;
+            }
+            slot->picked = true;
+            unpickedAtomic.fetch_sub(1, std::memory_order_relaxed);
+            seq = slot->seq;
+            parallel = slot->parallel;
             failed = failure != nullptr;
         }
-        std::exception_ptr error;
-        try {
-            if (!failed) (*job)();
-        } catch (...) {
-            error = std::current_exception();
+        activeFinisher = this;
+        activeFinisherSeq = seq;
+        activeFinisherTurnHeld = !parallel;
+        activeFinisherCommit = Job{};
+        std::exception_ptr error = runSlotWork(slot, failed);
+        Job deferredCommit = std::move(activeFinisherCommit);
+        activeFinisherCommit = Job{};
+        activeFinisher = nullptr;
+        activeFinisherTurnHeld = false;
+        bool shouldRetire = false;
+        {
+            std::lock_guard lock(mutex);
+            const auto offset = static_cast<std::size_t>(seq - slots.front().seq);
+            auto& target = slots[offset];
+            target.commitStep = std::move(deferredCommit);
+            target.error = error;
+            target.ready = true;
+            if (!retiring && !slots.empty() && slots.front().ready) {
+                retiring = true;
+                shouldRetire = true;
+            }
         }
-        std::lock_guard lock(mutex);
-        if (error != nullptr && failure == nullptr) failure = error;
-        ran.push_back(std::move(jobs.front()));
-        jobs.pop_front();
-        uncountPendingWrites(pending.front());
-        pending.pop_front();
-        outstanding.fetch_sub(1, std::memory_order_release);
-        idle.notify_all();
+        if (!shouldRetire) continue;
+        for (;;) {
+            Job commitToRun;
+            Slot* nextSerial = nullptr;
+            bool runFailed = false;
+            std::uint64_t serialSeq = 0;
+            Job finishedJob;
+            Pending finishedHeld;
+            {
+                std::lock_guard lock(mutex);
+                if (!slots.empty() && slots.front().ready) {
+                    if (slots.front().error != nullptr && failure == nullptr) failure = slots.front().error;
+                    runFailed = failure != nullptr;
+                    commitToRun = std::move(slots.front().commitStep);
+                } else if (!slots.empty() && !slots.front().picked && !slots.front().parallel) {
+                    nextSerial = &slots.front();
+                    nextSerial->picked = true;
+                    unpickedAtomic.fetch_sub(1, std::memory_order_relaxed);
+                    serialSeq = nextSerial->seq;
+                    runFailed = failure != nullptr;
+                } else {
+                    retiring = false;
+                    if (turnWaiters != 0) turn.notify_all();
+                    if (waiters != 0) idle.notify_all();
+                    if (sleepingWorkers != 0 && findPickable() != nullptr) wake.notify_one();
+                    break;
+                }
+            }
+            std::exception_ptr stepError;
+            if (nextSerial != nullptr) {
+                activeFinisher = this;
+                activeFinisherSeq = serialSeq;
+                activeFinisherTurnHeld = true;
+                activeFinisherCommit = Job{};
+                stepError = runSlotWork(nextSerial, runFailed);
+                activeFinisherCommit = Job{};
+                activeFinisher = nullptr;
+                activeFinisherTurnHeld = false;
+            } else if (commitToRun && !runFailed) {
+                activeFinisher = this;
+                activeFinisherTurnHeld = true;
+                try {
+                    commitToRun();
+                } catch (...) {
+                    stepError = std::current_exception();
+                }
+                activeFinisher = nullptr;
+                activeFinisherTurnHeld = false;
+            }
+            {
+                std::lock_guard lock(mutex);
+                if (stepError != nullptr && failure == nullptr) failure = stepError;
+                finishedJob = std::move(slots.front().job);
+                finishedHeld = std::move(slots.front().held);
+                if (finishedHeld.key != 0) pendingKeyBuckets[pendingKeyBucket(finishedHeld.key)].fetch_sub(1, std::memory_order_release);
+                if (finishedHeld.shape != 0) pendingShapeBuckets[pendingKeyBucket(finishedHeld.shape)].fetch_sub(1, std::memory_order_release);
+                notePendingWrites(finishedHeld, false);
+                const auto nextSeq = slots.front().seq + 1;
+                slots.pop_front();
+                nextCommitSeq.store(nextSeq, std::memory_order_release);
+                outstanding.fetch_sub(1, std::memory_order_release);
+                if (slots.empty() || (!slots.front().ready && (slots.front().picked || slots.front().parallel))) {
+                    retiring = false;
+                    if (turnWaiters != 0) turn.notify_all();
+                    if (waiters != 0) idle.notify_all();
+                    if (sleepingWorkers != 0 && findPickable() != nullptr) wake.notify_one();
+                    break;
+                }
+            }
+        }
+
     }
 }
 
@@ -381,7 +641,11 @@ void DrawFinisher::Settle() {
     if (!Busy() || OnFinisherThread()) return;
     if (GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher settle under the GPU lock");
     std::unique_lock lock(mutex);
-    idle.wait(lock, [&] { return jobs.empty(); });
+    while (!slots.empty()) {
+        ++waiters;
+        idle.wait(lock);
+        --waiters;
+    }
 }
 
 void DrawFinisher::Drain() {
@@ -389,7 +653,11 @@ void DrawFinisher::Drain() {
     if (Busy() && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw finisher drain under the GPU lock");
     SpinUntil(HandoffSpinWindow() * 2, [&] { return outstanding.load(std::memory_order_acquire) == 0; });
     std::unique_lock lock(mutex);
-    if (!jobs.empty()) idle.wait(lock, [&] { return jobs.empty(); });
+    while (!slots.empty()) {
+        ++waiters;
+        idle.wait(lock);
+        --waiters;
+    }
     if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
 }
 
@@ -408,15 +676,15 @@ std::size_t DrawPipeline::Depth() {
     static const std::size_t depth = [] {
         const char* text = std::getenv("APS5_PIPELINED_DRAWS");
         if (std::getenv("APS5_LOCKED_DRAW_PREPARE") != nullptr || std::getenv("APS5_DRAW_DRAIN") != nullptr || std::getenv("APS5_DRAIN_ALL") != nullptr || std::getenv("APS5_NO_WORDWISE_CAPTURE") != nullptr) return std::size_t{0};
-        if (text == nullptr) return std::size_t{128};
+        if (text == nullptr) return std::size_t{1024};
         const auto value = std::strtoull(text, nullptr, 10);
-        return value == 0 ? std::size_t{0} : value == 1 ? std::size_t{8} : static_cast<std::size_t>(std::min<unsigned long long>(value, 256));
+        return value == 0 ? std::size_t{0} : value == 1 ? std::size_t{8} : static_cast<std::size_t>(std::min<unsigned long long>(value, 2048));
     }();
     return depth;
 }
 
 std::size_t DrawPipeline::ResumeDepth() {
-    return Depth() / 2;
+    return (Depth() * 3u) / 4u;
 }
 
 std::size_t DrawPipeline::QueuedItems() {
@@ -444,6 +712,7 @@ namespace {
 struct EpochSince {
     std::atomic<std::uint64_t> token{0};
     std::atomic<std::uint64_t> since{0};
+    std::atomic<bool> bump{true};
 };
 
 std::array<EpochSince, 4096>& epochSinces() {
@@ -451,23 +720,40 @@ std::array<EpochSince, 4096>& epochSinces() {
     return sinces;
 }
 
+std::atomic<std::uint64_t>& lastEpochBumpToken() {
+    static std::atomic<std::uint64_t> token{0};
+    return token;
 }
 
-void DrawPipeline::NoteEpochSince(std::uint64_t token, std::uint64_t since) {
+}
+
+void DrawPipeline::NoteEpochSince(std::uint64_t token, std::uint64_t since, bool bump) {
     auto& slot = epochSinces()[token % epochSinces().size()];
     slot.token.store(0, std::memory_order_relaxed);
     slot.since.store(since, std::memory_order_relaxed);
+    slot.bump.store(bump, std::memory_order_relaxed);
     slot.token.store(token, std::memory_order_release);
+    if (bump) {
+        auto current = lastEpochBumpToken().load(std::memory_order_relaxed);
+        while (token > current && !lastEpochBumpToken().compare_exchange_weak(current, token, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
 }
 
 void DrawPipeline::FollowEpoch(std::uint64_t token) {
     static thread_local std::uint64_t followed = 0;
     if (followed == token) return;
+    const auto prev = followed;
     followed = token;
     const auto& slot = epochSinces()[token % epochSinces().size()];
     const bool noted = slot.token.load(std::memory_order_acquire) == token;
     const auto since = slot.since.load(std::memory_order_relaxed);
-    GuestMemory::BumpCollectEpochSince(noted && slot.token.load(std::memory_order_acquire) == token ? since : 0);
+    const bool bump = slot.bump.load(std::memory_order_relaxed);
+    const bool valid = noted && slot.token.load(std::memory_order_acquire) == token;
+    if (valid && !bump && prev != 0 && prev >= lastEpochBumpToken().load(std::memory_order_acquire)) {
+        GuestMemory::RaiseCollectSince(since);
+        return;
+    }
+    GuestMemory::BumpCollectEpochSince(valid ? since : 0);
 }
 
 unsigned DrawPipeline::Committers() {
@@ -481,11 +767,80 @@ void DrawPipeline::rethrowFailure() {
 }
 
 void DrawPipeline::Enqueue(Commit commit, std::vector<Range> writes, std::uint64_t labelAddress, std::vector<std::byte> labelBytes, std::vector<Range> reads, bool draw) {
-    enqueue({std::move(commit), std::move(writes), labelAddress, std::move(labelBytes), std::move(reads), draw});
+    Item item;
+    item.commit = std::move(commit);
+    item.writes = std::move(writes);
+    item.labelAddress = labelAddress;
+    item.labelBytes = std::move(labelBytes);
+    item.reads = std::move(reads);
+    item.draw = draw;
+    enqueue(std::move(item));
 }
 
-void DrawPipeline::Enqueue(CommitKind kind, Commit commit, std::vector<Range> writes, std::uint64_t labelAddress, std::vector<std::byte> labelBytes, std::vector<Range> reads, bool draw) {
-    enqueue({std::move(commit), std::move(writes), labelAddress, std::move(labelBytes), std::move(reads), draw, false, kind});
+void DrawPipeline::Enqueue(CommitKind kind, Commit commit, std::vector<Range> writes, std::uint64_t labelAddress, std::vector<std::byte> labelBytes, std::vector<Range> reads, bool draw, WavefrontPrepareFn wavefrontPrepare) {
+    Item item;
+    item.commit = std::move(commit);
+    item.wavefrontPrepare = std::move(wavefrontPrepare);
+    item.writes = std::move(writes);
+    item.labelAddress = labelAddress;
+    item.labelBytes = std::move(labelBytes);
+    item.reads = std::move(reads);
+    item.draw = draw;
+    item.kind = kind;
+    enqueue(std::move(item));
+}
+
+void DrawPipeline::EnqueueLabel(CommitKind kind, Commit commit, std::uint64_t address, std::span<const std::byte> bytes) {
+    Item item;
+    item.commit = std::move(commit);
+    item.kind = kind;
+    if (!bytes.empty()) {
+        item.labelAddress = address;
+        item.inlineWrite = {address, address + bytes.size()};
+        item.hasInlineWrite = true;
+        if (bytes.size() <= item.inlineLabel.size()) {
+            item.inlineLabelSize = static_cast<std::uint8_t>(bytes.size());
+            std::memcpy(item.inlineLabel.data(), bytes.data(), item.inlineLabelSize);
+        } else {
+            item.labelBytes.assign(bytes.begin(), bytes.end());
+        }
+    }
+    enqueue(std::move(item));
+}
+
+void DrawPipeline::EnqueueFastLabel(FastLabelBatchFn fn, void* context, std::uint32_t queue, std::uint8_t opcode, std::uint64_t address, std::span<const std::byte> bytes) {
+    FastLabelEntry entry;
+    entry.address = address;
+    entry.size = static_cast<std::uint8_t>(bytes.size());
+    entry.opcode = opcode;
+    if (entry.size != 0) std::memcpy(entry.bytes.data(), bytes.data(), entry.size);
+    EnqueueFastLabelBatch(fn, context, queue, std::span<const FastLabelEntry>(&entry, 1));
+}
+
+void DrawPipeline::EnqueueFastLabelBatch(FastLabelBatchFn fn, void* context, std::uint32_t queue, std::span<const FastLabelEntry> labels) {
+    if (labels.empty()) return;
+    if (DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread()) DrawFinisher::Get().Drain();
+    constexpr std::size_t maxCoalesced = 32;
+    {
+        std::lock_guard lock(mutex);
+        if (!closing && items.size() >= 2 && !items.back().wavefrontClaimed && items.back().fastLabelFn == fn && items.back().fastLabelContext == context && items.back().fastLabelQueue == queue && items.back().inlineFastLabelCount + items.back().overflowFastLabels.size() + labels.size() <= maxCoalesced) {
+            rethrowFailure();
+            for (const auto& entry : labels) {
+                if (appendFastLabelEntry(items.back(), entry)) {
+                    const Range range{entry.address, entry.address + entry.size};
+                    countWrites(std::span<const Range>(&range, 1), true);
+                }
+            }
+            return;
+        }
+    }
+    Item item;
+    item.kind = CommitKind::EndOfPipe;
+    item.fastLabelFn = fn;
+    item.fastLabelContext = context;
+    item.fastLabelQueue = queue;
+    for (const auto& entry : labels) static_cast<void>(appendFastLabelEntry(item, entry));
+    enqueue(std::move(item));
 }
 
 namespace {
@@ -520,7 +875,14 @@ void DrawPipeline::NoteDrawKey(std::uint64_t key, std::uint64_t shape) {
 
 void DrawPipeline::EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes) {
     const auto end = address + bytes.size();
-    enqueue({std::move(commit), {{address, end}}, address, std::move(bytes), {}, false, true, CommitKind::Store});
+    Item item;
+    item.commit = std::move(commit);
+    item.writes = {{address, end}};
+    item.labelAddress = address;
+    item.labelBytes = std::move(bytes);
+    item.store = true;
+    item.kind = CommitKind::Store;
+    enqueue(std::move(item));
 }
 
 void DrawPipeline::enqueue(Item item) {
@@ -542,7 +904,18 @@ void DrawPipeline::enqueue(Item item) {
     rethrowFailure();
     if (closing) {
         lock.unlock();
-        item.commit();
+        if (item.fastLabelFn != nullptr) {
+            if (item.overflowFastLabels.empty()) {
+                item.fastLabelFn(item.fastLabelContext, item.fastLabelQueue, std::span<const FastLabelEntry>(item.inlineFastLabels.data(), item.inlineFastLabelCount));
+            } else {
+                std::vector<FastLabelEntry> batch;
+                batch.insert(batch.end(), item.inlineFastLabels.begin(), item.inlineFastLabels.begin() + item.inlineFastLabelCount);
+                batch.insert(batch.end(), item.overflowFastLabels.begin(), item.overflowFastLabels.end());
+                item.fastLabelFn(item.fastLabelContext, item.fastLabelQueue, batch);
+            }
+        } else if (item.commit) {
+            item.commit();
+        }
         return;
     }
     if (Depth() != 0 && items.size() >= Depth()) {
@@ -552,6 +925,7 @@ void DrawPipeline::enqueue(Item item) {
             ++producersWaiting;
             producerWaits.fetch_add(1, std::memory_order_release);
             idle.wait(lock);
+            --producersWaiting;
         }
         fullWaitNs += elapsedNs(start);
         rethrowFailure();
@@ -559,7 +933,7 @@ void DrawPipeline::enqueue(Item item) {
     depthSum += items.size();
     ++enqueued;
     heldReadRanges.Add(item.reads.size());
-    countWrites(item.writes, true);
+    countWrites(item.writeSpan(), true);
     items.push_back(std::move(item));
     outstanding.fetch_add(1, std::memory_order_release);
     if (!thread.joinable()) {
@@ -645,26 +1019,320 @@ void DrawPipeline::run() {
     ReserveCommitterCore();
     StartCommitterSampler();
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
+    static const bool wavefrontEnabled = std::getenv("APS5_NO_WAVEFRONT") == nullptr;
+    std::vector<FastLabelEntry> fastBatchScratch;
+    std::vector<Item*> waveWindow;
+    std::vector<Item*> waveDrawItems;
+    std::vector<Item*> waveLabels;
+    std::vector<Graphics::WavefrontDrawSpec> waveSpecs;
+    std::vector<Graphics::RecordingPool::PrimaryBatchItem> batchItems;
+    Item* nextItem = nullptr;
+    bool nextRun = false;
+    bool hasNext = false;
     for (;;) {
-        Commit* commit = nullptr;
-        bool isDraw = false;
-        SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
-        {
+        if (wavefrontEnabled && !stopped && outstanding.load(std::memory_order_acquire) >= 2u) {
+            waveWindow.clear();
+            {
+                std::lock_guard lock(mutex);
+                if (!stopped && items.size() >= 2u) {
+                    std::size_t drawCount = 0;
+                    for (std::size_t i = 0; i < items.size() && i < 128u; ++i) {
+                        auto& it = items[i];
+                        if (it.draw && it.wavefrontPrepare) {
+                            waveWindow.push_back(&it);
+                            ++drawCount;
+                        } else if (it.fastLabelFn != nullptr || it.kind == CommitKind::DmaWrite) {
+                            waveWindow.push_back(&it);
+                        } else {
+                            break;
+                        }
+                    }
+                    if (drawCount < 2u) waveWindow.clear();
+                    else {
+                        for (auto* it : waveWindow) it->wavefrontClaimed = true;
+                    }
+                }
+            }
+            if (!waveWindow.empty()) {
+                hasNext = false;
+                const auto waveStart = commitClock(timed);
+                std::size_t consumed = 0;
+                std::exception_ptr waveFatal;
+                bool waveFailed = false;
+                bool waveShutdown = false;
+                try {
+                    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
+                    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                    if (waveSpecs.size() < waveWindow.size()) waveSpecs.resize(waveWindow.size());
+                    waveDrawItems.clear();
+                    waveLabels.clear();
+                    std::size_t validCount = 0;
+                    std::size_t readyDrawTotal = 0;
+                    {
+                        Graphics::WavefrontMemoScope waveMemoScope;
+                        for (std::size_t i = 0; i < waveWindow.size(); ++i) {
+                            auto* it = waveWindow[i];
+                            if (!it->draw) {
+                                waveLabels.push_back(it);
+                                validCount = i + 1;
+                                continue;
+                            }
+                            if (!waveLabels.empty()) {
+                                bool hazardAfterLabel = false;
+                                const auto drawWrites = it->writeSpan();
+                                for (const auto* lbl : waveLabels) {
+                                    for (const auto& [wBegin, wEnd] : lbl->writeSpan()) {
+                                        for (const auto& [rBegin, rEnd] : it->reads) {
+                                            if (rBegin < wEnd && wBegin < rEnd) {
+                                                hazardAfterLabel = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!hazardAfterLabel) {
+                                            for (const auto& [dwBegin, dwEnd] : drawWrites) {
+                                                if (dwBegin < wEnd && wBegin < dwEnd) {
+                                                    hazardAfterLabel = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (hazardAfterLabel) break;
+                                    }
+                                    if (hazardAfterLabel) break;
+                                }
+                                if (hazardAfterLabel) break;
+                            }
+                            waveSpecs[readyDrawTotal].Reset();
+                            if (!it->wavefrontPrepare(waveSpecs[readyDrawTotal])) break;
+                            waveDrawItems.push_back(it);
+                            ++readyDrawTotal;
+                            validCount = i + 1;
+                        }
+                    }
+                    const std::size_t maxPerGroup = std::clamp<std::size_t>((readyDrawTotal + 3u) / 4u, 2u, 10u);
+                    struct WaveGroup {
+                        std::size_t begin = 0;
+                        std::size_t count = 0;
+                        bool dispatched = false;
+                        std::uint64_t seq = 0;
+                        std::vector<std::shared_ptr<void>> retained;
+                        bool ok = false;
+                    };
+                    std::vector<WaveGroup> groups;
+                    for (std::size_t i = 0; i < readyDrawTotal;) {
+                        const auto startIdx = i;
+                        const auto passKey = waveSpecs[i].passKey;
+                        while (i < readyDrawTotal && waveSpecs[i].ready && waveSpecs[i].passKey == passKey && (i - startIdx) < maxPerGroup) ++i;
+                        groups.push_back({startIdx, i - startIdx, false, 0, {}, false});
+                    }
+                    auto* recorder = Graphics::Recorder::Active();
+                    if ((groups.size() >= 2u || (groups.size() == 1u && readyDrawTotal >= 2u && recorder != nullptr && (!recorder->RenderPassOpen() || !waveLabels.empty()))) && recorder != nullptr) {
+                        const Graphics::Context* ctx = &waveSpecs[0].context;
+                        auto& pool = Graphics::DeviceRecordingPool(*ctx);
+                        Graphics::OrderedAssembly<Graphics::RecordingPool::Result> assembly;
+                        struct DrainAssembly {
+                            std::vector<WaveGroup>& groups;
+                            Graphics::OrderedAssembly<Graphics::RecordingPool::Result>& assembly;
+                            ~DrainAssembly() {
+                                for (auto& g : groups) {
+                                    if (g.dispatched) static_cast<void>(assembly.Take(g.seq));
+                                }
+                            }
+                        } drainAssembly{groups, assembly};
+                        std::size_t inlineGroup = 0;
+                        for (std::size_t g = 1; g < groups.size(); ++g) {
+                            if (groups[g].count < groups[inlineGroup].count) inlineGroup = g;
+                        }
+                        std::vector<bool> groupNeedsFullBarrier(groups.size(), true);
+                        batchItems.clear();
+                        bool prevGroupWroteStorage = true;
+                        for (std::size_t g = 0; g < groups.size(); ++g) {
+                            const bool needFullBarrier = prevGroupWroteStorage || g == 0 || waveSpecs[groups[g].begin].passKey != waveSpecs[groups[g - 1].begin].passKey;
+                            groupNeedsFullBarrier[g] = needFullBarrier;
+                            bool thisGroupWritesStorage = false;
+                            for (std::size_t k = groups[g].begin; k < groups[g].begin + groups[g].count; ++k) {
+                                if (waveSpecs[k].resources != nullptr && !waveSpecs[k].resources->GpuWrites().empty()) {
+                                    thisGroupWritesStorage = true;
+                                    break;
+                                }
+                            }
+                            prevGroupWroteStorage = thisGroupWritesStorage;
+                            if (g == inlineGroup) continue;
+                            groups[g].seq = assembly.Reserve();
+                            groups[g].dispatched = true;
+                            auto* grp = &groups[g];
+                            const auto span = std::span<const Graphics::WavefrontDrawSpec>(waveSpecs.data() + grp->begin, grp->count);
+                            batchItems.push_back({grp->seq, [grp, span, needFullBarrier](VkCommandBuffer cb) {
+                                grp->ok = Graphics::RecordWavefrontGroup(cb, span, grp->retained, needFullBarrier);
+                            }});
+                        }
+                        if (!batchItems.empty()) pool.RecordPrimaryBatch(assembly, batchItems);
+                        Graphics::RecordingPool::Result inlineRes;
+                        {
+                            auto& grp = groups[inlineGroup];
+                            const auto span = std::span<const Graphics::WavefrontDrawSpec>(waveSpecs.data() + grp.begin, grp.count);
+                            const bool needFullBarrier = groupNeedsFullBarrier[inlineGroup];
+                            inlineRes = pool.RecordPrimaryInline([&](VkCommandBuffer cb) {
+                                grp.ok = Graphics::RecordWavefrontGroup(cb, span, grp.retained, needFullBarrier);
+                            });
+                        }
+                        std::vector<std::pair<VkCommandBuffer, std::shared_ptr<void>>> pendingBatch;
+                        std::vector<std::size_t> pendingGroupIndices;
+                        const auto flushPendingBatch = [&] {
+                            if (pendingBatch.empty()) return;
+                            recorder->AppendPrimaryCommandsBatch(pendingBatch);
+                            for (const auto idx : pendingGroupIndices) {
+                                auto& grp = groups[idx];
+                                Graphics::CommitWavefrontRetainOnly(*recorder, std::span<const Graphics::WavefrontDrawSpec>(waveSpecs.data() + grp.begin, grp.count), grp.retained);
+                            }
+                            pendingBatch.clear();
+                            pendingGroupIndices.clear();
+                        };
+                        for (std::size_t g = 0; g < groups.size(); ++g) {
+                            auto& grp = groups[g];
+                            if (grp.dispatched) {
+                                grp.dispatched = false;
+                                auto res = assembly.Take(grp.seq);
+                                if (res.error == nullptr && grp.ok && res.commands != VK_NULL_HANDLE) {
+                                    pendingBatch.emplace_back(res.commands, std::move(res.release));
+                                    pendingGroupIndices.push_back(g);
+                                } else {
+                                    flushPendingBatch();
+                                    for (std::size_t k = grp.begin; k < grp.begin + grp.count; ++k) waveDrawItems[k]->commit();
+                                }
+                            } else {
+                                if (inlineRes.error == nullptr && grp.ok && inlineRes.commands != VK_NULL_HANDLE) {
+                                    pendingBatch.emplace_back(inlineRes.commands, std::move(inlineRes.release));
+                                    pendingGroupIndices.push_back(g);
+                                } else {
+                                    flushPendingBatch();
+                                    for (std::size_t k = grp.begin; k < grp.begin + grp.count; ++k) waveDrawItems[k]->commit();
+                                }
+                            }
+                        }
+                        flushPendingBatch();
+                        for (std::size_t l = 0; l < waveLabels.size();) {
+                            auto* firstLbl = waveLabels[l];
+                            if (firstLbl->fastLabelFn != nullptr) {
+                                const auto fn = firstLbl->fastLabelFn;
+                                void* const fnCtx = firstLbl->fastLabelContext;
+                                const auto fnQueue = firstLbl->fastLabelQueue;
+                                fastBatchScratch.clear();
+                                std::size_t endL = l;
+                                while (endL < waveLabels.size() && waveLabels[endL]->fastLabelFn == fn && waveLabels[endL]->fastLabelContext == fnCtx && waveLabels[endL]->fastLabelQueue == fnQueue) {
+                                    auto* lbl = waveLabels[endL];
+                                    fastBatchScratch.insert(fastBatchScratch.end(), lbl->inlineFastLabels.begin(), lbl->inlineFastLabels.begin() + lbl->inlineFastLabelCount);
+                                    if (!lbl->overflowFastLabels.empty()) fastBatchScratch.insert(fastBatchScratch.end(), lbl->overflowFastLabels.begin(), lbl->overflowFastLabels.end());
+                                    ++endL;
+                                }
+                                fn(fnCtx, fnQueue, fastBatchScratch);
+                                for (std::size_t k = l; k < endL; ++k) {
+                                    for (const auto& [begin, end] : waveLabels[k]->writeSpan()) {
+                                        if (end > begin) GuestMemory::BreakProofsRange(begin, static_cast<std::size_t>(end - begin));
+                                    }
+                                }
+                                l = endL;
+                            } else {
+                                if (firstLbl->commit) firstLbl->commit();
+                                for (const auto& [begin, end] : firstLbl->writeSpan()) {
+                                    if (end > begin) GuestMemory::BreakProofsRange(begin, static_cast<std::size_t>(end - begin));
+                                }
+                                ++l;
+                            }
+                        }
+                        consumed = validCount;
+                    }
+                    for (std::size_t i = 0; i < readyDrawTotal; ++i) waveSpecs[i].Reset();
+                } catch (const std::exception&) {
+                    waveFailed = true;
+                    waveFatal = std::current_exception();
+                    for (auto& spec : waveSpecs) spec.Reset();
+                } catch (const ProcessShutdown&) {
+                    waveShutdown = true;
+                    waveFatal = std::current_exception();
+                    for (auto& spec : waveSpecs) spec.Reset();
+                } catch (...) {
+                    waveFatal = std::current_exception();
+                    for (auto& spec : waveSpecs) spec.Reset();
+                }
+                if (waveFatal != nullptr && !stopped) {
+                    stopped = true;
+                    if (!waveShutdown) Driver::Get().ReportFailure(waveFatal);
+                }
+                if (consumed != 0) {
+                    const auto spent = timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(commitClock(timed) - waveStart).count()) : 0u;
+                    const auto perItem = spent / consumed;
+                    std::lock_guard lock(mutex);
+                    for (std::size_t i = consumed; i < waveWindow.size(); ++i) waveWindow[i]->wavefrontClaimed = false;
+                    for (std::size_t i = 0; i < consumed; ++i) {
+                        countWrites(items.front().writeSpan(), false);
+                        const auto kindIndex = static_cast<std::size_t>(items.front().kind);
+                        kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
+                        kindNs[kindIndex].fetch_add(perItem, std::memory_order_relaxed);
+                        retired.push_back(std::move(items.front()));
+                        items.pop_front();
+                    }
+                    retiredItems.fetch_add(consumed, std::memory_order_release);
+                    commits += consumed;
+                    commitNs += spent;
+                    if (waveFailed) ++commitErrors;
+                    if (waveFatal != nullptr && failure == nullptr) failure = waveFatal;
+                    outstanding.fetch_sub(consumed, std::memory_order_release);
+                    if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
+                        idle.notify_all();
+                    }
+                    continue;
+                }
+                {
+                    std::lock_guard lock(mutex);
+                    for (auto* it : waveWindow) it->wavefrontClaimed = false;
+                }
+            }
+        }
+        Item* active = nextItem;
+        bool runWork = nextRun;
+        if (!hasNext) {
+            SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
             std::unique_lock lock(mutex);
             committerWaiting = true;
             wake.wait(lock, [&] { return !items.empty() || closing; });
             committerWaiting = false;
             if (items.empty()) break;
-            commit = stopped ? nullptr : &items.front().commit;
-            isDraw = items.front().draw;
+            active = &items.front();
+            runWork = !stopped;
         }
+        hasNext = false;
+        const bool isDraw = active->draw;
         const auto start = commitClock(timed);
         std::exception_ptr fatal;
         bool failed = false;
         bool shutdown = false;
         try {
-            if (commit != nullptr) (*commit)();
-            if (!isDraw) GuestMemory::BreakProofs();
+            if (runWork) {
+                if (active->fastLabelFn != nullptr) {
+                    if (active->overflowFastLabels.empty()) {
+                        active->fastLabelFn(active->fastLabelContext, active->fastLabelQueue, std::span<const FastLabelEntry>(active->inlineFastLabels.data(), active->inlineFastLabelCount));
+                    } else {
+                        fastBatchScratch.clear();
+                        fastBatchScratch.insert(fastBatchScratch.end(), active->inlineFastLabels.begin(), active->inlineFastLabels.begin() + active->inlineFastLabelCount);
+                        fastBatchScratch.insert(fastBatchScratch.end(), active->overflowFastLabels.begin(), active->overflowFastLabels.end());
+                        active->fastLabelFn(active->fastLabelContext, active->fastLabelQueue, fastBatchScratch);
+                    }
+                } else if (active->commit) {
+                    active->commit();
+                }
+            }
+            if (!isDraw) {
+                const auto& front = *active;
+                if (front.kind == CommitKind::Other) {
+                    GuestMemory::BreakProofs();
+                } else {
+                    const auto writes = front.writeSpan();
+                    for (const auto& [begin, end] : writes) {
+                        if (end > begin) GuestMemory::BreakProofsRange(begin, static_cast<std::size_t>(end - begin));
+                    }
+                }
+            }
         } catch (const std::exception&) {
             failed = true;
             fatal = std::current_exception();
@@ -682,7 +1350,7 @@ void DrawPipeline::run() {
         bool emptied = false;
         {
             std::lock_guard lock(mutex);
-            countWrites(items.front().writes, false);
+            countWrites(items.front().writeSpan(), false);
             const auto kindIndex = static_cast<std::size_t>(items.front().kind);
             kindCommits[kindIndex].fetch_add(1, std::memory_order_relaxed);
             kindNs[kindIndex].fetch_add(spent, std::memory_order_relaxed);
@@ -695,9 +1363,12 @@ void DrawPipeline::run() {
             if (fatal != nullptr && failure == nullptr) failure = fatal;
             emptied = outstanding.fetch_sub(1, std::memory_order_acq_rel) == 1;
             if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
-                producersWaiting = 0;
-                drainersWaiting = 0;
                 idle.notify_all();
+            }
+            if (!items.empty()) {
+                nextItem = &items.front();
+                nextRun = !stopped;
+                hasNext = true;
             }
         }
         if (emptied && this == &Queue0()) Driver::Get().WakeDormantQueue0();
@@ -740,6 +1411,7 @@ void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* s
         ++drainersWaiting;
         drainWaits.fetch_add(1, std::memory_order_release);
         idle.wait(lock);
+        --drainersWaiting;
     }
     const auto index = static_cast<std::size_t>(reason);
     ++drains[index];
@@ -795,13 +1467,23 @@ std::optional<std::uint64_t> DrawPipeline::PendingLabel(std::uint64_t address, s
         if (lookup == DrawFinisher::LabelLookup::Unknown) return std::nullopt;
     }
     const auto end = address + bytes;
+    if (!writeFilter.MayOverlap(address, end)) return std::nullopt;
     std::lock_guard lock(mutex);
     for (auto item = items.rbegin(); item != items.rend(); ++item) {
-        const bool overlaps = std::any_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return address < range.second && range.first < end; });
+        if (item->fastLabelFn != nullptr) {
+            std::uint64_t fastValue = 0;
+            const auto lookup = lookupFastLabelEntries(item->inlineFastLabels, item->inlineFastLabelCount, item->overflowFastLabels, address, bytes, fastValue);
+            if (lookup == DrawFinisher::LabelLookup::Value) return fastValue;
+            if (lookup == DrawFinisher::LabelLookup::Unknown) return std::nullopt;
+            continue;
+        }
+        const auto writes = item->writeSpan();
+        const bool overlaps = std::any_of(writes.begin(), writes.end(), [&](const Range& range) { return address < range.second && range.first < end; });
         if (!overlaps) continue;
-        if (item->labelBytes.empty() || address < item->labelAddress || end > item->labelAddress + item->labelBytes.size()) return std::nullopt;
+        const auto label = item->labelSpan();
+        if (label.empty() || address < item->labelAddress || end > item->labelAddress + label.size()) return std::nullopt;
         std::uint64_t value = 0;
-        std::memcpy(&value, item->labelBytes.data() + (address - item->labelAddress), bytes);
+        std::memcpy(&value, label.data() + (address - item->labelAddress), bytes);
         return value;
     }
     return std::nullopt;
@@ -813,21 +1495,24 @@ DrawPipeline::QueuedWrite DrawPipeline::StoredBytes(std::uint64_t address, std::
     auto answer = QueuedWrite::None;
     std::lock_guard lock(mutex);
     for (auto item = items.rbegin(); item != items.rend(); ++item) {
-        if (std::none_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return address < range.second && range.first < end; })) continue;
+        const auto writes = item->writeSpan();
+        if (std::none_of(writes.begin(), writes.end(), [&](const Range& range) { return address < range.second && range.first < end; })) continue;
         if (!item->store) return QueuedWrite::Unknown;
         if (out.empty()) {
             answer = QueuedWrite::Stored;
             continue;
         }
-        if (out.size() != bytes || address < item->labelAddress || end > item->labelAddress + item->labelBytes.size()) return QueuedWrite::Unknown;
-        std::memcpy(out.data(), item->labelBytes.data() + (address - item->labelAddress), bytes);
+        const auto label = item->labelSpan();
+        if (out.size() != bytes || address < item->labelAddress || end > item->labelAddress + label.size()) return QueuedWrite::Unknown;
+        std::memcpy(out.data(), label.data() + (address - item->labelAddress), bytes);
         return QueuedWrite::Stored;
     }
     return answer;
 }
 
-void DrawPipeline::countWrites(const std::vector<Range>& writes, bool added) {
+void DrawPipeline::countWrites(std::span<const Range> writes, bool added) {
     for (const auto& range : writes) {
+        writeFilter.NoteRange(range.first, range.second, added);
         const auto found = std::find_if(queuedWrites.begin(), queuedWrites.end(), [&](const auto& entry) { return entry.first == range; });
         if (added) {
             if (found != queuedWrites.end()) ++found->second;
@@ -870,7 +1555,10 @@ DrawPipeline::Watch DrawPipeline::WatchWrites() {
         }
         return watch;
     }
-    for (const auto& item : items) watch.writes.insert(watch.writes.end(), item.writes.begin(), item.writes.end());
+    for (const auto& item : items) {
+        const auto writes = item.writeSpan();
+        watch.writes.insert(watch.writes.end(), writes.begin(), writes.end());
+    }
     return watch;
 }
 
@@ -881,7 +1569,7 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
         hullBegin = std::min(hullBegin, read.first);
         hullEnd = std::max(hullEnd, read.second);
     }
-    const auto overlaps = [&](const std::vector<Range>& writes) {
+    const auto overlaps = [&](std::span<const Range> writes) {
         for (const auto& write : writes) {
             if (write.second <= hullBegin || hullEnd <= write.first) continue;
             if (std::any_of(reads.begin(), reads.end(), [&write](const Range& read) { return read.first < write.second && write.first < read.second; })) return true;
@@ -898,7 +1586,7 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
         Watch& watch;
         ~Unpin() { queue.unpinWatch(watch); }
     } unpin{*this, watch};
-    if (std::any_of(items.begin(), items.end(), [&](const Item& item) { return overlaps(item.writes); })) return true;
+    if (std::any_of(items.begin(), items.end(), [&](const Item& item) { return overlaps(item.writeSpan()); })) return true;
     const auto retiredNow = retiredItems.load(std::memory_order_relaxed);
     if (retiredNow == watch.retired) return false;
     const auto since = retiredNow - watch.retired;
@@ -908,7 +1596,7 @@ bool DrawPipeline::WrittenSince(Watch& watch, const std::vector<Range>& reads) {
     countedLookups.fetch_add(1, std::memory_order_relaxed);
     const auto first = static_cast<std::size_t>(watch.retired - reclaimedItems);
     for (std::size_t index = first; index < first + static_cast<std::size_t>(since); ++index) {
-        if (overlaps(retired[index].writes)) return true;
+        if (overlaps(retired[index].writeSpan())) return true;
     }
     return false;
 }
@@ -919,6 +1607,7 @@ bool DrawPipeline::Busy() const {
 
 bool DrawPipeline::OverlapsAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlapsAny(ranges)) return true;
+    if (!writeFilter.MayOverlapAny(ranges)) return false;
     std::lock_guard lock(mutex);
     for (const auto& [range, count] : queuedWrites) {
         for (const auto& [address, end] : ranges) {
@@ -931,6 +1620,7 @@ bool DrawPipeline::OverlapsAny(std::span<const std::pair<std::uint64_t, std::uin
 bool DrawPipeline::Overlaps(std::uint64_t address, std::size_t bytes) {
     const auto end = address + bytes;
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return true;
+    if (!writeFilter.MayOverlap(address, end)) return false;
     std::lock_guard lock(mutex);
     for (const auto& [range, count] : queuedWrites) {
         if (address < range.second && range.first < end) return true;

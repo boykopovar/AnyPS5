@@ -266,7 +266,7 @@ public:
     std::pair<std::size_t, std::size_t> DrawInputBytes() const;
     std::shared_ptr<Buffer> UnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, VkDeviceSize* offset = nullptr);
     void NoteUnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, std::shared_ptr<Buffer> buffer, VkDeviceSize offset = 0);
-    std::shared_ptr<Buffer> ReusableDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use = SnapshotUse::Storage, std::uint32_t* derived = nullptr, std::uint64_t generation = 0, VkDeviceSize* offset = nullptr, std::size_t from = 0, std::uint32_t* lowest = nullptr, bool mirrored = false);
+    std::shared_ptr<Buffer> ReusableDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use = SnapshotUse::Storage, std::uint32_t* derived = nullptr, std::uint64_t generation = 0, VkDeviceSize* offset = nullptr, std::size_t from = 0, std::uint32_t* lowest = nullptr, bool mirrored = false, bool* evictedDirty = nullptr);
     bool ShorterDrawSnapshotKept(std::uint64_t address, std::size_t bytes, SnapshotUse use) const;
     bool GuestWritesPendingIn(std::uint64_t address, std::size_t bytes) const;
     struct OwnedDrawInputProof {
@@ -282,13 +282,18 @@ public:
     void KeepOwnedDrawInput(std::uint64_t address, std::size_t bytes, const OwnedDrawInputProof& proof, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from = 0, std::uint32_t lowest = 0);
     static constexpr std::size_t ContainingSnapshotProbes = 16;
     void KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t registryGeneration, std::shared_ptr<Buffer> buffer, SnapshotUse use = SnapshotUse::Storage, std::uint32_t derived = 0, std::size_t from = 0, std::uint32_t lowest = 0, bool ownedInsertion = false);
-    static constexpr std::size_t DrawUploadChunk = std::size_t{1} << 20u;
+    static constexpr std::size_t DrawUploadChunk = std::size_t{64} << 20u;
     struct UploadSlice {
         std::shared_ptr<Buffer> buffer;
         VkDeviceSize offset = 0;
         std::byte* bytes = nullptr;
+        std::uint64_t cursor = 0;
+        bool fromRing = false;
     };
     UploadSlice DrawUpload(std::size_t bytes);
+    bool ReusableRingDrawInput(std::uint64_t address, std::size_t bytes, std::size_t from, SnapshotUse use, std::uint64_t registryGeneration, std::shared_ptr<Buffer>& outBuffer, VkDeviceSize& outOffset, std::uint32_t* derived, std::uint32_t* lowest, bool* evictedDirty = nullptr);
+    std::size_t RecordRingDrawInput(std::uint64_t address, std::size_t bytes, std::size_t from, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, VkDeviceSize offset, std::uint64_t cursor);
+    void UpdateRingDrawInputDerived(std::size_t slot, std::uint32_t derived, std::uint32_t lowest);
     static constexpr std::size_t IndexRangeEntries = 16384;
     static constexpr std::size_t KeptIndexRangeIndices = 4096;
     bool KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest = nullptr);
@@ -408,6 +413,10 @@ public:
     std::optional<PendingWriteInfo> DescribePendingWrite(std::uint64_t address, std::size_t bytes, bool classifyReach = false) const;
     // Ends and submits the open batch without waiting.
     void Submit();
+    void DrainSubmits();
+    static void DrainActiveSubmits(VkDevice device = VK_NULL_HANDLE);
+    void AppendPrimaryCommands(VkCommandBuffer commands, std::shared_ptr<void> release);
+    void AppendPrimaryCommandsBatch(std::span<const std::pair<VkCommandBuffer, std::shared_ptr<void>>> segments);
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
     bool SubmitHeld() const;
     // Submits the open batch and returns the serial of the newest submitted batch (0 when nothing was
@@ -523,6 +532,7 @@ public:
     // barriers of its own.
     void RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const std::byte> bytes, std::uint64_t address);
     bool HasQueuedStores() const { return open != nullptr && !open->run.queued.empty(); }
+    bool HasPendingLabels() const { return recordedLabels.load(std::memory_order_acquire) != 0 || recordedWideLabels.load(std::memory_order_acquire) != 0; }
     bool QueuedStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether `overlaps(begin, end)` holds for a queued store's guest range.
     bool AnyQueuedStore(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
@@ -541,7 +551,7 @@ public:
     // label's range as a pending write of the open batch (the flush hook syncs CPU reads), marked
     // as the label's own so it does not count as an overwrite of the entry.
     static constexpr std::size_t LabelTableBytes = 64;
-    void NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue);
+    void NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, std::uint64_t trackerGeneration = 0);
     // Late rule: an entry whose stamp is not newer than the wait's submission is still the value
     // memory will hold, unless a CPU store touched the dword since it was recorded (the table
     // cannot see CPU stores; the title recycles label slots by CPU writes) or a later recorded
@@ -618,6 +628,7 @@ public:
     // when an access overlaps one of that thread's queued labels; it records them. Set once.
     static void SetQueuedLabelRecorder(void (*recorder)());
     static void FailNextSubmitsForTest(unsigned count);
+    static void FailNextAsyncSubmitsForTest(unsigned count);
     static void FailNextDiscardRegistrationsForTest(unsigned count);
     // Whether the lock-free pending-write snapshot (open, in-flight and finishing batches) overlaps
     // the range: false means no recorded work writes it, so a wait on it has nothing to submit.
@@ -842,6 +853,47 @@ private:
         std::uint64_t batch = 0;
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
+    struct SpatialMask {
+        std::array<std::uint64_t, 4> words{};
+        bool empty = true;
+        static constexpr std::uint64_t BlockShift = 16;
+        static constexpr std::uint64_t MaxBlocks = 256;
+
+        static std::uint32_t bitFor(std::uint64_t block) {
+            return static_cast<std::uint32_t>((block ^ (block >> 8)) & 255u);
+        }
+
+        void add(std::uint64_t begin, std::uint64_t end) {
+            if (end <= begin) return;
+            empty = false;
+            const auto first = begin >> BlockShift;
+            const auto last = (end - 1) >> BlockShift;
+            if (last - first >= MaxBlocks) {
+                words.fill(~std::uint64_t{0});
+                return;
+            }
+            for (auto block = first; block <= last; ++block) {
+                const auto bit = bitFor(block);
+                words[bit >> 6] |= std::uint64_t{1} << (bit & 63u);
+            }
+        }
+
+        bool mayOverlap(std::uint64_t begin, std::uint64_t end) const {
+            if (empty || end <= begin) return false;
+            const auto first = begin >> BlockShift;
+            const auto last = (end - 1) >> BlockShift;
+            if (first == last) {
+                const auto bit = bitFor(first);
+                return ((words[bit >> 6] >> (bit & 63u)) & 1u) != 0;
+            }
+            if (last - first >= MaxBlocks) return true;
+            for (auto block = first; block <= last; ++block) {
+                const auto bit = bitFor(block);
+                if (((words[bit >> 6] >> (bit & 63u)) & 1u) != 0) return true;
+            }
+            return false;
+        }
+    };
     struct Batch {
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
@@ -857,6 +909,7 @@ private:
         std::uint32_t validationCount = 0;
         std::vector<std::function<void()>> discards;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+        SpatialMask writeMask;
         std::vector<std::uint64_t> writeNotes;
         std::vector<std::uint64_t> stampedNotes;
         std::vector<std::int16_t> writeValues;
@@ -888,6 +941,7 @@ private:
         bool submitted = false;
         bool guestWork = false;
         std::atomic<bool> submitStarted{false};
+        std::atomic<bool> submitFailed{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
         // (the [syncwait] line reports what a wait's target and the batches ahead of it were).
         std::uint32_t queue = 0xffffffffu;
@@ -942,13 +996,23 @@ private:
             std::uint64_t storedBytes = 0;
             // The stores queued for the batch's run (per-batch runs; see RecordStore), in order.
             struct Queued {
-                VkBuffer buffer;
-                VkDeviceSize offset;
+                VkBuffer buffer = VK_NULL_HANDLE;
+                VkDeviceSize offset = 0;
                 std::vector<std::byte> bytes;
-                std::uint64_t address;
+                std::uint64_t address = 0;
                 VkDeviceAddress dumpTarget = 0;
                 std::uint32_t dumpSegments = 0;
                 std::uint32_t dumpBlocks = 0;
+                std::array<std::byte, 8> inlineBytes{};
+                std::uint8_t inlineSize = 0;
+                std::size_t Size() const { return inlineSize != 0 ? static_cast<std::size_t>(inlineSize) : bytes.size(); }
+                const std::byte* Data() const { return inlineSize != 0 ? inlineBytes.data() : bytes.data(); }
+                std::byte* Data() { return inlineSize != 0 ? inlineBytes.data() : bytes.data(); }
+                void PromoteToHeap() {
+                    if (inlineSize == 0) return;
+                    bytes.assign(inlineBytes.data(), inlineBytes.data() + inlineSize);
+                    inlineSize = 0;
+                }
                 std::uint64_t End() const;
             };
             std::vector<Queued> queued;
@@ -1000,6 +1064,9 @@ private:
         std::vector<KeyStore> keyStores;
         std::vector<std::uint64_t> drawTraceTokens;
         std::unordered_set<std::uint64_t> drawTraceTokenSet;
+        VkCommandBuffer preambleCommands = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> primarySegments;
+        std::vector<VkCommandBuffer> ownSealedCommands;
     };
     struct LabelEntry {
         std::uint32_t value;
@@ -1136,7 +1203,7 @@ private:
     std::uint64_t newestNote(std::uint64_t address, std::size_t bytes, bool reach) const;
     // Appends one range to `batch` (open or in flight) and publishes the snapshot if needed.
     void noteWriteOn(Batch& batch, std::uint64_t address, std::size_t bytes, bool ownLabel = false);
-    void noteLabelOn(Batch& batch, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool behindCompletion = false);
+    void noteLabelOn(Batch& batch, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool behindCompletion = false, std::uint64_t trackerGeneration = 0);
     // Flags the recorded entries of `batch` over [begin, end) as stored by a completion action.
     void markBehindCompletion(const Batch& batch, std::uint64_t begin, std::uint64_t end);
     // Flags the recorded entries of the dwords overlapping [address, end) as overwritten.
@@ -1208,10 +1275,40 @@ private:
     std::uint64_t submissions = 0;
     std::size_t inFlightKeptBytes = 0;
     std::uint64_t writeNoteCount = 0;
+    struct DrawUploadSpan {
+        std::uint64_t serial;
+        VkDeviceSize begin;
+        VkDeviceSize end;
+    };
     std::shared_ptr<Buffer> drawUpload;
     VkDeviceSize drawUploadUsed = 0;
+    VkDeviceSize drawUploadBatchBegin = 0;
+    bool drawUploadBatchUsed = false;
+    std::uint64_t drawUploadHead = 0;
+    std::uint64_t drawUploadEpoch = 0;
+    std::deque<DrawUploadSpan> drawUploadInFlight;
+    struct RingDrawCacheEntry {
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+        std::size_t from = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t registryGeneration = 0;
+        std::uint64_t forgetSerial = 0;
+        std::uint64_t cursor = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t serial = 0;
+        VkDeviceSize offset = 0;
+        std::uint32_t derived = 0;
+        std::uint32_t lowest = 0;
+        SnapshotUse use = SnapshotUse::Vertex;
+        bool valid = false;
+    };
+    std::vector<RingDrawCacheEntry> drawUploadCache;
     std::vector<VkFence> spare;
+    std::vector<VkCommandBuffer> spareCommands;
     std::vector<VkQueryPool> sparePools;
+    VkCommandBuffer acquireCommandBuffer();
+    void recycleCommandBuffer(VkCommandBuffer cb) noexcept;
     mutable AgcDriver::Mutex completedMutex;
     std::array<Completed, CompletedRingSize> completed;
     std::uint64_t newestSubmitted = 0;
@@ -1220,6 +1317,7 @@ private:
     struct DrawSnapshot {
         std::uint64_t generation;
         std::uint64_t registryGeneration;
+        std::uint64_t forgetStamp;
         std::list<DrawSnapshotKey>::iterator recent;
         std::shared_ptr<Buffer> buffer;
         std::uint32_t derived;
@@ -1235,7 +1333,7 @@ private:
     std::map<DrawSnapshotKey, DrawSnapshot> drawSnapshots;
     struct UnwrittenSnapshot {
         std::size_t bytes;
-        std::shared_ptr<Buffer> buffer;
+        std::weak_ptr<Buffer> buffer;
         VkDeviceSize offset = 0;
     };
     std::unordered_map<std::uint64_t, UnwrittenSnapshot> unwrittenSnapshots;
@@ -1248,9 +1346,11 @@ private:
     std::size_t drawInputMirrorBytes = 0;
     void dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
     std::shared_ptr<Buffer> mirrorDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
+    VkCommandBuffer preambleCommands();
     struct IndexRange {
         std::uint64_t generation;
         std::uint64_t registryGeneration;
+        std::uint64_t forgetStamp;
         std::list<DrawSnapshotKey>::iterator recent;
         std::optional<std::uint32_t> highest;
         std::uint32_t lowest;
@@ -1264,6 +1364,8 @@ private:
     mutable bool publishedWriteRangesValid = false;
     void setWriteOnlyHazards(bool present);
     bool hasWriteOnlyHazards = false;
+    struct AsyncSubmitter;
+    std::unique_ptr<AsyncSubmitter> asyncSubmitter;
 };
 
 inline void EmitNvCheckpointToken(VkCommandBuffer commands, AgcDriver::FaultToken token, PFN_vkCmdSetCheckpointNV setCheckpoint) noexcept {

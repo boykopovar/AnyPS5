@@ -1,3 +1,4 @@
+#include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -407,6 +408,118 @@ void MovedForwardedWordReachesStageDataHit(bool libraries) {
     Require(second.empty(), mode + ": a draw through a second moved table drew wrong pixels: " + second);
 }
 
+void MovedVertexTableReusesCachedDraw(bool libraries) {
+    alignas(256) static constexpr std::array<std::uint32_t, 8> VertexTableCode{
+        0xbe8e2108u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+    };
+    struct VertexHeaderStorage {
+        Shader shader{};
+        ShaderUserData userData{};
+        std::array<std::uint16_t, ShaderRegs::AGC_DIRECT_RESOURCE_TYPE_COUNT> direct{};
+        ShaderSemantic semantic{};
+    };
+    alignas(8) static VertexHeaderStorage vertexHeader{};
+    vertexHeader.direct.fill(ShaderRegs::AGC_ILLEGAL_DIRECT_OFFSET);
+    vertexHeader.direct[static_cast<std::size_t>(ShaderRegs::AgcDirectResourceType::PtrVertexBufferTable)] = 0;
+    vertexHeader.direct[static_cast<std::size_t>(ShaderRegs::AgcDirectResourceType::PtrVertexAttribDescTable)] = 2;
+    vertexHeader.semantic.hardware_mapping = 0;
+    vertexHeader.semantic.size_in_elements = 4;
+    vertexHeader.semantic.semantic = 0;
+    vertexHeader.userData.direct_resource_offset = vertexHeader.direct.data();
+    vertexHeader.userData.direct_resource_count = ShaderRegs::AGC_DIRECT_RESOURCE_TYPE_COUNT;
+    vertexHeader.shader.file_header = 0x34333231u;
+    vertexHeader.shader.version = 0x18u;
+    vertexHeader.shader.header_size = sizeof(VertexHeaderStorage);
+    vertexHeader.shader.shader_size = sizeof(VertexTableCode);
+    vertexHeader.shader.code = VertexTableCode.data();
+    vertexHeader.shader.type = 2;
+    vertexHeader.shader.user_data = &vertexHeader.userData;
+    vertexHeader.shader.input_semantics = &vertexHeader.semantic;
+    vertexHeader.shader.num_input_semantics = 1;
+    AgcDriverRegisterShader_nid_postfix(&vertexHeader.shader);
+    Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
+
+    alignas(16) static constexpr std::array<std::array<float, 4>, 3> FullTriangle{{
+        {-1.0f, -1.0f, 0.0f, 1.0f}, {3.0f, -1.0f, 0.0f, 1.0f}, {-1.0f, 3.0f, 0.0f, 1.0f},
+    }};
+    alignas(16) static constexpr std::array<std::array<float, 4>, 3> OffscreenTriangle{{
+        {2.0f, 2.0f, 0.0f, 1.0f}, {3.0f, 2.0f, 0.0f, 1.0f}, {2.0f, 3.0f, 0.0f, 1.0f},
+    }};
+    alignas(16) static constexpr std::array<std::array<std::uint16_t, 4>, 3> HalfTriangle{{
+        {0xbc00u, 0xbc00u, 0x0000u, 0x3c00u}, {0x4200u, 0xbc00u, 0x0000u, 0x3c00u}, {0xbc00u, 0x4200u, 0x0000u, 0x3c00u},
+    }};
+    alignas(16) static std::array<float, 4> Red{1.0f, 0.0f, 0.0f, 0.0f};
+    alignas(32) static std::array<std::array<std::uint32_t, 4>, 8> BufferTables{};
+    alignas(32) static std::array<std::array<std::uint32_t, 4>, 8> AttribTables{};
+    const auto sharp = [](const void* data, std::uint32_t stride, std::uint32_t format) {
+        const auto address = reinterpret_cast<std::uintptr_t>(data);
+        return std::array<std::uint32_t, 4>{
+            static_cast<std::uint32_t>(address),
+            static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u),
+            3u,
+            0x01000facu | (format << 12u),
+        };
+    };
+    for (std::size_t i = 0; i < BufferTables.size(); ++i) {
+        BufferTables[i] = sharp(FullTriangle.data(), 16u, 77u);
+        AttribTables[i] = {0u, 0u, 0u, 0u};
+    }
+    const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
+    constexpr std::byte Kept{0x40};
+    const auto draw = [&](const void* bufferTable, const void* attribTable) {
+        ColorMemory.fill(Kept);
+        auto commands = DrawFrom({Red.data()}, VertexTableCode.data(), PixelCode.data());
+        const auto bt = reinterpret_cast<std::uintptr_t>(bufferTable);
+        const auto at = reinterpret_cast<std::uintptr_t>(attribTable);
+        std::vector<std::uint32_t> patched;
+        patched.insert(patched.end(), commands.begin(), commands.end() - 3);
+        Append(patched, 0x69, {0x206, 0});
+        Append(patched, 0x76, {0x8b, 4u << 1u});
+        Append(patched, 0x76, {0x8c, static_cast<std::uint32_t>(bt)});
+        Append(patched, 0x76, {0x8d, static_cast<std::uint32_t>(bt >> 32u)});
+        Append(patched, 0x76, {0x8e, static_cast<std::uint32_t>(at)});
+        Append(patched, 0x76, {0x8f, static_cast<std::uint32_t>(at >> 32u)});
+        patched.insert(patched.end(), commands.end() - 3, commands.end());
+        Packet packet{patched.data(), static_cast<std::uint32_t>(patched.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the vertex-table draw submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(ColorMemory.data()), ColorMemory.size());
+        return AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    };
+    const auto drawnCount = [&] {
+        std::size_t drawn = 0;
+        for (std::size_t at = 0; at < ColorMemory.size(); at += 4) {
+            if (ColorMemory[at] != Kept || ColorMemory[at + 1] != Kept || ColorMemory[at + 2] != Kept || ColorMemory[at + 3] != Kept) ++drawn;
+        }
+        return drawn;
+    };
+
+    const auto start = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    AgcDriver::DriverDetail::DrawEntryCounters counters{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        counters = draw(BufferTables[i].data(), AttribTables[i].data());
+        Require(drawnCount() != 0, mode + ": vertex-table teaching draw wrote no pixels");
+    }
+    const auto beforeRelocated = counters;
+    BufferTables[4] = sharp(OffscreenTriangle.data(), 16u, 77u);
+    counters = draw(BufferTables[4].data(), AttribTables[4].data());
+    Require(counters.hits == beforeRelocated.hits + 1 && counters.inserts == beforeRelocated.inserts, mode + ": a moved vertex buffer table with a new vertex buffer base did not reuse the cached draw (" + std::to_string(counters.hits - beforeRelocated.hits) + " hits, " + std::to_string(counters.inserts - beforeRelocated.inserts) + " inserts)");
+    Require(drawnCount() == 0, mode + ": a relocated vertex-table draw still read from the donor vertex buffer instead of the patched base address");
+
+    const auto beforeFull = counters;
+    BufferTables[5] = sharp(FullTriangle.data(), 16u, 77u);
+    counters = draw(BufferTables[5].data(), AttribTables[5].data());
+    Require(counters.hits == beforeFull.hits + 1 && counters.inserts == beforeFull.inserts, mode + ": a second moved vertex buffer table did not reuse the cached draw");
+    Require(drawnCount() != 0, mode + ": a second relocated vertex-table draw did not render the patched vertex buffer");
+
+    const auto beforeFormatChange = counters;
+    BufferTables[6] = sharp(HalfTriangle.data(), 8u, 71u);
+    counters = draw(BufferTables[6].data(), AttribTables[6].data());
+    Require(counters.hits == beforeFormatChange.hits, mode + ": a vertex buffer table whose format and stride changed reused the cached draw");
+    Require(drawnCount() != 0, mode + ": a vertex-table draw after a format/stride change did not render the new vertex buffer");
+    Require(counters.lookups > start.lookups, mode + ": vertex-table draws were not counted");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -437,6 +550,7 @@ int main(int argc, char** argv) {
         RelocatedDrawsReuseTheirRecipe(libraries);
         UnrelocatedAliasesStayOut(libraries);
         MovedForwardedWordReachesStageDataHit(libraries);
+        MovedVertexTableReusesCachedDraw(libraries);
         if (std::getenv("APS5_VERIFY_DRAW_RECIPE") != nullptr) {
             const auto counters = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
             Require(counters.verifyDecodeMismatches == 0, "the effective relocated draw decode differed from its full decode");

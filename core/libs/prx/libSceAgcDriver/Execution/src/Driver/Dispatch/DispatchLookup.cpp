@@ -5,7 +5,7 @@
 
 namespace AgcDriver::DriverDetail {
 
-void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering) {
+void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, std::uint64_t shapeKey, std::span<const std::uint32_t> userData) {
     if (!noDispatchCache) {
 
         static const bool validateUnlocked = std::getenv("APS5_NO_UNLOCKED_VALIDATE") == nullptr;
@@ -13,10 +13,105 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
         ++entryCounters.lookups;
         const auto found = dispatchCache.find(key);
         std::shared_ptr<DispatchEntry> entry = found != dispatchCache.end() ? found->second : nullptr;
-        if (entry == nullptr) ++entryCounters.absent;
+        std::shared_ptr<DispatchEntry> shapeEntry;
+        if (entry == nullptr) {
+            ++entryCounters.absent;
+            if (shapeKey != 0 && !userData.empty() && !stampValidate() && drawRelocationEnabled()) {
+                if (const auto byShape = dispatchByShape.find(shapeKey); byShape != dispatchByShape.end()) shapeEntry = byShape->second;
+            }
+        }
         if (validateUnlocked) cacheLock.unlock();
         phaseTiming.Phase(PhaseLookup);
-        if (entry != nullptr) {
+        if (entry == nullptr && shapeEntry != nullptr) {
+            std::uint64_t imagesFlushed = 0, runsSynced = 0;
+            std::vector<ShaderRecompiler::MemoryRegion> regions;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
+            const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
+            std::optional<SampledReadScope> sampling;
+            for (const auto& variant : shapeEntry->variants) {
+                if (variant == nullptr || variant->compiled == nullptr || variant->linking != nullptr || variant->dispatchUserData.size() != userData.size()) continue;
+                if (variant->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variant->registeredViews)) continue;
+                const auto& was = variant->dispatchUserData;
+                bool canRelocate = true;
+                for (std::size_t w = 0; w < userData.size(); ++w) {
+                    if (userData[w] == was[w]) continue;
+                    if (w >= 64u) {
+                        canRelocate = false;
+                        break;
+                    }
+                    if (((variant->userDataMask >> w) & 1u) == 0) continue;
+                    const bool allowed = was[w] != 0 && userData[w] != 0 && ((((variant->relocatableWords >> w) & 1u) != 0 && ((was[w] ^ userData[w]) & 3u) == 0) || ((variant->valueWords >> w) & 1u) != 0);
+                    if (!allowed) {
+                        canRelocate = false;
+                        break;
+                    }
+                }
+                if (!canRelocate) continue;
+                auto copy = std::make_shared<DispatchVariant>();
+                copy->runs = variant->runs;
+                copy->runBases = variant->runBases;
+                copy->relocatableWords = variant->relocatableWords;
+                copy->userWordsWalked = variant->userWordsWalked;
+                copy->valueWords = variant->valueWords;
+                copy->valueSlots = variant->valueSlots;
+                copy->words = variant->words;
+                copy->shared = variant->shared;
+                copy->forgetSerial = variant->forgetSerial;
+                copy->compiled = variant->compiled;
+                copy->shader = variant->shader;
+                copy->dataPositions = variant->dataPositions;
+                copy->dataSlots = variant->dataSlots;
+                copy->flatBinding = variant->flatBinding;
+                copy->registeredViews = variant->registeredViews;
+                copy->userDataMask = variant->userDataMask;
+                copy->dispatchUserData.assign(userData.begin(), userData.end());
+                const auto& forwarded = variant->compiled->shaderDataUserWords;
+                for (std::uint32_t w = 0; w < userData.size() && w < 64u; ++w) {
+                    if (userData[w] == was[w]) continue;
+                    if (((variant->relocatableWords >> w) & 1u) != 0) {
+                        const auto delta = (static_cast<std::uint64_t>(userData[w]) & ~std::uint64_t{3}) - (static_cast<std::uint64_t>(was[w]) & ~std::uint64_t{3});
+                        for (std::size_t run = 0; run < copy->runs.size() && run < copy->runBases.size(); ++run) {
+                            if (copy->runBases[run] != static_cast<std::int8_t>(w)) continue;
+                            copy->runs[run].first += delta;
+                            copy->runs[run].second += delta;
+                        }
+                    }
+                    for (std::uint32_t slot = 0; slot < forwarded.size(); ++slot) {
+                        if (forwarded[slot] == w) copy->shaderDataPatches.emplace_back(slot, userData[w]);
+                    }
+                    for (const auto& [index, binding, word] : variant->valueSlots) {
+                        if (index == w) copy->descriptorPatches.push_back({binding, word, userData[w]});
+                    }
+                }
+                regions.clear();
+                appendEntryRegions(*copy, regions);
+                liveData.clear();
+                auto result = validateVariant(address, submission.queue, *copy, regions, imagesFlushed, runsSynced, sampling, &liveData);
+                if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) result = validateVariant(address, submission.queue, *copy, regions, imagesFlushed, runsSynced, sampling, &liveData);
+                if (result != EntryOutcome::Equal && result != EntryOutcome::EqualData) continue;
+                applyShaderDataPatches(*copy);
+                compiledResult = copy->compiled;
+                if (result == EntryOutcome::EqualData) {
+                    dataHit = true;
+                    liveWords = copy->words;
+                    for (const auto& [position, value] : liveData) liveWords[position] = value;
+                    regions.clear();
+                    appendEntryRegions(*copy, regions, &liveWords);
+                    compiledResult = patchDataWords(*copy, liveWords);
+                }
+                captured.reserve(memory.size() + regions.size());
+                captured.assign(memory.begin(), memory.end());
+                captured.insert(captured.end(), regions.begin(), regions.end());
+                keepVariant = std::move(copy);
+                cached = true;
+                validated = true;
+                if (!cacheLock.owns_lock()) cacheLock.lock();
+                ++dispatchCacheHits;
+                ++entryCounters.equal;
+                break;
+            }
+            phaseTiming.Phase(PhaseValidate);
+        } else if (entry != nullptr) {
             validated = true;
             const auto& variants = entry->variants;
 

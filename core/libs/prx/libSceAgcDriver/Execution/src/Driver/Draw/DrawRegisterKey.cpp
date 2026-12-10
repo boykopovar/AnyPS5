@@ -236,6 +236,37 @@ bool Driver::sameVertexInfo(const ShaderRecompiler::ShaderVertexStageInfo& a, co
     return true;
 }
 
+bool Driver::sameVertexStructure(const ShaderRecompiler::ShaderVertexStageInfo& a, const ShaderRecompiler::ShaderVertexStageInfo& b) {
+    if (a.resourcesNum != b.resourcesNum || a.fetchAttribReg != b.fetchAttribReg || a.fetchBufferReg != b.fetchBufferReg || a.fetchEmbedded != b.fetchEmbedded || a.paClVsOutCntl != b.paClVsOutCntl || a.pointList != b.pointList || a.pointSize != b.pointSize || a.pointSizeMin != b.pointSizeMin || a.pointSizeMax != b.pointSizeMax || a.depthRemapMode != b.depthRemapMode) return false;
+    for (std::uint32_t i = 0; i < a.resourcesNum && i < a.resources.size(); ++i) {
+        const auto& fa = a.resources[i].fields;
+        const auto& fb = b.resources[i].fields;
+        const auto& x = a.resourcesDst[i];
+        const auto& y = b.resourcesDst[i];
+        if (x.registerStart != y.registerStart || x.registersNum != y.registersNum || x.attrId != y.attrId || x.fetchIndex != y.fetchIndex) return false;
+        const bool nullA = (fa[0] | fa[1] | fa[2] | fa[3]) == 0;
+        const bool nullB = (fb[0] | fb[1] | fb[2] | fb[3]) == 0;
+        if (nullA != nullB) return false;
+        if (nullA) continue;
+        if (fa[3] != fb[3] || (fa[1] & 0xffff0000u) != (fb[1] & 0xffff0000u)) return false;
+        const auto stride = (fa[1] >> 16u) & 0x3fffu;
+        const auto select = (fa[3] >> 28u) & 3u;
+        if (select == 3u) {
+            if (fa[2] != fb[2] && (fa[2] < 16u || fb[2] < 16u)) return false;
+        } else if ((stride != 0 ? select == 2u : select != 0u) && (fa[2] == 0) != (fb[2] == 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Driver::patchVertexAttributes(const ShaderRecompiler::RecompileResult& base, const ShaderRecompiler::ShaderVertexStageInfo& vertex, std::vector<ShaderRecompiler::VertexAttribute>& out) {
+    out = base.vertexAttributes;
+    for (auto& attribute : out) {
+        if (attribute.location < vertex.resourcesNum && attribute.location < vertex.resources.size()) attribute.resource.fields = vertex.resources[attribute.location].fields;
+    }
+}
+
 bool Driver::sameDecode(const DrawDecode& a, const DrawDecode& b) {
     const auto& s = a.state;
     const auto& t = b.state;

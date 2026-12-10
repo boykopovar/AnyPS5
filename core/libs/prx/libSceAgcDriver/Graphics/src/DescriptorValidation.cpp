@@ -33,13 +33,14 @@ void ValidateDescriptorLayout(const Context& context, std::span<const VkDescript
             const auto count = stageTotals[{stage, layout.descriptorType}] += layout.descriptorCount;
             const auto all = stageResources[stage] += layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ? 0u : layout.descriptorCount;
             Require(all <= maxStageResources, "typed heaps exceed per-stage resource capacity");
-            if (layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && count > maxStageStorageBuffers) throw std::runtime_error(DescriptorLimitError("typed heaps exceed per-stage storage buffer capacity", count, maxStageStorageBuffers));
+            if ((layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) && count > maxStageStorageBuffers) throw std::runtime_error(DescriptorLimitError("typed heaps exceed per-stage storage buffer capacity", count, maxStageStorageBuffers));
             if (layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) Require(count <= maxStageSampledImages, "typed heaps exceed per-stage sampled image capacity");
             if (layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) Require(count <= context.limits.maxPerStageDescriptorStorageImages, "typed heaps exceed per-stage storage image capacity");
             if (layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER && count > maxStageSamplers) throw std::runtime_error(DescriptorLimitError("typed heaps exceed per-stage sampler capacity", count, maxStageSamplers));
         }
     }
     if (heapTotals[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] > maxSetStorageBuffers) throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set storage buffer capacity", heapTotals[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER], maxSetStorageBuffers));
+    if (heapTotals[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC] > context.limits.maxDescriptorSetStorageBuffersDynamic) throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set dynamic storage buffer capacity", heapTotals[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC], context.limits.maxDescriptorSetStorageBuffersDynamic));
     Require(heapTotals[VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE] <= maxSetSampledImages && heapTotals[VK_DESCRIPTOR_TYPE_STORAGE_IMAGE] <= context.limits.maxDescriptorSetStorageImages, "typed heaps exceed descriptor set capacity");
     if (heapTotals[VK_DESCRIPTOR_TYPE_SAMPLER] > maxSetSamplers) throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set sampler capacity", heapTotals[VK_DESCRIPTOR_TYPE_SAMPLER], maxSetSamplers));
 }

@@ -291,6 +291,8 @@ public:
     bool LayoutUpdateAfterBind() const;
     std::span<const VkDescriptorBindingFlags> LayoutBindingFlags() const { return layoutBindingFlags; }
     VkDescriptorSetLayout FragmentLayout() const { return fragment.layout; }
+    VkDescriptorSet Set() const { return _set; }
+    VkDescriptorSet FragmentSet() const { return fragment.set; }
     bool SplitSets() const { return splitSets; }
     PipelineSetLayouts SetLayouts() const { return {_layout, fragment.layout, splitSets, layoutKey, fragmentLayoutKey}; }
     void RequireGuestBuffers() const { requireGuestBuffers(); }
@@ -313,7 +315,13 @@ public:
         VkDescriptorSetLayout fragmentLayout = VK_NULL_HANDLE;
         DescriptorCache::SetAllocation fragmentAllocation;
         DescriptorCache::SetAllocation allocation;
+        bool dynamicOnly = false;
+        VkDescriptorSet cachedSet = VK_NULL_HANDLE;
+        VkDescriptorSet cachedFragmentSet = VK_NULL_HANDLE;
+        std::shared_ptr<DrawBindings> kept;
+        std::array<std::vector<std::uint32_t>, 2> dynamicOffsets;
         std::vector<Snapshot> snapshots;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> movedWrites;
         ~DrawBindings();
     };
     struct MovedBuffer {
@@ -324,6 +332,7 @@ public:
         VkBuffer inPlace = VK_NULL_HANDLE;
         VkDeviceSize inPlaceOffset = 0;
         std::uint32_t adjustment = 0;
+        bool written = false;
     };
     struct DrawUse {
         DrawUse() = default;
@@ -337,8 +346,10 @@ public:
     std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder) const;
     void CompleteDrawUse(const DrawUse& use) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
-    std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
-    std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
+    std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr, DrawBindings* inlineScratch = nullptr, bool* usedInline = nullptr) const;
+    bool MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target, std::vector<MovedBuffer>& out, bool* patchedData = nullptr) const;
+    std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target, bool* patchedData = nullptr) const;
+    void WarmCollectWrites() const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -366,6 +377,8 @@ public:
     bool HasHostGpuCopies() const { return guestMemory.HasHostGpuCopies(); }
     bool HasStagedCopies() const { return guestMemory.HasStagedCopies(); }
     const void* MemoryOwner() const { return &guestMemory; }
+    std::uint64_t LastCacheTouch() const { return lastCacheTouch.load(std::memory_order_relaxed); }
+    void NoteCacheTouch(std::uint64_t tick) const { lastCacheTouch.store(tick, std::memory_order_relaxed); }
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }
@@ -563,6 +576,15 @@ private:
         std::int64_t dataAllocation = -1;
         std::uint32_t dataByte = 0;
         bool oversized = false;
+        std::shared_ptr<Buffer> sharedBuffer;
+        VkBuffer baseBuffer = VK_NULL_HANDLE;
+        VkDeviceSize baseOffset = 0;
+        VkDeviceSize baseRange = 0;
+        VkDeviceSize dynamicOffset = 0;
+        bool dynamic = false;
+        bool HasBuffer() const { return buffer != nullptr || sharedBuffer != nullptr; }
+        VkBuffer BufferHandle() const { return sharedBuffer != nullptr ? sharedBuffer->Handle() : buffer->Handle(); }
+        std::span<std::byte> BufferBytes() const { return sharedBuffer != nullptr ? sharedBuffer->Bytes().subspan(static_cast<std::size_t>(dynamicOffset), size) : buffer->Bytes(); }
     };
     struct DataPatch {
         std::size_t allocation;
@@ -635,9 +657,9 @@ private:
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
     std::size_t addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
     std::uint64_t guestBufferBytes(std::span<const std::uint32_t> words) const;
-    std::size_t addDataBuffer(std::span<const std::uint32_t> words);
+    std::size_t addDataBuffer(std::span<const std::uint32_t> words, bool dynamic = false);
     void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
-    bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
+    bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true, bool allowTemplateWriteOverlap = false) const;
     // Stage A: the layout entry of an image binding (samplers are taken at once, the sampler cache
     // locks itself); stage B looks the sampled textures and storage images up (resolveImageBinding).
     void addImageBinding(const ShaderRecompiler::DescriptorBinding& binding, VkShaderStageFlags flags);
@@ -787,6 +809,7 @@ private:
     GuestBufferMemory guestMemory;
     std::shared_ptr<ShaderResources> afterRunSelf;
     std::size_t maxDrawSnapshotBytes = MaxDrawSnapshotBytes();
+    mutable std::int8_t readOnlySnapshotCandidates = -1;
     std::unique_ptr<BdaResources> bda;
     std::vector<BdaResources::SrtGuardFaults> srtGuardFaults;
     bool usesBda = false;
@@ -890,7 +913,20 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    std::uint64_t fastProvedEpoch = 0;
+    std::uint64_t fastProvedTracker = 0;
+    std::uint64_t fastProvedPending = 0;
+    std::uint64_t fastProvedPublish = 0;
+    std::uint64_t fastProvedAllocations = 0;
+    std::uint64_t fastProvedErasures = 0;
+    std::uint64_t fastProvedReleases = 0;
+    bool fastProvedValid = false;
     std::uint64_t provedEpoch = 0;
+    std::uint64_t provedAllocGeneration = 0;
+    std::uint64_t provedProofSerial = 0;
+    std::vector<std::pair<std::uint64_t, std::size_t>> flatProofRanges;
+    bool flatProofReady = false;
+    mutable std::atomic<std::uint64_t> warmedEpoch{0};
     std::uint64_t provedProof = 0;
     std::uint64_t provedPending = 0;
     std::uint64_t provedRetired = 0;
@@ -919,6 +955,28 @@ private:
     };
     std::vector<DeferredImages> deferredImages;
     std::uint64_t storageBuffers = 0;
+    std::uint64_t dynamicStorageBuffers = 0;
+    struct DynamicSlot {
+        std::uint32_t binding = 0;
+        std::uint32_t element = 0;
+        std::size_t allocation = 0;
+    };
+    std::array<std::vector<DynamicSlot>, 2> dynamicSlots;
+    std::array<std::vector<std::uint32_t>, 2> baseDynamicOffsets;
+    struct DynamicSetKey {
+        std::size_t allocation = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize range = 0;
+        std::weak_ptr<const Buffer> owner;
+        bool hasOwner = false;
+    };
+    struct CachedDynamicSet {
+        std::vector<DynamicSetKey> keys;
+        std::shared_ptr<DrawBindings> holder;
+    };
+    static constexpr std::size_t MaxCachedDynamicSets = 4;
+    mutable std::vector<CachedDynamicSet> cachedDynamicSets;
+    mutable std::atomic<std::uint64_t> lastCacheTouch{0};
     bool updateAfterBind = false;
     std::uint32_t plannedSampledImages = 0;
     std::uint32_t plannedStorageImages = 0;

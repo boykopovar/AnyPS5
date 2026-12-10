@@ -592,6 +592,7 @@ bool ProcTable() {
 // under this mutex takes the GPU mutex (no lock-order cycle).
 AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
+std::atomic<unsigned> injectedAsyncSubmitFailures{0};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
 Recorder* labelTableOwner = nullptr;
 // The ranges of the calling worker's queued labels (NoteQueuedLabel, cleared by
@@ -1534,12 +1535,195 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
     }
 }
 
+struct Recorder::AsyncSubmitter {
+    struct Job {
+        std::vector<VkCommandBuffer> buffers;
+        VkSemaphore hold = VK_NULL_HANDLE;
+        std::uint64_t holdValue = 0;
+        VkSemaphore timeline = VK_NULL_HANDLE;
+        std::uint64_t serial = 0;
+        VkFence fence = VK_NULL_HANDLE;
+        std::atomic<bool>* submitStarted = nullptr;
+        std::atomic<bool>* submitFailed = nullptr;
+    };
+
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    PFN_vkQueueSubmit submitFn = nullptr;
+    PFN_vkDeviceWaitIdle waitIdleFn = nullptr;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::condition_variable done;
+    std::deque<Job> jobs;
+    std::atomic<std::uint64_t> completedSerial{0};
+    std::uint64_t queuedSerial = 0;
+    bool active = false;
+    bool closing = false;
+    std::exception_ptr failure;
+    std::thread worker;
+
+    AsyncSubmitter(VkDevice device, VkQueue queue, PFN_vkQueueSubmit submitFn, PFN_vkDeviceWaitIdle waitIdleFn)
+        : device(device), queue(queue), submitFn(submitFn), waitIdleFn(waitIdleFn), worker([this] { run(); }) {}
+
+    ~AsyncSubmitter() {
+        {
+            std::lock_guard lock(mutex);
+            closing = true;
+        }
+        wake.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    bool Submitted(std::uint64_t serial) const {
+        return completedSerial.load(std::memory_order_acquire) >= serial;
+    }
+
+    void Enqueue(Job job) {
+        {
+            std::lock_guard lock(mutex);
+            if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
+            queuedSerial = job.serial;
+            jobs.push_back(job);
+        }
+        wake.notify_one();
+    }
+
+    void Drain() {
+        std::unique_lock lock(mutex);
+        done.wait(lock, [&] { return jobs.empty() && !active; });
+        if (failure != nullptr) std::rethrow_exception(std::exchange(failure, nullptr));
+    }
+
+    void run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock lock(mutex);
+                wake.wait(lock, [&] { return !jobs.empty() || closing; });
+                if (jobs.empty()) break;
+                job = jobs.front();
+                jobs.pop_front();
+                active = true;
+            }
+            try {
+                VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                submission.commandBufferCount = static_cast<std::uint32_t>(job.buffers.size());
+                submission.pCommandBuffers = job.buffers.data();
+                VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
+                VkPipelineStageFlags holdStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                if (job.hold != VK_NULL_HANDLE) {
+                    submission.waitSemaphoreCount = 1;
+                    submission.pWaitSemaphores = &job.hold;
+                    submission.pWaitDstStageMask = &holdStage;
+                    timelineInfo.waitSemaphoreValueCount = 1;
+                    timelineInfo.pWaitSemaphoreValues = &job.holdValue;
+                }
+                if (job.timeline != VK_NULL_HANDLE) {
+                    timelineInfo.signalSemaphoreValueCount = 1;
+                    timelineInfo.pSignalSemaphoreValues = &job.serial;
+                    submission.signalSemaphoreCount = 1;
+                    submission.pSignalSemaphores = &job.timeline;
+                }
+                if (job.hold != VK_NULL_HANDLE || job.timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
+                if (job.submitStarted != nullptr) job.submitStarted->store(true, std::memory_order_release);
+                const auto result = injectedAsyncSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedAsyncSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0 ? VK_ERROR_OUT_OF_HOST_MEMORY : submitFn(queue, 1, &submission, job.fence);
+                if (result == VK_ERROR_DEVICE_LOST && waitIdleFn != nullptr) {
+                    const auto idle = waitIdleFn(device);
+                    if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+                }
+                Check(result, "vkQueueSubmit recorder");
+            } catch (...) {
+                if (job.submitFailed != nullptr) job.submitFailed->store(true, std::memory_order_release);
+                std::lock_guard lock(mutex);
+                if (failure == nullptr) failure = std::current_exception();
+            }
+            completedSerial.store(job.serial, std::memory_order_release);
+            {
+                std::lock_guard lock(mutex);
+                active = false;
+                if (jobs.empty()) done.notify_all();
+            }
+        }
+    }
+};
+
+void Recorder::DrainSubmits() {
+    if (asyncSubmitter != nullptr) asyncSubmitter->Drain();
+}
+
+void Recorder::DrainActiveSubmits(VkDevice device) {
+    if (auto* active = Recorder::Active(); active != nullptr && (device == VK_NULL_HANDLE || active->Device() == device)) active->DrainSubmits();
+}
+
+VkCommandBuffer Recorder::acquireCommandBuffer() {
+    if (!spareCommands.empty()) {
+        const auto cb = spareCommands.back();
+        spareCommands.pop_back();
+        return cb;
+    }
+    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocation.commandPool = context.pool;
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocation.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &cb), "vkAllocateCommandBuffers recorder");
+    return cb;
+}
+
+void Recorder::recycleCommandBuffer(VkCommandBuffer cb) noexcept {
+    if (cb == VK_NULL_HANDLE) return;
+    if (spareCommands.size() < 128u) {
+        try {
+            spareCommands.push_back(cb);
+            return;
+        } catch (...) {
+        }
+    }
+    context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &cb);
+    if (std::getenv("APS5_PROFILE_DRAW") != nullptr) commandBuffersFreed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Recorder::AppendPrimaryCommands(VkCommandBuffer commands, std::shared_ptr<void> release) {
+    if (commands == VK_NULL_HANDLE) return;
+    const std::pair<VkCommandBuffer, std::shared_ptr<void>> single{commands, std::move(release)};
+    AppendPrimaryCommandsBatch(std::span<const std::pair<VkCommandBuffer, std::shared_ptr<void>>>(&single, 1));
+}
+
+void Recorder::AppendPrimaryCommandsBatch(std::span<const std::pair<VkCommandBuffer, std::shared_ptr<void>>> segments) {
+    GuestMemory::AssertGpuLockHeld("Recorder::AppendPrimaryCommandsBatch");
+    if (segments.empty()) return;
+    if (open == nullptr) ensureOpen();
+    flushDeferredDispatch();
+    if (!open->keyStores.empty()) recordKeyStores(false);
+    if (open->renderPass.open) endOpenRenderPass(PassBreak::NewBatch);
+    if (open->run.open || !open->run.queued.empty()) closeStoreRun(false);
+    Check(function(endCommandBuffer, "vkEndCommandBuffer")(open->commands), "vkEndCommandBuffer recorder segment");
+    open->primarySegments.push_back(open->commands);
+    open->ownSealedCommands.push_back(open->commands);
+    for (const auto& [cb, rel] : segments) {
+        if (cb == VK_NULL_HANDLE) continue;
+        open->primarySegments.push_back(cb);
+        if (rel != nullptr) Keep(rel);
+    }
+    const auto next = acquireCommandBuffer();
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    Check(function(beginCommandBuffer, "vkBeginCommandBuffer")(next, &begin), "vkBeginCommandBuffer recorder segment");
+    const VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    function(cmdPipelineBarrier, "vkCmdPipelineBarrier")(next, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+    open->commands = next;
+    GraphicsState().Begin(open->commands);
+    open->hostReadOwed = true;
+    open->guestWork = true;
+}
+
 Recorder::~Recorder() {
     try {
         Sync();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
     }
+    asyncSubmitter.reset();
     setWriteOnlyHazards(false);
     if (open != nullptr) discard(std::move(open));
     if (context.bufferPool) context.bufferPool->DetachRecorder(id);
@@ -1608,6 +1792,10 @@ Recorder::~Recorder() {
     if (storePageGatherLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, storePageGatherLayout, nullptr);
     for (const auto fence : spare) context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
     spare.clear();
+    if (!spareCommands.empty()) {
+        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, static_cast<std::uint32_t>(spareCommands.size()), spareCommands.data());
+        spareCommands.clear();
+    }
     for (const auto pool : sparePools) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
     sparePools.clear();
     // Sync() above waited for every batch, so no submission still signals the timeline.
@@ -1914,12 +2102,12 @@ bool Recorder::storedBytesLocked(std::uint64_t address, std::span<std::byte> byt
         const auto at = address + dword * 4;
         if (const auto found = labels.find(at); found != labels.end()) {
             const auto& entry = found->second;
-            if (entry.batch == nullptr || entry.batch->submitStarted.load(std::memory_order_acquire) || entry.overwritten || entry.behindCompletion) return false;
+            if (entry.batch == nullptr || entry.batch->submitted || entry.batch->submitStarted.load(std::memory_order_acquire) || entry.overwritten || entry.behindCompletion) return false;
             std::memcpy(composed.data() + dword * 4, &entry.value, 4);
             continue;
         }
         const auto* wide = newest[dword];
-        if (wide == nullptr || at < wide->first || wide->second.end - at < 4 || wide->second.overwritten || wide->second.batch == nullptr || wide->second.batch->submitStarted.load(std::memory_order_acquire)) return false;
+        if (wide == nullptr || at < wide->first || wide->second.end - at < 4 || wide->second.overwritten || wide->second.batch == nullptr || wide->second.batch->submitted || wide->second.batch->submitStarted.load(std::memory_order_acquire)) return false;
         std::memcpy(composed.data() + dword * 4, wide->second.bytes.data() + (at - wide->first), 4);
     }
     std::copy(composed.begin(), composed.end(), bytes.begin());
@@ -2397,11 +2585,7 @@ void Recorder::ensureOpen() {
         auto batch = std::make_unique<Batch>();
         batch->sampleBatch = ++sampleBatches;
         try {
-            VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            allocation.commandPool = context.pool;
-            allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            allocation.commandBufferCount = 1;
-            Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &batch->commands), "vkAllocateCommandBuffers recorder");
+            batch->commands = acquireCommandBuffer();
             if (!fenceless) batch->fence = takeFence();
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2458,20 +2642,35 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
         // contiguous one joins it (a joined range overlapping an earlier queued store takes the
         // WAW barrier when the run is recorded, so no join is refused).
         if (run.queued.empty()) storeRuns.fetch_add(1, std::memory_order_relaxed);
-        else if (auto& last = run.queued.back(); last.buffer == buffer) {
-            const VkDeviceSize lastEnd = last.offset + last.bytes.size();
+        else if (auto& last = run.queued.back(); last.buffer == buffer && last.dumpTarget == 0) {
+            const VkDeviceSize lastEnd = last.offset + last.Size();
             if (offset >= last.offset && end <= lastEnd) {
-                std::memcpy(last.bytes.data() + (offset - last.offset), bytes.data(), bytes.size());
+                std::memcpy(last.Data() + (offset - last.offset), bytes.data(), bytes.size());
                 storesReplaced.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            if (offset == lastEnd && last.bytes.size() + bytes.size() <= 65536) {
-                last.bytes.insert(last.bytes.end(), bytes.begin(), bytes.end());
+            if (offset == lastEnd && last.Size() + bytes.size() <= 65536) {
+                if (last.inlineSize != 0 && last.inlineSize + bytes.size() <= last.inlineBytes.size()) {
+                    std::memcpy(last.inlineBytes.data() + last.inlineSize, bytes.data(), bytes.size());
+                    last.inlineSize = static_cast<std::uint8_t>(last.inlineSize + bytes.size());
+                } else {
+                    last.PromoteToHeap();
+                    last.bytes.insert(last.bytes.end(), bytes.begin(), bytes.end());
+                }
                 storesJoined.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
         }
-        run.queued.push_back({buffer, offset, std::vector<std::byte>(bytes.begin(), bytes.end()), address});
+        auto& q = run.queued.emplace_back();
+        q.buffer = buffer;
+        q.offset = offset;
+        q.address = address;
+        if (bytes.size() <= q.inlineBytes.size()) {
+            q.inlineSize = static_cast<std::uint8_t>(bytes.size());
+            std::memcpy(q.inlineBytes.data(), bytes.data(), q.inlineSize);
+        } else {
+            q.bytes.assign(bytes.begin(), bytes.end());
+        }
         return;
     }
     // A label says the work before it is done: the queued key stores (results of that work) land
@@ -2600,7 +2799,8 @@ bool Recorder::closeStoreRun(bool atSubmit) {
             for (std::size_t i = first; i < end; ++i) {
                 const auto& store = stores[i];
                 if (store.dumpTarget != 0) continue;
-                const VkDeviceSize storeEnd = store.offset + store.bytes.size();
+                const auto storeSize = store.Size();
+                const VkDeviceSize storeEnd = store.offset + storeSize;
                 if (std::any_of(run.recorded.begin(), run.recorded.end(), [&](const auto& earlier) { return std::get<0>(earlier) == store.buffer && store.offset < std::get<2>(earlier) && std::get<1>(earlier) < storeEnd; })) {
                     recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
                     ++barriers;
@@ -2609,9 +2809,9 @@ bool Recorder::closeStoreRun(bool atSubmit) {
                     recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
                     ++barriers;
                 }
-                update(commands, store.buffer, store.offset, store.bytes.size(), store.bytes.data());
+                update(commands, store.buffer, store.offset, storeSize, store.Data());
                 run.recorded.emplace_back(store.buffer, store.offset, storeEnd);
-                storedBytes += store.bytes.size();
+                storedBytes += storeSize;
             }
             const auto before = dumpIndex;
             foldQueuedDumps(commands, stores, first, end, dumpIndex, consumed);
@@ -3261,7 +3461,7 @@ bool Recorder::gpuSampleCounter() {
 }
 
 std::uint64_t Recorder::Batch::StoreRun::Queued::End() const {
-    return address + (dumpTarget != 0 ? SampleDumpBytes : bytes.size());
+    return address + (dumpTarget != 0 ? SampleDumpBytes : Size());
 }
 
 std::vector<std::size_t> Recorder::QueuedWriteOrder(std::span<const QueuedWrite> writes) {
@@ -4065,12 +4265,19 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
         if (*oldest != entry->first) dropDrawInputMirror(drawSnapshots.find(*oldest));
     }
     while (pool.bytes + bytes > DrawInputBudget && pool.recency.front() != entry->first) eraseDrawSnapshot(drawSnapshots.find(pool.recency.front()));
-    const auto commands = Commands();
-    const auto timing = BeginGpuTiming(CommandClass::InputMirror);
-    CopyBuffer(context, commands, host->Handle(), 0, mirror->Handle(), 0, copied);
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
-    CountBarriers(CommandClass::InputMirror);
-    EndGpuTiming(timing, copied);
+    if (open != nullptr && open->renderPass.open) {
+        const auto cb = preambleCommands();
+        CopyBuffer(context, cb, host->Handle(), 0, mirror->Handle(), 0, copied);
+        RecordMemoryBarrier(context, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
+        CountBarriers(CommandClass::InputMirror);
+    } else {
+        const auto commands = Commands();
+        const auto timing = BeginGpuTiming(CommandClass::InputMirror);
+        CopyBuffer(context, commands, host->Handle(), 0, mirror->Handle(), 0, copied);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
+        CountBarriers(CommandClass::InputMirror);
+        EndGpuTiming(timing, copied);
+    }
     Keep(host);
     Keep(mirror);
     pool.bytes += bytes;
@@ -4078,15 +4285,149 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     return mirror;
 }
 
+VkCommandBuffer Recorder::preambleCommands() {
+    Require(open != nullptr, "preamble commands require an open batch");
+    if (open->preambleCommands != VK_NULL_HANDLE) return open->preambleCommands;
+    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocation.commandPool = context.pool;
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocation.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &cb), "vkAllocateCommandBuffers recorder preamble");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    Check(function(beginCommandBuffer, "vkBeginCommandBuffer")(cb, &begin), "vkBeginCommandBuffer recorder preamble");
+    open->preambleCommands = cb;
+    return cb;
+}
+
 Recorder::UploadSlice Recorder::DrawUpload(std::size_t bytes) {
+    constexpr VkBufferUsageFlags uploadUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     const VkDeviceSize alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 16);
-    auto offset = (drawUploadUsed + alignment - 1) & ~(alignment - 1);
-    if (drawUpload == nullptr || offset + bytes > drawUpload->Bytes().size()) {
-        drawUpload = std::make_shared<Buffer>(context, std::max(DrawUploadChunk, bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        offset = 0;
+    if (bytes > DrawUploadChunk) {
+        auto spill = std::make_shared<Buffer>(context, bytes, uploadUsage);
+        auto* ptr = spill->Bytes().data();
+        return {std::move(spill), 0, ptr};
     }
+    if (drawUpload == nullptr) {
+        drawUpload = std::make_shared<Buffer>(context, DrawUploadChunk, uploadUsage);
+        drawUploadUsed = 0;
+        drawUploadBatchBegin = 0;
+        drawUploadBatchUsed = false;
+        drawUploadHead = 0;
+        ++drawUploadEpoch;
+        drawUploadInFlight.clear();
+        drawUploadCache.assign(4096, {});
+    }
+    const auto completed = CompletedThrough();
+    while (!drawUploadInFlight.empty() && drawUploadInFlight.front().serial <= completed) drawUploadInFlight.pop_front();
+    const auto ringSize = drawUpload->Bytes().size();
+    const auto fits = [&](VkDeviceSize off) {
+        if (off + bytes > ringSize) return false;
+        for (const auto& span : drawUploadInFlight) {
+            if (off < span.end && span.begin < off + bytes) return false;
+        }
+        return true;
+    };
+    const auto prevUsed = drawUploadUsed;
+    auto offset = (drawUploadUsed + alignment - 1) & ~(alignment - 1);
+    bool wrapped = false;
+    if (!fits(offset)) {
+        if (fits(0) && (!drawUploadBatchUsed || bytes <= drawUploadBatchBegin)) {
+            if (drawUploadBatchUsed && drawUploadUsed > drawUploadBatchBegin) drawUploadInFlight.push_back({OpenSerial(), drawUploadBatchBegin, drawUploadUsed});
+            offset = 0;
+            wrapped = true;
+        } else {
+            auto spill = std::make_shared<Buffer>(context, bytes, uploadUsage);
+            auto* ptr = spill->Bytes().data();
+            return {std::move(spill), 0, ptr, 0, false};
+        }
+    }
+    if (!drawUploadBatchUsed || wrapped) {
+        drawUploadBatchBegin = offset;
+        drawUploadBatchUsed = true;
+    }
+    const std::uint64_t advance = wrapped ? (ringSize - prevUsed) + offset : (offset - prevUsed);
+    const std::uint64_t sliceCursor = drawUploadHead + advance;
+    drawUploadHead = sliceCursor + bytes;
     drawUploadUsed = offset + bytes;
-    return {drawUpload, offset, drawUpload->Bytes().data() + offset};
+    return {drawUpload, offset, drawUpload->Bytes().data() + offset, sliceCursor, true};
+}
+
+namespace {
+
+std::size_t ringDrawCacheSlot(std::uint64_t address, std::size_t bytes, Recorder::SnapshotUse use) {
+    std::uint64_t h = address ^ (static_cast<std::uint64_t>(bytes) * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(use) * 0xbf58476d1ce4e5b9ull);
+    h ^= h >> 30u;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27u;
+    return static_cast<std::size_t>(h & 4095u);
+}
+
+}
+
+bool Recorder::ReusableRingDrawInput(std::uint64_t address, std::size_t bytes, std::size_t from, SnapshotUse use, std::uint64_t registryGeneration, std::shared_ptr<Buffer>& outBuffer, VkDeviceSize& outOffset, std::uint32_t* derived, std::uint32_t* lowest, bool* evictedDirty) {
+    if (drawUpload == nullptr || drawUploadCache.empty()) return false;
+    auto& entry = drawUploadCache[ringDrawCacheSlot(address, bytes, use)];
+    if (!entry.valid || entry.epoch != drawUploadEpoch || entry.address != address || entry.bytes != bytes || entry.from != from || entry.use != use || entry.registryGeneration != registryGeneration) return false;
+    if (entry.forgetSerial != GuestMemory::ForgetSerial()) {
+        entry.valid = false;
+        return false;
+    }
+    const auto ringSize = drawUpload->Bytes().size();
+    if (drawUploadHead - entry.cursor >= ringSize) {
+        entry.valid = false;
+        if (evictedDirty != nullptr && !GuestMemory::UnchangedSince(address, bytes, entry.generation)) *evictedDirty = true;
+        return false;
+    }
+    if (!GuestMemory::UnchangedSince(address, bytes, entry.generation)) {
+        entry.valid = false;
+        if (evictedDirty != nullptr) *evictedDirty = true;
+        return false;
+    }
+    const auto serial = OpenSerial();
+    if (entry.serial != serial) {
+        if (drawUploadInFlight.size() >= 256u) {
+            entry.valid = false;
+            return false;
+        }
+        drawUploadInFlight.push_back({serial, entry.offset, entry.offset + entry.bytes});
+        entry.serial = serial;
+    }
+    outBuffer = drawUpload;
+    outOffset = entry.offset;
+    if (derived != nullptr) *derived = entry.derived;
+    if (lowest != nullptr) *lowest = entry.lowest;
+    return true;
+}
+
+std::size_t Recorder::RecordRingDrawInput(std::uint64_t address, std::size_t bytes, std::size_t from, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, VkDeviceSize offset, std::uint64_t cursor) {
+    if (drawUploadCache.empty()) drawUploadCache.assign(4096, {});
+    const auto slot = ringDrawCacheSlot(address, bytes, use);
+    auto& entry = drawUploadCache[slot];
+    entry.address = address;
+    entry.bytes = bytes;
+    entry.from = from;
+    entry.generation = generation;
+    entry.registryGeneration = registryGeneration;
+    entry.forgetSerial = GuestMemory::ForgetSerial();
+    entry.cursor = cursor;
+    entry.epoch = drawUploadEpoch;
+    entry.serial = OpenSerial();
+    entry.offset = offset;
+    entry.derived = 0;
+    entry.lowest = 0;
+    entry.use = use;
+    entry.valid = true;
+    return slot;
+}
+
+void Recorder::UpdateRingDrawInputDerived(std::size_t slot, std::uint32_t derived, std::uint32_t lowest) {
+    if (slot >= drawUploadCache.size()) return;
+    auto& entry = drawUploadCache[slot];
+    if (!entry.valid) return;
+    entry.derived = derived;
+    entry.lowest = lowest;
 }
 
 void Recorder::retireUnwrittenSnapshots(const std::array<std::uint64_t, 3>& stamp) {
@@ -4100,8 +4441,14 @@ std::shared_ptr<Buffer> Recorder::UnwrittenDrawSnapshot(std::uint64_t address, s
     retireUnwrittenSnapshots(stamp);
     const auto found = unwrittenSnapshots.find(address);
     if (found == unwrittenSnapshots.end() || found->second.bytes != bytes) return {};
+    auto held = found->second.buffer.lock();
+    if (held == nullptr) {
+        unwrittenBytes -= found->second.bytes;
+        unwrittenSnapshots.erase(found);
+        return {};
+    }
     if (offset != nullptr) *offset = found->second.offset;
-    return found->second.buffer;
+    return held;
 }
 
 void Recorder::NoteUnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, std::shared_ptr<Buffer> buffer, VkDeviceSize offset) {
@@ -4129,7 +4476,7 @@ bool Recorder::GuestWritesPendingIn(std::uint64_t address, std::size_t bytes) co
     return PendingWriteOverlaps(address, bytes) || PendingLabelIn(address, bytes) || QueuedStoreOverlaps(address, bytes) || (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes));
 }
 
-std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::uint64_t generation, VkDeviceSize* offset, std::size_t from, std::uint32_t* lowest, bool mirrored) {
+std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::uint64_t generation, VkDeviceSize* offset, std::size_t from, std::uint32_t* lowest, bool mirrored, bool* evictedDirty) {
     Require(from == 0 || (use == SnapshotUse::Vertex && from < bytes), "only a vertex snapshot starts past its address");
     auto found = use == SnapshotUse::Vertex ? drawSnapshots.lower_bound({address, use, bytes}) : drawSnapshots.find({address, use, bytes});
     if (found == drawSnapshots.end() || std::get<0>(found->first) != address || std::get<1>(found->first) != use) {
@@ -4146,6 +4493,7 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
     const auto held = std::max(from, found->second.from);
     if (!sameRegistry || (held < guestBytes && !GuestMemory::UnchangedSince(address + held, guestBytes - held, found->second.generation))) {
         if (!sameRegistry || generation == 0 || use != SnapshotUse::Storage || !refreshDrawSnapshot(found->second, address, bytes)) {
+            if (evictedDirty != nullptr && sameRegistry) *evictedDirty = true;
             eraseDrawSnapshot(found);
             return {};
         }
@@ -4255,10 +4603,11 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
         }
         eraseDrawSnapshot(victim);
     }
+    const auto forgetStamp = GuestMemory::ForgetStamp(address, bytes);
     const DrawSnapshotKey key{address, use, bytes};
     pool.recency.push_back(key);
     try {
-        drawSnapshots.emplace(key, DrawSnapshot{generation, registryGeneration, std::prev(pool.recency.end()), std::move(buffer), derived, from, lowest, nullptr});
+        drawSnapshots.emplace(key, DrawSnapshot{generation, registryGeneration, forgetStamp, std::prev(pool.recency.end()), std::move(buffer), derived, from, lowest, nullptr});
     } catch (...) {
         pool.recency.pop_back();
         throw;
@@ -4363,6 +4712,7 @@ bool Recorder::KnownHighestIndex(std::uint64_t address, std::size_t bytes, Snaps
 void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest) {
     Require(use != SnapshotUse::Storage && use != SnapshotUse::Vertex, "a highest index belongs to an index buffer");
     if (generation == 0) return;
+    const auto forgetStamp = GuestMemory::ForgetStamp(address, bytes);
     const DrawSnapshotKey key{address, use, bytes};
     if (const auto found = indexRanges.find(key); found != indexRanges.end()) {
         indexRangeRecency.erase(found->second.recent);
@@ -4374,7 +4724,7 @@ void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, Snapsh
     }
     indexRangeRecency.push_back(key);
     try {
-        indexRanges.emplace(key, IndexRange{generation, registryGeneration, std::prev(indexRangeRecency.end()), highest, lowest});
+        indexRanges.emplace(key, IndexRange{generation, registryGeneration, forgetStamp, std::prev(indexRangeRecency.end()), highest, lowest});
     } catch (...) {
         indexRangeRecency.pop_back();
         throw;
@@ -4439,6 +4789,7 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     ensureOpen();
     const auto end = address + bytes;
     open->writes.emplace_back(address, end);
+    open->writeMask.add(address, end);
     open->writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, end)) published = nullptr;
     open->writeValues.push_back(static_cast<std::int16_t>(value));
@@ -4461,8 +4812,10 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     if (&batch != open.get()) GuestMemory::ForgetKnownZero(address, bytes);
     if (&batch == open.get()) {
         if (!noteWrite(address, bytes, ownLabel)) return;
-        const std::array ranges{std::pair{address, address + bytes}};
-        publishPendingWrites(ranges);
+        if (!SnapshotCovers(address, address + bytes)) {
+            const std::array ranges{std::pair{address, address + bytes}};
+            publishPendingWrites(ranges);
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return;
     }
@@ -4470,6 +4823,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     // when the batch finishes, and the hook must sync for a CPU read until then). The generation
     // moves as well, so a poller re-consults the label table for a completion label.
     batch.writes.emplace_back(address, address + bytes);
+    batch.writeMask.add(address, address + bytes);
     batch.writeNotes.push_back(++writeNoteCount);
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
     batch.writeValues.push_back(-1);
@@ -4596,6 +4950,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
 }
 
 bool Recorder::overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end) {
+    if (!batch.writeMask.mayOverlap(address, end)) return false;
     for (const auto& [begin, finish] : batch.writes) {
         if (address < finish && begin < end) return true;
     }
@@ -4618,6 +4973,7 @@ bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) co
     if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return false;
     const auto end = address + bytes;
     const auto stores = [&](const Batch& batch) {
+        if (!batch.writeMask.mayOverlap(address, end)) return false;
         for (std::size_t index = 0; index < batch.writes.size(); ++index) {
             if (batch.writeValues[index] != ReachValue && address < batch.writes[index].second && batch.writes[index].first < end) return true;
         }
@@ -4647,11 +5003,13 @@ std::uint64_t Recorder::PendingWriterSerial(std::uint64_t address, std::size_t b
     if (bytes == 0) return 0;
     const auto end = address + bytes;
     const auto writes = [&](const Batch& batch) {
-        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
-            const auto& [begin, finish] = batch.writes[index];
-            if (address >= finish || begin >= end) continue;
-            if (index < batch.writeNotes.size() && std::find(exceptNotes.begin(), exceptNotes.end(), batch.writeNotes[index]) != exceptNotes.end()) continue;
-            return true;
+        if (batch.writeMask.mayOverlap(address, end)) {
+            for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+                const auto& [begin, finish] = batch.writes[index];
+                if (address >= finish || begin >= end) continue;
+                if (index < batch.writeNotes.size() && std::find(exceptNotes.begin(), exceptNotes.end(), batch.writeNotes[index]) != exceptNotes.end()) continue;
+                return true;
+            }
         }
         return readOverlap(batch, address, end, ReadKind::AddressBased).has_value();
     };
@@ -4992,17 +5350,15 @@ bool Recorder::HasCompletions() const {
     return false;
 }
 
-void Recorder::noteLabelOn(Batch& batch, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool behindCompletion) {
-    // One entry per dword; a label overlapping older entries (a 4-byte store inside an 8-byte one or
-    // the reverse) replaces exactly the dwords it stores, so a lookup composes what memory will hold.
+void Recorder::noteLabelOn(Batch& batch, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool behindCompletion, std::uint64_t trackerGeneration) {
     std::lock_guard tableLock(labelTableMutex);
     for (std::size_t offset = 0; offset + 4 <= bytes.size(); offset += 4) {
         std::uint32_t value = 0;
         std::memcpy(&value, bytes.data() + offset, 4);
         const auto dword = address + offset;
-        labels.insert_or_assign(dword, LabelEntry{value, queue, stamp, &batch, 0, false, behindCompletion});
+        labels.insert_or_assign(dword, LabelEntry{value, queue, stamp, &batch, trackerGeneration, false, behindCompletion});
         batch.labelDwords.push_back(dword);
-        LabelGroupDwords().emplace_back(dword, stamp);
+        if (trackerGeneration == 0) LabelGroupDwords().emplace_back(dword, stamp);
     }
     recordedLabels.store(labels.size(), std::memory_order_relaxed);
 }
@@ -5014,13 +5370,11 @@ void Recorder::markBehindCompletion(const Batch& batch, std::uint64_t begin, std
     }
 }
 
-void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
+void Recorder::NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, std::uint64_t trackerGeneration) {
     ensureOpen();
-    // The table entry before the write note: the note bumps the write generation a poller
-    // watches, and a poller that sees the bump then finds the label without the GPU mutex.
     const bool tabled = bytes.size() <= LabelTableBytes;
     if (tabled) {
-        noteLabelOn(*open, address, bytes, stamp, queue);
+        noteLabelOn(*open, address, bytes, stamp, queue, false, trackerGeneration);
     } else {
         std::lock_guard tableLock(labelTableMutex);
         labels.erase(labels.lower_bound(address), labels.lower_bound(address + bytes.size()));
@@ -5165,7 +5519,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
         completionLabels.fetch_add(1, std::memory_order_acq_rel);
         ++batch.completionStoreCount;
         completionStores.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs();
+        GuestMemory::BreakProofsRange(address, bytes.size());
     }
     // The table entry before the write note: the note bumps the generation a poller watches, and a
     // poller that sees the bump then finds the label without the GPU mutex.
@@ -5209,7 +5563,7 @@ void Recorder::NoteWrittenBack(std::uint64_t address, std::size_t bytes) {
             label.counted = true;
             ++batch.completionLabelCount;
             completionLabels.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs();
+        GuestMemory::BreakProofsRange(label.begin, static_cast<std::size_t>(label.end - label.begin));
             completionLabelsCountedLate.fetch_add(1, std::memory_order_relaxed);
             ++batch.completionStoreCount;
             completionStores.fetch_add(1, std::memory_order_acq_rel);
@@ -5261,6 +5615,10 @@ void Recorder::FailNextSubmitsForTest(unsigned count) {
     injectedSubmitFailures.store(count, std::memory_order_relaxed);
 }
 
+void Recorder::FailNextAsyncSubmitsForTest(unsigned count) {
+    injectedAsyncSubmitFailures.store(count, std::memory_order_relaxed);
+}
+
 void Recorder::Submit() {
     PerformanceTimer frameTiming("Recorder.Submit");
     // The work count is cleared even when nothing is open: the driver counts a dispatch after its
@@ -5308,12 +5666,22 @@ void Recorder::Submit() {
         }
     } discardUnsubmitted{*this, batch};
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
+    if (batch->preambleCommands != VK_NULL_HANDLE) Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->preambleCommands), "vkEndCommandBuffer recorder preamble");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
+    std::vector<VkCommandBuffer> submittedBuffers;
+    submittedBuffers.reserve(batch->primarySegments.size() + 2u);
+    if (batch->preambleCommands != VK_NULL_HANDLE) submittedBuffers.push_back(batch->preambleCommands);
+    submittedBuffers.insert(submittedBuffers.end(), batch->primarySegments.begin(), batch->primarySegments.end());
+    submittedBuffers.push_back(batch->commands);
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submission.commandBufferCount = 1;
-    submission.pCommandBuffers = &batch->commands;
+    submission.commandBufferCount = static_cast<std::uint32_t>(submittedBuffers.size());
+    submission.pCommandBuffers = submittedBuffers.data();
     // The timeline reaches this batch's serial when it completes (see WaitSerial).
     const std::uint64_t serial = submissions + 1;
+    if (drawUploadBatchUsed) {
+        if (drawUploadUsed > drawUploadBatchBegin) drawUploadInFlight.push_back({serial, drawUploadBatchBegin, drawUploadUsed});
+        drawUploadBatchUsed = false;
+    }
     if (CheckpointMarkersEnabled() && batch->queue == 0 && batch->predictedSerial != 0) {
         Require(batch->predictedSerial == serial, "Recorder::Submit submit serial mismatch");
         try {
@@ -5348,15 +5716,28 @@ void Recorder::Submit() {
     if (hold != VK_NULL_HANDLE || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
     const bool holdsQueries = batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
-    DestroyDeferredAtIdle(context);
+    static const bool asyncSubmit = std::getenv("APS5_NO_ASYNC_SUBMIT") == nullptr;
     const auto submitStart = std::chrono::steady_clock::now();
-    batch->submitStarted.store(true, std::memory_order_release);
-    const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
-    if (result == VK_ERROR_DEVICE_LOST) {
-        const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
-        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+    if (asyncSubmit && injectedSubmitFailures.load(std::memory_order_relaxed) == 0) {
+        if (inFlight.empty()) {
+            DrainSubmits();
+            DestroyDeferredAtIdle(context);
+        }
+        if (asyncSubmitter == nullptr) {
+            asyncSubmitter = std::make_unique<AsyncSubmitter>(context.device, context.queue, function(queueSubmit, "vkQueueSubmit"), context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle"));
+        }
+        asyncSubmitter->Enqueue({std::move(submittedBuffers), hold, holdValue, timeline, serial, batch->fence, &batch->submitStarted, &batch->submitFailed});
+    } else {
+        DrainSubmits();
+        DestroyDeferredAtIdle(context);
+        batch->submitStarted.store(true, std::memory_order_release);
+        const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+            if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+        }
+        Check(result, "vkQueueSubmit recorder");
     }
-    Check(result, "vkQueueSubmit recorder");
     if (batch->guestWork) LibcRunReportMilestone_nid_no_patch(2);
     batch->submitted = true;
     batch->serial = ++submissions;
@@ -5840,6 +6221,7 @@ bool Recorder::Reap() {
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty()) {
         const auto& front = *inFlight.front();
+        if (asyncSubmitter != nullptr && !asyncSubmitter->Submitted(front.serial)) break;
         if (fenceless && front.serial > reachedSerial) break;
         if (front.fence != VK_NULL_HANDLE && fenceStatus(front.fence) != VK_SUCCESS) break;
         auto batch = std::move(inFlight.front());
@@ -5865,7 +6247,12 @@ bool Recorder::Reap() {
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
+    if (asyncSubmitter != nullptr && !asyncSubmitter->Submitted(batch->serial)) asyncSubmitter->Drain();
     inFlightKeptBytes -= batch->keptBytes;
+    if (batch->submitFailed.load(std::memory_order_acquire)) {
+        discard(std::move(batch));
+        return;
+    }
     // The batch's writes stay published until its completions ran, on every exit path.
     struct Finishing {
         Recorder& recorder;
@@ -6063,6 +6450,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
+    drawUploadBatchUsed = false;
     std::erase_if(pendingSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     std::erase_if(batch->foldedSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {
@@ -6128,9 +6516,17 @@ void Recorder::release(Batch& batch) noexcept {
     batch.segments = VK_NULL_HANDLE;
     batch.segmentPool.reset();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (batch.preambleCommands != VK_NULL_HANDLE) {
+        recycleCommandBuffer(batch.preambleCommands);
+        batch.preambleCommands = VK_NULL_HANDLE;
+    }
+    if (!batch.ownSealedCommands.empty()) {
+        for (const auto cb : batch.ownSealedCommands) recycleCommandBuffer(cb);
+        batch.ownSealedCommands.clear();
+    }
+    batch.primarySegments.clear();
     if (batch.commands != VK_NULL_HANDLE) {
-        context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, context.pool, 1, &batch.commands);
-        if (profile) commandBuffersFreed.fetch_add(1, std::memory_order_relaxed);
+        recycleCommandBuffer(batch.commands);
     }
     batch.commands = VK_NULL_HANDLE;
     if (batch.fence != VK_NULL_HANDLE && spare.size() < 64 && function(resetFences, "vkResetFences")(context.device, 1, &batch.fence) == VK_SUCCESS) {

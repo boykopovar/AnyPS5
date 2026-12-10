@@ -81,10 +81,13 @@ std::uint64_t Driver::queueEpochSince(std::uint32_t queue) {
     return slot < queueSinces().size() ? queueSinces()[slot].load(std::memory_order_acquire) : 0;
 }
 
+static thread_local std::uint64_t lastEpochGeneration = 0;
+
 void Driver::bumpEpochSince(std::uint64_t EpochBumps::*counter, std::uint64_t since) {
     lastEpochBump() = std::chrono::steady_clock::now();
     GuestMemory::ShareCollectWalks(!Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSharedCollectWalks));
     GuestMemory::BumpCollectEpochSince(since);
+    lastEpochGeneration = GuestMemory::WriteGeneration();
     if (DrawPipeline::Active()) DrawPipeline::NoteEpochSince(DrawPipeline::EpochToken().fetch_add(1, std::memory_order_relaxed) + 1, GuestMemory::CollectSince());
     publishQueueSince(epochQueue());
     ++(epochBumps().*counter);
@@ -107,7 +110,7 @@ void Driver::raiseEpochSince(std::uint64_t since) {
     const auto before = GuestMemory::CollectSince();
     GuestMemory::RaiseCollectSince(since);
     publishQueueSince(epochQueue());
-    if (GuestMemory::CollectSince() != before && DrawPipeline::Active() && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSharedCollectWalks)) DrawPipeline::NoteEpochSince(DrawPipeline::EpochToken().fetch_add(1, std::memory_order_relaxed) + 1, GuestMemory::CollectSince());
+    if (GuestMemory::CollectSince() != before && DrawPipeline::Active() && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoSharedCollectWalks)) DrawPipeline::NoteEpochSince(DrawPipeline::EpochToken().fetch_add(1, std::memory_order_relaxed) + 1, GuestMemory::CollectSince(), false);
 }
 
 void Driver::bumpWaitEpoch(std::uint64_t address, std::size_t bytes, std::uint64_t since) {
@@ -118,15 +121,35 @@ void Driver::bumpWaitEpoch(std::uint64_t address, std::size_t bytes, std::uint64
     struct OrderedStorage {};
     auto& ordered = HostThreadLocal<std::unordered_map<std::uint64_t, Ordered>, OrderedStorage>();
     static const bool memo = std::getenv("APS5_NO_ORDERED_WAITS") == nullptr;
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) {
-        bumpEpochSince(&EpochBumps::waits, since);
-        return;
+    struct AccessiblePage {
+        std::uint64_t gen = 0;
+        std::uint64_t page = 0;
+    };
+    thread_local std::array<AccessiblePage, 64> accessiblePages{};
+    const auto allocGen = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto firstPage = address >> 12u;
+    const auto lastPage = bytes != 0 ? (address + bytes - 1u) >> 12u : firstPage;
+    bool pageOk = false;
+    if (firstPage == lastPage) {
+        const auto& slot = accessiblePages[static_cast<std::size_t>(firstPage & 63u)];
+        pageOk = slot.gen == allocGen && slot.page == firstPage;
+    }
+    if (!pageOk) {
+        if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) {
+            bumpEpochSince(&EpochBumps::waits, since);
+            return;
+        }
+        if (firstPage == lastPage) accessiblePages[static_cast<std::size_t>(firstPage & 63u)] = {allocGen, firstPage};
     }
     const auto generation = memo ? GuestMemory::CollectWritesUncached(address, bytes) : 0;
     const std::uint64_t value = Pm4::LoadLabel(address, bytes);
     if (generation != 0) {
+        if (since == 0 && lastEpochGeneration != 0 && GuestMemory::UnchangedSinceLastCollect(address, bytes, lastEpochGeneration)) {
+            ++epochBumps().waitsOrdered;
+            return;
+        }
         const auto found = ordered.find(address);
-        if (found != ordered.end() && found->second.value == value && GuestMemory::UnchangedSince(address, bytes, found->second.generation)) {
+        if (found != ordered.end() && found->second.value == value && GuestMemory::UnchangedSinceLastCollect(address, bytes, found->second.generation)) {
             ++epochBumps().waitsOrdered;
             return;
         }

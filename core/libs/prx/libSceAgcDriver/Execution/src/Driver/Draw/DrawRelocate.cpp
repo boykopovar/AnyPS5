@@ -19,7 +19,7 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 
-constexpr std::size_t MaxAliases = 16384;
+constexpr std::size_t MaxAliases = 131072;
 constexpr std::size_t MaxContentWords = 64;
 
 std::uint64_t AlignedWord(std::uint32_t word) {
@@ -67,9 +67,17 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
     const auto& compiled = *variant.compiled;
     const auto& forwarded = compiled.shaderDataUserWords;
     const auto users = std::min<std::size_t>(program.userData.size(), 64);
-    const auto bound = [&](std::uint32_t value) {
+    const auto bound = [&](std::uint32_t index, std::uint32_t value) {
         std::size_t count = 0;
-        for (const auto& binding : compiled.bindings) count += static_cast<std::size_t>(std::count(binding.guestDescriptor.begin(), binding.guestDescriptor.end(), value));
+        for (const auto& binding : compiled.bindings) {
+            if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData) {
+                for (std::size_t slot = 0; slot < binding.guestDescriptor.size(); ++slot) {
+                    if (binding.guestDescriptor[slot] == value && (slot >= forwarded.size() || forwarded[slot] != index)) ++count;
+                }
+                continue;
+            }
+            count += static_cast<std::size_t>(std::count(binding.guestDescriptor.begin(), binding.guestDescriptor.end(), value));
+        }
         return count;
     };
     const auto elsewhere = [&](std::uint32_t index, std::uint32_t value) {
@@ -87,7 +95,7 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
         const auto bytes = std::max<std::uint64_t>(stride != 0 ? static_cast<std::uint64_t>(stride) * descriptor[2] : descriptor[2], 16u);
         return std::any_of(variant.runs.begin(), variant.runs.end(), [&](const auto& run) { return run.first < base + bytes && run.second > base; });
     };
-    const auto taken = [&](std::uint32_t index) { return ((variant.relocatableWords | variant.valueWords | variant.calleeWords) >> index & 1u) != 0; };
+    const auto taken = [&](std::uint32_t index) { return ((variant.relocatableWords | variant.valueWords | variant.vertexTableWords | variant.calleeWords) >> index & 1u) != 0; };
     const auto takenNonDecode = [&](std::uint32_t index) { return taken(index) && (variant.decodePointerWords >> index & 1u) == 0; };
     if (ShaderRecompiler::GcnGuestShaders() && program.binary.stage == ShaderRecompiler::ShaderStage::Vertex) {
         for (const auto instruction : program.binary.code) {
@@ -98,7 +106,7 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
             if (index + 1 >= users || takenNonDecode(index) || takenNonDecode(index + 1)) continue;
             const auto low = program.userData[index];
             const auto address = static_cast<std::uint64_t>(low) | static_cast<std::uint64_t>(program.userData[index + 1]) << 32u;
-            if (address == 0 || address % 4u != 0 || bound(low) != 0 || elsewhere(index, low)) continue;
+            if (address == 0 || address % 4u != 0 || bound(index, low) != 0 || elsewhere(index, low)) continue;
             std::array<std::uint32_t, 1024> code;
             if (GuestMemory::CopyMapped(address, std::as_writable_bytes(std::span(code))) != GuestMemory::Compare::Equal) continue;
             std::optional<std::uint32_t> length;
@@ -112,11 +120,13 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
             variant.calleeReads.emplace_back(index, *length);
         }
     }
-    for (std::uint32_t index = program.hiddenUserWords; index + 2 < users; ++index) {
+    const bool allowWritten = program.binary.stage == ShaderRecompiler::ShaderStage::Compute;
+    for (std::uint32_t index = program.hiddenUserWords; index < users; ++index) {
         const auto base = program.userData[index];
-        if (base == 0 || taken(index) || bound(base) != 1 || elsewhere(index, base)) continue;
+        if (base == 0 || taken(index) || bound(index, base) != 1 || elsewhere(index, base)) continue;
         std::uint32_t binding = 0, word = 0;
         for (std::size_t b = 0; b < compiled.bindings.size(); ++b) {
+            if (compiled.bindings[b].role == ShaderRecompiler::DescriptorRole::ShaderData) continue;
             const auto& descriptor = compiled.bindings[b].guestDescriptor;
             const auto found = std::find(descriptor.begin(), descriptor.end(), base);
             if (found == descriptor.end()) continue;
@@ -124,17 +134,43 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
             word = static_cast<std::uint32_t>(found - descriptor.begin());
         }
         const auto& target = compiled.bindings[binding];
+        const bool imageKindOk = target.kind == ShaderRecompiler::DescriptorKind::SampledImage || (allowWritten && target.kind == ShaderRecompiler::DescriptorKind::StorageImage);
+        if (target.role == ShaderRecompiler::DescriptorRole::GuestImages && imageKindOk && target.guestDescriptor.size() == static_cast<std::size_t>(target.count) * 8u && word % 8u == 0 && index + 7 < users && std::equal(target.guestDescriptor.begin() + word, target.guestDescriptor.begin() + word + 8, program.userData.begin() + index)) {
+            variant.valueWords |= std::uint64_t {1} << index;
+            variant.valueSlots.push_back({index, binding, word});
+            const auto dims = program.userData[index + 2];
+            if (dims != 0 && !taken(index + 2) && bound(index + 2, dims) == 1 && !elsewhere(index + 2, dims)) {
+                variant.valueWords |= std::uint64_t {1} << (index + 2);
+                variant.valueSlots.push_back({index + 2, binding, word + 2});
+            }
+            continue;
+        }
         const auto element = word / 4u;
-        const bool readOnly = target.role == ShaderRecompiler::DescriptorRole::GuestBuffers && target.guestDescriptor.size() == static_cast<std::size_t>(target.count) * 4u && word % 4u == 0 && element < target.bufferWritten.size() && !target.bufferWritten[element] && (element >= target.bufferAtomic.size() || !target.bufferAtomic[element]);
-        if (!readOnly || target.guestDescriptor[word + 1] != program.userData[index + 1] || target.guestDescriptor[word + 2] != program.userData[index + 2] || readThrough(target.guestDescriptor.data() + word)) continue;
+        const bool bufferOk = target.role == ShaderRecompiler::DescriptorRole::GuestBuffers && target.guestDescriptor.size() == static_cast<std::size_t>(target.count) * 4u && word % 4u == 0 && (allowWritten || (element < target.bufferWritten.size() && !target.bufferWritten[element] && (element >= target.bufferAtomic.size() || !target.bufferAtomic[element])));
+        if (!bufferOk || readThrough(target.guestDescriptor.data() + word)) continue;
+        const bool fullDescriptor = index + 2 < users && target.guestDescriptor[word + 1] == program.userData[index + 1] && target.guestDescriptor[word + 2] == program.userData[index + 2];
+        const bool basePointer = base >= 0x10000u && (base & 3u) == 0 && (target.guestDescriptor[word + 1] & 0xffffu) == (index + 1 < users ? (program.userData[index + 1] & 0xffffu) : 0u);
+        const bool low32Pointer = base >= 0x10000u && (base & 3u) == 0 && (target.guestDescriptor[word + 1] & 0xffffu) == 0u;
+        if (!fullDescriptor && !basePointer && !low32Pointer) continue;
         variant.valueWords |= std::uint64_t {1} << index;
         variant.valueSlots.push_back({index, binding, word});
-        const auto records = program.userData[index + 2];
-        if (records != 0 && !taken(index + 2) && bound(records) == 1 && !elsewhere(index + 2, records)) {
-            variant.valueWords |= std::uint64_t {1} << (index + 2);
-            variant.valueSlots.push_back({index + 2, binding, word + 2});
+        if (fullDescriptor) {
+            const auto records = program.userData[index + 2];
+            if (records != 0 && !taken(index + 2) && bound(index + 2, records) == 1 && !elsewhere(index + 2, records)) {
+                variant.valueWords |= std::uint64_t {1} << (index + 2);
+                variant.valueSlots.push_back({index + 2, binding, word + 2});
+            }
         }
     }
+}
+
+void Driver::tagDispatchValueWords(DispatchVariant& variant, std::span<const std::uint32_t> userData) {
+    if (!drawRelocationEnabled() || variant.compiled == nullptr || userData.empty()) return;
+    DrawProgram synthetic{};
+    synthetic.binary.stage = ShaderRecompiler::ShaderStage::Compute;
+    synthetic.userData.assign(userData.begin(), userData.end());
+    synthetic.hiddenUserWords = 0;
+    tagUserValueWords(variant, synthetic);
 }
 
 void Driver::tagVariantRuns(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::SrtUserDataUse& use, bool eligible, std::uint32_t hiddenWords, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied) {
@@ -203,6 +239,10 @@ std::size_t dropEveryOther(TMap& map) {
 void Driver::learnPendingRelocation() {
     const auto pending = drawRelocationPending;
     drawRelocationPending = {};
+    learnRelocation(pending);
+}
+
+void Driver::learnRelocation(const DrawRelocationPending& pending) {
     if (pending.key == 0) return;
     const auto inserted = drawCache.find(pending.key);
     std::shared_ptr<const DrawEntry> learned;
@@ -224,7 +264,7 @@ void Driver::learnPendingRelocation() {
             const auto reg = program.userDataBase + index - program.hiddenUserWords;
             const auto held = std::find_if(shape->words.begin(), shape->words.end(), [&](const RelocatableUserWord& word) { return word.reg == reg; });
             const bool relocatable = (variant.relocatableWords >> index & 1u) != 0;
-            const bool value = !relocatable && (variant.valueWords >> index & 1u) != 0;
+            const bool value = !relocatable && (((variant.valueWords | variant.vertexTableWords) >> index & 1u) != 0);
             if (!relocatable && !value && (variant.calleeWords >> index & 1u) == 0) {
                 if (held == shape->words.end()) continue;
                 shape->words.erase(held);
@@ -242,8 +282,7 @@ void Driver::learnPendingRelocation() {
             if ((variant.decodePointerWords >> index & 1u) != 0 && index + 1 < program.userData.size()) word.high = program.userData[index + 1];
             const auto base = (static_cast<std::uint64_t>(word.high) << 32) + AlignedWord(program.userData[index]);
             for (std::size_t run = 0; run < variant.runs.size() && run < variant.runBases.size(); ++run) {
-                if (variant.runBases[run] != static_cast<std::int8_t>(index)) continue;
-                word.reads.emplace_back(static_cast<std::int64_t>(variant.runs[run].first - base), static_cast<std::uint32_t>((variant.runs[run].second - variant.runs[run].first) / sizeof(std::uint32_t)));
+                if (variant.runBases[run] == static_cast<std::int8_t>(index)) word.reads.emplace_back(static_cast<std::int64_t>(variant.runs[run].first - base), static_cast<std::uint32_t>((variant.runs[run].second - variant.runs[run].first) / sizeof(std::uint32_t)));
             }
             shape->words.push_back(std::move(word));
             changed = true;
@@ -298,7 +337,7 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
         }
         for (const auto& variant : donor->stages[i]) {
             if (variant == nullptr || variant->compiled == nullptr) continue;
-            const bool allowed = std::all_of(moves.begin(), moves.end(), [&](const Move& move) { return move.program != i || (move.index < 64 && move.from != 0 && move.to != 0 && ((((variant->relocatableWords | variant->calleeWords) >> move.index & 1u) != 0 && ((move.from ^ move.to) & 3u) == 0) || (variant->valueWords >> move.index & 1u) != 0)); });
+            const bool allowed = std::all_of(moves.begin(), moves.end(), [&](const Move& move) { return move.program != i || (move.index < 64 && (((variant->vertexTableWords >> move.index & 1u) != 0) || (move.from != 0 && move.to != 0 && ((((variant->relocatableWords | variant->calleeWords) >> move.index & 1u) != 0 && ((move.from ^ move.to) & 3u) == 0) || (variant->valueWords >> move.index & 1u) != 0)))); });
             if (!allowed) {
                 ++counters.refused;
                 continue;
@@ -309,6 +348,7 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             copy->relocatableWords = variant->relocatableWords;
             copy->userWordsWalked = variant->userWordsWalked;
             copy->valueWords = variant->valueWords;
+            copy->vertexTableWords = variant->vertexTableWords;
             copy->valueSlots = variant->valueSlots;
             copy->calleeWords = variant->calleeWords;
             copy->calleeReads = variant->calleeReads;

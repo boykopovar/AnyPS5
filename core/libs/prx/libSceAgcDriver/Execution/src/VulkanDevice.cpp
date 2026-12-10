@@ -1361,6 +1361,7 @@ struct VulkanDevice::State {
         if (device != VK_NULL_HANDLE) {
             const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
+            Graphics::ClearFinisherUploadRing(device);
             // Resident images kept for unfinished presentations go before the caches they came from.
             {
                 std::lock_guard lock(presentMutex);
@@ -3609,19 +3610,13 @@ bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) c
     return state->recorder && (state->recorder->PendingWriteOverlaps(address, bytes) || state->recorder->PendingLabelIn(address, bytes));
 }
 
-int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst) {
+int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst, bool checkLinear) {
     static const bool storeAtLabel = Graphics::StorageTexture::StoreAtLabelRequested(std::getenv("APS5_STORE_AT_LABEL"));
     if (storeAtLabel) Graphics::StorageTexture::FlushAllPending("label", state->device);
-    if (queue == 0) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("label"));
-    Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label", state->device);
+    if (checkLinear && queue == 0) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("label"));
+    if (reapFirst) Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label", state->device);
     if (!state->recorder || bytes.empty() || bytes.size() > 65536 || address % 4 != 0 || bytes.size() % 4 != 0) return 4;
     auto& recorder = *state->recorder;
-    // Batches that already finished are retired before the checks: their completions ran, so they
-    // neither keep the recorder busy nor force this label behind a completion. Only for the
-    // graphics worker: a reap runs completions (copied write-backs, whose guest stores can re-enter
-    // the flush hook and sync a later batch) under the mutex, which a compute worker must never do
-    // against queue 0; its label goes behind a completion instead (reason 5, still no wait).
-    // Debug aid: APS5_LABEL_REAP_ALL_QUEUES=1 reaps on every queue as before.
     static const bool reapAllQueues = std::getenv("APS5_LABEL_REAP_ALL_QUEUES") != nullptr;
     static const bool gateAll = std::getenv("APS5_LABEL_GATE_ALL") != nullptr;
     const auto hasCopiedWriters = [&] {
@@ -3629,6 +3624,22 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     };
     const bool needReap = !recorder.Recording() || hasCopiedWriters() || Graphics::Recorder::PendingCompletionStores() != 0 || (gateAll && recorder.HasCompletions());
     const bool reap = reapFirst && needReap && (queue == 0 || reapAllQueues) && OpportunisticReap();
+    if (reap) {
+        if (!recorder.Recording()) {
+            recorder.Reap();
+        } else {
+            thread_local std::uint32_t labelReapChecks = 0;
+            if ((++labelReapChecks & 7u) == 0u) {
+                thread_local std::chrono::steady_clock::time_point lastLabelReap{};
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastLabelReap >= std::chrono::microseconds(2000)) {
+                    lastLabelReap = now;
+                    recorder.Reap();
+                }
+            }
+        }
+    }
+    if (recorder.Idle()) return 1;
     static const bool drain = std::getenv("APS5_DRAIN_COMPLETION_LABELS") != nullptr;
     const auto context = graphicsContext();
     const bool syncUnimported = queue == 0 && !recorder.SubmitHeld();
@@ -3751,9 +3762,8 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
         return 5;
     }
     recordStore();
-    // The table entry and the label's own pending-write note (Recorder::NoteLabel).
-    recorder.NoteLabel(address, bytes, stamp, queue);
-    GuestMemory::MarkWritten(address, bytes.size());
+    const auto marked = GuestMemory::MarkWritten(address, bytes.size());
+    recorder.NoteLabel(address, bytes, stamp, queue, marked);
     // Debug aid: APS5_LABEL_SUBMIT_NOW=1 submits every label at once, as before.
     static const bool submitNow = std::getenv("APS5_LABEL_SUBMIT_NOW") != nullptr;
     if (submitNow) recorder.Submit();
@@ -5100,6 +5110,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     timing.Mark("command_record_scale");
     // The slot's fence signaled (retired above) or was never used: the reset cannot block.
     check(state->DeviceFunction<PFN_vkResetFences>("vkResetFences")(state->device, 1, &slot.fence), "vkResetFences present");
+    if (state->recorder != nullptr) state->recorder->DrainSubmits();
     check(state->DeviceFunction<PFN_vkQueueSubmit>("vkQueueSubmit")(state->queue, 1, &submit, slot.fence), "vkQueueSubmit clear");
     const auto submittedAt = std::chrono::steady_clock::now();
     timing.Mark("queue_submit");
@@ -5237,6 +5248,7 @@ void VulkanDevice::QueuePresent() {
     present.pImageIndices = &index;
     std::unique_lock presentQueueLock(state->presentQueueMutex, std::defer_lock);
     if (state->presentQueue != VK_NULL_HANDLE) presentQueueLock.lock();
+    else if (state->recorder != nullptr) state->recorder->DrainSubmits();
     const auto presented = state->DeviceFunction<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(state->presentQueue != VK_NULL_HANDLE ? state->presentQueue : state->queue, &present);
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) state->extent = {0, 0};
     else if (presented != VK_SUBOPTIMAL_KHR) check(presented, "vkQueuePresentKHR");
@@ -5721,9 +5733,20 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     if (Graphics::DefersPipelineBuild(shaders)) return false;
     std::uint64_t key = 0xcbf29ce484222325ull;
     for (const auto& shader : shaders) key = (key ^ (shader.program != nullptr ? shader.program->variantId : 0ull)) * 0x100000001b3ull;
+    struct SeenKey {
+        const void* owner = nullptr;
+        std::uint64_t key = 0;
+    };
+    constexpr std::size_t SeenSlots = 256;
+    thread_local std::array<SeenKey, SeenSlots> seen{};
+    const auto slot = static_cast<std::size_t>((key ^ (key >> 29u)) & (SeenSlots - 1u));
+    if (seen[slot].owner == state.get() && seen[slot].key == key) return false;
     {
         std::lock_guard keyLock(state->prebuiltGraphicsKeysMutex);
-        if (state->prebuiltGraphicsKeys.count(key) != 0) return false;
+        if (state->prebuiltGraphicsKeys.count(key) != 0) {
+            seen[slot] = {state.get(), key};
+            return false;
+        }
     }
     bool built = false;
     try {
@@ -5733,6 +5756,7 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     }
     std::lock_guard keyLock(state->prebuiltGraphicsKeysMutex);
     state->prebuiltGraphicsKeys.insert(key);
+    seen[slot] = {state.get(), key};
     return built;
 }
 
@@ -5744,6 +5768,11 @@ std::shared_ptr<Graphics::Pipeline> VulkanDevice::PrebuildDrawPipeline(const Gra
 Graphics::PreparedDrawPtr VulkanDevice::PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const {
     if (!state->contextReady) return nullptr;
     return Graphics::PrepareDraw(state->context, graphics, draw, shaders, plan);
+}
+
+void VulkanDevice::PreuploadDynamicDrawInputs(const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::vector<Graphics::PreuploadedDrawInput>& out) const {
+    if (!state->contextReady) return;
+    Graphics::PreuploadDynamicDrawInputs(state->context, draw, shaders, out);
 }
 
 Graphics::DrawResult VulkanDevice::Draw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipe, const DrawTraceContext* trace, std::uint64_t shape, const Graphics::PreparedDraw* prepared, std::optional<std::uint64_t> borderColorTable) {
@@ -6351,6 +6380,11 @@ RecipeOutcome VulkanDevice::DrawFromRecipe(const Graphics::State& graphics, cons
     return RecipeOutcome::Recorded;
 }
 
+bool VulkanDevice::PrepareWavefrontDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<Graphics::PreuploadedDrawInput>* preuploaded, Graphics::WavefrontDrawSpec& out) {
+    if (recipe == nullptr || recipe->device != state->device) return false;
+    return Graphics::PrepareWavefrontDraw(graphicsContext(), graphics, draw, shaders, *recipe, preuploaded, out);
+}
+
 std::uint64_t VulkanDevice::presync(std::span<const Graphics::PresyncSurface> surfaces) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& counters = Presyncs();
@@ -6731,7 +6765,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         Graphics::ServeBindlessTables(context, recorder, record.shader->program->bindlessTables);
     }
-    static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
+    if (Graphics::StorageTexture::HasDrawnLinear()) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinearTouching("dispatch access", touches, resources.HoldsLease()));
     resources.RequireGuestBuffers();
     static_cast<void>(resources.RefreshStorageChangedOutsideWatch());
     std::shared_ptr<ScratchPool> pool;
@@ -6742,9 +6776,17 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     bool unordered = false;
     const auto overlapQueue = Graphics::Recorder::TakeDispatchOrder(unordered);
     const auto* groupLimit = state->properties.limits.maxComputeWorkGroupCount;
+    const bool hasMovedWrites = record.bindings != nullptr && !record.bindings->movedWrites.empty();
     const bool overlapCapable = !split && !record.shader->program->bindlessHeap && overlapQueue != 0 && Graphics::Recorder::DispatchOverlapEnabled() && arguments == 0 && argumentImport == nullptr && record.threadGroup == std::array<std::uint32_t, 3>{} && record.shader->program->workgroupMemoryDwords == 0 && state->checkpointMarker == nullptr && state->bufferMarker == nullptr && record.x <= groupLimit[0] && record.y <= groupLimit[1] && record.z <= groupLimit[2] && !resources.HasHostGpuCopies();
     std::vector<Graphics::Recorder::RunAccess> runAccesses;
-    if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+    if (overlapCapable) {
+        resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
+        if (hasMovedWrites) {
+            for (const auto& [wBegin, wEnd] : record.bindings->movedWrites) {
+                if (wEnd > wBegin) runAccesses.push_back({wBegin, wEnd, Graphics::Recorder::RunAccessBuffer | Graphics::Recorder::RunAccessWritten});
+            }
+        }
+    }
     VkAccessFlags covered = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
@@ -6884,9 +6926,12 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     const bool storePages = record.objects->storePages && resources.StorePages();
     context.BindComputePipeline(commands, storePages ? specializedComputePipeline(context, *record.shader->program, *record.objects, {0u, 0u, 0u}, true, record.programAddress) : record.objects->pipeline);
-    if (record.bindings != nullptr) Graphics::Require(record.bindings->allocation.set != VK_NULL_HANDLE, "dispatch overlay has no descriptor set");
-    if (record.bindings != nullptr) context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout, 0, 1, &record.bindings->allocation.set, 0, nullptr);
-    else resources.Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout);
+    if (record.bindings != nullptr) {
+        const auto set = record.bindings->dynamicOnly ? (record.bindings->cachedSet != VK_NULL_HANDLE ? record.bindings->cachedSet : resources.Set()) : record.bindings->allocation.set;
+        Graphics::Require(set != VK_NULL_HANDLE, "dispatch overlay has no descriptor set");
+        const auto& offsets = record.bindings->dynamicOffsets[0];
+        context.Resolved(&Graphics::DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout, 0, 1, &set, static_cast<std::uint32_t>(offsets.size()), offsets.empty() ? nullptr : offsets.data());
+    } else resources.Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout);
     if (record.shader->program->bindlessHeap) context.bindlessTable->Heap().Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, record.objects->layout, VK_SHADER_STAGE_COMPUTE_BIT);
     if (const auto dwords = record.shader->program->workgroupMemoryDwords; dwords != 0) {
         auto memory = state->WorkgroupMemoryFor(context, record.x, record.y, record.z, dwords);
@@ -7033,6 +7078,15 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     {
         const Graphics::Recorder::WriterProgramScope writer(record.programAddress, record.indirect);
         resources.MarkGpuWrites(recorder, nullptr, split ? nullptr : record.shader);
+        if (hasMovedWrites) {
+            recorder.NotePendingWrites(record.bindings->movedWrites);
+            for (const auto& [wBegin, wEnd] : record.bindings->movedWrites) {
+                if (wEnd > wBegin) {
+                    std::uint64_t order = 0;
+                    static_cast<void>(GuestMemory::MarkPossiblyWritten(wBegin, static_cast<std::size_t>(wEnd - wBegin), order));
+                }
+            }
+        }
     }
     if (record.htileClear.has_value()) {
         Graphics::QueueHtileDepthClear(*htileDispatch, record.htileClear->first, record.htileClear->second);
@@ -7439,7 +7493,8 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
                     }
                     if (moved.has_value() && !moved->empty()) {
                         overlay = cached->PrepareDrawBindings(*state->recorder, *moved, true);
-                        if (overlay != nullptr && overlay->allocation.set == VK_NULL_HANDLE) overlay.reset();
+                        const auto overlaySet = overlay == nullptr ? VK_NULL_HANDLE : overlay->dynamicOnly ? (overlay->cachedSet != VK_NULL_HANDLE ? overlay->cachedSet : cached->Set()) : overlay->allocation.set;
+                        if (overlay != nullptr && overlaySet == VK_NULL_HANDLE) overlay.reset();
                         if (overlay == nullptr) {
                             proof.refusal = Graphics::ShaderResources::MoveRefusal::Bindings;
                             moved.reset();
@@ -7616,7 +7671,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::recordCompletedDispatch(const Shader
     // object the resource cache serves under this content key (reusable: no lease, no copied
     // writes, every direct region import- or mirror-served), so a hit's proof is the template's
     // Revalidate and nothing needs completion work.
-    if (recipeOut != nullptr && DispatchRecipes() && cacheable && overlay == nullptr && resources->Reusable() && !resources->NeedsCompletion() && objects != nullptr && !contentKey.empty()) {
+    if (recipeOut != nullptr && DispatchRecipes() && cacheable && resources->Reusable() && !resources->NeedsCompletion() && objects != nullptr && !contentKey.empty()) {
         auto recipe = std::make_shared<Recipe>();
         recipe->device = state->device;
         recipe->templateRef = resources;
@@ -7723,17 +7778,36 @@ RecipeOutcome VulkanDevice::DispatchRecipe(const ShaderRecompiler::RecompileResu
         counters.rebuilds[static_cast<std::size_t>(report.failure)].fetch_add(1, std::memory_order_relaxed);
         return RecipeOutcome::Rebuild;
     }
+    std::shared_ptr<Graphics::ShaderResources::DrawBindings> overlay;
+    std::array<std::byte, Graphics::PipelinePushConstantBytes> movedPush;
+    const auto* pushBytesPtr = &recipe.pushBytes;
+    if (DispatchMove()) {
+        Graphics::ShaderResources::MoveProof moveProof;
+        auto moved = hit->resources->MovedDispatchBuffers(shaders[0], state->recorder.get(), DispatchMoveBytes(), moveProof);
+        if (moved.has_value() && threadGroup != std::array<std::uint32_t, 3>{}) {
+            const auto data = hit->resources->shaderDataAllocation(shaders[0]);
+            if (data.has_value() && std::ranges::any_of(*moved, [&](const Graphics::ShaderResources::MovedBuffer& entry) { return entry.allocation == *data; })) moved.reset();
+        }
+        if (!moved.has_value()) return RecipeOutcome::Rebuild;
+        if (!moved->empty()) {
+            overlay = hit->resources->PrepareDrawBindings(*state->recorder, *moved, true);
+            const auto overlaySet = overlay == nullptr ? VK_NULL_HANDLE : overlay->dynamicOnly ? (overlay->cachedSet != VK_NULL_HANDLE ? overlay->cachedSet : hit->resources->Set()) : overlay->allocation.set;
+            if (overlay == nullptr || overlaySet == VK_NULL_HANDLE) return RecipeOutcome::Rebuild;
+            if (Graphics::ShaderResources::MovedPushPatches(*moved)) {
+                movedPush = recipe.pushBytes;
+                if (hit->resources->PatchMovedPushConstants(movedPush, *moved)) pushBytesPtr = &movedPush;
+            }
+        }
+    }
     counters.proofPaths[static_cast<std::size_t>(report.path)].fetch_add(1, std::memory_order_relaxed);
     ++d.cacheHits;
     state->resourceCache.Touch(recipe.key);
-    // The recipe's hash names the words it was attached with, not a data-only hit's: that hit
-    // refreshes by the per-word compare (RefreshData keeps the template's own hash exact, so a
-    // later exact hit of a sibling variant compares correctly against it).
     const auto dataRefresh = !TemplateDataRefresh() ? RecordedDispatch::DataRefresh::None : refreshByWords ? RecordedDispatch::DataRefresh::Words : RecordedDispatch::DataRefresh::Hash;
     if (dataRefresh == RecordedDispatch::DataRefresh::Words) counters.refreshByWords.fetch_add(1, std::memory_order_relaxed);
-    RecordedDispatch record{&context, &shaders[0], hit->resources, hit->objects, recipe.pushes ? VkShaderStageFlags{VK_SHADER_STAGE_COMPUTE_BIT} : VkShaderStageFlags{0}, &recipe.pushBytes, x, y, z, arguments, nullptr, programAddress, dataRefresh, recipe.dataWordsHash, 0, &timer};
+    RecordedDispatch record{&context, &shaders[0], hit->resources, hit->objects, recipe.pushes ? VkShaderStageFlags{VK_SHADER_STAGE_COMPUTE_BIT} : VkShaderStageFlags{0}, pushBytesPtr, x, y, z, arguments, nullptr, programAddress, dataRefresh, recipe.dataWordsHash, 0, &timer};
     record.resourceKeyMatched = verify != nullptr;
     record.indirect = arguments != 0;
+    record.bindings = overlay;
     record.threadGroup = threadGroup;
     if (arguments != 0) decideIndirect(record, outcome, groupsText);
     const bool indirect = record.arguments != 0 || outcome.cpuReason != 0;

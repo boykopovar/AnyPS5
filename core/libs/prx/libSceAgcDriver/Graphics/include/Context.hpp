@@ -180,6 +180,7 @@ struct DeviceFunctions {
     TrackedFunction<PFN_vkCmdSetStencilWriteMask> cmdSetStencilWriteMask;
     TrackedFunction<PFN_vkCmdSetStencilReference> cmdSetStencilReference;
     PFN_vkCmdBindVertexBuffers cmdBindVertexBuffers = nullptr;
+    PFN_vkCmdBindVertexBuffers2 cmdBindVertexBuffers2 = nullptr;
     PFN_vkCmdBindIndexBuffer cmdBindIndexBuffer = nullptr;
     PFN_vkCmdDraw cmdDraw = nullptr;
     PFN_vkCmdDrawIndexed cmdDrawIndexed = nullptr;

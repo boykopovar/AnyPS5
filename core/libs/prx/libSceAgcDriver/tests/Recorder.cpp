@@ -705,7 +705,10 @@ public:
         function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &properties);
         return properties;
     }
-    void WaitQueue() const { Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle"); }
+    void WaitQueue() const {
+        if (auto* active = Recorder::Active(); active != nullptr) active->DrainSubmits();
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    }
     struct HeapUsage {
         std::uint64_t deviceLocal = 0;
         std::uint64_t host = 0;
@@ -6293,7 +6296,7 @@ private:
             contents.written[{write.dstSet, write.dstBinding}] += write.descriptorCount;
             for (std::uint32_t element = 0; element < write.descriptorCount; ++element) {
                 const auto key = std::pair{write.dstBinding, write.dstArrayElement + element};
-                if (write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) contents.buffers[key] = write.pBufferInfo[element];
+                if (write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) contents.buffers[key] = write.pBufferInfo[element];
                 else contents.images[key] = write.pImageInfo[element];
             }
         }
@@ -6437,8 +6440,10 @@ void drawSnapshotTableSetTests(const Device& device, Recorder& recorder) {
             const auto it = written.find({set, ShaderRecompiler::RuntimeAbi::ImageTableBinding});
             return it == written.end() ? 0u : it->second;
         };
-        Require(tableWrites(draw->allocation.set) == 1u, "the draw snapshot wrote the wrong number of image table descriptors into the vertex set");
-        Require(tableWrites(draw->fragmentAllocation.set) == 2u, "the draw snapshot wrote the wrong number of image table descriptors into the fragment set");
+        const auto vertexSet = draw->dynamicOnly ? (draw->cachedSet != VK_NULL_HANDLE ? draw->cachedSet : resources.Set()) : draw->allocation.set;
+        const auto fragmentSet = draw->dynamicOnly ? (draw->cachedFragmentSet != VK_NULL_HANDLE ? draw->cachedFragmentSet : resources.FragmentSet()) : draw->fragmentAllocation.set;
+        Require(tableWrites(vertexSet) == 1u, "the draw snapshot wrote the wrong number of image table descriptors into the vertex set");
+        Require(tableWrites(fragmentSet) == 2u, "the draw snapshot wrote the wrong number of image table descriptors into the fragment set");
         snapshots.Sync();
     }
     ClearCachedTextures(context.device);
@@ -15842,6 +15847,38 @@ void graphicsStateTests(const Device& device) {
         Require(recorder.Commands() == abandoned && reuse.Reused() == 1, "the batch opened after the failed submit did not recycle the abandoned command buffer handle");
         expectStateLog(full, "the first draw after a failed submit on a recycled command buffer handle");
         recorder.Submit();
+        recorder.Sync();
+    }
+    if (std::getenv("APS5_NO_ASYNC_SUBMIT") == nullptr) {
+        Recorder recorder(context);
+        drawn(recorder, first);
+        expectStateLog(full, "the draw before a failed async submit");
+        Recorder::FailNextAsyncSubmitsForTest(1);
+        recorder.Submit();
+        bool failedOnDrain = false;
+        try {
+            recorder.DrainSubmits();
+        } catch (const std::runtime_error&) {
+            failedOnDrain = true;
+        }
+        Recorder::FailNextAsyncSubmitsForTest(0);
+        Require(failedOnDrain, "the injected async submit failure did not surface on DrainSubmits");
+        drawn(recorder, first);
+        expectStateLog(full, "the draw before a second failed async submit");
+        Recorder::FailNextAsyncSubmitsForTest(1);
+        recorder.Submit();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        drawn(recorder, first);
+        expectStateLog(full, "the draw whose enqueue surfaces the prior async submit failure");
+        bool failedOnNextSubmit = false;
+        try {
+            recorder.Submit();
+            recorder.DrainSubmits();
+        } catch (const std::runtime_error&) {
+            failedOnNextSubmit = true;
+        }
+        Recorder::FailNextAsyncSubmitsForTest(0);
+        Require(failedOnNextSubmit, "the injected async submit failure did not surface on next Submit or DrainSubmits");
         recorder.Sync();
     }
     {

@@ -164,6 +164,63 @@ bool Driver::storedSince(std::span<const std::uint32_t> packet, std::uint64_t ad
     return false;
 }
 
+void Driver::passSatisfiedWait(std::span<const std::uint32_t> packet, std::uint64_t address, std::size_t bytes, std::uint64_t received, std::uint32_t queue) {
+    const auto opcode = (packet[0] >> 8u) & 0xffu;
+    const bool recordPass = (opcode == 0x3c || opcode == 0x93) && packet.size() >= 7 && ((packet[1] >> 4u) & 3u) == 1u;
+    const auto passed = recordPass ? eventSerial.load(std::memory_order_acquire) : 0ull;
+    bool sameQueueStored = false;
+    bool hasOrdered = false;
+    std::uint32_t orderedWriter = queue;
+    std::uint64_t orderedGeneration = 0;
+    const bool walksShared = GuestMemory::CollectWalksShared();
+    {
+        std::lock_guard lock(labelStoresMutex);
+        const auto low = labelStores.find(address);
+        const auto high = bytes == 8 && low != labelStores.end() ? labelStores.find(address + 4) : labelStores.end();
+        if (low != labelStores.end() && (bytes != 8 || high != labelStores.end())) {
+            std::uint64_t taken = 0;
+            for (std::size_t offset = 0; offset < bytes; offset += 4) taken = std::max(taken, labelTakes.Taken(queue, address + offset));
+            for (const auto& store : low->second) {
+                if (store.stamp <= received || (store.queue != queue && store.stamp <= taken)) continue;
+                std::uint64_t value = store.value;
+                if (bytes == 8) {
+                    const auto upper = std::find_if(high->second.begin(), high->second.end(), [&](const LabelStore& other) { return other.stamp == store.stamp; });
+                    if (upper == high->second.end()) continue;
+                    value |= static_cast<std::uint64_t>(upper->value) << 32u;
+                }
+                if (Pm4::WaitComparesValue(packet, value)) {
+                    sameQueueStored = store.queue == queue;
+                    break;
+                }
+            }
+            if (!sameQueueStored && walksShared) {
+                for (std::size_t index = 0; index < low->second.size(); ++index) {
+                    const auto& store = low->second[index];
+                    if (store.stamp <= received || !store.ordered || store.generation == 0) break;
+                    if (bytes == 8 && high->second[index].stamp != store.stamp) break;
+                    const std::uint64_t value = store.value | (bytes == 8 ? static_cast<std::uint64_t>(high->second[index].value) << 32u : 0u);
+                    if (Pm4::WaitComparesValue(packet, value)) {
+                        hasOrdered = true;
+                        orderedWriter = store.queue;
+                        orderedGeneration = store.generation;
+                        break;
+                    }
+                }
+            }
+        }
+        if (recordPass) {
+            for (std::size_t offset = 0; offset < bytes; offset += 4) labelTakes.Pass(queue, address + offset, passed);
+        }
+    }
+    if (!sameQueueStored) {
+        std::uint64_t since = 0;
+        if (hasOrdered && GuestMemory::UnchangedSinceCollected(address, bytes, orderedGeneration)) {
+            since = orderedWriter == queue ? GuestMemory::CollectSince() : queueEpochSince(orderedWriter);
+        }
+        bumpWaitEpoch(address, bytes, since);
+    }
+}
+
 void Driver::traceLabel(std::span<const std::uint32_t> packet, std::uint32_t queue) {
     static const std::uint64_t watched = [] {
         const char* value = std::getenv("APS5_TRACE_LABEL");

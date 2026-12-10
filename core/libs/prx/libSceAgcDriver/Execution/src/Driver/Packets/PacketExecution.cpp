@@ -64,6 +64,15 @@ bool keepsDrawFinisher(std::uint32_t header, std::uint32_t opcode) {
     }
 }
 
+bool isFastRegisterPacket(std::uint32_t header, std::uint32_t opcode) {
+    if (header == FlipPacketHeader || header == RenderingWaitPacketHeader) return false;
+    switch (opcode) {
+        case 0x13: case 0x26: case 0x2a: case 0x2f: case 0x69: case 0x76: case 0x79: return true;
+        case 0x10: return ((header >> 2u) & 0x3fu) == 0;
+        default: return false;
+    }
+}
+
 bool waitTakesPendingLabel(std::span<const std::uint32_t> packet) {
     if (packet.size() < 5) return false;
     const auto awaitedBytes = Pm4::WaitAwaitedBytes(packet);
@@ -139,6 +148,13 @@ bool TakeDrawnSinceSeal() {
     return drawn;
 }
 
+bool isFastBatchPacket(std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode) {
+    if (isFastRegisterPacket(header, opcode)) return true;
+    if (header == FlipPacketHeader || header == RenderingWaitPacketHeader) return false;
+    if (opcode == 0x42 || opcode == 0x58) return true;
+    return opcode == 0x46 && sealsWriteOnly(packet, opcode) && !Pm4::SampleControl(packet);
+}
+
 const char* packetDrainSite(std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode) {
     if (header == FlipPacketHeader) return "flip";
     if (header == RenderingWaitPacketHeader) return "rendering";
@@ -159,6 +175,11 @@ void AddStatePackets(std::uint64_t count) {
 
 std::uint64_t StatePackets() {
     return statePacketTotal.load(std::memory_order_relaxed);
+}
+
+bool& Driver::pendingSealWriteOnly() {
+    static thread_local bool pending = false;
+    return pending;
 }
 
 void Driver::deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context) {
@@ -357,17 +378,59 @@ void Driver::execute(Submission& submission) {
         if (executingPacket != nullptr) executingPacket->store((static_cast<std::uint64_t>(cursor + 1) << 8u) | opcode, std::memory_order_relaxed);
         auto nextCursor = cursor + count;
         const bool predicated = Pm4::Predicated(header) && queue.predication.operation != 0;
-        if (stateFastPath && !predicated && statePacketOpcode(opcode) && (submission.queue == 0 || opcode == 0x76)) {
-            recent.Record(cursor);
-            Pm4::Execute(packet, queue);
-            ++stateCount.packets;
-            cursor = nextCursor;
+        if (stateFastPath && !predicated && !profilePackets && !reapEachPacket() && isFastBatchPacket(packet, header, opcode) &&
+            deferredLabels().labels.empty() && (submission.flips.empty() || !submission.flips.contains(cursor)) &&
+            (!APS5_ENABLE_TIMING_LOG || submission.queue != 0 || pendingFrameTiming != nullptr)) {
+            const bool ringOverlap = submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled();
+            auto* const trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr;
+            const auto batchStart = trace != nullptr ? FrameTiming::Clock::now() : FrameTiming::Clock::time_point{};
+            auto fastHeader = header;
+            auto fastOpcode = opcode;
+            auto fastPacket = packet;
+            auto fastNext = nextCursor;
+            std::uint64_t batchCount = 0;
+            for (;;) {
+                if (ringOverlap) noteRingPacket(submission.queue, submission.serial, fastOpcode, fastHeader);
+                if (fastOpcode == 0x58 || fastOpcode == 0x46 || fastOpcode == 0x42) {
+                    if (submission.queue == 0 && sealsWriteOnly(fastPacket, fastOpcode) && TakeDrawnSinceSeal()) pendingSealWriteOnly() = true;
+                } else {
+                    Pm4::Execute(fastPacket, queue);
+                    if (statePacketOpcode(fastOpcode)) ++stateCount.packets;
+                }
+                recent.Record(cursor);
+                ++batchCount;
+                cursor = fastNext;
+                while (cursor < submission.commands.size() && Pm4::FillerPacket(submission.commands[cursor])) ++cursor;
+                if (cursor >= submission.commands.size() || packetEpoch()) break;
+                if (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start <= cursor) break;
+                const auto candidateHeader = submission.commands[cursor];
+                const auto candidateOpcode = (candidateHeader >> 8u) & 0xffu;
+                const auto candidateCount = Pm4::PacketWords(candidateHeader);
+                const auto candidatePacket = std::span(submission.commands).subspan(cursor, candidateCount);
+                if (!isFastBatchPacket(candidatePacket, candidateHeader, candidateOpcode)) break;
+                if (Pm4::Predicated(candidateHeader) && queue.predication.operation != 0) break;
+                if (!submission.flips.empty() && submission.flips.contains(cursor)) break;
+                fastHeader = candidateHeader;
+                fastOpcode = candidateOpcode;
+                fastPacket = candidatePacket;
+                fastNext = cursor + candidateCount;
+            }
+            packetsDone += batchCount;
+            if (trace != nullptr) {
+                const auto batchEnd = FrameTiming::Clock::now();
+                trace->Add("Driver.Packet", "execute", batchStart, batchEnd);
+                trace->Add("Driver.Packet", nullptr, batchStart, batchEnd);
+            }
             continue;
         }
-        if (submission.queue == 0 && DrawFinisher::Busy() && !keepsDrawFinisher(header, opcode)) {
-            const bool queuesLabel = pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && labelPacketQueues(packet, opcode);
+        const bool indirectReady = Pm4::IndirectRegisterOpcode(opcode) && [&] {
+            const auto* found = submission.registerLists.find(cursor);
+            return found != nullptr && Pm4::IndirectRegistersValid(*found);
+        }();
+        if (submission.queue == 0 && DrawFinisher::Busy() && !keepsDrawFinisher(header, opcode) && !indirectReady) {
+            const bool queuesLabel = pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (labelPacketQueues(packet, opcode) || sampleDumpPacketQueues(packet, opcode));
             const bool heldLabelWait = pipelined && !predicated && orderedWaits && (opcode == 0x3c || opcode == 0x93) && header != RenderingWaitPacketHeader && waitTakesPendingLabel(packet);
-            const bool beside = DrawFinisher::Overlap() && opcode != 0x15 && (queuesLabel || heldLabelWait || keepsDrawPipeline(packet, header, opcode));
+            const bool beside = DrawFinisher::Overlap() && (queuesLabel || heldLabelWait || keepsDrawPipeline(packet, header, opcode));
             if (!beside) {
                 PerformanceTimer finisherWait("Driver.FinisherDrain");
                 DrawFinisher::Get().Drain();
@@ -383,11 +446,19 @@ void Driver::execute(Submission& submission) {
         PerformanceTimer timing("Driver.Packet");
         if (!predicated) noteLabelIssue(packet, submission.queue);
         if (!predicated && LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);
-        if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
-            traceLabel(packet, submission.queue);
-            recent.Record(cursor);
-            cursor = nextCursor;
-            continue;
+        if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor)) {
+            const char* queuedKind = nullptr;
+            if (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false))) queuedKind = "enqueue_label";
+            else if (enqueueDmaPacket(packet, opcode, submission.queue, queue)) queuedKind = "enqueue_dma";
+            else if (enqueueConstantRamDump(packet, opcode, submission.queue, queue)) queuedKind = "enqueue_const";
+            else if (enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks)) queuedKind = "enqueue_sample";
+            if (queuedKind != nullptr) {
+                traceLabel(packet, submission.queue);
+                recent.Record(cursor);
+                timing.Mark(queuedKind);
+                cursor = nextCursor;
+                continue;
+            }
         }
         if (pipelined && !predicated && (opcode == 0x3c || opcode == 0x93) && header != RenderingWaitPacketHeader && orderedWaits && DrawPipeline::Queue0().Busy()) {
             const auto awaitedBytes = Pm4::WaitAwaitedBytes(packet);
@@ -398,6 +469,7 @@ void Driver::execute(Submission& submission) {
                 gateOpened() = true;
                 noteLabelPass(packet, submission.queue);
                 recent.Record(cursor);
+                timing.Mark("wait_pending");
                 cursor = nextCursor;
                 continue;
             }
@@ -407,14 +479,14 @@ void Driver::execute(Submission& submission) {
                 bumpWaitEpoch(awaited, awaitedBytes, storeOrderingSince(packet, awaited, awaitedBytes, submission.received, submission.queue));
                 ++waitOutcomes().atEntry;
                 gateOpened() = true;
-                noteLabelPass(packet, submission.queue);
                 recent.Record(cursor);
+                timing.Mark("wait_satisfied");
                 cursor = nextCursor;
                 continue;
             }
         }
         timing.Mark("pipeline_prepare");
-        if (pipelined && DrawPipeline::Queue0().Busy() && !keepsDrawPipeline(packet, header, opcode)) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, header == FlipPacketHeader ? 0xffu : opcode, packetDrainSite(packet, header, opcode));
+        if (pipelined && DrawPipeline::Queue0().Busy() && !indirectReady && !keepsDrawPipeline(packet, header, opcode)) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, header == FlipPacketHeader ? 0xffu : opcode, packetDrainSite(packet, header, opcode));
         if (pipelined && predicated && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().Overlaps(queue.predication.address, Pm4::PredicationBytes(queue.predication))) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, opcode, "predication");
         timing.Mark("pipeline_drain");
         std::shared_lock deviceUse(deviceReplacement, std::defer_lock);
@@ -441,7 +513,11 @@ void Driver::execute(Submission& submission) {
         }
 
         const auto flushStart = profilePackets ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        flushBetweenPackets(submission.queue, header, opcode == 0x49 || opcode == 0x37);
+        thread_local std::uint32_t skippedFlushPackets = 0;
+        const bool cheapRegPacket = opcode == 0x58 || opcode == 0x69 || opcode == 0x76 || opcode == 0x79 || opcode == 0x7a;
+        if (!cheapRegPacket || (++skippedFlushPackets & 63u) == 0u) {
+            flushBetweenPackets(submission.queue, header, opcode == 0x49 || opcode == 0x37);
+        }
         timing.Mark("flush_between_packets");
         PacketTimer packetTimer{profilePackets, header == FlipPacketHeader ? 0xffffu : opcode, submission.queue, packetProfile, profilePackets ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
 
@@ -651,26 +727,7 @@ void Driver::execute(Submission& submission) {
         } else if (sampleDump && !wroteOnGpu) {
             dumpSampleCounters(Pm4::SampleDumpAddress(packet), queue.sampleDumpBlocks);
         } else if (submission.queue == 0 && sealsWriteOnly(packet, opcode)) {
-            if (TakeDrawnSinceSeal()) {
-                const auto seal = [this] {
-                    if (!Graphics::Recorder::HasWriteOnlyHazards()) return;
-                    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
-                    std::lock_guard gpuLock(GuestMemory::GpuMutex());
-                    if (const auto localDevice = device.Load()) localDevice->SealPassWriteOnly();
-                };
-                if (pipelined && DrawPipeline::Queue0().Busy()) {
-                    auto enqueue = [seal] { DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Seal, seal, {}); };
-                    if (DrawFinisher::Overlap() && DrawFinisher::Busy()) {
-                        DrawFinisher::Pending held;
-                        held.unknown = false;
-                        DrawFinisher::Get().Enqueue(std::move(enqueue), std::move(held));
-                    } else {
-                        enqueue();
-                    }
-                } else {
-                    seal();
-                }
-            }
+            if (TakeDrawnSinceSeal()) pendingSealWriteOnly() = true;
         } else if (opcode != 0x42 && (opcode != 0x46 || Pm4::SampleControl(packet)) && opcode != 0x58) {
             if (!wroteOnGpu) {
                 if (Pm4::IndirectRegisterOpcode(opcode)) {
@@ -714,6 +771,11 @@ void Driver::execute(Submission& submission) {
     }
 
     stateCount.Flush();
+    if (submission.queue == 0 && pipelined && orderedCompletion && deferredLabels().labels.empty() && submission.rewindTail == nullptr) {
+        flipHold.working = false;
+        deferCompletion(submission);
+        return;
+    }
     if (submission.queue == 0) {
         PerformanceTimer finisherWait("Driver.FinisherDrain");
         DrawFinisher::Get().Drain();

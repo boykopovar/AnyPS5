@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -70,6 +72,12 @@ struct DrawRecipeRecord {
     bool Expired() const;
 };
 
+struct ShapeRecipeEntry {
+    std::vector<std::uint64_t> variantIds;
+    std::vector<std::uint32_t> descriptorWords;
+    std::shared_ptr<const DrawRecipe> recipe;
+};
+
 struct DrawEntry {
 
     std::shared_ptr<const DrawDecode> decode;
@@ -77,6 +85,8 @@ struct DrawEntry {
     std::vector<std::vector<std::shared_ptr<DispatchVariant>>> stages;
 
     AtomicSharedPtr<const std::vector<DrawRecipeRecord>> recipes;
+    mutable std::mutex shapeRecipesMutex;
+    std::unordered_map<std::uint64_t, ShapeRecipeEntry> shapeRecipes;
     std::uint64_t touched = 0;
     std::list<std::uint64_t>::iterator order;
     std::uint64_t shape = 0;
@@ -89,6 +99,7 @@ using DrawDataCandidates = std::vector<std::vector<std::pair<std::shared_ptr<Dis
 struct StageDataHit {
     std::vector<std::uint32_t> words;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiled;
+    std::vector<ShaderRecompiler::VertexAttribute> vertexAttributes;
 };
 
 enum class DrawMiss : std::size_t { FrontDiffering, FragmentDiffering, OtherDiffering, QueuedStores, Layout, Gate, Stages, Count };
@@ -167,7 +178,7 @@ struct DrawRelocationPending {
 };
 
 struct DrawRelocationTrial {
-    static constexpr std::uint32_t Window = 1024, MinimumHitShare = 16, IdleDraws = 16384, ProbationAdmissions = 2;
+    static constexpr std::uint32_t Window = 1024, MinimumHitShare = 16, IdleDraws = 16384, ProbationAdmissions = 64;
     std::uint32_t lookups = 0, hits = 0, idle = 0, admissions = 0;
     bool productive = false;
 };

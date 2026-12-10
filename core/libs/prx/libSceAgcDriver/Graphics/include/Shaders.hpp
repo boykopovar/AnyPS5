@@ -52,7 +52,12 @@ struct CompiledShader {
     const ShaderRecompiler::RecompileResult* program;
     std::uint32_t pushConstantOffset;
     const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews = nullptr;
+    const std::vector<ShaderRecompiler::VertexAttribute>* vertexAttributes = nullptr;
 };
+
+inline std::span<const ShaderRecompiler::VertexAttribute> VertexAttributes(const CompiledShader& shader) {
+    return shader.vertexAttributes != nullptr ? std::span<const ShaderRecompiler::VertexAttribute>(*shader.vertexAttributes) : std::span<const ShaderRecompiler::VertexAttribute>(shader.program->vertexAttributes);
+}
 
 inline std::uint32_t KeyedPushOffset(const CompiledShader& shader) {
     return shader.program->pushConstants.empty() ? 0u : shader.pushConstantOffset;

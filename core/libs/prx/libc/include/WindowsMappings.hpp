@@ -14,6 +14,8 @@
 #include <mutex>
 #include <map>
 #include <memory>
+#include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 #include <stdexcept>
@@ -195,7 +197,7 @@ public:
                     views.emplace(base + at, View{nullptr, protection, {}, 0, compared, 0, owned, offset + done + at, 0, 0, true});
                 }
                 forgetClean(base, base + runBytes);
-                remember(freshRanges, base, base + runBytes);
+                rememberFresh(base, base + runBytes);
                 DWORD previous;
                 if (protection != PAGE_READWRITE && !VirtualProtect(reinterpret_cast<void*>(base), runBytes, protection, &previous)) fail("protect resident guest pages");
                 done += runBytes;
@@ -215,7 +217,7 @@ public:
                 const auto created = views.emplace(base, View{shared, protection, {}, 0, false, 0, owned, offset + done, 0, 0, false, slot, hostPages(viewBytes)}).first;
                 created->second.fileBacked = true;
                 if (shared->comparedWhenShared) created->second.unreported = allSubpages;
-                remember(freshRanges, base, base + pageBytes);
+                rememberFresh(base, base + pageBytes);
                 invalidate(*shared);
                 done += pageBytes;
                 continue;
@@ -246,7 +248,7 @@ public:
                 const auto created = views.emplace(base + at, View{std::move(shared), protection, {}, 0, false, 0, owned, offset + done + at, 0, 0, false, std::move(slot)}).first;
                 if (created->second.page->comparedWhenShared) created->second.unreported = allSubpages;
             }
-            remember(freshRanges, base, base + runBytes);
+            rememberFresh(base, base + runBytes);
             done += runBytes;
         }
     }
@@ -364,7 +366,7 @@ public:
     }
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
-        std::lock_guard lock(mutex);
+        std::shared_lock lock(mutex);
         auto run = residentRuns.upper_bound(address);
         if (run != residentRuns.begin() && std::prev(run)->second.end > address) --run;
         if (run == residentRuns.end() || run->first >= address + bytes) return false;
@@ -394,7 +396,10 @@ public:
         disown(address, end);
         forgetZero(address, end);
         ownedHostAccess.emplace(address, end);
-        if (store) ownedHostStores.emplace(address, end);
+        if (store) {
+            ownedHostStores.emplace(address, end);
+            ownedHostStoresEmpty.store(false, std::memory_order_release);
+        }
         for (auto it = first; it != views.end() && it->first < end; ++it) {
             auto& view = it->second;
             if (store) ++view.hostWrites;
@@ -418,7 +423,10 @@ public:
         const auto end = address + bytes;
         disown(address, end);
         eraseOwnedRange(ownedHostAccess, address, end);
-        if (store) eraseOwnedRange(ownedHostStores, address, end);
+        if (store) {
+            eraseOwnedRange(ownedHostStores, address, end);
+            ownedHostStoresEmpty.store(ownedHostStores.empty(), std::memory_order_release);
+        }
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
             if (store) --it->second.hostWrites;
             else --it->second.hostImports;
@@ -528,8 +536,8 @@ public:
 #ifdef APS5_COUNT_MAPPING_QUERIES
     void CollectWork(std::uint64_t* systemCalls, std::uint64_t* pieces) {
         std::lock_guard lock(mutex);
-        *systemCalls = collectSystemCalls;
-        *pieces = collectPieces;
+        *systemCalls = collectSystemCalls.load(std::memory_order_relaxed);
+        *pieces = collectPieces.load(std::memory_order_relaxed);
     }
 #endif
 
@@ -571,6 +579,7 @@ public:
         for (auto block = first; block < end; block += ownedBlockBytes) {
             ownedWords[block] = nextOwned++;
         }
+        ownedWordsEmpty.store(ownedWords.empty(), std::memory_order_release);
         for (auto block = first; block < end; block += ownedBlockBytes) words[(block - first) / ownedBlockBytes] = ownedWords.at(block);
         return true;
     }
@@ -588,6 +597,7 @@ public:
             DWORD granularity = 0;
             if (watchWrites(0, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) != 0 || reported != 0) {
                 ownedWords.erase(found);
+                ownedWordsEmpty.store(ownedWords.empty(), std::memory_order_release);
                 return false;
             }
         }
@@ -660,8 +670,17 @@ public:
     }
 
     bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All) {
-        std::lock_guard lock(mutex);
+        if (collection == Collection::Fresh && freshEmpty.load(std::memory_order_acquire) && ownedHostStoresEmpty.load(std::memory_order_acquire) && (!clear || ownedWordsEmpty.load(std::memory_order_acquire))) {
+            *count = 0;
+            return true;
+        }
         const auto capacity = *count;
+        {
+            std::shared_lock lock(mutex);
+            if (const auto result = tryCollectShared(address, bytes, pages, count, capacity, clear, collection)) return *result;
+        }
+        std::lock_guard lock(mutex);
+        *count = capacity;
         if (!collect(address, bytes, pages, count, clear, collection)) return false;
         addHostWrites(address, address + bytes, pages, count, capacity);
         return true;
@@ -710,6 +729,122 @@ public:
         return true;
     }
 private:
+    bool overlapsOwnedWords(std::uintptr_t first, std::uintptr_t end) const {
+        if (ownedWords.empty() || end <= first) return false;
+        const auto it = ownedWords.lower_bound(first & ~(ownedBlockBytes - 1));
+        return it != ownedWords.end() && it->first < end;
+    }
+
+    std::optional<bool> tryCollectShared(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, std::size_t capacity, bool clear, Collection collection) const {
+        const auto end = address + bytes;
+        if (clear && overlapsOwnedWords(address, end)) return std::nullopt;
+        if (!ownedHostStores.empty() && overlapsOwnedRange(ownedHostStores, address, end)) return std::nullopt;
+        if (collection == Collection::Fresh) {
+            const auto fresh = freshRanges.upper_bound(address);
+            if ((fresh == freshRanges.begin() || std::prev(fresh)->second <= address) && (fresh == freshRanges.end() || fresh->first >= end)) {
+                *count = 0;
+                return true;
+            }
+            return std::nullopt;
+        }
+        if (!ownedPending.empty() || anyZero(address, end)) return std::nullopt;
+        if (clear) {
+            const auto proven = collectableRanges.upper_bound(address);
+            if (proven == collectableRanges.begin() || std::prev(proven)->second < end) return std::nullopt;
+        }
+        auto resIt = residentRuns.upper_bound(address);
+        if (resIt != residentRuns.begin() && std::prev(resIt)->second.end > address) --resIt;
+        bool viewsReady = false;
+        Views::const_iterator position = views.cend();
+        for (auto cursor = address; cursor < end;) {
+            auto cleanLimit = end;
+            if (!cleanRanges.empty()) {
+                const auto nextClean = cleanRanges.upper_bound(cursor);
+                if (nextClean != cleanRanges.begin()) {
+                    const auto clean = std::prev(nextClean);
+                    if (cursor < clean->second) {
+                        cursor = std::min(end, clean->second);
+                        continue;
+                    }
+                }
+                if (nextClean != cleanRanges.end() && nextClean->first < cleanLimit) cleanLimit = nextClean->first;
+            }
+            while (resIt != residentRuns.end() && resIt->second.end <= cursor) ++resIt;
+            if (resIt != residentRuns.end() && resIt->first <= cursor) {
+                if (!watchResident || resIt->second.fresh != 0 || (clear && !resIt->second.reset)) return std::nullopt;
+                cursor = std::min(cleanLimit, resIt->second.end);
+                continue;
+            }
+            const auto base = cursor & ~(pageBytes - 1);
+            if (!viewsReady) {
+                position = views.lower_bound(base);
+                viewsReady = true;
+            }
+            if (viewAtConst(base, position) != views.cend()) return std::nullopt;
+            const auto allocationEnd = privateAllocationEnd(cursor);
+            if (allocationEnd == 0) return std::nullopt;
+            auto stop = std::min(cleanLimit, allocationEnd);
+            if (resIt != residentRuns.end() && resIt->first < stop) stop = resIt->first;
+            if (position != views.cend() && position->first < stop) stop = position->first;
+            cursor = stop;
+        }
+        *count = 0;
+        resIt = residentRuns.upper_bound(address);
+        if (resIt != residentRuns.begin() && std::prev(resIt)->second.end > address) --resIt;
+        for (auto cursor = address; cursor < end;) {
+            auto cleanLimit = end;
+            if (!cleanRanges.empty()) {
+                const auto nextClean = cleanRanges.upper_bound(cursor);
+                if (nextClean != cleanRanges.begin()) {
+                    const auto clean = std::prev(nextClean);
+                    if (cursor < clean->second) {
+                        cursor = std::min(end, clean->second);
+                        continue;
+                    }
+                }
+                if (nextClean != cleanRanges.end() && nextClean->first < cleanLimit) cleanLimit = nextClean->first;
+            }
+            while (resIt != residentRuns.end() && resIt->second.end <= cursor) ++resIt;
+            if (resIt != residentRuns.end() && resIt->first <= cursor) {
+                const auto available = capacity - *count;
+                if (available == 0) return true;
+                const auto first = cursor & ~std::uintptr_t{4095};
+                const auto stop = std::min({cleanLimit, resIt->second.end, first + available * 4096});
+                ULONG_PTR reported = (stop - first + 4095) / 4096;
+                DWORD granularity = 0;
+                if (GetWriteWatch(clear ? WRITE_WATCH_FLAG_RESET : 0, reinterpret_cast<void*>(first), stop - first, pages + *count, &reported, &granularity) != 0) fail("collect resident guest writes");
+                if (cursor != first) {
+                    for (ULONG_PTR index = 0; index < reported; ++index) pages[*count + index] = reinterpret_cast<void*>(std::max(cursor, reinterpret_cast<std::uintptr_t>(pages[*count + index])));
+                }
+                *count += reported;
+                if (*count == capacity) return true;
+                cursor = stop;
+                continue;
+            }
+            const auto allocationEnd = privateAllocationEnd(cursor);
+            if (capacity == *count) return true;
+            auto stop = std::min(cleanLimit, allocationEnd);
+            if (resIt != residentRuns.end() && resIt->first < stop) stop = resIt->first;
+            const auto touched = (((stop + 4095) & ~static_cast<std::uintptr_t>(4095)) - (cursor & ~static_cast<std::uintptr_t>(4095))) / 4096;
+            ULONG_PTR available = std::min<ULONG_PTR>(capacity - *count, touched);
+            DWORD granularity = 0;
+#ifdef APS5_COUNT_MAPPING_QUERIES
+            collectSystemCalls.fetch_add(1, std::memory_order_relaxed);
+            collectPieces.fetch_add((stop + pageBytes - 1) / pageBytes - cursor / pageBytes, std::memory_order_relaxed);
+#endif
+            const bool committed = !verifyDirect() || committedPrivate(cursor, stop);
+            if (GetWriteWatch(clear ? WRITE_WATCH_FLAG_RESET : 0, reinterpret_cast<void*>(cursor), stop - cursor, pages + *count, &available, &granularity) != 0) {
+                const auto memory = query(cursor);
+                if (memory.State != MEM_COMMIT || memory.Type != MEM_PRIVATE) return false;
+                fail("collect private guest writes");
+            }
+            if (!committed) staleProof(cursor, stop);
+            *count += available;
+            if (*count == capacity) return true;
+            cursor = stop;
+        }
+        return true;
+    }
     void addHostWrites(std::uintptr_t address, std::uintptr_t end, void** pages, std::size_t* count, std::size_t capacity) const {
         if (ownedHostStores.empty() || !overlapsOwnedRange(ownedHostStores, address, end)) return;
         std::vector<std::uintptr_t> merged;
@@ -844,7 +979,7 @@ private:
                         const auto bit = static_cast<std::uint8_t>(1u << sub);
                         if ((settled & bit) == 0 || (view.collected & bit) != 0) continue;
                         view.collected |= bit;
-                        forget(freshRanges, base + sub * subpageBytes, base + (sub + 1) * subpageBytes);
+                        forgetFresh(base + sub * subpageBytes, base + (sub + 1) * subpageBytes);
                     }
                 }
                 if (clear && !pinned && settled != 0) {
@@ -899,8 +1034,8 @@ private:
                 ULONG_PTR available = std::min<ULONG_PTR>(capacity - *count, touched);
                 DWORD granularity = 0;
 #ifdef APS5_COUNT_MAPPING_QUERIES
-                ++collectSystemCalls;
-                collectPieces += (stop + pageBytes - 1) / pageBytes - cursor / pageBytes;
+                collectSystemCalls.fetch_add(1, std::memory_order_relaxed);
+                collectPieces.fetch_add((stop + pageBytes - 1) / pageBytes - cursor / pageBytes, std::memory_order_relaxed);
 #endif
                 const bool committed = !verifyDirect() || committedPrivate(cursor, stop);
                 if (collectOwnedWrites(clear ? WRITE_WATCH_FLAG_RESET : 0, reinterpret_cast<void*>(cursor), stop - cursor, pages + *count, &available, &granularity) != 0) {
@@ -938,10 +1073,21 @@ private:
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void lock_shared() {
+            if (pthread) fallback.lock_shared();
+            else AcquireSRWLockShared(&native);
+        }
+        bool try_lock_shared() {
+            return pthread ? fallback.try_lock_shared() : TryAcquireSRWLockShared(&native) != 0;
+        }
+        void unlock_shared() {
+            if (pthread) fallback.unlock_shared();
+            else ReleaseSRWLockShared(&native);
+        }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
-        std::mutex fallback;
+        std::shared_mutex fallback;
         bool pthread;
     };
 
@@ -970,6 +1116,7 @@ private:
     void disown(std::uintptr_t first, std::uintptr_t end) {
         if (ownedWords.empty() || end <= first) return;
         ownedWords.erase(ownedWords.lower_bound(first & ~(ownedBlockBytes - 1)), ownedWords.lower_bound(end));
+        ownedWordsEmpty.store(ownedWords.empty(), std::memory_order_release);
     }
 
     bool ownable(std::uintptr_t block, unsigned flags) {
@@ -1398,7 +1545,7 @@ private:
             if (settle) {
                 run.collected[bit >> 6] |= 1ull << (bit & 63);
                 --run.fresh;
-                forget(freshRanges, at, at + 4096);
+                forgetFresh(at, at + 4096);
                 if (collection == Collection::Fresh && resetFrom == 0) resetFrom = at;
             } else if (collection == Collection::Fresh) {
                 flushReset(at);
@@ -1641,7 +1788,7 @@ private:
             views.erase(found);
         }
         if (indexed) residentIndex.erase(entry);
-        forget(freshRanges, start, stop);
+        forgetFresh(start, stop);
         residentRuns.erase(run);
     }
 
@@ -1842,7 +1989,7 @@ private:
                     }
                     found = views.erase(found);
                 }
-                forget(freshRanges, cursor, allocationEnd);
+                forgetFresh(cursor, allocationEnd);
             } else if (memory.Type == MEM_PRIVATE) {
                 if (const auto run = residentRuns.find(cursor); run != residentRuns.end()) evict(run);
                 if (!VirtualFree(reinterpret_cast<void*>(cursor), allocationEnd - cursor, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release private guest memory");
@@ -1906,10 +2053,21 @@ private:
     Ranges privateAllocations;
     Ranges zeroViews;
 #ifdef APS5_COUNT_MAPPING_QUERIES
-    std::uint64_t collectSystemCalls = 0;
-    std::uint64_t collectPieces = 0;
+    mutable std::atomic<std::uint64_t> collectSystemCalls{0};
+    mutable std::atomic<std::uint64_t> collectPieces{0};
 #endif
     Ranges freshRanges;
+    std::atomic<bool> freshEmpty{true};
+    std::atomic<bool> ownedHostStoresEmpty{true};
+    std::atomic<bool> ownedWordsEmpty{true};
+    void rememberFresh(std::uintptr_t first, std::uintptr_t end) {
+        remember(freshRanges, first, end);
+        freshEmpty.store(freshRanges.empty(), std::memory_order_release);
+    }
+    void forgetFresh(std::uintptr_t first, std::uintptr_t end) {
+        forget(freshRanges, first, end);
+        freshEmpty.store(freshRanges.empty(), std::memory_order_release);
+    }
     std::unordered_map<std::uintptr_t, std::array<std::uint64_t, chunkBytes / 4096 / 64>> zeroPages;
     static constexpr std::size_t zeroFilterSlots = std::size_t{1} << 20;
     std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
@@ -1924,6 +2082,14 @@ private:
             if (position != views.end() && position->first < base) position = views.lower_bound(base);
         }
         return position != views.end() && position->first == base ? position : views.end();
+    }
+
+    Views::const_iterator viewAtConst(std::uintptr_t base, Views::const_iterator& position) const {
+        if (position != views.cend() && position->first < base) {
+            ++position;
+            if (position != views.cend() && position->first < base) position = views.lower_bound(base);
+        }
+        return position != views.cend() && position->first == base ? position : views.cend();
     }
     std::map<std::pair<std::uintptr_t, std::uint64_t>, std::shared_ptr<Physical>> physical;
     std::map<std::uintptr_t, Run> residentRuns;

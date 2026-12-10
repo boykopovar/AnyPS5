@@ -197,6 +197,22 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 }
             }
             drawHit = !miss;
+            bool needRotate = false;
+            if (drawHit) {
+                for (std::size_t i = 0; i < programs.size(); ++i) {
+                    if (matched[i] != nullptr && ranks[i] != 0) {
+                        needRotate = true;
+                        break;
+                    }
+                }
+            }
+            const auto hitsNow = drawHit ? drawCacheHitsAtomic.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+            if (drawHit && !needRotate && dataStages == 0 && !profile && !verifyDrawEntries() && hitsNow - entry->touched <= DrawCacheEntries() / 8) {
+                drawCacheFastHits.fetch_add(1, std::memory_order_relaxed);
+                if (registerKey) drawCacheFastRegisterKeyHits.fetch_add(1, std::memory_order_relaxed);
+                drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             std::lock_guard cacheLock(drawCacheMutex);
             auto& counters = drawEntryCounters;
             counters.stageValidations += stageValidations;
@@ -207,13 +223,12 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 counters.stageDataHits += dataStages;
                 counters.stageDataWords += dataWords;
                 if (registerKey) ++counters.registerKeyHits;
-                ++drawCacheHits;
+                drawCacheHits = hitsNow;
                 drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
-                bool rotate = false;
+                bool rotate = needRotate;
                 for (std::size_t i = 0; i < programs.size(); ++i) {
                     if (matched[i] == nullptr) continue;
                     ++counters.variantHitsByRank[ranks[i]];
-                    if (ranks[i] != 0) rotate = true;
                 }
 
                 const auto again = drawCache.find(drawKey);
@@ -248,6 +263,8 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             std::uint64_t imagesFlushed = 0, runsSynced = 0;
             const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DrawCache);
             std::optional<SampledReadScope> sampling;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
+            auto* live = drawStageDataHits() && !verifyDrawDataHits() ? &liveData : nullptr;
             for (std::size_t i = 0; i < programs.size(); ++i) {
                 if (roles[i] == Role::GeometryBack || programs[i].userData.size() != dataEntry->decode->programs[i].userData.size()) continue;
                 const auto& now = programs[i].userData;
@@ -256,16 +273,82 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 for (const auto& variant : dataEntry->stages[i]) {
                     if (variant->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variant->registeredViews)) continue;
                     bool usedEqual = true;
-                    for (std::size_t w = 0; w < now.size() && usedEqual; ++w) {
-                        if (now[w] != was[w] && (w >= 64u || ((variant->userDataMask >> w) & 1u) != 0)) usedEqual = false;
+                    bool canRelocate = drawRelocationEnabled() && !verifyDrawDataHits() && variant->compiled != nullptr;
+                    for (std::size_t w = 0; w < now.size(); ++w) {
+                        if (now[w] == was[w]) continue;
+                        if (w >= 64u || ((variant->userDataMask >> w) & 1u) != 0) usedEqual = false;
+                        if (!canRelocate) continue;
+                        const bool allowed = w >= programs[i].hiddenUserWords && w < 64u && (((variant->vertexTableWords >> w & 1u) != 0) || (was[w] != 0 && now[w] != 0 && ((((variant->relocatableWords | variant->calleeWords) >> w & 1u) != 0 && ((was[w] ^ now[w]) & 3u) == 0) || (variant->valueWords >> w & 1u) != 0)));
+                        if (!allowed && (w >= 64u || ((variant->userDataMask >> w) & 1u) != 0)) canRelocate = false;
                     }
-                    if (!usedEqual) continue;
+                    if (!usedEqual && !canRelocate) continue;
                     if ((i == 0 && variant->pushOffset != 0) || std::any_of(candidates.begin(), candidates.end(), [&](const auto& candidate) { return candidate.first->pushOffset == variant->pushOffset; })) continue;
+                    const auto cloneVariant = [&] {
+                        auto copy = std::make_shared<DispatchVariant>();
+                        copy->runs = variant->runs;
+                        copy->runBases = variant->runBases;
+                        copy->relocatableWords = variant->relocatableWords;
+                        copy->userWordsWalked = variant->userWordsWalked;
+                        copy->valueWords = variant->valueWords;
+                        copy->vertexTableWords = variant->vertexTableWords;
+                        copy->valueSlots = variant->valueSlots;
+                        copy->calleeWords = variant->calleeWords;
+                        copy->calleeReads = variant->calleeReads;
+                        copy->words = variant->words;
+                        copy->forgetSerial = variant->forgetSerial;
+                        copy->compiled = variant->compiled;
+                        copy->meshIndexDescriptor = variant->meshIndexDescriptor;
+                        copy->shader = variant->shader;
+                        copy->dataPositions = variant->dataPositions;
+                        copy->dataSlots = variant->dataSlots;
+                        copy->flatBinding = variant->flatBinding;
+                        copy->pushOffset = variant->pushOffset;
+                        copy->vertexInfo = variant->vertexInfo;
+                        copy->registeredViews = variant->registeredViews;
+                        return copy;
+                    };
+                    std::shared_ptr<DispatchVariant> candidateVariant = variant;
+                    if (!usedEqual) {
+                        auto copy = cloneVariant();
+                        const auto& forwarded = variant->compiled->shaderDataUserWords;
+                        for (std::uint32_t w = programs[i].hiddenUserWords; w < now.size() && w < 64u; ++w) {
+                            if (now[w] == was[w]) continue;
+                            const auto delta = (static_cast<std::uint64_t>(now[w]) & ~std::uint64_t{3}) - (static_cast<std::uint64_t>(was[w]) & ~std::uint64_t{3});
+                            for (std::size_t run = 0; run < copy->runs.size() && run < copy->runBases.size(); ++run) {
+                                if (copy->runBases[run] != static_cast<std::int8_t>(w)) continue;
+                                copy->runs[run].first += delta;
+                                copy->runs[run].second += delta;
+                            }
+                            for (std::uint32_t slot = 0; slot < forwarded.size(); ++slot) {
+                                if (forwarded[slot] == w) copy->shaderDataPatches.emplace_back(slot, now[w]);
+                            }
+                            for (const auto& [index, binding, word] : variant->valueSlots) {
+                                if (index == w) copy->descriptorPatches.push_back({binding, word, now[w]});
+                            }
+                        }
+                        candidateVariant = std::move(copy);
+                    }
                     std::vector<ShaderRecompiler::MemoryRegion> regions;
-                    appendEntryRegions(*variant, regions);
-                    auto result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling);
-                    if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) result = validateVariant(programs[i].binary.codeAddress, submission.queue, *variant, regions, imagesFlushed, runsSynced, sampling);
-                    if (result == EntryOutcome::Equal) candidates.emplace_back(variant, std::move(regions));
+                    appendEntryRegions(*candidateVariant, regions);
+                    liveData.clear();
+                    auto result = validateVariant(programs[i].binary.codeAddress, submission.queue, *candidateVariant, regions, imagesFlushed, runsSynced, sampling, live);
+                    if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) {
+                        liveData.clear();
+                        result = validateVariant(programs[i].binary.codeAddress, submission.queue, *candidateVariant, regions, imagesFlushed, runsSynced, sampling, live);
+                    }
+                    if (result == EntryOutcome::Equal || result == EntryOutcome::EqualData) {
+                        if (result == EntryOutcome::EqualData) {
+                            if (usedEqual) candidateVariant = cloneVariant();
+                            if (!usedEqual) applyShaderDataPatches(*candidateVariant);
+                            for (const auto& [position, value] : liveData) candidateVariant->words[position] = value;
+                            regions.clear();
+                            appendEntryRegions(*candidateVariant, regions, &candidateVariant->words);
+                            candidateVariant->compiled = patchDataWords(*candidateVariant, candidateVariant->words);
+                        } else if (!usedEqual) {
+                            applyShaderDataPatches(*candidateVariant);
+                        }
+                        candidates.emplace_back(std::move(candidateVariant), std::move(regions));
+                    }
                 }
             }
         }
