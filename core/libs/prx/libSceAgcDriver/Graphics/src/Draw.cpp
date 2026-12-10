@@ -1464,6 +1464,20 @@ ResourceCache::Key DrawResourceKey(const Context& context, std::span<const Compi
     return key;
 }
 
+namespace {
+
+template<typename TTargets, typename TResident, typename TWork>
+decltype(auto) WithBoundTargets(const TTargets& targets, TResident resident, TWork&& work) {
+    InlineList<const StorageTexture*, 8> bound;
+    for (const auto& target : targets) {
+        if (const auto* texture = resident(target); texture != nullptr) bound.EmplaceBack(texture);
+    }
+    const StorageTexture::BoundTargetsScope scope(bound.Span());
+    return work();
+}
+
+}
+
 // The alias checks the build makes for every guest buffer descriptor (ShaderResources::
 // addGuestBuffer), repeated for a cached build whose own checks compared the buffers against
 // another draw's render target and index buffer. The same conditions and messages, so a draw that
@@ -1484,7 +1498,8 @@ void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarg
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
-                Require(!overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the render target");
+                Require(!written || !overlap(address, size, targetAddress, target.bytes), "writable shader buffer aliases the render target");
+                Require(target.samples == 1 || !overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the multisampled render target");
                 Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
             }
         }
@@ -5095,7 +5110,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     auto* recorder = prepared.recorder = Recorder::Active();
     bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
     auto& resolved = prepared.resolved;
-    resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer);
+    resolved = WithBoundTargets(targets, [](const TargetBinding& binding) { return binding.resident.get(); }, [&] { return resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer); });
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
         const auto stop = stopAfterResolve.exchange(0, std::memory_order_relaxed);
         if (stop == 1) return false;
@@ -6153,7 +6168,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     }
     Require(resources->Reusable(), "draw recipe over a non-reusable template");
     const auto proofStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool proved = resources->ProveCurrent(shaders, &result.proof);
+    const auto resident = [](const std::shared_ptr<StorageTexture>& target) { return target.get(); };
+    const bool proved = WithBoundTargets(targets.Span(), resident, [&] { return resources->ProveCurrent(shaders, &result.proof); });
     if (profile) result.proofUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - proofStart).count();
     if (!proved) {
         SharedResourceCache().Remove(recipe.key, resources.get());
@@ -6163,7 +6179,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         timer.phase(PhaseLookup);
         return miss(DrawRecipeMiss::Proof);
     }
-    const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
+    const auto moved = WithBoundTargets(targets.Span(), resident, [&] { return resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color); });
     if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
     if (multisampled) {
         const auto& sources = resources->MultisampleSources();

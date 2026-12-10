@@ -612,6 +612,17 @@ public:
     private:
         const OverwriteClaim* previous;
     };
+    static std::span<const StorageTexture* const>& BoundTargets();
+    class BoundTargetsScope {
+    public:
+        explicit BoundTargetsScope(std::span<const StorageTexture* const> bound) : previous(std::exchange(BoundTargets(), bound)) {}
+        ~BoundTargetsScope() { BoundTargets() = previous; }
+        BoundTargetsScope(const BoundTargetsScope&) = delete;
+        BoundTargetsScope& operator=(const BoundTargetsScope&) = delete;
+
+    private:
+        std::span<const StorageTexture* const> previous;
+    };
     static std::size_t DiscardPendingCovered(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const StorageTexture* self);
     // A fill of the whole surface (`layer` WholeImage) or of one array layer with the 16-byte
     // `pattern`, done as a GPU clear of the image instead of a store into guest memory: the

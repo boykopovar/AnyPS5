@@ -6498,10 +6498,11 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
     Require(byteSize <= context.limits.maxStorageBufferRange, "shader buffer exceeds descriptor range limit");
     Require(byteSize <= std::numeric_limits<std::size_t>::max(), "shader buffer size exceeds host address space");
     const auto declaredSize = BytesUpToTarget(address, declaredBytes, descriptor.Type() == 3u ? 0u : descriptor.Stride(), written ? nullptr : target);
-    Require(target == nullptr || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes), "shader buffer aliases the render target");
     const auto size = static_cast<std::size_t>(std::min(byteSize, declaredSize));
     // APS5_ALL_BUFFERS_WRITTEN=1: every element is noted as written, as before bufferWritten existed.
     static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
+    Require(target == nullptr || !(written || allWritten) || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes), "writable shader buffer aliases the render target");
+    Require(target == nullptr || target->samples == 1 || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes), "shader buffer aliases the multisampled render target");
     Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
     written = written || allWritten;
     const std::uint64_t recordBytes = descriptor.Stride() != 0 ? descriptor.Stride() : extent;

@@ -6128,9 +6128,26 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
     };
     if (nothingToStore()) return false;
-    if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes)) {
+    const auto held = [] {
         queuedReadHeld.fetch_add(1, std::memory_order_relaxed);
+        AgcDriver::DriverDetail::DrawPipeline::NoteHeldStore();
         return false;
+    };
+    std::span<const StorageTexture* const> boundOnly;
+    if (bool running = false; AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes, &running)) {
+        if (!running) return held();
+        const auto end = address + bytes;
+        auto first = end;
+        auto last = address;
+        for (const auto* target : BoundTargets()) {
+            if (target == except || !target->overlaps(address, bytes)) continue;
+            first = std::min(first, std::max(address, target->descriptor.baseAddress));
+            last = std::max(last, std::min(end, target->descriptor.baseAddress + target->guestBytes));
+        }
+        if (first >= last) return held();
+        boundOnly = BoundTargets();
+        address = first;
+        bytes = static_cast<std::size_t>(last - first);
     }
     std::unique_lock<GuestMemory::GpuMutexType> drawnHold;
     if (auto& drawnPending = Pending(); drawnPending.drawnCount.load(std::memory_order_acquire) != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
@@ -6158,9 +6175,17 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             lock.lock();
         }
         const auto* exempt = Refreshing::Get();
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+        if (!boundOnly.empty() && labelTrapsSet.load(std::memory_order_relaxed) && std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) {
+                return texture != except && texture != exempt && texture->readTrapped.load(std::memory_order_acquire) && std::ranges::find(boundOnly, texture) == boundOnly.end()
+                    && std::any_of(boundOnly.begin(), boundOnly.end(), [&](const StorageTexture* target) { return target != except && target->overlaps(address, bytes) && target->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); });
+            })) {
+            return held();
+        }
+#endif
         for (auto it = pending.textures.MayOverlap(address, bytes) ? pending.textures.begin() : pending.textures.end(); it != pending.textures.end();) {
             auto* texture = *it;
-            if (texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes)) {
+            if (texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes) && (boundOnly.empty() || std::ranges::find(boundOnly, texture) != boundOnly.end())) {
                 if (!texture->pendingUnitInside(address, bytes)) {
                     pretestSkipped.fetch_add(1, std::memory_order_relaxed);
                     ++it;
@@ -7774,6 +7799,11 @@ void StorageTexture::NoteUnmapped(std::uint64_t address, std::size_t bytes) {
 const StorageTexture::OverwriteClaim*& StorageTexture::ClaimedOverwrite() {
     thread_local const OverwriteClaim* claim = nullptr;
     return claim;
+}
+
+std::span<const StorageTexture* const>& StorageTexture::BoundTargets() {
+    thread_local std::span<const StorageTexture* const> targets;
+    return targets;
 }
 
 std::size_t StorageTexture::DiscardPendingCovered(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const StorageTexture* self) {
