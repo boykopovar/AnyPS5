@@ -25,6 +25,11 @@ namespace Heap = ShaderRecompiler::BindlessImageAbi;
 
 std::atomic<std::uint64_t> oldPathNanoseconds{0};
 
+DeviceImageKeys::Key ImageOf(DeviceImageKeys::Key key) {
+    std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
+    return key;
+}
+
 std::uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
 }
@@ -468,6 +473,10 @@ std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layou
         try {
             table.Heap().Collect(recorder.CompletedThrough());
             ref.slot = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, view, layout);
+        } catch (const DescriptorHeapExhausted&) {
+            imageSlots.erase(view);
+            relieveSlots(DescriptorHeap::Array::SampledImages, recorder);
+            throw;
         } catch (...) {
             imageSlots.erase(view);
             throw;
@@ -483,6 +492,10 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& record
         try {
             table.Heap().Collect(recorder.CompletedThrough());
             ref.slot = table.Heap().AllocateSampler(sampler);
+        } catch (const DescriptorHeapExhausted&) {
+            samplerSlots.erase(sampler);
+            relieveSlots(DescriptorHeap::Array::Samplers, recorder);
+            throw;
         } catch (...) {
             samplerSlots.erase(sampler);
             throw;
@@ -719,32 +732,45 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         fresh.value.fault = refuse(key, refusal, permanent);
     }
     auto value = fresh.value;
+    const auto restoreUse = [&] {
+        if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
+        ++victimEpoch;
+    };
     try {
         value.slot = acquireImage(fresh.view, fresh.layout, recorder);
+    } catch (const DescriptorHeapExhausted&) {
+        restoreUse();
+        discard(fresh, recorder, false);
+        deferReplacement(key, DescriptorHeap::Array::SampledImages, recorder);
+        return;
     } catch (...) {
-        found->second.lastUsed = lastUsed;
-        ++victimEpoch;
+        restoreUse();
         discard(fresh, recorder, false);
         throw;
     }
     const bool imageFresh = freshImageSlot(fresh.view);
-    try {
-        value.samplerSlot = acquireSampler(fresh.sampler, recorder);
-    } catch (...) {
-        found->second.lastUsed = lastUsed;
-        ++victimEpoch;
+    const auto releasePartial = [&] {
+        restoreUse();
         auto partial = fresh;
         partial.sampler = VK_NULL_HANDLE;
         partial.owner.reset();
         releaseResolution(partial, recorder, imageFresh);
+    };
+    try {
+        value.samplerSlot = acquireSampler(fresh.sampler, recorder);
+    } catch (const DescriptorHeapExhausted&) {
+        releasePartial();
+        deferReplacement(key, DescriptorHeap::Array::Samplers, recorder);
+        return;
+    } catch (...) {
+        releasePartial();
         throw;
     }
     const bool samplerFresh = freshSamplerSlot(fresh.sampler);
     try {
         insertValue(key, value, recorder);
     } catch (...) {
-        if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
-        ++victimEpoch;
+        restoreUse();
         auto partial = fresh;
         partial.owner.reset();
         releaseResolution(partial, recorder, imageFresh, samplerFresh);
@@ -1148,26 +1174,29 @@ std::uint64_t TextureService::currentBudget() {
     return budgetBytes;
 }
 
-bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::span<const std::uint64_t> kept) {
-    std::set<DeviceImageKeys::Key> protectedKeys;
-    std::set<DeviceImageKeys::Key> protectedImages;
-    const auto imageOf = [](DeviceImageKeys::Key key) {
-        std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
-        return key;
-    };
+bool TextureService::ActiveKeys::Holds(const DeviceImageKeys::Key& key) const {
+    return keys.contains(key) || (key[Abi::SamplerClassWord] == Heap::TableSamplerClass && images.contains(ImageOf(key)));
+}
+
+TextureService::ActiveKeys TextureService::activeKeys(std::uint64_t idleBefore, std::span<const std::uint64_t> kept) const {
+    ActiveKeys active;
     for (const auto& [id, tracked] : tables) {
         if (tracked.lastUsed < idleBefore && std::find(kept.begin(), kept.end(), id) == kept.end()) continue;
         for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
             for (const auto& key : recordKeys(tracked, record)) {
-                protectedKeys.insert(key);
-                if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass) protectedImages.insert(imageOf(key));
+                active.keys.insert(key);
+                if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass) active.images.insert(ImageOf(key));
             }
         }
     }
+    return active;
+}
+
+bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::span<const std::uint64_t> kept) {
+    const auto active = activeKeys(idleBefore, kept);
     std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> idle;
     for (const auto& [key, entry] : entries) {
-        if (entry.lastUsed >= idleBefore || protectedKeys.contains(key) || retiring.contains(key)) continue;
-        if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass && protectedImages.contains(imageOf(key))) continue;
+        if (entry.lastUsed >= idleBefore || active.Holds(key) || retiring.contains(key)) continue;
         if (keepRecent && frame - entry.createdFrame < options.keepPresents) {
             ++totals.keptRecent;
             continue;
@@ -1189,6 +1218,61 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     if (staged.empty()) return false;
     commitEviction(staged, recorder);
     return true;
+}
+
+bool TextureService::relieveSlots(DescriptorHeap::Array array, Recorder& recorder) {
+    const bool samplers = array == DescriptorHeap::Array::Samplers;
+    auto& relief = slotRelief[samplers ? 0u : 1u];
+    const auto open = recorder.OpenSerial();
+    if (relief.first == open) return relief.second;
+    relief = {open, true};
+    const auto wanted = std::max<std::uint32_t>(1u, table.Heap().Capacity(array) / 8u);
+    const auto pending = table.Heap().PendingReleases(array);
+    if (pending >= wanted) return true;
+    const auto active = activeKeys(open, serving);
+    struct Holder {
+        std::uint32_t references = 0;
+        std::uint64_t lastUsed = 0;
+        bool busy = false;
+        std::vector<DeviceImageKeys::Key> keys;
+    };
+    std::map<std::uint32_t, Holder> holders;
+    for (const auto& [key, entry] : entries) {
+        const auto& resolution = entry.resolution;
+        const SlotRef* ref = nullptr;
+        if (samplers && resolution.sampler != VK_NULL_HANDLE) {
+            if (const auto found = samplerSlots.find(resolution.sampler); found != samplerSlots.end()) ref = &found->second;
+        } else if (!samplers && resolution.view != VK_NULL_HANDLE) {
+            if (const auto found = imageSlots.find(resolution.view); found != imageSlots.end()) ref = &found->second;
+        }
+        if (ref == nullptr) continue;
+        auto& holder = holders[ref->slot];
+        holder.references = ref->references;
+        holder.busy = holder.busy || entry.lastUsed >= open || retiring.contains(key) || active.Holds(key);
+        holder.lastUsed = std::max(holder.lastUsed, entry.lastUsed);
+        holder.keys.push_back(key);
+    }
+    std::vector<const Holder*> idle;
+    for (const auto& [slot, holder] : holders) {
+        if (!holder.busy && holder.keys.size() == holder.references) idle.push_back(&holder);
+    }
+    std::stable_sort(idle.begin(), idle.end(), [](const Holder* left, const Holder* right) { return left->lastUsed < right->lastUsed; });
+    if (idle.size() > wanted - pending) idle.resize(wanted - pending);
+    std::set<DeviceImageKeys::Key> staged;
+    for (const auto* holder : idle) staged.insert(holder->keys.begin(), holder->keys.end());
+    if (staged.empty()) {
+        relief.second = pending != 0u;
+        return relief.second;
+    }
+    commitEviction(staged, recorder);
+    return true;
+}
+
+void TextureService::deferReplacement(const DeviceImageKeys::Key& key, DescriptorHeap::Array array, Recorder& recorder) {
+    ++totals.deferredKeys;
+    if (relieveSlots(array, recorder) || !entries.contains(key)) return;
+    retiring.insert(key);
+    retireNow(recorder);
 }
 
 bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted) {

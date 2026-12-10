@@ -329,6 +329,11 @@ std::uint32_t DescriptorHeap::PendingReleases() const {
     return static_cast<std::uint32_t>(pending);
 }
 
+std::uint32_t DescriptorHeap::PendingReleases(Array array) const {
+    std::lock_guard lock(mutex);
+    return static_cast<std::uint32_t>(arrays[static_cast<std::size_t>(array)].retired.size());
+}
+
 void DescriptorHeap::Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout pipelineLayout, VkShaderStageFlags stages) {
     const auto set = Set(stages);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, pipelineLayout, Abi::HeapDescriptorSet, 1, &set, 0, nullptr);
