@@ -227,6 +227,12 @@ std::optional<std::uint64_t> unsignedValue(const Value& value) {
     }, value);
 }
 
+std::string propertyText(const Value& value) {
+    if (const auto* text = std::get_if<std::string>(&value)) return *text;
+    if (const auto number = unsignedValue(value)) return std::to_string(*number);
+    return Describe(value);
+}
+
 void flatten(const NpUniversalDataSystemEventPropertyObject& object, const std::string& prefix, std::vector<NpTrophy2EventProperty>& properties) {
     for (const auto& [key, value] : object.properties) {
         if (key.empty() || key.find('.') != std::string::npos) continue;
@@ -235,8 +241,12 @@ void flatten(const NpUniversalDataSystemEventPropertyObject& object, const std::
             flatten(**child, path, properties);
             continue;
         }
-        const bool scalar = !std::holds_alternative<std::shared_ptr<NpUniversalDataSystemEventPropertyArray>>(value);
-        properties.push_back({std::move(path), unsignedValue(value), Describe(value), scalar});
+        const auto* array = std::get_if<std::shared_ptr<NpUniversalDataSystemEventPropertyArray>>(&value);
+        std::vector<std::string> items;
+        if (array != nullptr) {
+            for (const auto& element : (*array)->values) items.push_back(propertyText(element));
+        }
+        properties.push_back({std::move(path), unsignedValue(value), Describe(value), array == nullptr, std::move(items), propertyText(value)});
     }
 }
 

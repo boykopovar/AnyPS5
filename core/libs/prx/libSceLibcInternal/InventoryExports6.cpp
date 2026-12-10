@@ -238,12 +238,6 @@ void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED1Ev
     (void)self;
 }
 
-int APS5_VABI sceLibcInternalUnknown6_085_m6uU37mb27s_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("m6uU37-b27s", sceLibcInternalUnknown6_085_m6uU37mb27s_nid_no_patch);
-
 int APS5_VABI sceLibcInternalUnknown6_086_bY9Y0J3GGbA_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
     return 0;

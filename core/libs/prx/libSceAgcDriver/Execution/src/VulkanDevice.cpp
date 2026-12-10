@@ -3921,7 +3921,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
             auto seed = std::make_shared<Graphics::Buffer>(context, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::memcpy(seed->Bytes().data(), pattern.data(), 16);
             recorder.Keep(seed);
-            const auto chain = recorder.Commands();
+            const auto chain = recorder.Commands(Graphics::PassBreak::Fill);
             const auto copyBuffer = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
             const VkBufferCopy first{0, 0, 16};
             copyBuffer(chain, seed->Handle(), patternBuffer->Handle(), 1, &first);
@@ -3941,7 +3941,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     // A queued label store over the range lands before the fill (program order).
     recorder.FlushStoresOverlapping(address, bytes);
     VkAccessFlags covered = 0;
-    const auto commands = recorder.Commands(&covered);
+    const auto commands = recorder.Commands(Graphics::PassBreak::Fill, &covered);
     const auto timing = recorder.BeginGpuTiming(CommandClass::Fill);
     if (Graphics::Recorder::BarrierValidate()) {
         const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
@@ -4090,10 +4090,15 @@ std::atomic<std::uint64_t> computePipelinesBackgroundFallbacks{0};
 std::atomic<std::uint64_t> computePipelinesJoined{0};
 std::atomic<void (*)(bool)> computeCreateHookForTest{nullptr};
 std::atomic<std::uint64_t> windowSelectDispatches{0};
+std::atomic<std::uint64_t> splitWaveDispatches{0};
 }
 
 std::uint64_t VulkanDevice::WindowSelectDispatches() {
     return windowSelectDispatches.load(std::memory_order_relaxed);
+}
+
+std::uint64_t VulkanDevice::SplitWaveDispatches() {
+    return splitWaveDispatches.load(std::memory_order_relaxed);
 }
 
 VulkanDevice::ComputePipelineCreation VulkanDevice::ComputePipelineCounts() {
@@ -4257,7 +4262,7 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
     recorder.FlushStoresOverlapping(source, bytes);
     recorder.FlushStoresOverlapping(destination, bytes);
     VkAccessFlags covered = 0;
-    const auto commands = recorder.Commands(&covered);
+    const auto commands = recorder.Commands(Graphics::PassBreak::Copy, &covered);
     // The class range covers the barriers too; the program-keyed range inside it is the transfer.
     const auto classTiming = recorder.BeginGpuTiming(CommandClass::Copy);
     if (Graphics::Recorder::BarrierValidate()) {
@@ -5357,6 +5362,11 @@ bool VulkanDevice::CalibrateClock(double& gpuNs, std::chrono::steady_clock::time
 
 const std::uint32_t* VulkanDevice::WorkGroupCountLimit() const {
     return state->properties.limits.maxComputeWorkGroupCount;
+}
+
+void VulkanDevice::setWorkGroupCountLimitX(std::uint32_t limit) {
+    state->properties.limits.maxComputeWorkGroupCount[0] = limit;
+    if (state->contextReady) state->context.limits.maxComputeWorkGroupCount[0] = limit;
 }
 
 std::uint64_t VulkanDevice::StorageBufferRangeLimit() const {
@@ -6748,7 +6758,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     VkAccessFlags covered = 0;
     bool overlapped = false;
     const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
-    const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped) : recorder.Commands(&covered);
+    const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, Graphics::PassBreak::Dispatch) : recorder.Commands(Graphics::PassBreak::Dispatch, &covered);
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;
     if (record.shader->program->bindlessHeap) covered = 0;
@@ -6957,6 +6967,9 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     if (faultToken != 0 && state->bufferMarker != nullptr) state->bufferMarker(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, state->markerBuffer, 0, faultToken);
     if (record.shader != nullptr && record.shader->program != nullptr && record.shader->program->windowSelects) windowSelectDispatches.fetch_add(1, std::memory_order_relaxed);
+    const std::uint32_t groupMultiplier = record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->groupMultiplier : 1u;
+    if (groupMultiplier != 1u && argumentImport != nullptr) throw std::runtime_error("Vulkan dispatch: a pipeline that multiplies the workgroups in x cannot run a dispatch whose counts the GPU reads");
+    if (groupMultiplier != 1u) splitWaveDispatches.fetch_add(1, std::memory_order_relaxed);
     if (split) {
         if (splitSlice->listed >= 0) {
             context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, state->splitSelectMemory->buffer->Handle(), (SplitSelectArgumentWords + 4ull * static_cast<std::uint64_t>(splitSlice->listed)) * sizeof(std::uint32_t));
@@ -6983,28 +6996,31 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     } else if (argumentImport != nullptr) {
         context.Resolved(&Graphics::DeviceFunctions::cmdDispatchIndirect, "vkCmdDispatchIndirect")(commands, indirectBuffer, indirectOffset);
     } else {
-        if (record.x <= limit[0] && record.y <= limit[1] && record.z <= limit[2]) {
-            context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, record.x, record.y, record.z);
+        const auto hostX = static_cast<std::uint64_t>(record.x) * groupMultiplier;
+        if (hostX <= limit[0] && record.y <= limit[1] && record.z <= limit[2]) {
+            context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, static_cast<std::uint32_t>(hostX), record.y, record.z);
         } else {
             char counted[128] = "";
             if (record.cpuArguments != 0) std::snprintf(counted, sizeof(counted), " (read on the CPU from the indirect arguments at 0x%llx, cpuReason %d)", static_cast<unsigned long long>(record.cpuArguments), record.cpuReason);
             const auto offsets = std::ranges::count_if(record.shader->program->specialization, [](const auto& constant) { return ShaderRecompiler::PipelineSpecialization::IsWorkgroupOffset(constant.id); });
             if (offsets != ShaderRecompiler::PipelineSpecialization::WorkgroupOffsetWords) {
                 char text[320];
-                std::snprintf(text, sizeof(text), "Vulkan dispatch: workgroup count %ux%ux%u%s exceeds device limits %ux%ux%u and the shader takes no workgroup offset", record.x, record.y, record.z, counted, limit[0], limit[1], limit[2]);
+                std::snprintf(text, sizeof(text), "Vulkan dispatch: workgroup count %ux%ux%u%s times %u in x exceeds device limits %ux%ux%u and the shader takes no workgroup offset", record.x, record.y, record.z, counted, groupMultiplier, limit[0], limit[1], limit[2]);
                 throw std::runtime_error(text);
             }
+            const std::uint32_t stepX = limit[0] / groupMultiplier;
+            Graphics::Require(stepX != 0u, "Vulkan dispatch: maxComputeWorkGroupCount[0] holds fewer workgroups than one split guest workgroup needs");
             const auto dispatchChunk = context.Resolved(&Graphics::DeviceFunctions::cmdDispatch, "vkCmdDispatch");
             bool firstChunk = true;
             for (std::uint32_t zBase = 0; zBase < record.z; zBase += limit[2]) {
                 for (std::uint32_t yBase = 0; yBase < record.y; yBase += limit[1]) {
-                    for (std::uint32_t xBase = 0; xBase < record.x; xBase += limit[0]) {
+                    for (std::uint64_t xBase = 0; xBase < record.x; xBase += stepX) {
                         if (!firstChunk) {
                             Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                            context.BindComputePipeline(commands, specializedComputePipeline(context, *record.shader->program, *record.objects, {xBase, yBase, zBase}, storePages, record.programAddress));
+                            context.BindComputePipeline(commands, specializedComputePipeline(context, *record.shader->program, *record.objects, {static_cast<std::uint32_t>(xBase), yBase, zBase}, storePages, record.programAddress));
                         }
                         firstChunk = false;
-                        dispatchChunk(commands, std::min(limit[0], record.x - xBase), std::min(limit[1], record.y - yBase), std::min(limit[2], record.z - zBase));
+                        dispatchChunk(commands, static_cast<std::uint32_t>(std::min<std::uint64_t>(stepX, record.x - xBase)) * groupMultiplier, std::min(limit[1], record.y - yBase), std::min(limit[2], record.z - zBase));
                     }
                 }
             }
