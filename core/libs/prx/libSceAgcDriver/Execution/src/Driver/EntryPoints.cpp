@@ -252,7 +252,7 @@ extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* count
     *counters = {packets.draws, packets.dispatches, batches, nanoseconds, AgcDriver::Graphics::Recorder::BatchStampsEnabled()};
 }
 
-extern "C" void AgcDriverDrawProfileTotals_nid_postfix(AgcDriver::DrawProfileTotals* totals) {
+extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTotals* totals) {
     *totals = {};
     totals->enabled = AgcDriver::PerformanceCounters::DriverEnabled();
     if (!totals->enabled) return;

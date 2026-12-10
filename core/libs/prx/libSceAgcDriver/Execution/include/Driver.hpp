@@ -87,7 +87,7 @@ extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix();
-extern "C" void AgcDriverDrawProfileTotals_nid_postfix(AgcDriver::DrawProfileTotals* totals);
+extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTotals* totals);
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)());
 extern "C" void AgcDriverRegisterShader_nid_postfix(const Shader* shader);
 extern "C" std::uint32_t AgcDriverInstructionWords_nid_postfix(std::span<const std::uint32_t> code, std::uint32_t index);

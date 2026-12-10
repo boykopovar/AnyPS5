@@ -1816,7 +1816,7 @@ std::string workJson(const AgcDriver::WorkCounters& work) {
 
 AgcDriver::DrawProfileTotals drawProfileTotals() {
     AgcDriver::DrawProfileTotals totals;
-    AgcDriverDrawProfileTotals_nid_postfix(&totals);
+    AgcDriverDrawProfileTotals_nid_no_patch(&totals);
     return totals;
 }
 
