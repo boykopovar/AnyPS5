@@ -166,6 +166,8 @@ void TestBootFeatureManifest() {
     Check(Line({"APS5_RED_ACTED=1"}, {"red", "redacted"}) == "[features] <unknown name>=<set> unknown\n", "an unknown name was partly redacted");
     Check(Line({"APS5_PROBE=a:3"}) == "[features] APS5_PROBE=<set> length=3\n", "a string switch value was printed");
     Check(Line({"APS5_NO_UNLOCKED_DEVICE=0"}) == "[features] APS5_NO_UNLOCKED_DEVICE=\"0\"\n", "a presence switch ending in _DEVICE was hidden");
+    Check(Line({"ANYPS5_PAD_PLAYER_1_SERIAL=1234"}) == "[features] ANYPS5_PAD_PLAYER_1_SERIAL=<set>\n", "a numeric controller serial was printed");
+    Check(Line({"ANYPS5_PAD_PLAYER_4_SERIAL=a1:b2:c3"}) == "[features] ANYPS5_PAD_PLAYER_4_SERIAL=<set>\n", "the length of a controller serial was printed");
     Check(Line({"ANYPS5_PAD_LOG_CONTROLLER_SERIAL=1"}) == "[features] ANYPS5_PAD_LOG_CONTROLLER_SERIAL=\"1\"\n", "a string switch that holds a number hid it");
     Check(Line({"APS5_NO_UNLOCKED_DEVICE=alice"}) == "[features] APS5_NO_UNLOCKED_DEVICE=<set> length=5\n", "a presence switch printed text");
     Check(Line({"APS5_EXACT_DRAW_WRITES=0"}) == "[features] APS5_EXACT_DRAW_WRITES=\"0\"\n", "a string flag hid its 0");

@@ -276,10 +276,10 @@ bool printableValue(std::string_view value) {
     }
 }
 
-bool pathKind(std::string_view kind) {
+bool kindNames(std::string_view kind, std::string_view word) {
     for (std::size_t begin = 0; begin <= kind.size();) {
         const auto end = std::min(kind.find_first_of(" ,", begin), kind.size());
-        if (kind.substr(begin, end - begin) == "path") return true;
+        if (kind.substr(begin, end - begin) == word) return true;
         begin = end + 1;
     }
     return false;
@@ -562,7 +562,8 @@ std::string FormatBootFeatureManifest(const std::vector<std::string>& environmen
         }
         report += name;
         const auto shown = trimmedValue(value);
-        if (!pathKind(kind) && printableValue(shown)) report += "=\"" + std::string(shown) + '"';
+        if (kindNames(kind, "identifier")) report += "=<set>";
+        else if (!kindNames(kind, "path") && printableValue(shown)) report += "=\"" + std::string(shown) + '"';
         else report += "=<set> length=" + std::to_string(value.size());
         report += '\n';
     }
