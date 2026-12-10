@@ -308,9 +308,13 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
         const auto json = readFile(output);
         return std::string(reinterpret_cast<const char*>(json.data()), json.size());
     };
-    replay("", capture / "replay output.json");
+    const auto single = replay("", capture / "replay output.json");
+    check(single.find(",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":null,\"timed_batches\":0}") != std::string::npos, "the replay without --gpu-time did not report the pass's work without a GPU time: " + single);
     if (pipelines) {
         check(std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr, "the pipeline cache switch was not inherited");
+        const auto seedLog = readFile(capture / "replay output.json.log");
+        const std::string seeded(reinterpret_cast<const char*>(seedLog.data()), seedLog.size());
+        if (const auto refused = seeded.find("[pipeline-cache] not saving to "); refused != std::string::npos) throw Inconclusive("the device does not return a pipeline cache that a later run can load: " + seeded.substr(refused, seeded.find_first_of("\r\n", refused) - refused));
         const auto warm = capture / "warm output.json";
         replay("", warm);
         const auto warmLog = readFile(warm.string() + ".log");
@@ -321,10 +325,13 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
         check(std::string(reinterpret_cast<const char*>(coldLog.data()), coldLog.size()).find("[pipeline-cache] loaded ") == std::string::npos, "--cold-pipelines loaded a cache with APS5_HEADLESS_PIPELINE_CACHE inherited; the cold replay logged:" + pipelineCacheLines(cold.string() + ".log"));
         return;
     }
-    const auto repeated = replay("--repeat 3 --verify-reset", capture / "repeat output.json");
+    const auto repeated = replay("--repeat 3 --verify-reset --gpu-time", capture / "repeat output.json");
     std::size_t passes = 0;
     for (auto found = repeated.find("\"frames\":2,\"p50\""); found != std::string::npos; found = repeated.find("\"frames\":2,\"p50\"", found + 1)) ++passes;
     check(passes == 3, "the repeated replay did not replay both frames in each of three passes: " + repeated);
+    std::size_t timed = 0;
+    for (auto found = repeated.find(",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":"); found != std::string::npos; found = repeated.find(",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":", found + 1)) ++timed;
+    check(timed == 3 && repeated.find("\"gpu_busy_ms\":null") == std::string::npos, "the replay with --gpu-time did not report a GPU time for each of its three passes: " + repeated);
 }
 
 void testSubpageRanges(const std::filesystem::path& tool) {

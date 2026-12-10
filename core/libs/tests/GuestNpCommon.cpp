@@ -481,6 +481,9 @@ static int testAlloc() {
     ok &= expect(copy != nullptr && std::strcmp(copy, "heap text") == 0, "the heap did not duplicate a string");
     char* truncated = _sceNpHeapStrndup(&heap, "abcdef", 3);
     ok &= expect(truncated != nullptr && std::strcmp(truncated, "abc") == 0, "the heap did not truncate a string");
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    ok &= expect(_sceNpHeapStrdup(&heap, unreadable) == nullptr, "the heap duplicated an unreadable string");
+    ok &= expect(_sceNpHeapStrndup(&heap, unreadable, 4) == nullptr, "the heap truncated an unreadable string");
     _sceNpHeapFree(&heap, grown);
     _sceNpHeapFree(&heap, copy);
     _sceNpHeapFree(&heap, truncated);
@@ -507,6 +510,11 @@ static int testAlloc() {
     record.fail = true;
     ok &= expect(_sceNpAllocatorStrndup(&allocator, "abcdef", 4) == nullptr, "the allocator copied a failed strndup");
     record.fail = false;
+    const int allocationsBefore = record.allocations;
+    ok &= expect(_sceNpAllocatorStrdup(&allocator, unreadable) == nullptr && record.allocations == allocationsBefore,
+        "the allocator duplicated an unreadable string");
+    ok &= expect(_sceNpAllocatorStrndup(&allocator, unreadable, 4) == nullptr && record.allocations == allocationsBefore,
+        "the allocator truncated an unreadable string");
     _sceNpAllocatorFree(&allocator, resized);
     ok &= expect(record.releases == 1 && record.lastPointer == resized && record.lastContext == &record,
         "the allocator did not forward a free");
