@@ -382,7 +382,8 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     RestoreRequests(translations, sourcePath, workers, cancelled);
 
     RetranslateReport report;
-    report.priorLosses = existing.gaps.size();
+    std::set<PipelineInputId> priorIds;
+    for (const auto& gap : existing.gaps) priorIds.insert(gap.id);
     std::vector<Graphics::PipelineInputGap> losses;
     std::set<std::pair<Graphics::PipelineInputGapSubject, PipelineIdentity>> retried;
     const auto lose = [&](Graphics::PipelineInputGapSubject subject, PipelineIdentity output, std::string reason) {
@@ -390,8 +391,8 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         losses.push_back({Graphics::PipelineInputGapId(subject, output, reason), subject, output, std::move(reason)});
     };
     if (!StoreComplete(source)) {
-        ++report.priorLosses;
         lose(Graphics::PipelineInputGapSubject::Store, {}, "the source store contains missing or unreadable records");
+        priorIds.insert(losses.back().id);
     }
     std::map<ComputeKey, BuildJob> builds;
     std::vector<Recipe> recipes;
@@ -487,9 +488,11 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     }
     std::vector<Graphics::PipelineInputGap> prior;
     for (const auto& gap : source.gaps) {
-        if (!retried.contains({gap.subject, gap.output})) prior.push_back(gap);
+        if (retried.contains({gap.subject, gap.output})) continue;
+        priorIds.insert(gap.id);
+        prior.push_back(gap);
     }
-    report.priorLosses += prior.size();
+    report.priorLosses = priorIds.size();
     losses.insert(losses.begin(), prior.begin(), prior.end());
     CarryPipelineInputs(outputPath, existing, sourcePath, carried, carriedGraphics, translations, losses);
     device.FinishRetranslatedBuilds();
