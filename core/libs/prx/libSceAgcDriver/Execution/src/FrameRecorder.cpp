@@ -916,6 +916,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
         }
     }
     const auto commandOrdinal = ordinal;
+    const auto reportedTailFlips = rewindTailFlips;
     const auto discardStart = [&] {
         writer.reset();
         GuestMemory::SetOwnStoreCompare(false);
@@ -924,6 +925,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
         finishedBeforeStart.clear();
         inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
         ordinal = commandOrdinal;
+        rewindTailFlips = reportedTailFlips;
     };
     struct StartRollback {
         const decltype(discardStart)& discard;
