@@ -391,6 +391,7 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PROFILE_DRAW", "1", true);
         return Run(options);
     } catch (const std::exception& error) {
+        AgcDriver::StopProfileOutput_nid_no_patch();
         std::cerr << "pipeline warm: " << error.what() << '\n';
         return Failed;
     }
