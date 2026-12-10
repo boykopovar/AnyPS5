@@ -1725,14 +1725,18 @@ static void CheckReservationHintWithoutRoomAbove() {
 
 static void CheckFixedVirtualReservation() {
     constexpr std::size_t page = 0x4000;
+    constexpr int separateReservation = 0x400090;
     void* probe = nullptr;
     Require(sceKernelReserveVirtualRange(&probe, page * 4, 0, 0) == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(probe), page * 4) == 0);
     void* const requested = static_cast<unsigned char*>(probe) + page;
     void* whole = probe;
     Require(sceKernelReserveVirtualRange(&whole, page * 4, 0x10, 0) == 0);
+    void* plain = requested;
+    Require(sceKernelReserveVirtualRange(&plain, page * 2, 0x90, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(plain == requested);
     void* middle = requested;
-    Require(sceKernelReserveVirtualRange(&middle, page * 2, 0x90, 0) == 0);
+    Require(sceKernelReserveVirtualRange(&middle, page * 2, separateReservation, 0) == 0);
     Require(middle == requested);
     VirtualQueryInfo nested{};
     Require(sceKernelVirtualQuery(middle, 0, &nested, sizeof(nested)) == 0);
@@ -1740,7 +1744,7 @@ static void CheckFixedVirtualReservation() {
     Require(nested.start == middleAddress && nested.end == middleAddress + page * 2);
     Require(!nested.is_committed && nested.protection == 0 && !nested.is_direct && !nested.is_flexible);
     void* misaligned = static_cast<unsigned char*>(requested) + 1;
-    Require(sceKernelReserveVirtualRange(&misaligned, page, 0x90, 0) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelReserveVirtualRange(&misaligned, page, separateReservation, 0) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(whole), page * 4) == 0);
     void* fixed = requested;
     Require(sceKernelReserveVirtualRange(&fixed, page * 2, 0x400010, 0) == 0);
@@ -1770,7 +1774,7 @@ static void CheckFixedVirtualReservation() {
     Require(sceKernelVirtualQuery(remapped, 0, &revived, sizeof(revived)) == 0);
     Require(revived.is_direct);
     void* conflictTarget = reserved;
-    const int conflict = sceKernelReserveVirtualRange(&conflictTarget, page * 2, 0x90, 0);
+    const int conflict = sceKernelReserveVirtualRange(&conflictTarget, page * 2, separateReservation, 0);
     Require(conflict == SCE_KERNEL_ERROR_ENOMEM);
     Require(conflictTarget == reserved);
     VirtualQueryInfo conflictState{};

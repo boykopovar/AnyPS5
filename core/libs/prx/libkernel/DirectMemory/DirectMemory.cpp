@@ -1995,6 +1995,8 @@ static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutatio
 }
 
 int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
+    constexpr int GuestMapNoOverwrite = 0x80;
+    constexpr int GuestMapNoCoalesce = 0x400000;
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
     GuestAllocations::Mutation mutation;
@@ -2005,19 +2007,19 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
             GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(*addr, len);
         }
         if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
-        if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
-        if (mutation.Covers(*addr, len)) {
-            constexpr int GuestMapNoOverwrite = 0x80;
-            if ((flags & GuestMapNoOverwrite) != 0 && Reserved(*addr, len)) {
-                try {
-                    ValidateRange(*addr, len, ValidateAlignment(alignment));
-                } catch (const std::invalid_argument&) {
-                    return SCE_KERNEL_ERROR_EINVAL;
-                }
-                RecordReservation(*addr, len);
-                Trace("reserve within existing reservation %p+0x%zx flags=0x%x align=0x%zx", *addr, len, flags, alignment);
-                return 0;
+        if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) {
+            constexpr int SeparateReservation = GuestMapNoOverwrite | GuestMapNoCoalesce;
+            if ((flags & SeparateReservation) != SeparateReservation || !mutation.Covers(*addr, len) || !Reserved(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
+            try {
+                ValidateRange(*addr, len, ValidateAlignment(alignment));
+            } catch (const std::invalid_argument&) {
+                return SCE_KERNEL_ERROR_EINVAL;
             }
+            RecordReservation(*addr, len);
+            Trace("reserve within existing reservation %p+0x%zx flags=0x%x align=0x%zx", *addr, len, flags, alignment);
+            return 0;
+        }
+        if (mutation.Covers(*addr, len)) {
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
                 RecordProtection(*addr, len, -1);
                 RecordReservation(*addr, len);
@@ -2035,7 +2037,6 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
         }
         ReplaceFixedOverlap(mutation, *addr, len, flags);
     }
-    constexpr int GuestMapNoCoalesce = 0x400000;
     void* mapped = nullptr;
     if (fixed) {
         try {
