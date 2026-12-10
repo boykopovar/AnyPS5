@@ -3478,6 +3478,9 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
             return {Outcome::Refused, "the fragment stage writes an attachment whose original colour write mask was not recorded"};
         }
     }
+    if (Graphics::SplitsAlternateAlpha(masked) && Graphics::ShadersCountSamples(shaders)) {
+        return {Outcome::Refused, "shader sample counting with a split second color channel is not implemented"};
+    }
     const auto recipe = Graphics::MakeGraphicsPipelineRecipe(masked, vertexInput, layouts.View(), shaders, attachmentLayout);
     auto encoded = Graphics::EncodeGraphicsPipelineRecipe(recipe);
     if (std::ranges::any_of(shaders, [](const auto& shader) { return NeedsLivePipelineAddress(*shader.program); })) {
