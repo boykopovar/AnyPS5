@@ -2,6 +2,7 @@
 
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -23,19 +24,20 @@ void RequireHandle(const XmlHandle* self, const char* function) {
     if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
 }
 
-void SetString(XmlString* result, const std::string& text) {
-    if (text.empty()) {
-        result->buffer = nullptr;
-        result->size = 0;
-        return;
-    }
-    result->buffer = text.c_str();
-    result->size = text.size();
+void WriteGuestString(XmlString* result, const char* buffer, std::size_t size, const char* function) {
+    const XmlString local{buffer, size};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(result, &local, sizeof(local));
+    errno = savedErrno;
+    if (!copied) throw std::logic_error(std::string(function) + ": writing to an unwritable result");
 }
 
-void SetEmpty(XmlString* result) {
-    result->buffer = nullptr;
-    result->size = 0;
+void SetString(XmlString* result, const std::string& text, const char* function) {
+    WriteGuestString(result, text.empty() ? nullptr : text.c_str(), text.size(), function);
+}
+
+void SetEmpty(XmlString* result, const char* function) {
+    WriteGuestString(result, nullptr, 0, function);
 }
 
 std::string ReadGuest(const XmlString* string, const char* function) {
@@ -152,17 +154,17 @@ XmlString* ContainerGetAttributeByName(XmlString* result, const XmlHandle* self,
     RequireHandle(self, "sce::Xml: getAttribute");
     if (result == nullptr) throw std::invalid_argument("sce::Xml: getAttribute with a null result");
     if (self->impl == nullptr || name == nullptr) {
-        SetEmpty(result);
+        SetEmpty(result, "sce::Xml: getAttribute");
         return result;
     }
     const std::string wanted = ReadGuest(name, "sce::Xml: getAttribute");
     for (const Attribute& attribute : StateOf(self)->attributes) {
         if (attribute.name == wanted) {
-            SetString(result, attribute.value);
+            SetString(result, attribute.value, "sce::Xml: getAttribute");
             return result;
         }
     }
-    SetEmpty(result);
+    SetEmpty(result, "sce::Xml: getAttribute");
     return result;
 }
 
@@ -170,15 +172,15 @@ XmlString* ContainerGetAttributeByIndex(XmlString* result, const XmlHandle* self
     RequireHandle(self, "sce::Xml: getAttribute");
     if (result == nullptr) throw std::invalid_argument("sce::Xml: getAttribute with a null result");
     if (self->impl == nullptr) {
-        SetEmpty(result);
+        SetEmpty(result, "sce::Xml: getAttribute");
         return result;
     }
     const AttributeContainer* state = StateOf(self);
     if (index >= state->attributes.size()) {
-        SetEmpty(result);
+        SetEmpty(result, "sce::Xml: getAttribute");
         return result;
     }
-    SetString(result, state->attributes[index].value);
+    SetString(result, state->attributes[index].value, "sce::Xml: getAttribute");
     return result;
 }
 
@@ -202,10 +204,10 @@ XmlString* ContainerGetName(XmlString* result, const XmlHandle* self) {
     RequireHandle(self, "sce::Xml: getName");
     if (result == nullptr) throw std::invalid_argument("sce::Xml: getName with a null result");
     if (self->impl == nullptr) {
-        SetEmpty(result);
+        SetEmpty(result, "sce::Xml: getName");
         return result;
     }
-    SetString(result, StateOf(self)->name);
+    SetString(result, StateOf(self)->name, "sce::Xml: getName");
     return result;
 }
 
@@ -213,10 +215,10 @@ XmlString* ContainerGetValue(XmlString* result, const XmlHandle* self) {
     RequireHandle(self, "sce::Xml: getValue");
     if (result == nullptr) throw std::invalid_argument("sce::Xml: getValue with a null result");
     if (self->impl == nullptr) {
-        SetEmpty(result);
+        SetEmpty(result, "sce::Xml: getValue");
         return result;
     }
-    SetString(result, StateOf(self)->value);
+    SetString(result, StateOf(self)->value, "sce::Xml: getValue");
     return result;
 }
 

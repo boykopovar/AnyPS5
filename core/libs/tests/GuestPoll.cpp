@@ -153,6 +153,29 @@ static void PollsKqueues(int socket) {
     Require(close_nid_postfix(queue) == 0);
     Require(poll_nid_postfix(&kq, 1, 0) == 1 && kq.revents == Invalid);
 }
+static void PollsKsemIds() {
+    std::intptr_t semaphore = -1;
+    Require(ksem_init_nid_postfix(&semaphore, 0) == 0 && semaphore >= 0);
+    const int ksem = static_cast<int>(semaphore);
+    GuestPollDescriptor standard{ksem, static_cast<short>(In | ReadNormal | Out | Priority | ReadBand | WriteBand), -1};
+    Require(poll_nid_postfix(&standard, 1, 0) == 1 && standard.revents == (In | ReadNormal | Out));
+    GuestPollDescriptor band{ksem, static_cast<short>(Priority | ReadBand | WriteBand), -1};
+    Require(poll_nid_postfix(&band, 1, 0) == 0 && band.revents == 0);
+    GuestPollDescriptor extended{ksem, static_cast<short>(In | 0x2000), -1};
+    Require(poll_nid_postfix(&extended, 1, 0) == 1 && extended.revents == Invalid);
+    Require(ksem_destroy_nid_postfix(semaphore) == 0);
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    Require(null >= 0);
+    GuestPollDescriptor nullStandard{null, static_cast<short>(In | ReadNormal | Out | Priority | ReadBand | WriteBand), -1};
+    Require(poll_nid_postfix(&nullStandard, 1, 0) == 1 && nullStandard.revents == (In | ReadNormal | Out));
+    GuestPollDescriptor nullBand{null, static_cast<short>(Priority | ReadBand), -1};
+    Require(poll_nid_postfix(&nullBand, 1, 0) == 0 && nullBand.revents == 0);
+    GuestPollDescriptor nullExtended{null, static_cast<short>(In | 0x2000), -1};
+    Require(poll_nid_postfix(&nullExtended, 1, 0) == 1 && nullExtended.revents == Invalid);
+    Require(close_nid_postfix(null) == 0);
+    Require(poll_nid_postfix(&standard, 1, 0) == 1 && standard.revents == Invalid);
+}
+
 static void NeverReportsWriteBandOnSocketsAndPipes() {
     constexpr int UnixDomain = 1, Stream = 1;
     int pair[2];
@@ -891,6 +914,7 @@ int main() {
     Require(poll_nid_postfix(&input, 1, 30) == 0 && input.revents == 0);
     Require(std::chrono::steady_clock::now() - inputStart >= std::chrono::milliseconds(25));
     PollsKqueues(listener);
+    PollsKsemIds();
     NeverReportsWriteBandOnSocketsAndPipes();
     Require(close_nid_postfix(listener) == 0);
     PollsASocketClosedDuringTheWait();

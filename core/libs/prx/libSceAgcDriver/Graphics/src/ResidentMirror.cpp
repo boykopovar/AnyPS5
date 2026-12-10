@@ -409,7 +409,7 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
                 continue;
             }
             auto last = index;
-            while (last < slots.size() && !wanted[last] && (last - index + 1) * BlockSize <= ZeroBytes) ++last;
+            while (last < slots.size() && !wanted[last] && last - index < ResidentBuffer::ZeroRunBlocks) ++last;
             binds.push_back({index * BlockSize, (last - index) * BlockSize, memory->Zero(), 0, 0});
             index = last;
         }

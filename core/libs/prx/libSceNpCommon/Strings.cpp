@@ -483,6 +483,43 @@ bool ReadGuestBytes(const char* src, std::size_t length, std::string& host) {
     return true;
 }
 
+bool ReadGuestText(const char* text, std::string& host) {
+    host.clear();
+    if (text == nullptr) return false;
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, count)) return false;
+        const void* end = std::memchr(chunk, 0, count);
+        const std::size_t used = end != nullptr ? static_cast<std::size_t>(static_cast<const char*>(end) - chunk) : count;
+        try {
+            host.append(chunk, used);
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (end != nullptr) return true;
+        offset += count;
+    }
+}
+
+bool HostUtf8StringValid(const char* text, std::size_t size) {
+    const char* const end = text + size;
+    for (const char* p = text; p < end;) {
+        const auto lead = static_cast<unsigned char>(*p);
+        std::size_t length = 1;
+        if (lead >= 0x80) {
+            length = Utf8SequenceLength(lead);
+            if (length == 0 || p + length > end) return false;
+            for (std::size_t i = 1; i < length; ++i) {
+                if (!IsContinuation(p[i])) return false;
+            }
+        }
+        p += length;
+    }
+    return true;
+}
+
 bool ReadXmlSource(const char* src, std::size_t length, std::string& host) {
     constexpr std::size_t Tail = 8;
     if (!ReadGuestBytes(src, length, host)) return false;
@@ -1297,24 +1334,15 @@ int APS5_VABI sceNpUtilHttpUrlEncode(char* dst, std::size_t dstSize, const char*
 }
 
 bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8StringWithSize(const char* text, std::size_t size) {
-    const char* const end = text + size;
-    for (const char* p = text; p < end;) {
-        const auto lead = static_cast<unsigned char>(*p);
-        std::size_t length = 1;
-        if (lead >= 0x80) {
-            length = Utf8SequenceLength(lead);
-            if (length == 0 || p + length > end) return false;
-            for (std::size_t i = 1; i < length; ++i) {
-                if (!IsContinuation(p[i])) return false;
-            }
-        }
-        p += length;
-    }
-    return true;
+    std::string host;
+    if (!ReadGuestBytes(text, size, host)) return false;
+    return HostUtf8StringValid(host.data(), host.size());
 }
 
 bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8String(const char* text) {
-    return _sceNpMsgPackStrUtilIsValidUtf8StringWithSize(text, std::strlen(text));
+    std::string host;
+    if (!ReadGuestText(text, host)) return false;
+    return HostUtf8StringValid(host.data(), host.size());
 }
 
 int APS5_VABI sceNpUtilNumChars(const char* text) {
