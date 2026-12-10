@@ -80,9 +80,13 @@ static constexpr std::uint64_t KeepOnExecRequest = 0x20006602;
 static constexpr std::uint64_t MalformedRequests[] = {0, 123, 0x5401, 0x5413, 0x40007468, 0x20087468, 0x00087468};
 static constexpr std::uint64_t IntegerArgumentRequest = 0x20047801;
 static constexpr std::uint64_t EmptyInputRequest = 0x8000667f;
+static constexpr std::uint64_t InterfaceFlagsRequest = 0xc0206911;
+static constexpr std::uint64_t SocketStateRequests[] = {0x40047307, 0x80047308, 0x40047309};
+static constexpr std::uint64_t Internet6ControlRequests[] = {0xc050756a, 0xc028756b, 0x8048756c, 0x8048756d};
 static constexpr int SceEbadf = static_cast<int>(0x80020009u);
 static constexpr int SceEinval = static_cast<int>(0x80020016u);
 static constexpr int SceEnotsup = static_cast<int>(0x8002002du);
+static constexpr int SceEnotty = static_cast<int>(0x80020019u);
 
 struct GuestLock {
     std::int64_t start;
@@ -248,6 +252,40 @@ static void SocketsKeepTheirPath() {
     Require(sceKernelFcntl(12345, GetFlags) == SceEbadf);
     const int named = __sys_socketex_nid_postfix("probe", 2, 1, 0);
     Require(named >= 0 && sceKernelFcntl(named, GetFlags) == ReadWrite && close_nid_postfix(named) == 0);
+}
+
+template <std::size_t TCount> static void RequireRequestsFail(int descriptor, const std::uint64_t (&requests)[TCount], int error) {
+    for (const std::uint64_t request : requests) {
+        unsigned char argument[80] = {};
+        RequireFailure(ioctl_nid_postfix(descriptor, request, argument), error);
+    }
+}
+
+static void RequireProtocolRequestsUnsupported(int descriptor) {
+    char windowSize[8] = {};
+    RequireFailure(ioctl_nid_postfix(descriptor, WindowSizeRequest, windowSize), GuestEopnotsupp);
+    RequireFailure(ioctl_nid_postfix(descriptor, IntegerArgumentRequest, nullptr), GuestEopnotsupp);
+}
+
+static void LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported() {
+    int pair[2] = {-1, -1};
+    Require(socketpair_nid_postfix(1, 1, 0, pair) == 0);
+    RequireProtocolRequestsUnsupported(pair[0]);
+    RequireRequestsFail(pair[0], SocketStateRequests, GuestEnotty);
+    RequireRequestsFail(pair[0], Internet6ControlRequests, GuestEopnotsupp);
+    unsigned char attributes[44] = {};
+    RequireFailure(tcgetattr_nid_postfix(pair[0], attributes), GuestEopnotsupp);
+    int queued = -1;
+    Require(ioctl_nid_postfix(pair[0], ReadableRequest, &queued) == 0 && queued == 0);
+    char interfaceRequest[32] = {};
+    RequireFailure(ioctl_nid_postfix(pair[0], InterfaceFlagsRequest, interfaceRequest), GuestEnotty);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    const int socket = socket_nid_postfix(28, 2, 0);
+    Require(socket >= 0);
+    RequireProtocolRequestsUnsupported(socket);
+    RequireRequestsFail(socket, SocketStateRequests, GuestEaddrnotavail);
+    RequireRequestsFail(socket, Internet6ControlRequests, GuestEaddrnotavail);
+    Require(close_nid_postfix(socket) == 0);
 }
 
 static void FileFlagsRoundTrip() {
@@ -679,6 +717,22 @@ static void PipeOwnerRoundTrips() {
     Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
 }
 
+static void RandomDeviceOwnerFailsWithEnotty() {
+    constexpr int GetOwnerCommand = 5;
+    constexpr int SetOwnerCommand = 6;
+    for (const char* path : {"/dev/random", "/dev/urandom"}) {
+        const int random = sceKernelOpen(path, ReadOnly, 0);
+        Require(random >= 0);
+        RequireFailure(fcntl_nid_postfix(random, GetOwnerCommand), GuestEnotty);
+        RequireFailure(fcntl_nid_postfix(random, SetOwnerCommand, 4242), GuestEnotty);
+        RequireFailure(fcntl_nid_postfix(random, GetOwnerCommand), GuestEnotty);
+        Require(sceKernelFcntl(random, GetOwnerCommand) == SceEnotty);
+        Require(sceKernelFcntl(random, SetOwnerCommand, 4242) == SceEnotty);
+        Require(close_nid_postfix(random) == 0);
+        RequireFailure(fcntl_nid_postfix(random, GetOwnerCommand), GuestEbadf);
+    }
+}
+
 static void PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
     constexpr int GetOwnerCommand = 5;
     constexpr int SetOwnerCommand = 6;
@@ -790,10 +844,12 @@ static void NullPlaceholdersKeepNonblockingUnimplemented() {
 
 int main() {
     SocketsKeepTheirPath();
+    LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported();
     FileFlagsRoundTrip();
     RecordLocksBelongToTheProcess();
     PipeFlagsRoundTrip();
     PipeOwnerRoundTrips();
+    RandomDeviceOwnerFailsWithEnotty();
     PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
     AsyncRequestSetsTheStatusFlag();
 #ifndef _WIN32

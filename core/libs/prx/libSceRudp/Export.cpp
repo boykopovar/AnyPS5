@@ -1,5 +1,6 @@
 #include "prx/libSceRudp/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -7,8 +8,6 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <set>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -91,8 +90,143 @@ enum RudpOption {
     RUDP_OPTION_20 = 20,
 };
 
+constexpr std::array<uint32_t, 21> DefaultContextOptions() {
+    std::array<uint32_t, 21> options{};
+    options[RUDP_OPTION_MAX_PAYLOAD] = 1346;
+    options[RUDP_OPTION_SNDBUF] = 65536;
+    options[RUDP_OPTION_RCVBUF] = 65536;
+    options[RUDP_OPTION_NODELAY] = 0;
+    options[RUDP_OPTION_DELIVERY_CRITICAL] = 1;
+    options[RUDP_OPTION_ORDER_CRITICAL] = 1;
+    options[RUDP_OPTION_NONBLOCK] = 1;
+    options[RUDP_OPTION_STREAM] = 0;
+    options[RUDP_OPTION_CONNECTION_TIMEOUT] = 60000;
+    options[RUDP_OPTION_CLOSE_WAIT_TIMEOUT] = 0;
+    options[RUDP_OPTION_AGGREGATION_TIMEOUT] = 30;
+    options[RUDP_OPTION_12] = 1;
+    options[RUDP_OPTION_13] = 10;
+    options[RUDP_OPTION_READ_TIMEOUT] = 0;
+    options[RUDP_OPTION_WRITE_TIMEOUT] = 0;
+    options[RUDP_OPTION_FLUSH_TIMEOUT] = 0;
+    options[RUDP_OPTION_KEEP_ALIVE_INTERVAL] = 0;
+    options[RUDP_OPTION_KEEP_ALIVE_TIMEOUT] = 20000;
+    return options;
+}
+
 std::mutex g_mutex;
 bool g_inited = false;
+template <typename K, typename V>
+class FlatSortedMap {
+public:
+    using Entry = std::pair<K, V>;
+    using iterator = typename std::vector<Entry>::iterator;
+    using const_iterator = typename std::vector<Entry>::const_iterator;
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void clear() noexcept { items_.clear(); }
+    iterator begin() noexcept { return items_.begin(); }
+    iterator end() noexcept { return items_.end(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    iterator find(const K& key) noexcept {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (it->first > key) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    const_iterator find(const K& key) const noexcept {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (it->first > key) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    std::size_t count(const K& key) const noexcept { return find(key) != items_.end() ? 1u : 0u; }
+    bool contains(const K& key) const noexcept { return find(key) != items_.end(); }
+
+    template <typename... Args>
+    std::pair<iterator, bool> emplace(const K& key, Args&&... args) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it != items_.end() && it->first == key) return {it, false};
+        it = items_.emplace(it, key, V(std::forward<Args>(args)...));
+        return {it, true};
+    }
+
+    V& operator[](const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, key, V{});
+        return it->second;
+    }
+
+    iterator erase(const_iterator it) { return items_.erase(it); }
+
+    std::size_t erase(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+    void merge(FlatSortedMap& src) {
+        for (auto it = src.items_.begin(); it != src.items_.end();) {
+            if (emplace(it->first, std::move(it->second)).second) {
+                it = src.items_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+private:
+    std::vector<Entry> items_;
+};
+
+template <typename K>
+class FlatSortedSet {
+public:
+    bool empty() const noexcept { return items_.empty(); }
+    void clear() noexcept { items_.clear(); }
+
+    std::size_t count(const K& key) const noexcept {
+        if (items_.size() <= 16) {
+            for (const K& item : items_) {
+                if (item == key) return 1u;
+                if (item > key) return 0u;
+            }
+            return 0u;
+        }
+        return std::binary_search(items_.begin(), items_.end(), key) ? 1u : 0u;
+    }
+
+    void insert(const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        if (it == items_.end() || *it != key) items_.insert(it, key);
+    }
+
+    std::size_t erase(const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        if (it == items_.end() || *it != key) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<K> items_;
+};
+
 bool g_internal_io_thread_enabled = false;
 uint16_t g_max_segment_size = RUDP_MAX_SEGMENT_SIZE;
 int g_next_ctx = 0;
@@ -104,43 +238,26 @@ struct RudpContext {
     bool listening = false;
     bool activated = false;
     int backlog = 0;
-    std::map<int, uint32_t> options = {
-        {RUDP_OPTION_MAX_PAYLOAD, 1346},
-        {RUDP_OPTION_SNDBUF, 65536},
-        {RUDP_OPTION_RCVBUF, 65536},
-        {RUDP_OPTION_NODELAY, 0},
-        {RUDP_OPTION_DELIVERY_CRITICAL, 1},
-        {RUDP_OPTION_ORDER_CRITICAL, 1},
-        {RUDP_OPTION_NONBLOCK, 1},
-        {RUDP_OPTION_STREAM, 0},
-        {RUDP_OPTION_CONNECTION_TIMEOUT, 60000},
-        {RUDP_OPTION_CLOSE_WAIT_TIMEOUT, 0},
-        {RUDP_OPTION_AGGREGATION_TIMEOUT, 30},
-        {RUDP_OPTION_12, 1},
-        {RUDP_OPTION_13, 10},
-        {RUDP_OPTION_READ_TIMEOUT, 0},
-        {RUDP_OPTION_WRITE_TIMEOUT, 0},
-        {RUDP_OPTION_FLUSH_TIMEOUT, 0},
-        {RUDP_OPTION_KEEP_ALIVE_INTERVAL, 0},
-        {RUDP_OPTION_KEEP_ALIVE_TIMEOUT, 20000},
-    };
+    std::array<uint32_t, 21> options = DefaultContextOptions();
 };
-std::map<int, RudpContext> g_ctx;
+FlatSortedMap<int, RudpContext> g_ctx;
 GuestRudpEventHandler g_handler = nullptr;
 void* g_handler_arg = nullptr;
 struct RudpSocket {
     uint8_t muxMode = 0;
     int contexts = 0;
-    std::set<uint16_t> vports;
+    FlatSortedSet<uint16_t> vports;
     uint16_t lastVport = RUDP_AUTO_VPORT_BASE;
 };
-std::map<int, RudpSocket> g_sockets;
+FlatSortedMap<int, RudpSocket> g_sockets;
 std::vector<std::pair<int, uint16_t>> g_held_bindings;
 TimedWait::Condition g_accept_changed;
+int g_accept_waiters = 0;
+bool g_ending = false;
 
 struct RudpPoll {
     std::size_t capacity;
-    std::map<int, uint16_t> entries;
+    FlatSortedMap<int, uint16_t> entries;
     int waiters = 0;
     int draining = 0;
     uint64_t cancels = 0;
@@ -148,8 +265,8 @@ struct RudpPoll {
 };
 
 int g_next_poll = 1;
-std::map<int, RudpPoll> g_polls;
-std::map<int, int> g_polls_leaving;
+FlatSortedMap<int, RudpPoll> g_polls;
+FlatSortedMap<int, int> g_polls_leaving;
 TimedWait::Condition g_polls_changed;
 
 struct RudpPollWaitRegistration {
@@ -174,6 +291,17 @@ struct RudpPollWaitRegistration {
             --poll->second.draining;
         }
         g_polls_changed.NotifyAll();
+    }
+};
+
+struct RudpAcceptWaitRegistration {
+    std::unique_lock<std::mutex>& lock;
+
+    ~RudpAcceptWaitRegistration() {
+        if (!lock.owns_lock()) {
+            lock.lock();
+        }
+        if (--g_accept_waiters == 0) g_accept_changed.NotifyAll();
     }
 };
 
@@ -212,7 +340,8 @@ int enable_internal_io_thread() {
 extern "C" {
 
 int APS5_VABI sceRudpInit_nid_postfix(void* mem_pool, int mem_pool_size) {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::unique_lock<std::mutex> lk(g_mutex);
+    g_polls_changed.Wait(lk, [] { return !g_ending; });
     if (g_inited) {
         return RUDP_ERROR_ALREADY_INITIALIZED;
     }
@@ -233,8 +362,9 @@ int APS5_VABI sceRudpActivate(std::int32_t contextId, const void* address, std::
     if (contextId < 0 || !address) return RUDP_ERROR_INVALID_ARGUMENT;
     static_cast<void>(addressLength);
     if (g_handler == nullptr) return RUDP_ERROR_NO_EVENT_HANDLER;
-    if (!valid_ctx(contextId)) return RUDP_ERROR_INVALID_CONTEXT_ID;
-    auto& context = g_ctx.at(contextId);
+    const auto found = g_ctx.find(contextId);
+    if (found == g_ctx.end()) return RUDP_ERROR_INVALID_CONTEXT_ID;
+    auto& context = found->second;
     if (!context.bound) return RUDP_ERROR_NOT_BOUND;
     if (context.listening) return RUDP_ERROR_NOT_ACCEPTABLE;
     if (context.activated) return RUDP_ERROR_IN_PROGRESS;
@@ -265,11 +395,12 @@ int APS5_VABI sceRudpEnd(void) {
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
     }
-    std::map<int, int> leaving;
+    FlatSortedMap<int, int> leaving;
     for (const auto& [id, poll] : g_polls) {
         if (const int inside = waiters_inside(poll)) leaving.emplace(id, inside);
     }
     g_inited = false;
+    g_ending = true;
     g_ctx.clear();
     g_polls.clear();
     g_handler = nullptr;
@@ -280,6 +411,9 @@ int APS5_VABI sceRudpEnd(void) {
     g_polls_changed.NotifyAll();
     g_accept_changed.NotifyAll();
     g_polls_changed.Wait(lk, [] { return g_polls_leaving.empty(); });
+    g_accept_changed.Wait(lk, [] { return g_accept_waiters == 0; });
+    g_ending = false;
+    g_polls_changed.NotifyAll();
     return 0;
 }
 
@@ -359,10 +493,11 @@ int APS5_VABI sceRudpBind(int ctxId, int socketId, uint16_t vport, uint8_t muxMo
     if (muxMode != RUDP_MUXMODE_P2P && muxMode != RUDP_MUXMODE_SERVER) {
         return RUDP_ERROR_INVALID_MUXMODE;
     }
-    if (!valid_ctx(ctxId)) {
+    const auto found = g_ctx.find(ctxId);
+    if (found == g_ctx.end()) {
         return RUDP_ERROR_INVALID_CONTEXT_ID;
     }
-    auto& context = g_ctx.at(ctxId);
+    auto& context = found->second;
     if (context.listening) {
         return RUDP_ERROR_NOT_ACCEPTABLE;
     }
@@ -414,7 +549,7 @@ int APS5_VABI sceRudpSetOption(int ctxId, int option, const void* value, uint32_
     if (value == nullptr || len != sizeof(optionValue)) return RUDP_ERROR_INVALID_ARGUMENT;
     if (!GuestCopyIn_nid_no_patch(&optionValue, value, sizeof(optionValue))) return RUDP_ERROR_INVALID_ARGUMENT;
     if (option == RUDP_OPTION_12) optionValue = optionValue != 0 ? 1 : 0;
-    context->second.options.insert_or_assign(option, optionValue);
+    context->second.options[option] = optionValue;
     return 0;
 }
 
@@ -430,7 +565,7 @@ int APS5_VABI sceRudpGetOption(int ctxId, int option, void* value, std::uint64_t
     std::uint32_t result = 0;
     if (len != sizeof(result)) return RUDP_ERROR_INVALID_ARGUMENT;
     if (option == RUDP_OPTION_20) result = static_cast<std::uint32_t>(RUDP_ERROR_NOT_ACCEPTABLE);
-    else if (option != RUDP_OPTION_LAST_ERROR) result = context->second.options.at(option);
+    else result = context->second.options[option];
     if (!GuestCopyOut_nid_no_patch(value, &result, sizeof(result))) return RUDP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -457,14 +592,15 @@ int APS5_VABI sceRudpGetContextStatus(int ctx_id, void* status, std::size_t size
     if (ctx_id < 0 || status == nullptr || size == 0 || size > RUDP_CONTEXT_STATUS_SIZE) {
         return RUDP_ERROR_INVALID_ARGUMENT;
     }
-    if (!valid_ctx(ctx_id)) {
+    const auto found = g_ctx.find(ctx_id);
+    if (found == g_ctx.end()) {
         return RUDP_ERROR_INVALID_CONTEXT_ID;
     }
     unsigned char report[RUDP_CONTEXT_STATUS_SIZE] = {};
     std::memset(report + RUDP_CONTEXT_STATUS_PARENT, 0xFF, sizeof(std::int32_t));
-    if (g_ctx.at(ctx_id).listening) {
+    if (found->second.listening) {
         std::memcpy(report + RUDP_CONTEXT_STATUS_STATE, &RUDP_CONTEXT_STATE_LISTENING, sizeof(RUDP_CONTEXT_STATE_LISTENING));
-    } else if (g_ctx.at(ctx_id).activated) {
+    } else if (found->second.activated) {
         std::memcpy(report + RUDP_CONTEXT_STATUS_STATE, &RUDP_CONTEXT_STATE_ACTIVATED, sizeof(RUDP_CONTEXT_STATE_ACTIVATED));
     }
     const int savedErrno = errno;
@@ -752,19 +888,19 @@ int APS5_VABI sceRudpAccept(int ctxId, GuestRudpEventHandler handler, void* hand
     if (ctxId < 0 || newCtxId == nullptr) {
         return RUDP_ERROR_INVALID_ARGUMENT;
     }
-    if (!valid_ctx(ctxId)) {
+    const auto found = g_ctx.find(ctxId);
+    if (found == g_ctx.end()) {
         return RUDP_ERROR_INVALID_CONTEXT_ID;
     }
-    if (!g_ctx.at(ctxId).listening) {
+    if (!found->second.listening) {
         return RUDP_ERROR_NOT_ACCEPTABLE;
     }
-    if (g_ctx.at(ctxId).options.at(RUDP_OPTION_NONBLOCK) != 0) {
+    if (found->second.options[RUDP_OPTION_NONBLOCK] != 0) {
         return RUDP_ERROR_WOULDBLOCK;
     }
+    ++g_accept_waiters;
+    const RudpAcceptWaitRegistration registration{lk};
     g_accept_changed.Wait(lk, [ctxId] { return !g_inited || !valid_ctx(ctxId); });
-    if (!g_inited) {
-        throw std::runtime_error("sceRudpAccept: a waiting accept ended by sceRudpEnd");
-    }
     return RUDP_ERROR_CANCELLED;
 }
 
@@ -790,10 +926,11 @@ int APS5_VABI sceRudpGetLocalInfo(int ctxId, int* socketId, void* addr, std::uin
     if (ctxId < 0) {
         return RUDP_ERROR_INVALID_ARGUMENT;
     }
-    if (!valid_ctx(ctxId)) {
+    const auto found = g_ctx.find(ctxId);
+    if (found == g_ctx.end()) {
         return RUDP_ERROR_INVALID_CONTEXT_ID;
     }
-    const auto& context = g_ctx.at(ctxId);
+    const auto& context = found->second;
     if (!context.bound) {
         return RUDP_ERROR_NOT_BOUND;
     }
@@ -824,10 +961,11 @@ int APS5_VABI sceRudpListen(int ctxId, int backlog) {
     if (g_handler == nullptr) {
         return RUDP_ERROR_NO_EVENT_HANDLER;
     }
-    if (!valid_ctx(ctxId)) {
+    const auto found = g_ctx.find(ctxId);
+    if (found == g_ctx.end()) {
         return RUDP_ERROR_INVALID_CONTEXT_ID;
     }
-    auto& context = g_ctx.at(ctxId);
+    auto& context = found->second;
     if (!context.bound || context.muxMode != RUDP_MUXMODE_SERVER) {
         return RUDP_ERROR_NOT_ACCEPTABLE;
     }

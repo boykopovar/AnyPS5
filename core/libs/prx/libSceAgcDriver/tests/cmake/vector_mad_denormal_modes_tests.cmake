@@ -1,0 +1,11 @@
+if(BUILD_TESTING)
+    add_test_executable(vector_mad_denormal_modes_tests ${LIBS_INCLUDE_DIR}/tests/VectorMadDenormalModes.cpp)
+    target_include_directories(vector_mad_denormal_modes_tests PRIVATE ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+    target_link_libraries(vector_mad_denormal_modes_tests PRIVATE shader_recompiler_agc_driver libc)
+    configure_windows_unwind(vector_mad_denormal_modes_tests)
+    add_test(NAME vector_mad_denormal_modes COMMAND vector_mad_denormal_modes_tests)
+    if(WIN32)
+        set_tests_properties(vector_mad_denormal_modes PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

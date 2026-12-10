@@ -30,6 +30,21 @@ class FoldTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.write(DEBT, BASE)
 
+    def test_unreadable_fragment_is_reported_cleanly_in_check_mode(self):
+        name = "docs/dev/debt/changes/invalid-encoding.md"
+        self.write(name, "")
+        fragment = self.root / name
+        fragment.write_bytes(b"\xff")
+        original = (self.root / DEBT).read_bytes()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status = debt_fold.main(["--root", str(self.root), "--check"])
+        self.assertEqual(status, 1)
+        self.assertIn(str(fragment), errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertEqual((self.root / DEBT).read_bytes(), original)
+        self.assertTrue(fragment.is_file())
+
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -370,6 +385,37 @@ class FoldTests(unittest.TestCase):
         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), readme)
         self.assertEqual((self.root / "docs/dev/TechnicalDebt.md").read_text(encoding="utf-8"), index)
         self.assertEqual((self.root / "docs/dev/debt/changes/mixed.md").read_text(encoding="utf-8"), mixed_frag)
+
+
+class OutputTests(unittest.TestCase):
+    def test_show_into_a_closed_pipe_exits_cleanly_without_traceback(self):
+        import os
+        import subprocess
+        # A temporary root, so pending fragments in the real checkout cannot change the exit code.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs/dev/debt/changes").mkdir(parents=True)
+            line = f"- [sceExampleA]({LINK}) (libc) - returns 0\n"
+            (root / "docs/dev/debt/libc.md").write_text("# libc technical debt\n\n### Silent stubs\n\n" + line * 4096, encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, str(Path(debt_fold.__file__).resolve()), "--root", str(root), "--show", "libc"],
+                    stdout=write_fd,
+                    stderr=subprocess.PIPE,
+                )
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr_bytes = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _, stderr_bytes = process.communicate()
+                raise
+            stderr = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertEqual(stderr, "")
 
 
 class SpaceTests(unittest.TestCase):
