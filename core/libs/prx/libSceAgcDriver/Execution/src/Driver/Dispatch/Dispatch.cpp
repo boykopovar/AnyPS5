@@ -861,10 +861,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         bool reserved = false;
         try {
             reserved = compiledResult != nullptr && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start;
-            if (reserved) {
-                SubmitComputePrebuild([localDevice, compiledResult, address] {
+            if (reserved && !TrySubmitComputePrebuild([localDevice, compiledResult, address] {
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
-                });
+                })) {
+                localDevice->AbandonComputePipelineAhead(*compiledResult);
+                reserved = false;
             }
         } catch (...) {
             resolvedAhead().erase(currentPacketOffset());
