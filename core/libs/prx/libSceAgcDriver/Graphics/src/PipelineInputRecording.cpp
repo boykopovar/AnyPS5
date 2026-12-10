@@ -394,7 +394,7 @@ PipelineInputGenerator generatorOf(const State& state, std::span<const CompiledS
     using Stage = ShaderRecompiler::ShaderStage;
     const bool tessellation = shader.stage == Stage::TessellationControl || shader.stage == Stage::TessellationEvaluation;
     if (state.rectList && tessellation) return PipelineInputGenerator::RectList;
-    if (shader.stage == Stage::Geometry) return state.stages.tessellationGeometry ? PipelineInputGenerator::TessellationCaptureGeometry : PipelineInputGenerator::BarycentricGeometry;
+    if (shader.stage == Stage::Geometry) return state.stages.tessellationGeometry ? PipelineInputGenerator::TessellationCaptureGeometry : StereoGeometryStage(state, shaders) ? PipelineInputGenerator::StereoGeometry : PipelineInputGenerator::BarycentricGeometry;
     if (!tessellation || registered || state.stages.tessellation) return PipelineInputGenerator::Guest;
     const auto fragment = std::ranges::find_if(shaders, [](const CompiledShader& candidate) { return candidate.stage == Stage::Fragment; });
     if (fragment != shaders.end() && fragment->program != nullptr && fragment->program->barycentricEmulation.active) return PipelineInputGenerator::BarycentricTessellation;
@@ -413,6 +413,7 @@ std::vector<std::uint32_t> generatorParameters(const Context& context, const Sta
     }
     set(PipelineInputGeneratorParameter::MaxFragmentInputComponents, context.limits.maxFragmentInputComponents);
     set(PipelineInputGeneratorParameter::ProvokingVertexLast, state.provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? 1u : 0u);
+    set(PipelineInputGeneratorParameter::StereoViewport, state.stereoViewport);
     return parameters;
 }
 
