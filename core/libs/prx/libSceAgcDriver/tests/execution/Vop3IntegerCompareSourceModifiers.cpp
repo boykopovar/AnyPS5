@@ -122,7 +122,39 @@ constexpr std::uint32_t ConstExpected[Rows][Cases] = {
     {0u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u},
 };
 
-constexpr const char* Names[3][Cases] = {
+alignas(256) constexpr std::array<std::uint32_t, 82> Const2Code{
+    0x34020084u, 0x34060086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xd4890014u, 0x200208f8u, 0xd501000au, 0x00510280u,
+    0xd4a90014u, 0x200208f3u, 0xd501000bu, 0x00510280u, 0xd4810114u, 0x000208f3u, 0xd501000cu, 0x00510280u, 0xd4c10014u,
+    0x200208f2u, 0xd501000du, 0x00510280u, 0xd4a10014u, 0x200208f8u, 0xd501000eu, 0x00510280u, 0xd4e10114u, 0x000208f3u,
+    0xd501000fu, 0x00510280u, 0xd4890014u, 0x40018104u, 0xd5010010u, 0x00510280u, 0xd4a90214u, 0x0001ff04u, 0x80008001u,
+    0xd5010011u, 0x00510280u, 0xd4a90014u, 0x4001f104u, 0xd5010012u, 0x00510280u, 0xd4810014u, 0x4001ff04u, 0x80008001u,
+    0xd5010013u, 0x00510280u, 0xd4810014u, 0x4001e104u, 0xd5010014u, 0x00510280u, 0xd4c10214u, 0x40010104u, 0xd5010015u,
+    0x00510280u, 0xd4a10214u, 0x0001ff04u, 0x80008001u, 0xd5010016u, 0x00510280u, 0xd4a10014u, 0x4001e704u, 0xd5010017u,
+    0x00510280u, 0xd4e10014u, 0x40010304u, 0xd5010018u, 0x00510280u, 0xd4e10014u, 0x4001ff04u, 0x80008001u, 0xd5010019u,
+    0x00510280u, 0xe0781000u, 0x80010a03u, 0xe0781010u, 0x80010e03u, 0xe0781020u, 0x80011203u, 0xe0781030u, 0x80011603u,
+    0xbf810000u,
+};
+
+constexpr std::uint32_t Const2Expected[Rows][Cases] = {
+    {0u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 1u, 1u},
+    {0u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 1u, 1u, 0u, 1u},
+    {0u, 1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u},
+    {1u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 0u, 0u},
+    {0u, 1u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 0u, 0u},
+    {1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 1u, 1u},
+};
+
+constexpr const char* Names[4][Cases] = {
     {
         "v_cmp_lt_i16_e64 abs0",
         "v_cmp_lt_i16_e64 abs1",
@@ -176,6 +208,24 @@ constexpr const char* Names[3][Cases] = {
         "v_cmp_lt_i64_e64 0x80008001 abs0",
         "v_cmp_lt_u64_e64 1 abs0 neg0",
         "v_cmp_lt_u64_e64 0x80008001 neg0",
+    },
+    {
+        "v_cmp_lt_i16_e64 1/(2pi), v neg0",
+        "v_cmp_lt_u16_e64 -1.0, v neg0",
+        "v_cmp_lt_i32_e64 -1.0, v abs0",
+        "v_cmp_lt_u32_e64 1.0, v neg0",
+        "v_cmp_lt_i64_e64 1/(2pi), v neg0",
+        "v_cmp_lt_u64_e64 -1.0, v abs0",
+        "v_cmp_lt_i16_e64 v, 64 neg1",
+        "v_cmp_lt_u16_e64 v, 0x80008001 abs1",
+        "v_cmp_lt_u16_e64 v, 1/(2pi) neg1",
+        "v_cmp_lt_i32_e64 v, 0x80008001 neg1",
+        "v_cmp_lt_i32_e64 v, 0.5 neg1",
+        "v_cmp_lt_u32_e64 v, 0 abs1 neg1",
+        "v_cmp_lt_i64_e64 v, 0x80008001 abs1",
+        "v_cmp_lt_i64_e64 v, -1.0 neg1",
+        "v_cmp_lt_u64_e64 v, 1 neg1",
+        "v_cmp_lt_u64_e64 v, 0x80008001 neg1",
     },
 };
 
@@ -341,6 +391,7 @@ int main() {
         Check(*device, AbsCode, Names[0], AbsExpected);
         Check(*device, NegCode, Names[1], NegExpected);
         Check(*device, ConstCode, Names[2], ConstExpected);
+        Check(*device, Const2Code, Names[3], Const2Expected);
         std::puts("VOP3 integer compare source modifier tests passed");
         return 0;
     } catch (const std::exception& error) {
