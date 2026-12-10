@@ -187,6 +187,8 @@ static_assert(offsetof(Asn1Object_nid_no_patch, length) == 20);
 static_assert(offsetof(Asn1Object_nid_no_patch, data) == 24);
 static_assert(offsetof(Asn1Object_nid_no_patch, flags) == 32);
 
+Asn1Object_nid_no_patch* DuplicateObject_nid_no_patch(const Asn1Object_nid_no_patch* source);
+
 struct LibreSsl3X509Validity {
     void* notBefore;
     void* notAfter;

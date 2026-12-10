@@ -57,6 +57,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -72,6 +73,33 @@ constexpr std::size_t UuidStringBytes = 37;
 
 void SetStatus(std::uint32_t* status, std::uint32_t value) {
     if (status != nullptr) *status = value;
+}
+
+constexpr std::size_t UuidBytes = 16;
+
+[[noreturn]] void InvalidUuidAddress(const char* function) {
+    GuestFault_nid_no_patch(function);
+}
+
+void ReadGuestUuid(GuestUuid* destination, const void* source, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, sizeof(*destination));
+    errno = savedErrno;
+    if (!copied) InvalidUuidAddress(function);
+}
+
+void ReadUuidBytes(std::uint8_t* destination, const void* source, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, UuidBytes);
+    errno = savedErrno;
+    if (!copied) InvalidUuidAddress(function);
+}
+
+void WriteGuestBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied) InvalidUuidAddress(function);
 }
 
 bool UuidIsNil(const GuestUuid* uuid) {
@@ -185,47 +213,57 @@ extern "C" void APS5_VABI uuid_to_string_nid_postfix(const GuestUuid* uuid, char
 }
 
 extern "C" void APS5_VABI uuid_enc_le_nid_postfix(void* buffer, const GuestUuid* source) {
-    const GuestUuid copy = *source;
+    GuestUuid copy{};
+    ReadGuestUuid(&copy, source, __func__);
     const GuestUuid* uuid = &copy;
-    auto* bytes = static_cast<std::uint8_t*>(buffer);
+    std::uint8_t bytes[UuidBytes];
     for (int i = 0; i < 4; ++i) bytes[i] = static_cast<std::uint8_t>(uuid->time_low >> (8 * i));
     for (int i = 0; i < 2; ++i) bytes[4 + i] = static_cast<std::uint8_t>(uuid->time_mid >> (8 * i));
     for (int i = 0; i < 2; ++i) bytes[6 + i] = static_cast<std::uint8_t>(uuid->time_hi_and_version >> (8 * i));
     bytes[8] = uuid->clock_seq_hi_and_reserved;
     bytes[9] = uuid->clock_seq_low;
     for (std::size_t i = 0; i < sizeof(uuid->node); ++i) bytes[10 + i] = uuid->node[i];
+    WriteGuestBytes(buffer, bytes, sizeof(bytes), __func__);
 }
 
 extern "C" void APS5_VABI uuid_dec_le_nid_postfix(const void* buffer, GuestUuid* uuid) {
-    const auto* bytes = static_cast<const std::uint8_t*>(buffer);
-    uuid->time_low = static_cast<std::uint32_t>(bytes[0]) | static_cast<std::uint32_t>(bytes[1]) << 8 |
+    std::uint8_t bytes[UuidBytes];
+    ReadUuidBytes(bytes, buffer, __func__);
+    GuestUuid decoded{};
+    decoded.time_low = static_cast<std::uint32_t>(bytes[0]) | static_cast<std::uint32_t>(bytes[1]) << 8 |
         static_cast<std::uint32_t>(bytes[2]) << 16 | static_cast<std::uint32_t>(bytes[3]) << 24;
-    uuid->time_mid = static_cast<std::uint16_t>(bytes[4] | bytes[5] << 8);
-    uuid->time_hi_and_version = static_cast<std::uint16_t>(bytes[6] | bytes[7] << 8);
-    uuid->clock_seq_hi_and_reserved = bytes[8];
-    uuid->clock_seq_low = bytes[9];
-    for (std::size_t i = 0; i < sizeof(uuid->node); ++i) uuid->node[i] = bytes[10 + i];
+    decoded.time_mid = static_cast<std::uint16_t>(bytes[4] | bytes[5] << 8);
+    decoded.time_hi_and_version = static_cast<std::uint16_t>(bytes[6] | bytes[7] << 8);
+    decoded.clock_seq_hi_and_reserved = bytes[8];
+    decoded.clock_seq_low = bytes[9];
+    for (std::size_t i = 0; i < sizeof(decoded.node); ++i) decoded.node[i] = bytes[10 + i];
+    WriteGuestBytes(uuid, &decoded, sizeof(decoded), __func__);
 }
 
 extern "C" void APS5_VABI uuid_enc_be_nid_postfix(void* buffer, const GuestUuid* source) {
-    const GuestUuid copy = *source;
+    GuestUuid copy{};
+    ReadGuestUuid(&copy, source, __func__);
     const GuestUuid* uuid = &copy;
-    auto* bytes = static_cast<std::uint8_t*>(buffer);
+    std::uint8_t bytes[UuidBytes];
     for (int i = 0; i < 4; ++i) bytes[i] = static_cast<std::uint8_t>(uuid->time_low >> (24 - 8 * i));
     for (int i = 0; i < 2; ++i) bytes[4 + i] = static_cast<std::uint8_t>(uuid->time_mid >> (8 - 8 * i));
     for (int i = 0; i < 2; ++i) bytes[6 + i] = static_cast<std::uint8_t>(uuid->time_hi_and_version >> (8 - 8 * i));
     bytes[8] = uuid->clock_seq_hi_and_reserved;
     bytes[9] = uuid->clock_seq_low;
     for (std::size_t i = 0; i < sizeof(uuid->node); ++i) bytes[10 + i] = uuid->node[i];
+    WriteGuestBytes(buffer, bytes, sizeof(bytes), __func__);
 }
 
 extern "C" void APS5_VABI uuid_dec_be_nid_postfix(const void* buffer, GuestUuid* uuid) {
-    const auto* bytes = static_cast<const std::uint8_t*>(buffer);
-    uuid->time_low = static_cast<std::uint32_t>(bytes[0]) << 24 | static_cast<std::uint32_t>(bytes[1]) << 16 |
+    std::uint8_t bytes[UuidBytes];
+    ReadUuidBytes(bytes, buffer, __func__);
+    GuestUuid decoded{};
+    decoded.time_low = static_cast<std::uint32_t>(bytes[0]) << 24 | static_cast<std::uint32_t>(bytes[1]) << 16 |
         static_cast<std::uint32_t>(bytes[2]) << 8 | static_cast<std::uint32_t>(bytes[3]);
-    uuid->time_mid = static_cast<std::uint16_t>(bytes[4] << 8 | bytes[5]);
-    uuid->time_hi_and_version = static_cast<std::uint16_t>(bytes[6] << 8 | bytes[7]);
-    uuid->clock_seq_hi_and_reserved = bytes[8];
-    uuid->clock_seq_low = bytes[9];
-    for (std::size_t i = 0; i < sizeof(uuid->node); ++i) uuid->node[i] = bytes[10 + i];
+    decoded.time_mid = static_cast<std::uint16_t>(bytes[4] << 8 | bytes[5]);
+    decoded.time_hi_and_version = static_cast<std::uint16_t>(bytes[6] << 8 | bytes[7]);
+    decoded.clock_seq_hi_and_reserved = bytes[8];
+    decoded.clock_seq_low = bytes[9];
+    for (std::size_t i = 0; i < sizeof(decoded.node); ++i) decoded.node[i] = bytes[10 + i];
+    WriteGuestBytes(uuid, &decoded, sizeof(decoded), __func__);
 }
