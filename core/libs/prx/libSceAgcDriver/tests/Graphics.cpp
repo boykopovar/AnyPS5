@@ -15773,7 +15773,9 @@ void pipelineHandoverRequestTests() {
         liveAtClear.store(mock.live, std::memory_order_release);
         cleared.store(true, std::memory_order_release);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto clearDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (request(running, 51) && std::chrono::steady_clock::now() < clearDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool retiredRunning = !request(running, 51);
     const bool waited = !cleared.load(std::memory_order_acquire);
     {
         std::lock_guard lock(pipelineCreateMutex);
@@ -15783,6 +15785,7 @@ void pipelineHandoverRequestTests() {
     pipelineCreateCondition.notify_all();
     clear.join();
     worker.join();
+    Require(retiredRunning && pool.empty(), "ClearCachedPipelines did not retire the device of a running hand-over build");
     Require(waited, "ClearCachedPipelines did not wait for a running hand-over build");
     Require(liveAtClear.load(std::memory_order_acquire) == 0, "ClearCachedPipelines returned while a running hand-over build still held Vulkan objects");
     Require(mock.live == 0, "a hand-over build that ran during ClearCachedPipelines leaked Vulkan objects");
@@ -15826,12 +15829,19 @@ void pipelineHandoverRequestTests() {
 
 std::atomic<bool> handoverRunningEntered{false};
 std::atomic<std::uint64_t> handoverJoinedTarget{0};
+std::atomic<bool> handoverReleased{false};
 std::atomic<int> failingHandoverLinks{0};
 
 void holdHandoverUntilJoined() {
     handoverRunningEntered.store(true, std::memory_order_release);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (AgcDriver::Graphics::HandoverPipelineTotals().joined < handoverJoinedTarget.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void holdHandoverUntilReleased() {
+    handoverRunningEntered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!handoverReleased.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 void pipelineHandoverJoinTests() {
@@ -15972,6 +15982,42 @@ void pipelineHandoverJoinTests() {
     recovered.reset();
     ClearCachedPipelines(context.device);
     Require(mock.live == 0, "a draw that built its pipeline after a failed hand-over build leaked Vulkan objects");
+
+    auto retiring = context;
+    retiring.device = makeHandle<VkDevice>();
+    auto raced = input;
+    raced.bindings.front().stride = 48;
+    const auto raceBefore = HandoverPipelineTotals();
+    const auto createdBefore = mock.pipelineCreateCount;
+    const auto requestRaced = [&] { return RequestCachedPipeline(retiring, State{}, raced, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    Require(requestRaced() && pool.size() == 1, "a request of a new device was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverReleased.store(false, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilReleased);
+    auto racingTask = std::move(pool.front());
+    pool.clear();
+    std::atomic<bool> raceRan{false};
+    std::thread racingWorker([&] {
+        racingTask();
+        raceRan.store(true, std::memory_order_release);
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task never passed its claim check");
+    std::atomic<bool> cleared{false};
+    std::thread clearing([&] {
+        ClearCachedPipelines(retiring.device);
+        cleared.store(true, std::memory_order_release);
+    });
+    const bool retired = waitUntil([&] { return !requestRaced(); });
+    const bool clearWaited = !cleared.load(std::memory_order_acquire);
+    handoverReleased.store(true, std::memory_order_release);
+    racingWorker.join();
+    clearing.join();
+    SetHandoverRunningHookForTest(nullptr);
+    Require(retired && pool.empty(), "ClearCachedPipelines did not retire the device of a hand-over task that had passed its claim check");
+    Require(clearWaited, "ClearCachedPipelines returned while a hand-over task that had passed its claim check had not finished");
+    const auto raceAfter = HandoverPipelineTotals();
+    Require(raceRan.load(std::memory_order_acquire) && raceAfter.dropped == raceBefore.dropped + 1 && raceAfter.prebuilt == raceBefore.prebuilt && raceAfter.constructedForRequests == raceBefore.constructedForRequests && mock.pipelineCreateCount == createdBefore, "a hand-over task that passed its claim check before its device was cleared built a pipeline for the cleared device");
+    Require(mock.live == 0, "a hand-over task cleared between its claim check and its build leaked Vulkan objects");
 }
 
 // The pipeline store's bound without a GPU: 1536 configurations cycled through the default 1024
