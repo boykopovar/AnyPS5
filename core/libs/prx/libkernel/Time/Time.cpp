@@ -312,13 +312,13 @@ extern "C" void KernelNotifyGuestSleepObserver_nid_no_patch(bool wokeAfterPause)
     if (const auto observer = guestSleepObserver.load()) observer(wokeAfterPause);
 }
 
-extern "C" void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, bool cancellable) {
+extern "C" void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable) {
     if (cancellable) ThreadCancel::Check();
     auto& pause = ClockPause();
     if (!pause.paused.load() || pause.generation.load() != generation) return;
     {
         std::unique_lock lock(pause.mutex);
-        while (pause.depth != 0 && pause.generation.load() == generation) {
+        while (pause.depth != 0 && pause.generation.load() == generation && pause.pausedAt.load() < deadline) {
             if (!cancellable) {
                 pause.resumed.Wait(lock);
                 continue;

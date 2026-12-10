@@ -324,10 +324,19 @@ static void ResumeWaitEndsWithTheObservedPause() {
     KernelPauseGuestClock_nid_no_patch();
     const auto first = KernelGuestClockPauseGeneration_nid_no_patch();
     KernelResumeGuestClock_nid_no_patch();
-    KernelWaitGuestClockResume_nid_no_patch(first, false);
+    KernelWaitGuestClockResume_nid_no_patch(first, UINT64_MAX, false);
     KernelPauseGuestClock_nid_no_patch();
     Require(KernelGuestClockPauseGeneration_nid_no_patch() != first);
-    KernelWaitGuestClockResume_nid_no_patch(first, false);
+    KernelWaitGuestClockResume_nid_no_patch(first, UINT64_MAX, false);
+    KernelResumeGuestClock_nid_no_patch();
+}
+
+static void ResumeWaitEndsAtAPassedDeadline() {
+    KernelPauseGuestClock_nid_no_patch();
+    const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+    const auto frozen = GuestNanos();
+    KernelWaitGuestClockResume_nid_no_patch(generation, frozen, false);
+    Require(GuestNanos() == frozen);
     KernelResumeGuestClock_nid_no_patch();
 }
 
@@ -441,6 +450,7 @@ int main(int argc, char** argv) {
     SatisfiedSleepDoesNotSleepThePauseAgain();
     SleepSpanningTwoPausesRetriesAnEarlyWake();
     ResumeWaitEndsWithTheObservedPause();
+    ResumeWaitEndsAtAPassedDeadline();
     SleepEndsWhenItsDeadlinePassesBetweenTwoPauses();
     return 0;
 }

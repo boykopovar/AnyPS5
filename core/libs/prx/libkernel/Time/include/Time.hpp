@@ -47,7 +47,7 @@ extern "C" {
     std::uint64_t KernelGuestClockNanos_nid_no_patch();
     std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
     std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch();
-    void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, bool cancellable);
+    void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable);
     void KernelSetGuestSleepObserverForTests_nid_no_patch(void (*observer)(bool wokeAfterPause));
     void KernelNotifyGuestSleepObserver_nid_no_patch(bool wokeAfterPause);
     std::uint64_t KernelBeginHostStall_nid_no_patch();
@@ -84,7 +84,7 @@ void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
             KernelNotifyGuestSleepObserver_nid_no_patch(true);
             const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
             if (KernelGuestClockNanos_nid_no_patch() >= target) return;
-            KernelWaitGuestClockResume_nid_no_patch(generation, cancellable);
+            KernelWaitGuestClockResume_nid_no_patch(generation, target, cancellable);
             pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
         } else if (!held) {
             return;
