@@ -817,6 +817,52 @@ private:
     std::size_t _size = 0;
 };
 
+TwoPages* failingStorePages = nullptr;
+std::uintptr_t failingStoreAddress = 0;
+std::size_t failingStoreBytes = 0;
+bool failingStoreProtected = false;
+
+void ProtectFailingStoreHook(std::uintptr_t address, std::size_t bytes) {
+    if (failingStorePages && !failingStoreProtected && address == failingStoreAddress && bytes == failingStoreBytes) {
+        failingStoreProtected = true;
+        failingStorePages->ProtectSecond(true);
+    }
+}
+
+void TestPreviousRecordingBlockFreedOnFailedStore() {
+    TwoPages pages;
+    auto* const buffer = reinterpret_cast<WebRtcAudioDeviceBuffer*>(pages.Boundary() - offsetof(WebRtcAudioDeviceBuffer, recStatCount));
+    queue.deletes = 0;
+    nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+    Construct(buffer, &factory, false);
+    Require(_ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(buffer, 2) == 0);
+    const auto* const vtable = reinterpret_cast<const void* const*>(buffer->vtable);
+    const auto setRecorded = reinterpret_cast<SetRecordedFunction>(const_cast<void*>(vtable[2]));
+    std::array<std::int16_t, 2048> samples{};
+
+    Require(setRecorded(buffer, samples.data(), 480) == 0);
+    const std::int16_t* const first = buffer->recBuffer.data;
+    Require(first != nullptr);
+    const std::size_t liveBefore = live.size();
+
+    failingStorePages = &pages;
+    failingStoreAddress = reinterpret_cast<std::uintptr_t>(&buffer->recStatCount);
+    failingStoreBytes = sizeof(buffer->recStatCount);
+    failingStoreProtected = false;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ProtectFailingStoreHook);
+    RequireThrows<std::invalid_argument>([&] { setRecorded(buffer, samples.data(), 500); });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    failingStorePages = nullptr;
+
+    Require(failingStoreProtected);
+    Require(buffer->recBuffer.data != first && buffer->recBuffer.data != nullptr);
+    Require(live.size() == liveBefore);
+    Require(live.count(const_cast<void*>(static_cast<const void*>(first))) == 0);
+    pages.ProtectSecond(false);
+    reinterpret_cast<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(const_cast<void*>(vtable[0]))(buffer);
+    Require(live.empty());
+}
+
 void TestFactoryProtectingObjectLeavesItUntouched() {
     TwoPages pages;
     unsigned char* const object = pages.Boundary() - 256;
@@ -928,6 +974,7 @@ int main() {
     TestRecordingStatistics();
     TestTimestampReuse();
     TestRecordingAndPlayoutRejections();
+    TestPreviousRecordingBlockFreedOnFailedStore();
     TestFactoryProtectingObjectLeavesItUntouched();
     TestInvalid();
 #ifdef _WIN32
