@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 from functools import lru_cache
 import gzip
@@ -884,6 +885,18 @@ class TraceDigestTests(unittest.TestCase):
                     data = text.encode(encoding)
                     trace.write_bytes(gzip.compress(data) if trace.suffix == ".gz" else data)
                     self.assertEqual(self.json_output(trace), expected)
+
+    def test_utf16_bom_plain_trace_matches_native_gzip(self):
+        events = [dict(event, args={"name": "worker \u03a9"}) if event["name"] == "thread_name" and event["tid"] == 1
+                  else event for event in EVENTS]
+        text = json.dumps({"traceEvents": events}, ensure_ascii=False)
+        self.trace.write_bytes(gzip.compress(text.encode("utf-8")))
+        expected = self.json_output(self.trace)
+        plain = self.trace.with_suffix("")
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            with self.subTest(encoding=encoding):
+                plain.write_bytes(bom + (text + "\r\n").encode(encoding))
+                self.assertEqual(self.json_output(plain), expected)
 
     def test_utf8_bom_summary_preserves_the_digest(self):
         expected = self.json_output(self.trace)
