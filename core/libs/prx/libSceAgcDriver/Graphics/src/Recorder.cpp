@@ -1246,7 +1246,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
 
 bool FlushForAccessMayWait(std::uint64_t address, std::size_t bytes) {
     if (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) return true;
-    return !HookSnapshotEnabled() || StorageTexture::AccessMayWait(address, bytes) || SnapshotOverlaps(address, bytes);
+    return !HookSnapshotEnabled() || SnapshotOverlaps(address, bytes) || StorageTexture::AccessMayWait(address, bytes);
 }
 
 }

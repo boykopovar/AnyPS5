@@ -2953,6 +2953,16 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
     });
 }
 
+bool PreparedShaderInvocation::PlanReleased() const {
+    std::unique_lock lock(handle->source->mutex, std::try_to_lock);
+    return lock.owns_lock() && handle->source->plan == nullptr;
+}
+
+void PreparedShaderInvocation::LoadPlan() const {
+    static_cast<void>(acquirePlan(request, handle->source, false, handle.get()));
+    trimResourcePlansOverBudget();
+}
+
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);

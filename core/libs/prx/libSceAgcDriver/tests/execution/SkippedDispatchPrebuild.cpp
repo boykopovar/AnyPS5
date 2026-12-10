@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
+#include "SceShaders.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -52,7 +53,7 @@ constexpr std::uint32_t CountedThreads = 24;
 constexpr std::chrono::milliseconds Settle{5000};
 std::uint32_t Serial = 0;
 
-enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3 };
+enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3, Registered };
 
 std::uint32_t Low(const volatile void* pointer) {
     return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer));
@@ -233,6 +234,43 @@ int PrebuildBeforeUse(bool off) {
     return 0;
 }
 
+void Register(const std::uint32_t* code) {
+    struct Header {
+        Shader shader{};
+        std::array<ShaderRegister, 7> registers{};
+        ShaderSpecialRegs specials{};
+    };
+    alignas(8) static Header header{};
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code));
+    header.shader.file_header = 0x34333231u;
+    header.shader.version = 0x18;
+    header.shader.header_size = sizeof(Header);
+    header.shader.shader_size = ProgramWords * sizeof(std::uint32_t);
+    header.shader.code = code;
+    header.shader.sh_registers = header.registers.data();
+    header.shader.num_sh_registers = header.registers.size();
+    header.shader.specials = &header.specials;
+    header.specials.dispatch_modifier = GroupCounts & 0x8000u;
+    header.registers = {{{0x20c, static_cast<std::uint32_t>(address >> 8u)}, {0x20d, static_cast<std::uint32_t>(address >> 40u) & 0xffu}, {0x207, 1}, {0x208, 1}, {0x209, 1}, {0x212, 0}, {0x213, 2u << 1u}}};
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
+}
+
+int RegisteredWithCachedPlan() {
+    WarmUp();
+    const auto* code = CounterProgram(Registered);
+    Register(code);
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    SkipUntilPrebuilt(code);
+    const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    const auto counts = Prebuilds();
+    Require(counts.prebuilt == 1 && counts.failed == 0 && counts.retriesExhausted == 0, "the registered program was not prebuilt exactly once: " + Describe(counts));
+    Require(skipped.created == before.created + 1 && skipped.ahead == before.ahead + 1, "the skipped dispatch of the registered program did not build its pipeline ahead");
+    RunIndirect(code, Counted, "the counted dispatch of the registered program");
+    Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == skipped.created, "the counted dispatch of the registered program did not reuse its prebuilt pipeline");
+    std::cout << "skipped dispatch prebuild test passed (registered, shader cache on): " << Describe(Prebuilds()) << '\n';
+    return 0;
+}
+
 int BeforeDevice() {
     Arguments = {Empty[0], Empty[1], Empty[2], 0u};
     Counter = {};
@@ -293,6 +331,7 @@ int main(int argc, char** argv) {
         int status = 1;
         if (mode.empty() || mode == "--off") status = PrebuildBeforeUse(mode == "--off");
         else if (mode == "--before-device") status = BeforeDevice();
+        else if (mode == "--registered") status = RegisteredWithCachedPlan();
         else if (mode == "--journal-record") status = JournalRecord();
         else if (mode == "--journal-replay") status = JournalReplay();
         AgcDriverShutdown_nid_postfix();

@@ -1447,7 +1447,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     const std::array<std::uint64_t, 5> siteKey{request.shader.codeAddress, codeHash, code.size(), static_cast<std::uint64_t>(swappc.userDataBaseRegister) << 32u | swappc.userDataCount, swappc.waveSize};
     std::shared_ptr<const Site> site;
     {
-        std::lock_guard lock(sitesMutex);
+        auto lock = LockPreparation(sitesMutex);
         if (const auto found = sites.find(siteKey); found != sites.end()) site = found->second;
     }
     if (site == nullptr) {
@@ -1457,7 +1457,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
             auto tableCalls = ShaderRecompiler::FindTableCalls(decoded->program, swappc);
             if (tableCalls.size() == 1u) decoded->call = std::move(tableCalls[0]);
         }
-        std::lock_guard lock(sitesMutex);
+        auto lock = LockPreparation(sitesMutex);
         if (sites.size() >= 1024u) sites.clear();
         site = sites.emplace(siteKey, std::move(decoded)).first->second;
     }
@@ -1857,6 +1857,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     }
     auto lock = LockPreparation(snapshot.prepared->mutex);
     if (deferPreparation && snapshot.prepared->pending && !GuestMemory::RefusingWaits()) {
+        GuestMemory::NoteWaitPoint();
         PrioritizeRegistrationPreparation(*snapshot.prepared);
         auto& prepared = *snapshot.prepared;
         lock.unlock();
@@ -1918,14 +1919,17 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(Shade
     const auto abandon = [&] { retry.Abandoned(); };
     while (true) {
         try {
+            if (GuestMemory::RefusingWaits() && invocation.PlanReleased()) LoadPlanSpeculatively(invocation);
             auto capture = memory.Capture(invocation);
             retry.Succeeded();
             return capture;
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             if (invocation.Request().context.convertedSamples) { abandon(); throw; }
+            if (GuestMemory::RefusingWaits()) { abandon(); GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation); }
             record(snapshot.prepared->convertedSamples);
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             if (invocation.Request().context.layerRowSamples) { abandon(); throw; }
+            if (GuestMemory::RefusingWaits()) { abandon(); GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation); }
             record(snapshot.prepared->layerRowSamples);
         } catch (const ShaderRecompiler::NanSpeculationRetry&) {
             retry.Retried();
@@ -2273,6 +2277,8 @@ PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lo
 }
 
 std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredAbisInBackground(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    GuestMemory::NoteWaitPoint();
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
         lock.unlock();
@@ -2929,33 +2935,86 @@ namespace {
 thread_local SpeculativePreparation* speculativePreparation = nullptr;
 }
 
-SpeculativePreparation::SpeculativePreparation(Admit admit, std::function<void()> started) : admit(std::move(admit)), started(std::move(started)), previous(std::exchange(speculativePreparation, this)) {}
+SpeculativePreparation::SpeculativePreparation(Admit admit, std::function<void()> started, std::shared_ptr<const void> owner) : admit(std::move(admit)), started(std::move(started)), owner(std::move(owner)), previous(std::exchange(speculativePreparation, this)) {}
 
 SpeculativePreparation::~SpeculativePreparation() {
     speculativePreparation = previous;
+}
+
+namespace {
+
+std::size_t SpeculativeBytes(const ShaderRecompiler::RecompileRequest& source) {
+    std::size_t bytes = source.shader.code.size() * sizeof(std::uint32_t) + source.shader.header.size() + source.context.userData.size() * sizeof(std::uint32_t) + source.context.linkedCallFallbacks.size() * sizeof(std::uint32_t);
+    for (const auto& region : source.context.memory) bytes += region.bytes.size();
+    if (source.graphics) {
+        for (const auto& program : source.graphics->linkedPrograms) bytes += program.binary.code.size() * sizeof(std::uint32_t) + program.binary.header.size() + program.userData.size() * sizeof(std::uint32_t);
+    }
+    return bytes;
+}
+
 }
 
 void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source) {
     auto* speculative = speculativePreparation;
     auto* pool = RegistrationPreparePool::ExistingPrebuild();
     if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
-    std::size_t bytes = source.shader.code.size() * sizeof(std::uint32_t) + source.shader.header.size() + source.context.userData.size() * sizeof(std::uint32_t) + source.context.linkedCallFallbacks.size() * sizeof(std::uint32_t);
-    for (const auto& region : source.context.memory) bytes += region.bytes.size();
-    auto ticket = speculative->admit(bytes);
+    auto& prepared = *snapshot.prepared;
+    if (std::ranges::find(prepared.speculating, codeOffset) != prepared.speculating.end() || std::ranges::find(prepared.speculationFailed, codeOffset) != prepared.speculationFailed.end()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    auto ticket = speculative->admit(SpeculativeBytes(source));
     if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
-    std::function<void()> task = [prepared = snapshot.prepared, codeOffset, owned, ticket = std::move(ticket), started = speculative->started] {
+    std::function<void()> task = [prepared = snapshot.prepared, codeOffset, owned, ticket = std::move(ticket), started = speculative->started, owner = speculative->owner] {
+        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
         try {
             if (started) started();
-            auto handle = PrepareShaderWithDiagnostics(owned->request);
+            handle = PrepareShaderWithDiagnostics(owned->request);
+        } catch (...) {
+            handle = nullptr;
+        }
+        try {
             std::lock_guard lock(prepared->mutex);
-            prepared->entries.push_back({codeOffset, std::move(handle)});
+            std::erase(prepared->speculating, codeOffset);
+            if (handle == nullptr) {
+                prepared->speculationFailed.push_back(codeOffset);
+            } else if (std::ranges::none_of(prepared->entries, [&](const auto& entry) { return entry.codeOffset == codeOffset && entry.handle->artifact == handle->artifact; })) {
+                prepared->entries.push_back({codeOffset, std::move(handle)});
+            }
+        } catch (...) {
+        }
+    };
+    prepared.speculating.push_back(codeOffset);
+    bool submitted = false;
+    try {
+        submitted = pool->TrySubmit(task, false, source.shader.codeAddress);
+    } catch (...) {
+        std::erase(prepared.speculating, codeOffset);
+        throw;
+    }
+    if (!submitted) {
+        std::erase(prepared.speculating, codeOffset);
+        GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    }
+    throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
+}
+
+void LoadPlanSpeculatively(const ShaderRecompiler::PreparedShaderInvocation& invocation) {
+    auto* speculative = speculativePreparation;
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    const auto& source = invocation.Request();
+    auto ticket = speculative->admit(SpeculativeBytes(source));
+    if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
+    std::function<void()> task = [owned, rebound = invocation.Rebound(owned->request), ticket = std::move(ticket), started = speculative->started, owner = speculative->owner] {
+        try {
+            if (started) started();
+            rebound.LoadPlan();
         } catch (...) {
             return;
         }
     };
     if (!pool->TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
-    throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
+    throw DrawCompilePending("the resource plan is being loaded in the background for a speculative capture");
 }
 
 void AwaitLibraryPrebuilds() {

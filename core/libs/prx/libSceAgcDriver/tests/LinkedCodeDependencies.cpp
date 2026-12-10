@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -9,6 +10,7 @@
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
@@ -246,6 +248,42 @@ void Run(const std::string& mode, std::string_view watch) {
         std::ranges::fill(shader->code.Mutable(), 0xbf810000u);
         request.shader.code = shader->code;
         check();
+        return;
+    }
+    if (mode == "speculative-once") {
+        std::ranges::fill(shader->code.Mutable(), 0xbf810000u);
+        request.shader.code = shader->code;
+        SubmitComputePrebuild([] {});
+        AwaitLibraryPrebuilds();
+        std::promise<void> release;
+        const auto released = release.get_future().share();
+        std::atomic<unsigned> admitted{0};
+        enum class Outcome { Queued, Refused, Prepared, Other };
+        const auto speculate = [&] {
+            using namespace AgcDriver::GuestMemory;
+            const SpeculativePreparation preparation([&](std::size_t) -> std::shared_ptr<void> {
+                admitted.fetch_add(1, std::memory_order_relaxed);
+                return std::make_shared<int>(0);
+            }, [released] { released.wait(); }, nullptr);
+            const RefuseWaits refusal;
+            try {
+                static_cast<void>(InvocationFor(*shader, 0, request));
+                return Outcome::Prepared;
+            } catch (const DrawCompilePending&) {
+                return Outcome::Queued;
+            } catch (const WouldWait& error) {
+                return error.Reason() == WaitRefusal::Preparation ? Outcome::Refused : Outcome::Other;
+            }
+        };
+        auto first = speculate();
+        for (unsigned attempt = 0; first == Outcome::Refused && attempt < 100u; ++attempt) first = speculate();
+        Require(first == Outcome::Queued, "the first speculative invocation did not queue its preparation");
+        const auto queued = admitted.load();
+        Require(speculate() == Outcome::Refused && admitted.load() == queued, "a second speculative invocation was admitted while the same preparation was queued");
+        release.set_value();
+        AwaitLibraryPrebuilds();
+        Require(speculate() == Outcome::Prepared && admitted.load() == queued, "the speculative preparation was not published");
+        Require(std::ranges::count_if(shader->prepared->entries, [](const auto& entry) { return entry.codeOffset == 0u; }) == 1, "the speculative preparation published more than one entry");
         return;
     }
     if (mode == "disabled") {
