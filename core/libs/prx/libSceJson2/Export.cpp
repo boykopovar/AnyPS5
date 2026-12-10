@@ -1000,7 +1000,7 @@ int RegisterLegacyHandler(Value& value, TypeMismatchHandler callback, void* cont
 
 void EraseLegacyHandler(const Value& value) {
     auto& state = State();
-    if (!state.recoveryMutex) NotImplemented_nid_no_patch(__func__);
+    if (!state.recoveryMutex) return;
     KernelMutexLock lock(state.recoveryMutex);
     if (state.legacyHandlers) state.legacyHandlers->Erase(state.legacyHandlers->Find(&value));
 }
