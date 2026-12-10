@@ -5845,8 +5845,17 @@ bool RewatchSampledRange(std::uint64_t address, std::size_t bytes) {
     auto& attempts = HostThreadLocal<std::array<Attempt, 512>, AttemptsSlot>();
     auto& attempt = attempts[(first / settlePageBytes) % attempts.size()];
     const auto present = Recorder::Presents();
+    if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial && (attempt.returns >= 4u || attempt.present == present)) return false;
+    struct AttemptBudget {
+        std::uint64_t present = 0;
+        std::uint32_t used = 0;
+    };
+    struct AttemptBudgetSlot {};
+    auto& budget = HostThreadLocal<AttemptBudget, AttemptBudgetSlot>();
+    if (budget.present != present) budget = {present, 0};
+    if (budget.used >= 64u) return false;
+    ++budget.used;
     if (attempt.first == first && attempt.stop == stop && attempt.backing == pin->backingSerial) {
-        if (attempt.returns >= 4u || attempt.present == present) return false;
         attempt.present = present;
     } else {
         attempt = {first, stop, pin->backingSerial, present, 0};
