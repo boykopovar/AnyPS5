@@ -182,6 +182,13 @@ void testChainedIndirectBuffers() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void testNullChainedIndirectBuffer() {
+    std::array<std::uint32_t, 4> link{0xc0023f00u, 0u, 0u, 4u | (1u << 20u)};
+    Packet packet{link.data(), static_cast<std::uint32_t>(link.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "a null chained indirect buffer was rejected");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
 void testReadOnlyResummarize() {
     std::vector<std::uint32_t> commands;
     for (const auto [offset, value] : {std::pair{0x000u, 0x10u}, {0x200u, 0x007007f3u}, {0x010u, 0xa0000183u}, {0x011u, 0x20000180u}, {0x8eu, 0xffffffffu}, {0x8fu, 0u}, {0x1c4u, 0u}, {0x203u, 0u}}) {
@@ -1399,6 +1406,7 @@ int main(int argc, char** argv) {
         testThreadDimensionGroups();
         testSelfReferencingIndirectBuffer();
         testChainedIndirectBuffers();
+    testNullChainedIndirectBuffer();
         testClearState();
         testSubmissions();
         testEndOfPipeInterrupts();
