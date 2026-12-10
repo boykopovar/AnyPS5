@@ -107,7 +107,7 @@ public:
 
     static constexpr std::chrono::milliseconds RecheckInterval{250};
 
-    explicit CompileBudget(std::uint64_t limit) : limit(limit) {}
+    explicit CompileBudget(std::uint64_t limit, unsigned builds = std::numeric_limits<unsigned>::max()) : limit(limit), limitBuilds(std::max(1u, builds)) {}
     explicit CompileBudget(Memory memory) : memory(std::move(memory)) {}
     CompileBudget(std::optional<std::uint64_t> limit, Memory memory) : limit(limit), memory(std::move(memory)) {}
 
@@ -160,7 +160,7 @@ private:
     bool admits(std::list<Waiter>::iterator self) {
         if (limit.has_value()) {
             if (self->bytes > *limit) return held == 0;
-            return waitingAlone == 0 && held + self->bytes <= *limit;
+            return waitingAlone == 0 && running < limitBuilds && held + self->bytes <= *limit;
         }
         if (self != waiting.begin()) return false;
         if (running == 0) return true;
@@ -183,6 +183,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable_any released;
     std::optional<std::uint64_t> limit;
+    unsigned limitBuilds = std::numeric_limits<unsigned>::max();
     Memory memory;
     std::list<Waiter> waiting;
     std::uint64_t held = 0;
@@ -228,9 +229,9 @@ inline CompileBudget::Memory BackgroundCompileMemoryFor(unsigned hardwareThreads
 
 class BackgroundCompileBudgets {
 public:
-    BackgroundCompileBudgets(const char* configured, CompileBudget::Memory memory)
+    BackgroundCompileBudgets(const char* configured, CompileBudget::Memory memory, unsigned byteBuilds = std::numeric_limits<unsigned>::max())
         : configured(configured == nullptr ? std::nullopt : std::optional<std::string>{configured}),
-          byteBudget(*BackgroundCompileLimitFor(configured, VK_DRIVER_ID_MAX_ENUM)),
+          byteBudget(*BackgroundCompileLimitFor(configured, VK_DRIVER_ID_MAX_ENUM), byteBuilds),
           memoryBudget(std::move(memory)) {}
 
     CompileBudget& For(VkDriverId driver) {

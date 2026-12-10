@@ -144,14 +144,15 @@ extern char** environ;
 namespace AgcDriver {
 
 CompileBudget& BackgroundCompileBudget(VkDriverId driver) {
-    static BackgroundCompileBudgets budgets(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), [] {
+    static BackgroundCompileBudgets budgets = [] {
         const auto installed = InstalledHostMemory();
+        const auto builds = BackgroundCompileBuildsFor(std::getenv("APS5_BACKGROUND_COMPILE_BUILDS"));
         auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), installed);
-        if (const auto builds = BackgroundCompileBuildsFor(std::getenv("APS5_BACKGROUND_COMPILE_BUILDS"))) memory.builds = *builds;
+        if (builds.has_value()) memory.builds = *builds;
         memory.reserve = CompileReserveFor(installed, std::getenv("APS5_COMPILE_RESERVE_MB"));
         memory.headroom = HostCompileHeadroom;
-        return memory;
-    }());
+        return BackgroundCompileBudgets(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), std::move(memory), builds.value_or(std::numeric_limits<unsigned>::max()));
+    }();
     return budgets.For(driver);
 }
 

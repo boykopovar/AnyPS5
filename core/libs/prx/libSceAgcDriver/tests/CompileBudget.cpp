@@ -395,6 +395,15 @@ void CheckZeroLimitRunsOneAtATime() {
     Require(most == 1 && budget.Peak() == 1, "a zero budget let " + std::to_string(most) + " one-byte holds run at once");
 }
 
+void CheckByteLimitKeepsTheBuildLimit() {
+    CompileBudget budget(1024, 2);
+    const auto most = MostHeldAtOnce(budget, std::vector<std::uint64_t>(6, 1));
+    Require(most <= 2 && budget.PeakBuilds() <= 2, "six one-byte builds under a 1 KiB budget and a two-build limit ran " + std::to_string(budget.PeakBuilds()) + " at once");
+    Require(budget.PeakBuilds() == 2, "six one-byte builds under a 1 KiB budget and a two-build limit never overlapped");
+    BackgroundCompileBudgets configured("1", BackgroundCompileMemoryFor(32, 64 * GiB), 1);
+    Require(MostHeldAtOnce(configured.For(VK_DRIVER_ID_AMD_PROPRIETARY), {1, 1, 1}) == 1, "a configured byte limit did not keep the configured build count");
+}
+
 void CheckLargerHoldRunsAlone() {
     CompileBudget budget(100);
     const auto most = MostHeldAtOnce(budget, {500, 10, 10, 10});
@@ -990,6 +999,7 @@ int main() {
         CheckFailedAdmissionLeavesTheLine();
         CheckSharedLimit();
         CheckZeroLimitRunsOneAtATime();
+        CheckByteLimitKeepsTheBuildLimit();
         CheckLargerHoldRunsAlone();
         CheckWaitingLargerHoldKeepsNewHoldsOut();
         CheckCancelledBudgetWait();
