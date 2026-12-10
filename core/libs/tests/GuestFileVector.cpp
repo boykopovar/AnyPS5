@@ -3,6 +3,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <chrono>
@@ -17,6 +18,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -161,13 +163,121 @@ static void ConcurrentRecords(const std::filesystem::path& path) {
     for (const auto descriptor : descriptors) Require(sceKernelClose(descriptor) == 0);
 }
 
-static void LargeTransfers(const std::filesystem::path& root) {
-    constexpr std::size_t Slot = std::size_t{64} << 20;
-    constexpr std::size_t Span = 34 * Slot;
-    constexpr std::size_t Wide = 2 * Span;
-    constexpr std::size_t Gib = std::size_t{1} << 30;
-    constexpr auto Length = static_cast<std::int64_t>(Span - Slot);
-    constexpr auto Moved = static_cast<std::int64_t>(Gib);
+static constexpr std::size_t Slot = std::size_t{64} << 20;
+static constexpr std::size_t Span = 34 * Slot;
+static constexpr std::size_t Wide = 2 * Span;
+static constexpr std::size_t Gib = std::size_t{1} << 30;
+static constexpr auto Length = static_cast<std::int64_t>(Span - Slot);
+static constexpr auto Moved = static_cast<std::int64_t>(Gib);
+
+static void LargeReads(char* region, int file, const std::string&) {
+    Require(sceKernelRead(file, region, Span) == Length);
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
+    Require(sceKernelPread(file, region, Span, Slot) == Length - static_cast<std::int64_t>(Slot));
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
+    KernelAioResult result{-1, 0};
+    KernelAioRwRequest request{0, Span, region, &result, file};
+    std::int32_t id = 0;
+    std::int32_t removed = -1;
+    Require(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0 && result.state == 3 && result.return_value == Length);
+    Require(sceKernelAioDeleteRequest(id, &removed) == 0 && removed == 0);
+
+    char marks[32] = {};
+    KernelIovec pieces[5] = {{region, Gib - 8}, {marks, 16}, {region, Gib - 16}, {marks + 16, 16}, {region, Span - 2 * Gib - 8}};
+    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
+    Require(sceKernelReadv(file, pieces, 5) == Length);
+    Require(std::memcmp(marks, "abcdefghijklmnopABCDEFGHIJKLMNOP", sizeof(marks)) == 0);
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
+    std::memset(marks, 0, sizeof(marks));
+    Require(sceKernelPreadv(file, pieces, 5, 0) == Length);
+    Require(std::memcmp(marks, "abcdefghijklmnopABCDEFGHIJKLMNOP", sizeof(marks)) == 0);
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
+    Require(sceKernelClose(file) == 0);
+}
+
+static void LargeWrites(char* region, int file, const std::string&) {
+    char marks[32] = {};
+    KernelIovec pieces[5] = {{region, Gib - 8}, {marks, 16}, {region, Gib - 16}, {marks + 16, 16}, {region, Span - 2 * Gib - 8}};
+    std::memcpy(marks, "0123456789ABCDEFghijklmnopqrstuv", sizeof(marks));
+    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
+    Require(sceKernelWritev(file, pieces, 5) == static_cast<std::int64_t>(Span));
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Span));
+    Require(sceKernelLseek(file, 0, SEEK_END) == static_cast<std::int64_t>(Span));
+    std::memset(marks, 0, sizeof(marks));
+    Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
+    Require(std::memcmp(marks, "0123456789ABCDEFghijklmnopqrstuv", sizeof(marks)) == 0);
+
+    std::memcpy(region + Gib - 8, "write-whole-span", 16);
+    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
+    Require(sceKernelWrite(file, region, Span) == static_cast<std::int64_t>(Span));
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Span));
+    std::memset(marks, 0, sizeof(marks));
+    Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
+    Require(std::memcmp(marks, "write-whole-spanwrite-whole-span", sizeof(marks)) == 0);
+    std::memcpy(region + Gib - 16, "pwrite-span-at-8", 16);
+    Require(sceKernelPwrite(file, region, Span, 8) == static_cast<std::int64_t>(Span));
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Span));
+    Require(sceKernelLseek(file, 0, SEEK_END) == static_cast<std::int64_t>(Span + 8));
+    std::memset(marks, 0, sizeof(marks));
+    Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
+    Require(std::memcmp(marks, "pwrite-span-at-8pwrite-span-at-8", sizeof(marks)) == 0);
+
+    Require(sceKernelRead(file, region, Span) == 0);
+    Require(sceKernelPread(file, region, Span, static_cast<std::int64_t>(Span + 8)) == 0);
+    Require(sceKernelFtruncate(file, 0) == 0);
+    Require(sceKernelClose(file) == 0);
+}
+
+static void LargeLimits(char* region, int file, const std::string& path) {
+    char* const tail = region + Wide - Gib;
+    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
+    Require(sceKernelRead(file, tail, 2 * Gib) == Moved);
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == Moved);
+    Require(sceKernelPread(file, tail, 2 * Gib, 0) == Moved);
+    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
+    Require(sceKernelWrite(file, tail, 2 * Gib) == Moved);
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == Moved);
+    Require(sceKernelPwrite(file, tail, 2 * Gib, 0) == Moved);
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == Moved);
+    Require(sceKernelFtruncate(file, 0) == 0);
+    Require(sceKernelClose(file) == 0);
+
+    const int reader = sceKernelOpen(path.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    Require(reader >= 0);
+    Require(sceKernelWrite(reader, region, Span) == ErrorEbadf);
+    Require(sceKernelPwrite(reader, region, Span, 0) == ErrorEbadf);
+    Require(sceKernelClose(reader) == 0);
+    const int writer = sceKernelOpen(path.c_str(), SCE_KERNEL_O_WRONLY, 0);
+    Require(writer >= 0);
+    Require(sceKernelRead(writer, region, Span) == ErrorEbadf);
+    Require(sceKernelPread(writer, region, Span, 0) == ErrorEbadf);
+    Require(sceKernelClose(writer) == 0);
+
+    const int appender = sceKernelOpen(path.c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_APPEND, 0);
+    Require(appender >= 0);
+    Require(sceKernelWrite(appender, "head", 4) == 4);
+    Require(sceKernelWrite(appender, tail, 2 * Gib) == Moved);
+    Require(sceKernelLseek(appender, 0, SEEK_END) == Moved + 4);
+    Require(sceKernelFtruncate(appender, 0) == 0);
+    Require(sceKernelClose(appender) == 0);
+}
+
+static void LargeWide(char* region, int file, const std::string&) {
+    Require(sceKernelFtruncate(file, static_cast<std::int64_t>(Wide)) == 0);
+    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
+    Require(sceKernelRead(file, region, Wide) == static_cast<std::int64_t>(Wide));
+    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Wide));
+    Require(sceKernelPread(file, region, Wide, 0) == static_cast<std::int64_t>(Wide));
+    Require(sceKernelFtruncate(file, 0) == 0);
+    Require(sceKernelClose(file) == 0);
+}
+
+using LargePart = void (*)(char*, int, const std::string&);
+
+static constexpr std::array<std::pair<const char*, LargePart>, 4> LargeParts{{
+    {"reads", LargeReads}, {"writes", LargeWrites}, {"limits", LargeLimits}, {"wide", LargeWide}}};
+
+static void LargeTransfers(const std::filesystem::path& root, LargePart part) {
 #ifdef _WIN32
     const auto kernelBase = ::GetModuleHandleW(L"KernelBase.dll");
     const auto allocate = reinterpret_cast<AllocateFunction>(::GetProcAddress(kernelBase, "VirtualAlloc2"));
@@ -201,91 +311,7 @@ static void LargeTransfers(const std::filesystem::path& root) {
     Require(sceKernelFtruncate(file, Length) == 0);
     Require(sceKernelPwrite(file, "abcdefghijklmnop", 16, Gib - 8) == 16);
     Require(sceKernelPwrite(file, "ABCDEFGHIJKLMNOP", 16, 2 * Gib - 8) == 16);
-
-    Require(sceKernelRead(file, region, Span) == Length);
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
-    Require(sceKernelPread(file, region, Span, Slot) == Length - static_cast<std::int64_t>(Slot));
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
-    KernelAioResult result{-1, 0};
-    KernelAioRwRequest request{0, Span, region, &result, file};
-    std::int32_t id = 0;
-    std::int32_t removed = -1;
-    Require(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0 && result.state == 3 && result.return_value == Length);
-    Require(sceKernelAioDeleteRequest(id, &removed) == 0 && removed == 0);
-
-    char marks[32] = {};
-    KernelIovec pieces[5] = {{region, Gib - 8}, {marks, 16}, {region, Gib - 16}, {marks + 16, 16}, {region, Span - 2 * Gib - 8}};
-    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
-    Require(sceKernelReadv(file, pieces, 5) == Length);
-    Require(std::memcmp(marks, "abcdefghijklmnopABCDEFGHIJKLMNOP", sizeof(marks)) == 0);
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
-    std::memset(marks, 0, sizeof(marks));
-    Require(sceKernelPreadv(file, pieces, 5, 0) == Length);
-    Require(std::memcmp(marks, "abcdefghijklmnopABCDEFGHIJKLMNOP", sizeof(marks)) == 0);
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == Length);
-
-    std::memcpy(marks, "0123456789ABCDEFghijklmnopqrstuv", sizeof(marks));
-    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
-    Require(sceKernelWritev(file, pieces, 5) == static_cast<std::int64_t>(Span));
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Span));
-    Require(sceKernelLseek(file, 0, SEEK_END) == static_cast<std::int64_t>(Span));
-    std::memset(marks, 0, sizeof(marks));
-    Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
-    Require(std::memcmp(marks, "0123456789ABCDEFghijklmnopqrstuv", sizeof(marks)) == 0);
-
-    std::memcpy(region + Gib - 8, "write-whole-span", 16);
-    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
-    Require(sceKernelWrite(file, region, Span) == static_cast<std::int64_t>(Span));
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Span));
-    std::memset(marks, 0, sizeof(marks));
-    Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
-    Require(std::memcmp(marks, "write-whole-spanwrite-whole-span", sizeof(marks)) == 0);
-    std::memcpy(region + Gib - 16, "pwrite-span-at-8", 16);
-    Require(sceKernelPwrite(file, region, Span, 8) == static_cast<std::int64_t>(Span));
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Span));
-    Require(sceKernelLseek(file, 0, SEEK_END) == static_cast<std::int64_t>(Span + 8));
-    std::memset(marks, 0, sizeof(marks));
-    Require(sceKernelPread(file, marks, 16, Gib - 8) == 16 && sceKernelPread(file, marks + 16, 16, 2 * Gib - 8) == 16);
-    Require(std::memcmp(marks, "pwrite-span-at-8pwrite-span-at-8", sizeof(marks)) == 0);
-
-    Require(sceKernelRead(file, region, Span) == 0);
-    Require(sceKernelPread(file, region, Span, static_cast<std::int64_t>(Span + 8)) == 0);
-    char* const tail = region + Wide - Gib;
-    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
-    Require(sceKernelRead(file, tail, 2 * Gib) == Moved);
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == Moved);
-    Require(sceKernelPread(file, tail, 2 * Gib, 0) == Moved);
-    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
-    Require(sceKernelWrite(file, tail, 2 * Gib) == Moved);
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == Moved);
-    Require(sceKernelPwrite(file, tail, 2 * Gib, 0) == Moved);
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == Moved);
-    Require(sceKernelFtruncate(file, static_cast<std::int64_t>(Wide)) == 0);
-    Require(sceKernelLseek(file, 0, SEEK_SET) == 0);
-    Require(sceKernelRead(file, region, Wide) == static_cast<std::int64_t>(Wide));
-    Require(sceKernelLseek(file, 0, SEEK_CUR) == static_cast<std::int64_t>(Wide));
-    Require(sceKernelPread(file, region, Wide, 0) == static_cast<std::int64_t>(Wide));
-    Require(sceKernelFtruncate(file, 0) == 0);
-    Require(sceKernelClose(file) == 0);
-
-    const int reader = sceKernelOpen(path.c_str(), SCE_KERNEL_O_RDONLY, 0);
-    Require(reader >= 0);
-    Require(sceKernelWrite(reader, region, Span) == ErrorEbadf);
-    Require(sceKernelPwrite(reader, region, Span, 0) == ErrorEbadf);
-    Require(sceKernelClose(reader) == 0);
-    const int writer = sceKernelOpen(path.c_str(), SCE_KERNEL_O_WRONLY, 0);
-    Require(writer >= 0);
-    Require(sceKernelRead(writer, region, Span) == ErrorEbadf);
-    Require(sceKernelPread(writer, region, Span, 0) == ErrorEbadf);
-    Require(sceKernelClose(writer) == 0);
-
-    const int appender = sceKernelOpen(path.c_str(), SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_APPEND, 0);
-    Require(appender >= 0);
-    Require(sceKernelWrite(appender, "head", 4) == 4);
-    Require(sceKernelWrite(appender, tail, 2 * Gib) == Moved);
-    Require(sceKernelLseek(appender, 0, SEEK_END) == Moved + 4);
-    Require(sceKernelFtruncate(appender, 0) == 0);
-    Require(sceKernelClose(appender) == 0);
+    part(region, file, path);
 
 #ifdef _WIN32
     for (std::size_t offset = 0; offset < Wide; offset += Slot) Require(::UnmapViewOfFile(region + offset));
@@ -295,12 +321,19 @@ static void LargeTransfers(const std::filesystem::path& root) {
 #endif
 }
 
-int main() {
+int main(int argc, char** argv) {
     const auto root = std::filesystem::path("anyps5-file-vector-test-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
+    if (argc == 3 && std::strcmp(argv[1], "--large") == 0) {
+        const auto part = std::find_if(LargeParts.begin(), LargeParts.end(), [&](const auto& entry) { return std::strcmp(entry.first, argv[2]) == 0; });
+        Require(part != LargeParts.end());
+        LargeTransfers(root, part->second);
+        std::filesystem::remove_all(root);
+        return 0;
+    }
+    Require(argc == 1);
     ConcurrentRecords(root / "concurrent.bin");
-    LargeTransfers(root);
     const auto path = root / "data.bin";
     { std::ofstream stream(path, std::ios::binary); stream << "0123456789"; }
 
