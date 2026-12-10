@@ -475,7 +475,7 @@ std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layou
             ref.slot = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, view, layout);
         } catch (const DescriptorHeapExhausted&) {
             imageSlots.erase(view);
-            relieveSlots(DescriptorHeap::Array::SampledImages, recorder);
+            exhausted = DescriptorHeap::Array::SampledImages;
             throw;
         } catch (...) {
             imageSlots.erase(view);
@@ -494,7 +494,7 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& record
             ref.slot = table.Heap().AllocateSampler(sampler);
         } catch (const DescriptorHeapExhausted&) {
             samplerSlots.erase(sampler);
-            relieveSlots(DescriptorHeap::Array::Samplers, recorder);
+            exhausted = DescriptorHeap::Array::Samplers;
             throw;
         } catch (...) {
             samplerSlots.erase(sampler);
@@ -711,7 +711,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     } catch (const DescriptorHeapExhausted&) {
         restoreUse();
         discard(fresh, recorder);
-        deferReplacement(key, DescriptorHeap::Array::SampledImages, recorder);
+        deferReplacement(key, recorder);
         return;
     } catch (...) {
         restoreUse();
@@ -730,7 +730,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         value.samplerSlot = acquireSampler(fresh.sampler, recorder);
     } catch (const DescriptorHeapExhausted&) {
         releasePartial();
-        deferReplacement(key, DescriptorHeap::Array::Samplers, recorder);
+        deferReplacement(key, recorder);
         return;
     } catch (...) {
         releasePartial();
@@ -833,6 +833,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             } catch (const BindlessKeyTableFull&) {
                 retry();
             } catch (const DescriptorHeapExhausted&) {
+                relieveSlots(recorder);
                 retry();
             }
         }
@@ -1221,7 +1222,10 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     return true;
 }
 
-bool TextureService::relieveSlots(DescriptorHeap::Array array, Recorder& recorder) {
+bool TextureService::relieveSlots(Recorder& recorder) {
+    if (!exhausted.has_value()) return false;
+    const auto array = *exhausted;
+    exhausted.reset();
     const bool samplers = array == DescriptorHeap::Array::Samplers;
     auto& relief = slotRelief[samplers ? 0u : 1u];
     const auto open = recorder.OpenSerial();
@@ -1269,9 +1273,9 @@ bool TextureService::relieveSlots(DescriptorHeap::Array array, Recorder& recorde
     return true;
 }
 
-void TextureService::deferReplacement(const DeviceImageKeys::Key& key, DescriptorHeap::Array array, Recorder& recorder) {
+void TextureService::deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder) {
     ++totals.deferredKeys;
-    if (relieveSlots(array, recorder) || !entries.contains(key)) return;
+    if (relieveSlots(recorder) || !entries.contains(key)) return;
     retiring.insert(key);
     retireNow(recorder);
 }
