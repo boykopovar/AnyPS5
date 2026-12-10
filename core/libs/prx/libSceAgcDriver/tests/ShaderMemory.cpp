@@ -6644,6 +6644,34 @@ void verifyImageTableKeyBounds() {
     }
 }
 
+void verifyImageTableRegistrationResult() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{});
+    guest.heap[0] = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    const std::vector<std::uint32_t> loadCode{0xf4080100u, 0xfa000000u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf0000f08u, 0x00050200u, 0xf800180fu, 0x05040302u, 0xbf810000u};
+    ShaderPixelStageInfo pixel{};
+    pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+    pixel.hasPerspectiveCenterVgpr = true;
+    pixel.targetOutputMode[0] = 9u;
+    pixel.targetExportMapping.fill(0xe4u);
+    auto request = TableRequest(loadCode, userData);
+    request.shader.stage = ShaderStage::Fragment;
+    request.context.compute.reset();
+    request.context.pixel = pixel;
+    request.target.registrationModules = true;
+    const auto plan = GetResourcePlan(request);
+    require(plan->info.images.size() == 1u && plan->info.images[0].table != NoTable, "image table registration result: the pixel program does not read its T# through a table");
+    const auto handle = PrepareShader(request);
+    const auto registration = RegistrationResult(request, *handle);
+    require(registration != nullptr && !registration->spirv.empty(), "image table registration result: a pixel shader with an image table has no registration result");
+    const auto drawn = CompileTable(request);
+    require(drawn.result->spirv == registration->spirv, "image table registration result: the draw does not use the module built at registration");
+}
+
 void verifyImageTableRegistration() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -14704,6 +14732,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--empty-table-resolution") {
             verifyEmptyImageTableResolution();
             std::cout << "Empty image table resolutions preserve errors and survive their resolving threads\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-registration-result") {
+            verifyImageTableRegistrationResult();
+            std::cout << "A pixel shader with an image table has a registration result with the module its draw uses\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--quad-mask-no-demote") {
