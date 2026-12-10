@@ -451,6 +451,25 @@ void CheckContextTimeout() {
     Require(SSL_CTX_set_timeout_nid_postfix(nullptr, 300) == 0, "null context");
 }
 
+void CheckContextVerifyMode() {
+    Guarded<LibreSsl3SslCtx> guarded;
+    std::memset(&guarded, 0x5A, sizeof(guarded));
+    for (const std::int32_t mode : {0, 1, 3, 0x13, -1, std::numeric_limits<std::int32_t>::max(),
+                                    std::numeric_limits<std::int32_t>::min()}) {
+        guarded.object.verifyMode = mode;
+        auto expected = Bytes(guarded);
+        Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(&guarded.object) == mode, "verify mode");
+        Require(Same(guarded, expected), "verify mode getter changed the context");
+    }
+    bool thrown = false;
+    try {
+        SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(nullptr);
+    } catch (const std::invalid_argument&) {
+        thrown = true;
+    }
+    Require(thrown, "null context throws");
+}
+
 void CheckContextQuicMethod() {
     const LibreSsl3SslMethod tls{0, 0, 0x0303, 0x0301, 0x0304};
     const LibreSsl3SslMethod dtls{1, 0, 0xfefd, 0x0302, 0x0303};
@@ -772,6 +791,7 @@ int main() {
     CheckVersionBounds();
     CheckClientRandom();
     CheckContextTimeout();
+    CheckContextVerifyMode();
     CheckContextQuicMethod();
     CheckContextConstruction();
     CheckRetain<LibreSsl3X509>(X509_up_ref_nid_postfix, 28);
