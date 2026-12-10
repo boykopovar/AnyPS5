@@ -81,6 +81,8 @@ static constexpr std::uint64_t IntegerArgumentRequest = 0x20047801;
 static constexpr std::uint64_t EmptyInputRequest = 0x8000667f;
 static constexpr std::uint64_t InterfaceFlagsRequest = 0xc0206911;
 static constexpr std::uint64_t SocketStateRequests[] = {0x40047307, 0x80047308, 0x40047309};
+static constexpr std::uint64_t AtMarkRequest = 0x40047307;
+static constexpr std::uint64_t SocketOwnerRequests[] = {0x80047308, 0x40047309};
 static constexpr std::uint64_t Internet6ControlRequests[] = {0xc050756a, 0xc028756b, 0x8048756c, 0x8048756d};
 static constexpr int SceEbadf = static_cast<int>(0x80020009u);
 static constexpr int SceEinval = static_cast<int>(0x80020016u);
@@ -282,9 +284,32 @@ static void LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported() {
     const int socket = socket_nid_postfix(28, 2, 0);
     Require(socket >= 0);
     RequireProtocolRequestsUnsupported(socket);
-    RequireRequestsFail(socket, SocketStateRequests, GuestEaddrnotavail);
+    RequireRequestsFail(socket, SocketOwnerRequests, GuestEaddrnotavail);
     RequireRequestsFail(socket, Internet6ControlRequests, GuestEaddrnotavail);
     Require(close_nid_postfix(socket) == 0);
+}
+
+static void InternetSocketsAnswerAtMarkLikeSockatmark() {
+    for (const int family : {2, 28}) {
+        const int datagram = socket_nid_postfix(family, 2, 0);
+        Require(datagram >= 0);
+        int mark = -1;
+        Require(ioctl_nid_postfix(datagram, AtMarkRequest, &mark) == 0 && mark == 0);
+        mark = -1;
+        Require(_ioctl_nid_postfix(datagram, AtMarkRequest, &mark) == 0 && mark == 0);
+        RequireFailure(ioctl_nid_postfix(datagram, AtMarkRequest, nullptr), GuestEfault);
+        RequireRequestsFail(datagram, SocketOwnerRequests, GuestEaddrnotavail);
+        const int stream = socket_nid_postfix(family, 1, 0);
+        Require(stream >= 0);
+        const int expected = sockatmark_nid_postfix(stream);
+        const int error = *__error_nid_postfix();
+        mark = -1;
+        const int result = ioctl_nid_postfix(stream, AtMarkRequest, &mark);
+        if (expected < 0) RequireFailure(result, error);
+        else Require(result == 0 && mark == expected);
+        RequireRequestsFail(stream, SocketOwnerRequests, GuestEaddrnotavail);
+        Require(close_nid_postfix(datagram) == 0 && close_nid_postfix(stream) == 0);
+    }
 }
 
 static void FileFlagsRoundTrip() {
@@ -766,6 +791,7 @@ static void CharacterDevicesHaveNoDeviceType() {
 int main() {
     SocketsKeepTheirPath();
     LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported();
+    InternetSocketsAnswerAtMarkLikeSockatmark();
     FileFlagsRoundTrip();
     RecordLocksBelongToTheProcess();
     PipeFlagsRoundTrip();
