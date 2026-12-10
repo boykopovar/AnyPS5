@@ -217,6 +217,7 @@ public:
         if (m_bdaTraces > bdaTraceLimit) std::fprintf(stderr, "[bda] %u more address accesses in this program not shown\n", m_bdaTraces - bdaTraceLimit);
         CheckTableStores();
         AssignTables();
+        for (auto& image : m_info.images) image.laneTable = TableSource(image.source) && m_sources[image.source].tableColumn->laneKey;
         RequireRuntimeAddressesLowered();
         LinkImageAliases();
         for (const auto& patch : m_handlePatches) {
