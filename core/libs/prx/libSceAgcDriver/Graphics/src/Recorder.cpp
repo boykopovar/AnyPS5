@@ -4031,6 +4031,23 @@ void Recorder::KeepBytesWithOutstanding(const void* owner, std::size_t bytes) {
     standby->second = 0;
 }
 
+void Recorder::ReleaseKeptBytes(const void* owner) noexcept {
+    if (owner == nullptr) return;
+    if (open != nullptr) {
+        if (const auto found = open->keptOwners.find(owner); found != open->keptOwners.end()) {
+            open->keptBytes -= found->second;
+            open->keptOwners.erase(found);
+        }
+    }
+    for (auto& batch : inFlight) {
+        if (const auto found = batch->keptOwners.find(owner); found != batch->keptOwners.end()) {
+            batch->keptBytes -= found->second;
+            inFlightKeptBytes -= found->second;
+            batch->keptOwners.erase(found);
+        }
+    }
+}
+
 void Recorder::BoundKeptBytes() {
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return;
     if (validationFailure != nullptr) DrainValidationFailure();

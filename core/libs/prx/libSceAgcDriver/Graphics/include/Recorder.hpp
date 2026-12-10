@@ -248,6 +248,7 @@ public:
 
     void KeepBytes(const void* owner, std::size_t bytes);
     void KeepBytesWithOutstanding(const void* owner, std::size_t bytes);
+    void ReleaseKeptBytes(const void* owner) noexcept;
     enum class UploadScratch : std::uint8_t { Tiled = 0, Linear, Count };
     std::shared_ptr<DeviceBuffer> UploadScratchBuffer(UploadScratch kind, std::size_t bytes);
     static constexpr VkPipelineStageFlags UploadScratchReuseStages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;

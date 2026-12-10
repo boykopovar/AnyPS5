@@ -1130,6 +1130,34 @@ void backingDiscardTests(const Device& device) {
     std::cout << "a retired backing charge moves to the batch in flight when the retiring batch is discarded, then is released after that batch completes\n";
 }
 
+void backingReattachTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.resolver->ShareBacking(1u, 0u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 1u))};
+    service.Serve(first, recorder);
+    recorder.Sync();
+    Require(service.Owner(fixture.Key(0u)) != nullptr && service.Totals().pinnedBytes == TextureService::PageBytes, "the first owner did not hold the shared backing charge");
+    fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
+    service.Revalidate(recorder);
+    recorder.Submit();
+    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == TextureService::PageBytes, "retiring the first owner did not move the backing charge to the submitted batch");
+    const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(1u, 1u))};
+    service.Serve(second, recorder);
+    Require(service.Owner(fixture.Key(1u)) != nullptr, "the second key did not install its owner");
+    const auto combined = service.Totals().pinnedBytes + recorder.OpenKeptBytes() + recorder.InFlightKeptBytes();
+    Require(combined == TextureService::PageBytes && service.Totals().pinnedBytes == TextureService::PageBytes, "a backing reattached while its retiring batch is in flight was charged " + std::to_string(combined) + " bytes");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    Require(service.Totals().pinnedBytes == TextureService::PageBytes && recorder.InFlightKeptBytes() == 0u && !fixture.resolver->FixtureBacking(1u).expired(), "the reattached backing lost its live charge or its allocation after the retiring batch completed");
+    std::cout << "a backing reattached while its retiring batch is in flight holds one charge\n";
+}
+
 void fullTests(const Device& device) {
     Fixture fixture(device, 64u, 128u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -2341,6 +2369,7 @@ int main(int argc, char** argv) {
         if (mode == "--backing") {
             backingTests(*device);
             backingDiscardTests(*device);
+            backingReattachTests(*device);
             return 0;
         }
         if (mode == "--driver") {

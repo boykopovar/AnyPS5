@@ -489,13 +489,14 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& record
     return ref.slot;
 }
 
-void TextureService::holdBackings(const BindlessResolution& resolution) {
+void TextureService::holdBackings(const BindlessResolution& resolution, Recorder& recorder) {
     for (const auto& backing : resolution.backings) {
         if (backing.allocation == nullptr || backing.bytes == 0u) continue;
         auto& held = backings[backing.allocation];
         if (held.references++ == 0u) {
             held.bytes = backing.bytes;
             pinnedBytes += backing.bytes;
+            recorder.ReleaseKeptBytes(backing.allocation);
         }
     }
 }
@@ -603,6 +604,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         if (held.references++ == 0u) {
             held.bytes = backing.bytes;
             pinnedBytes += backing.bytes;
+            recorder.ReleaseKeptBytes(backing.allocation);
         }
     }
     entry.mapped() = Entry{value, std::move(resolution), lastUsed, frame};
@@ -727,7 +729,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         if (backing.allocation == nullptr || backing.bytes == 0u) continue;
         if (!backings.contains(backing.allocation)) backings.insert(stagedBackings.extract(backing.allocation));
     }
-    holdBackings(fresh);
+    holdBackings(fresh, recorder);
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
