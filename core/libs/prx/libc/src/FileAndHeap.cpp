@@ -1435,7 +1435,7 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
 }
 
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
-    if (!str) throw std::runtime_error("fputs: null string");
+    if (!str) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
     auto* native = GetNativeStream(stream);

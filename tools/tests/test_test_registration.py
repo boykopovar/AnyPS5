@@ -1298,6 +1298,37 @@ class ScriptClassSelectionTests(unittest.TestCase):
 
 
 
+class TestExecutableConfigurationTests(unittest.TestCase):
+    @unittest.skipUnless(CXX_BUILD_TOOLS and shutil.which("ctest"), "CMake, CTest, Ninja and a C++ compiler are required")
+    def test_release_build_preserves_the_debug_test_executable(self):
+        source = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+
+            def run(*command):
+                result = subprocess.run(command, capture_output=True, timeout=60)
+                if result.returncode:
+                    self.fail((result.stdout + result.stderr).decode("utf-8", errors="replace"))
+                return result.stdout
+
+            def build_and_find(configuration):
+                run("cmake", "--build", str(build), "--config", configuration, "--parallel", "1",
+                    "--target", "console_progress_tests")
+                report = json.loads(run("ctest", "--test-dir", str(build), "-C", configuration,
+                                        "-R", "^console_progress$", "--show-only=json-v1"))
+                test, = report["tests"]
+                command = test["command"][0]
+                if os.name == "posix":
+                    command = os.fsdecode(command.encode("utf-8", "surrogateescape"))
+                return Path(command)
+
+            run("cmake", "-S", str(source), "-B", str(build), "-G", "Ninja Multi-Config",
+                "-DCMAKE_CONFIGURATION_TYPES=Debug;Release", "-DANYPS5_RELINKER_ONLY=ON", "-DBUILD_TESTING=ON")
+            debug = build_and_find("Debug")
+            debug_contents = debug.read_bytes()
+            release = build_and_find("Release")
+            self.assertNotEqual(debug, release)
+            self.assertEqual(debug.read_bytes(), debug_contents)
 
 
 if __name__ == "__main__":
