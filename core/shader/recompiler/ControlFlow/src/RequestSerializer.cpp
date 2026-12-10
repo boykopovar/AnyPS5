@@ -929,7 +929,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
-    writer.WriteU32(heapOptions ? 74u : 67u);
+    writer.WriteU32(heapOptions ? 74u : 68u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -996,6 +996,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.meshWindowBuffer);
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
+    writer.WriteBool(request.target.splitWaveGroups);
     if (heapOptions) {
         writer.WriteBool(request.target.bindlessImages);
         writer.WriteBool(request.target.bindlessFragmentSubgroups);
@@ -1009,7 +1010,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 67u && version != 74u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 68u && version != 74u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1103,6 +1104,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.float16HostNans = reader.ReadBool();
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
+    if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
     if (version == 74u) {
         result.request.target.bindlessImages = reader.ReadBool();
         result.request.target.bindlessFragmentSubgroups = reader.ReadBool();

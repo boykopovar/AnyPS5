@@ -151,6 +151,7 @@ public:
                 if (extensions(physical, nullptr, &extCount, candidateExtensions.data()) != VK_SUCCESS) continue;
                 const auto candidateHas = [&](const char* name) { return std::any_of(candidateExtensions.begin(), candidateExtensions.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
                 if (!candidateHas(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) continue;
+                if (!candidateHas(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) continue;
                 VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
@@ -158,9 +159,16 @@ public:
                 const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, features.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
                 if (AgcDriver::Graphics::BindlessUnsupported(support).has_value() || features.features.shaderInt64 != VK_TRUE) continue;
                 VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-                VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
+                VkPhysicalDeviceDescriptorIndexingPropertiesEXT indexingLimits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT, &subgroup};
+                VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &indexingLimits};
                 physicalProperties2(physical, &props2);
                 if ((subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) == 0u) continue;
+                Context probeContext{};
+                probeContext.limits = candidate.limits;
+                probeContext.descriptorIndexingLimits = indexingLimits;
+                probeContext.imageTableCapacity = AgcDriver::Graphics::ImageTableCapacity(probeContext);
+                probeContext.samplerTableCapacity = AgcDriver::Graphics::SamplerTableCapacity(probeContext);
+                if (DescriptorHeap::Unfit(DescriptorHeap::DeviceCapacities(probeContext)).has_value()) continue;
                 std::uint32_t queueCount = 0;
                 queues(physical, &queueCount, nullptr);
                 std::vector<VkQueueFamilyProperties> families(queueCount);
@@ -204,7 +212,7 @@ public:
             queue.queueCount = 1;
             queue.pQueuePriorities = &priority;
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
-            if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
@@ -1435,6 +1443,49 @@ void descriptorReuseTests(const Device& device) {
     recorder.Sync();
 }
 
+void slotPressureTests(const Device& device) {
+    Fixture fixture(device);
+    BindlessTable table(fixture.context, DescriptorHeap::Capacities{2u, 2u, 2u}, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 1u))};
+    const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(1u, 1u))};
+    service.Serve(first, recorder);
+    const auto old = service.Find(fixture.Key(0u));
+    Require(old.has_value() && old->slot != 0u, "the first image did not claim the usable heap slot");
+    Advance(recorder);
+    recorder.Sync();
+
+    bool exhausted = false;
+    try {
+        service.Serve(second, recorder);
+    } catch (const AgcDriver::Graphics::DescriptorHeapExhausted&) {
+        exhausted = true;
+    }
+    Require(exhausted, "admission into a full heap did not report slot exhaustion");
+    Require(!service.Find(fixture.Key(0u)).has_value() && table.Heap().PendingReleases(DescriptorHeap::Array::SampledImages) == 1u, "slot pressure did not retire the idle entry that holds the only image slot");
+    bool reused = false;
+    try {
+        service.Serve(second, recorder);
+    } catch (const AgcDriver::Graphics::DescriptorHeapExhausted&) {
+        reused = true;
+    }
+    Require(reused && table.Heap().PendingReleases(DescriptorHeap::Array::SampledImages) == 1u, "a slot retired in the open batch was reused before that batch completed");
+    Advance(recorder);
+    recorder.Sync();
+
+    service.Serve(second, recorder);
+    const auto current = service.Find(fixture.Key(1u));
+    Require(current.has_value() && Abi::SlotIndex(current->slot) == Abi::SlotIndex(old->slot) && Abi::SlotGeneration(current->slot) != Abi::SlotGeneration(old->slot), "admission did not take the slot freed by slot pressure once its batch completed");
+    recorder.Sync();
+    std::cout << "descriptor slot pressure: an idle entry retired for a full heap, its slot reused only after its batch completed\n";
+}
+
 void budgetTests(const Device& device) {
     Fixture fixture(device);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -2214,15 +2265,15 @@ void stateConsistencyTests(const Device& device) {
         Require(original.has_value() && original->slot != 0u && service.Totals().entries == 1u && service.Totals().imageSlots == 1u, "initial tiny-heap entry was not placed");
         fixture.memory->Touch(fixture.resolver->Surface(fixture.records[0].image), TextureService::PageBytes);
         fixture.resolver->reused.insert(fixture.records[0].image);
-        bool exhausted = false;
-        try {
-            service.Revalidate(recorder);
-        } catch (const std::runtime_error& error) {
-            exhausted = std::string(error.what()).find("no free sampled image slot") != std::string::npos;
-        }
-        Require(exhausted, "replacing an entry in a 1-slot heap did not report slot exhaustion");
+        const auto before = service.Totals();
+        service.Revalidate(recorder);
         const auto after = service.Totals();
-        Require(service.Find(key) == original && tiny.Find(key) == original && tiny.Heap().Live(DescriptorHeap::Array::SampledImages, original->slot) && after.entries == 1u && after.imageSlots == 1u && after.pinnedBytes == TextureService::PageBytes, "failed replacement did not leave the original entry and slot counts intact");
+        Require(!service.Find(key).has_value() && !tiny.Find(key).has_value() && tiny.Heap().PendingReleases(DescriptorHeap::Array::SampledImages) == 1u && after.entries == 0u && after.imageSlots == 0u && after.pinnedBytes == 0u && after.deferredKeys == before.deferredKeys + 1u, "a replacement with no free or reclaimable slot did not retire the stale entry");
+        Advance(recorder);
+        recorder.Sync();
+        service.Serve(served, recorder);
+        const auto current = service.Find(key);
+        Require(current.has_value() && Abi::SlotIndex(current->slot) == Abi::SlotIndex(original->slot) && Abi::SlotGeneration(current->slot) != Abi::SlotGeneration(original->slot) && tiny.Heap().Live(DescriptorHeap::Array::SampledImages, current->slot), "the retired stale entry was not admitted again into its completed slot");
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
@@ -2395,6 +2446,7 @@ int main(int argc, char** argv) {
         retryTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
+        slotPressureTests(*device);
         budgetTests(*device);
         liveBudgetTests(*device);
         keepRecentTests(*device);
