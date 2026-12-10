@@ -3,6 +3,7 @@
 #include "prx/libSceIcu/include/RttiClassIds.hpp"
 #include "prx/libSceIcu/include/StringPiece.hpp"
 #include "prx/libSceIcu/include/Normalizer2ImplStatic.hpp"
+#include "prx/libSceIcu/HashtableObject.hpp"
 #include "prx/libSceIcu/include/StringPieceInline.hpp"
 #include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"

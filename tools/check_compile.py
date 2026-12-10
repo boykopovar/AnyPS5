@@ -46,6 +46,7 @@ FORWARDED_SAFE = ("-fno-spell-checking", "-fno-caret-diagnostics", "-fno-color-d
 FORWARDED_SAFE_JOINED = ("-D", "-U", "-I", "-F", "-W", "-include", "--include", "-imacros", "--imacros",
                          "-isystem", "-iquote", "-idirafter", "-isysroot")
 COMPILER_WRAPPERS = frozenset(("ccache", "sccache", "distcc"))
+COMPILER_RULES = ("C_COMPILER__", "CXX_COMPILER__")
 MAX_RESPONSE_FILE_DEPTH = 20
 
 
@@ -156,6 +157,22 @@ def ninja_build(build):
     return executable or shutil.which("ninja"), manifests or [()]
 
 
+def normalized_output(directory, name):
+    return os.path.normcase(real(Path(directory) / name))
+
+
+def cmake_compiler_outputs(build, command, encoding):
+    result = capture([*command, "-t", "targets", "all"], encoding=encoding)
+    if result.returncode != 0:
+        raise ValueError(f"ninja -t targets: {result.stderr.strip() or result.stdout.strip()}")
+    outputs = set()
+    for line in result.stdout.splitlines():
+        output, separator, rule = line.rpartition(": ")
+        if separator and output and "\0" not in output and rule.startswith(COMPILER_RULES):
+            outputs.add(normalized_output(build, output))
+    return outputs
+
+
 def entries(build):
     if not build.is_dir():
         raise ValueError(f"{build} is not a directory; configure the build first")
@@ -166,13 +183,20 @@ def entries(build):
     if ninja is None:
         raise ValueError(f"no {manifest} and ninja is not on PATH")
     encoding = ninja_encoding(ninja)
+    cmake = (build / "CMakeFiles" / "rules.ninja").is_file()
     unique = {}
     for options in manifests:
         label = " ".join(("ninja", *options, "-t", "compdb"))
-        result = capture([ninja, "-C", str(build), *options, "-t", "compdb", "-x"], encoding=encoding)
+        command = [ninja, "-C", str(build), *options]
+        result = capture([*command, "-t", "compdb", "-x"], encoding=encoding)
         if result.returncode != 0:
             raise ValueError(f"{label}: {result.stderr.strip()}")
         database = compilation_database(result.stdout, label, skip_empty_commands=True)
+        if cmake:
+            outputs = cmake_compiler_outputs(build, command, encoding)
+            database = [entry for entry in database
+                        if (output := compilation_output(entry)) is not None
+                        and normalized_output(entry["directory"], output) in outputs]
         if len(manifests) == 1:
             return database
         for entry in database:
@@ -650,7 +674,7 @@ def ninja_header_owners(build, outputs, headers, normalize):
 def header_configurations(build, commands, headers):
     @cache
     def normalize(directory, name):
-        return os.path.normcase(real(Path(directory) / name))
+        return normalized_output(directory, name)
 
     wanted = {normalize(build, path): path for path in headers}
     configurations = []
