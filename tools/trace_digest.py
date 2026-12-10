@@ -11,7 +11,7 @@ import os
 import re
 import sys
 import zlib
-from io import TextIOWrapper
+from io import BufferedReader, TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -274,8 +274,10 @@ class Trace:
 def load_trace(path):
     compressed = str(path).lower().endswith(".gz")
     opener = gzip.open if compressed else open
-    with opener(path, "rb") as source, TextIOWrapper(source, encoding="utf-8-sig") as handle:
-        if not compressed and source.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+    with opener(path, "rb") as source, TextIOWrapper(
+        BufferedReader(source) if compressed else source, encoding="utf-8-sig"
+    ) as handle:
+        if handle.buffer.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             handle.reconfigure(encoding="utf-16")
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
