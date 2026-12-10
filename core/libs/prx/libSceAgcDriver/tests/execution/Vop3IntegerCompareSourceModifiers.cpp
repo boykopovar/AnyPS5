@@ -154,7 +154,43 @@ constexpr std::uint32_t Const2Expected[Rows][Cases] = {
     {0u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 1u, 1u},
 };
 
-constexpr const char* Names[4][Cases] = {
+alignas(256) constexpr std::array<std::uint32_t, 126> CmpxCode{
+    0x34020084u, 0x34060086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xbe95037eu, 0xd499017eu, 0x00020b04u, 0xbe94037eu,
+    0xbefe0315u, 0xd501000au, 0x00510280u, 0xbe95037eu, 0xd49c007eu, 0x40020b04u, 0xbe94037eu, 0xbefe0315u, 0xd501000bu,
+    0x00510280u, 0xbe95037eu, 0xd4b9027eu, 0x00020b04u, 0xbe94037eu, 0xbefe0315u, 0xd501000cu, 0x00510280u, 0xbe95037eu,
+    0xd4bc017eu, 0x20020b04u, 0xbe94037eu, 0xbefe0315u, 0xd501000du, 0x00510280u, 0xbe95037eu, 0xd491007eu, 0x20020b04u,
+    0xbe94037eu, 0xbefe0315u, 0xd501000eu, 0x00510280u, 0xbe95037eu, 0xd494027eu, 0x00020b04u, 0xbe94037eu, 0xbefe0315u,
+    0xd501000fu, 0x00510280u, 0xbe95037eu, 0xd492007eu, 0x40020b04u, 0xbe94037eu, 0xbefe0315u, 0xd5010010u, 0x00510280u,
+    0xbe95037eu, 0xd496037eu, 0x00020b04u, 0xbe94037eu, 0xbefe0315u, 0xd5010011u, 0x00510280u, 0xbe95037eu, 0xd4d1017eu,
+    0x20020b04u, 0xbe94037eu, 0xbefe0315u, 0xd5010012u, 0x00510280u, 0xbe95037eu, 0xd4d4007eu, 0x20020b04u, 0xbe94037eu,
+    0xbefe0315u, 0xd5010013u, 0x00510280u, 0xbe95037eu, 0xd4d2017eu, 0x00020b04u, 0xbe94037eu, 0xbefe0315u, 0xd5010014u,
+    0x00510280u, 0xbe95037eu, 0xd4b1027eu, 0x00020d04u, 0xbe94037eu, 0xbefe0315u, 0xd5010015u, 0x00510280u, 0xbe95037eu,
+    0xd4b4007eu, 0x20020d04u, 0xbe94037eu, 0xbefe0315u, 0xd5010016u, 0x00510280u, 0xbe95037eu, 0xd4b1017eu, 0x20020d04u,
+    0xbe94037eu, 0xbefe0315u, 0xd5010017u, 0x00510280u, 0xbe95037eu, 0xd4f1007eu, 0x40020d04u, 0xbe94037eu, 0xbefe0315u,
+    0xd5010018u, 0x00510280u, 0xbe95037eu, 0xd4f1037eu, 0x00020d04u, 0xbe94037eu, 0xbefe0315u, 0xd5010019u, 0x00510280u,
+    0xe0781000u, 0x80010a03u, 0xe0781010u, 0x80010e03u, 0xe0781020u, 0x80011203u, 0xe0781030u, 0x80011603u, 0xbf810000u,
+};
+
+constexpr std::uint32_t CmpxExpected[Rows][Cases] = {
+    {1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {0u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {0u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 1u, 1u},
+    {1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 1u, 1u, 0u, 1u},
+    {0u, 1u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {0u, 1u, 0u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 1u, 0u, 0u, 0u},
+    {1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+};
+
+constexpr const char* Names[5][Cases] = {
     {
         "v_cmp_lt_i16_e64 abs0",
         "v_cmp_lt_i16_e64 abs1",
@@ -226,6 +262,24 @@ constexpr const char* Names[4][Cases] = {
         "v_cmp_lt_i64_e64 v, -1.0 neg1",
         "v_cmp_lt_u64_e64 v, 1 neg1",
         "v_cmp_lt_u64_e64 v, 0x80008001 neg1",
+    },
+    {
+        "v_cmpx_lt_i16_e64 abs0",
+        "v_cmpx_gt_i16_e64 neg1",
+        "v_cmpx_lt_u16_e64 abs1",
+        "v_cmpx_gt_u16_e64 abs0 neg0",
+        "v_cmpx_lt_i32_e64 neg0",
+        "v_cmpx_gt_i32_e64 abs1",
+        "v_cmpx_eq_i32_e64 neg1",
+        "v_cmpx_ge_i32_e64 abs0 abs1",
+        "v_cmpx_lt_u32_e64 abs0 neg0",
+        "v_cmpx_gt_u32_e64 neg0",
+        "v_cmpx_eq_u32_e64 abs0",
+        "v_cmpx_lt_i64_e64 abs1",
+        "v_cmpx_gt_i64_e64 neg0",
+        "v_cmpx_lt_i64_e64 abs0 neg0",
+        "v_cmpx_lt_u64_e64 neg1",
+        "v_cmpx_lt_u64_e64 abs0 abs1",
     },
 };
 
@@ -315,13 +369,13 @@ void TestDecodedModifiers() {
     struct Form {
         const char* name;
         std::uint32_t opcode;
-        bool keepsModifiers;
     };
-    constexpr std::array<Form, 4> Forms{{
-        {"v_cmp_lt_i32_e64", 0x81u, true},
-        {"v_cmp_lt_u16_e64", 0xa9u, true},
-        {"v_cmp_lt_i64_e64", 0xa1u, true},
-        {"v_cmpx_lt_i32_e64", 0x91u, false},
+    constexpr std::array<Form, 5> Forms{{
+        {"v_cmp_lt_i32_e64", 0x81u},
+        {"v_cmp_lt_u16_e64", 0xa9u},
+        {"v_cmp_lt_i64_e64", 0xa1u},
+        {"v_cmpx_lt_i32_e64", 0x91u},
+        {"v_cmpx_lt_u64_e64", 0xf1u},
     }};
     constexpr std::uint32_t BothSources = 3u;
     constexpr std::uint32_t SourceWord = (0x105u << 9u) | 0x104u;
@@ -329,22 +383,12 @@ void TestDecodedModifiers() {
         const std::uint32_t opWord = 0xd4000000u | (form.opcode << 16u) | 20u;
         const std::array<std::uint32_t, 2> absWords{opWord | (BothSources << 8u), SourceWord};
         const auto absolute = ShaderRecompiler::DecodeRdnaInstruction(0u, absWords, 0u);
-        Require(absolute.source0.absolute == form.keepsModifiers && absolute.source1.absolute == form.keepsModifiers && !absolute.source0.negate && !absolute.source1.negate,
+        Require(absolute.source0.absolute && absolute.source1.absolute && !absolute.source0.negate && !absolute.source1.negate,
             std::string(form.name) + " with abs on both sources decoded other source modifiers");
         const std::array<std::uint32_t, 2> negWords{opWord, SourceWord | (BothSources << 29u)};
-        if (form.keepsModifiers) {
-            const auto negated = ShaderRecompiler::DecodeRdnaInstruction(0u, negWords, 0u);
-            Require(negated.source0.negate && negated.source1.negate && !negated.source0.absolute && !negated.source1.absolute,
-                std::string(form.name) + " with neg on both sources decoded other source modifiers");
-        } else {
-            bool refused = false;
-            try {
-                ShaderRecompiler::DecodeRdnaInstruction(0u, negWords, 0u);
-            } catch (const std::invalid_argument&) {
-                refused = true;
-            }
-            Require(refused, std::string(form.name) + " with neg must still throw std::invalid_argument");
-        }
+        const auto negated = ShaderRecompiler::DecodeRdnaInstruction(0u, negWords, 0u);
+        Require(negated.source0.negate && negated.source1.negate && !negated.source0.absolute && !negated.source1.absolute,
+            std::string(form.name) + " with neg on both sources decoded other source modifiers");
     }
 }
 
@@ -392,6 +436,7 @@ int main() {
         Check(*device, NegCode, Names[1], NegExpected);
         Check(*device, ConstCode, Names[2], ConstExpected);
         Check(*device, Const2Code, Names[3], Const2Expected);
+        Check(*device, CmpxCode, Names[4], CmpxExpected);
         std::puts("VOP3 integer compare source modifier tests passed");
         return 0;
     } catch (const std::exception& error) {

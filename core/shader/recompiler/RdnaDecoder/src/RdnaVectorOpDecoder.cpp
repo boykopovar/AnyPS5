@@ -1680,6 +1680,42 @@ bool isVopcIntegerCompareOpcode(RdnaOpcode opcode) {
         case RdnaOpcode::VCmpGtU64:
         case RdnaOpcode::VCmpNeU64:
         case RdnaOpcode::VCmpGeU64:
+        case RdnaOpcode::VCmpxLtI16:
+        case RdnaOpcode::VCmpxEqI16:
+        case RdnaOpcode::VCmpxLeI16:
+        case RdnaOpcode::VCmpxGtI16:
+        case RdnaOpcode::VCmpxNeI16:
+        case RdnaOpcode::VCmpxGeI16:
+        case RdnaOpcode::VCmpxLtU16:
+        case RdnaOpcode::VCmpxEqU16:
+        case RdnaOpcode::VCmpxLeU16:
+        case RdnaOpcode::VCmpxGtU16:
+        case RdnaOpcode::VCmpxNeU16:
+        case RdnaOpcode::VCmpxGeU16:
+        case RdnaOpcode::VCmpxLtI32:
+        case RdnaOpcode::VCmpxEqI32:
+        case RdnaOpcode::VCmpxLeI32:
+        case RdnaOpcode::VCmpxGtI32:
+        case RdnaOpcode::VCmpxNeI32:
+        case RdnaOpcode::VCmpxGeI32:
+        case RdnaOpcode::VCmpxLtU32:
+        case RdnaOpcode::VCmpxEqU32:
+        case RdnaOpcode::VCmpxLeU32:
+        case RdnaOpcode::VCmpxGtU32:
+        case RdnaOpcode::VCmpxNeU32:
+        case RdnaOpcode::VCmpxGeU32:
+        case RdnaOpcode::VCmpxLtI64:
+        case RdnaOpcode::VCmpxEqI64:
+        case RdnaOpcode::VCmpxLeI64:
+        case RdnaOpcode::VCmpxGtI64:
+        case RdnaOpcode::VCmpxNeI64:
+        case RdnaOpcode::VCmpxGeI64:
+        case RdnaOpcode::VCmpxLtU64:
+        case RdnaOpcode::VCmpxEqU64:
+        case RdnaOpcode::VCmpxLeU64:
+        case RdnaOpcode::VCmpxGtU64:
+        case RdnaOpcode::VCmpxNeU64:
+        case RdnaOpcode::VCmpxGeU64:
             return true;
         default:
             return false;
