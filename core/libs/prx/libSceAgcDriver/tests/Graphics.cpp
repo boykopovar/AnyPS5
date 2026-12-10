@@ -15800,6 +15800,7 @@ void pipelineHandoverRequestTests() {
 
 std::atomic<bool> handoverRunningEntered{false};
 std::atomic<std::uint64_t> handoverJoinedTarget{0};
+std::atomic<int> failingHandoverLinks{0};
 
 void holdHandoverUntilJoined() {
     handoverRunningEntered.store(true, std::memory_order_release);
@@ -15815,6 +15816,13 @@ void pipelineHandoverJoinTests() {
     context.graphicsPipelineLibrary = true;
     context.pipelineLinkTimeOptimization = false;
     context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") != 0) return mockProc(device, name);
+        return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
+            if ((infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0 && failingHandoverLinks.fetch_sub(1, std::memory_order_acq_rel) > 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+        });
+    };
     ShaderRecompiler::RecompileResult vertex, fragment;
     vertex.spirv = makeModule({});
     fragment.spirv = makeModule({.fragment = true});
@@ -15904,6 +15912,40 @@ void pipelineHandoverJoinTests() {
     drawn.reset();
     ClearCachedPipelines(context.device);
     Require(mock.live == 0, "a joined hand-over build leaked Vulkan objects");
+
+    auto failing = input;
+    failing.bindings.front().stride = 32;
+    const auto failBefore = HandoverPipelineTotals();
+    Require(RequestCachedPipeline(context, State{}, failing, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer) && pool.size() == 1, "a request of a configuration whose build fails was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverJoinedTarget.store(failBefore.joined + 1, std::memory_order_release);
+    failingHandoverLinks.store(1, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilJoined);
+    auto failingTask = std::move(pool.front());
+    pool.clear();
+    std::thread failingWorker([&] { failingTask(); });
+    std::shared_ptr<Pipeline> recovered;
+    std::atomic<bool> recoveryThrew{false};
+    std::thread recovering([&] {
+        while (!handoverRunningEntered.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        try {
+            recovered = CachedPipeline(context, State{}, failing, resources, shaders);
+        } catch (const std::exception&) {
+            recoveryThrew.store(true, std::memory_order_release);
+        }
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task of a failing hand-over build never marked its claim running");
+    recovering.join();
+    failingWorker.join();
+    SetHandoverRunningHookForTest(nullptr);
+    const auto failAfter = HandoverPipelineTotals();
+    Require(!recoveryThrew.load(std::memory_order_acquire) && recovered != nullptr, "a draw that joined a hand-over build that failed got the build's error instead of building its pipeline itself");
+    Require(failAfter.failed == failBefore.failed + 1 && failAfter.joined == failBefore.joined + 1 && failAfter.joinFailed == failBefore.joinFailed + 1 && failAfter.createdAtUse == failBefore.createdAtUse + 1 && failAfter.prebuilt == failBefore.prebuilt, "a draw that joined a failed hand-over build was not counted as building its own pipeline: failed " + std::to_string(failAfter.failed - failBefore.failed) + ", joined " + std::to_string(failAfter.joined - failBefore.joined) + ", rebuilt after a failed join " + std::to_string(failAfter.joinFailed - failBefore.joinFailed) + ", created at use " + std::to_string(failAfter.createdAtUse - failBefore.createdAtUse));
+    Require(CachedPipeline(context, State{}, failing, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created) == recovered && !created, "the pipeline a draw built after a failed hand-over build is not the stored one");
+    failingHandoverLinks.store(0, std::memory_order_release);
+    recovered.reset();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "a draw that built its pipeline after a failed hand-over build leaked Vulkan objects");
 }
 
 // The pipeline store's bound without a GPU: 1536 configurations cycled through the default 1024

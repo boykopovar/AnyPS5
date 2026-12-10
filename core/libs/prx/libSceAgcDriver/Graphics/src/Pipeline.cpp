@@ -1941,7 +1941,7 @@ void reportPipelines(PipelineStore& store) {
     AgcDriver::ProfilePrint_nid_no_patch( "[pipecache] %llu lookups over 10 s: %llu hits (%.0f%%), %llu misses, %llu private (no variant id), %llu evicted, %zu cached\n", static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(store.hits), lookups != 0 ? 100.0 * static_cast<double>(store.hits) / static_cast<double>(lookups) : 0.0, static_cast<unsigned long long>(store.misses), static_cast<unsigned long long>(store.uncached), static_cast<unsigned long long>(store.evicted), store.entries.size());
     store.hits = store.misses = store.uncached = store.evicted = 0;
     const auto& handover = store.handover;
-    AgcDriver::ProfilePrint_nid_no_patch("[pipecache] hand-over since start: %llu requested, %llu prebuilt, %llu joined, %llu taken over, %llu created at use, %llu saturated, %llu failed\n", static_cast<unsigned long long>(handover.requested), static_cast<unsigned long long>(handover.prebuilt), static_cast<unsigned long long>(handover.joined), static_cast<unsigned long long>(handover.takenOver), static_cast<unsigned long long>(handover.createdAtUse), static_cast<unsigned long long>(handover.saturated), static_cast<unsigned long long>(handover.failed));
+    AgcDriver::ProfilePrint_nid_no_patch("[pipecache] hand-over since start: %llu requested, %llu prebuilt, %llu joined (%llu of them built again at use after the joined build failed), %llu taken over, %llu created at use, %llu saturated, %llu failed\n", static_cast<unsigned long long>(handover.requested), static_cast<unsigned long long>(handover.prebuilt), static_cast<unsigned long long>(handover.joined), static_cast<unsigned long long>(handover.joinFailed), static_cast<unsigned long long>(handover.takenOver), static_cast<unsigned long long>(handover.createdAtUse), static_cast<unsigned long long>(handover.saturated), static_cast<unsigned long long>(handover.failed));
 }
 
 void settleBuild(PipelineStore& store, std::uint64_t hash, const std::shared_ptr<PipelineStore::Build>& claim, const std::shared_ptr<Pipeline>& pipeline, std::exception_ptr error) {
@@ -2073,7 +2073,17 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     }
     if (joined.valid()) {
         build.lock.unlock();
-        auto pipeline = joined.get();
+        std::shared_ptr<Pipeline> pipeline;
+        try {
+            pipeline = joined.get();
+        } catch (...) {
+            if (buildingRequest) throw;
+            {
+                std::lock_guard lock(store.mutex);
+                ++store.handover.joinFailed;
+            }
+            return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout, created, storeHash);
+        }
         if (storeHash != nullptr) *storeHash = hash;
         return pipeline;
     }

@@ -171,6 +171,7 @@ struct HandoverPipelineCounters {
     std::uint64_t dropped = 0;
     std::uint64_t failed = 0;
     std::uint64_t joined = 0;
+    std::uint64_t joinFailed = 0;
     std::uint64_t takenOver = 0;
     std::uint64_t createdAtUse = 0;
     std::uint64_t createdLocked = 0;
