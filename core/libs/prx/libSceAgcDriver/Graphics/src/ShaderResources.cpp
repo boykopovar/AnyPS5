@@ -2935,6 +2935,7 @@ bool TableCurrent(ReusedTable& table) {
     if (!collect && since == table.collectSince && pending == table.pendingSerial &&
         imports == table.trackedProofImports && !table.trackedProof.empty() &&
         GuestMemory::UnchangedSinceAll(table.trackedProof) && table.state == CurrentTableState() &&
+        !GuestAllocations::GuestAllocationsRetiring_nid_no_patch() &&
         StorageTexture::PendingSerial() == pending && HostImportSetGeneration() == imports) {
         TextureCounts().tableTrackedProofMemoHits.fetch_add(1, std::memory_order_relaxed);
         return true;
