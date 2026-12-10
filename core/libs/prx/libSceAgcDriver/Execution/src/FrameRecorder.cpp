@@ -17,11 +17,14 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -147,7 +150,10 @@ std::uint64_t fileBackedEnd(const HostMapping::Mapping& mapping) {
 
 std::atomic<FrameRecorder*> activeRecorder{nullptr};
 thread_local bool holdsRecorder = false;
+thread_local bool failureDeferred = false;
+thread_local std::exception_ptr deferredFailure;
 constexpr auto FailLockLimit = std::chrono::seconds(2);
+constexpr auto FailFinishLimit = std::chrono::seconds(5);
 
 struct RecorderLockScope {
     const bool previous = std::exchange(holdsRecorder, true);
@@ -403,14 +409,52 @@ template <typename Body> void FrameRecorder::guarded(Body&& body) {
     try {
         body();
     } catch (...) {
+        failureDeferred = false;
+        deferredFailure = nullptr;
         stopAfterFailure(std::current_exception());
         throw;
+    }
+    if (failureDeferred) {
+        failureDeferred = false;
+        stopAfterFailure(std::exchange(deferredFailure, nullptr));
     }
 }
 
 void FrameRecorder::ReportCaptureFailure(std::exception_ptr error) noexcept {
+    if (activeRecorder.load(std::memory_order_acquire) == nullptr) return;
+    if (holdsRecorder) {
+        if (!failureDeferred) {
+            failureDeferred = true;
+            deferredFailure = error;
+        }
+        return;
+    }
+    try {
+        struct Finishing {
+            std::mutex mutex;
+            std::condition_variable done;
+            bool finished = false;
+        };
+        auto finishing = std::make_shared<Finishing>();
+        std::thread([finishing, error] {
+            finishAfterFailure(error);
+            {
+                std::lock_guard lock(finishing->mutex);
+                finishing->finished = true;
+            }
+            finishing->done.notify_all();
+        }).detach();
+        std::unique_lock lock(finishing->mutex);
+        if (!finishing->done.wait_for(lock, FailFinishLimit, [&] { return finishing->finished; })) {
+            std::fprintf(stderr, "[frame-capture] the capture was left unfinished: finishing it took more than %lld s after the failure\n", static_cast<long long>(FailFinishLimit.count()));
+        }
+    } catch (...) {
+    }
+}
+
+void FrameRecorder::finishAfterFailure(std::exception_ptr error) noexcept {
     auto* const recorder = activeRecorder.load(std::memory_order_acquire);
-    if (recorder == nullptr || holdsRecorder) return;
+    if (recorder == nullptr) return;
     try {
         const RecorderLockScope held;
         std::unique_lock lock(recorder->mutex, std::defer_lock);

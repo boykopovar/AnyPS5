@@ -84,6 +84,7 @@ private:
     void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept = {});
     template <typename Body> void guarded(Body&& body);
     void stopAfterFailure(std::exception_ptr error) noexcept;
+    static void finishAfterFailure(std::exception_ptr error) noexcept;
     void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt, std::span<const Shader* const> shaders = {});
     bool settle(std::optional<std::uint32_t> releasing);
     void writeRange(Range& range);
