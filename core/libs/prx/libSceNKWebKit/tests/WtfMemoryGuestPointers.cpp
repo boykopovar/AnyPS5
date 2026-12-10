@@ -1,6 +1,8 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +64,25 @@ static void UnmapPages(void* pages) {
 #endif
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void TestTryMalloc() {
     auto* unwritable = reinterpret_cast<WTF::TryMallocReturnValue*>(0x10);
     unsigned char* page = MapGuardedPage();
@@ -80,16 +101,27 @@ static void TestTryMalloc() {
     auto* block = static_cast<char*>(_ZN3WTF10fastMallocEm(8));
     std::memcpy(block, "realloc", 8);
     Require(FaultsAsNotImplemented([&] { return _ZN3WTF14tryFastReallocEPvm(unwritable, block, 64); }, "_ZN3WTF14tryFastReallocEPvm"));
-    Require(FaultsAsNotImplemented([&] { return _ZN3WTF14tryFastReallocEPvm(readOnly, block, 64); }, "_ZN3WTF14tryFastReallocEPvm"));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly);
+        g_expectedHostWriteSize = sizeof(WTF::TryMallocReturnValue);
+        g_expectedHostWriteHits = 0;
+        errno = 0x47;
+        Require(FaultsAsNotImplemented([&] { return _ZN3WTF14tryFastReallocEPvm(readOnly, block, 64); }, "_ZN3WTF14tryFastReallocEPvm"));
+        Require(g_expectedHostWriteHits == 1 && errno == 0x47);
+    }
     Require(readOnly->data == page && std::memcmp(block, "realloc", 8) == 0);
 
-    WTF::TryMallocReturnValue result{nullptr};
-    Require(_ZN3WTF14tryFastReallocEPvm(&result, block, 64) == &result && result.data != nullptr);
-    Require(std::memcmp(result.data, "realloc", 8) == 0);
-    _ZN3WTF8fastFreeEPv(result.data);
-    Require(_ZN3WTF13tryFastCallocEmm(&result, 4, 4) == &result && result.data != nullptr);
-    Require(std::memcmp(result.data, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0);
-    _ZN3WTF8fastFreeEPv(result.data);
+    unsigned char* resultPage = MapGuardedPage();
+    auto* result = reinterpret_cast<WTF::TryMallocReturnValue*>(resultPage);
+    result->data = nullptr;
+    Require(_ZN3WTF14tryFastReallocEPvm(result, block, 64) == result && result->data != nullptr);
+    Require(std::memcmp(result->data, "realloc", 8) == 0);
+    _ZN3WTF8fastFreeEPv(result->data);
+    Require(_ZN3WTF13tryFastCallocEmm(result, 4, 4) == result && result->data != nullptr);
+    Require(std::memcmp(result->data, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0);
+    _ZN3WTF8fastFreeEPv(result->data);
+    UnmapPages(resultPage);
     UnmapPages(page);
 }
 

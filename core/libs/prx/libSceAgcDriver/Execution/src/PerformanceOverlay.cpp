@@ -623,9 +623,7 @@ std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context) {
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return std::nullopt;
     const auto heap = Graphics::LargestDeviceLocalHeap(context.memory);
     if (!heap) return std::nullopt;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-    context.memoryProperties2(context.physical, &properties);
+    const auto reported = context.ReportedBudget();
     if (reported.heapBudget[*heap] == 0) return std::nullopt;
     return OverlayMemory{reported.heapUsage[*heap], reported.heapBudget[*heap]};
 }

@@ -54,7 +54,13 @@ def stage_modules(modules, source, log):
     staged = []
     for module in modules:
         destination = source / module.name
-        stage(module, destination)
+        try:
+            stage(module, destination)
+        except unwrap_self.Refused as error:
+            if module.suffix.lower() in MODULE_SUFFIXES:
+                raise
+            log(f"skipped {module.name}: not a shared module ({error})")
+            continue
         if module.suffix.lower() not in MODULE_SUFFIXES:
             kind = elf_type(destination)
             if kind not in SHARED_MODULE_TYPES:

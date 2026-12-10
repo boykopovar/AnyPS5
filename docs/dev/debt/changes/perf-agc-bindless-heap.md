@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Bindless image heap](../../../core/libs/prx/libSceAgcDriver/Graphics/src/TextureService.cpp) (`APS5_BINDLESS_IMAGES=1`) - opt-in; each present waits on the heap's serial while enabled. Storage, nested, packed and BY tables, fetch shaders and mesh pipelines keep per-draw arrays; their T#s and S#s behind a run-time address are refused. Exact priming can pin past the budget until idle eviction runs. Refused as fault records (64 keep a reason): multisampled, color depth compare, unmapped surfaces, unmatched modes, and table S#s with unnormalized coords, `min`/`max` reduction, borders, `ANISO_OVERRIDE` or unsupported non-seamless cube filtering. A key outside the snapshot reads live descriptors; a dispatch storing into its table is not refused; intra-block/loop-hoisted probes reuse descriptors within that block or loop. `APS5_BINDLESS_LAZY=1` reads null until missed keys resolve (multiple frames if the ring fills). Closes when: excluded classes work and heap is default.

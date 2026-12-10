@@ -58,6 +58,9 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -75,6 +78,11 @@ constexpr std::int32_t BooleanType = 1;
 constexpr std::int32_t NullType = 5;
 constexpr std::int32_t AnyType = -4;
 
+struct RestoreErrno {
+    int saved = errno;
+    ~RestoreErrno() { errno = saved; }
+};
+
 void PutError(int reason) {
     LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, reason);
 }
@@ -89,7 +97,7 @@ void ClearAndFree(void* data, std::size_t size) {
 void FreeString(Asn1String* value) {
     if (!value) return;
     if (value->data && !(value->flags & NoFreeFlag)) {
-        if (value->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (value->length < 0) GuestFault_nid_no_patch(__func__);
         ClearAndFree(value->data, static_cast<std::size_t>(value->length));
     }
     value->data = nullptr;
@@ -130,7 +138,7 @@ void FreeObject(LibreSslAsn1Object* object) {
         object->longName = nullptr;
     }
     if (object->flags & 0x08) {
-        if (object->data && object->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (object->data && object->length < 0) GuestFault_nid_no_patch(__func__);
         ClearAndFree(const_cast<unsigned char*>(object->data), static_cast<std::size_t>(object->length));
         object->data = nullptr;
         object->length = 0;
@@ -145,21 +153,32 @@ extern "C" {
 void APS5_VABI ECDSA_SIG_get0_nid_postfix(const LibreSsl3EcdsaSig* sig, const void** r, const void** s) {
     if (!sig && (r || s))
         throw std::invalid_argument("ECDSA_SIG_get0 requires a signature when outputs are requested");
-    if (r)
-        *r = sig->r;
-    if (s)
-        *s = sig->s;
+    if (!r && !s)
+        return;
+    LibreSsl3EcdsaSig local{};
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(&local, sig, sizeof(local));
+    const bool writable = (!r || GuestWritable_nid_no_patch(r, sizeof(*r))) && (!s || GuestWritable_nid_no_patch(s, sizeof(*s)));
+    const bool written = read && writable && (!r || GuestCopyOut_nid_no_patch(r, &local.r, sizeof(*r))) && (!s || GuestCopyOut_nid_no_patch(s, &local.s, sizeof(*s)));
+    errno = savedErrno;
+    if (!written)
+        GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI ASN1_TYPE_free_nid_postfix(Asn1Type* value) {
     if (!value) return;
-    void* element = value->value.pointer;
+    Asn1Type local{};
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&local, value, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    }
+    void* element = local.value.pointer;
     if (element) {
-        if (value->type == ObjectType) {
+        if (local.type == ObjectType) {
             FreeObject(static_cast<LibreSslAsn1Object*>(element));
-        } else if (value->type == AnyType) {
+        } else if (local.type == AnyType) {
             ASN1_TYPE_free_nid_postfix(static_cast<Asn1Type*>(element));
-        } else if (value->type != BooleanType && value->type != NullType) {
+        } else if (local.type != BooleanType && local.type != NullType) {
             FreeString(static_cast<Asn1String*>(element));
         }
     }
@@ -186,10 +205,24 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_SIG_new_nid_postfix(void) {
 int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r, Bignum* s) {
     if (!signature) throw std::invalid_argument(std::string(__func__) + ": null signature");
     if (!r || !s) return 0;
-    BN_free_nid_postfix(static_cast<Bignum*>(signature->r));
-    BN_free_nid_postfix(static_cast<Bignum*>(signature->s));
-    signature->r = r;
-    signature->s = s;
+    LibreSsl3EcdsaSig host{};
+    const LibreSsl3EcdsaSig updated{r, s};
+    {
+        const RestoreErrno restore;
+        const GuestArena::HostWrite write(signature, sizeof(*signature));
+        if (!write.Open() ||
+            !GuestWritable_nid_no_patch(signature, sizeof(*signature)) ||
+            !GuestCopyIn_nid_no_patch(&host, signature, sizeof(host))) {
+            throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
+        }
+        if (!GuestCopyOut_nid_no_patch(signature, &updated, sizeof(updated))) {
+            if (!GuestCopyOut_nid_no_patch(signature, &host, sizeof(host)))
+                throw std::runtime_error(std::string(__func__) + ": failed to restore signature");
+            throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
+        }
+    }
+    BN_free_nid_postfix(static_cast<Bignum*>(host.r));
+    BN_free_nid_postfix(static_cast<Bignum*>(host.s));
     return 1;
 }
 
@@ -223,8 +256,14 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* dige
 
 void APS5_VABI ECDSA_SIG_free_nid_postfix(LibreSsl3EcdsaSig* signature) {
     if (!signature) return;
-    BN_free_nid_postfix(static_cast<Bignum*>(signature->r));
-    BN_free_nid_postfix(static_cast<Bignum*>(signature->s));
+    LibreSsl3EcdsaSig host{};
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&host, signature, sizeof(host)))
+            throw std::invalid_argument(std::string(__func__) + ": unreadable signature");
+    }
+    BN_free_nid_postfix(static_cast<Bignum*>(host.r));
+    BN_free_nid_postfix(static_cast<Bignum*>(host.s));
     free_nid_postfix(signature);
 }
 

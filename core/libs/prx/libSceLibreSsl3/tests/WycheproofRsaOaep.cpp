@@ -31,6 +31,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -225,7 +226,7 @@ void RunVector(const LibreSsl3WycheproofRsaOaep::Vector& v) {
     if (v.isAcceptable == 1) {
         if (result == 1) {
             REQUIRE(plainLen == msgBytes.size(), v.tcId);
-            REQUIRE(std::memcmp(plain.data(), msgBytes.data(), msgBytes.size()) == 0, v.tcId);
+            REQUIRE(std::equal(msgBytes.begin(), msgBytes.end(), plain.begin()), v.tcId);
         } else {
             REQUIRE(ERR_get_error_nid_postfix() != 0, v.tcId);
             ERR_clear_error_nid_postfix();
@@ -233,7 +234,7 @@ void RunVector(const LibreSsl3WycheproofRsaOaep::Vector& v) {
     } else if (v.expectedDecrypt == 1) {
         REQUIRE(result == 1, v.tcId);
         REQUIRE(plainLen == msgBytes.size(), v.tcId);
-        REQUIRE(std::memcmp(plain.data(), msgBytes.data(), msgBytes.size()) == 0, v.tcId);
+        REQUIRE(std::equal(msgBytes.begin(), msgBytes.end(), plain.begin()), v.tcId);
     } else {
         REQUIRE(result <= 0, v.tcId);
         REQUIRE(ERR_get_error_nid_postfix() != 0, v.tcId);

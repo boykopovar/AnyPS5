@@ -1,6 +1,8 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -261,6 +263,25 @@ static void TestScriptCallStack() {
     UnmapPages(pages, 4);
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void TestJscContext() {
     const char* scriptName = "JSScriptCreateReferencingImmortalASCIIText";
     const char* callbackName = "JSGlobalContextSetUnhandledRejectionCallback";
@@ -290,7 +311,15 @@ static void TestJscContext() {
     Require(*exception != nullptr);
     *exception = nullptr;
     Protect(pages, true);
-    Require(FaultsAsNotImplemented([&] { JSGlobalContextSetUnhandledRejectionCallback(ctx, notCallable, exception); return 0; }, callbackName));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(exception);
+        g_expectedHostWriteSize = sizeof(NKWebKit::JSValueRef);
+        g_expectedHostWriteHits = 0;
+        errno = 0x46;
+        Require(FaultsAsNotImplemented([&] { JSGlobalContextSetUnhandledRejectionCallback(ctx, notCallable, exception); return 0; }, callbackName));
+        Require(g_expectedHostWriteHits == 1 && errno == 0x46);
+    }
     Require(FaultsAsNotImplemented([&] {
         JSGlobalContextSetUnhandledRejectionCallback(ctx, notCallable, reinterpret_cast<NKWebKit::JSValueRef*>(0x10));
         return 0;
