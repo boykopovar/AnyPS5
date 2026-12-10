@@ -498,6 +498,22 @@ void TestPcmTraceFile(const std::string& mode) {
     const std::vector<float> expected(grain * channels, trace ? 0.5f : 0.25f);
     RequirePlayed(played, {&expected});
     if (trace) {
+        const std::vector<float> single(grain * channels, 0.25f);
+        RequirePlayed(Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+            SetData(port, f32.data());
+            Require(sceAudioOut2ContextAdvance(context) == 0);
+            Require(sceAudioOut2ContextPush(context, 1) == 0);
+        }, true), {&single});
+        const auto generations = [](const std::string& text) {
+            std::vector<std::string> found;
+            const std::string key = "stage=set port=1 generation=";
+            for (auto at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
+                const auto begin = at + key.size();
+                const auto value = text.substr(begin, text.find(' ', begin) - begin);
+                if (std::find(found.begin(), found.end(), value) == found.end()) found.push_back(value);
+            }
+            return found.size();
+        };
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         bool complete = false;
         do {
@@ -505,7 +521,8 @@ void TestPcmTraceFile(const std::string& mode) {
             const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
             complete = text.find("stage=set") != std::string::npos && text.find("stage=mix") != std::string::npos &&
                        text.find("channels=2 format=f32 frames=256 peak=0.25 rms=0.25 nonfinite=0") != std::string::npos &&
-                       text.find("channels=2 format=s16 frames=256 peak=0.25 rms=0.25 nonfinite=0") != std::string::npos;
+                       text.find("channels=2 format=s16 frames=256 peak=0.25 rms=0.25 nonfinite=0") != std::string::npos &&
+                       generations(text) == 2;
             if (!complete) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         } while (!complete && std::chrono::steady_clock::now() < until);
         Require(complete);

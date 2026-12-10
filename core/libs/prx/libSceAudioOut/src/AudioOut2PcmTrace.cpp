@@ -62,9 +62,10 @@ public:
         ready.notify_one();
     }
 
-    void Drain() noexcept {
+    std::size_t Drain() noexcept {
         std::unique_lock lock(mutex);
-        idle.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopped || (queue.empty() && !writing); });
+        if (idle.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopped || (queue.empty() && !writing); })) return 0;
+        return queue.size() + (writing ? 1 : 0);
     }
 
 private:
@@ -178,12 +179,16 @@ void AudioOut2TracePcm(const char* stage, std::size_t handle, const AudioOut2Por
     const auto finite = count - nonfinite;
     const double rms = finite == 0 ? 0.0 : std::sqrt(squares / static_cast<double>(finite));
     char text[256];
-    const int size = std::snprintf(text, sizeof(text), "[audioout2-pcm] stage=%s port=%zu rate=%u channels=%u format=%s frames=%u peak=%g rms=%g nonfinite=%zu\n",
-                                   stage, handle, port.samplingFreq, port.channels, port.int16 ? "s16" : "f32", frames, peak, rms, nonfinite);
+    const int size = std::snprintf(text, sizeof(text), "[audioout2-pcm] stage=%s port=%zu generation=%llu rate=%u channels=%u format=%s frames=%u peak=%g rms=%g nonfinite=%zu\n",
+                                   stage, handle, static_cast<unsigned long long>(port.generation), port.samplingFreq, port.channels, port.int16 ? "s16" : "f32", frames, peak, rms, nonfinite);
     if (size > 0 && static_cast<std::size_t>(size) < sizeof(text)) sink->Post({text, static_cast<std::size_t>(size)});
 }
 
 void AudioOut2DrainPcmTrace() noexcept {
     const RestoreErrno restore;
-    if (auto* sink = Sink()) sink->Drain();
+    auto* sink = Sink();
+    if (sink == nullptr) return;
+    if (const auto pending = sink->Drain(); pending != 0) {
+        std::fprintf(stderr, "[audioout2-pcm] drain timed out after 100 ms with %zu records not yet written\n", pending);
+    }
 }
