@@ -3544,6 +3544,9 @@ void VulkanDevice::PrepareForReplacement() {
     Graphics::ClearCachedPipelines(state->device);
     std::lock_guard pipelines(state->computePipelinesMutex);
     state->computePipelines.clear();
+    state->computeFirstUses.keys.clear();
+    state->computeFirstUses.full = false;
+    state->computeReplayJoins.clear();
 }
 
 void VulkanDevice::DropGraphicsPipelines() {
