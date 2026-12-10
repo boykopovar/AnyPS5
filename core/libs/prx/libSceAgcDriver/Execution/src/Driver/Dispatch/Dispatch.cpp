@@ -864,7 +864,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (reserved && !TrySubmitComputePrebuild([localDevice, compiledResult, address] {
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
                 })) {
-                localDevice->AbandonComputePipelineAhead(*compiledResult);
+                localDevice->ReleaseComputePipelineAhead(*compiledResult);
                 reserved = false;
             }
         } catch (...) {
@@ -1008,7 +1008,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     });
                 } catch (const std::bad_alloc&) {
                 }
-                if (!submitted) localDevice->AbandonComputePipelineAhead(*compiledResult);
+                if (!submitted) localDevice->ReleaseComputePipelineAhead(*compiledResult);
             }
         } catch (const std::bad_alloc&) {
         }
