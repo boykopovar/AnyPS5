@@ -647,7 +647,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 graphics.id = id;
                 if (!decodeStages(at(fields, PipelineInputField::Stages), graphics.stages)) return badRecord("unreadable: malformed graphics stages");
                 if (!readRaw(at(fields, PipelineInputField::RecipeFormat), graphics.recipeFormat)) return badRecord("unreadable: malformed graphics recipe format");
-                if (graphics.recipeFormat != PipelineInputsRecipeVersion) return badRecord("incompatible: graphics recipe format");
+                if (graphics.recipeFormat != PipelineInputsRecipeVersion) return skipped("incompatible: graphics recipe format");
                 const auto recipe = at(fields, PipelineInputField::Recipe);
                 GraphicsPipelineRecipe decoded;
                 if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) return badRecord("unreadable: malformed graphics recipe");
