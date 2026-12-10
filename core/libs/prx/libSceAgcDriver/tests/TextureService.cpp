@@ -1444,6 +1444,43 @@ void keepRecentTests(const Device& device) {
     std::cout << "keep recent: 10 of 16 entries evicted over the budget at the first idle present without the switch and at the second with it, then missed once and exact again\n";
 }
 
+void lazyLiveBudgetTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.mask = 15u;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.lazy = true;
+    options.worker = false;
+    options.budgetBytes = 8u * TextureService::PageBytes;
+    options.idleSubmits = 1u;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    const auto drawn = [&](std::uint32_t pc) {
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, pc);
+        Present(service, recorder);
+    };
+    drawn(0xc00u);
+    Require(service.Totals().created == 16u && service.Totals().pinnedBytes == 16u * TextureService::PageBytes, "the first lazy frame did not create the 16 keys it missed");
+    Advance(recorder);
+    Advance(recorder);
+    drawn(0xc01u);
+    const auto sampled = service.Totals();
+    Require(sampled.evicted == 0u && sampled.misses == 16u && sampled.pinnedBytes == 16u * TextureService::PageBytes && fixture.Check("lazy hits before present", [](std::uint32_t) { return true; }) == 0u, "budget eviction retired keys a lazy table sampled right before present: " + std::to_string(sampled.evicted) + " evicted, " + std::to_string(sampled.misses) + " misses");
+    drawn(0xc02u);
+    Require(service.Totals().misses == sampled.misses && fixture.Check("lazy hits after present", [](std::uint32_t) { return true; }) == 0u, "the draw after a lazy table's present missed keys it had sampled");
+    Advance(recorder);
+    Advance(recorder);
+    Present(service, recorder);
+    const auto idle = service.Totals();
+    Require(idle.evicted == 10u && idle.pinnedBytes == 6u * TextureService::PageBytes, "keys of a lazy table that stopped sampling were not evicted down to three quarters of the budget: " + std::to_string(idle.evicted) + " evicted, " + std::to_string(idle.pinnedBytes) + " bytes pinned");
+    recorder.Sync();
+    service.Publish(recorder);
+    std::cout << "lazy live budget: keys of a lazy table served before present kept over the budget, 10 of 16 evicted once it went idle\n";
+}
+
 struct GuestBlock {
     static constexpr std::uint32_t Surfaces = 8u;
     static constexpr std::uint32_t SurfaceSide = 128u;
@@ -2242,6 +2279,7 @@ int main(int argc, char** argv) {
         budgetTests(*device);
         liveBudgetTests(*device);
         keepRecentTests(*device);
+        lazyLiveBudgetTests(*device);
         rejectionCapTests(*device);
         stateConsistencyTests(*device);
         return 0;
