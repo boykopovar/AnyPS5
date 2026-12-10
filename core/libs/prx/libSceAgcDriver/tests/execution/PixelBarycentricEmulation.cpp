@@ -24,11 +24,46 @@ constexpr float Unwritten = -7.0f;
 bool PassThrough = false;
 bool NativePerVertex = false;
 bool CompileOnly = false;
+bool ManyInputs = false;
 alignas(256) std::array<float, Width * Height * 4> Pixels{};
 
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf800020f, 0x03020100, 0xf80008cf, 0x03020100, 0xbf810000,
 };
+
+constexpr std::uint32_t InterpolatedInputs = 14;
+
+alignas(256) constexpr auto ManyInputsVertexCode = [] {
+    std::array<std::uint32_t, 3 + 2 * (InterpolatedInputs + 1) + 3> code{0xe0382000, 0x80000005, 0xbf8c3f70};
+    std::size_t at = 3;
+    for (std::uint32_t parameter = 0; parameter <= InterpolatedInputs; ++parameter) {
+        code[at++] = 0xf800020fu | parameter << 4u;
+        code[at++] = 0x03020100u | parameter % 4u;
+    }
+    code[at++] = 0xf80008cf;
+    code[at++] = 0x03020100;
+    code[at++] = 0xbf810000;
+    return code;
+}();
+
+alignas(256) constexpr auto ManyInputsPixelCode = [] {
+    std::array<std::uint32_t, 2 + 4 * InterpolatedInputs + 4> code{0x7e080280, 0x7e0a0280};
+    std::size_t at = 2;
+    for (std::uint32_t input = 0; input < InterpolatedInputs; ++input) {
+        const bool linear = input >= InterpolatedInputs / 2;
+        const std::uint32_t sum = linear ? 5u : 4u;
+        const std::uint32_t pair = linear ? 2u : 0u;
+        code[at++] = 0x100000f0u | sum << 9u | sum << 17u;
+        code[at++] = 0xc8180000u | input << 10u | pair;
+        code[at++] = 0xc8190000u | input << 10u | (pair + 1u);
+        code[at++] = 0x06000106u | sum << 9u | sum << 17u;
+    }
+    code[at++] = 0xc81e0000u | InterpolatedInputs << 10u;
+    code[at++] = 0xf800180f;
+    code[at++] = 0x07050400;
+    code[at++] = 0xbf810000;
+    return code;
+}();
 
 alignas(256) constexpr std::array<std::uint32_t, 3> BarycentricPixelCode{
     0xf800180f, 0x01000100, 0xbf810000,
@@ -121,9 +156,10 @@ ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, Emulatio
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertexBuffer = BufferDescriptor(positions.data(), 16u, static_cast<std::uint32_t>(positions.size()));
     std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
-    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    const auto vertexCode = ManyInputs ? std::span<const std::uint32_t>(ManyInputsVertexCode) : std::span<const std::uint32_t>(VertexCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(vertexCode.data()), std::as_bytes(vertexCode)}}};
     ShaderRecompiler::RecompileRequest vertex{
-        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(vertexCode.data()), vertexCode, 0, {}},
         {64u, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory},
         target,
         {0, 0, 0, 64}
@@ -139,6 +175,10 @@ ShaderRecompiler::RecompileResult Draw(AgcDriver::VulkanDevice& device, Emulatio
     if (mixedAlias) {
         pixel.interpolatorCount = 2;
         pixel.interpolatorSettings[1] = 0x400u;
+    }
+    if (ManyInputs) {
+        pixel.interpolatorCount = InterpolatedInputs + 1;
+        for (std::uint32_t input = 0; input <= InterpolatedInputs; ++input) pixel.interpolatorSettings[input] = input;
     }
     pixel.inputAddr = inputs;
     pixel.hasPerspectiveCenterVgpr = (inputs & PixelInputBit(PixelInput::PerspectiveCenter)) != 0u;
@@ -555,9 +595,45 @@ void CheckMixedAlias(AgcDriver::VulkanDevice& device, Emulation emulation) {
     }
 }
 
+void CheckManyInputs(AgcDriver::VulkanDevice& device, Emulation emulation, const std::string& name) {
+    ManyInputs = true;
+    const auto result = Draw(device, emulation, ManyInputsPixelCode, PixelInputBit(PixelInput::PerspectiveCenter) | PixelInputBit(PixelInput::LinearCenter));
+    ManyInputs = false;
+    Require(result.barycentricEmulation.active && result.fragmentParameters.size() == InterpolatedInputs + 1 && std::ranges::all_of(result.fragmentParameters, [](const auto& parameter) { return parameter.perVertex == (parameter.location == InterpolatedInputs); }),
+        name + ": only the input read with v_interp_mov should be read per vertex");
+    const auto positions = ClipPositions(emulation);
+    const auto difference = positions[1][InterpolatedInputs % 4u] - positions[0][InterpolatedInputs % 4u];
+    const auto sum = [&](const std::array<float, 3>& weights, std::uint32_t first) {
+        float total = 0.0f;
+        for (std::uint32_t input = first; input < first + InterpolatedInputs / 2; ++input) {
+            total *= 0.5f;
+            for (std::size_t i = 0; i < 3; ++i) total += weights[i] * positions[i][input % 4u];
+        }
+        return total;
+    };
+    std::uint32_t checked = 0;
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto expected = BarycentricsUnsnapped(emulation, x, y);
+            if (!expected.inside) continue;
+            const auto snapped = BarycentricsSnapped(emulation, x, y);
+            const std::array<float, 3> reference{expected.perspective[1], sum(expected.perspective, 0u), sum(expected.linear, InterpolatedInputs / 2)};
+            const std::array<float, 3> snappedReference{snapped.perspective[1], sum(snapped.perspective, 0u), sum(snapped.linear, InterpolatedInputs / 2)};
+            for (std::uint32_t channel = 0; channel < 3; ++channel) {
+                Require(MatchesEither(Pixel(x, y, channel), reference[channel], snappedReference[channel]), name + " with many inputs: pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") channel " + std::to_string(channel) + " is " + std::to_string(Pixel(x, y, channel)) + ", expected " + std::to_string(reference[channel]));
+            }
+            Require(Pixel(x, y, 3) == difference, name + " with many inputs: v_interp_mov read " + std::to_string(Pixel(x, y, 3)) + ", expected " + std::to_string(difference));
+            ++checked;
+        }
+    }
+    Require(checked > 200u, name + " with many inputs: too few interior pixels were checked");
+    std::printf("raw I/J and a raw vertex value beside %u interpolated inputs passed through the %s: %u pixels\n", InterpolatedInputs, name.c_str(), checked);
+}
+
 void RunEmulation(AgcDriver::VulkanDevice& device, Emulation emulation) {
     const std::string name = emulation == Emulation::Geometry ? "geometry stage" : emulation == Emulation::Tessellation ? "tessellation stages" : "rect-list stages";
     if (emulation != Emulation::RectList) CheckMixedAlias(device, emulation);
+    CheckManyInputs(device, emulation, name);
     const auto perspective = PixelInputBit(PixelInput::PerspectiveCenter);
     const auto linear = PixelInputBit(PixelInput::LinearCenter);
     auto result = Draw(device, emulation, BarycentricPixelCode, perspective);
