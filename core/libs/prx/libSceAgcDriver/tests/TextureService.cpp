@@ -1092,6 +1092,72 @@ void backingTests(const Device& device) {
     std::cout << "one backing charge across two live owners, held while one owner retires, one retired charge for the last owner, then released after completion\n";
 }
 
+void backingDiscardTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+    service.Serve(served, recorder);
+    Require(service.Owner(fixture.Key(0u)) != nullptr, "the test did not create the sampled owner");
+    const std::weak_ptr<void> backing = fixture.resolver->FixtureBacking(0u);
+    const auto owner = fixture.resolver->ReleaseFixtureOwner(0u);
+    Advance(recorder);
+    Require(recorder.InFlightKeptBytes() == 0u && service.Totals().pinnedBytes == TextureService::PageBytes, "the live entry did not hold its backing charge in the service");
+    fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
+    service.Revalidate(recorder);
+    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == TextureService::PageBytes && recorder.InFlightKeptBytes() == 0u, "retiring the owner used by a batch in flight did not charge the backing once to the open batch");
+    Recorder::FailNextSubmitsForTest(1u);
+    bool failed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Recorder::FailNextSubmitsForTest(0u);
+    Require(failed, "the injected submit failure did not discard the batch that retired the owner");
+    Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == TextureService::PageBytes, "discarding the retiring batch dropped the backing charge while the batch in flight still holds the backing");
+    Require(!owner.expired() && !backing.expired(), "the batch in flight did not keep the retired owner and its backing");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    Require(recorder.InFlightKeptBytes() == 0u, "the moved backing charge survived the completion of the batch that held it");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!backing.expired() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(owner.expired() && backing.expired(), "the retired backing outlived the completion of the batch that held it");
+    std::cout << "a retired backing charge moves to the batch in flight when the retiring batch is discarded, then is released after that batch completes\n";
+}
+
+void backingReattachTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.resolver->ShareBacking(1u, 0u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 1u))};
+    service.Serve(first, recorder);
+    recorder.Sync();
+    Require(service.Owner(fixture.Key(0u)) != nullptr && service.Totals().pinnedBytes == TextureService::PageBytes, "the first owner did not hold the shared backing charge");
+    fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
+    service.Revalidate(recorder);
+    recorder.Submit();
+    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == TextureService::PageBytes, "retiring the first owner did not move the backing charge to the submitted batch");
+    const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(1u, 1u))};
+    service.Serve(second, recorder);
+    Require(service.Owner(fixture.Key(1u)) != nullptr, "the second key did not install its owner");
+    const auto combined = service.Totals().pinnedBytes + recorder.OpenKeptBytes() + recorder.InFlightKeptBytes();
+    Require(combined == TextureService::PageBytes && service.Totals().pinnedBytes == TextureService::PageBytes, "a backing reattached while its retiring batch is in flight was charged " + std::to_string(combined) + " bytes");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    Require(service.Totals().pinnedBytes == TextureService::PageBytes && recorder.InFlightKeptBytes() == 0u && !fixture.resolver->FixtureBacking(1u).expired(), "the reattached backing lost its live charge or its allocation after the retiring batch completed");
+    std::cout << "a backing reattached while its retiring batch is in flight holds one charge\n";
+}
+
 void fullTests(const Device& device) {
     Fixture fixture(device, 64u, 128u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -1615,6 +1681,56 @@ std::array<std::uint32_t, 8> GuestDescriptor(std::uint64_t address, std::uint32_
     };
 }
 
+struct PinnedRead {
+    static inline void* table = nullptr;
+    static inline std::thread remover;
+    static inline std::atomic<bool> removed{false};
+    static inline bool removedDuringRead = false;
+
+    static void Guard(std::uint64_t address, std::size_t) {
+        if (address != reinterpret_cast<std::uint64_t>(table) || remover.joinable()) return;
+        remover = std::thread([] {
+            GuestAllocations::Mutation().Remove(table);
+            removed.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        removedDuringRead = removed.load(std::memory_order_acquire);
+    }
+};
+
+void pinnedReadTests() {
+    constexpr std::size_t TableBytes = 65536u;
+#ifdef _WIN32
+    PinnedRead::table = VirtualAlloc(nullptr, TableBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    PinnedRead::table = std::aligned_alloc(65536, TableBytes);
+#endif
+    Require(PinnedRead::table != nullptr, "cannot allocate the pinned descriptor table");
+    GuestAllocations::Mutation().Add(PinnedRead::table, TableBytes, true, true, false);
+    AgcDriver::GuestMemory::SetReadGuard(&PinnedRead::Guard);
+    AgcDriver::Graphics::GuestBindlessMemory memory;
+    std::array<std::uint32_t, 8> words{};
+    bool read = false;
+    try {
+        read = memory.Read(reinterpret_cast<std::uint64_t>(PinnedRead::table), words);
+    } catch (...) {
+        AgcDriver::GuestMemory::SetReadGuard(nullptr);
+        if (PinnedRead::remover.joinable()) PinnedRead::remover.join();
+        throw;
+    }
+    AgcDriver::GuestMemory::SetReadGuard(nullptr);
+    const bool started = PinnedRead::remover.joinable();
+    if (started) PinnedRead::remover.join();
+#ifdef _WIN32
+    VirtualFree(PinnedRead::table, 0, MEM_RELEASE);
+#else
+    std::free(PinnedRead::table);
+#endif
+    Require(read && started, "the descriptor read of a registered table did not reach its copy");
+    Require(!PinnedRead::removedDuringRead && PinnedRead::removed.load(std::memory_order_acquire), "a guest range was removed while a bindless descriptor read was copying it");
+    std::cout << "a bindless descriptor read keeps its guest range registered until the copy completes\n";
+}
+
 void driverTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
@@ -1640,6 +1756,7 @@ void driverTests(const Device& device) {
         }
         Require(memory.Read(address, words), "a deferred descriptor read did not recover when the GPU lock was released");
     }
+    pinnedReadTests();
     ShaderRecompiler::ImageResource image{};
     image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
     image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
@@ -2344,6 +2461,8 @@ int main(int argc, char** argv) {
         }
         if (mode == "--backing") {
             backingTests(*device);
+            backingDiscardTests(*device);
+            backingReattachTests(*device);
             return 0;
         }
         if (mode == "--driver") {
