@@ -921,6 +921,7 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::Buffer> emptyBuffer;
     std::unique_ptr<Graphics::Buffer> oversizedBuffer;
     std::unique_ptr<Graphics::Buffer> atomicLockTable;
+    std::unique_ptr<Graphics::Buffer> shaderSampleCounter;
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
     std::unique_ptr<Graphics::TextureCache> textureCache;
     std::unique_ptr<Graphics::PipelineJournalUse> pipelineCacheUse;
@@ -1459,6 +1460,7 @@ struct VulkanDevice::State {
             emptyBuffer.reset();
             oversizedBuffer.reset();
             atomicLockTable.reset();
+            shaderSampleCounter.reset();
             placeholderImages.reset();
             samplerCache.reset();
             textureCache.reset();
@@ -3098,6 +3100,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     if (!state->imageInt64Atomics || !state->bufferInt64Atomics || state->storageImageWithoutFormat) {
         state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         const auto words = state->atomicLockTable->Bytes();
+        std::memset(words.data(), 0, words.size());
+    }
+    if (graphicsContext().bufferDeviceAddress) {
+        state->shaderSampleCounter = std::make_unique<Graphics::Buffer>(graphicsContext(), sizeof(std::uint64_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto words = state->shaderSampleCounter->Bytes();
         std::memset(words.data(), 0, words.size());
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
@@ -5906,6 +5913,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.nullDescriptors = state->shaderProfile != nullptr && state->shaderProfile->NullDescriptors();
     context.bufferInt64Atomics = state->bufferInt64Atomics;
     context.atomicLockTable = state->atomicLockTable ? state->atomicLockTable->DeviceAddress() : 0;
+    context.shaderSampleCounter = state->shaderSampleCounter.get();
     context.placeholderImages = state->placeholderImages.get();
     context.bindlessTable = state->bindlessTable.get();
     context.textureService = state->textureService.get();
