@@ -2906,14 +2906,15 @@ void SubmitComputePrebuild(std::function<void()> task) {
 }
 
 bool TrySubmitComputePrebuild(std::function<void()> task) {
-    return RegistrationPreparePool::Prebuild().TrySubmit(task, true, 0);
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    return pool != nullptr && pool->TrySubmit(task, true, 0);
 }
 
 namespace {
 thread_local SpeculativePreparation* speculativePreparation = nullptr;
 }
 
-SpeculativePreparation::SpeculativePreparation(Admit admit, std::function<void()> started) : admit(std::move(admit)), started(std::move(started)), previous(std::exchange(speculativePreparation, this)) {}
+SpeculativePreparation::SpeculativePreparation(Admit admit, std::function<void()> started, std::shared_ptr<const void> owner) : admit(std::move(admit)), started(std::move(started)), owner(std::move(owner)), previous(std::exchange(speculativePreparation, this)) {}
 
 SpeculativePreparation::~SpeculativePreparation() {
     speculativePreparation = previous;
@@ -2921,24 +2922,49 @@ SpeculativePreparation::~SpeculativePreparation() {
 
 void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source) {
     auto* speculative = speculativePreparation;
-    if (speculative == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    auto& prepared = *snapshot.prepared;
+    if (std::ranges::find(prepared.speculating, codeOffset) != prepared.speculating.end() || std::ranges::find(prepared.speculationFailed, codeOffset) != prepared.speculationFailed.end()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     std::size_t bytes = source.shader.code.size() * sizeof(std::uint32_t) + source.shader.header.size() + source.context.userData.size() * sizeof(std::uint32_t) + source.context.linkedCallFallbacks.size() * sizeof(std::uint32_t);
     for (const auto& region : source.context.memory) bytes += region.bytes.size();
+    if (source.graphics) {
+        for (const auto& program : source.graphics->linkedPrograms) bytes += program.binary.code.size() * sizeof(std::uint32_t) + program.binary.header.size() + program.userData.size() * sizeof(std::uint32_t);
+    }
     auto ticket = speculative->admit(bytes);
     if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
-    std::function<void()> task = [prepared = snapshot.prepared, codeOffset, owned, ticket = std::move(ticket), started = speculative->started] {
+    std::function<void()> task = [prepared = snapshot.prepared, codeOffset, owned, ticket = std::move(ticket), started = speculative->started, owner = speculative->owner] {
         std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
         try {
             if (started) started();
             handle = PrepareShaderWithDiagnostics(owned->request);
         } catch (...) {
-            return;
+            handle = nullptr;
         }
-        std::lock_guard lock(prepared->mutex);
-        prepared->entries.push_back({codeOffset, std::move(handle)});
+        try {
+            std::lock_guard lock(prepared->mutex);
+            std::erase(prepared->speculating, codeOffset);
+            if (handle == nullptr) {
+                prepared->speculationFailed.push_back(codeOffset);
+            } else if (std::ranges::none_of(prepared->entries, [&](const auto& entry) { return entry.codeOffset == codeOffset && entry.handle->artifact == handle->artifact; })) {
+                prepared->entries.push_back({codeOffset, std::move(handle)});
+            }
+        } catch (...) {
+        }
     };
-    if (!RegistrationPreparePool::Prebuild().TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    prepared.speculating.push_back(codeOffset);
+    bool submitted = false;
+    try {
+        submitted = pool->TrySubmit(task, false, source.shader.codeAddress);
+    } catch (...) {
+        std::erase(prepared.speculating, codeOffset);
+        throw;
+    }
+    if (!submitted) {
+        std::erase(prepared.speculating, codeOffset);
+        GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    }
     throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
 }
 
