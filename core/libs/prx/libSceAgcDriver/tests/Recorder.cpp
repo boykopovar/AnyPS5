@@ -15977,6 +15977,27 @@ void passCloseReasonTests(const Device& device) {
     before = passCloses();
     recorder.Commands();
     expectClosedBy(before, PassBreak::Command, "the close of a pass by a command");
+    Require(!cover.Draw(recorder), "a draw after a command continued a pass");
+    before = passCloses();
+    bool overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, {}, {}, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "a dispatch joined a run while none was open");
+    expectClosedBy(before, PassBreak::Dispatch, "the close of a pass by a dispatch");
+    Require(!cover.Draw(recorder), "a draw after a dispatch continued a pass");
+    constexpr std::uint64_t KeyAddress = 0x7e0000000000ull;
+    auto keys = std::make_shared<Buffer>(context, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    recorder.Keep(keys);
+    recorder.QueueKeyStore(keys->Handle(), 0, 256, nullptr, KeyAddress, KeyAddress + 256);
+    Require(recorder.RenderPassOpen(), "queueing a DCC key store closed the open pass");
+    before = passCloses();
+    recorder.FlushKeyStores();
+    expectClosedBy(before, PassBreak::Metadata, "the close of a pass by a DCC key store run");
+    for (const auto kind : {PassBreak::Copy, PassBreak::Fill, PassBreak::WriteBack, PassBreak::Upload, PassBreak::Draw}) {
+        Require(!cover.Draw(recorder), std::string("a draw after a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command continued a pass");
+        before = passCloses();
+        recorder.Commands(kind);
+        expectClosedBy(before, kind, std::string("the close of a pass by a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command");
+    }
     recorder.Submit();
     recorder.Sync();
     recorder.CountSamples();
@@ -21116,7 +21137,7 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     static_cast<void>(recorder.Commands());
     recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), accesses);
     bool overlapped = true;
-    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped));
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped, PassBreak::Dispatch));
     Require(!overlapped, "a dispatch rewriting the template's data joined a run whose earlier dispatch still reads it");
     recorder.Submit();
     recorder.Sync();
