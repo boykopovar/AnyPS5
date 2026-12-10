@@ -100,7 +100,7 @@ if(NOT LOSS_HISTORY AND KIND STREQUAL "compute")
         --reserve-mib 1024 --stop-free-mib 512 --kill-free-mib 256 RESULT_VARIABLE foreign ERROR_VARIABLE foreignError)
     message("${foreignError}")
     file(READ "${targetJournal}" journalAfter)
-    if(NOT foreign STREQUAL "1" OR NOT foreignError MATCHES "target pipeline journal is unreadable or belongs to another device" OR
+    if(NOT foreign STREQUAL "1" OR NOT foreignError MATCHES "target pipeline journal is unreadable or belongs to another build or device" OR
        NOT journalAfter STREQUAL "unreadable journal fixture")
         fail("Refuse to replace an unreadable target journal" "${foreign}")
     endif()
