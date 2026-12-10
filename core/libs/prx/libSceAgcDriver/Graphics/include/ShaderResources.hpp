@@ -143,6 +143,7 @@ public:
     // The layout for `key` (binding, type, count, stage flags per binding, as ShaderResources builds
     // it from `bindings`), created on first use.
     VkDescriptorSetLayout Layout(std::span<const std::uint32_t> key, std::span<const VkDescriptorSetLayoutBinding> bindings, bool updateAfterBind = false, std::span<const VkDescriptorBindingFlags> flags = {});
+    std::optional<std::vector<VkDescriptorBindingFlags>> BindingFlags(VkDescriptorSetLayout layout) const;
     struct SetAllocation {
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -178,6 +179,7 @@ private:
     PFN_vkFreeDescriptorSets freeDescriptorSets = nullptr;
     mutable AgcDriver::Mutex mutex;
     std::map<std::vector<std::uint32_t>, VkDescriptorSetLayout> layouts;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorBindingFlags>> layoutFlags;
     struct Pool {
         VkDescriptorPool handle = VK_NULL_HANDLE;
         std::size_t liveSets = 0;
@@ -655,9 +657,6 @@ private:
         GuestTextureResource resource{};
         std::uint64_t guestBytes = 0;
         VkComponentMapping components{};
-        // Sampled elements: the keys read in stage A and the collect made BEFORE stage B's checks
-        // (the generation the entry moves to when they pass).
-        DccKeys keys = DccKeys::Uncompressed;
         std::uint64_t generation = 0;
         // The cache entry's object, storage source, keys and generation as of stage A (texture null:
         // no entry, the full lookup makes one).
@@ -881,6 +880,7 @@ private:
     std::vector<SamplerSource> samplerSources;
     bool readsBorderColorTable = false;
     bool reusable = false;
+    bool unresolvedLiveTableEntry = false;
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
@@ -890,10 +890,12 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    std::uint64_t depthSerialSeen = 0;
     std::uint64_t provedEpoch = 0;
     std::uint64_t provedProof = 0;
     std::uint64_t provedPending = 0;
     std::uint64_t provedRetired = 0;
+    std::uint64_t provedDepth = 0;
     bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report);
     // The import table's identity when the direct regions' serials were last proved.
     HostImportsProof importsProof;

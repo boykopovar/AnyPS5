@@ -47,6 +47,8 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/RunReportComponent.hpp"
@@ -622,9 +624,15 @@ int VideoOutDriver::SubmitEopFlip(int handle, int index, int flipMode, int64_t f
         if (index >= 0 && !cfg->buffers[index].Occupied()) return VIDEO_OUT_ERROR_INVALID_INDEX;
     }
     const AgcDriver::FlipInfo info{static_cast<std::uint32_t>(handle), index, static_cast<std::uint32_t>(flipMode), flipArg};
+    const auto tokenAddress = reinterpret_cast<std::uintptr_t>(token);
+    if (tokenAddress == 0 || sizeof(std::uint32_t) > UINTPTR_MAX - tokenAddress) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    {
+        const GuestArena::HostWrite write(token, sizeof(std::uint32_t));
+        if (!write.Open() || !GuestWritable_nid_no_patch(token, sizeof(std::uint32_t))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    }
     const auto reserved = AgcDriverReserveEopFlip_nid_postfix(info);
     if (reserved == 0) return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
-    std::memcpy(token, &reserved, sizeof(reserved));
+    if (!GuestCopyOut_nid_no_patch(token, &reserved, sizeof(reserved))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 }
 
