@@ -191,6 +191,12 @@ static void RequireReadWriteGuards() {
     std::uint32_t status = 0xffffffffu;
     uuid_from_string_nid_postfix(terminated, &parsed, &status);
     Require(status == 0 && uuid_equal_nid_postfix(&parsed, &sample, nullptr) == 1);
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(pages + page, page, PROT_NONE) == 0);
+#endif
     char* unterminated = reinterpret_cast<char*>(pages + page - 4);
     std::memcpy(unterminated, "0123", 4);
     Require(Throws([&] { uuid_from_string_nid_postfix(unterminated, &parsed, nullptr); }));
