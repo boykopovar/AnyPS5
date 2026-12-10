@@ -537,6 +537,14 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
 
+void requireWritableDccKeys(const ColorTarget& color) {
+    const auto keyBytes = colorKeyCount(color, color.bytes);
+    if (keyBytes == 0 || GuestMemory::Accessible(reinterpret_cast<const void*>(color.dccAddress), keyBytes, true)) return;
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), " (metadata 0x%llx, 0x%zx key bytes, surface 0x%llx)", static_cast<unsigned long long>(color.dccAddress), keyBytes, static_cast<unsigned long long>(color.address));
+    throw std::runtime_error(std::string("AGC graphics: expanding the DCC keys of a 4_4_4_4 unorm color target whose key range is not writable is not implemented, as its texels would change while its keys still describe the compressed form") + detail);
+}
+
 bool clearNeedsTargetLayout(const ColorTarget& color, DccKeys keys) {
     return ColorTargetDccClearFormat(color) != color.format && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110);
 }
@@ -552,6 +560,7 @@ void expandBlendDccKeys(const Context& context, const ColorTarget& color) {
     }
     const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
     if (keys == DccKeys::Uncompressed) return;
+    requireWritableDccKeys(color);
     if (keys == DccKeys::ClearSingle) return storeSingleTexels(context, color);
     Require(IsDccClear(keys), std::string("a blend into a DCC-compressed 4_4_4_4 unorm color target over DCC keys that are ") + DccKeysName(keys) + " is not implemented");
     storeClearTexels(context, color, clearTexel(color, keys));
@@ -562,6 +571,7 @@ void materializeRegisterClear(const Context& context, const ColorTarget& color, 
     const auto provedKeys = ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof());
     const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
     if (clearNeedsTargetLayout(color, provedKeys)) {
+        requireWritableDccKeys(color);
         if (auto* recorder = Recorder::Active(); keyBytes != 0 && recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
             Recorder::CountSync(2);
             recorder->SyncThrough(color.dccAddress, keyBytes);
