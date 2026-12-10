@@ -466,7 +466,7 @@ static void TestControlSsl3Commands() {
     Require(Same(stateInternal, expected));
     Require(Control(connection, 10, 0) == 0);
     for (int command : {-1, 0, 14, 15, 72, 73, 74, 75, 200}) Require(Control(connection, command, 1, &argument) == 0);
-    for (int command : {2, 3, 4, 5, 6, 7, 65, 66, 67, 68, 69, 70, 71, 88, 89, 91, 92, 93, 94, 108, 109, 115, 118, 123, 124, 127, 130, 131, 132})
+    for (int command : {2, 3, 4, 5, 6, 7, 65, 66, 67, 68, 69, 70, 71, 88, 89, 91, 92, 93, 108, 109, 115, 123, 124, 127, 130, 131, 132})
         RequireNotImplemented([&] { Control(connection, command, 0); });
     methodInternal.version = 0xFEFF;
     for (int command : {73, 74, 75}) RequireNotImplemented([&] { Control(connection, command, 0); });
@@ -477,6 +477,53 @@ static void TestControlSsl3Commands() {
 
 static void TestControlNullConnection() {
     for (int command : {16, 32, 33, 50, 51, 77, 78}) RequireThrows([&] { SSL_ctrl_nid_postfix(nullptr, command, 1, nullptr); });
+}
+
+template<typename TAction> static void RequireFaults(TAction action, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::exception& error) {
+        Require(std::strstr(error.what(), "faults on") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+static void SetCertificate(Connection& connection, void* certificate) {
+    static_assert(offsetof(LibreSslSsl, cert) == 80 && offsetof(TestSsl, beforeVerifyMode) == 64);
+    std::memcpy(reinterpret_cast<unsigned char*>(&connection.ssl) + offsetof(LibreSslSsl, cert), &certificate, sizeof(certificate));
+}
+
+static void TestControlCertificateAuto() {
+    TestMethodInternal methodInternal {};
+    methodInternal.version = 0x0303;
+    TestMethod method {};
+    method.internal = &methodInternal;
+    Connection connection;
+    connection.ssl.method = &method;
+    LibreSslCert certificate {};
+    Fill(certificate, 0x70);
+    SetCertificate(connection, &certificate);
+    const Connection before = connection;
+    LibreSslCert expected = certificate;
+    Require(Control(connection, 94, 1) == 1);
+    expected.ecdhTemporaryAuto = 1;
+    Require(Same(certificate, expected));
+    Require(Control(connection, 118, 0x100000002) == 1);
+    expected.dhTemporaryAuto = 2;
+    Require(Same(certificate, expected));
+    Require(Control(connection, 94, 0) == 1);
+    expected.ecdhTemporaryAuto = 0;
+    Require(Same(certificate, expected));
+    Require(Same(connection.ssl, before.ssl) && Same(connection.internal, before.internal));
+    SetCertificate(connection, nullptr);
+    RequireFaults([&] { Control(connection, 94, 1); });
+    RequireFaults([&] { Control(connection, 118, 1); });
+    SetCertificate(connection, reinterpret_cast<void*>(std::uintptr_t{0x10}));
+    RequireFaults([&] { Control(connection, 94, 1); });
+    SetCertificate(connection, &certificate);
+    connection.ssl.method = nullptr;
+    RequireThrows([&] { Control(connection, 94, 1); });
+    RequireThrows([&] { Control(connection, 118, 1); });
+    Require(Same(certificate, expected));
 }
 
 int main() {
@@ -492,5 +539,6 @@ int main() {
     TestControlRenegotiationInfoSupport();
     TestControlNullConnection();
     TestControlSsl3Commands();
+    TestControlCertificateAuto();
     return 0;
 }
