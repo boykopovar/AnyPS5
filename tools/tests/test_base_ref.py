@@ -13,8 +13,6 @@ import base_ref
 
 @contextlib.contextmanager
 def c_locale():
-    # Change only LC_ALL: patch.dict(os.environ) restores the whole environment, which drops
-    # empty values such as GIT_CONFIG_VALUE_0 on Windows.
     saved = os.environ.get("LC_ALL")
     os.environ["LC_ALL"] = "C"
     try:
