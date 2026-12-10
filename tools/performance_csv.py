@@ -59,15 +59,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Export a performance comparison as CSV. Empty metric cells mean unreported or unavailable, not zero.")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("--baseline-trace", help="exact trace field to select in the baseline JSONL")
-    parser.add_argument("--candidate-trace", help="exact trace field to select in the candidate JSONL")
+    performance_compare.add_summary_selectors(parser)
     parser.add_argument("--require-matching-context", action="store_true")
     parser.add_argument("--spreadsheet-safe", action="store_true",
                         help="opt-in tab prefix changes text cells; spreadsheet behavior varies and save/reopen not guaranteed")
     args = parser.parse_args(argv)
     try:
-        baseline = performance_compare.load_summary(args.baseline, args.baseline_trace)
-        candidate = performance_compare.load_summary(args.candidate, args.candidate_trace)
+        baseline = performance_compare.load_summary(args.baseline, args.baseline_trace, summary_line=args.baseline_line)
+        candidate = performance_compare.load_summary(args.candidate, args.candidate_trace, summary_line=args.candidate_line)
         report = performance_compare.compare(baseline, candidate)
         if args.require_matching_context and report["configuration_differences"]:
             raise ValueError("recorded configuration differs: " + ", ".join(report["configuration_differences"]))

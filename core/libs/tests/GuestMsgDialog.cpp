@@ -81,6 +81,11 @@ void Results() {
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogGetStatus() == StatusFinished, "the second dialog did not finish");
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the picked YES button was not returned");
+    Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing, "a third dialog was not shown");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceMsgDialogClose() == ErrNotRunning, "an answered dialog could be closed before its status was read");
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "closing an answered dialog discarded the picked NO button");
     Require(sceMsgDialogTerminate() == 0, "terminate");
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result after terminate");
     ModalDialogSetPresenter_nid_postfix(false);

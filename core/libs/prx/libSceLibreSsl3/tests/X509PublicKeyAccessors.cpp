@@ -1,5 +1,9 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -58,6 +62,9 @@ public:
         return static_cast<T*>(data);
     }
 
+    void* Data() const { return data; }
+    std::size_t Size() const { return bytes; }
+
     void Protect() {
 #ifdef _WIN32
         DWORD previous{};
@@ -71,6 +78,15 @@ private:
     void* data = nullptr;
     std::size_t bytes = 0;
 };
+
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
 
 template <typename TCall>
 void Rejects(TCall call) {
@@ -255,7 +271,51 @@ int main() {
         decodeInfo.key = roKey;
         LibreSsl3Certificate decodeCert{};
         decodeCert.certInfo = &decodeInfo;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&roKey->pkey);
+        g_hostWriteBytes = sizeof(roKey->pkey);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
         Rejects([&] { X509_get0_pubkey_nid_postfix(&decodeCert); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(g_hostWriteHits == 1);
+    }
+
+    {
+        ReadOnlyPage keyPage;
+        LibreSsl3X509Pubkey decodedValue{};
+        decodedValue.algor = &ecAlgor;
+        decodedValue.publicKey = &encoded;
+        auto* mappedKey = keyPage.Set(decodedValue);
+        LibreSsl3CertificateInfo decodeInfo{};
+        decodeInfo.key = mappedKey;
+        LibreSsl3Certificate decodeCert{};
+        decodeCert.certInfo = &decodeInfo;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&mappedKey->pkey);
+        g_hostWriteBytes = sizeof(mappedKey->pkey);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        auto* mappedDecoded = static_cast<LibreSsl3EvpPkey*>(X509_get0_pubkey_nid_postfix(&decodeCert));
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(mappedDecoded != nullptr && mappedDecoded->type == 408);
+        Require(mappedKey->pkey == mappedDecoded && errno == EINVAL && g_hostWriteHits == 2);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(mappedDecoded);
+        mappedKey->pkey = nullptr;
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(keyPage.Data(), keyPage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(keyPage.Data()), keyPage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(keyPage.Data()), keyPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(keyPage.Data()), keyPage.Size(), ignore, nullptr);
+                auto* watchedDecoded = static_cast<LibreSsl3EvpPkey*>(X509_get0_pubkey_nid_postfix(&decodeCert));
+                Require(watchedDecoded != nullptr && watchedDecoded->type == 408 && mappedKey->pkey == watchedDecoded);
+                EVP_PKEY_free_nid_disambig1_nid_postfix(watchedDecoded);
+                mappedKey->pkey = nullptr;
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(keyPage.Data(), keyPage.Size());
+        }
+#endif
     }
     publicKey.publicKey = nullptr;
     info.key = nullptr;

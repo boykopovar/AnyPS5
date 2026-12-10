@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/include/ProtectionSpaceCompareExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,16 @@
 #include <iterator>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -273,11 +284,140 @@ void TestNullArguments() {
     Require(threw);
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 2);
+#endif
+    }
+
+    unsigned char* Guard() const { return base + pageSize; }
+};
+
+template<typename Fn>
+void RequireThrowsInvalidArgument(Fn&& fn) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
+void TestGuardedPointers() {
+    GuardedPages pages;
+    ProtectionDriver::Space fields;
+    fields.host = Ascii("example.com");
+    fields.realm = Ascii("realm");
+    fields.port = 443;
+    fields.serverType = 2;
+    fields.authenticationScheme = 2;
+    fields.chain = {{1, 2}, {3}};
+    fields.privateKey = {9, 8};
+    fields.password = Ascii("pw");
+
+    GuestSpace first(fields);
+    GuestSpace second(fields);
+    const auto* guardSpace = reinterpret_cast<const ProtectionSpace*>(pages.Guard());
+
+    errno = EAGAIN;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(guardSpace, &second.space);
+    });
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(&first.space, guardSpace);
+    });
+
+    struct RawStorage {
+        alignas(ProtectionSpace) unsigned char bytes[sizeof(ProtectionSpace)];
+    };
+    RawStorage badHost{};
+    std::memcpy(badHost.bytes, &first.space, sizeof(ProtectionSpace));
+    auto* guardImpl = reinterpret_cast<NKWebKit::WtfAbi::StringImpl*>(pages.Guard());
+    std::memcpy(badHost.bytes + offsetof(ProtectionSpace, host), &guardImpl, sizeof(guardImpl));
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(
+            reinterpret_cast<const ProtectionSpace*>(badHost.bytes), &second.space);
+    });
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(
+            reinterpret_cast<const ProtectionSpace*>(badHost.bytes),
+            reinterpret_cast<const ProtectionSpace*>(badHost.bytes));
+    });
+
+    NKWebKit::WtfAbi::StringImpl badHostData{2, 4, pages.Guard(), 4};
+    auto* badHostDataPtr = &badHostData;
+    std::memcpy(badHost.bytes + offsetof(ProtectionSpace, host), &badHostDataPtr, sizeof(badHostDataPtr));
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(
+            reinterpret_cast<const ProtectionSpace*>(badHost.bytes), &second.space);
+    });
+
+    RawStorage badChain{};
+    std::memcpy(badChain.bytes, &first.space, sizeof(ProtectionSpace));
+    NKWebKit::WebCoreAbi::CertificateChain guardChain{reinterpret_cast<ByteVector*>(pages.Guard()), 2, 2};
+    std::memcpy(badChain.bytes + offsetof(ProtectionSpace, certificateInfo) + offsetof(NKWebKit::WebCoreAbi::CertificateInfo, certificateChain),
+        &guardChain, sizeof(guardChain));
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(
+            reinterpret_cast<const ProtectionSpace*>(badChain.bytes), &second.space);
+    });
+
+    RawStorage badKey{};
+    std::memcpy(badKey.bytes, &first.space, sizeof(ProtectionSpace));
+    ByteVector guardKey{pages.Guard(), 2, 2};
+    std::memcpy(badKey.bytes + offsetof(ProtectionSpace, certificateInfo) + offsetof(NKWebKit::WebCoreAbi::CertificateInfo, privateKey),
+        &guardKey, sizeof(guardKey));
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(
+            reinterpret_cast<const ProtectionSpace*>(badKey.bytes), &second.space);
+    });
+
+    RawStorage badKeyCap{};
+    std::memcpy(badKeyCap.bytes, &first.space, sizeof(ProtectionSpace));
+    ByteVector invalidCapKey{nullptr, 1, 2};
+    std::memcpy(badKeyCap.bytes + offsetof(ProtectionSpace, certificateInfo) + offsetof(NKWebKit::WebCoreAbi::CertificateInfo, privateKey),
+        &invalidCapKey, sizeof(invalidCapKey));
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(
+            reinterpret_cast<const ProtectionSpace*>(badKeyCap.bytes), &second.space);
+    });
+
+    Require(errno == EAGAIN);
+}
+
 }  // namespace
 
 int main() {
     TestTranscripts();
     TestKnownCases();
     TestNullArguments();
+    TestGuardedPointers();
     return 0;
 }

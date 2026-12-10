@@ -724,8 +724,10 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
         return stream.release();
     }
     std::filesystem::path fpath;
-    if (const int error = ResolvePathError_nid_no_patch(filename, fpath, false, true)) { errno = error; return nullptr; }
+    if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
     if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
+    if (parsed->native.front() != 'r')
+        if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(OpenNative(fpath, parsed->native), std::fclose);
     if (!handle) {
         const int hostError = errno;
@@ -1052,6 +1054,93 @@ void APS5_VABI fcloseall_nid_postfix() {
     }
 }
 
+void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_postfix(void* self) {
+    struct Virtuals {
+        const void* beforeSetBuffer[3];
+        void* (APS5_VABI *setBuffer)(void*, char*, std::int64_t);
+        const void* beforeSync[2];
+        int (APS5_VABI *sync)(void*);
+    };
+    struct FileBuffer {
+        const Virtuals* vtable;
+        std::byte bufferState[0x70];
+        FileStream* file;
+    };
+    static_assert(offsetof(Virtuals, setBuffer) == 0x18 && offsetof(Virtuals, sync) == 0x30);
+    static_assert(offsetof(FileBuffer, file) == 0x78);
+
+    auto* const buffer = static_cast<FileBuffer*>(self);
+    FileBuffer state{};
+    if (!GuestCopyIn_nid_no_patch(&state, buffer, sizeof(state)))
+        throw std::invalid_argument("libc++ filebuf: unreadable buffer");
+    if (state.file == nullptr)
+        return nullptr;
+
+    {
+        const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+        if (!access.Open() || !GuestWritable_nid_no_patch(&buffer->file, sizeof(buffer->file)))
+            throw std::invalid_argument("libc++ filebuf: unwritable file field");
+    }
+
+    const auto readVirtuals = [](const Virtuals* vtable) {
+        Virtuals methods{};
+        if (!GuestCopyIn_nid_no_patch(&methods, vtable, sizeof(methods)))
+            throw std::invalid_argument("libc++ filebuf: unreadable virtual table");
+        return methods;
+    };
+    const auto methods = readVirtuals(state.vtable);
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(methods.sync)))
+        throw std::invalid_argument("libc++ filebuf: invalid sync method");
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(methods.setBuffer)))
+        throw std::invalid_argument("libc++ filebuf: invalid setbuf method");
+
+    const auto closeFile = [&] {
+        {
+            const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+            if (!access.Open() || !GuestWritable_nid_no_patch(&buffer->file, sizeof(buffer->file)))
+                throw std::invalid_argument("libc++ filebuf: unwritable file field");
+            FileStream* current = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&current, &buffer->file, sizeof(current)) || current != state.file)
+                throw std::invalid_argument("libc++ filebuf: file changed during synchronization");
+            FileStream* const empty = nullptr;
+            std::memcpy(&buffer->file, &empty, sizeof(empty));
+        }
+        try {
+            return fclose_nid_postfix(state.file);
+        } catch (...) {
+            const FileStreamOperation_nid_no_patch operation(state.file);
+            if (operation.Open()) {
+                const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+                FileStream* current = nullptr;
+                if (access.Open() && GuestCopyIn_nid_no_patch(&current, &buffer->file, sizeof(current)) && current == nullptr)
+                    std::memcpy(&buffer->file, &state.file, sizeof(state.file));
+            }
+            throw;
+        }
+    };
+
+    int syncResult;
+    try {
+        syncResult = methods.sync(self);
+    } catch (...) {
+        try {
+            closeFile();
+        } catch (...) {
+        }
+        throw;
+    }
+    const int closeResult = closeFile();
+
+    const Virtuals* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, &buffer->vtable, sizeof(vtable)))
+        throw std::invalid_argument("libc++ filebuf: unreadable virtual table pointer");
+    const auto setBuffer = readVirtuals(vtable).setBuffer;
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(setBuffer)))
+        throw std::invalid_argument("libc++ filebuf: invalid setbuf method");
+    setBuffer(self, nullptr, 0);
+    return syncResult == 0 && closeResult == 0 ? self : nullptr;
+}
+
 FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const char* filename, int mode, int protection) {
     static_cast<void>(protection);
     constexpr int In = 0x01, Out = 0x02, Ate = 0x04, App = 0x08, Trunc = 0x10, Nocreate = 0x20, Noreplace = 0x40,
@@ -1074,6 +1163,80 @@ FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const 
     fclose_nid_postfix(stream);
 
     return nullptr;
+}
+
+void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix(
+    void* self, const char* filename, std::uint32_t mode) {
+    struct FileBuffer {
+        std::byte prefix[0x78];
+        FileStream* file;
+        std::byte bufferState[0x108];
+        std::uint32_t mode;
+    };
+    static_assert(offsetof(FileBuffer, file) == 0x78 && offsetof(FileBuffer, mode) == 0x188);
+
+    auto* const state = static_cast<FileBuffer*>(self);
+    FileStream* current = nullptr;
+    if (state == nullptr || !GuestCopyIn_nid_no_patch(&current, &state->file, sizeof(current)))
+        throw std::invalid_argument("libc++ filebuf: unreadable file field");
+    if (current != nullptr)
+        return nullptr;
+
+    constexpr std::uint32_t App = 0x01, Ate = 0x02, Binary = 0x04, In = 0x08, Out = 0x10,
+        Trunc = 0x20, Noreplace = 0x40;
+    constexpr std::pair<std::uint32_t, const char*> modes[]{
+        {App, "a"}, {App | Binary, "ab"}, {In, "r"}, {In | App, "a+"},
+        {In | Binary, "rb"}, {In | App | Binary, "a+b"},
+        {Out, "w"}, {Out | App, "a"}, {Out | Binary, "wb"}, {Out | App | Binary, "ab"},
+        {In | Out, "r+"}, {In | Out | App, "a+"},
+        {In | Out | Binary, "r+b"}, {In | Out | App | Binary, "a+b"},
+        {Out | Trunc, "w"}, {Out | Trunc | Binary, "wb"},
+        {In | Out | Trunc, "w+"}, {In | Out | Trunc | Binary, "w+b"},
+        {Out | Noreplace, "wx"}, {Out | Noreplace | Binary, "wbx"},
+        {Out | Trunc | Noreplace, "wx"}, {Out | Trunc | Noreplace | Binary, "wbx"},
+        {In | Out | Trunc | Noreplace, "w+x"}, {In | Out | Trunc | Noreplace | Binary, "w+bx"},
+    };
+    const char* openMode = nullptr;
+    for (const auto& [flags, name] : modes) {
+        if (flags == (mode & ~Ate)) {
+            openMode = name;
+            break;
+        }
+    }
+    if (openMode == nullptr)
+        return nullptr;
+
+    const GuestArena::HostWrite fileAccess(&state->file, sizeof(state->file));
+    const GuestArena::HostWrite modeAccess(&state->mode, sizeof(state->mode));
+    if (!fileAccess.Open() || !modeAccess.Open() ||
+        !GuestWritable_nid_no_patch(&state->file, sizeof(state->file)) ||
+        !GuestWritable_nid_no_patch(&state->mode, sizeof(state->mode)))
+        throw std::invalid_argument("libc++ filebuf: unwritable open state");
+
+    std::unique_ptr<FileStream, decltype(&fclose_nid_postfix)> file{
+        fopen_nid_postfix(filename, openMode), &fclose_nid_postfix,
+    };
+    if (!file)
+        return nullptr;
+
+    std::memcpy(&state->mode, &mode, sizeof(mode));
+    if ((mode & Ate) != 0 && fseek_nid_postfix(file.get(), 0, SEEK_END) != 0)
+        return nullptr;
+
+    auto* const opened = file.get();
+    std::memcpy(&state->file, &opened, sizeof(opened));
+    file.release();
+    return self;
+}
+
+FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filename, int mode, int protection) {
+    constexpr int Out = 0x02, App = 0x08, Binary = 0x20, Nocreate = 0x40, Noreplace = 0x80;
+    constexpr int Common = Binary - 1;
+    if ((mode & ~(Common | Binary | Nocreate | Noreplace)) != 0 ||
+        ((mode & Noreplace) != 0 && (mode & (Out | App)) == 0)) return nullptr;
+    const int legacyMode = (mode & Common) | ((mode & Binary) != 0 ? 0x80 : 0) |
+        ((mode & Nocreate) != 0 ? 0x20 : 0) | ((mode & Noreplace) != 0 ? 0x40 : 0);
+    return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(filename, legacyMode, protection);
 }
 
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
@@ -1189,6 +1352,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) { errno = 22; return -1; }
+    if (origin == SEEK_SET && offset == -1) return -1;
 #ifdef _WIN32
     auto* native = GetNativeStream(stream);
     if (IsPipeStream(native)) { errno = 29; return -1; }
@@ -1203,7 +1367,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
 #endif
     const int nativeError = errno;
     stream->SyncStatus();
-    if (result) errno = nativeError == EOVERFLOW ? 84 : nativeError;
+    if (result) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
     else stream->SetLowSurrogate(0);
     return result;
 }
@@ -1273,7 +1437,7 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
     if (!str) throw std::runtime_error("fputs: null string");
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return -1; }
+    if (stream && !operation.Open()) return -1;
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     if (*str != '\0' && !stream->SwitchToWriting()) return -1;
@@ -1370,6 +1534,31 @@ void* APS5_VABI reallocarray_nid_postfix(void* ptr, size_t nmemb, size_t size) {
     return realloc_nid_postfix(ptr, nmemb * size);
 }
 
+static bool CopyGuestRange(void* destination, const void* source, std::size_t bytes) {
+    try {
+        return GuestCopyIn_nid_no_patch(destination, source, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool ZeroGuestBuffer(void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    if (bytes > UINTPTR_MAX - start) return false;
+    unsigned char zeros[4096] = {};
+    for (std::size_t offset = 0; offset < bytes;) {
+        const std::size_t step = std::min<std::size_t>(sizeof(zeros), bytes - offset);
+        try {
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(start + offset), zeros, step)) return false;
+        } catch (...) {
+            return false;
+        }
+        offset += step;
+    }
+    return true;
+}
+
 /*
  * Copyright (c) 2008, 2017 Otto Moerbeek <otto@drijf.net>
  *
@@ -1404,8 +1593,15 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
     if (newsize <= oldsize) {
         const size_t d = oldsize - newsize;
         if (d < oldsize / 2 && d < 16384) {
-            auto* bytes = static_cast<volatile unsigned char*>(ptr);
-            for (size_t index = 0; index < d; ++index) bytes[newsize + index] = 0;
+            const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+            if (d != 0 && newsize > UINTPTR_MAX - address) {
+                errno = 14;
+                return nullptr;
+            }
+            if (!ZeroGuestBuffer(reinterpret_cast<void*>(address + newsize), d)) {
+                errno = 14;
+                return nullptr;
+            }
             return ptr;
         }
     }
@@ -1414,14 +1610,35 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
         errno = 12;
         return nullptr;
     }
+    struct NewAllocation {
+        void* pointer;
+        ~NewAllocation() noexcept {
+            if (!pointer) return;
+            const int savedErrno = errno;
+            try {
+                free_nid_postfix(pointer);
+            } catch (...) {
+            }
+            errno = savedErrno;
+        }
+    } allocation{newptr};
     if (newsize > oldsize) {
-        std::memcpy(newptr, ptr, oldsize);
+        if (oldsize != 0 && !CopyGuestRange(newptr, ptr, oldsize)) {
+            errno = 14;
+            return nullptr;
+        }
         std::memset(static_cast<char*>(newptr) + oldsize, 0, newsize - oldsize);
     } else {
-        std::memcpy(newptr, ptr, newsize);
+        if (newsize != 0 && !CopyGuestRange(newptr, ptr, newsize)) {
+            errno = 14;
+            return nullptr;
+        }
     }
-    auto* oldbytes = static_cast<volatile unsigned char*>(ptr);
-    for (size_t index = 0; index < oldsize; ++index) oldbytes[index] = 0;
+    if (!ZeroGuestBuffer(ptr, oldsize)) {
+        errno = 14;
+        return nullptr;
+    }
+    allocation.pointer = nullptr;
     free_nid_postfix(ptr);
     return newptr;
 }
@@ -1465,6 +1682,10 @@ void* APS5_VABI calloc_nid_postfix(size_t count, size_t size) {
         return nullptr;
     }
     return defaultHeapAllocation(count * size, 0, allocate);
+}
+
+void* APS5_VABI __std_calloc_crt_nid_postfix(size_t count, size_t size) {
+    return calloc_nid_postfix(count, size);
 }
 
 int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_t size) {
