@@ -245,6 +245,8 @@ struct TextureCache {
     SampledPressure sampledPressure = SampledPressure::Healthy;
     std::optional<std::uint32_t> budgetHeap;
     std::uint64_t sampledReclaimCredit = 0;
+    std::uint64_t sampledReclaimBudget = 0;
+    std::uint64_t sampledReclaimCharge = 0;
     std::uint64_t hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
     std::chrono::steady_clock::time_point budgetRead{};
     std::uint64_t budget = 0;
@@ -848,10 +850,12 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
             reported.emplace(context.ReportedBudget());
             cached.device = context.physical;
             cached.read = now;
-            const auto sampled = SampledTextureMemory();
+            const auto budgetMemory = context.BudgetMemory();
+            const auto heap = largestDeviceLocalHeap(budgetMemory);
+            const auto sampled = heap ? SampledTextureMemory(context.device)[*heap] : SampledTextureMemory();
             const auto storage = storageCacheBytes();
             const auto owned = UsageWithoutHostImports(context.memory, *reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
-            snapshot = CalculateStorageTextureBudget(context.BudgetMemory(), &owned, sampled, storage, demandBudget());
+            snapshot = CalculateStorageTextureBudget(budgetMemory, &owned, sampled, storage, demandBudget());
             cached.budget = snapshot.selectedBudget;
             cached.ceiling = snapshot.ceiling;
             cached.calculatedAt = std::chrono::steady_clock::now();
@@ -963,7 +967,13 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     if (observe) state = SampledPressure::Observed;
     if (reclaimed != 0) state = SampledPressure::Reclaiming;
     cache.sampledPressure = state;
-    const auto previousCredit = fresh || cache.budgetHeap != heap || !poolCanReclaim ? 0 : cache.sampledReclaimCredit;
+    const auto storedCredit = fresh || cache.budgetHeap != heap || !poolCanReclaim ? 0 : cache.sampledReclaimCredit;
+    const auto beforeReclaim = addBudgetBytes(initialBudget, cache.sampledReclaimCharge);
+    const auto previousCredit = std::min(storedCredit, beforeReclaim - std::min(beforeReclaim, addBudgetBytes(initialReserved, cache.sampledReclaimBudget)));
+    if (previousCredit == 0) {
+        cache.sampledReclaimBudget = initialBudget;
+        cache.sampledReclaimCharge = initialReserved;
+    }
     const auto retentionHeadroom = (previousCredit != 0 || reclaimed != 0) ? context.bufferPool->IdleDeviceRetentionHeadroom(*heap) : 0;
     cache.hostAdmissionBudget = granted == 0 ? budget : limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
     const auto reducedCharge = initialReserved - std::min(initialReserved, reserved);
