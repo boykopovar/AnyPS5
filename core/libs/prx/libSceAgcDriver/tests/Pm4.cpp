@@ -54,6 +54,8 @@
 
 namespace {
 
+std::chrono::steady_clock::time_point mainStart;
+
 void check(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
 }
@@ -1652,7 +1654,7 @@ void testGcnReleaseMemSystemCounter() {
     const auto label = AgcDriver::Pm4::DecodeLabelWrite(release);
     const auto stores = AgcDriver::Pm4::DecodeStores(release);
     ShaderRecompiler::SetGcnGuestShaders(false);
-    check(first < 60ull * 800000000ull, "the GCN DATA_SEL 4 counter did not start near zero");
+    check(first >= ticks(firstStart - mainStart) && first <= ticks(firstEnd - mainStart) + 60ull * 800000000ull, "the GCN DATA_SEL 4 counter did not start within 60 s before main");
     check(second - first + 1 >= ticks(secondStart - firstEnd) && second - first <= ticks(secondEnd - firstStart) + 1, "the GCN DATA_SEL 4 counter does not advance at 800 MHz");
     check(label.has_value() && label->Bytes().size() == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not resolve as an 8-byte label");
     check(stores.size() == 1 && stores[0].value == AgcDriver::Pm4::PacketStore::Value::RunTime && stores[0].bytes == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not decode as an 8-byte run-time store");
@@ -1721,6 +1723,102 @@ void testGcnIndirectDrawLocations() {
     execute(state, makePacket(0x11, {1, 0x5d87fc40, 0x10}));
     const auto draw = AgcDriver::Pm4::ResolveDraw(makePacket(0x24, {0, 0x50, 0xd3, 2}), state);
     check(draw.indirect.has_value() && draw.indirect->baseVertexLocation == 0x50 && draw.indirect->startInstanceLocation == 0xd3, "a GCN indirect draw did not keep its VS and ES user-data register locations");
+}
+
+void testGcnReachedBufferLowering() {
+    alignas(8) static std::array<std::uint32_t, 6> labels{};
+    const auto load = [](std::size_t index) { return std::atomic_ref<std::uint32_t>(labels[index]).load(); };
+    const auto eop = [](std::uint32_t& label, std::uint32_t value, std::uint32_t interrupt, std::uint32_t flags = 0) {
+        return makePacket(0x47, {0x00038514u, low(&label), (1u << 29u) | (interrupt << 24u) | high(&label), value, 0}, flags);
+    };
+    const auto eos = [](std::uint32_t& label, std::uint32_t value) { return makePacket(0x48, {0x0000062fu, low(&label), (2u << 29u) | high(&label), value}); };
+    const auto release = [](std::uint32_t& label, std::uint32_t value) {
+        return makePacket(0x49, {0x0001062fu, (1u << 29u) | (2u << 24u), low(&label), high(&label), value, 0}, 2u);
+    };
+    const auto surfaceSync = makePacket(0x43, {0x00c58000u, 0xffffffffu, 0, 10});
+    const auto tagRead = makePacket(0x50, {0, 0, 0, 0xc08bu * 4u, 0, (1u << 27u) | (1u << 29u) | 4u});
+    const auto quietRelease = makePacket(0x49, {0x0000062fu, 0, 0, 0, 0, 0});
+    const auto eightWordRelease = makePacket(0x49, {0x0000062fu, 0, 0, 0, 0, 0, 0});
+    check(AgcDriver::Pm4::GcnReleaseRunsAsWritten(quietRelease), "a seven-dword RELEASE_MEM without an interrupt did not run as written");
+    check(!AgcDriver::Pm4::GcnReleaseRunsAsWritten(std::span(quietRelease).first(3)) && !AgcDriver::Pm4::GcnReleaseRunsAsWritten(eightWordRelease), "GcnReleaseRunsAsWritten answered for a packet that is not seven dwords");
+    const auto called = joinPackets({eop(labels[0], 0x11, 0), eos(labels[1], 0x22), surfaceSync, tagRead, release(labels[2], 0x33), eop(labels[3], 0x44, 2)});
+    auto refused = indirectBuffer(called);
+    expectFailure([&] { submitWords(refused); }, "guest cache actions, GPU events and interrupt delivery are not implemented");
+    AgcDriverWaitIdle_nid_postfix();
+    check(load(0) == 0, "a rejected PS5 submission ran a called EVENT_WRITE_EOP");
+    struct GcnGuest {
+        GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(true); }
+        ~GcnGuest() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    } gcn;
+    for (const auto queue : {0u, 0x20u}) {
+        labels.fill(0);
+        auto words = indirectBuffer(called);
+        submitWords(words, queue);
+        AgcDriverWaitIdle_nid_postfix();
+        check(load(0) == 0x11 && load(1) == 0x22 && load(2) == 0x33 && load(3) == 0x44, "the GCN packets of a called buffer did not run as GNM lowers them");
+        labels.fill(0);
+        const auto tail = release(labels[4], 0x55);
+        const auto chained = joinPackets({eop(labels[0], 0x11, 0), indirectBuffer(tail, true), writeWord(labels[5], 0x66)});
+        words = indirectBuffer(chained);
+        submitWords(words, queue);
+        AgcDriverWaitIdle_nid_postfix();
+        check(load(0) == 0x11 && load(4) == 0x55 && load(5) == 0, "the GCN packets of a chained buffer did not run as GNM lowers them");
+    }
+    labels.fill(0);
+    static std::vector<std::uint32_t> rewound;
+    rewound = joinPackets({eop(labels[0], 0x11, 0), makePacket(0x59, {0}), writeWord(labels[5], 0x66)});
+    auto words = indirectBuffer(rewound);
+    submitWords(words);
+    for (int wait = 0; wait < 200 && load(0) != 0x11; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    check(load(0) == 0x11 && load(5) == 0, "a called buffer with a lowered packet did not stop at its REWIND");
+    std::atomic_ref<std::uint32_t>(rewound[7]).store(0x80000000u);
+    AgcDriverWaitIdle_nid_postfix();
+    check(load(5) == 0x66, "the tail of a REWIND in a called buffer did not run once the title released it");
+    labels.fill(0);
+    static std::vector<std::uint32_t> rewritten;
+    rewritten = joinPackets({eop(labels[0], 0x11, 0), writeWord(labels[5], 0x66)});
+    const auto replacement = writeWord(labels[5], 0x77);
+    auto rewrite = makePacket(0x37, {0x00100200u, low(&rewritten[6]), high(&rewritten[6])});
+    rewrite.insert(rewrite.end(), replacement.begin(), replacement.end());
+    rewrite[0] += static_cast<std::uint32_t>(replacement.size()) << 16u;
+    words = joinPackets({rewrite, indirectBuffer(rewritten)});
+    submitWords(words);
+    AgcDriverWaitIdle_nid_postfix();
+    check(load(0) == 0x11 && load(5) == 0x77, "a called buffer with a lowered packet ran as copied after a packet before it rewrote it");
+    labels.fill(0);
+    static std::vector<std::uint32_t> inner;
+    static std::vector<std::uint32_t> outer;
+    inner = writeWord(labels[3], 0x33);
+    outer = joinPackets({eop(labels[0], 0x11, 0), eos(labels[1], 0x22), indirectBuffer(inner), writeWord(labels[5], 0x66)});
+    words = joinPackets({writeWord(inner[4], 0x55), indirectBuffer(outer)});
+    submitWords(words);
+    AgcDriverWaitIdle_nid_postfix();
+    check(load(0) == 0x11 && load(1) == 0x22 && load(3) == 0x55 && load(5) == 0x66, "a buffer called by a buffer with lowered packets ran as copied after a packet before it rewrote it");
+    labels.fill(0);
+    const auto unlowered = joinPackets({makePacket(0x37, {0x00100200u, low(&labels[0]), high(&labels[0]), 0x12, 0x13}), writeWord(labels[2], 0x14)});
+    auto rewriteOuter = makePacket(0x37, {0x00100200u, low(outer.data()), high(outer.data())});
+    rewriteOuter.insert(rewriteOuter.end(), unlowered.begin(), unlowered.end());
+    rewriteOuter[0] += static_cast<std::uint32_t>(unlowered.size()) << 16u;
+    words = joinPackets({rewriteOuter, writeWord(inner[4], 0x99), indirectBuffer(outer)});
+    submitWords(words);
+    AgcDriverWaitIdle_nid_postfix();
+    check(load(0) == 0x12 && load(1) == 0x13 && load(2) == 0x14 && load(3) == 0x99, "a called buffer with lowered packets and a call ran as copied after a packet before it rewrote it");
+    check(load(5) == 0x66, "a reread of a called buffer kept the segment of the buffer it calls");
+    labels.fill(0);
+    static std::vector<std::uint32_t> leading;
+    leading = joinPackets({indirectBuffer(inner), eop(labels[0], 0x11, 0)});
+    words = joinPackets({writeWord(leading[8], 0x12), writeWord(inner[4], 0x55), indirectBuffer(leading)});
+    submitWords(words);
+    AgcDriverWaitIdle_nid_postfix();
+    check(load(0) == 0x12 && load(3) == 0x55, "a called buffer that starts with a call was not reread before the buffer it calls");
+    const auto predicatedTarget = eop(labels[0], 0x11, 0, 1u);
+    auto predicated = indirectBuffer(predicatedTarget);
+    expectFailure([&] { submitWords(predicated); }, "guest cache actions, GPU events and interrupt delivery are not implemented");
+    const auto counterTarget = makePacket(0x84, {0});
+    auto counter = indirectBuffer(counterTarget);
+    expectFailure([&] { submitWords(counter); }, "separate CE/DE execution and counter synchronization are not implemented");
+    AgcDriverWaitIdle_nid_postfix();
 }
 
 void testMemSemaphore() {
@@ -3484,6 +3582,7 @@ void testPredicatedIndirectBufferKeepsBusyPipeline() {
 }
 
 int main(int argc, char** argv) {
+    mainStart = std::chrono::steady_clock::now();
     try {
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();
@@ -3563,6 +3662,7 @@ int main(int argc, char** argv) {
         testGcnReleaseMemSystemCounter();
         testGcnCalledBufferPacketForms();
         testGcnIndirectDrawLocations();
+        testGcnReachedBufferLowering();
         testAcquireMem();
         testConditionalWrite();
         testConditionalWriteSubmission();

@@ -25,6 +25,7 @@
  */
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/StorageMapExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
@@ -89,7 +90,8 @@ T ReadGuestValue(const T* pointer, const char* function) {
 template <typename T>
 void RequireWritableGuestValue(T* pointer, const char* function) {
     const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(pointer, sizeof(T));
+    const GuestArena::HostWrite guard(pointer, sizeof(T));
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(pointer, sizeof(T));
     errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }

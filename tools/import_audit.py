@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -972,8 +973,13 @@ def always_stub_calls(text):
     for name, bodies in wrapper_bodies.items():
         if name not in possible:
             continue
-        for body in bodies:
-            helpers.setdefault(name, []).extend(variant_calls(body))
+        variants = []
+        for targets in itertools.chain.from_iterable([variant_calls(body) for body in bodies]):
+            if not targets & possible:
+                break
+            variants.append(targets)
+        else:
+            helpers[name] = variants
     calls = {progress.STUB}
     while True:
         found = {name for name, bodies in helpers.items() if name not in calls and all(targets & calls for targets in bodies)}
@@ -1342,6 +1348,8 @@ def attach_names(records, names):
 
 
 def windows_extended_path(path):
+    if os.fspath(path).startswith(("\\\\?\\", "\\\\.\\")):
+        return os.fspath(path)
     absolute = os.path.abspath(path).replace("/", "\\")
     if absolute.startswith("\\\\"):
         return "\\\\?\\UNC\\" + absolute[2:]
@@ -1372,11 +1380,11 @@ def write_json(path, result):
 
 def git_stamp(source=ROOT):
     try:
-        commit = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        commit = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None, None
     try:
-        dirty = bool(subprocess.run(["git", "-C", str(source), "status", "--porcelain"], capture_output=True, text=True, check=True).stdout.strip())
+        dirty = bool(subprocess.run(["git", "-C", str(source), "status", "--porcelain"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout.strip())
     except (OSError, subprocess.CalledProcessError):
         dirty = None
     return commit, dirty

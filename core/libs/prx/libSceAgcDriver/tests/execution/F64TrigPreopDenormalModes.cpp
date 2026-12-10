@@ -153,7 +153,7 @@ std::string Hex(std::uint32_t value) {
     return text;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t denorm) {
+std::uint32_t Run(AgcDriver::VulkanDevice& device, std::uint32_t denorm, bool flushed) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) std::copy(std::begin(Rows[tid]), std::end(Rows[tid]), Input.begin() + tid * Inputs);
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
@@ -175,13 +175,21 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t denorm) {
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+    std::uint32_t skipped = 0;
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto pack = [&](const std::uint32_t* words) { return words[0] | (static_cast<std::uint64_t>(words[1]) << 32u); };
         for (std::uint32_t word = 0; word < Results; ++word) {
             const auto actual = Output[tid * Results + word];
             const auto expected = Expected[denorm][tid][word];
-            Require(actual == expected, "v_trig_preop_f64 f64 denormal mode " + std::to_string(denorm) + ": lane " + std::to_string(tid) + " word " + std::to_string(word) + " is " + Hex(actual) + ", expected " + Hex(expected));
+            if (actual == expected) continue;
+            const std::string message = "v_trig_preop_f64 f64 denormal mode " + std::to_string(denorm) + ": lane " + std::to_string(tid) + " word " + std::to_string(word) + " is " + Hex(actual) + ", expected " + Hex(expected);
+            const std::uint64_t wanted = pack(&Expected[denorm][tid][word & ~1u]);
+            Require(flushed && (IsF64Denormal(pack(Rows[tid])) || IsF64Denormal(wanted)) && !IsF64Nan(wanted), message);
+            std::printf("skipped %s, the device flushes f64 denormals without DenormPreserve support\n", message.c_str());
+            ++skipped;
         }
     }
+    return skipped;
 }
 
 }
@@ -194,7 +202,13 @@ int main() {
             std::puts("skipped, the device has no shaderFloat64");
             return VulkanTestSkipped;
         }
-        for (std::uint32_t denorm = 0; denorm < 4u; ++denorm) Run(*device, denorm);
+        const bool flushed = F64DenormalsFlushed(*device);
+        std::uint32_t skipped = 0;
+        for (std::uint32_t denorm = 0; denorm < 4u; ++denorm) skipped += Run(*device, denorm, flushed);
+        if (skipped != 0u) {
+            std::printf("skipped, the device flushes f64 denormals without DenormPreserve support, %u results not checked\n", skipped);
+            return VulkanTestSkipped;
+        }
         std::puts("f64 trig preop denormal mode tests passed");
         return 0;
     } catch (const std::exception& error) {

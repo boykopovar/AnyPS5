@@ -5,18 +5,20 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import package_headers
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_FILES = ("index.html", "app.css", "app.mjs", "archive.mjs", "batch.mjs", "failure-report.mjs", "i18n.mjs", "output-directory.mjs", "worker.mjs",
-             "native/relinker_wasm.mjs", "native/relinker_wasm.wasm")
+             "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "LICENSE")
 
 
 def resolve_release_path(path):
@@ -71,9 +73,13 @@ def tracy_runtime(platform, build):
     return clients
 
 
+def linux_sanitizer_build(platform, build):
+    return platform == "linux" and any(cmake_option(build, name) for name in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"))
+
+
 def native_auxiliary_runtimes(platform, build):
     names = {"linux": ("libmimalloc.so",), "windows": ("mimalloc.dll", "mimalloc-redirect.dll"), "macos": ("libmimalloc.dylib",)}[platform]
-    if platform == "linux" and any(cmake_option(build, name) for name in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN")):
+    if linux_sanitizer_build(platform, build):
         names = ()
     return [build / "core/libs/libs" / name for name in names] + tracy_runtime(platform, build)
 
@@ -152,12 +158,20 @@ def package(platform, build, output, version):
     epoch = package_headers.source_date_epoch()
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
     expected = {f"{directory.name}.prx" for directory in (ROOT / "core/libs/prx").iterdir() if directory.is_dir() and not directory.name.startswith(".")}
+    if linux_sanitizer_build(platform, build):
+        expected.discard("libSceAddressSanitizer.prx")
     missing = expected - {library.name for library in libraries}
     if missing:
         raise RuntimeError(f"Missing patched libraries: {', '.join(sorted(missing))}")
     executable = "relinker.exe" if platform == "windows" else "relinker"
     files = [library for library in libraries if library.name in expected]
     licenses = []
+    if "libSceJemspace.prx" in expected:
+        licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
+    if "libcurl.prx" in expected:
+        licenses.append((ROOT / "3rdparty/curl/COPYING", "libs/licenses/curl.txt"))
+    if expected & {"libcurl.prx", "libSceHttp2.prx"}:
+        licenses.append((ROOT / "3rdparty/nghttp2/COPYING", "libs/licenses/nghttp2.txt"))
     if "libharfbuzz.prx" in expected:
         licenses.append((ROOT / "3rdparty/harfbuzz/COPYING", "libs/licenses/harfbuzz.txt"))
         licenses.append((ROOT / "3rdparty/harfbuzz/src/ms-use/COPYING", "libs/licenses/harfbuzz-ms-use.txt"))
@@ -172,6 +186,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/libfvad/PATENTS", "libs/licenses/libfvad-patents.txt"))
         licenses.append((ROOT / "3rdparty/libyuv/LICENSE", "libs/licenses/libyuv.txt"))
         licenses.append((ROOT / "3rdparty/libyuv/PATENTS", "libs/licenses/libyuv-patents.txt"))
+    if "libSceIcu.prx" in expected:
+        licenses.append((ROOT / "3rdparty/icu/LICENSE", "libs/licenses/icu.txt"))
     if "libSceAjm.native.prx" in expected:
         licenses.append((ROOT / "3rdparty/vgmstream/COPYING", "libs/licenses/vgmstream.txt"))
     if "libSceVorbisDec.prx" in expected:
@@ -181,15 +197,32 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/opus/COPYING", "libs/licenses/opus.txt"))
     if "libSceNKWebKit.prx" in expected:
         licenses.append((ROOT / "3rdparty/quickjs/LICENSE", "libs/licenses/quickjs.txt"))
+    needs_jpeg_notices = bool(expected & {"libSceAgcDriver.prx", "libSceImageUtil.prx", "libSceJpegDec.prx",
+                                          "libSceJpegEnc.prx", "libSceJpegParser.prx",
+                                          "libSceNKWebKitRequirements.prx", "libSceZlib.prx"})
+    if needs_jpeg_notices:
+        for name in ("LICENSE.md", "README.ijg"):
+            licenses.append((ROOT / "3rdparty/libjpeg-turbo" / name, "libs/licenses/libjpeg-turbo/" + name))
     if "libSceNKWebKitRequirements.prx" in expected:
-        licenses.append((ROOT / "3rdparty/sqlite/LICENSE.md", "libs/licenses/sqlite.txt"))
-        licenses.append((ROOT / "3rdparty/libwpe/COPYING", "libs/licenses/libwpe.txt"))
+        licenses.extend((ROOT / "3rdparty" / source, "libs/licenses/" + destination) for source, destination in (
+            ("sqlite/LICENSE.md", "sqlite.txt"),
+            ("libwpe/COPYING", "libwpe.txt"),
+            ("libpsl/COPYING", "libpsl/COPYING"),
+            ("libpsl/src/LICENSE.chromium", "libpsl/LICENSE.chromium"),
+            ("libpsl/list/LICENSE", "libpsl/list/LICENSE"),
+            ("libpsl/list/public_suffix_list.dat", "libpsl/list/public_suffix_list.dat"),
+            ("libxml2/Copyright", "libxml2/Copyright"),
+        ))
+        notices = ROOT / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt"
+        licenses.append((notices, "libs/licenses/libxml2/NOTICES.txt"))
     if "libfontconfig.prx" in expected:
         licenses.append((ROOT / "3rdparty/fontconfig/COPYING", "libs/licenses/fontconfig.txt"))
         licenses.append((ROOT / "core/libs/prx/libfontconfig/Unicode-LICENSE.txt", "libs/licenses/fontconfig-unicode.txt"))
     if platform == "windows":
         runtime = windows_runtime(build)
         files.extend(runtime / name for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"))
+        winpthreads_notice = ROOT / "core/libs/Winpthreads-COPYING.txt"
+        licenses.append((winpthreads_notice, "libs/licenses/winpthreads.txt"))
     licenses.append((ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt"))
     if expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx", "libSceVdecCore.prx", "libSceVideodec2.prx"}:
         ffmpeg_manifest = build / "release-ffmpeg-notices.txt"
@@ -231,6 +264,9 @@ def package(platform, build, output, version):
         f"prx-{platform}-unpatched-{version}": unpatched,
     }
     names = [stem + suffix for stem in archives for suffix in (".zip", ".tar.gz")] + [asset]
+    if platform == "windows":
+        companion = asset + ".winpthreads-license.txt"
+        names.append(companion)
     for name in names:
         destination = output / name
         if destination.exists() and not destination.is_file():
@@ -249,18 +285,130 @@ def package(platform, build, output, version):
             with attribution.open("w", encoding="utf-8", newline="\n") as notice:
                 notice.write("This software is based in part on the work of the FreeType Team.\nhttps://freetype.org/\n")
             licenses.append((attribution, "libs/licenses/freetype-attribution.txt"))
+        if needs_jpeg_notices:
+            jpeg_attribution = staging / "jpeg-attribution.txt"
+            with jpeg_attribution.open("w", encoding="utf-8", newline="\n") as notice:
+                notice.write("This software is based in part on the work of the Independent JPEG Group.\n")
+            licenses.append((jpeg_attribution, "libs/licenses/libjpeg-turbo/attribution.txt"))
         for stem, entries in archives.items():
             with zipfile.ZipFile(staging / (stem + ".zip"), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
                 for source, destination in entries + licenses:
                     add_zip_file(archive, source, destination, epoch)
             write_tar_archive(staging / (stem + ".tar.gz"), entries + licenses, epoch)
         shutil.copy2(binary, staging / asset)
+        if platform == "windows":
+            shutil.copy2(winpthreads_notice, staging / companion)
         if needs_freetype_notices:
             attribution.unlink()
+        if needs_jpeg_notices:
+            jpeg_attribution.unlink()
         promote_native_assets(staging, output)
 
 
-def collect_docs(source, output):
+def release_link_targets(revision):
+    git = ["git", "-C", str(ROOT)]
+    tree = subprocess.check_output([*git, "ls-tree", "-rzt", revision], encoding="utf-8")
+    directories = {"."}
+    commits = {}
+    for item in tree.split("\0"):
+        if item.startswith("040000 tree "):
+            directories.add(item.split("\t", 1)[1])
+        elif item.startswith("160000 commit "):
+            metadata, path = item.split("\t", 1)
+            commits[path] = metadata.rsplit(" ", 1)[1]
+    if not commits:
+        return directories, {}
+    config = subprocess.check_output(
+        [*git, "config", "--blob", f"{revision}:.gitmodules", "--no-includes", "--null", "--list"]
+    ).decode("utf-8")
+    values = dict(entry.split("\n", 1) for entry in config.split("\0") if "\n" in entry)
+    links = {}
+    for name, path in values.items():
+        if name.startswith("submodule.") and name.endswith(".path") and path in commits:
+            url = values[name.removesuffix(".path") + ".url"].removesuffix(".git")
+            links[path] = f"{url}/tree/{commits[path]}" if url.startswith("https://github.com/") else url
+    return directories, links
+
+
+def release_link_destinations(text, masked):
+    boundaries = re.compile(r"[()\s]")
+    pattern = re.compile(r"\[[^\]]+\]\(([ \t]*(?:(?:\r\n?|\n)[ \t]*)?)(<[^<>\r\n]*>|(?!<))")
+    for match in pattern.finditer(masked):
+        if match[1] != text[match.start(1):match.end(1)]:
+            continue
+        start, end = match.span(2)
+        if start != end:
+            yield start, end
+            continue
+        depth = 0
+        for token in boundaries.finditer(masked, end):
+            character = token[0]
+            if character == "(":
+                depth += 1
+            elif character == ")" and depth:
+                depth -= 1
+            else:
+                if depth == 0:
+                    yield start, token.start()
+                break
+
+
+def release_document(document, repository, revision, directories, submodule_links):
+    from check_conventions import BACKSLASH_ESCAPE, link_syntax
+
+    text = document.read_bytes().decode("utf-8")
+    parts = []
+    cursor = 0
+    for start, end in release_link_destinations(text, link_syntax(text)):
+        destination = text[start:end]
+        angle = destination.startswith("<")
+        url = destination[1:-1] if angle else destination
+        if not url or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|//|#", url):
+            continue
+        url = urlsplit(BACKSLASH_ESCAPE.sub(r"\1", url))
+        if not url.path:
+            continue
+        path = unquote(url.path)
+        target = (ROOT / path.lstrip("/") if path.startswith("/") else document.parent / path).resolve()
+        if not target.is_relative_to(ROOT):
+            continue
+        location = target.relative_to(ROOT)
+        submodule = next((parent for parent in (location, *location.parents) if parent.as_posix() in submodule_links), None)
+        if submodule is not None:
+            upstream = urlsplit(submodule_links[submodule.as_posix()])
+            upstream_path = upstream.path
+            if location != submodule and upstream.netloc == "github.com":
+                upstream_path += "/" + quote(location.relative_to(submodule).as_posix())
+            absolute = urlunsplit((upstream.scheme, upstream.netloc, upstream_path, url.query, url.fragment))
+        else:
+            name = location.as_posix()
+            route = "tree" if name in directories else "blob"
+            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(name)}", url.query, url.fragment))
+        parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts).encode("utf-8")
+
+
+def collect_docs(source, output, revision=None):
+    if revision is not None:
+        repository = os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise ValueError("Documentation release revision must be a full commit SHA")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+            raise ValueError("GITHUB_REPOSITORY must be an owner/repository name")
+        if not source.is_relative_to(ROOT):
+            raise ValueError("Documentation must be inside the checkout when using --revision")
+        try:
+            checkout = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD"], encoding="ascii").strip()
+        except subprocess.CalledProcessError as error:
+            raise ValueError("Cannot read the documentation checkout's HEAD") from error
+        if checkout != revision:
+            raise ValueError("Documentation release revision must match the checkout's HEAD")
+        try:
+            directories, submodule_links = release_link_targets(revision)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"Cannot read release link targets at {revision}: {error}") from error
     if not source.is_dir():
         raise RuntimeError(f"Documentation source is not a directory: {source}")
     documents = sorted(document for document in source.rglob("*.md") if document.is_file())
@@ -275,7 +423,12 @@ def collect_docs(source, output):
     with tempfile.TemporaryDirectory(prefix=".docs-", dir=output) as temporary:
         staging = Path(temporary)
         for document in documents:
-            shutil.copy2(document, staging / document.name)
+            target = staging / document.name
+            if revision is None:
+                shutil.copy2(document, target)
+            else:
+                target.write_bytes(release_document(document, repository, revision, directories, submodule_links))
+                shutil.copystat(document, target)
         try:
             for document in documents:
                 (staging / document.name).replace(output / document.name)
@@ -302,8 +455,8 @@ def package_web(build, output, version, revision):
         raise ValueError("Web release revision must be a full commit SHA")
     epoch = package_headers.source_date_epoch()
     source = build / "web"
-    for name in WEB_FILES:
-        file = source / name
+    entries = [((ROOT if name == "LICENSE" else source) / name, name) for name in WEB_FILES]
+    for file, _ in entries:
         if not file.is_file() or file.stat().st_size == 0:
             raise RuntimeError(f"Missing or empty web release file: {file}")
     name = f"web-{version}.zip"
@@ -314,8 +467,8 @@ def package_web(build, output, version, revision):
     with tempfile.TemporaryDirectory(prefix=".release-", dir=output) as temporary:
         asset = Path(temporary) / name
         with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
-            for file in WEB_FILES:
-                add_zip_file(archive, source / file, file, epoch)
+            for file, member in entries:
+                add_zip_file(archive, file, member, epoch)
             manifest = "web-release.json" if epoch is None else dated_zip_info("web-release.json", epoch)
             archive.writestr(manifest, json.dumps({"tag": version, "revision": revision}) + "\n")
         asset.replace(destination)
@@ -330,16 +483,18 @@ def main(argv=None):
     parser.add_argument("--platform", choices=("linux", "windows", "web", "headers"))
     parser.add_argument("--build", type=Path)
     parser.add_argument("--version")
-    parser.add_argument("--revision")
-    parser.add_argument("--docs", type=Path)
+    parser.add_argument("--revision", help="full commit SHA for web bundles or standalone documentation links")
+    parser.add_argument("--docs", type=Path,
+                        help="collect Markdown files from this directory. With --revision, use a clean checkout of "
+                        "that commit and set GITHUB_REPOSITORY to its GitHub repository when packaging a fork")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         output = resolve_release_path(args.output)
         if args.docs is not None:
-            if args.platform is not None or args.build is not None or args.version is not None or args.revision is not None:
-                parser.error("--docs cannot be combined with --platform, --build, --version or --revision")
-            collect_docs(resolve_release_path(args.docs), output)
+            if args.platform is not None or args.build is not None or args.version is not None:
+                parser.error("--docs cannot be combined with --platform, --build or --version")
+            collect_docs(resolve_release_path(args.docs), output, args.revision)
         elif args.platform == "headers":
             if args.version is None or args.build is not None or args.revision is not None:
                 parser.error("--platform headers requires --version and does not accept --build or --revision")
