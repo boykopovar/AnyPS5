@@ -1179,8 +1179,32 @@ int PipelineCacheSwitchTests() {
     return 0;
 }
 
+void FingerprintIgnoresPipelineCacheUuid() {
+    VkPhysicalDeviceProperties properties{};
+    properties.vendorID = 0x10deu;
+    properties.deviceID = 0x2b85u;
+    properties.driverVersion = 2601861248u;
+    for (std::uint32_t index = 0; index < VK_UUID_SIZE; ++index) properties.pipelineCacheUUID[index] = static_cast<std::uint8_t>(index + 1u);
+    const auto base = AgcDriver::Graphics::PipelineJournalDeviceFingerprint(properties);
+
+    auto otherUuid = properties;
+    for (std::uint32_t index = 8; index < VK_UUID_SIZE; ++index) otherUuid.pipelineCacheUUID[index] ^= 0xa5u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherUuid) == base, "the journal fingerprint changed with the pipeline cache UUID");
+
+    auto otherVendor = properties;
+    otherVendor.vendorID += 1u;
+    auto otherDevice = properties;
+    otherDevice.deviceID += 1u;
+    auto otherDriver = properties;
+    otherDriver.driverVersion += 1u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherVendor) != base, "the journal fingerprint ignored the vendor");
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDevice) != base, "the journal fingerprint ignored the device");
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDriver) != base, "the journal fingerprint ignored the driver version");
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 1) FingerprintIgnoresPipelineCacheUuid();
         if (argc == 2 && std::string_view(argv[1]) == "--background-fallback") {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
