@@ -6914,6 +6914,14 @@ void verifyAdjustedTableSamplerDword3() {
     }
     require(tableReads == 12u, "adjusted table sampler: the program does not read one T# and one S# from the table");
     expectFailure([&] { static_cast<void>(GetResourcePlan(TableRequest(tableSampler(0xf0800f08u), userData))); }, "GetSamplerResource dword 0 is not a valid runtime value", "adjusted table sampler: an image_sample whose table S# dword 3 holds a ballot was accepted");
+    auto mixed = tableSampler(0xf0800f09u);
+    const auto adjustedSample = std::find(mixed.begin(), mixed.end(), 0xf0800f09u);
+    require(adjustedSample != mixed.end() && adjustedSample[1] == 0x00450000u, "adjusted table sampler: the program has no adjusted sample of v[0:3]");
+    mixed.insert(adjustedSample + 2, {0xf0800f08u, 0x00450400u});
+    const auto store = std::find(mixed.begin(), mixed.end(), 0xe0700000u);
+    require(store != mixed.end() && store[1] == 0x80070000u, "adjusted table sampler: the program has no store of v[0:3]");
+    mixed.insert(store + 2, {0xe0700010u, 0x80070400u});
+    expectFailure([&] { static_cast<void>(GetResourcePlan(TableRequest(mixed, userData))); }, "GetSamplerResource dword 0 is not a valid runtime value", "adjusted table sampler: an image_sample sharing an image_sample_a's table S# whose dword 3 holds a ballot was accepted");
 }
 
 void verifySelectedRecordUniformIndex() {
