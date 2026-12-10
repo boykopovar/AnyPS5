@@ -252,6 +252,7 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
 void Driver::ReleaseWindow(void* window) {
     std::lock_guard lock(GuestMemory::GpuMutex());
     if (!device || device->Window() != window) return;
+    device->CloseHandoverRequests();
     AwaitLibraryPrebuilds();
     device.Reset();
 }

@@ -2540,6 +2540,16 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
     return false;
 }
 
+void RetireHandoverRequests(VkDevice device) {
+    auto& store = Pipelines();
+    std::lock_guard lock(store.mutex);
+    store.retired.insert(device);
+    for (auto it = store.building.begin(); it != store.building.end();) {
+        if (it->second->device == device && it->second->queued) it = store.building.erase(it);
+        else ++it;
+    }
+}
+
 void SetHandoverRunningHookForTest(void (*hook)()) {
     handoverRunningHookForTest.store(hook, std::memory_order_release);
 }

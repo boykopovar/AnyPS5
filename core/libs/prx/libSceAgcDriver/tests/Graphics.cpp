@@ -15731,6 +15731,18 @@ void pipelineHandoverRequestTests() {
     runPool();
     ClearCachedPipelines(throwing.device);
 
+    auto released = context;
+    released.device = makeHandle<VkDevice>();
+    Require(request(released, 45) && pool.size() == 1, "a request of a new device was not queued");
+    const auto beforeRelease = HandoverPipelineTotals();
+    const auto createdBeforeRelease = mock.pipelineCreateCount;
+    RetireHandoverRequests(released.device);
+    Require(!request(released, 46) && pool.size() == 1 && since(beforeRelease).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 1, "a request of a device whose hand-over requests were closed was admitted");
+    runPool();
+    Require(since(beforeRelease).dropped == 1 && since(beforeRelease).prebuilt == 0 && mock.pipelineCreateCount == createdBeforeRelease, "a request queued before its device's hand-over requests were closed was built");
+    ClearCachedPipelines(released.device);
+    Require(mock.live == 0, "closing a device's hand-over requests leaked Vulkan objects");
+
     auto takenOver = context;
     takenOver.device = makeHandle<VkDevice>();
     Require(request(takenOver, 50) && pool.size() == 1, "a request of a new device was not queued");

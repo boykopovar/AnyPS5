@@ -181,6 +181,7 @@ struct HandoverPipelineCounters {
 };
 HandoverPipelineCounters HandoverPipelineTotals();
 void NoteHandoverRefusal(HandoverRefusal reason);
+void RetireHandoverRequests(VkDevice device);
 void SetHandoverRunningHookForTest(void (*hook)());
 bool RequestCachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, const std::function<bool(std::function<void()>)>& submit);
 // Whether the store may still raise its bound (not fixed by APS5_PIPELINE_STORE_ENTRIES, below 4096).
