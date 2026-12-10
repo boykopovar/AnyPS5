@@ -718,6 +718,22 @@ class TraceDigestTests(unittest.TestCase):
                     self.assertNotIn("Traceback", result.stderr)
                     self.assertEqual(result.stdout, "")
 
+    def test_loading_without_batch_index_preserves_slice_metrics_and_validation(self):
+        path = Path(self.directory.name) / "batch-index.json.gz"
+        tagged = dict(complete(1, "Driver.Packet", 4000, 5000), args={"batch": 23})
+        with gzip.open(path, "wt", encoding="utf-8") as output:
+            json.dump({"traceEvents": [*EVENTS, tagged]}, output)
+        full = trace_digest.load_trace(path)
+        comparison = trace_digest.load_trace(path, include_batches=False)
+        self.assertEqual(full.batched, [(1, 4000, 5000, "Driver.Packet", 23)])
+        self.assertEqual(comparison.batched, [])
+        self.assertEqual(trace_digest.digest(full), trace_digest.digest(comparison))
+        tagged["args"]["batch"] = None
+        with gzip.open(path, "wt", encoding="utf-8") as output:
+            json.dump({"traceEvents": [tagged]}, output)
+        with self.assertRaisesRegex(ValueError, "args.batch must be an integer or a string"):
+            trace_digest.load_trace(path, include_batches=False)
+
     def test_cli_rejects_invalid_event_fields_without_partial_output(self):
         slice_event = complete(1, "Driver.Packet", 0, 10)
         cases = [
