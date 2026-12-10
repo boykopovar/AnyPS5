@@ -454,6 +454,7 @@ void CheckContextTimeout() {
 void CheckContextVerifyMode() {
     Guarded<LibreSsl3SslCtx> guarded;
     std::memset(&guarded, 0x5A, sizeof(guarded));
+    guarded.object.method = TLS_method_nid_postfix();
     for (const std::int32_t mode : {0, 1, 3, 0x13, -1, std::numeric_limits<std::int32_t>::max(),
                                     std::numeric_limits<std::int32_t>::min()}) {
         guarded.object.verifyMode = mode;
@@ -468,6 +469,18 @@ void CheckContextVerifyMode() {
         thrown = true;
     }
     Require(thrown, "null context throws");
+}
+
+void CheckParentContextVerifyMode() {
+    auto* context = static_cast<LibreSslCtx*>(SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix()));
+    Require(context != nullptr, "parent context");
+    auto* child = reinterpret_cast<LibreSsl3SslCtx*>(context);
+    Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == 0, "parent context starts without verification");
+    SSL_CTX_set_verify_nid_postfix(context, 1, nullptr);
+    Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == 1, "parent context verify mode");
+    SSL_CTX_set_verify_nid_postfix(context, 3, nullptr);
+    Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == 3, "parent context verify mode changed");
+    SSL_CTX_free_nid_postfix(context);
 }
 
 void CheckContextQuicMethod() {
@@ -792,6 +805,7 @@ int main() {
     CheckClientRandom();
     CheckContextTimeout();
     CheckContextVerifyMode();
+    CheckParentContextVerifyMode();
     CheckContextQuicMethod();
     CheckContextConstruction();
     CheckRetain<LibreSsl3X509>(X509_up_ref_nid_postfix, 28);
