@@ -231,7 +231,7 @@ int main() {
     Require(events[0].data == 1);
     const int second = socket_nid_postfix(2, 1, 0);
     Require(second >= 0 && connect_nid_postfix(second, address.data(), address.size()) == 0);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto queued = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     do {
         Require(sceKernelWaitEqueue(eq, events.data(), events.size(), &count, &timeout) == SCE_OK);
