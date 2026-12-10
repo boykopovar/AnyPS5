@@ -51,7 +51,7 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
         }
     });
     if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [](const auto& entry) {
-        return entry.first != "duplicate: record held twice";
+        return entry.first != "duplicate: record held twice" && entry.first != "incompatible: graphics recipe format";
     })) return {};
 
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> covered;
@@ -72,7 +72,6 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     }
     std::map<std::vector<std::byte>, bool> graphics;
     for (const auto& input : store.graphics) {
-        if (input.recipeFormat != Graphics::PipelineInputsRecipeVersion) continue;
         Graphics::GraphicsPipelineRecipe recipe;
         if (!Graphics::DecodeGraphicsPipelineRecipe(input.recipe, recipe) || input.stages.size() != recipe.stages.size()) continue;
         const auto barycentric = BarycentricTessellationStages(recipe);

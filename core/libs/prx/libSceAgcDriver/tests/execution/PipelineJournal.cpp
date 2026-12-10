@@ -1509,6 +1509,23 @@ int main(int argc, char** argv) {
                 Require(strict.readable && strict.graphics == contents.graphics.size() && strict.graphicsMatched == contents.graphics.size() && strict.graphicsSubstituted == 0,
                         "the recorded graphics pipeline was not verified");
                 {
+                    auto older = graphics;
+                    ++older.recipeFormat;
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(older));
+                    for (const auto& recorded : contents.graphics) write(EncodePipelineInputGraphics(recorded));
+                    out.close();
+                    Require(out.good(), "could not write the older recipe coverage fixture");
+                    const auto mixed = check();
+                    Require(mixed.readable && mixed.graphicsMatched == strict.graphicsMatched,
+                            "a graphics record with another recipe format made the store unusable for coverage");
+                }
+                {
                     auto legacyRecipe = recipe;
                     legacyRecipe.state.depth.emplace();
                     legacyRecipe.state.depthBias = true;
