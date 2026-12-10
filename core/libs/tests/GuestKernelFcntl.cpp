@@ -741,6 +741,35 @@ static void FileAndDirectoryOwnerFailsWithEnotty() {
     std::filesystem::remove("kernel_fcntl_owner_dir");
 }
 
+static void PipeOwnerIoctlSharesTheFcntlOwner() {
+    constexpr int GetOwnerCommand = 5;
+    constexpr int SetOwnerCommand = 6;
+    constexpr std::uint64_t SetOwnerRequest = 0x8004667c;
+    constexpr std::uint64_t GetOwnerRequest = 0x4004667b;
+    int pipe[2];
+    Require(pipe_nid_postfix(pipe) == 0);
+    int owner = -1;
+    Require(ioctl_nid_postfix(pipe[0], GetOwnerRequest, &owner) == 0 && owner == 0);
+    owner = 4242;
+    Require(ioctl_nid_postfix(pipe[0], SetOwnerRequest, &owner) == 0);
+    Require(fcntl_nid_postfix(pipe[0], GetOwnerCommand) == 4242);
+    Require(fcntl_nid_postfix(pipe[0], SetOwnerCommand, 77) == 0);
+    owner = -1;
+    Require(ioctl_nid_postfix(pipe[0], GetOwnerRequest, &owner) == 0 && owner == 77);
+    const int copy = dup_nid_postfix(pipe[0]);
+    Require(copy >= 0);
+    owner = -1;
+    Require(ioctl_nid_postfix(copy, GetOwnerRequest, &owner) == 0 && owner == 77);
+    owner = 0;
+    Require(ioctl_nid_postfix(copy, SetOwnerRequest, &owner) == 0 && fcntl_nid_postfix(pipe[0], GetOwnerCommand) == 0);
+    owner = -1;
+    Require(ioctl_nid_postfix(pipe[1], GetOwnerRequest, &owner) == 0 && owner == 0);
+    RequireFailure(ioctl_nid_postfix(pipe[0], SetOwnerRequest, nullptr), GuestEfault);
+    RequireFailure(ioctl_nid_postfix(pipe[0], GetOwnerRequest, nullptr), GuestEfault);
+    Require(close_nid_postfix(copy) == 0);
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
+}
+
 static void PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
     constexpr int GetOwnerCommand = 5;
     constexpr int SetOwnerCommand = 6;
@@ -797,6 +826,7 @@ int main() {
     PipeOwnerRoundTrips();
     RandomDeviceOwnerFailsWithEnotty();
     FileAndDirectoryOwnerFailsWithEnotty();
+    PipeOwnerIoctlSharesTheFcntlOwner();
     PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
     AsyncRequestSetsTheStatusFlag();
 #ifndef _WIN32
