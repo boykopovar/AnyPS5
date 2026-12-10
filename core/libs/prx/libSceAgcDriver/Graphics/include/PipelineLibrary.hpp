@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,28 @@ struct PipelineLibraryKeys {
     bool narrow = false;
     bool fragmentPerSample = false;
 };
+
+enum class PipelineLibraryPath : std::uint32_t {
+    Library,
+    Unsupported,
+    RasterizerDiscard,
+    ExecutableInfo,
+    TessellationWithoutCache,
+    DepthBiasPerFace,
+    RectList,
+    BarycentricPatches,
+    AlternateAlpha,
+    FunctionLdsBuffer,
+    MeshWindow,
+    InterlockEpilog,
+    GeometryStage,
+    EmptyIdentity,
+    Count,
+};
+
+std::string_view PipelineLibraryPathName(PipelineLibraryPath path);
+
+void CountPipelineLibraryPath(VkDevice device, PipelineLibraryPath path);
 
 std::span<const VkDynamicState> PipelineLibraryDynamicStates();
 
@@ -60,6 +83,7 @@ struct PipelineLibraryCounters {
     std::uint64_t optimized = 0;
     std::array<std::uint64_t, 4> builtLocked{};
     std::uint64_t linkedLocked = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(PipelineLibraryPath::Count)> paths{};
 };
 
 PipelineLibraryCounters PipelineLibraryCountersOf(VkDevice device);

@@ -552,6 +552,7 @@ int Fcntl(int fd, int command, std::intptr_t argument) {
         case SetOwner: {
             const auto kind = Classify(fd, "fcntl");
             if (!kind) return Fail(GuestEbadf);
+            if (*kind == Kind::RandomDevice) return Fail(GuestEnotty);
             if (*kind != Kind::Pipe) Unsupported("fcntl", command == GetOwner ? "F_GETOWN" : "F_SETOWN", *kind, fd);
             std::lock_guard lock(g_mutex);
             auto& owner = Materialize(fd).owner;

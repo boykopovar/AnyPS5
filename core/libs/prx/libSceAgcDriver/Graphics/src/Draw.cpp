@@ -672,7 +672,7 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     StorageTexture::FlushPending(address, bytes, nullptr, "fast-clear materialization");
     if (AnyShadowedOverlaps(address, bytes)) PublishShadow(address, bytes, PublishScope::Whole, PublishReason::Keys);
     recorder.FlushKeyStoresOverlapping(address, bytes);
-    const auto commands = recorder.Commands();
+    const auto commands = recorder.Commands(PassBreak::Metadata);
     if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->BudgetBytes()));
     recorder.Keep(resident);
     context.detiler->DispatchCmaskClear(commands, import.buffer, HostImportOffset(import, address), bytes, view, color.extent.width, color.extent.height, color.elementBytes, color.clearWords, color.dccAddress == 0, color.cmaskSlice);
@@ -1463,8 +1463,8 @@ MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecom
     const auto step = mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
     Require(mesh.primitivesPerGroup != 0, "mesh pipeline groups no primitive (zero primitives per group)");
     const auto maxGroups = asCompute ? context.limits.maxComputeWorkGroupCount[0] : context.meshLimits.maxMeshWorkGroupCount[0];
-    const auto layerStride = asCompute ? 0u : std::min(maxGroups, ShaderRecompiler::MeshLayerStrideLimit);
-    return {indexCount, inputSize, step, mesh.primitivesPerGroup, maxGroups, asCompute ? context.limits.maxComputeWorkGroupCount[1] : context.meshLimits.maxMeshWorkGroupCount[1], asCompute ? std::numeric_limits<std::uint32_t>::max() : context.meshLimits.maxMeshWorkGroupTotalCount, 0u, asCompute ? 1u : context.meshLimits.maxMeshWorkGroupCount[2], layerStride};
+    const auto layerStride = std::min(maxGroups, ShaderRecompiler::MeshLayerStrideLimit);
+    return {indexCount, inputSize, step, mesh.primitivesPerGroup, maxGroups, asCompute ? context.limits.maxComputeWorkGroupCount[1] : context.meshLimits.maxMeshWorkGroupCount[1], asCompute ? std::numeric_limits<std::uint32_t>::max() : context.meshLimits.maxMeshWorkGroupTotalCount, 0u, asCompute ? context.limits.maxComputeWorkGroupCount[2] : context.meshLimits.maxMeshWorkGroupCount[2], layerStride};
 }
 
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& draw) {
@@ -1491,7 +1491,7 @@ std::optional<MeshGrid> MeshGridFor(const Context& context, std::uint32_t groups
 std::optional<MeshGrid> MeshComputeGridFor(const Context& context, std::uint32_t groups, std::uint32_t instances) {
     const auto& limits = context.limits;
     if (groups == 0 || instances > limits.maxComputeWorkGroupCount[1] || limits.maxComputeWorkGroupCount[0] == 0) return std::nullopt;
-    const auto across = groups <= limits.maxComputeWorkGroupCount[0] ? groups : limits.maxComputeWorkGroupCount[0];
+    const auto across = groups <= limits.maxComputeWorkGroupCount[0] ? groups : std::min(limits.maxComputeWorkGroupCount[0], ShaderRecompiler::MeshLayerStrideLimit);
     const auto layers = (groups - 1u) / across + 1u;
     const auto columns = (groups - 1u) / layers + 1u;
     if (layers > limits.maxComputeWorkGroupCount[2]) return std::nullopt;
@@ -1502,6 +1502,7 @@ std::vector<CompiledShader> MeshComputeStages(const Context& context, const Stat
     using Stage = ShaderRecompiler::ShaderStage;
     if (!MeshDrawRunsAsCompute(context, state) || shaders.empty() || shaders.front().stage != Stage::Mesh) return {};
     Require(state.tessellationCapture == nullptr, "a mesh-path draw run as compute does not support tessellation capture");
+    Require(state.conservativeRasterization == VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT, "conservative rasterization on a mesh draw run as compute is not implemented: null primitives would rasterize as degenerate triangles through the readback");
     Require(shaders.size() == 2u && shaders.front().program != nullptr && shaders.front().program->variantId != 0, "a mesh program run as compute needs one fragment stage and a variant id");
     static std::mutex mutex;
     static std::map<std::uint64_t, std::unique_ptr<const ShaderRecompiler::RecompileResult>> readbacks;
@@ -3907,7 +3908,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
                     resources.Bind(cb, point, layout);
                 }
             };
-            meshOutput = recordMeshCompute(context, cb, *record.pipeline, state, draw, shaders, resources, inputs, meshIndirect, *meshArguments, bindResources, record.pushBytes, record.pushStages);
+            meshOutput = recordMeshCompute(context, cb, *record.pipeline, state, draw, shaders, resources, inputs, meshIndirect, *meshArguments, bindResources, pushBytes, pushStages);
             argumentBuffer = meshOutput->Handle();
             argumentOffset = 0;
             countBarrier(2);
@@ -4004,7 +4005,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         recorder->Keep(state.tessellationCapture->header);
         recorder->Keep(state.tessellationCapture->items);
     }
-    if (meshOutput != nullptr) recorder->Keep(meshOutput);
+    if (meshOutput != nullptr) recorder->Keep(meshOutput, meshOutput->Size());
     if (args != nullptr) CountIndirectDraw(record.indirect->path, record.indirect->readMs, rewritten);
     auto checkRecords = indirectRecordCheck(record.indirect);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
@@ -4038,7 +4039,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get());
     timer.phase(PhaseKeep);
     if (!record.staged.empty()) {
-        const auto merged = recorder->Commands();
+        const auto merged = recorder->Commands(PassBreak::Draw);
         for (auto& write : record.staged) {
             RecordStagedMerge(context, merged, *write.temporary, write.target, write.mask, write.samples, write.area);
             recorder->Keep(write.temporary);
@@ -5522,7 +5523,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (recorded && recorder->HasQueuedKeyStores() && (resources->HoldsLease() || recorder->AnyQueuedKeyStore(touches))) recorder->FlushKeyStores();
     // A queued label store over such memory likewise (Recorder::RecordStore).
     if (recorded && recorder->HasQueuedStores() && (resources->HoldsLease() || recorder->AnyQueuedStore(touches))) recorder->FlushStores();
-    const auto commands = recorded ? recorder->Commands() : batch->Handle();
+    const auto commands = recorded ? recorder->Commands(PassBreak::Draw) : batch->Handle();
     if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, *resources);
     std::optional<CommandState> batchRecording;
     if (!recorded) batchRecording.emplace().Begin(commands, false);
@@ -5659,7 +5660,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         recorder->Keep(state.tessellationCapture->header);
         recorder->Keep(state.tessellationCapture->items);
     }
-    if (meshOutput != nullptr && recorded) recorder->Keep(meshOutput);
+    if (meshOutput != nullptr && recorded) recorder->Keep(meshOutput, meshOutput->Size());
     if (args != nullptr) CountIndirectDraw(indirect.path, indirect.readMs, rewritten);
     auto checkRecords = indirectRecordCheck(args != nullptr ? &indirect : nullptr);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
