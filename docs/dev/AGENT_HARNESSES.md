@@ -26,7 +26,7 @@ Claude Code reads subagent definitions from `.claude/agents/*.md` in the project
 An agent follows the same rules as a contributor:
 
 1. Read AGENTS.md and CONTRIBUTING.md before the first edit.
-2. Start a new branch from the current `main`. Update a branch by rebasing it on `main`; do not merge `main` into a branch with an open pull request.
+2. Start a new branch from the current `main`. Keep a branch up to date with `main` and resolve its conflicts yourself; [CONTRIBUTING.md](../../CONTRIBUTING.md) says rebasing and force-pushing is fine.
 3. Run `python3 tools/pr_overlap.py --names <function>` before implementing a function, `python3 tools/check_conventions.py` before a push, and `python3 tools/pr_overlap.py --branch <branch>` before opening a pull request.
 4. Fill every line of the [pull request template](../../.github/pull_request_template.md). Set `AI-assisted` to yes, and name the harness and the model in the Tested section.
 5. Run GPU tests one at a time on a machine, with the validation environment of AGENTS.md.
