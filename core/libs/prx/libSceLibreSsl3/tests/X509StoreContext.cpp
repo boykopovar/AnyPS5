@@ -432,6 +432,48 @@ LibreSslX509VerifyParam& Param(LibreSslX509StoreContext* context) {
     return *param;
 }
 
+void TestInheritPolicies() {
+    static const unsigned char policyData[] = {0x55, 0x1d, 0x20};
+    Asn1Object_nid_no_patch builtin{};
+    builtin.shortName = "policy";
+    builtin.longName = "policy";
+    builtin.length = sizeof(policyData);
+    builtin.data = policyData;
+    auto* store = X509_STORE_new_nid_postfix();
+    Require(store != nullptr);
+    auto* dynamic = DuplicateObject_nid_no_patch(&builtin);
+    auto* policies = sk_new_nid_postfix(nullptr);
+    Require(dynamic != nullptr && policies != nullptr);
+    Require(sk_push_nid_postfix(policies, &builtin) == 1 && sk_push_nid_postfix(policies, dynamic) == 2);
+    store->param->policies = policies;
+    const auto before = allocations.size();
+
+    auto* context = X509_STORE_CTX_new_nid_postfix();
+    Require(context != nullptr);
+    Require(X509_STORE_CTX_init_nid_postfix(context, store, nullptr, nullptr) == 1);
+    const auto* copied = static_cast<const LibreSslStack*>(Param(context).policies);
+    Require(copied != nullptr && copied != policies && sk_num_nid_postfix(copied) == 2);
+    Require(sk_value_nid_postfix(copied, 0) == &builtin);
+    const auto* duplicate = static_cast<const Asn1Object_nid_no_patch*>(sk_value_nid_postfix(copied, 1));
+    Require(duplicate != dynamic && duplicate->length == 3 && std::memcmp(duplicate->data, policyData, 3) == 0);
+    X509_STORE_CTX_free_nid_postfix(context);
+    Require(allocations.size() == before);
+
+    Require(sk_push_nid_postfix(policies, nullptr) == 3);
+    context = X509_STORE_CTX_new_nid_postfix();
+    Require(context != nullptr);
+    Require(X509_STORE_CTX_init_nid_postfix(context, store, nullptr, nullptr) == 0);
+    Require(Param(context).policies == nullptr);
+    while (ERR_get_error_nid_postfix() != 0) {}
+    X509_STORE_CTX_free_nid_postfix(context);
+    Require(allocations.size() == before);
+    store->param->policies = nullptr;
+    ASN1_OBJECT_free_nid_postfix(dynamic);
+    sk_free_nid_postfix(policies);
+    X509_STORE_free_nid_postfix(store);
+    Require(allocations.empty());
+}
+
 void TestInitDefaults() {
     const auto defaults = ReadDefaults();
     for (std::size_t first = 0; first < 4; ++first) {
@@ -740,6 +782,7 @@ int main() {
     TestStoreCallbacks();
     TestInheritStoreParam();
     TestInheritFailures();
+    TestInheritPolicies();
     TestAllocationFailures();
     TestSetBytesNulTermination();
     TestTimeNewBorrowedData();

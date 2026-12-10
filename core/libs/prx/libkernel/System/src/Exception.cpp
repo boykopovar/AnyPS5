@@ -1290,9 +1290,6 @@ void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     Fault fault{};
     const bool deliverable = info->si_code > 0 && Classify(hostSignal, host, fault);
     if (deliverable && fault.trap.number == TrapPage && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(fault.trap.address)) return;
-#ifdef __x86_64__
-    if (deliverable && hostSignal == SIGILL && LibcTryEmulateMonitorx_nid_no_patch(info, context)) return;
-#endif
     const auto handler = deliverable ? Handler(fault.signum) : nullptr;
     const bool siginfo = deliverable && handler == nullptr && SiginfoFault(fault);
     if ((handler == nullptr && !siginfo) || !GuestCode(static_cast<std::uintptr_t>(host.gregs[REG_RIP]))) {

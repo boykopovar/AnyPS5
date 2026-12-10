@@ -143,8 +143,10 @@ struct HostStall {
     TimedWait::Condition ended;
     std::uint64_t next = 1;
     std::map<std::uint64_t, std::uint64_t> open;
+    std::uint64_t lastChainEnd = 0;
     std::uint64_t held = 0;
     std::uint64_t holding = 0;
+    std::uint64_t chaining = 0;
 };
 
 struct HoldingSleep {
@@ -159,6 +161,9 @@ HostStall& Stall() {
 }
 
 constexpr std::uint64_t HELD_SLEEP_NANOS = 500000000ULL;
+constexpr std::uint64_t STALL_CHAIN_MIN_NANOS = 20000000ULL;
+constexpr std::uint64_t STALL_CHAIN_GAP_NANOS = 250000000ULL;
+constexpr std::uint64_t STALL_CHAIN_HOLD_NANOS = 4000000000ULL;
 
 bool HoldSleepsForHostStalls() {
     static const bool enabled = std::getenv("APS5_SLEEP_HOLD") != nullptr;
@@ -211,7 +216,11 @@ extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
 extern "C" void KernelEndHostStall_nid_no_patch(std::uint64_t id) {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
-    if (stall.open.erase(id) == 0) return;
+    const auto found = stall.open.find(id);
+    if (found == stall.open.end()) return;
+    const auto now = TimedWait::NowNanos();
+    if (now - found->second >= STALL_CHAIN_MIN_NANOS) stall.lastChainEnd = now;
+    stall.open.erase(found);
     stall.ended.NotifyAll();
 }
 
@@ -461,6 +470,10 @@ static std::uint64_t SleepDeadline(std::uint64_t start, std::uint64_t nanos) {
     return start + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - start);
 }
 
+static bool StallChainContinues(const HostStall& stall, std::uint64_t now) {
+    return !stall.open.empty() || (stall.lastChainEnd != 0 && now - stall.lastChainEnd < STALL_CHAIN_GAP_NANOS);
+}
+
 static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool cancellable) {
     if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) return;
     auto& stall = Stall();
@@ -475,6 +488,18 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
         }
         if (ThreadCancel::Requested()) return;
         ThreadCancel::Wait(stall.ended, lock, std::nullopt);
+    }
+    const auto limit = SleepDeadline(deadline, STALL_CHAIN_HOLD_NANOS);
+    for (auto now = TimedWait::NowNanos(); now < limit && StallChainContinues(stall, now); now = TimedWait::NowNanos()) {
+        waited = true;
+        const HoldingSleep chaining(stall.chaining);
+        const auto until = stall.open.empty() ? std::min(limit, stall.lastChainEnd + STALL_CHAIN_GAP_NANOS) : limit;
+        if (!cancellable) {
+            stall.ended.WaitUntil(lock, until);
+            continue;
+        }
+        if (ThreadCancel::Requested()) return;
+        ThreadCancel::Wait(stall.ended, lock, until);
     }
     if (waited) ++stall.held;
 }
@@ -718,6 +743,12 @@ std::uint64_t HoldingGuestSleepsForTesting() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
     return stall.holding;
+}
+
+std::uint64_t ChainHoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.chaining;
 }
 #endif
 

@@ -168,7 +168,8 @@ Args ParseArgs(int argc, char* argv[]) {
                 throw std::runtime_error("--exclude-sce-module requires a file name");
             args.excludedSceModules.insert(argv[++i]);
         } else if (arg == "--executable-module") {
-            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).find_first_of("/\\:$\r\n") != std::string_view::npos)
+            const std::string_view name = i + 1 < argc ? argv[i + 1] : "";
+            if (name.empty() || name.starts_with("--") || name.find_first_of("/\\:$\r\n") != std::string_view::npos)
                 throw std::runtime_error("--executable-module requires a module name");
             args.executableModules.insert(argv[++i]);
         } else if (arg == "--module-dir") {
