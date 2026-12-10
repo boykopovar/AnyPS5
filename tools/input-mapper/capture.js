@@ -28,7 +28,7 @@ const codes = {
 };
 
 export function captureKey(event) {
-    if (event.isComposing || event.key === 'Dead' || event.key === 'Process') {
+    if (event.isComposing || event.keyCode === 229 || event.key === 'Dead' || event.key === 'Process') {
         return {error: 'Composition and dead keys are ambiguous. Select an SDL key from the list.'};
     }
     let value = codes[event.code];
