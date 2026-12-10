@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
@@ -52,6 +53,10 @@ public:
         Libc::StartHostThread([this] { Run(); }).detach();
     }
 
+    bool Halted() const noexcept {
+        return halted.load(std::memory_order_acquire);
+    }
+
     std::uint64_t Post(std::string_view text) noexcept {
         std::lock_guard lock(mutex);
         if (stopped || text.size() > MaxQueuedBytes - queuedBytes) return 0;
@@ -74,24 +79,30 @@ public:
     }
 
 private:
-    bool WriteRecord(std::string_view text) {
+    bool Open() {
         std::error_code error;
         const auto status = std::filesystem::status(path, error);
         if (error && error != std::errc::no_such_file_or_directory) return false;
-        std::uintmax_t written = 0;
-        if (std::filesystem::exists(status)) {
-            if (!std::filesystem::is_regular_file(status)) return false;
-            written = std::filesystem::file_size(path, error);
-            if (error || written >= MaxFileBytes) return false;
-        }
-        if (text.size() > MaxFileBytes - written) return false;
+        if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)) return false;
 #ifdef _WIN32
-        auto* opened = _wfopen(path.c_str(), L"ab");
+        file.reset(_wfopen(path.c_str(), L"ab"));
+        struct _stat64 info{};
+        if (!file || _fstat64(_fileno(file.get()), &info) != 0 || (info.st_mode & _S_IFMT) != _S_IFREG) return false;
 #else
-        auto* opened = std::fopen(path.c_str(), "ab");
+        file.reset(std::fopen(path.c_str(), "ab"));
+        struct stat info{};
+        if (!file || fstat(fileno(file.get()), &info) != 0 || !S_ISREG(info.st_mode)) return false;
 #endif
-        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(opened, std::fclose);
-        return file && std::fwrite(text.data(), 1, text.size(), file.get()) == text.size() && std::fflush(file.get()) == 0;
+        fileBytes = static_cast<std::uintmax_t>(info.st_size);
+        return fileBytes < MaxFileBytes;
+    }
+
+    bool WriteRecord(std::string_view text) {
+        if (!file && !Open()) return false;
+        if (text.size() > MaxFileBytes - fileBytes) return false;
+        if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size() || std::fflush(file.get()) != 0) return false;
+        fileBytes += text.size();
+        return true;
     }
 
     void Write() {
@@ -124,14 +135,18 @@ private:
             Write();
         } catch (...) {
         }
+        file.reset();
         std::lock_guard lock(mutex);
         stopped = true;
+        halted.store(true, std::memory_order_release);
         queue.clear();
         queuedBytes = 0;
         idle.notify_all();
     }
 
     std::filesystem::path path;
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{nullptr, std::fclose};
+    std::uintmax_t fileBytes = 0;
     std::mutex mutex;
     std::condition_variable ready;
     std::condition_variable idle;
@@ -141,6 +156,7 @@ private:
     std::uint64_t written = 0;
     std::uint64_t latePending = 0;
     bool stopped = false;
+    std::atomic<bool> halted{false};
 };
 
 PcmTraceSink* Sink() noexcept {
@@ -164,7 +180,7 @@ PcmTraceSink* Sink() noexcept {
 void AudioOut2TracePcm(const char* stage, std::size_t handle, const AudioOut2Port& port, const void* data, std::uint32_t frames) noexcept {
     const RestoreErrno restore;
     auto* sink = Sink();
-    if (sink == nullptr) return;
+    if (sink == nullptr || sink->Halted()) return;
     const auto* samples = static_cast<const std::byte*>(data);
     const auto count = static_cast<std::size_t>(frames) * port.channels;
     double peak = 0.0;
