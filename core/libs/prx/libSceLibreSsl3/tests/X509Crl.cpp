@@ -642,7 +642,14 @@ void TestGet0ByCert() {
     LibreSsl3CertificateInfo withoutSerialInfo{};
     LibreSsl3Certificate withoutSerial{};
     SetCertificate(withoutSerial, withoutSerialInfo, nullptr, nullptr);
-    Require(X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial) == 0);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial); }, "X509_CRL_get0_by_cert_nid_postfix");
+    LibreSsl3CrlInfo withoutRevokedInfo{};
+    LibreSsl3X509Crl withoutRevoked{};
+    withoutRevoked.crl = &withoutRevokedInfo;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
+    LibreSsl3Stack noRevoked{};
+    withoutRevokedInfo.revoked = &noRevoked;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
     RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, nullptr); }, "X509_CRL_get0_by_cert_nid_postfix");
     RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(nullptr, nullptr, &matchingCertificate); }, "X509_CRL_get0_by_cert_nid_postfix");
     LibreSsl3X509Crl withoutInfo{};

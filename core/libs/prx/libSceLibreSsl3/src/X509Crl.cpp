@@ -1521,6 +1521,7 @@ int APS5_VABI X509_CRL_get0_by_cert_nid_postfix(LibreSsl3X509Crl* crl, LibreSsl3
     const LibreSsl3Stack* entries = crl->crl->revoked;
     if (!entries) return 0;
     if (entries->num < 0) throw std::invalid_argument(std::string(__func__) + ": negative revoked count");
+    if (!serial && entries->num > 0) GuestFault_nid_no_patch(__func__);
     bool entryIssuers = false;
     for (int index = 0; index < entries->num; ++index) {
         if (!entries->data) throw std::invalid_argument(std::string(__func__) + ": null revoked array");
