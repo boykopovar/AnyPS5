@@ -244,7 +244,7 @@ class ResolveTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
 
-    def rebase(self, change, after_split=None, delete=()):
+    def rebase(self, change, after_split=None, delete=(), before_resolve=None):
         self.git("checkout", "-qb", "change")
         self.write(LISTS, change)
         for path in delete:
@@ -259,6 +259,8 @@ class ResolveTests(unittest.TestCase):
             self.commit("test(agc): change a fragment")
         self.git("checkout", "-q", "change")
         self.assertNotEqual(self.git("rebase", "main", check=False).returncode, 0)
+        if before_resolve:
+            before_resolve()
         return self.tool("resolve")
 
     @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
@@ -323,6 +325,30 @@ class ResolveTests(unittest.TestCase):
         self.git("rebase", "--continue")
         self.assertFalse((self.root / FRAGMENTS / "agc_driver_image_tests.cmake").exists())
         self.assertNotIn("agc_driver_image", self.read(LISTS))
+
+    def test_resolve_preserves_a_fragment_deleted_on_both_sides(self):
+        alpha = self.root / FRAGMENTS / "agc_alpha_tests.cmake"
+
+        def later():
+            alpha.unlink()
+
+        change = original(blocks=(BETA.replace("TIMEOUT 40", "TIMEOUT 50"),))
+        result = self.rebase(change, later)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.git("rebase", "--continue")
+        self.assertFalse(alpha.exists())
+        self.assertIn("TIMEOUT 50", self.read(f"{FRAGMENTS}/agc_beta_tests.cmake"))
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
+
+    def test_resolve_stages_a_tracked_fragment_deleted_during_the_rebase(self):
+        alpha = self.root / FRAGMENTS / "agc_alpha_tests.cmake"
+        change = original(blocks=(BETA.replace("TIMEOUT 40", "TIMEOUT 50"),))
+        result = self.rebase(change, before_resolve=alpha.unlink)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        staged = self.git("diff", "--cached", "--name-only", "--diff-filter=D").stdout.splitlines()
+        self.assertEqual(staged, [f"{FRAGMENTS}/agc_alpha_tests.cmake"])
+        self.git("rebase", "--continue")
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
 
     def test_resolve_stages_nothing_when_every_file_conflicts(self):
         def later():

@@ -27,6 +27,7 @@ constexpr std::uint32_t ResultBytes = Lanes * Slots * 4;
 constexpr std::uint32_t StoredBytes = 8 * 28;
 constexpr std::uint32_t Fill = 0xdeadbeefu;
 constexpr std::uint32_t RawBuffers = 2;
+constexpr std::uint32_t TypedBuffers = 2;
 alignas(256) std::array<std::uint8_t, InputBytes> Input{};
 alignas(256) std::array<std::uint32_t, 384> Output{};
 
@@ -347,6 +348,7 @@ void RunRecompiledModules(AgcDriver::VulkanDevice& device) {
     const bool written = RuntimeWrittenAlignment();
     const bool stride = RuntimeWords("APS5_NO_RUNTIME_BUFFER_STRIDE");
     const bool format = RuntimeWords("APS5_NO_RUNTIME_BUFFER_FORMAT");
+    const bool typed = format && std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
     const auto module = [&](const Binding& binding, std::uint32_t viewBytes = ViewBytes, std::uint32_t storedBytes = StoredBytes) { return MainModule(device, MainUserData(binding, viewBytes, storedBytes)); };
     const auto base = module({});
     if (readOnly) RequireModule(module({}, ViewBytes - 2u), base, true, "a view two bytes shorter");
@@ -364,8 +366,9 @@ void RunRecompiledModules(AgcDriver::VulkanDevice& device) {
         kept += same ? 1u : 0u;
         which += std::string(which.empty() ? "" : ", ") + "buffer " + std::to_string(buffer) + (same ? " kept" : " changed");
     }
-    std::printf("buffer unaligned base: the module after another bounds mode in V# dword 3 (%s): %s\n", format ? "at run time for raw buffers" : "a constant", which.c_str());
-    Require(kept == (format ? RawBuffers : 0u), "buffer unaligned base: " + std::to_string(kept) + " buffers kept the module after another bounds mode, expected " + std::to_string(format ? RawBuffers : 0u) + " (" + which + ")");
+    const auto expected = (format ? RawBuffers : 0u) + (typed ? TypedBuffers : 0u);
+    std::printf("buffer unaligned base: the module after another bounds mode in V# dword 3 (%s): %s\n", typed ? "at run time for raw and tbuffer-only buffers" : format ? "at run time for raw buffers" : "a constant", which.c_str());
+    Require(kept == expected, "buffer unaligned base: " + std::to_string(kept) + " buffers kept the module after another bounds mode, expected " + std::to_string(expected) + " (" + which + ")");
 }
 
 }

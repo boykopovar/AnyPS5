@@ -156,6 +156,7 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/dictbe.cpp
     ${ICU_SOURCE_DIR}/common/filteredbrk.cpp
     ${ICU_SOURCE_DIR}/common/locbased.cpp
+    ${ICU_SOURCE_DIR}/common/locdspnm.cpp
     ${ICU_SOURCE_DIR}/common/locutil.cpp
     ${ICU_SOURCE_DIR}/common/lstmbe.cpp
     ${ICU_SOURCE_DIR}/common/messagepattern.cpp
@@ -219,11 +220,20 @@ if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 target_sources(icu_i18n PRIVATE
+    ${ICU_SOURCE_DIR}/i18n/astro.cpp
+    ${ICU_SOURCE_DIR}/i18n/basictz.cpp
+    ${ICU_SOURCE_DIR}/i18n/buddhcal.cpp
+    ${ICU_SOURCE_DIR}/i18n/calendar.cpp
+    ${ICU_SOURCE_DIR}/i18n/cecal.cpp
+    ${ICU_SOURCE_DIR}/i18n/chnsecal.cpp
     ${ICU_SOURCE_DIR}/i18n/compactdecimalformat.cpp
+    ${ICU_SOURCE_DIR}/i18n/coptccal.cpp
     ${ICU_SOURCE_DIR}/i18n/curramt.cpp
     ${ICU_SOURCE_DIR}/i18n/currfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/currpinf.cpp
     ${ICU_SOURCE_DIR}/i18n/currunit.cpp
+    ${ICU_SOURCE_DIR}/i18n/dangical.cpp
+    ${ICU_SOURCE_DIR}/i18n/dayperiodrules.cpp
     ${ICU_SOURCE_DIR}/i18n/dcfmtsym.cpp
     ${ICU_SOURCE_DIR}/i18n/decContext.cpp
     ${ICU_SOURCE_DIR}/i18n/decimfmt.cpp
@@ -236,12 +246,23 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/double-conversion-fast-dtoa.cpp
     ${ICU_SOURCE_DIR}/i18n/double-conversion-string-to-double.cpp
     ${ICU_SOURCE_DIR}/i18n/double-conversion-strtod.cpp
+    ${ICU_SOURCE_DIR}/i18n/dtfmtsym.cpp
+    ${ICU_SOURCE_DIR}/i18n/dtrule.cpp
+    ${ICU_SOURCE_DIR}/i18n/erarules.cpp
+    ${ICU_SOURCE_DIR}/i18n/ethpccal.cpp
     ${ICU_SOURCE_DIR}/i18n/fmtable.cpp
     ${ICU_SOURCE_DIR}/i18n/format.cpp
     ${ICU_SOURCE_DIR}/i18n/formatted_string_builder.cpp
     ${ICU_SOURCE_DIR}/i18n/formattedval_iterimpl.cpp
     ${ICU_SOURCE_DIR}/i18n/formattedval_sbimpl.cpp
     ${ICU_SOURCE_DIR}/i18n/formattedvalue.cpp
+    ${ICU_SOURCE_DIR}/i18n/gregocal.cpp
+    ${ICU_SOURCE_DIR}/i18n/gregoimp.cpp
+    ${ICU_SOURCE_DIR}/i18n/hebrwcal.cpp
+    ${ICU_SOURCE_DIR}/i18n/indiancal.cpp
+    ${ICU_SOURCE_DIR}/i18n/islamcal.cpp
+    ${ICU_SOURCE_DIR}/i18n/iso8601cal.cpp
+    ${ICU_SOURCE_DIR}/i18n/japancal.cpp
     ${ICU_SOURCE_DIR}/i18n/listformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/measfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/measunit.cpp
@@ -289,16 +310,30 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/numparse_validators.cpp
     ${ICU_SOURCE_DIR}/i18n/numrange_fluent.cpp
     ${ICU_SOURCE_DIR}/i18n/numsys.cpp
+    ${ICU_SOURCE_DIR}/i18n/olsontz.cpp
+    ${ICU_SOURCE_DIR}/i18n/persncal.cpp
     ${ICU_SOURCE_DIR}/i18n/pluralranges.cpp
     ${ICU_SOURCE_DIR}/i18n/plurfmt.cpp
     ${ICU_SOURCE_DIR}/i18n/plurrule.cpp
     ${ICU_SOURCE_DIR}/i18n/quantityformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/rbnf.cpp
+    ${ICU_SOURCE_DIR}/i18n/rbtz.cpp
     ${ICU_SOURCE_DIR}/i18n/region.cpp
+    ${ICU_SOURCE_DIR}/i18n/reldatefmt.cpp
     ${ICU_SOURCE_DIR}/i18n/scientificnumberformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/sharedbreakiterator.cpp
+    ${ICU_SOURCE_DIR}/i18n/simpletz.cpp
     ${ICU_SOURCE_DIR}/i18n/standardplural.cpp
     ${ICU_SOURCE_DIR}/i18n/string_segment.cpp
+    ${ICU_SOURCE_DIR}/i18n/taiwncal.cpp
+    ${ICU_SOURCE_DIR}/i18n/timezone.cpp
+    ${ICU_SOURCE_DIR}/i18n/tzfmt.cpp
+    ${ICU_SOURCE_DIR}/i18n/tzgnames.cpp
+    ${ICU_SOURCE_DIR}/i18n/tznames.cpp
+    ${ICU_SOURCE_DIR}/i18n/tznames_impl.cpp
+    ${ICU_SOURCE_DIR}/i18n/tzrule.cpp
+    ${ICU_SOURCE_DIR}/i18n/tztrans.cpp
+    ${ICU_SOURCE_DIR}/i18n/ucal.cpp
     ${ICU_SOURCE_DIR}/i18n/ulistformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
     ${ICU_SOURCE_DIR}/i18n/units_complexconverter.cpp
@@ -307,6 +342,8 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/units_router.cpp
     ${ICU_SOURCE_DIR}/i18n/unum.cpp
     ${ICU_SOURCE_DIR}/i18n/unumsys.cpp
+    ${ICU_SOURCE_DIR}/i18n/vtzone.cpp
+    ${ICU_SOURCE_DIR}/i18n/zonemeta.cpp
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
     ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceIcu/FieldPositionBackend.cpp
     ${ICU_SOURCE_DIR}/i18n/fphdlimp.cpp)
@@ -317,5 +354,5 @@ set_source_files_properties(
     ${ICU_SOURCE_DIR}/i18n/rbnf.cpp
     PROPERTIES COMPILE_DEFINITIONS UCONFIG_NO_COLLATION=1)
 if(WIN32)
-    target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp)
+    target_sources(icu_i18n PRIVATE ${ICU_SOURCE_DIR}/i18n/winnmfmt.cpp ${ICU_SOURCE_DIR}/i18n/wintzimpl.cpp)
 endif()
