@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import random
 import struct
 import sys
@@ -84,14 +85,19 @@ def main():
     if args.samples < BOUNDARY:
         parser.error(f"--samples must be at least {BOUNDARY}, the number of boundary inputs")
     args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "samples.txt").unlink(missing_ok=True)
-    for op, parity in FULL:
-        record(op, full_inputs(parity), True, args.output / f"{op}_e{parity}.bin", False)
-    samples = sample_inputs(args.samples, args.seed)
-    for op in OPS:
-        for keep in (True, False):
-            record(op, samples, keep, args.output / f"{op}_{'keep' if keep else 'flush'}.bin", True)
-    (args.output / "samples.txt").write_text(f"{len(samples)}\n")
+    with (args.output / "record.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error(f"another record.py is writing {args.output}")
+        (args.output / "samples.txt").unlink(missing_ok=True)
+        for op, parity in FULL:
+            record(op, full_inputs(parity), True, args.output / f"{op}_e{parity}.bin", False)
+        samples = sample_inputs(args.samples, args.seed)
+        for op in OPS:
+            for keep in (True, False):
+                record(op, samples, keep, args.output / f"{op}_{'keep' if keep else 'flush'}.bin", True)
+        (args.output / "samples.txt").write_text(f"{len(samples)}\n")
 
 
 if __name__ == "__main__":

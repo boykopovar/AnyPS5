@@ -270,6 +270,10 @@ int SolveCommand(const std::string& op, const char* recording) {
             std::fprintf(stderr, "%s: result %zu is %016llx, outside the range of a %s full sweep\n", recording, i, static_cast<unsigned long long>(outputs[i]), op.c_str());
             return 2;
         }
+        if ((outputs[i] & ((1ull << unit.keep) - 1)) != 0) {
+            std::fprintf(stderr, "%s: result %zu is %016llx, which sets bits below the %s datapath\n", recording, i, static_cast<unsigned long long>(outputs[i]), op.c_str());
+            return 2;
+        }
         const std::uint64_t significand = (outputs[i] & 0xfffffffffffffull) | (1ull << 52);
         values[i] = static_cast<std::int64_t>((significand >> unit.keep) << shift);
     }
@@ -395,6 +399,10 @@ Tables ReadTables(const char* path) {
     while (std::fscanf(file, "%15s %d %lld %lld %lld %lld %lld", name, &parity, &base, &slope, &curve, &cubic, &divisor) == 7) {
         const Row row{base, slope, curve, cubic, divisor};
         const std::string op = name;
+        if ((op != "rcp" && op != "rsq" && op != "sqrt") || parity < 0 || parity > (op == "rcp" ? 0 : 1)) {
+            std::fprintf(stderr, "%s: invalid row %s %d\n", path, name, parity);
+            std::exit(2);
+        }
         if (op == "rcp") tables.reciprocal.push_back(row);
         else if (op == "rsq") tables.rootReciprocal[parity].push_back(row);
         else tables.root[parity].push_back(row);
@@ -410,7 +418,7 @@ Tables ReadTables(const char* path) {
 int CheckCommand(const char* tablePath, const std::string& op, bool keep, const char* recording, std::size_t samples) {
     const Tables tables = ReadTables(tablePath);
     const auto words = ReadWords(recording);
-    if (samples == 0 || words.size() != samples * 2) {
+    if (samples == 0 || words.size() % 2 != 0 || words.size() / 2 != samples) {
         std::fprintf(stderr, "%s: expected %zu input and result pairs, found %zu words\n", recording, samples, words.size());
         return 2;
     }
