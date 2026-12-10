@@ -2801,6 +2801,7 @@ void NoteGuardSpans(GuardSpanEvent event) {
     auto& tally = HostThreadLocal<Tally, TallyStorage>();
     ++tally.counts[static_cast<std::size_t>(event)];
     if ((++tally.events & 0x3ffu) != 0 && event != GuardSpanEvent::Refill && event != GuardSpanEvent::Missed) return;
+    if (GuestMemory::RefusingWaits()) return;
     static std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(GuardSpanEvent::Count)> counts{};
     static std::atomic<std::int64_t> reportedAt{0};
     for (std::size_t index = 0; index < counts.size(); ++index) {

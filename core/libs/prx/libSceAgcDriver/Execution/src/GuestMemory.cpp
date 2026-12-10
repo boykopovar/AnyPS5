@@ -4049,6 +4049,17 @@ std::mutex accessHookMutex;
 bool (*flushMayWait)(std::uint64_t, std::size_t) = nullptr;
 bool (*readGuardMayWait)(std::uint64_t, std::size_t) = nullptr;
 
+bool AccessHookMayWait(const std::atomic<void (*)(std::uint64_t, std::size_t)>& hook, bool (* const& mayWait)(std::uint64_t, std::size_t), std::uint64_t address, std::size_t bytes) {
+    bool (*predict)(std::uint64_t, std::size_t) = nullptr;
+    {
+        std::unique_lock lock(accessHookMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return true;
+        if (hook.load(std::memory_order_relaxed) == nullptr) return false;
+        predict = mayWait;
+    }
+    return predict == nullptr || predict(address, bytes);
+}
+
 void PrepareHostRead(std::uintptr_t address, std::size_t bytes);
 }
 
@@ -4101,9 +4112,7 @@ void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes), bool 
 
 void GuardRead(std::uint64_t address, std::size_t bytes) {
     if (refusingWaits != 0) {
-        std::unique_lock lock(accessHookMutex, std::try_to_lock);
-        if (!lock.owns_lock()) RefuseWait(WaitRefusal::ReadGuard);
-        if (readGuard.load(std::memory_order_relaxed) != nullptr && (readGuardMayWait == nullptr || readGuardMayWait(address, bytes))) RefuseWait(WaitRefusal::ReadGuard);
+        if (AccessHookMayWait(readGuard, readGuardMayWait, address, bytes)) RefuseWait(WaitRefusal::ReadGuard);
         return;
     }
     if (const auto guard = readGuard.load(std::memory_order_acquire)) {
@@ -4142,9 +4151,7 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes) {
 
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
     if (refusingWaits != 0) {
-        std::unique_lock lock(accessHookMutex, std::try_to_lock);
-        if (!lock.owns_lock()) RefuseWait(WaitRefusal::Flush);
-        if (flushHook.load(std::memory_order_relaxed) != nullptr && (flushMayWait == nullptr || flushMayWait(address, bytes))) RefuseWait(WaitRefusal::Flush);
+        if (AccessHookMayWait(flushHook, flushMayWait, address, bytes)) RefuseWait(WaitRefusal::Flush);
         return;
     }
     if (const auto hook = flushHook.load(std::memory_order_acquire)) {
