@@ -1,9 +1,12 @@
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <iterator>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <functional>
 #include <regex>
@@ -19,12 +22,62 @@
 #endif
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/specifics/gcc/AtomicOps.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
 namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+bool CopyInOffset(void* destination, const void* base, std::size_t offset, std::size_t bytes) {
+    if (!base) return false;
+    const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - baseAddress) return false;
+    return CopyInBytes(destination, reinterpret_cast<const void*>(baseAddress + offset), bytes);
+}
+
+struct CheckedWrite {
+    void* destination = nullptr;
+    std::size_t bytes = 0;
+    std::optional<GuestArena::HostWrite> guard;
+
+    bool Open(void* address, std::size_t size) {
+        if (!ValidSpan(address, size)) return false;
+        destination = address;
+        bytes = size;
+        if (bytes == 0) return true;
+        const ErrnoGuard savedErrno;
+        guard.emplace(destination, bytes);
+        return guard->Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+
+    bool Write(const void* source) const {
+        if (bytes == 0) return true;
+        if (!destination || !guard || !guard->Open()) return false;
+        const ErrnoGuard savedErrno;
+        return GuestCopyOut_nid_no_patch(destination, source, bytes);
+    }
+};
 
 std::recursive_mutex g_sysLock;
 
@@ -104,12 +157,15 @@ void APS5_VABI cxa_finalize_nid_postfix(void* dsoHandle) {
 }
 
 void APS5_VABI _Vacopy_nid_postfix(unsigned char* destination, const unsigned char* source) {
-    std::uint64_t overflowArea;
-    std::memcpy(&overflowArea, source + 16, sizeof(overflowArea));
-    std::memcpy(destination + 16, &overflowArea, sizeof(overflowArea));
-    unsigned char offsets[16];
-    std::memcpy(offsets, source, sizeof(offsets));
-    std::memcpy(destination, offsets, sizeof(offsets));
+    constexpr std::size_t VaListBytes = 24;
+    unsigned char buffer[VaListBytes];
+    if (!CopyInBytes(buffer, source, VaListBytes)) {
+        throw std::invalid_argument("_Vacopy: unreadable source");
+    }
+    CheckedWrite writeGuard;
+    if (!writeGuard.Open(destination, VaListBytes) || !writeGuard.Write(buffer)) {
+        throw std::invalid_argument("_Vacopy: unwritable destination");
+    }
 }
 
 unsigned int APS5_VABI _Atomic_fetch_add_4_nid_postfix(volatile unsigned int* target, unsigned int value, int memoryOrder) {
@@ -145,6 +201,14 @@ unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
     unsigned int value = 0;
     HostEntropy_nid_no_patch(&value, sizeof(value));
     return value;
+}
+
+unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix() {
+    return _ZSt14_Random_devicev_nid_postfix();
+}
+
+double APS5_VABI _ZSt22_Random_device_entropyv_nid_postfix() {
+    return 0.0;
 }
 
 static constexpr int ThrdNomem = 1;
@@ -398,20 +462,37 @@ int CrtNewSetup_nid_no_patch(const void* table) {
     constexpr std::uint64_t extendedTableBytes = 0x70;
     constexpr std::uint64_t trailingTableBytes = 0xc0;
     if (table == nullptr) return 0;
-    const auto* setup = static_cast<const CrtSetupTable*>(table);
-    if (setup->size < primaryTableBytes) return 1;
-    if (!SlotGroupIsUniform(setup->primary, 8)) return 1;
-    const bool primaryPresent = setup->primary[0] != 0;
-    if (primaryPresent) CopySlots(setup->primary, g_crtPrimarySlots, 8);
-    if (setup->size < extendedTableBytes) return 0;
+    std::uint64_t size = 0;
+    if (!CopyInOffset(&size, table, offsetof(CrtSetupTable, size), sizeof(size))) {
+        throw std::invalid_argument("_new_setup: unreadable table");
+    }
+    if (size < primaryTableBytes) return 1;
+    std::uintptr_t primary[8]{};
+    if (!CopyInOffset(primary, table, offsetof(CrtSetupTable, primary), sizeof(primary))) {
+        throw std::invalid_argument("_new_setup: unreadable primary slots");
+    }
+    if (!SlotGroupIsUniform(primary, 8)) return 1;
+    const bool primaryPresent = primary[0] != 0;
+    const bool hasExtended = size >= extendedTableBytes;
+    std::uintptr_t extended[4]{};
+    if (hasExtended && primaryPresent && !CopyInOffset(extended, table, offsetof(CrtSetupTable, extended), sizeof(extended))) {
+        throw std::invalid_argument("_new_setup: unreadable extended slots");
+    }
+    const bool hasTrailing = size >= trailingTableBytes;
+    std::uintptr_t trailing[10]{};
+    if (hasTrailing && !CopyInOffset(trailing, table, offsetof(CrtSetupTable, trailing), sizeof(trailing))) {
+        throw std::invalid_argument("_new_setup: unreadable trailing slots");
+    }
+    if (primaryPresent) CopySlots(primary, g_crtPrimarySlots, 8);
+    if (!hasExtended) return 0;
     if (primaryPresent) {
         for (std::size_t index = 0; index < 4; ++index) {
-            if (setup->extended[index] != 0) g_crtExtendedSlots[index] = setup->extended[index];
+            if (extended[index] != 0) g_crtExtendedSlots[index] = extended[index];
         }
     }
-    if (setup->size < trailingTableBytes) return 0;
-    if (!SlotGroupIsUniform(setup->trailing, 10)) return 1;
-    if (setup->trailing[0] != 0) CopySlots(setup->trailing, g_crtTrailingSlots, 10);
+    if (!hasTrailing) return 0;
+    if (!SlotGroupIsUniform(trailing, 10)) return 1;
+    if (trailing[0] != 0) CopySlots(trailing, g_crtTrailingSlots, 10);
     return 0;
 }
 

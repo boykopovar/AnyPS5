@@ -409,7 +409,7 @@ if(BUILD_TESTING)
         add_test(NAME guest_video_out_wqhd_detection_no_vulkan COMMAND guest_video_out_wqhd_detection_exit_tests)
         set_tests_properties(guest_video_out_wqhd_detection_no_vulkan PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0
             ENVIRONMENT "VK_DRIVER_FILES=${CMAKE_CURRENT_BINARY_DIR}/missing_icd.json;VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/missing_icd.json"
-            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;ANYPS5_REQUIRE_DISPLAY=unset:")
     endif()
 endif()
 
@@ -691,10 +691,18 @@ if(BUILD_TESTING)
     configure_windows_unwind(video_out_telemetry_tests)
     add_test(NAME video_out_telemetry COMMAND video_out_telemetry_tests)
     add_test(NAME video_out_telemetry_caption COMMAND video_out_telemetry_tests caption)
+    add_test_executable(video_out_frame_watchdog_tests tests/FrameWatchdog.cpp)
+    target_include_directories(video_out_frame_watchdog_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+    target_link_libraries(video_out_frame_watchdog_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc ${videoOutSdl})
+    target_compile_definitions(video_out_frame_watchdog_tests PRIVATE SDL_MAIN_HANDLED)
+    set_target_properties(video_out_frame_watchdog_tests PROPERTIES CXX_EXTENSIONS OFF)
+    configure_windows_unwind(video_out_frame_watchdog_tests)
+    add_test(NAME video_out_frame_watchdog COMMAND video_out_frame_watchdog_tests)
+    set_tests_properties(video_out_frame_watchdog PROPERTIES TIMEOUT 30)
     set_tests_properties(video_out_telemetry PROPERTIES TIMEOUT 30)
     set_tests_properties(video_out_telemetry_caption PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0 ENVIRONMENT "SDL_VIDEODRIVER=${ANYPS5_VIDEO_OUT_TEST_DRIVER}")
     if(WIN32)
-        set_tests_properties(video_out_telemetry video_out_telemetry_caption PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(video_out_telemetry video_out_telemetry_caption video_out_frame_watchdog PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
