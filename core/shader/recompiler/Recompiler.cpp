@@ -2714,6 +2714,7 @@ std::shared_ptr<const RecompileResult> materializeMemoized(SourceEntry& source, 
 // The capture already resolved the source entry (stage input validation included) and materialized
 // the request over exactly the words the driver captured, so neither is repeated here.
 std::shared_ptr<const RecompileResult> RecompileImpl(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
+    if (capture.runtimeBufferDescriptors != request.target.runtimeBufferDescriptors) throw std::runtime_error("ShaderRecompiler: resource capture was made with the other buffer descriptor mode");
     if (!request.useCache || capture.source == nullptr) {
         auto program = PrepareResourceProgram(request);
         const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
@@ -2845,6 +2846,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
     // Validates the stage inputs once per request, as GetResourcePlan and Recompile(request) do.
     static_cast<void>(RequestInputInfo(request));
     auto capture = std::make_shared<ResourceCapture>();
+    capture->runtimeBufferDescriptors = request.target.runtimeBufferDescriptors;
     if (request.useCache) {
         capture->source = getSource(request);
         capture->plan = acquirePlan(request, capture->source, true);
@@ -2938,6 +2940,7 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
+        capture->runtimeBufferDescriptors = request.target.runtimeBufferDescriptors;
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
@@ -3012,6 +3015,7 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
+        capture->runtimeBufferDescriptors = request.target.runtimeBufferDescriptors;
         capture->source = handle.source;
         capture->plan = acquirePlan(request, handle.source, true, &handle);
         trimResourcePlansOverBudget();
