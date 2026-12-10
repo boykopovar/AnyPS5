@@ -23,6 +23,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <dlfcn.h>
+#include <sys/uio.h>
+#endif
 
 
 namespace {
@@ -307,6 +311,44 @@ void CheckPosixMemalignUnwritableResult() {
     sceJemspaceFree(nullptr, pointer);
 }
 
+#ifdef __linux__
+bool blockingProcessVmWritev = false;
+
+extern "C" ssize_t process_vm_writev(pid_t pid, const struct iovec* local, unsigned long localCount,
+                                     const struct iovec* remote, unsigned long remoteCount, unsigned long flags) {
+    if (blockingProcessVmWritev) {
+        errno = EPERM;
+        return -1;
+    }
+    using Writev = ssize_t (*)(pid_t, const struct iovec*, unsigned long, const struct iovec*, unsigned long, unsigned long);
+    static Writev host = reinterpret_cast<Writev>(dlsym(RTLD_NEXT, "process_vm_writev"));
+    Require(host != nullptr, "Resolve the host process_vm_writev");
+    return host(pid, local, localCount, remote, remoteCount, flags);
+}
+
+void CheckPosixMemalignThrowReleases() {
+    if (std::getenv("APS5_GUEST_COPY_SYSCALL") == nullptr) {
+        return;
+    }
+    void* probe = sceJemspaceMalloc(nullptr, 64);
+    Require(probe != nullptr, "Allocate the throwing result copy probe block");
+    sceJemspaceFree(nullptr, probe);
+    blockingProcessVmWritev = true;
+    bool thrown = false;
+    try {
+        void* result = nullptr;
+        sceJemspacePosixMemalign(nullptr, &result, 1, 64);
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    blockingProcessVmWritev = false;
+    Require(thrown, "A blocked result copy must throw instead of returning");
+    void* reused = sceJemspaceMalloc(nullptr, 64);
+    Require(reused == probe, "A thrown result copy must release its allocation");
+    sceJemspaceFree(nullptr, reused);
+}
+#endif
+
 }
 
 int main() {
@@ -332,4 +374,7 @@ int main() {
     CheckCoalescedUnmap();
     CheckReporting();
     CheckPosixMemalignUnwritableResult();
+#ifdef __linux__
+    CheckPosixMemalignThrowReleases();
+#endif
 }
