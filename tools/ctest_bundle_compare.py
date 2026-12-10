@@ -245,11 +245,14 @@ def _case_state(status, details):
             return ("skipped" if skipped else "notrun"), None
         if kind == "failure" and status == "fail":
             messages = {detail["message"] for detail in details}
-            if len(messages) == 1 and messages.issubset({
-                    "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
-                    "Subprocess aborted", "BAD_COMMAND",
-            }):
-                return "error", None
+            if len(messages) == 1:
+                message = next(iter(messages))
+                windows_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}", message or "")
+                if windows_exception or message in {
+                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
+                        "Subprocess aborted", "BAD_COMMAND",
+                }:
+                    return "error", None
             if messages.difference({None, "", "Failed"}):
                 return "unknown", "unrecognized CTest failure termination"
         return {"failure": "failed", "error": "error", "skipped": "skipped"}[kind], None

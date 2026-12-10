@@ -229,6 +229,10 @@ int main() {
         const auto allocation = cache.Allocate(layout, std::span(&size, 1), true);
         RequireTest(allocation.set != VK_NULL_HANDLE && cache.Counters().dedicatedPools == 1u, "an update-after-bind pool under pressure did not allocate the exact set");
         cache.Free(allocation);
+        const auto created = objects.createdPools;
+        const auto reused = cache.Allocate(layout, std::span(&size, 1), true);
+        RequireTest(reused.set == allocation.set && cache.Counters().reusedSets == 1u && objects.createdPools == created, "an update-after-bind pool under pressure destroyed a kept set that matched instead of reusing it");
+        cache.Free(reused);
     }
     RequireTest(objects.layouts == 0u && objects.pools == 0u, "the fallback pool was leaked");
     for (const bool updateAfterBind : {false, true}) {

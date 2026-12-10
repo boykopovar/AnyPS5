@@ -98,6 +98,7 @@ public:
         std::uint64_t skipped = 0;
         std::uint64_t refused = 0;
         std::uint64_t cancelled = 0;
+        std::uint64_t failed = 0;
         double longestMilliseconds = 0;
     };
     PipelineWarmTotals WarmPipelineJournal();
@@ -432,6 +433,7 @@ public:
     enum class DrawRecipePrecheck : std::size_t { NoRecipe, Device };
     static void NoteDrawRecipeMiss(DrawRecipePrecheck miss);
     static std::uint64_t WindowSelectDispatches();
+    static std::uint64_t SplitWaveDispatches();
     using DrawTraceContext = Graphics::DrawTraceContext;
     static std::uint64_t DrawRecipeHits();
     // `recipe`, when given, receives the DrawRecipe a recorded, cacheable, reusable, direct draw
@@ -499,6 +501,7 @@ private:
     VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options);
     Graphics::ComputePipelineReplayStatus warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, bool matchingHeap = false);
     friend struct VulkanDeviceTestAccess;
+    void setWorkGroupCountLimitX(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, std::uint64_t programAddress);
     ShaderRecompiler::SpirvTarget buildTarget() const;
