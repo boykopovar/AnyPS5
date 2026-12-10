@@ -152,7 +152,7 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
     for (const auto& item : views) {
         if (item.stages == stages) return item;
     }
-    Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
+    if (views.size() >= maxViews) Require(false, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
     views.reserve(maxViews);
     std::vector<VkDescriptorImageInfo> current;
     for (const auto& slots : arrays) current.resize(std::max(current.size(), slots.entries.size()));
@@ -230,7 +230,7 @@ std::uint32_t DescriptorHeap::allocate(Array array, const VkDescriptorImageInfo&
         slots.free.pop_back();
         slots.entries[slot] = entry;
     } else {
-        Require(slot < slots.capacity, std::string("the descriptor heap has no free ") + ArrayNames[static_cast<std::size_t>(array)] + " slot: " + std::to_string(slots.capacity) + " are live or retiring");
+        if (slot >= slots.capacity) Require(false, std::string("the descriptor heap has no free ") + ArrayNames[static_cast<std::size_t>(array)] + " slot: " + std::to_string(slots.capacity) + " are live or retiring");
         const auto needed = slots.entries.size() + 1u;
         const auto reserve = [&](auto& storage) {
             if (needed <= storage.capacity()) return;
@@ -264,9 +264,7 @@ void DescriptorHeap::Release(Array array, std::uint32_t slot, std::uint64_t reti
     std::lock_guard lock(mutex);
     auto& slots = arrays[static_cast<std::size_t>(array)];
     const auto index = Abi::SlotIndex(slot);
-    if (index == Abi::NullSlot || index >= slots.entries.size() || !slots.live[index] || slots.generations[index] != Abi::SlotGeneration(slot)) {
-        Require(false, std::string("released a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
-    }
+    if (index == Abi::NullSlot || index >= slots.entries.size() || !slots.live[index] || slots.generations[index] != Abi::SlotGeneration(slot)) Require(false, std::string("released a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
     Require(slots.retired.empty() || slots.retired.back().serial <= retireSerial, "descriptor heap slots retire in submission order");
     slots.retired.push_back({index, retireSerial});
     slots.live[index] = false;
