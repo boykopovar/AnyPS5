@@ -1095,6 +1095,7 @@ struct SpecializedModule {
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
     SpirvContentHash hash;
+    std::size_t words = 0;
     mutable std::mutex mutex;
     mutable SharedSpirv::Weak spirv;
 };
@@ -1324,6 +1325,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     }
     auto spirv = InternSpirv(std::move(materialized));
     module->hash = spirv.ContentHash();
+    module->words = spirv.size();
     module->spirv = spirv.Weaken();
     module->specializationId = constants.empty() ? 0u : nextVariantId();
     keepSpecializedWords(spirv);
@@ -1346,11 +1348,17 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
     std::vector<std::byte> key;
     if (specializedCacheEnabled()) {
         key = specializedCacheKey(artifact, classes, constants, target);
-        std::vector<std::uint32_t> words;
+        SharedSpirv loaded;
         bool pending = false;
-        if (!ShaderDiskCache::LoadSpecialized(key, words, &pending)) {
+        try {
+            std::vector<std::uint32_t> words;
+            if (ShaderDiskCache::LoadSpecialized(key, words, &pending, module.words)) loaded = InternSpirv(std::move(words));
+        } catch (const std::bad_alloc&) {
+            loaded = SharedSpirv{};
+        }
+        if (loaded.empty()) {
             counts.diskMisses.fetch_add(1, std::memory_order_relaxed);
-        } else if (auto loaded = InternSpirv(std::move(words)); loaded.ContentHash() != module.hash) {
+        } else if (loaded.ContentHash() != module.hash) {
             counts.mismatches.fetch_add(1, std::memory_order_relaxed);
         } else {
             (pending ? counts.reloadedPending : counts.reloadedFile).fetch_add(1, std::memory_order_relaxed);

@@ -1664,14 +1664,14 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
-    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending) {
+    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
         if (pending != nullptr) *pending = false;
         std::shared_ptr<const std::vector<std::uint32_t>> queued;
         {
             std::lock_guard lock(mutex);
             if (const auto found = pendingWords.find(key); found != pendingWords.end()) queued = found->second;
         }
-        if (queued != nullptr) {
+        if (queued != nullptr && (expectedWords == 0 || queued->size() == expectedWords)) {
             words = *queued;
             specializedHits.fetch_add(1, std::memory_order_relaxed);
             if (pending != nullptr) *pending = true;
@@ -1682,6 +1682,7 @@ public:
             const auto status = unwrapEntry(file, key, payload);
             if (status != LoadStatus::Loaded) return status;
             if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
+            if (expectedWords != 0 && payload.size() != expectedWords * sizeof(std::uint32_t)) return LoadStatus::Rejected;
             words.resize(payload.size() / sizeof(std::uint32_t));
             std::memcpy(words.data(), payload.data(), payload.size());
             return LoadStatus::Loaded;
@@ -2286,14 +2287,14 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
-bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending) {
+bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
     auto& instance = store();
     if (pending != nullptr) *pending = false;
     if (!instance.Enabled()) return false;
     const auto& switches = switchKey();
     std::vector<std::byte> full(key.begin(), key.end());
     full.insert(full.end(), switches.begin(), switches.end());
-    return instance.LoadSpecialized(full, words, pending);
+    return instance.LoadSpecialized(full, words, pending, expectedWords);
 }
 
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
