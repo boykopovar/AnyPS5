@@ -855,13 +855,21 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked.missedDiffering = missedDiffering;
         parked.noDispatchCache = noDispatchCache || stagedPlain || (compiledResult != nullptr && !CacheableResult(*compiledResult));
         parked.resolvedAt = std::chrono::steady_clock::now();
+        bool reserved = false;
+        try {
+            reserved = compiledResult != nullptr && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start;
+            if (reserved) {
+                SubmitComputePrebuild([localDevice, compiledResult, address] {
+                    try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
+                });
+            }
+        } catch (...) {
+            resolvedAhead().erase(currentPacketOffset());
+            if (reserved) localDevice->AbandonComputePipelineAhead(*compiledResult);
+            throw;
+        }
         ++groupStats.resolved;
         if (cached) ++groupStats.resolvedHits;
-        if (!cached && compiledResult != nullptr && !localDevice->HasComputePipeline(*compiledResult)) {
-            SubmitComputePrebuild([localDevice, compiledResult, address] {
-                try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
-            });
-        }
         return;
     }
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);

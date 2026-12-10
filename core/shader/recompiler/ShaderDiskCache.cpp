@@ -115,8 +115,8 @@ static_assert(sizeof(IrResourcePlan) == 728, "IrResourcePlan changed: update Enc
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
 static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
-static_assert(sizeof(DescriptorSource) == 224, "DescriptorSource changed: update the plan encoder");
-static_assert(sizeof(TableColumn) == 120, "TableColumn changed: update the plan encoder");
+static_assert(sizeof(DescriptorSource) == 248, "DescriptorSource changed: update the plan encoder");
+static_assert(sizeof(TableColumn) == 144, "TableColumn changed: update the plan encoder");
 static_assert(sizeof(KeyDomain) == 16, "KeyDomain changed: update the plan encoder");
 static_assert(sizeof(ResourceBlock) == 104, "ResourceBlock changed: update the plan encoder");
 static_assert(sizeof(SrtRead) == 16, "SrtRead changed: update the plan encoder");
@@ -156,7 +156,7 @@ static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: updat
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
 static_assert(fieldCount<MemoryInfo>() == 32, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
-static_assert(fieldCount<TableColumn>() == 21, "TableColumn changed: update the plan encoder");
+static_assert(fieldCount<TableColumn>() == 23, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
 static_assert(fieldCount<ResourceBlock>() == 5, "ResourceBlock changed: update the plan encoder");
 static_assert(fieldCount<SrtRead>() == 2, "SrtRead changed: update the plan encoder");
@@ -224,9 +224,11 @@ SharedPlanTable& sharedPlans() {
     return table;
 }
 
+std::atomic<std::uint64_t> mappedFileBytes{0};
+
 class MappedFile {
 public:
-    MappedFile(const void* data, std::size_t size) : data(data), size(size) {}
+    MappedFile(const void* data, std::size_t size) : data(data), size(size) { mappedFileBytes.fetch_add(size, std::memory_order_relaxed); }
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
     ~MappedFile() {
@@ -235,6 +237,7 @@ public:
 #else
         munmap(const_cast<void*>(data), size);
 #endif
+        mappedFileBytes.fetch_sub(size, std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::span<const std::byte> Bytes() const { return {static_cast<const std::byte*>(data), size}; }
@@ -1285,6 +1288,20 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
             hops.Value(hop.offset);
             hops.Value(hop.immediate);
         });
+        out.List(column.pointerChases, [](Writer& chases, const PointerChase& chase) {
+            chases.Value(chase.offset);
+            chases.Value(chase.immediate);
+            chases.Value(chase.readOffset);
+            chases.Value(chase.readImmediate);
+            chases.Value(chase.readHighImmediate);
+            chases.Value(chase.direct);
+            for (const auto& edit : chase.edits) {
+                chases.Value(edit.shift);
+                chases.Value(edit.mask);
+                chases.Value(edit.bits);
+            }
+        });
+        out.Value(column.pointerChaseDepth);
         out.Value(column.foldedAddend);
         out.Value(column.foldedCarry);
         out.Value(column.selected);
@@ -1453,6 +1470,20 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
             hops.Value(hop.offset);
             hops.Value(hop.immediate);
         });
+        in.List(column.pointerChases, 64, [](Reader& chases, PointerChase& chase) {
+            chases.Value(chase.offset);
+            chases.Value(chase.immediate);
+            chases.Value(chase.readOffset);
+            chases.Value(chase.readImmediate);
+            chases.Value(chase.readHighImmediate);
+            chases.Value(chase.direct);
+            for (auto& edit : chase.edits) {
+                chases.Value(edit.shift);
+                chases.Value(edit.mask);
+                chases.Value(edit.bits);
+            }
+        });
+        in.Value(column.pointerChaseDepth);
         in.Value(column.foldedAddend);
         in.Value(column.foldedCarry);
         in.Value(column.selected);
@@ -1502,6 +1533,10 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         const auto& parent = plan.descriptorSources[column.heapSource].tableColumn;
         if (parent.has_value() && (column.buffer || column.address || column.indirect || !parent->buffer || !parent->indirect || plan.descriptorSources[parent->heapSource].tableColumn.has_value())) return false;
         if (column.pointerKeyed && (!column.indirect || column.buffer || parent.has_value())) return false;
+        if (column.pointerChases.empty() != (column.pointerChaseDepth == 0u) || column.pointerChaseDepth > MaxPointerChaseDepth || (column.pointerChaseDepth != 0u && !column.pointerKeyed)) return false;
+        if (std::ranges::any_of(column.pointerChases, [](const PointerChase& chase) { return chase.readHighImmediate % sizeof(std::uint32_t) != 0u || chase.readHighImmediate == (chase.direct ? chase.immediate : chase.readImmediate); })) return false;
+        if (std::ranges::any_of(column.pointerChases, [](const PointerChase& chase) { return chase.direct && (chase.immediate % sizeof(std::uint32_t) != 0u || chase.readOffset != 0u || chase.readImmediate != 0u || chase.edits != std::array<DescriptorWordEdit, 4>{}); })) return false;
+        if (std::ranges::any_of(column.pointerChases, [](const PointerChase& chase) { return std::ranges::any_of(chase.edits, [](const DescriptorWordEdit& edit) { return edit.shift > 31u; }); })) return false;
     }
     if (!std::ranges::all_of(plan.info.buffers, [&](const BufferResource& buffer) { return knownSource(buffer.source); })) return false;
     if (!std::ranges::all_of(plan.info.images, [&](const ImageResource& image) { return knownSource(image.source); })) return false;
@@ -1532,6 +1567,7 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_PERF_ITERATION_SELECTION",
     "APS5_NO_PERF_LAYOUT_PAIR",
     "APS5_NO_RESULT_MEMO",
+    "APS5_NO_RESULT_MEMO_GROWTH",
     "APS5_NO_SPECIALIZED_CACHE",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
@@ -2281,6 +2317,10 @@ void Shutdown() {
 
 unsigned Writers() {
     return runningWriters.load(std::memory_order_acquire);
+}
+
+std::uint64_t MappedBytes() {
+    return mappedFileBytes.load(std::memory_order_relaxed);
 }
 
 Counters Totals() {

@@ -74,6 +74,29 @@ void MutexWakesSleeper() {
     Check(acquired, "the waiting thread took the mutex after the release");
 }
 
+void WordWaits() {
+    std::atomic<std::uint32_t> word{1};
+    AgcDriver::WaitWhile(word, 2);
+    Check(word.load() == 1, "WaitWhile returns at once when the word already differs");
+    std::atomic<int> woken{0};
+    std::vector<std::thread> waiters;
+    for (int t = 0; t < 4; ++t) {
+        waiters.emplace_back([&] {
+            AgcDriver::WaitWhile(word, 1);
+            woken.fetch_add(1);
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    AgcDriver::WakeOne(word);
+    AgcDriver::WakeAll(word);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Check(woken.load() == 0, "a wake without a change leaves WaitWhile waiting");
+    word.store(2);
+    AgcDriver::WakeAll(word);
+    for (auto& waiter : waiters) waiter.join();
+    Check(woken.load() == 4, "WakeAll after a change releases every waiter");
+}
+
 void DeviceGate() {
     AgcDriver::DriverDetail::DeviceUseGate gate;
     std::atomic<int> users{0};
@@ -210,6 +233,7 @@ int main() {
     MutexCounts(4, 2000, 20000);
     MutexTryLock();
     MutexWakesSleeper();
+    WordWaits();
     DeviceGate();
     GpuMutexRecursion();
     ThreadSlots();
