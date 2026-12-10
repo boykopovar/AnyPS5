@@ -1931,17 +1931,25 @@ struct PipelineIdUses {
 };
 
 thread_local bool deferredBuildWorker = false;
+std::atomic<PipelineIdUses*> createdPipelineIdUses{nullptr};
 
 PipelineIdUses& pipelineIdUses() {
-    static auto* uses = new PipelineIdUses;
+    static auto* uses = [] {
+        auto* created = new PipelineIdUses;
+        createdPipelineIdUses.store(created, std::memory_order_release);
+        return created;
+    }();
     return *uses;
 }
 
-void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) {
+void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) noexcept {
     if (deferredBuildWorker) return;
-    auto& uses = pipelineIdUses();
-    std::lock_guard lock(uses.mutex);
-    if (uses.ids.insert(std::string(id.data())).second) TracePipelineId("first-use", id.data(), result);
+    try {
+        auto& uses = pipelineIdUses();
+        std::lock_guard lock(uses.mutex);
+        if (uses.ids.insert(std::string(id.data())).second) TracePipelineId("first-use", id.data(), result);
+    } catch (...) {
+    }
 }
 
 }
@@ -2451,9 +2459,10 @@ void ClearCachedPipelines(VkDevice device) {
     ClearPipelineLibraries(device);
     ReleasePixelFunctionLds(device);
     ReleaseMeshWindow(device);
-    auto& uses = pipelineIdUses();
-    std::lock_guard usesLock(uses.mutex);
-    uses.ids.clear();
+    if (auto* uses = createdPipelineIdUses.load(std::memory_order_acquire)) {
+        std::lock_guard usesLock(uses->mutex);
+        uses->ids.clear();
+    }
 }
 
 }
