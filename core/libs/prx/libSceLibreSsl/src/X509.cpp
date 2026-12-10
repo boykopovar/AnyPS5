@@ -1879,9 +1879,12 @@ void APS5_VABI X509_free_nid_postfix(LibreSslX509* certificate) {
 void APS5_VABI X509_INFO_free_nid_postfix(LibreSslX509Info* info) {
     if (!info) return;
     std::atomic_ref<std::int32_t> references(info->references);
-    if (references.load() <= 1 && info->crl) NotImplemented_nid_no_patch("X509_INFO_free of an X509_CRL");
-    if (references.load() <= 1 && info->privateKey) NotImplemented_nid_no_patch("X509_INFO_free of an X509_PKEY");
-    if (references.fetch_sub(1) - 1 > 0) return;
+    auto count = references.load();
+    do {
+        if (count <= 1 && info->crl) NotImplemented_nid_no_patch("X509_INFO_free of an X509_CRL");
+        if (count <= 1 && info->privateKey) NotImplemented_nid_no_patch("X509_INFO_free of an X509_PKEY");
+    } while (!references.compare_exchange_weak(count, count - 1));
+    if (count > 1) return;
     X509_free_nid_postfix(info->certificate);
     free_nid_postfix(info->encryptedData);
     free_nid_postfix(info);
