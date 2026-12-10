@@ -221,7 +221,7 @@ void CheckStores(AgcDriver::VulkanDevice& device, GuestBlock& block, const Forma
                 const auto high = static_cast<std::int32_t>((1u << (bits - 1u)) - 1u);
                 auto numeric = format.normalized ? static_cast<double>(half ? HalfValue(input) : std::bit_cast<float>(input)) : static_cast<double>(half ? SignedField(input, 16u) : integers[index]);
                 if (std::isnan(numeric)) numeric = 0.0;
-                const auto converted = format.normalized ? static_cast<std::int32_t>(std::nearbyint(std::clamp(numeric, -1.0, 1.0) * high)) : static_cast<std::int32_t>(std::clamp(numeric, static_cast<double>(-high - 1), static_cast<double>(high)));
+                const auto converted = format.normalized ? static_cast<std::int32_t>(bits == 2u ? std::round(std::clamp(numeric, -1.0, 1.0) * high) : std::nearbyint(std::clamp(numeric, -1.0, 1.0) * high)) : static_cast<std::int32_t>(std::clamp(numeric, static_cast<double>(-high - 1), static_cast<double>(high)));
                 word |= (static_cast<std::uint32_t>(converted) & ((1u << bits) - 1u)) << offset;
             }
         }

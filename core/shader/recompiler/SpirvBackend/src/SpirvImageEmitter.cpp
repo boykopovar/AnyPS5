@@ -389,6 +389,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             state.module.AddFunction(spv::OpCompositeExtract, ImageScalarType(state, valueClass), result, value, component);
             return result;
         };
+        const bool convertedSint = access.image.conversionFormat != IrBufferFormat::Invalid && GetFormatInfo(access.image.conversionFormat).type == SpirvFormatComponentType::Sint;
         for (std::uint32_t word = 0; word < mem.dataDwords; word++) {
             const auto lowIndex = word * 2u;
             const auto highIndex = lowIndex + 1u;
@@ -397,7 +398,7 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
             if (integer) {
                 const auto saturate = [&](std::uint32_t bits) {
                     const auto clamped = state.module.AllocateId();
-                    if (valueClass == IrTextureNumericClass::Uint) {
+                    if (valueClass == IrTextureNumericClass::Uint && !convertedSint) {
                         state.module.AddFunction(spv::OpExtInst, TypeU32(state), clamped, GlslStd450(state), GLSLstd450UMin, bits, ConstantU32(state, 0xffffu));
                         return clamped;
                     }
