@@ -85,6 +85,7 @@ static constexpr std::uint64_t Internet6ControlRequests[] = {0xc050756a, 0xc0287
 static constexpr int SceEbadf = static_cast<int>(0x80020009u);
 static constexpr int SceEinval = static_cast<int>(0x80020016u);
 static constexpr int SceEnotsup = static_cast<int>(0x8002002du);
+static constexpr int SceEnotty = static_cast<int>(0x80020019u);
 
 struct GuestLock {
     std::int64_t start;
@@ -699,6 +700,22 @@ static void PipeOwnerRoundTrips() {
     Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
 }
 
+static void RandomDeviceOwnerFailsWithEnotty() {
+    constexpr int GetOwnerCommand = 5;
+    constexpr int SetOwnerCommand = 6;
+    for (const char* path : {"/dev/random", "/dev/urandom"}) {
+        const int random = sceKernelOpen(path, ReadOnly, 0);
+        Require(random >= 0);
+        RequireFailure(fcntl_nid_postfix(random, GetOwnerCommand), GuestEnotty);
+        RequireFailure(fcntl_nid_postfix(random, SetOwnerCommand, 4242), GuestEnotty);
+        RequireFailure(fcntl_nid_postfix(random, GetOwnerCommand), GuestEnotty);
+        Require(sceKernelFcntl(random, GetOwnerCommand) == SceEnotty);
+        Require(sceKernelFcntl(random, SetOwnerCommand, 4242) == SceEnotty);
+        Require(close_nid_postfix(random) == 0);
+        RequireFailure(fcntl_nid_postfix(random, GetOwnerCommand), GuestEbadf);
+    }
+}
+
 static void PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
     constexpr int GetOwnerCommand = 5;
     constexpr int SetOwnerCommand = 6;
@@ -753,6 +770,7 @@ int main() {
     RecordLocksBelongToTheProcess();
     PipeFlagsRoundTrip();
     PipeOwnerRoundTrips();
+    RandomDeviceOwnerFailsWithEnotty();
     PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
     AsyncRequestSetsTheStatusFlag();
 #ifndef _WIN32

@@ -1311,14 +1311,11 @@ static void TestPortVolumeClampedLikePs5() {
     uintptr_t system = 0;
     const auto sampler = preset(system);
     const std::vector<Ngs2VoiceCommand> mixed{Ngs2VoiceCommand{2, 0, 4, 0, {.u = SCE_NGS2_VOICE_EVENT_PLAY}}, PortVolumeCommand(8, 2.0f)};
-    bool threw = false;
-    try { sceNgs2VoiceRunCommands(sampler, mixed.data(), mixed.size()); } catch (const std::invalid_argument&) { threw = true; }
-    Require(threw);
+    Require(sceNgs2VoiceRunCommands(sampler, mixed.data(), mixed.size()) == SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX);
+    Require(SameBits(PortVolume(sampler, 0), 0.5f));
     const auto master = Mastering(system, 1);
     const auto masterVolume = PortVolumeCommand(0, 2.0f);
-    threw = false;
-    try { sceNgs2VoiceRunCommands(master, &masterVolume, 1); } catch (const std::invalid_argument&) { threw = true; }
-    Require(threw);
+    Require(sceNgs2VoiceRunCommands(master, &masterVolume, 1) == SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
