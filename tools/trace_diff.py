@@ -34,7 +34,7 @@ def select_scene_presents(trace, path, window):
 
 
 def digest_capture(path, window):
-    trace = trace_digest.load_trace(path)
+    trace = trace_digest.load_trace(path, include_batches=False)
     selected = select_scene_presents(trace, path, window) if window is not None else None
     bounds = trace.frame_boundaries()
     if any(left >= right for left, right in zip(bounds, bounds[1:])):

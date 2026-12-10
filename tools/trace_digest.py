@@ -182,7 +182,7 @@ def _event_args(event, index):
 
 
 class Trace:
-    def __init__(self, document):
+    def __init__(self, document, *, include_batches=True):
         self.threads = {}
         self.slices = collections.defaultdict(list)
         self.presents = []
@@ -222,7 +222,8 @@ class Trace:
                     batch = args["batch"]
                     if isinstance(batch, bool) or not isinstance(batch, (int, str)):
                         raise ValueError(f"trace event {index}: args.batch must be an integer or a string")
-                    self.batched.append((tid, ts, dur, name, batch))
+                    if include_batches:
+                        self.batched.append((tid, ts, dur, name, batch))
             elif phase == "i" and event.get("name") == "present":
                 self.presents.append((_event_number(event, "ts", index), _event_args(event, index).get("present")))
             elif phase == "i" and event.get("name") == "trace buffer full":
@@ -282,7 +283,7 @@ class Trace:
         return [(index, bounds[index], bounds[index + 1], self.presents[index][1]) for index in range(len(bounds) - 1)]
 
 
-def load_trace(path):
+def load_trace(path, *, include_batches=True):
     compressed = str(path).lower().endswith(".gz")
     opener = gzip.open if compressed else open
     with opener(path, "rb") as source, TextIOWrapper(source, encoding="utf-8-sig") as handle:
@@ -292,7 +293,7 @@ def load_trace(path):
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
             raise ValueError(f"{path}: trace JSON nesting is too deep: {error}") from error
-        return Trace(document)
+        return Trace(document, include_batches=include_batches)
 
 
 def resolve_summary_path(path):
