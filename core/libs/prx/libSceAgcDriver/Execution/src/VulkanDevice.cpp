@@ -948,6 +948,7 @@ struct VulkanDevice::State {
     // The journal replay building this device's pipelines on its own threads; drained first at teardown.
     std::shared_ptr<Graphics::PipelineJournalReplay> journalReplay;
     std::atomic<bool> journalReplayPending{false};
+    std::stop_source prebuildStop;
     std::atomic<std::uint64_t> computePipelinesCreated{0};
     std::unique_ptr<Graphics::GpuColorTransfer> colorTransfer;
     std::shared_ptr<Graphics::BufferPool> bufferPool;
@@ -3415,7 +3416,8 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(false);
             return;
         }
-        const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
+        const auto stop = state->prebuildStop.get_token();
+        const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t), stop);
         std::optional<CompileMemory::Background> admission;
         {
             struct AdmissionWait {
@@ -3430,9 +3432,9 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
                     state.computePipelinesAdmitting.erase(key);
                 }
             } waiting(*state, *key);
-            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
+            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop);
         }
-        if (HasComputePipeline(shader)) {
+        if (stop.stop_requested() || HasComputePipeline(shader)) {
             settle(false);
             return;
         }
@@ -3522,6 +3524,7 @@ void VulkanDevice::PrepareForReplacement() {
         state->journalReplay->Wait();
         state->journalReplay.reset();
     }
+    state->prebuildStop.request_stop();
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
     Graphics::PublishAllShadows(state->context, Graphics::PublishReason::Teardown);
