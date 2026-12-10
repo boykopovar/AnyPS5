@@ -1295,28 +1295,31 @@ void verifySpecializedStore() {
 const std::vector<std::byte> SwitchedSpecializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x03}};
 const std::vector<std::uint32_t> SwitchedSpecializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 2u};
 
-int runSwitchedSpecialized() {
+int runSwitchedSpecialized(const std::string& name) {
     const auto before = ShaderDiskCache::Totals();
     std::vector<std::uint32_t> loaded;
-    require(!ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded), "a specialized module stored without APS5_NO_NAN_PAYLOAD_ELIMINATION loads with it");
+    require(!ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded), "a specialized module stored without " + name + " loads with it");
     const auto after = ShaderDiskCache::Totals();
     require(after.specializedMisses == before.specializedMisses + 1 && after.specializedLoadFailures == before.specializedLoadFailures, "the switched lookup was not a miss");
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, std::vector<std::uint32_t>(SwitchedSpecializedWords.begin(), SwitchedSpecializedWords.end() - 1));
     ShaderDiskCache::Flush();
-    std::cout << "APS5_NO_NAN_PAYLOAD_ELIMINATION=1 keeps its own specialized modules\n";
+    std::cout << name << "=1 keeps its own specialized modules\n";
     return 0;
 }
 
 void verifySpecializedSwitch(const char* self) {
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, SwitchedSpecializedWords);
     ShaderDiskCache::Flush();
-    setEnvironment("APS5_NO_NAN_PAYLOAD_ELIMINATION", "1");
-    const std::string command = "\"" + std::string(self) + "\" --specialized-switch";
-    const auto status = std::system(command.c_str());
-    clearEnvironment("APS5_NO_NAN_PAYLOAD_ELIMINATION");
-    require(status == 0, "the process with APS5_NO_NAN_PAYLOAD_ELIMINATION=1 failed");
-    std::vector<std::uint32_t> loaded;
-    require(ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded) && loaded == SwitchedSpecializedWords, "a run with APS5_NO_NAN_PAYLOAD_ELIMINATION=1 replaced the default specialized module");
+    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT"}) {
+        if (std::getenv(name.c_str()) != nullptr) continue;
+        setEnvironment(name.c_str(), "1");
+        const std::string command = "\"" + std::string(self) + "\" --specialized-switch " + name;
+        const auto status = std::system(command.c_str());
+        clearEnvironment(name.c_str());
+        require(status == 0, "the process with " + name + "=1 failed");
+        std::vector<std::uint32_t> loaded;
+        require(ShaderDiskCache::LoadSpecialized(SwitchedSpecializedKey, loaded) && loaded == SwitchedSpecializedWords, "a run with " + name + "=1 replaced the default specialized module");
+    }
 }
 
 void verifyPersist() {
@@ -3250,7 +3253,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--load") return runLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
-        if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
+        if (argc == 3 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized(argv[2]);
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
         verifyTraceSwitchKeepsKey(ArgumentPath(argv, 0));
