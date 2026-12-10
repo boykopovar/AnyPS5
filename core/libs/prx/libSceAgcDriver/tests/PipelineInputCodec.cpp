@@ -150,6 +150,13 @@ int main() try {
         }
         throw std::runtime_error("a rejected graphics record was indexed or hid the valid recipe");
     }
+    unsigned streamedGraphics = 0;
+    const auto streamedGraphicsContents = ReadPipelineInputs(graphicsFile, {}, [&](const PipelineInputGraphics& entry) {
+        RequireCodec(entry.id == graphics.id && entry.recipe == graphics.recipe, "the streamed graphics record changed");
+        ++streamedGraphics;
+    });
+    RequireCodec(streamedGraphics == 1 && streamedGraphicsContents.graphics.empty() && streamedGraphicsContents.validBytes == graphicsContents.validBytes,
+                 "streaming the graphics records changed the valid prefix or retained the recipe");
     for (const bool withPrefix : {false, true}) {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();

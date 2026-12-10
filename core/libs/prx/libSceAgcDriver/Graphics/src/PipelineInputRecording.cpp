@@ -197,7 +197,7 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
         Index current;
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
             current.requests.emplace(entry.id, entry.stage, entry.sourceVersion);
-        });
+        }, [&](const PipelineInputGraphics& entry) { current.graphics.insert(entry.id); });
         const auto reject = [&](const char* reason) {
             index = Index{};
             index.size = size;
@@ -210,7 +210,6 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
         }
         if (previous.recordErrors) reject("the pipeline input store contains incompatible or malformed records");
         for (const auto& entry : previous.compute) current.compute.emplace(entry.id, entry.output, entry.pushConstants);
-        for (const auto& entry : previous.graphics) current.graphics.insert(entry.id);
         current.size = size;
         current.validBytes = previous.validBytes;
         current.stamp = stamp;
