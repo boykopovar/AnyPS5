@@ -64,13 +64,13 @@
 #endif
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include <sys/mman.h>
 #endif
 #endif
 
@@ -1016,6 +1016,25 @@ MapsScan mappingAbove(std::uintptr_t cursor, HostRun& run) {
 }
 #endif
 
+#if defined(__linux__)
+bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end, bool writable) {
+    for (auto cursor = begin; cursor < end;) {
+        std::uintptr_t runEnd = end;
+        const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, end, &runEnd);
+        if (logical < 0 || (logical & PROT_READ) == 0 || (writable && (logical & PROT_WRITE) == 0)) return false;
+        cursor = runEnd > cursor && runEnd < end ? runEnd : end;
+    }
+    return true;
+}
+
+bool readTrapped(std::uintptr_t cursor, std::uintptr_t& next) {
+    std::uintptr_t runEnd = next;
+    const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, next, &runEnd);
+    if (runEnd > cursor && runEnd < next) next = runEnd;
+    return logical >= 0;
+}
+#endif
+
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
 // order, stopping early when it returns false. Returns false when the address space cannot be queried.
 template <class Emit>
@@ -1093,8 +1112,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 }
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
                 const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
-                const auto next = std::min<std::uintptr_t>(end, query.vma_end);
+                auto next = std::min<std::uintptr_t>(end, query.vma_end);
+#if defined(__linux__)
+                if (readable || !readTrapped(cursor, next)) recordRun(next, readable, writable);
+#else
                 recordRun(next, readable, writable);
+#endif
                 if (!emit(PageRun{cursor, next, readable, writable})) return true;
                 cursor = next;
                 continue;
@@ -1154,8 +1177,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             cursor = gapEnd;
             continue;
         }
-        const auto next = std::min(end, run.last);
+        auto next = std::min(end, run.last);
+#if defined(__linux__)
+        if (run.readable || !readTrapped(cursor, next)) recordRun(next, run.readable, run.writable);
+#else
         recordRun(next, run.readable, run.writable);
+#endif
         if (!emit(PageRun{cursor, next, run.readable, run.writable})) return true;
         cursor = next;
 #endif
@@ -1220,7 +1247,7 @@ bool readableWithoutQuery(std::uintptr_t address, std::size_t bytes) {
 
 // Checks that [address, address + bytes) is mapped with read (and, if asked, write) access. Returns
 // an empty string when it is, otherwise why it is not.
-bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason) {
+bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason, bool readTraps = false) {
     const TimedAccess timed(CounterVerify, bytes);
     if (onOwnLiveStack(address, bytes)) return true;
 #ifdef __linux__
@@ -1228,6 +1255,9 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 #endif
     bool accessible = true;
     const bool queried = describePages(address, bytes, [&](const PageRun& run) {
+#if defined(__linux__)
+        if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end, writable)) return true;
+#endif
         if (!run.readable) {
             accessible = false;
             if (reason != nullptr) {
@@ -1250,7 +1280,7 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 
 std::string verify(std::uintptr_t address, std::size_t bytes, bool writable) {
     std::string reason;
-    checkAccess(address, bytes, writable, &reason);
+    checkAccess(address, bytes, writable, &reason, true);
     return reason;
 }
 
