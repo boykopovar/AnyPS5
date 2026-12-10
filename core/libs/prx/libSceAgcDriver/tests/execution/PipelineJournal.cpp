@@ -1112,11 +1112,18 @@ public:
         Require(file != nullptr, "cannot open a temporary file for stderr");
 #ifdef _WIN32
         saved = _dup(_fileno(stderr));
-        _dup2(_fileno(file), _fileno(stderr));
+        const bool redirected = saved >= 0 && _dup2(_fileno(file), _fileno(stderr)) == 0;
+        if (!redirected && saved >= 0) _close(saved);
 #else
         saved = dup(fileno(stderr));
-        dup2(fileno(file), fileno(stderr));
+        const bool redirected = saved >= 0 && dup2(fileno(file), fileno(stderr)) >= 0;
+        if (!redirected && saved >= 0) close(saved);
 #endif
+        if (!redirected) {
+            std::fclose(file);
+            finished = true;
+        }
+        Require(redirected, "cannot redirect stderr to a temporary file");
     }
     StderrCapture(const StderrCapture&) = delete;
     StderrCapture& operator=(const StderrCapture&) = delete;
