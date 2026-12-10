@@ -183,11 +183,16 @@ std::int32_t APS5_VABI sceHmd2Close(std::int32_t handle) {
 
 static std::int32_t Hmd2GazeHandle(const Hmd2::GazeResultParameter* param, const void* result, std::uint32_t resultSize, const char* name) {
     if (!param || !result) return Hmd2::ParameterNull;
-    std::uint32_t size;
-    std::memcpy(&size, result, sizeof(size));
-    if (param->size != sizeof(Hmd2::GazeResultParameter) || size != resultSize) return Hmd2::ParameterInvalid;
+    Hmd2::GazeResultParameter localParam{};
+    std::uint32_t size = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam)) &&
+                        GuestCopyIn_nid_no_patch(&size, result, sizeof(size));
+    errno = savedErrno;
+    if (!copied) return Hmd2::ParameterNull;
+    if (localParam.size != sizeof(Hmd2::GazeResultParameter) || size != resultSize) return Hmd2::ParameterInvalid;
     std::lock_guard lock(stateMutex);
-    if (openHandle == 0 || param->handle != openHandle) return Hmd2::InvalidHandle;
+    if (openHandle == 0 || localParam.handle != openHandle) return Hmd2::InvalidHandle;
     NotImplemented_nid_no_patch(name);
     return 0;
 }

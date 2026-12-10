@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -26,8 +27,9 @@ struct Probe {
         for (std::size_t index = 0; index < ProbeSize; ++index) bytes[index] = Sentinel;
     }
     ~Probe() { delete[] bytes; }
-    bool Untouched() const {
-        for (std::size_t index = 0; index < ProbeSize; ++index) {
+    bool Untouched() const { return UntouchedFrom(0); }
+    bool UntouchedFrom(std::size_t offset) const {
+        for (std::size_t index = offset; index < ProbeSize; ++index) {
             if (bytes[index] != Sentinel) return false;
         }
         return true;
@@ -70,5 +72,38 @@ int main() {
     Require(sceHmd2GazeInsertRawDataWithHandle(0, reinterpret_cast<Hmd2::GazeRawData*>(first.bytes)) == InvalidHandle,
             "insert raw data before initialization with a present buffer");
     Require(first.Untouched(), "insert raw data wrote nothing before initialization");
+
+    Probe gazeResult;
+    const std::uint32_t gazeResultSize = 0x38;
+    std::memcpy(gazeResult.bytes, &gazeResultSize, sizeof(gazeResultSize));
+    Require(sceHmd2GazeGetResult(reinterpret_cast<const Hmd2::GazeResultParameter*>(0x10),
+                                 reinterpret_cast<Hmd2::GazeResult*>(gazeResult.bytes)) == ParameterNull,
+            "gaze get result with an unreadable parameter");
+    std::uint32_t keptSize = 0;
+    std::memcpy(&keptSize, gazeResult.bytes, sizeof(keptSize));
+    Require(keptSize == gazeResultSize && gazeResult.UntouchedFrom(sizeof(keptSize)),
+            "gaze get result wrote nothing for an unreadable parameter");
+
+    Probe gazeParam;
+    const Hmd2::GazeResultParameter readableParam{sizeof(Hmd2::GazeResultParameter), 0x12345678, {}};
+    std::memcpy(gazeParam.bytes, &readableParam, sizeof(readableParam));
+    Require(sceHmd2GazeGetResult(reinterpret_cast<const Hmd2::GazeResultParameter*>(gazeParam.bytes),
+                                 reinterpret_cast<Hmd2::GazeResult*>(0x10)) == ParameterNull,
+            "gaze get result with an unreadable result");
+
+    Probe foveatedResult;
+    const std::uint32_t foveatedResultSize = 0x18;
+    std::memcpy(foveatedResult.bytes, &foveatedResultSize, sizeof(foveatedResultSize));
+    Require(sceHmd2GazeGetResultForFoveatedRendering(reinterpret_cast<const Hmd2::GazeResultParameter*>(0x10),
+                                                     reinterpret_cast<Hmd2::FoveatedRenderingResult*>(foveatedResult.bytes)) == ParameterNull,
+            "foveated gaze get result with an unreadable parameter");
+    keptSize = 0;
+    std::memcpy(&keptSize, foveatedResult.bytes, sizeof(keptSize));
+    Require(keptSize == foveatedResultSize && foveatedResult.UntouchedFrom(sizeof(keptSize)),
+            "foveated gaze get result wrote nothing for an unreadable parameter");
+
+    Require(sceHmd2GazeGetResultForFoveatedRendering(reinterpret_cast<const Hmd2::GazeResultParameter*>(gazeParam.bytes),
+                                                     reinterpret_cast<Hmd2::FoveatedRenderingResult*>(0x10)) == ParameterNull,
+            "foveated gaze get result with an unreadable result");
     return 0;
 }
