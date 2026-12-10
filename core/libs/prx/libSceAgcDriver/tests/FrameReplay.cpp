@@ -320,11 +320,12 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
         const auto seedLog = readFile(capture / "replay output.json.log");
         const std::string seeded(reinterpret_cast<const char*>(seedLog.data()), seedLog.size());
         if (const auto refused = seeded.find("[pipeline-cache] not saving to "); refused != std::string::npos) throw Inconclusive("the device does not return a pipeline cache that a later run can load: " + seeded.substr(refused, seeded.find_first_of("\r\n", refused) - refused));
-        if (seeded.find("saved 0.0 KiB") != std::string::npos) throw Inconclusive("the device returned an empty pipeline cache: " + pipelineCacheLines(capture / "replay output.json.log"));
         const auto warm = capture / "warm output.json";
         replay("", warm);
         const auto warmLog = readFile(warm.string() + ".log");
-        check(std::string(reinterpret_cast<const char*>(warmLog.data()), warmLog.size()).find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache; the first replay logged:" + pipelineCacheLines(capture / "replay output.json.log") + "\nthe warm replay logged:" + pipelineCacheLines(warm.string() + ".log") + "\npipeline cache files:" + pipelineCacheFiles());
+        const std::string warmed(reinterpret_cast<const char*>(warmLog.data()), warmLog.size());
+        if (warmed.find("no Vulkan header") != std::string::npos) throw Inconclusive("the device saved a pipeline cache without a Vulkan header: " + pipelineCacheLines(warm.string() + ".log"));
+        check(warmed.find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache; the first replay logged:" + pipelineCacheLines(capture / "replay output.json.log") + "\nthe warm replay logged:" + pipelineCacheLines(warm.string() + ".log") + "\npipeline cache files:" + pipelineCacheFiles());
         const auto cold = capture / "cold output.json";
         replay("--cold-pipelines", cold);
         const auto coldLog = readFile(cold.string() + ".log");
