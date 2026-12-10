@@ -18,6 +18,8 @@ struct RetranslateReport {
     std::size_t graphicsSubstituted = 0;
     std::size_t graphicsDeferred = 0;
     std::size_t graphicsUncovered = 0;
+    bool memoryRefused = false;
+    std::size_t priorLosses = 0;
     std::size_t verified = 0;
     std::size_t deferred = 0;
     std::size_t uncovered = 0;

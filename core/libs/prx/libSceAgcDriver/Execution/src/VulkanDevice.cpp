@@ -3444,7 +3444,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     }
     const auto start = std::chrono::steady_clock::now();
     const auto replay = warmComputePipeline(shader, pushConstants);
-    if (replay == Graphics::ComputePipelineReplayStatus::MemoryRefused) return {Outcome::Refused, "not enough host memory to compile"};
+    if (replay == Graphics::ComputePipelineReplayStatus::MemoryRefused) return {Outcome::MemoryRefused, "not enough host memory to compile"};
     if (replay != Graphics::ComputePipelineReplayStatus::Built && replay != Graphics::ComputePipelineReplayStatus::Present) return {Outcome::Cancelled, {}};
     Graphics::RecordComputePipeline(shader, pushConstants);
     return {Outcome::Created, {}, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()};
@@ -3488,7 +3488,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     }
     const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
     const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
-    if (!admission.Admitted()) return {Outcome::Refused, "not enough host memory to compile"};
+    if (!admission.Admitted()) return {Outcome::MemoryRefused, "not enough host memory to compile"};
     if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
     const auto before = std::chrono::steady_clock::now();
     auto pipeline = std::make_shared<Graphics::Pipeline>(context, masked, vertexInput, layouts.View(), shaders, attachmentLayout);

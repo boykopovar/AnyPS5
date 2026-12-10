@@ -105,6 +105,8 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     });
     if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [](const auto& entry) {
         return entry.first != "duplicate: record held twice";
+    }) || std::ranges::any_of(store.gaps, [](const auto& gap) {
+        return gap.subject == Graphics::PipelineInputGapSubject::Store;
     })) return {};
 
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> covered;
