@@ -66,9 +66,7 @@ static int CheckDelayModule(std::uint32_t rackId, const Ngs2CustomRackModuleInfo
     if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || info.state_size != 0 || info.state_offset != 0) {
         throw std::runtime_error("NGS2: this custom Delay rack or module state is not implemented");
     }
-    if (info.option == nullptr) {
-        throw std::runtime_error("NGS2: this custom Delay module option size is not implemented");
-    }
+    if (info.option == nullptr) return SCE_NGS2_OK;
     if (info.option->size != sizeof(Ngs2CustomDelayModuleOption)) return SCE_NGS2_ERROR_INVALID_OPTION_SIZE;
     Ngs2CustomDelayModuleOption delay{};
     std::memcpy(&delay, info.option, sizeof(delay));

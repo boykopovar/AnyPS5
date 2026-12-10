@@ -698,7 +698,6 @@ static void TestCustomRackChecks() {
     option.custom_rack_option.module[1] = good.custom_rack_option.module[0];
     option.custom_rack_option.module[1].dest_buffer_id = 1;
     Require(create(option) == SCE_NGS2_ERROR_INVALID_BUFFER_INDEX);
-    Require(CreateThrows<std::runtime_error>(BuiltInRackOption(userFx2, 0x1d, nullptr, 0)));
 
     option = good;
     option.custom_rack_option.num_buffers = 0;
@@ -970,10 +969,13 @@ static void TestCustomDelayOptionErrors(std::uint32_t count) {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
-static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
+static void TestCustomDelay(std::uint32_t count, const DelayOption& delay, bool useDefault = false) {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
     auto option = DelayRackOption(delay, count);
+    if (useDefault) {
+        for (std::uint32_t index = 0; index < count; ++index) option.custom_rack_option.module[index].option = nullptr;
+    }
     const auto rack = CustomRack(system, option);
     const auto custom = Voice(rack);
     Control(custom, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
@@ -1026,12 +1028,14 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
             const auto delaySystem = CreateSystem();
             const auto delayMaster = Mastering(delaySystem, 2);
             auto delayOpt = DelayRackOption(delay, 1);
+            if (useDefault) delayOpt.custom_rack_option.module[0].option = nullptr;
             const auto delayRack = CustomRack(delaySystem, delayOpt);
             const auto delayVoice = Voice(delayRack);
             Control(delayVoice, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
             Patch(delayVoice, delayMaster);
             Event(delayVoice, SCE_NGS2_VOICE_EVENT_PLAY);
-            Control(delayVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY, Ngs2CustomVoiceDelayParam{{}, 0, delayMs, 0.0f, 0.5f, 0.0f});
+            const auto tapIndex = useDefault ? 7u : 0u;
+            Control(delayVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY, Ngs2CustomVoiceDelayParam{{}, tapIndex, delayMs, 0.0f, 0.5f, 0.0f});
             std::vector<std::int16_t> impulse(Grain * 2 * 2, 0);
             impulse[0] = 16384;
             impulse[1] = 16384;
@@ -1052,9 +1056,6 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
     Require(CreateThrows<std::runtime_error>(option));
     option.custom_rack_option.module[0].state_size = 0;
     option.custom_rack_option.module[0].state_offset = 4;
-    Require(CreateThrows<std::runtime_error>(option));
-    option.custom_rack_option.module[0].state_offset = 0;
-    option.custom_rack_option.module[0].option = nullptr;
     Require(CreateThrows<std::runtime_error>(option));
     Ngs2CustomSamplerRackOption samplerOption{};
     samplerOption.custom_rack_option = DelayRackOption(delay, count).custom_rack_option;
@@ -1887,6 +1888,7 @@ int main() {
             TestCustomDelay(count, delay);
         }
     }
+    TestCustomDelay(1, DelayOption{20, 1, 8, 20000.0f, 0}, true);
     TestCustomConvolution(Grain);
     TestCustomConvolution(192);
     TestUserFxChain();
