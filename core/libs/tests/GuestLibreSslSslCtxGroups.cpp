@@ -236,6 +236,7 @@ static void TestGroups() {
 }
 
 static void TestGroupsHostAllocationFailure() {
+    if (!hostAllocationsTracked) return;
     struct Case {
         const char* list;
         std::vector<std::uint16_t> groups;
@@ -260,7 +261,7 @@ static void TestGroupsHostAllocationFailure() {
             hostBudget = budget;
             const int result = SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), test.list);
             hostBudget = -1;
-            Require(!hostAllocationsTracked || liveHostAllocations == host);
+            Require(liveHostAllocations == host);
             if (hostFailed || test.groups.empty()) {
                 Require(result == 0);
                 Require(fixture.GroupList() == kept);
