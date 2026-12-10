@@ -3158,6 +3158,16 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
     const auto lock = lockTracker(tracker);
     tracker.initialize();
     if (!tracker.watched || first < tracker.base || stop - tracker.base > tracker.size || tracker.coverage.Covers(first, span)) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncovered;
+    try {
+        for (auto page = first; page < stop; page += WritePageBytes) {
+            if (tracker.coverage.Covers(page, WritePageBytes)) continue;
+            if (!uncovered.empty() && uncovered.back().second == page) uncovered.back().second = page + WritePageBytes;
+            else uncovered.emplace_back(page, page + WritePageBytes);
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(blockFirst, blockBytes) || !GuestArena::GuestArenaCompareWhenUnshared_nid_no_patch(blockFirst, blockBytes)) return false;
     const auto refuse = [&] {
         for (auto block = tracker.blockOf(first); block <= tracker.blockOf(stop - 1); ++block) tracker.clearHint(block);
@@ -3171,7 +3181,7 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
     }
     if (!tracker.coverage.Restore(first, span)) return false;
     if (GuestArena::GuestArenaSharedViewsOverlap_nid_no_patch(blockFirst, blockBytes)) {
-        unwatchLocked(tracker, first, span);
+        for (const auto& [begin, end] : uncovered) unwatchLocked(tracker, begin, static_cast<std::size_t>(end - begin));
         return false;
     }
     StampRewatchedPages(tracker, first, stop);
