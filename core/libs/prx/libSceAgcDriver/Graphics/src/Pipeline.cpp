@@ -1345,7 +1345,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? std::string("graphics libraries") : "graphics, libraries refused: " + std::string(PipelineLibraryPathName(libraryPath)), shaders);
         const auto spirvBytes = shaderBytes.preRasterization + (staticDiscard ? 0u : shaderBytes.fragment);
         const auto create = [&](VkPipeline* created) {
-            Check(PipelineCompileMemory().Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
+            Check(PipelineCompileMemory(context.compileMemory).Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
                 auto pipelineCacheLock = context.LockPipelineCacheForUse();
                 return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
             }), "vkCreateGraphicsPipelines");
@@ -1970,9 +1970,9 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         abandon(store, it);
         return nullptr;
     };
-    bool collision = false;
     std::vector<std::byte> buildKey;
     std::shared_ptr<std::mutex> buildMutex;
+    bool collision = false;
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
@@ -2175,8 +2175,14 @@ void runDeferredBuilds() {
         bool failed = false;
         const auto started = std::chrono::steady_clock::now();
         try {
-            const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
-            static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
+            std::uint64_t spirvBytes = 0;
+            for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
+            const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+            failed = !admission.Admitted();
+            if (!failed) {
+                const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
+                static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
+            }
         } catch (const std::exception& error) {
             failed = true;
             if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job->hash), error.what());

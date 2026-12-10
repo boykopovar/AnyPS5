@@ -158,6 +158,13 @@ void CheckBackgroundLeavesTheReserve() {
     CompileMemory exact([] { return std::optional<std::uint64_t>{ModuleCost + reserve}; }, 1ms, reserve);
     const CompileMemory::Background admitted(exact, Module);
     Require(admitted.Admitted(), "a background compile that leaves exactly the reserve was held");
+    const auto unavailable = [] { return std::optional<std::uint64_t>{}; };
+    CompileMemory unknown(unavailable, 1ms, reserve);
+    const CompileMemory::Background admittedWithoutMeasurement(unknown, Module);
+    Require(admittedWithoutMeasurement.Admitted(), "background compilation with a reserve needed a host measurement");
+    CompileMemory noReserve(unavailable, 1ms);
+    const CompileMemory::Background allowed(noReserve, Module);
+    Require(allowed.Admitted(), "background compilation with no reserve needed a host measurement");
     CompileMemory starved([] { return std::optional<std::uint64_t>{reserve - 1}; }, 1ms, reserve);
     const CompileMemory::Background empty(starved, 0);
     Require(!empty.Admitted(), "a background compile was admitted with less headroom than the reserve");
@@ -241,7 +248,7 @@ void CheckBackgroundWaitsForHeadroom() {
 }
 
 void CheckRetryWaitsForBackground() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; }, 1ms, 0, {}, 60s);
     std::atomic<bool> backgroundHeld{false};
     std::atomic<bool> releaseBackground{false};
     std::thread background([&] {
@@ -280,8 +287,38 @@ void CheckRetryWaitsForBackground() {
     foreground.join();
     late.join();
     Require(retried, "a VK_ERROR_UNKNOWN foreground compile was not retried");
+    Require(memory.DrainedRetries() == 1 && memory.ExpiredRetries() == 0, "the retry ran before background compiles drained");
     Require(lateWaited && !lateEarly && lateAdmitted, "a late background compile was not held until the retry finished");
     Require(calls.load() == 2 && result.load() == VK_SUCCESS, "the retried foreground compile did not succeed on its second attempt");
+}
+
+void CheckRetryAfterDrainTimeout() {
+    constexpr auto timeout = 20ms;
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; }, 1ms, 0, {}, timeout);
+    std::atomic<bool> backgroundHeld{false};
+    std::atomic<bool> releaseBackground{false};
+    std::thread background([&] {
+        const CompileMemory::Background admission(memory, Module);
+        backgroundHeld = admission.Admitted();
+        while (!releaseBackground) std::this_thread::sleep_for(1ms);
+    });
+    WaitForGatedWorker([&] { return backgroundHeld.load(); }, releaseBackground, background, "the background compile was not admitted");
+    int calls = 0;
+    std::chrono::steady_clock::time_point failedAt, retriedAt;
+    const auto result = memory.Compile(Module, "test", [&] {
+        if (calls++ == 0) {
+            failedAt = std::chrono::steady_clock::now();
+            return VK_ERROR_UNKNOWN;
+        }
+        retriedAt = std::chrono::steady_clock::now();
+        return VK_SUCCESS;
+    });
+    const auto held = memory.BackgroundInFlight();
+    releaseBackground = true;
+    background.join();
+    Require(calls == 2 && result == VK_SUCCESS, "a foreground compile was not retried after the drain timeout");
+    Require(held == 1 && memory.ExpiredRetries() == 1 && memory.DrainedRetries() == 0, "the retry did not record an expired drain while a background compile stayed held");
+    Require(retriedAt - failedAt >= timeout, "the retry ran before the drain timeout elapsed");
 }
 
 void CheckRetryOnlyOnce() {
@@ -350,12 +387,19 @@ void CheckMountedCgroupHeadroom() {
         {"/unrelated/memory.max", 100},
         {"/unrelated/memory.current", 100},
     };
-    const auto headroom = AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", [&](const std::string& path) -> std::optional<std::uint64_t> {
+    const auto readNumber = [&](const std::string& path) -> std::optional<std::uint64_t> {
         const auto found = files.find(path);
         if (found == files.end()) return std::nullopt;
         return found->second;
-    });
-    Require(headroom == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
+    };
+    Require(AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", readNumber) == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
+    const std::string inherited = "36 25 0:32 /.. /cgroup\\040mount rw - cgroup2 cgroup rw\n";
+    std::istringstream mapped(inherited);
+    Require(AgcDriver::MountedCgroupHeadroom(mapped, "/../work", readNumber) == 50u, "the inherited mount hid the matching leaf allowance");
+    std::istringstream unresolved(inherited);
+    Require(AgcDriver::MountedCgroupHeadroom(unresolved, "/work", readNumber) == 0u, "an unresolved inherited mount allowed a background compile");
+    std::istringstream remounted(inherited + "37 25 0:32 / /cgroup\\040mount rw - cgroup2 cgroup rw\n");
+    Require(AgcDriver::MountedCgroupHeadroom(remounted, "/work", readNumber) == 50u, "an inherited mount hid a matching namespace mount");
 }
 
 void CheckJobLimitDoesNotConsumeTheHostReserve() {
@@ -416,6 +460,7 @@ int main() {
         CheckBackgroundWaitsForForeground();
         CheckBackgroundWaitsForHeadroom();
         CheckRetryWaitsForBackground();
+        CheckRetryAfterDrainTimeout();
         CheckRetryOnlyOnce();
         CheckRetryWithBackgroundStillHeld();
         CheckCgroupHeadroom();

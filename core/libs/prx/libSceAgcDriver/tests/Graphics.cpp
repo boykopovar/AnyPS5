@@ -10886,7 +10886,6 @@ struct PipelineCacheCompileProbe {
     ShaderRecompiler::SharedSpirv moduleForPrivateBuild;
     bool failFirst = false;
     unsigned attempts = 0;
-    bool backgroundHeldOnRetry = false;
 };
 
 PipelineCacheCompileProbe pipelineCacheCompileProbe;
@@ -10896,7 +10895,9 @@ void pipelineCacheCompileLockTests() {
     using namespace std::chrono_literals;
     mock = MockVulkan{};
     pipelineCacheCompileProbe = {};
+    AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; }, 500ms, 0, {}, 60s);
     auto context = mockContext();
+    context.compileMemory = &memory;
     context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
         if (std::strcmp(name, "vkCreateShaderModule") == 0) {
@@ -10910,10 +10911,7 @@ void pipelineCacheCompileLockTests() {
         }
         if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
             return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, VkPipelineCache, std::uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipeline) -> VkResult {
-                if (pipelineCacheCompileProbe.failFirst) {
-                    if (++pipelineCacheCompileProbe.attempts == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                    pipelineCacheCompileProbe.backgroundHeldOnRetry = AgcDriver::PipelineCompileMemory().BackgroundInFlight() != 0;
-                }
+                if (pipelineCacheCompileProbe.failFirst && ++pipelineCacheCompileProbe.attempts == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 *pipeline = makeHandle<VkPipeline>();
                 ++mock.live;
                 return VK_SUCCESS;
@@ -10934,7 +10932,6 @@ void pipelineCacheCompileLockTests() {
     auto privateShaders = shaders;
     privateShaders.front().program = &privateVertex;
 
-    auto& memory = AgcDriver::PipelineCompileMemory();
     const auto retries = memory.Retries();
     std::promise<bool> admitted;
     auto admissionReady = admitted.get_future();
@@ -10955,7 +10952,7 @@ void pipelineCacheCompileLockTests() {
     pipelineCacheCompileProbe.failFirst = true;
     auto foreground = CachedPipeline(context, State{}, VertexInputLayout{}, resources, privateShaders);
     Require(background.get(), "the admitted background pipeline could not reach the store");
-    Require(pipelineCacheCompileProbe.attempts == 2 && !pipelineCacheCompileProbe.backgroundHeldOnRetry, "the foreground retry ran before the background pipeline could leave the store");
+    Require(pipelineCacheCompileProbe.attempts == 2 && memory.DrainedRetries() == 1 && memory.ExpiredRetries() == 0, "the foreground retry ran before the background pipeline could leave the store");
     ClearCachedPipelines(context.device);
     foreground.reset();
     resident.reset();
@@ -15709,7 +15706,7 @@ void pipelineLibraryPathFailureTests() {
     Require(mock.live == 0, "the library path failure tests leaked Vulkan objects");
 }
 
-void pipelineDeferredBuildTests() {
+void pipelineDeferredBuildTests(bool refuseBackground) {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
     auto context = mockContext();
@@ -15730,10 +15727,19 @@ void pipelineDeferredBuildTests() {
     const auto fragmentLayout = makeHandle<VkDescriptorSetLayout>();
     Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
     const auto created = mock.pipelineCreateCount;
+    const auto skipped = AgcDriver::PipelineCompileMemory().Skipped();
     std::uint64_t hash = 1;
     {
         const PipelineSetLayouts resources{mainLayout, fragmentLayout, true, *mainKey, fragmentKey};
         Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr && hash == 0, "a cold deferred pipeline was returned before its build");
+    }
+    if (refuseBackground) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (AgcDriver::PipelineCompileMemory().Skipped() == skipped) {
+            Require(std::chrono::steady_clock::now() < deadline, "the deferred pipeline did not honor the compile reserve");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(mock.pipelineCreateCount == created, "Vulkan built the deferred pipeline despite the compile reserve");
     }
     const auto copiedVertex = *vertex;
     vertex.reset();
@@ -17275,8 +17281,9 @@ int main(int argc, char** argv) {
             std::cout << "a graphics pipeline is counted under its library path only once it is created\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
-            pipelineDeferredBuildTests();
+        if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-deferred-build" ||
+                          std::string_view(argv[1]) == "--pipeline-deferred-build-reserve")) {
+            pipelineDeferredBuildTests(std::string_view(argv[1]) == "--pipeline-deferred-build-reserve");
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
             return 0;
         }
