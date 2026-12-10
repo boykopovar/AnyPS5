@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
@@ -1352,6 +1353,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) { errno = 22; return -1; }
+    if (origin == SEEK_SET && offset == -1) return -1;
 #ifdef _WIN32
     auto* native = GetNativeStream(stream);
     if (IsPipeStream(native)) { errno = 29; return -1; }
@@ -1434,7 +1436,7 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
 }
 
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
-    if (!str) throw std::runtime_error("fputs: null string");
+    if (!str) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
     auto* native = GetNativeStream(stream);
@@ -1750,15 +1752,21 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
     errno = savedErrno;
     if (!readable) throw std::invalid_argument("lsearch: unreadable element count");
     auto* bytes = static_cast<unsigned char*>(base);
+    std::vector<unsigned char> element;
     if (size != 0) {
         if (elements > std::numeric_limits<size_t>::max() / size)
             throw std::overflow_error("lsearch: array size overflow");
         for (size_t index = 0; index < elements; ++index) {
-            auto* element = bytes + index * size;
-            if (compare(key, element) == 0) return element;
+            auto* candidate = bytes + index * size;
+            if (compare(key, candidate) == 0) return candidate;
         }
         if (elements >= std::numeric_limits<size_t>::max() / size)
             throw std::overflow_error("lsearch: append capacity overflow");
+        element.resize(size);
+        const int keyErrno = errno;
+        const bool readable = CopyGuestRange(element.data(), key, size);
+        errno = keyErrno;
+        if (!readable) throw std::invalid_argument("lsearch: unreadable key");
     }
     const size_t appended = elements + 1;
     const int appendErrno = errno;
@@ -1767,7 +1775,19 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
     if (!writable) throw std::invalid_argument("lsearch: unwritable element count");
     if (size == 0) return base;
     auto* tail = bytes + elements * size;
-    std::memcpy(tail, key, size);
+    for (size_t offset = 0; offset < size;) {
+        const size_t step = std::min<size_t>(4096, size - offset);
+        const int copyErrno = errno;
+        bool written = false;
+        try {
+            written = GuestCopyOut_nid_no_patch(tail + offset, element.data() + offset, step);
+        } catch (...) {
+            written = false;
+        }
+        errno = copyErrno;
+        if (!written) throw std::invalid_argument("lsearch: unwritable element");
+        offset += step;
+    }
     return tail;
 }
 
