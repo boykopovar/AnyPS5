@@ -53,6 +53,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -3762,6 +3763,11 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             }
             if (IsKqueueDescriptor_nid_no_patch(entry.descriptor)) {
                 kqueues.push_back(i);
+                continue;
+            }
+            if (IsKsemDescriptor_nid_no_patch(entry.descriptor) || File::IsNullDevice(entry.descriptor)) {
+                entry.revents = unknownEvents ? GuestPollInvalid : static_cast<short>(entry.events & GuestPollVnodeReady);
+                if (entry.revents) ++ready;
                 continue;
             }
             if (File::IsRandomDevice(entry.descriptor)) {

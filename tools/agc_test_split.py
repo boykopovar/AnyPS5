@@ -146,6 +146,17 @@ def commands(text):
     while index < len(lines):
         stripped = lines[index].strip()
         if not stripped or stripped.startswith("#"):
+            position = offsets[index] + lines[index].find("#")
+            comment = stripped and BRACKET.match(text, position + 1)
+            while comment:
+                close = text.find("]" + comment[1] + "]", comment.end())
+                if close < 0:
+                    raise SplitError(f"line {index + 1}: unterminated bracket comment")
+                index += text.count("\n", position, close)
+                position = close + len(comment[1]) + 2
+                rest = text[position:offsets[index + 1] - 1]
+                position += len(rest) - len(rest.lstrip())
+                comment = rest.lstrip().startswith("#") and BRACKET.match(text, position + 1)
             index += 1
             continue
         call = CALL.match(lines[index])

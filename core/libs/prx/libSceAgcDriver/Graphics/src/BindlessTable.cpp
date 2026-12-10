@@ -132,7 +132,7 @@ void BindlessTable::Publish(Recorder& recorder) {
     if (!assign && !rebuilt && changed.empty() && !clear) return;
     republish = true;
     try {
-        const auto commands = recorder.Commands();
+        const auto commands = recorder.Commands(PassBreak::Upload);
         if (discardBatch != batch) {
             batchClearedSeen = false;
             recorder.OnDiscard([this] {
@@ -156,6 +156,7 @@ void BindlessTable::Publish(Recorder& recorder) {
         const auto bytes = words.size() * sizeof(std::uint32_t);
         if (grown) {
             Require(table == nullptr || recorder.KeepWithOutstanding(table), "could not keep the previous bindless key table alive");
+            if (table != nullptr) recorder.KeepBytes(table.get(), static_cast<std::size_t>(tableBuckets) * Abi::BucketBytes);
             table = std::make_shared<Buffer>(context, bytes, DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             tableBuckets = keys.Buckets();
         }
@@ -276,19 +277,21 @@ void BindlessTable::ForgetReportedMisses() {
 }
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
-    std::lock_guard lock(rings->mutex);
-    for (auto item = rings->deferred.begin(); item != rings->deferred.end();) {
-        if (rings->holds.contains(item->get())) {
-            ++item;
-            continue;
+    std::vector<DeviceImageMiss> taken;
+    {
+        std::lock_guard lock(rings->mutex);
+        for (auto item = rings->deferred.begin(); item != rings->deferred.end();) {
+            if (rings->holds.contains(item->get())) {
+                ++item;
+                continue;
+            }
+            const auto held = std::move(*item);
+            item = rings->deferred.erase(item);
+            appendMisses(*rings, held);
         }
-        const auto held = std::move(*item);
-        item = rings->deferred.erase(item);
-        appendMisses(*rings, held);
+        taken.swap(rings->misses);
     }
-    auto result = DistinctDeviceImageMisses(rings->misses);
-    rings->misses.clear();
-    return result;
+    return DistinctDeviceImageMisses(taken);
 }
 
 BindlessTable::Counts BindlessTable::Totals() const {
