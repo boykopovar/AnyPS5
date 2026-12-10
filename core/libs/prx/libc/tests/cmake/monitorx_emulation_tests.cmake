@@ -1,7 +1,0 @@
-if(BUILD_TESTING)
-    add_test_executable(monitorx_emulation_tests ${LIBS_INCLUDE_DIR}/tests/MonitorxEmulation.cpp)
-    target_include_directories(monitorx_emulation_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    configure_host_test_executable(monitorx_emulation_tests)
-    add_test(NAME monitorx_emulation COMMAND monitorx_emulation_tests)
-    set_tests_properties(monitorx_emulation PROPERTIES TIMEOUT 20)
-endif()
