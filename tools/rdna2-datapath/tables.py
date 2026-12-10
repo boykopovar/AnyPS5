@@ -9,6 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 EMITTER = HERE.parents[1] / "core/shader/recompiler/SpirvBackend/src/SpirvAlu/SpirvAluEmitterFloat64.cpp"
 TABLES = (("ReciprocalRows", (("rcp", 0),)), ("RootReciprocalRows", (("rsq", 0), ("rsq", 1))), ("RootRows", (("sqrt", 0), ("sqrt", 1))))
+UNITS = (("ReciprocalUnit", "rcp"), ("RootReciprocalUnit", "rsq"), ("RootUnit", "sqrt"))
 
 
 def build(work):
@@ -55,6 +56,13 @@ def main():
         for name, text in texts.items():
             match = re.search(rf"constexpr std::array<DatapathRow, \d+> {name}\{{\{{.*?\n\}}\}};", emitter, re.S)
             same = match is not None and match.group(0) == text
+            print(f"{name}: {'matches' if same else 'differs from'} {EMITTER.name}")
+            failed += not same
+        for name, op in UNITS:
+            match = re.search(rf"constexpr DatapathUnit {name}\{{([^}}]*)\}};", emitter)
+            emitted = [int(value.strip().rstrip("u")) for value in match.group(1).split(",")] if match else None
+            solver = [int(value) for value in subprocess.run([str(binary), "units", op], capture_output=True, text=True, check=True).stdout.split()]
+            same = emitted == solver
             print(f"{name}: {'matches' if same else 'differs from'} {EMITTER.name}")
             failed += not same
         count = (args.data / "samples.txt").read_text().strip()

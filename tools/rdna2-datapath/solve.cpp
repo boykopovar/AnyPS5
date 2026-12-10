@@ -265,8 +265,13 @@ int SolveCommand(const std::string& op, const char* recording) {
     std::vector<std::int64_t> values(outputs.size());
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         const int exponent = static_cast<int>((outputs[i] >> 52) & 0x7ff) - 1023;
+        const int shift = exponent - unit.reference;
+        if ((outputs[i] >> 63) != 0 || shift < 0 || shift > 1) {
+            std::fprintf(stderr, "%s: result %zu is %016llx, outside the range of a %s full sweep\n", recording, i, static_cast<unsigned long long>(outputs[i]), op.c_str());
+            return 2;
+        }
         const std::uint64_t significand = (outputs[i] & 0xfffffffffffffull) | (1ull << 52);
-        values[i] = static_cast<std::int64_t>((significand >> unit.keep) << (exponent - unit.reference));
+        values[i] = static_cast<std::int64_t>((significand >> unit.keep) << shift);
     }
     const Solver solver(unit, std::move(values));
     const std::uint32_t segments = 1u << (23 - unit.segmentBits);
@@ -279,9 +284,12 @@ int SolveCommand(const std::string& op, const char* recording) {
             ++failed;
             continue;
         }
-        std::printf("%u %lld %lld %lld %lld %lld %lld %lld\n", index, static_cast<long long>(fit.base), static_cast<long long>(fit.slope), static_cast<long long>(fit.curve),
-                    static_cast<long long>(fit.step), static_cast<long long>(fit.cubic), static_cast<long long>(fit.phase), static_cast<long long>(fit.divisor));
-        std::fflush(stdout);
+        if (std::printf("%u %lld %lld %lld %lld %lld %lld %lld\n", index, static_cast<long long>(fit.base), static_cast<long long>(fit.slope), static_cast<long long>(fit.curve),
+                        static_cast<long long>(fit.step), static_cast<long long>(fit.cubic), static_cast<long long>(fit.phase), static_cast<long long>(fit.divisor)) < 0 ||
+            std::fflush(stdout) != 0) {
+            std::fprintf(stderr, "%s segment %u: cannot write the fitted row\n", recording, index);
+            return 2;
+        }
     }
     return failed == 0 ? 0 : 1;
 }
@@ -420,9 +428,20 @@ int CheckCommand(const char* tablePath, const std::string& op, bool keep, const 
 
 }
 
+int UnitsCommand(const std::string& op) {
+    const Unit& unit = UnitOf(op);
+    const auto log = [](std::int64_t value) { return 63 - __builtin_clzll(static_cast<unsigned long long>(value)); };
+    if (std::printf("%d %d %d %d %d %d %d %d\n", unit.segmentBits, unit.squareShift, log(unit.coarse), log(unit.narrow), log(unit.wide), unit.switchBits, unit.extensionBits, unit.cubicBits) < 0 ||
+        std::fflush(stdout) != 0) {
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 4 && std::strcmp(argv[1], "solve") == 0) return SolveCommand(argv[2], argv[3]);
+    if (argc == 3 && std::strcmp(argv[1], "units") == 0) return UnitsCommand(argv[2]);
     if (argc == 7 && std::strcmp(argv[1], "check") == 0) return CheckCommand(argv[2], argv[3], std::strcmp(argv[4], "keep") == 0, argv[5], std::strtoull(argv[6], nullptr, 10));
-    std::fprintf(stderr, "usage: solve solve <rcp|rsq|sqrt> <recording> | solve check <tables> <rcp|rsq|sqrt> <keep|flush> <pairs> <count>\n");
+    std::fprintf(stderr, "usage: solve solve <rcp|rsq|sqrt> <recording> | solve units <rcp|rsq|sqrt> | solve check <tables> <rcp|rsq|sqrt> <keep|flush> <pairs> <count>\n");
     return 2;
 }

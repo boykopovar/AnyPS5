@@ -26,12 +26,17 @@ def full_inputs(parity):
     return [((high + i) << 32) | (k << 29) for i in range(1 << 20) for k in range(8)]
 
 
+BOUNDARY_FIELDS = (0, 1, 2, 0x3fe, 0x3ff, 0x400, 0x401, 0x7fd, 0x7fe, 0x7ff)
+BOUNDARY_FRACTIONS = (0, 1, 2, (1 << 23) - 1, 1 << 23, (1 << 29) - 1, 1 << 29, FRACTION, FRACTION - 1, 1 << 51)
+BOUNDARY = 2 * len(BOUNDARY_FIELDS) * len(BOUNDARY_FRACTIONS)
+
+
 def sample_inputs(count, seed):
     rng = random.Random(seed)
     inputs = []
     for sign in (0, 1):
-        for field in (0, 1, 2, 0x3fe, 0x3ff, 0x400, 0x401, 0x7fd, 0x7fe, 0x7ff):
-            for fraction in (0, 1, 2, (1 << 23) - 1, 1 << 23, (1 << 29) - 1, 1 << 29, FRACTION, FRACTION - 1, 1 << 51):
+        for field in BOUNDARY_FIELDS:
+            for fraction in BOUNDARY_FRACTIONS:
                 inputs.append((sign << 63) | (field << 52) | fraction)
     while len(inputs) < count:
         kind = rng.randrange(6)
@@ -73,9 +78,11 @@ def record(op, inputs, keep, path, pairs):
 def main():
     parser = argparse.ArgumentParser(description="Record v_rcp_f64, v_rsq_f64 and v_sqrt_f64 on the local RDNA 2 GPU through tools/hw-oracle.")
     parser.add_argument("output", type=Path, help="directory for the recordings")
-    parser.add_argument("--samples", type=int, default=1 << 20, help="inputs per instruction and denormal mode in the model check sweep")
+    parser.add_argument("--samples", type=int, default=1 << 20, help=f"inputs per instruction and denormal mode in the model check sweep, at least the {BOUNDARY} boundary inputs")
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
+    if args.samples < BOUNDARY:
+        parser.error(f"--samples must be at least {BOUNDARY}, the number of boundary inputs")
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "samples.txt").unlink(missing_ok=True)
     for op, parity in FULL:
