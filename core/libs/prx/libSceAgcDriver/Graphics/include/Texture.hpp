@@ -109,6 +109,7 @@ struct OwnedImage {
     Context context;
     VkImage image;
     VkDeviceMemory memory;
+    VkImageView view = VK_NULL_HANDLE;
     VkDeviceSize memoryBytes = 0;
     std::uint32_t memoryType = 0;
     ImageAllocation allocation;
@@ -393,13 +394,16 @@ public:
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
     static bool FlushAllPendingUntil(const char* reason, const std::function<bool()>& stop, VkDevice device = VK_NULL_HANDLE);
-    static bool WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr);
+    static bool WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, bool* stored = nullptr);
     static void InstallUnwatchHook();
     static void SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     static bool UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static void SetPublishHookForTest(void (*hook)());
     static void SetFlushSelectedHookForTest(void (*hook)());
+    static void SetFlushWaitHookForTest(void (*hook)());
+    static void SetPendingAgainCheckHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
+    static void SetFlushStoredHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
     static constexpr std::uint64_t OccasionalStoreBytes = 1024 * 1024;
@@ -420,6 +424,8 @@ public:
     // Whether an image with results pending, or one a FlushPending is storing right now, overlaps
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static std::uint64_t FlushingChanges();
+    static bool PendingAgainSince(std::uint64_t changes, std::uint64_t address, std::size_t bytes);
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -534,6 +540,7 @@ public:
     static OrderedSkipCounts TakeOrderedSkipCounts();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
+    static std::uint64_t FlushReselectWaitsForTest();
     static bool OrderedFlushArmedForTest();
     struct DrawnStoreCounts {
         std::uint64_t stores;
@@ -710,6 +717,7 @@ private:
     // The regions of every array layer, or of the tracked layers `layers` selects.
     std::vector<VkBufferImageCopy> CopyRegions(const std::vector<bool>* layers = nullptr) const;
     void upload(const std::vector<bool>* layers = nullptr);
+    void forgetUpload() noexcept;
     void clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range);
     std::vector<bool> cpuUploadLayers(const std::vector<bool>& units) const;
     void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false);
@@ -750,13 +758,13 @@ private:
     // units asked for in pieces too often are all stored at once for a while (the hysteresis:
     // APS5_BLOCK_WRITEBACK_PIECES within APS5_BLOCK_WRITEBACK_FRAMES presents, defaults 4 and 8;
     // APS5_BLOCK_WRITEBACK_EACH=1 stores the touched units only).
-    void writeBack(std::uint64_t address, std::size_t bytes);
-    void writeBackLayers(const std::vector<bool>& layers);
+    void writeBack(std::uint64_t address, std::size_t bytes, bool* landed = nullptr);
+    void writeBackLayers(const std::vector<bool>& layers, bool* landed = nullptr);
     void noteGpuWrite(std::uint32_t first, std::uint32_t count);
     void keepGuestNewer(const std::vector<bool>& layers, std::vector<std::pair<std::uint64_t, std::uint64_t>>& stores, std::vector<bool>& skippedLayer);
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
-    void storeLayers(const std::vector<bool>& layers);
+    void storeLayers(const std::vector<bool>& layers, bool* landed = nullptr);
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
@@ -868,6 +876,22 @@ private:
     std::uint64_t storeDrawnRect(const DrawnArea& area, std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> stores, const std::vector<std::uint32_t>& saveUnits);
     void addDrawnRect(DrawnRect rect);
     void forgetDrawn();
+    struct WriteBackUndo {
+        std::vector<std::uint32_t> stored;
+        std::vector<std::uint32_t> saveUnits;
+        std::vector<bool> held;
+        ShadowMarks shadowed;
+        const Recorder* recorder = nullptr;
+        std::uint64_t serial = 0;
+        std::uint64_t ticket = 0;
+        DccKeys keys = DccKeys::Uncompressed;
+        bool armed = false;
+        bool holds = false;
+    };
+    std::shared_ptr<WriteBackUndo> registerWriteBack(const std::vector<bool>& layers, const std::vector<std::uint32_t>& saveUnits);
+    void armWriteBack(const std::shared_ptr<WriteBackUndo>& writeBack) noexcept;
+    void completeWriteBack(WriteBackUndo& writeBack);
+    void undoWriteBack(WriteBackUndo& writeBack);
     void noteStore(std::uint64_t note);
     // Per-layer validity (thin array surfaces whose layers are 64 KiB-aligned guest slices; every
     // other surface is one tracked layer): a layer's generation is the write generation its guest
@@ -893,6 +917,8 @@ private:
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();
+    void reconcileHeld() noexcept;
+    void registerPending();
     // Pending images whose surface shares one of the 64 KiB write-stamp blocks firstBlock..lastBlock
     // (the span a write-back stamps) without overlapping this one: the tracked layer of theirs
     // holding the shared block, when its memory is unchanged since its generation (see writeBack),
@@ -929,6 +955,12 @@ private:
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.
     static std::vector<std::shared_ptr<StorageTexture>> overlappingPending(std::uint64_t address, std::size_t bytes);
+    struct StoreWatch {
+        std::vector<std::pair<const StorageTexture*, std::weak_ptr<const StorageTexture>>> images;
+        std::uint64_t changes = 0;
+        bool storedSince() const;
+    };
+    static bool flushPendingOnce(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, bool& othersFlushing, StoreWatch& flushingOthers);
     // Whether every 64 KiB block of [address, address + bytes) inside a pending layer of the images
     // is stamped since that layer's generation (the caller collected the range first): the keep
     // rule of writeBackLayers over the access. A generation-0 layer is stored whole: false.
@@ -1082,6 +1114,9 @@ private:
     std::uint32_t allowedViewFormatCount = 0;
     // Results are on the GPU only (guarded by the pending-write registry lock).
     bool dirty = false;
+    std::uint64_t pendingAgain = 0;
+    std::uint64_t storedAt = 0;
+    const void* flushSlotOwner = nullptr;
     bool drawnListed = false;
     mutable std::atomic<bool> readTrapped{false};
     mutable std::uint64_t readTrapGeneration = 0;
@@ -1105,7 +1140,9 @@ private:
     std::map<std::uint64_t, std::uint64_t> keptAtUnwatch;
     std::shared_ptr<Buffer> savedBytes;
     std::vector<std::uint64_t> savedTicket;
+    std::vector<std::weak_ptr<WriteBackUndo>> armedSaves;
     std::uint64_t lastSaveTicket = 0;
+    std::uint32_t undoHolds = 0;
     std::vector<bool> baselineDue;
     std::atomic<bool> anyBaselineDue{false};
     std::vector<std::uint64_t> rebaseTicket;
