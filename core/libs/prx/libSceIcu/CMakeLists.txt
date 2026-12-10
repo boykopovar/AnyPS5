@@ -965,6 +965,7 @@ set(ICU_RECOVERED_SOURCES
     PluralRulesBackend.cpp
     RelativeDateTimeFormatter.cpp
     RelativeDateTimeFormatterBackend.cpp
+    ResourceAccess.cpp
     ResourceBundle.cpp
     ResourceUtf8.cpp
     StringSearch.cpp
