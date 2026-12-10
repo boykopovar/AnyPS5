@@ -9,6 +9,7 @@
 #include <array>
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/ExportLookup.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -251,7 +252,7 @@ int main(int argc, char** argv) {
             {"sceAudiodecTerminate"},
         };
 #ifdef _WIN32
-        void* library = LoadLibraryA(libraryPath);
+        void* library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
         void* library = dlopen(libraryPath, RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -551,6 +552,18 @@ int main(int argc, char** argv) {
     Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0, "decode AAC reference in one call");
     const auto expectedBytes = pcm.ui_pcm_size;
     const auto expectedPcm = pcmOut;
+    recreateDecoder();
+    std::vector<std::int16_t> recoveredPcm(pcmOut.size(), -1);
+    pcm.p_pcm_addr = reinterpret_cast<void*>(std::uintptr_t{1});
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == ErrorInvalidPcmPointer,
+            "Decode2Ex rejects an unwritable PCM buffer");
+    Require(au.ui_au_size == sizeof(AAC_ADTS), "unwritable output does not report consumed input");
+    pcm.p_pcm_addr = recoveredPcm.data();
+    Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0,
+            "Decode2Ex retries the same input after replacing an unwritable output");
+    Require(pcm.ui_pcm_size == expectedBytes && std::memcmp(recoveredPcm.data(), expectedPcm.data(), expectedBytes) == 0,
+            "retry after an unwritable output preserves the decoded audio");
+
     recreateDecoder();
     std::vector<std::int16_t> retryPcm(pcmOut.size(), -1);
     pcm.p_pcm_addr = retryPcm.data();

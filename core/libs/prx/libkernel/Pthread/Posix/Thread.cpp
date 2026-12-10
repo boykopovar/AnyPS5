@@ -315,13 +315,9 @@ static std::unique_lock<std::mutex> SchedTarget(int pid, Pthread& thread, const 
         thread = scePthreadSelf();
         return LockLiveGuestThread(thread);
     }
-#ifndef __APPLE__
     auto lock = LockMainGuestThread_nid_no_patch(thread);
     if (lock.owns_lock()) return lock;
     throw std::runtime_error(std::string(function) + ": the own pid selects the main thread, which has not called scePthreadSelf or has exited");
-#else
-    throw std::runtime_error(std::string(function) + ": the own pid selects the guest main thread, which is not identified on macOS");
-#endif
 }
 
 static int SchedFailure(int error) {

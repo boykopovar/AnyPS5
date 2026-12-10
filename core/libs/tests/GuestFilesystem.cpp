@@ -943,6 +943,10 @@ static void TestPathResolutionKeepsErrno() {
     auto* stream = fopen_nid_postfix("/resolution-errno/stream.bin", "w");
     Require(stream != nullptr && errno == Untouched);
     Require(fclose_nid_postfix(stream) == 0);
+    errno = Untouched;
+    auto* directory = fopen_nid_postfix("/resolution-errno", "r");
+    Require(directory != nullptr && errno == Untouched);
+    Require(fclose_nid_postfix(directory) == 0);
     RemovePathAlias_nid_no_patch("/resolution-errno");
     std::filesystem::remove_all(root);
 }
@@ -1058,6 +1062,10 @@ int main() {
                 Require(sceKernelLseek(end, 1, whence) == static_cast<int>(0x8002001du));
                 Require(lseek_nid_postfix(end, -1, whence) == -1 && *__error_nid_postfix() == 29);
                 Require(sceKernelLseek(end, -100, whence) == static_cast<int>(0x8002001du));
+            }
+            for (const int whence : {-1, 3, 4, 5}) {
+                Require(lseek_nid_postfix(end, 0, whence) == -1 && *__error_nid_postfix() == 29);
+                Require(sceKernelLseek(end, 0, whence) == static_cast<int>(0x8002001du));
             }
         }
         char piped[8]{};

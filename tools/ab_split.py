@@ -21,10 +21,12 @@ lists arms): rotated orders put an arm before A in one cycle and after it in the
 the mean of the differences. Every arm other than A gets its own row of each metric, named "<metric> [<arm>]". A counted GPU timing report that dropped ranges refuses the comparison.
 A requested program's phase metric is omitted if a report lists 12 programs
 without it: the list may be truncated, so the program's time is unknown.
-A counted present report with missing batch completion records also refuses the comparison."""
+A counted present report with missing batch completion records also refuses the comparison.
+Logs with dropped native profiling output are refused because they may omit phase boundaries."""
 
 PHASE = re.compile(r"\[ab\] phase ([A-Za-z0-9_+]+) ([0-9]+) (begins|settled) at present ([0-9]+) \(t ([0-9]+(?:\.[0-9]+)?) s\)(:.*)?")
 ROTATION = re.compile(r", the arm order rotates by one at every cycle of (\d+) phases")
+PROFILE_OUTPUT_LOSS = re.compile(r"\[profile-output\] dropped [1-9][0-9]* chunks because the diagnostic writer fell behind\Z")
 ARM_ENTRY = re.compile(r"; ([A-Za-z0-9_+]+): ")
 KINDS = (("present", re.compile(r"\[present\] \d+ presents")), ("gputime", re.compile(r"\[gputime\] [\d.]+ ms of GPU time")),
          ("draw", re.compile(r"\[draw\] pipelined \(")), ("syncwait", re.compile(r"\[syncwait\] unlocked hook waits")))
@@ -98,6 +100,8 @@ def read_log(lines):
     unmatched_settlement = None
     for line_number, line in enumerate(lines, 1):
         text = line.rstrip("\r\n")
+        if PROFILE_OUTPUT_LOSS.search(text):
+            raise ValueError(f"line {line_number}: profiling output dropped chunks; A/B phase boundaries and measurements may be incomplete")
         if text.startswith("[ab] in-run A/B:"):
             if config is not None or phases:
                 raise ValueError("multiple A/B runs in one log; split the captures before comparing phases")
@@ -131,7 +135,7 @@ def read_log(lines):
 
             elif current is not None:
                 if current["index"] != index or current["kind"] != kind:
-                    if current["settled"] is None:
+                    if current["settled"] is None or index > current["index"]:
                         unmatched_settlement = (f"phase {kind} {index} settled does not match active phase "
                                                 f"{current['kind']} {current['index']}")
                 else:
@@ -245,7 +249,7 @@ def split_report(lines, programs, classes):
                 mean_a, mean_b = finite_sum(a) / len(a), finite_sum(b) / len(b)
                 row = {"metric": name, "a": mean_a, "b": mean_b, "change": mean_b - mean_a,
                        "change_pct": (mean_b / mean_a - 1) * 100 if mean_a else None, "noise": noise(values, phases, arm, cycle)}
-                if len(arms) > 1:
+                if arm != "B" or len(arms) > 1 or (cycle is not None and cycle > 2):
                     row["metric"], row["arm"] = f"{name} [{arm}]", arm
                 rows.append(row)
     return {"config": config,
