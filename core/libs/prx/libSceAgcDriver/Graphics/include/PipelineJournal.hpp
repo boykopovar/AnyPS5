@@ -95,7 +95,7 @@ struct JournalComputePipeline {
 };
 [[nodiscard]] std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline);
-void ReportPipelineJournal();
+void ReportPipelineJournal() noexcept;
 
 // Cancel stops the threads taking further entries (the pipeline each is building completes);
 // Wait joins them. A device cancels its replay before it is replaced or destroyed.
