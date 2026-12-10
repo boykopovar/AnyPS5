@@ -2205,21 +2205,32 @@ int APS5_VABI fcntl_nid_postfix(int descriptor, int command, ...) {
     return fcntl_nid_no_patch(descriptor, command, v0, 0);
 }
 
-int APS5_VABI _fcntl_nid_postfix(int descriptor, int command, ...) {
-#ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, command);
-    const auto argument = __builtin_va_arg(arguments, std::uint64_t);
-    __builtin_sysv_va_end(arguments);
-#else
-    std::va_list arguments;
-    va_start(arguments, command);
-    const auto argument = va_arg(arguments, std::uint64_t);
-    va_end(arguments);
-#endif
-    return fcntl_nid_no_patch(descriptor, command, argument, 0);
+int APS5_VABI _fcntl_nid_no_patch(int descriptor, int command, std::uint64_t v0, std::uint64_t v1) {
+    return fcntl_nid_no_patch(descriptor, command, v0, v1);
 }
-int APS5_VABI setsockopt_nid_postfix(int descriptor, int level, int option,
+int APS5_VABI _fcntl_nid_postfix(int descriptor, int command, ...) {
+    std::uint64_t v0 = 0;
+    const auto type = File::FcntlArgumentOf(command);
+    if (type != File::FcntlArgument::None) {
+#ifdef _WIN32
+        __builtin_sysv_va_list arguments;
+        __builtin_sysv_va_start(arguments, command);
+        v0 = type == File::FcntlArgument::Int ? static_cast<std::uint64_t>(__builtin_va_arg(arguments, int))
+                                              : reinterpret_cast<std::uint64_t>(__builtin_va_arg(arguments, void*));
+        __builtin_sysv_va_end(arguments);
+#else
+        std::va_list arguments;
+        va_start(arguments, command);
+        v0 = type == File::FcntlArgument::Int ? static_cast<std::uint64_t>(va_arg(arguments, int))
+                                              : reinterpret_cast<std::uint64_t>(va_arg(arguments, void*));
+        va_end(arguments);
+#endif
+    }
+    return _fcntl_nid_no_patch(descriptor, command, v0, 0);
+}
+
+
+int APS5_VABI setsockopt_nid_no_patch(int descriptor, int level, int option,
                                     const void* value, std::uint32_t length) {
     if (!value && length != 0) return Fail(14);
     if (static_cast<std::int32_t>(length) < 0) return Fail(22);
@@ -2251,6 +2262,11 @@ int APS5_VABI setsockopt_nid_postfix(int descriptor, int level, int option,
 #endif
     return error == 0 ? 0 : Fail(error);
 }
+int APS5_VABI setsockopt_nid_postfix(int descriptor, int level, int option,
+                                    const void* value, std::uint32_t length) {
+    return setsockopt_nid_no_patch(descriptor, level, option, value, length);
+}
+
 int APS5_VABI getsockopt_nid_no_patch(int descriptor, int level, int option,
                                     void* value, std::uint32_t* length) {
     std::uint32_t declared = 0;
@@ -2289,7 +2305,7 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     return getsockopt_nid_no_patch(descriptor, level, option, value, length);
 }
 
-int APS5_VABI socket_nid_postfix(int family, int type, int protocol) {
+int APS5_VABI socket_nid_no_patch(int family, int type, int protocol) {
     const bool nonblocking = (type & GuestNonBlocking) != 0;
     const int plainType = type & ~(GuestCloseOnExec | GuestNonBlocking);
     if (family != 2 && family != 28) return Fail(47);
@@ -2330,11 +2346,19 @@ int APS5_VABI socket_nid_postfix(int family, int type, int protocol) {
         return Fail(12);
     }
 }
-int APS5_VABI __sys_socketex_nid_postfix(const char* name, int family, int type, int protocol) {
+int APS5_VABI socket_nid_postfix(int family, int type, int protocol) {
+    return socket_nid_no_patch(family, type, protocol);
+}
+
+int APS5_VABI __sys_socketex_nid_no_patch(const char* name, int family, int type, int protocol) {
     static_cast<void>(name);
     return socket_nid_postfix(family, type, protocol);
 }
-int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* descriptors) {
+int APS5_VABI __sys_socketex_nid_postfix(const char* name, int family, int type, int protocol) {
+    return __sys_socketex_nid_no_patch(name, family, type, protocol);
+}
+
+int APS5_VABI socketpair_nid_no_patch(int family, int type, int protocol, int* descriptors) {
     const bool nonblocking = (type & GuestNonBlocking) != 0;
     const int plainType = type & ~(GuestCloseOnExec | GuestNonBlocking);
     if (family != GuestUnix && family != 2 && family != 28) return Fail(47);
@@ -2403,6 +2427,10 @@ int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* de
         return Fail(12);
     }
 }
+int APS5_VABI socketpair_nid_postfix(int family, int type, int protocol, int* descriptors) {
+    return socketpair_nid_no_patch(family, type, protocol, descriptors);
+}
+
 #ifdef _WIN32
 static int ConnectFailure(Socket& socket) {
     std::lock_guard lock(socket.modeMutex);
@@ -2424,7 +2452,7 @@ static int NoteConnectError(Socket& socket) {
     return error;
 }
 #endif
-int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+int APS5_VABI connect_nid_no_patch(int descriptor, const void* address, std::uint32_t length) {
     if (const int error = AddressLengthError(address, length)) return Fail(error);
     std::array<unsigned char, 255> addressCopy;
     if (!GuestCopyIn_nid_no_patch(addressCopy.data(), address, length)) return Fail(14);
@@ -2517,6 +2545,10 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     if (socket->type == 2) socket->localAddressCleared = false;
     return 0;
 }
+int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+    return connect_nid_no_patch(descriptor, address, length);
+}
+
 #ifdef _WIN32
 bool BindUnboundStream(Socket& socket) {
     if (socket.family != 2 && socket.family != 28) return false;
@@ -2529,7 +2561,7 @@ bool BindUnboundStream(Socket& socket) {
     return ::bind(socket.value, reinterpret_cast<sockaddr*>(&wildcard), wildcardSize) == 0;
 }
 #endif
-int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
+int APS5_VABI listen_nid_no_patch(int descriptor, int backlog) {
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
         if (const int error = forwards->listen(descriptor, backlog)) return Fail(error);
         return 0;
@@ -2547,6 +2579,10 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
 #endif
     return Fail(error == 56 ? 22 : error);
 }
+int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
+    return listen_nid_no_patch(descriptor, backlog);
+}
+
 int APS5_VABI accept_nid_no_patch(int descriptor, void* address, std::uint32_t* length) {
     std::uint32_t capacity = 0;
     if (address && !GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return Fail(14);
@@ -2696,7 +2732,7 @@ std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint6
     return recv_nid_no_patch(descriptor, buffer, length, flags);
 }
 
-int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+int APS5_VABI bind_nid_no_patch(int descriptor, const void* address, std::uint32_t length) {
     if (const int error = AddressLengthError(address, length)) return Fail(error);
     std::array<unsigned char, 255> addressCopy;
     if (!GuestCopyIn_nid_no_patch(addressCopy.data(), address, length)) return Fail(14);
@@ -2722,6 +2758,10 @@ int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_
     if (socket->type == 2) socket->localAddressCleared = false;
     return 0;
 }
+int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+    return bind_nid_no_patch(descriptor, address, length);
+}
+
 namespace {
 bool AlreadyShut(NativeSocket socket, int how) {
 #ifdef __APPLE__
@@ -2741,7 +2781,7 @@ bool AlreadyShut(NativeSocket socket, int how) {
 }
 }
 
-int APS5_VABI shutdown_nid_postfix(int descriptor, int how) {
+int APS5_VABI shutdown_nid_no_patch(int descriptor, int how) {
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
         if (const int error = forwards->shutdown(descriptor, how)) return Fail(error);
         if (how != 1) {
@@ -2776,6 +2816,10 @@ int APS5_VABI shutdown_nid_postfix(int descriptor, int how) {
 #endif
     return unconnected ? Fail(57) : 0;
 }
+int APS5_VABI shutdown_nid_postfix(int descriptor, int how) {
+    return shutdown_nid_no_patch(descriptor, how);
+}
+
 namespace {
 int CopyAddressOut(const sockaddr_storage& native, bool unnamed, void* address, std::uint32_t* length, std::uint32_t size) {
     unsigned char bytes[28]{};
@@ -2786,7 +2830,7 @@ int CopyAddressOut(const sockaddr_storage& native, bool unnamed, void* address, 
     return 0;
 }
 }
-int APS5_VABI getsockname_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+int APS5_VABI getsockname_nid_no_patch(int descriptor, void* address, std::uint32_t* length) {
     std::uint32_t capacity = 0;
     if (!GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return Fail(14);
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
@@ -2812,7 +2856,11 @@ int APS5_VABI getsockname_nid_postfix(int descriptor, void* address, std::uint32
     }
     return CopyAddressOut(native, false, address, length, capacity);
 }
-int APS5_VABI getpeername_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+int APS5_VABI getsockname_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+    return getsockname_nid_no_patch(descriptor, address, length);
+}
+
+int APS5_VABI getpeername_nid_no_patch(int descriptor, void* address, std::uint32_t* length) {
     std::uint32_t capacity = 0;
     if (!GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return Fail(14);
     std::shared_ptr<void> owner;
@@ -2831,11 +2879,15 @@ int APS5_VABI getpeername_nid_postfix(int descriptor, void* address, std::uint32
     if (::getpeername(nativeSocket, reinterpret_cast<sockaddr*>(&native), &size)) return Fail(NativeError());
     return CopyAddressOut(native, false, address, length, capacity);
 }
+int APS5_VABI getpeername_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+    return getpeername_nid_no_patch(descriptor, address, length);
+}
+
 static bool AnsweredBeforeInterfaceCheck(int family, std::uint32_t command) {
     if (command == 0x40047307 || command == 0x80047308 || command == 0x40047309) return true;
     return family == 28 && (command == 0xc050756a || command == 0xc028756b || command == 0x8048756c || command == 0x8048756d);
 }
-int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* argument) {
+int APS5_VABI ioctl_nid_no_patch(int descriptor, std::uint64_t request, void* argument) {
     if (!GuestSockets::IsOpen(descriptor)) {
         const auto command = static_cast<std::uint32_t>(request);
         std::shared_ptr<void> owner;
@@ -2893,9 +2945,17 @@ int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* arg
     }
     return 0;
 }
-int APS5_VABI _ioctl_nid_postfix(int descriptor, std::uint64_t request, void* argument) {
+int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* argument) {
+    return ioctl_nid_no_patch(descriptor, request, argument);
+}
+
+int APS5_VABI _ioctl_nid_no_patch(int descriptor, std::uint64_t request, void* argument) {
     return ioctl_nid_postfix(descriptor, request, argument);
 }
+int APS5_VABI _ioctl_nid_postfix(int descriptor, std::uint64_t request, void* argument) {
+    return _ioctl_nid_no_patch(descriptor, request, argument);
+}
+
 static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std::uint64_t length,
     int flags, const void* address, std::uint32_t addressLength, std::shared_ptr<Socket>& sender) {
     std::array<unsigned char, 255> destinationCopy;
@@ -2966,7 +3026,7 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
     const int error = SendError(*socket);
     return socket->type == 2 && address && SourceFaults(buffer, length) ? Fail(14) : Fail(error);
 }
-std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::uint64_t length,
+std::int64_t APS5_VABI recvfrom_nid_no_patch(int descriptor, void* buffer, std::uint64_t length,
     int flags, void* address, std::uint32_t* addressLength) {
     std::uint32_t capacity = 0;
     if (addressLength && !GuestCopyIn_nid_no_patch(&capacity, addressLength, sizeof(capacity))) return Fail(14);
@@ -3050,6 +3110,11 @@ std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::u
     }
     return ReportAddress(address, addressLength, name, reported) ? result : Fail(14);
 }
+std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::uint64_t length,
+    int flags, void* address, std::uint32_t* addressLength) {
+    return recvfrom_nid_no_patch(descriptor, buffer, length, flags, address, addressLength);
+}
+
 
 static_assert(sizeof(GuestMsghdr) == 48 && offsetof(GuestMsghdr, iov) == 16 && offsetof(GuestMsghdr, control) == 32 && offsetof(GuestMsghdr, flags) == 44);
 static std::int64_t MessageLength(const GuestMsghdr* message) {
@@ -3430,7 +3495,7 @@ static std::vector<unsigned char> ArrivalTimestamps(const Socket& socket, int ke
     if (micro) append(2, seconds, nanoseconds / 1000);
     return records;
 }
-std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
+std::int64_t APS5_VABI recvmsg_nid_no_patch(int descriptor, GuestMsghdr* message, int flags) {
     GuestMsghdr header{};
     if (!message || !ReadGuest(&header, message, sizeof(header))) return Fail(14);
     if (header.iovLength < 0 || header.iovLength > 1024) return Fail(40);
@@ -3600,6 +3665,10 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
     rights.Commit();
     return received;
 }
+std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
+    return recvmsg_nid_no_patch(descriptor, message, flags);
+}
+
 
 static_assert(sizeof(GuestSendfileHeaders) == 32 && offsetof(GuestSendfileHeaders, trailers) == 16);
 
@@ -3636,7 +3705,7 @@ static int SendIovecs(Socket& socket, const KernelIovec* iov, int count, std::in
     }
     return 0;
 }
-int APS5_VABI sendfile_nid_postfix(int file, int descriptor, std::int64_t offset, std::uint64_t length,
+int APS5_VABI sendfile_nid_no_patch(int file, int descriptor, std::int64_t offset, std::uint64_t length,
     const GuestSendfileHeaders* headers, std::int64_t* sbytes, int flags) {
     (void)flags;
     if (offset < 0) return Fail(22);
@@ -3712,6 +3781,11 @@ int APS5_VABI sendfile_nid_postfix(int file, int descriptor, std::int64_t offset
         if (const int error = SendIovecs(*socket, trailerIovecs.data(), static_cast<int>(trailerIovecs.size()), sent)) return finish(error);
     return finish(0);
 }
+int APS5_VABI sendfile_nid_postfix(int file, int descriptor, std::int64_t offset, std::uint64_t length,
+    const GuestSendfileHeaders* headers, std::int64_t* sbytes, int flags) {
+    return sendfile_nid_no_patch(file, descriptor, offset, length, headers, sbytes, flags);
+}
+
 static bool SocketStillHeld(int descriptor, const void* owner) {
     if (auto socket = Find(descriptor)) return socket.get() == owner;
     std::shared_ptr<void> current;
@@ -4184,42 +4258,92 @@ std::int64_t GuestSockets::Writev(int descriptor, const Iovec* iov, int iovcnt) 
 }
 
 extern "C" {
-int APS5_VABI _setsockopt_nid_postfix(int descriptor, int level, int option, const void* value, std::uint32_t length) {
+int APS5_VABI _setsockopt_nid_no_patch(int descriptor, int level, int option, const void* value, std::uint32_t length) {
     return setsockopt_nid_postfix(descriptor, level, option, value, length);
 }
-int APS5_VABI _getsockopt_nid_postfix(int descriptor, int level, int option, void* value, std::uint32_t* length) {
+int APS5_VABI _setsockopt_nid_postfix(int descriptor, int level, int option, const void* value, std::uint32_t length) {
+    return _setsockopt_nid_no_patch(descriptor, level, option, value, length);
+}
+
+int APS5_VABI _getsockopt_nid_no_patch(int descriptor, int level, int option, void* value, std::uint32_t* length) {
     return getsockopt_nid_no_patch(descriptor, level, option, value, length);
 }
-int APS5_VABI _connect_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+int APS5_VABI _getsockopt_nid_postfix(int descriptor, int level, int option, void* value, std::uint32_t* length) {
+    return _getsockopt_nid_no_patch(descriptor, level, option, value, length);
+}
+
+int APS5_VABI _connect_nid_no_patch(int descriptor, const void* address, std::uint32_t length) {
     return connect_nid_postfix(descriptor, address, length);
 }
-int APS5_VABI _listen_nid_postfix(int descriptor, int backlog) {
+int APS5_VABI _connect_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+    return _connect_nid_no_patch(descriptor, address, length);
+}
+
+int APS5_VABI _listen_nid_no_patch(int descriptor, int backlog) {
     return listen_nid_postfix(descriptor, backlog);
 }
-int APS5_VABI _accept_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+int APS5_VABI _listen_nid_postfix(int descriptor, int backlog) {
+    return _listen_nid_no_patch(descriptor, backlog);
+}
+
+int APS5_VABI _accept_nid_no_patch(int descriptor, void* address, std::uint32_t* length) {
     return accept_nid_no_patch(descriptor, address, length);
 }
-int APS5_VABI _bind_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+int APS5_VABI _accept_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+    return _accept_nid_no_patch(descriptor, address, length);
+}
+
+int APS5_VABI _bind_nid_no_patch(int descriptor, const void* address, std::uint32_t length) {
     return bind_nid_postfix(descriptor, address, length);
 }
-int APS5_VABI _getsockname_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+int APS5_VABI _bind_nid_postfix(int descriptor, const void* address, std::uint32_t length) {
+    return _bind_nid_no_patch(descriptor, address, length);
+}
+
+int APS5_VABI _getsockname_nid_no_patch(int descriptor, void* address, std::uint32_t* length) {
     return getsockname_nid_postfix(descriptor, address, length);
 }
-int APS5_VABI _getpeername_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+int APS5_VABI _getsockname_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+    return _getsockname_nid_no_patch(descriptor, address, length);
+}
+
+int APS5_VABI _getpeername_nid_no_patch(int descriptor, void* address, std::uint32_t* length) {
     return getpeername_nid_postfix(descriptor, address, length);
 }
-std::int64_t APS5_VABI _sendto_nid_postfix(int descriptor, const void* buffer, std::uint64_t length,
+int APS5_VABI _getpeername_nid_postfix(int descriptor, void* address, std::uint32_t* length) {
+    return _getpeername_nid_no_patch(descriptor, address, length);
+}
+
+std::int64_t APS5_VABI _sendto_nid_no_patch(int descriptor, const void* buffer, std::uint64_t length,
     int flags, const void* address, std::uint32_t addressLength) {
     return sendto_nid_no_patch(descriptor, buffer, length, flags, address, addressLength);
 }
-std::int64_t APS5_VABI _recvfrom_nid_postfix(int descriptor, void* buffer, std::uint64_t length,
+std::int64_t APS5_VABI _sendto_nid_postfix(int descriptor, const void* buffer, std::uint64_t length,
+    int flags, const void* address, std::uint32_t addressLength) {
+    return _sendto_nid_no_patch(descriptor, buffer, length, flags, address, addressLength);
+}
+
+std::int64_t APS5_VABI _recvfrom_nid_no_patch(int descriptor, void* buffer, std::uint64_t length,
     int flags, void* address, std::uint32_t* addressLength) {
     return recvfrom_nid_postfix(descriptor, buffer, length, flags, address, addressLength);
 }
-std::int64_t APS5_VABI _sendmsg_nid_postfix(int descriptor, const GuestMsghdr* message, int flags) {
+std::int64_t APS5_VABI _recvfrom_nid_postfix(int descriptor, void* buffer, std::uint64_t length,
+    int flags, void* address, std::uint32_t* addressLength) {
+    return _recvfrom_nid_no_patch(descriptor, buffer, length, flags, address, addressLength);
+}
+
+std::int64_t APS5_VABI _sendmsg_nid_no_patch(int descriptor, const GuestMsghdr* message, int flags) {
     return sendmsg_nid_no_patch(descriptor, message, flags);
 }
-std::int64_t APS5_VABI _recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
+std::int64_t APS5_VABI _sendmsg_nid_postfix(int descriptor, const GuestMsghdr* message, int flags) {
+    return _sendmsg_nid_no_patch(descriptor, message, flags);
+}
+
+std::int64_t APS5_VABI _recvmsg_nid_no_patch(int descriptor, GuestMsghdr* message, int flags) {
     return recvmsg_nid_postfix(descriptor, message, flags);
 }
+std::int64_t APS5_VABI _recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
+    return _recvmsg_nid_no_patch(descriptor, message, flags);
+}
+
 }
