@@ -1,3 +1,4 @@
+import contextlib
 import os
 import subprocess
 import sys
@@ -8,6 +9,21 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import base_ref
+
+
+@contextlib.contextmanager
+def c_locale():
+    # Change only LC_ALL: patch.dict(os.environ) restores the whole environment, which drops
+    # empty values such as GIT_CONFIG_VALUE_0 on Windows.
+    saved = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "C"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = saved
 
 
 class BaseRefTests(unittest.TestCase):
@@ -69,7 +85,7 @@ class BaseRefTests(unittest.TestCase):
         outside = self.repo / "outside"
         outside.mkdir()
         (outside / ".git").write_text("invalid gitdir\n", encoding="utf-8")
-        with patch.dict(os.environ, {"LC_ALL": "C"}), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+        with c_locale(), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
             base_ref.resolve(outside)
 
     def test_no_base_branch_names_every_candidate(self):
