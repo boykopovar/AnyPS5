@@ -281,7 +281,7 @@ void VerifySampleContexts() {
             Require(!legacy.request.context.convertedSamples && !legacy.request.context.layerRowSamples);
             if (graphics != 0u) Require(legacy.request.graphics->emulateBarycentrics == (graphics == 2u));
             const auto bytes = DecodeBase64(encoded);
-            Require(bytes[4] == 67u);
+            Require(bytes[4] == 68u);
             const auto tail = graphics == 2u ? 1u : 0u;
             auto trailing = bytes;
             trailing.push_back(0u);
@@ -373,11 +373,9 @@ void VerifyTargetOptions() {
                         Require(rejected);
                     }
                     auto legacy62Bytes = bytes;
-                    legacy62Bytes.pop_back();
                     legacy62Bytes[4] = 62u;
                     const auto legacy62 = serializer.Deserialize(EncodeBase64(legacy62Bytes));
                     Require(legacy62.request.target.fixedPushSlots == fixed && legacy62.request.target.maxImageArrayLayers == layers && !legacy62.request.graphics.has_value());
-                    bytes.pop_back();
                     bytes.pop_back();
                     bytes[4] = 57u;
                     const auto legacy57 = serializer.Deserialize(EncodeBase64(bytes));
@@ -1397,9 +1395,8 @@ void VerifySingleSampleVersion63() {
             request.context.pixel->singleSampleDither = ShaderRecompiler::SingleSampleDither::None;
             auto legacy = Version63Bytes(DecodeBase64(serializer.Serialize(request)));
             legacy[4] = version;
-            if (version < 57u) legacy.resize(legacy.size() - 7u);
-            else if (version < 62u) { legacy.pop_back(); legacy.pop_back(); }
-            else legacy.pop_back();
+            if (version < 57u) legacy.resize(legacy.size() - 6u);
+            else if (version < 62u) legacy.pop_back();
             const auto replay = serializer.Deserialize(EncodeBase64(legacy));
             Require(replay.request.context.pixel->ditheredAlphaSamples == samples && replay.request.context.pixel->singleSampleDither == ShaderRecompiler::SingleSampleDither::None);
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
@@ -1427,7 +1424,7 @@ void VerifySplitState() {
     request.target.meshInlineFunctions = true;
     const auto encoded = serializer.Serialize(request);
     auto bytes = DecodeBase64(encoded);
-    Require(bytes[4] == 67u);
+    Require(bytes[4] == 68u);
     const auto replay = serializer.Deserialize(encoded);
     Require(std::ranges::equal(replay.request.context.splitState, state));
     Require(replay.request.target.meshInlineFunctions);
@@ -1446,7 +1443,7 @@ void VerifySplitState() {
         }
         Require(rejected);
     }
-    bytes.resize(bytes.size() - 20u - 4u * state.size());
+    bytes.resize(bytes.size() - 21u - 4u * state.size());
     bytes[4] = 63u;
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }

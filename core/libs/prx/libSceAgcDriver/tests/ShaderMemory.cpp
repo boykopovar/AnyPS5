@@ -10153,8 +10153,6 @@ void verifyEmulatedBarycentricRequests() {
     flagged.back() = 0u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "flag is clear", "a written but clear emulated barycentrics flag was accepted");
     auto orphanBytes = decodeBase64(serializer.Serialize(unset));
-    orphanBytes.pop_back();
-    orphanBytes[4] = 63u;
     orphanBytes.push_back(1u);
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(orphanBytes))); }, "emulated barycentrics without a graphics context", "emulated barycentrics without a graphics context were accepted");
 }
