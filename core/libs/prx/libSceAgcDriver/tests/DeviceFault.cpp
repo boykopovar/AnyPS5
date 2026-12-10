@@ -1273,6 +1273,23 @@ void LastWorkSubmitAttempt() {
     Require(cleared.size() == 2 && cleared[0].starts_with("[device-fault] last recorded work in batch 3 (the newest submitted batch in the ring;"), "a cleared attempt still selected its batch");
 }
 
+void EffectiveBracketFromCheckpoint() {
+    AgcDriver::SubmissionSnapshots snapshots;
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const AgcDriver::FaultToken token = ring.Claim();
+    ClaimBracketToken(ring, token, 11, 0x13000ull, 4, "draw checkpoint");
+    checkpointToken = token;
+    const AgcDriver::SubmitBracket empty{};
+    Require(AgcDriver::DeviceFaultEffectiveBracket(FakeQueue(), MockTokenCheckpointData, 0, &snapshots, empty, ring).submitSerial == 0, "a checkpoint serial without a saved bracket gave a bracket");
+    const auto ranges = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges());
+    snapshots.NoteSubmit(11, 3, ranges, AgcDriver::SubmitBracket{11, 9, 0, 0});
+    const auto found = AgcDriver::DeviceFaultEffectiveBracket(FakeQueue(), MockTokenCheckpointData, 0, &snapshots, empty, ring);
+    Require(found.submitSerial == 11 && found.lastCompleted == 9, "a checkpoint token did not find its saved bracket");
+    Require(AgcDriver::DeviceFaultEffectiveBracket(FakeQueue(), nullptr, 0, &snapshots, empty, ring).submitSerial == 0, "a bracket was found without checkpoint data or a marker serial");
+    Require(AgcDriver::DeviceFaultEffectiveBracket(VK_NULL_HANDLE, nullptr, 11, &snapshots, empty, ring).submitSerial == 11, "the marker serial did not find its saved bracket");
+    checkpointToken = 0;
+}
+
 int main() {
     try {
         Diagnostics();
@@ -1337,6 +1354,7 @@ int main() {
         LastWorkFullBatchBound();
         LastWorkInferredFirstUnfinished();
         LastWorkSubmitAttempt();
+        EffectiveBracketFromCheckpoint();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_device_fault: %s\n", error.what());
         return 1;

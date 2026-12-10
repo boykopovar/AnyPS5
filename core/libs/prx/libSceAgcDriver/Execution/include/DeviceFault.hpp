@@ -570,6 +570,30 @@ inline void DeviceFaultAppendBatchWork(std::vector<std::string>& lines, const st
     }
 }
 
+inline SubmitBracket DeviceFaultEffectiveBracket(VkQueue queue, PFN_vkGetQueueCheckpointDataNV checkpointData, std::uint64_t submitSerial, const SubmissionSnapshots* snapshots, const SubmitBracket& bracket, const FaultTokenRing& ring) noexcept {
+    try {
+        if (bracket.submitSerial != 0 || snapshots == nullptr) return bracket;
+        std::uint64_t serial = submitSerial;
+        if (serial == 0 && checkpointData != nullptr && queue != VK_NULL_HANDLE) {
+            std::uint32_t count = 0;
+            checkpointData(queue, &count, nullptr);
+            if (count > DeviceFaultMaxInfos) count = DeviceFaultMaxInfos;
+            std::vector<VkCheckpointDataNV> points(count, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+            if (count != 0) checkpointData(queue, &count, points.data());
+            points.resize(count);
+            for (const auto& point : points) {
+                const auto found = ring.Find(static_cast<FaultToken>(reinterpret_cast<std::uintptr_t>(point.pCheckpointMarker)));
+                if (found.has_value() && found->submitSerial != 0) serial = found->submitSerial;
+            }
+        }
+        if (serial != 0) {
+            if (const auto found = snapshots->FindBracket(serial)) return *found;
+        }
+    } catch (...) {
+    }
+    return bracket;
+}
+
 inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& ring, const StalledBatches& stalled, std::uint64_t recorderId = 0) noexcept {
     std::vector<std::string> lines;
     try {
