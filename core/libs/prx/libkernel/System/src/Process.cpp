@@ -535,9 +535,10 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
         block.push_back(0);
     }
     block.push_back(0);
+    const auto directory = HostExecutable::LaunchDirectory("exec");
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), nullptr,
+                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), directory.c_str(),
                         &startup.StartupInfo, &process))
         throw std::system_error(GetLastError(), std::system_category(), "exec: creating the converted executable");
     const std::unique_ptr<void, void (*)(HANDLE)> child(process.hProcess, ExecCloseHandle);
