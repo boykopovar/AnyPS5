@@ -1,5 +1,7 @@
 import argparse
 import codecs
+import errno
+import os
 import re
 import sys
 from collections import deque
@@ -135,9 +137,21 @@ def main(argv=None):
                 output = render_events(iter_events(source), args.trace, start, size, args.limit)
             except ValueError as error:
                 raise ValueError(f"{args.trace}: {error}") from error
-        sys.stdout.write(output)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            parser.error(str(error))
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

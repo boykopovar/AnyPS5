@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -711,7 +712,9 @@ bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std:
     }
     const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
     const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
-    const int alphaChannel = layout.channels == 3 ? -1 : alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;
+    const bool singleComponentColor = layout.channels == 1 && !alphaOnMsb && !ShaderRecompiler::GcnGuestShaders();
+    int alphaChannel = -1;
+    if (layout.channels != 3 && !singleComponentColor) alphaChannel = alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;
     std::uint32_t elementBits = 0;
     for (std::uint32_t channel = 0; channel < layout.channels; ++channel) elementBits += layout.bits[channel];
     std::vector<std::byte> element(elementBits / 8u);
