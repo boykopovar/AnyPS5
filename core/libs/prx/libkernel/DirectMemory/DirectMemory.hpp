@@ -35,6 +35,7 @@ void DirectMemoryWakeReleaseClaims();
 void CreateDirectMemoryBacking(int64_t start, size_t len);
 bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType);
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
+bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
 void ForgetDirectMemory(int64_t start, size_t len);
 
 struct DirectMemoryView {
@@ -67,7 +68,7 @@ int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object);
 int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart = true);
 int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requireMappedStart = true);
 int DoMunmap(void* addr, size_t len);
-int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment);
+int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation = nullptr);
 bool GuestProtection(uintptr_t addr, int* prot);
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end);
 bool GuestRangeMapped(std::uintptr_t start, std::uintptr_t end);
@@ -75,5 +76,9 @@ void ForgetJitSharedMemory(int descriptor);
 void DuplicateJitSharedMemory(int from, int to);
 bool IsJitSharedMemory(int descriptor);
 void GuestPageTableUsage(std::uint64_t granularity, std::uint64_t* cpu_entries, std::uint64_t* gpu_entries);
+#ifdef _WIN32
+void MarkFileMappingPastEnd(void* addr, size_t len);
+bool FileMappingPastEnd(std::uintptr_t address);
+#endif
 
 #endif

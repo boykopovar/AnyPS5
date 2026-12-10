@@ -16,9 +16,10 @@ import base_ref
 
 CPP =(".cpp", ".cc", ".cxx", ".c")
 HEADERS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
-DROP = ("-c", "-MD", "-MMD", "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
+DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies",
+        "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
         "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
-DROP_WITH_VALUE = ("-o", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
+DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")
@@ -45,6 +46,7 @@ FORWARDED_SAFE = ("-fno-spell-checking", "-fno-caret-diagnostics", "-fno-color-d
 FORWARDED_SAFE_JOINED = ("-D", "-U", "-I", "-F", "-W", "-include", "--include", "-imacros", "--imacros",
                          "-isystem", "-iquote", "-idirafter", "-isysroot")
 COMPILER_WRAPPERS = frozenset(("ccache", "sccache", "distcc"))
+COMPILER_RULES = ("C_COMPILER__", "CXX_COMPILER__")
 MAX_RESPONSE_FILE_DEPTH = 20
 
 
@@ -74,7 +76,7 @@ def repository():
     result = capture(["git", "rev-parse", "--show-toplevel"])
     if result.returncode != 0:
         raise ValueError(result.stderr.strip() or "not a git checkout")
-    root = Path(result.stdout.strip())
+    root = Path(result.stdout.removesuffix("\n"))
     if os.name == "nt" and not root.is_dir():
         relative = capture(["git", "rev-parse", "--show-cdup"]).stdout.strip()
         root = (Path.cwd() / relative).resolve()
@@ -134,7 +136,7 @@ def compilation_database(text, source, skip_empty_commands=False):
     return commands
 
 
-def ninja_for_build(build):
+def ninja_build(build):
     try:
         lines = (build / "CMakeCache.txt").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
@@ -143,14 +145,32 @@ def ninja_for_build(build):
     for line in lines:
         key, separator, value = line.partition("=")
         name = key.partition(":")[0]
-        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM"):
+        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES"):
             values[name] = value
+    generator = values.get("CMAKE_GENERATOR")
     program = values.get("CMAKE_MAKE_PROGRAM", "")
-    if values.get("CMAKE_GENERATOR") in ("Ninja", "Ninja Multi-Config") and program and not program.endswith("-NOTFOUND"):
+    executable = None
+    if generator in ("Ninja", "Ninja Multi-Config") and program and not program.endswith("-NOTFOUND"):
         executable = shutil.which(program)
-        if executable is not None:
-            return executable
-    return shutil.which("ninja")
+    configurations = values.get("CMAKE_CONFIGURATION_TYPES", "") if generator == "Ninja Multi-Config" else ""
+    manifests = [("-f", f"build-{configuration}.ninja") for configuration in configurations.split(";") if configuration]
+    return executable or shutil.which("ninja"), manifests or [()]
+
+
+def normalized_output(directory, name):
+    return os.path.normcase(real(Path(directory) / name))
+
+
+def cmake_compiler_outputs(build, command, encoding):
+    result = capture([*command, "-t", "targets", "all"], encoding=encoding)
+    if result.returncode != 0:
+        raise ValueError(f"ninja -t targets: {result.stderr.strip() or result.stdout.strip()}")
+    outputs = set()
+    for line in result.stdout.splitlines():
+        output, separator, rule = line.rpartition(": ")
+        if separator and output and "\0" not in output and rule.startswith(COMPILER_RULES):
+            outputs.add(normalized_output(build, output))
+    return outputs
 
 
 def entries(build):
@@ -159,13 +179,29 @@ def entries(build):
     manifest = build / "compile_commands.json"
     if manifest.is_file():
         return compilation_database(manifest.read_text(encoding="utf-8-sig"), manifest)
-    ninja = ninja_for_build(build)
+    ninja, manifests = ninja_build(build)
     if ninja is None:
         raise ValueError(f"no {manifest} and ninja is not on PATH")
-    result = capture([ninja, "-C", str(build), "-t", "compdb", "-x"], encoding=ninja_encoding(ninja))
-    if result.returncode != 0:
-        raise ValueError(f"ninja -t compdb: {result.stderr.strip()}")
-    return compilation_database(result.stdout, "ninja -t compdb", skip_empty_commands=True)
+    encoding = ninja_encoding(ninja)
+    cmake = (build / "CMakeFiles" / "rules.ninja").is_file()
+    unique = {}
+    for options in manifests:
+        label = " ".join(("ninja", *options, "-t", "compdb"))
+        command = [ninja, "-C", str(build), *options]
+        result = capture([*command, "-t", "compdb", "-x"], encoding=encoding)
+        if result.returncode != 0:
+            raise ValueError(f"{label}: {result.stderr.strip()}")
+        database = compilation_database(result.stdout, label, skip_empty_commands=True)
+        if cmake:
+            outputs = cmake_compiler_outputs(build, command, encoding)
+            database = [entry for entry in database
+                        if (output := compilation_output(entry)) is not None
+                        and normalized_output(entry["directory"], output) in outputs]
+        if len(manifests) == 1:
+            return database
+        for entry in database:
+            unique.setdefault(json.dumps(entry, sort_keys=True), entry)
+    return list(unique.values())
 
 
 def entry_key(entry, root, resolve=real):
@@ -413,17 +449,39 @@ def launcher_prefix(arguments):
     return arguments[:1]
 
 
+def is_clang_compiler(compiler):
+    name = PureWindowsPath(compiler).name.lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        name = name.removesuffix(suffix)
+    return "clang" in name
+
+
+def is_joined_output_option(argument, clang=False):
+    if not (argument.startswith("-o") and len(argument) > 2):
+        return False
+    if clang and (argument in ("-object", "-object-file-name") or argument.startswith("-object-file-name=")):
+        return False
+    return True
+
+
+def expand_compiler_arguments(arguments, directory):
+    windows = False
+    if any(argument.startswith("@") for argument in arguments[1:]):
+        compiler = PureWindowsPath(arguments[0]).stem.lower()
+        if compiler in ("cl", "clang-cl") or "--driver-mode=cl" in arguments:
+            raise ValueError("cl-mode compiler response files are unsupported; provide expanded arguments")
+        windows = response_quoting(arguments[1:]) == "windows"
+    return [arguments[0], *expand_response_files(arguments[1:], directory, windows=windows)]
+
+
 def syntax_arguments(arguments, directory, source):
     validate_arguments(arguments)
     if prefix := launcher_prefix(arguments):
         return [*prefix, *syntax_arguments(arguments[len(prefix):], directory, source)]
-    windows = False
-    if any(argument.startswith("@") for argument in arguments[1:]):
-        compiler = Path(arguments[0]).stem.lower()
-        if compiler in ("cl", "clang-cl") or "--driver-mode=cl" in arguments:
-            raise ValueError("cl-mode compiler response files are unsupported; provide expanded arguments")
-        windows = response_quoting(arguments[1:]) == "windows"
-    arguments = [arguments[0], *expand_response_files(arguments[1:], directory, windows=windows)]
+    arguments = expand_compiler_arguments(arguments, directory)
+    clang = is_clang_compiler(arguments[0])
+    with_value = (*WITH_VALUE, "-object-file-name") if clang else WITH_VALUE
+    without_value = (*WITHOUT_VALUE, "-object") if clang else WITHOUT_VALUE
     wanted = real(source)
     trimmed = [arguments[0]]
     index = 1
@@ -456,10 +514,10 @@ def syntax_arguments(arguments, directory, source):
             trimmed.extend([argument, forwarded] if not separator else [argument])
             index += step
             continue
-        if not positional and argument in (*DROP_WITH_VALUE, *WITH_VALUE):
+        if not positional and argument in (*DROP_WITH_VALUE, *with_value):
             if index + 1 == len(arguments):
                 raise ValueError(f"missing operand for {argument}")
-            if argument in WITH_VALUE:
+            if argument in with_value:
                 trimmed.extend(arguments[index:index + 2])
             index += 2
             continue
@@ -471,7 +529,11 @@ def syntax_arguments(arguments, directory, source):
         if not positional and argument.startswith(("-save-temps=", "--save-temps=")):
             index += 1
             continue
-        if not positional and (argument in (*DROP, *PREPROCESSING) or argument.startswith(("-MT", "-MF", "-MQ", "-MJ"))):
+        if not positional and argument == "--output=":
+            raise ValueError(f"missing operand for {argument}")
+        if not positional and (argument in (*DROP, *PREPROCESSING)
+                               or is_joined_output_option(argument, clang=clang)
+                               or argument.startswith(("--output=", "-MT", "-MF", "-MQ", "-MJ"))):
             index += 1
             continue
         if not positional and argument in ("-fdiagnostics-format=json-file", "-fdiagnostics-format=sarif-file"):
@@ -485,21 +547,22 @@ def syntax_arguments(arguments, directory, source):
             candidate = Path(argument)
             if not candidate.is_absolute():
                 candidate = directory / candidate
-            candidate = real(candidate)
-            if candidate == wanted:
+            resolved = real(candidate)
+            if resolved == wanted:
                 if not syntax_added:
                     trimmed.append("-fsyntax-only")
                     syntax_added = True
                 if not source_added:
-                    trimmed.append(str(wanted))
+                    source_argument = str(wanted) if Path(os.path.abspath(candidate)) == wanted else argument
+                    trimmed.append(source_argument)
                     source_added = True
                 index += 1
                 continue
             if positional:
-                trimmed.append(str(candidate))
+                trimmed.append(str(resolved))
                 index += 1
                 continue
-        elif (argument not in WITHOUT_VALUE and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
+        elif (argument not in without_value and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
               and arguments[index + 1] in PREPROCESSING):
             raise ValueError(f"unknown operand count for {argument} before {arguments[index + 1]}")
         trimmed.append(argument)
@@ -549,57 +612,69 @@ def compilation_output(entry):
         return output if isinstance(output, str) and output and "\0" not in output else None
     try:
         arguments = entry["arguments"] if "arguments" in entry else command_arguments(entry["command"])
-        start = len(launcher_prefix(arguments)) + 1
+        validate_arguments(arguments)
+        while prefix := launcher_prefix(arguments):
+            arguments = arguments[len(prefix):]
+            validate_arguments(arguments)
+        arguments = expand_compiler_arguments(arguments, Path(entry.get("directory", ".")))
     except (OSError, ValueError):
         return None
-    operands = iter(arguments[start:])
+    clang = is_clang_compiler(arguments[0])
+    with_value = (*WITH_VALUE, "-object-file-name") if clang else WITH_VALUE
+    operands = iter(arguments[1:])
     for argument in operands:
         if argument == "--":
             break
-        if argument == "-o":
+        if argument in ("-o", "--output"):
             output = next(operands, None)
-        elif argument in (*WITH_VALUE, *DROP_WITH_VALUE):
+        elif argument.startswith("--output="):
+            output = argument.partition("=")[2]
+        elif argument in (*with_value, *DROP_WITH_VALUE):
             next(operands, None)
-    return output or None
+        elif is_joined_output_option(argument, clang=clang):
+            output = argument[2:]
+    return output if output and "\0" not in output else None
 
 
 def ninja_header_owners(build, outputs, headers, normalize):
     from select_tests import dependency_path
 
-    program = ninja_for_build(build)
+    program, manifests = ninja_build(build)
     if program is None:
         raise ValueError("--headers needs Ninja and a built Ninja project")
-    result = subprocess.run([program, "-C", str(build), "-t", "deps"], capture_output=True)
-    if result.returncode:
-        detail = result.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"ninja -t deps failed with exit code {result.returncode}: {detail}")
     recorded = {}
     stale = set()
-    current = None
-    for line in result.stdout.splitlines():
-        if line.startswith(b"    ") and current is not None:
-            header = normalize(build, dependency_path(line[4:], build))
-            if header in headers:
-                current.add(header)
-            continue
+    for options in manifests:
+        result = subprocess.run([program, "-C", str(build), *options, "-t", "deps"], capture_output=True)
+        if result.returncode:
+            label = " ".join(("ninja", *options, "-t", "deps"))
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"{label} failed with exit code {result.returncode}: {detail}")
         current = None
-        name, separator, status = line.rpartition(b": #deps ")
-        if not separator:
-            continue
-        output = normalize(build, dependency_path(name, build))
-        if output not in outputs:
-            continue
-        if status.endswith(b" (VALID)"):
-            current = recorded.setdefault(output, set())
-        elif status.endswith(b" (STALE)"):
-            stale.add(output)
+        for line in result.stdout.splitlines():
+            if line.startswith(b"    ") and current is not None:
+                header = normalize(build, dependency_path(line[4:], build))
+                if header in headers:
+                    current.add(header)
+                continue
+            current = None
+            name, separator, status = line.rpartition(b": #deps ")
+            if not separator:
+                continue
+            output = normalize(build, dependency_path(name, build))
+            if output not in outputs:
+                continue
+            if status.endswith(b" (VALID)"):
+                current = recorded.setdefault(output, set())
+            elif status.endswith(b" (STALE)"):
+                stale.add(output)
     return recorded, stale
 
 
 def header_configurations(build, commands, headers):
     @cache
     def normalize(directory, name):
-        return os.path.normcase(real(Path(directory) / name))
+        return normalized_output(directory, name)
 
     wanted = {normalize(build, path): path for path in headers}
     configurations = []
