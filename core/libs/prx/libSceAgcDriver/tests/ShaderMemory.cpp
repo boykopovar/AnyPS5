@@ -3537,6 +3537,27 @@ void verifyPendingBranchCapture() {
         AgcDriver::ShaderMemory memory({}, pending);
         expectFailure([&] { static_cast<void>(memory.Capture(request)); }, "runtime image descriptor is invalid", "pending branch capture: an invalid T# behind a taken branch was accepted after the capture was redone waiting");
     }
+    {
+        static std::uint64_t recorded = 0;
+        static std::uint64_t submitted = 0;
+        struct QueuedWriteReset {
+            ~QueuedWriteReset() {
+                AgcDriver::GuestMemory::SetQueuedWriteRecorder(nullptr);
+                AgcDriver::GuestMemory::SetQueuedWriteSubmitter(nullptr);
+            }
+        } queuedWriteReset;
+        recorded = 0;
+        submitted = 0;
+        AgcDriver::GuestMemory::SetQueuedWriteRecorder([](std::uint64_t, std::size_t) {
+            ++recorded;
+            return true;
+        });
+        AgcDriver::GuestMemory::SetQueuedWriteSubmitter([] { ++submitted; });
+        AgcDriver::ShaderMemory memory({}, pending, nullptr, nullptr, pending);
+        expectFailure([&] { static_cast<void>(memory.Capture(request)); }, "runtime image descriptor is invalid", "pending branch capture: an invalid T# behind a taken branch was accepted with queued labels recorded");
+        require(recorded != 0u, "pending branch capture: the failing capture recorded no queued labels over the pages it read");
+        require(submitted != 0u, "pending branch capture: a capture that recorded queued labels and then failed left them in the open batch");
+    }
     std::cout << "pending branch capture passed\n";
 }
 
