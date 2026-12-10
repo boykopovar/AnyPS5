@@ -210,6 +210,7 @@ std::vector<std::uint32_t> Row(const float* texels) {
 struct Step {
     std::uint64_t compared;
     std::uint64_t used;
+    std::uint64_t skipped;
 };
 
 Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
@@ -218,13 +219,14 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
     const auto red = Dispatch(device, result, record, milliseconds);
     const auto after = AgcDriver::Graphics::ImageTableReuses();
     Require(red == Row(expected), "image table large: " + what + " sampled the wrong texels");
-    std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used\n", what.c_str(), milliseconds, static_cast<unsigned long long>(after.precompared - before.precompared), static_cast<unsigned long long>(after.precompareUsed - before.precompareUsed));
-    return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed};
+    std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used, %llu lookups skipped\n", what.c_str(), milliseconds, static_cast<unsigned long long>(after.precompared - before.precompared), static_cast<unsigned long long>(after.precompareUsed - before.precompareUsed), static_cast<unsigned long long>(after.lookupsSkipped - before.lookupsSkipped));
+    return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped};
 }
 
-void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
+void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) {
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, !parallel);
-    const std::string mode = std::string(loose ? "outside the write watch" : "inside the write watch") + (parallel ? ", parallel compare" : ", sequential compare");
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, !skip);
+    const std::string mode = std::string(loose ? "outside the write watch" : "inside the write watch") + (parallel ? ", parallel compare" : ", sequential compare") + (skip ? ", lookups skipped on a proof" : ", no skipped lookups");
     std::printf("image table large: %s\n", mode.c_str());
     GuestBlock block(loose);
     for (std::uint32_t texture = 0; texture < Records + Spare; ++texture) Fill(block, texture, 0.25f);
@@ -246,14 +248,19 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     const auto second = Sample(device, result, 9, block.Texels(9), "the same table in the next epoch");
     if (!parallel) Require(first.used == 0u && second.used == 0u, "image table large: a parallel compare was used with the switch off");
     if (parallel && loose) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
+    Require(first.skipped == 0u && second.skipped == 0u, "image table large: a build that resolved the table skipped lookups");
 
+    const bool skipping = parallel && loose && skip;
     const auto again = Sample(device, result, 11, block.Texels(11), "the same table in the same epoch");
-    if (parallel && loose) Require(again.compared != 0u && again.used != 0u, "image table large: the same-epoch build over unwatched memory did not compare its entries ahead and use the results");
+    if (skipping) Require(again.compared != 0u && again.skipped >= again.compared / 2u && again.used == 0u, "image table large: the reused table did not skip the lookups its compares proved");
+    else Require(again.skipped == 0u, "image table large: lookups were skipped with the skip off, the compare off or the memory watched");
 
     if (loose) {
         Fill(block, 21, 0.625f);
-        Sample(device, result, 21, block.Texels(21), "an entry the CPU wrote in the same epoch");
-        Sample(device, result, 22, block.Texels(22), "the table again after the same-epoch write");
+        const auto stale = Sample(device, result, 21, block.Texels(21), "an entry the CPU wrote in the same epoch");
+        if (skipping) Require(stale.skipped + 1u == again.skipped, "image table large: the skip did not leave exactly the written entry to a full lookup");
+        const auto renewed = Sample(device, result, 22, block.Texels(22), "the table again after the same-epoch write");
+        if (skipping) Require(renewed.skipped == again.skipped, "image table large: the written entry was not skipped again after its lookup");
         Sample(device, result, 21, block.Texels(21), "the written entry once more");
     }
 
@@ -289,9 +296,12 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         for (const bool loose : {false, true}) {
-            for (const bool parallel : {true, false}) Run(*device, parallel, loose);
+            Run(*device, true, loose, true);
+            Run(*device, true, loose, false);
+            Run(*device, false, loose, true);
         }
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+        AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
         std::puts("image table large tests passed");
         return 0;
     } catch (const std::exception& error) {

@@ -43,6 +43,7 @@ enum class RuntimeSwitch : std::size_t {
     WindowSelects,
     BindlessKeepRecent,
     NoParallelTableCompare,
+    NoTableCompareSkip,
     Count,
 };
 
