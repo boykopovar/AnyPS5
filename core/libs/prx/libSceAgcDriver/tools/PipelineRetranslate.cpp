@@ -1,6 +1,7 @@
 #include "PipelineRetranslate.hpp"
 #include "PipelineInputsCheck.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -396,6 +397,10 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     RunParallel(jobs.size(), workers, [&](std::size_t index) {
         auto& [key, job] = *jobs[index];
         if (cancelled()) return;
+        if (const auto limit = DriverDetail::MaxComputeSpirvWords(); limit != 0 && job.shader->spirv.size() > limit) {
+            job.result = {BuildOutcome::Refused, "the compute module is above APS5_MAX_COMPUTE_SPIRV_WORDS"};
+            return;
+        }
         try {
             job.result = device.BuildRetranslatedCompute(*job.shader, key.second);
         } catch (const std::exception& error) {
