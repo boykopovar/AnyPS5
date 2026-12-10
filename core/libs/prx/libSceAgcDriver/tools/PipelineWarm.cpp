@@ -368,6 +368,10 @@ int Run(const Options& options) {
         mode.warm = options.dryRun ? AgcDriver::VulkanDevice::CompileOnly::Warm::DryRun : AgcDriver::VulkanDevice::CompileOnly::Warm::Build;
         mode.probe = options.probe;
         AgcDriver::VulkanDevice device(mode);
+        const struct SealCache {
+            AgcDriver::VulkanDevice& device;
+            ~SealCache() { device.SealPipelineCache(); }
+        } sealCache{device};
         const Watchdog::DeviceUse watchDevice(watchdog, device);
         probing = device.ProbesPipelineCompiles();
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
@@ -377,8 +381,6 @@ int Run(const Options& options) {
         }
         if (!options.dryRun && !watchdog.SamplingFailed() && (captured || AgcDriver::Graphics::PipelineJournalTotals().loadedHeaderValid)) {
             publication = device.PublishPipelineCache();
-        } else {
-            device.SealPipelineCache();
         }
     }
     watchdog.Finish();
@@ -440,7 +442,7 @@ int main(int argc, char** argv) {
                          "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
-                         "The tool writes the pipeline cache only once, at the end, and prints whether it was saved, unchanged or failed; a run stopped for memory still writes what it built, and one whose memory sampling failed writes nothing.\n"
+                         "At the end the tool publishes the pipeline cache once and prints whether it was saved, unchanged or failed; teardown does not save it again. A run stopped for memory still publishes what it built, one whose memory sampling failed publishes nothing, and the periodic saves made while warming stay on disk.\n"
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs or journal records rejected and left unbuilt, 6 deferred inputs.\n";
             return Done;
         }
