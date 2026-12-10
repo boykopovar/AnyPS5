@@ -3301,7 +3301,7 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
         probe.base = Select(state, TypeScalarU64(state), imageInvalid, image.base, samplerBase);
     }
     probe.unreadable = image.unreadable;
-    if (samplerUnreadable != 0u) probe.unreadable = image.unreadable != 0u ? Binary(state, spv::OpLogicalOr, boolean, image.unreadable, samplerUnreadable) : samplerUnreadable;
+    probe.samplerUnreadable = samplerUnreadable;
     return {probe, addressed};
 }
 
@@ -3349,16 +3349,21 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     const auto exec = ctx.Arg(inst, inst.ArgumentCount() - 1u);
     const auto pc = ConstantU32(state, inst.Flags<MemoryFlags>().pc);
     const auto status = Binary(state, spv::OpShiftRightLogical, u32, BindlessExtract(state, probe.result, 0u), ConstantU32(state, BindlessStatusShift));
+    auto unreadable = probe.unreadable;
+    if (probe.samplerUnreadable != 0u) {
+        const auto samplerNeeded = Binary(state, spv::OpLogicalAnd, boolean, probe.samplerUnreadable, Binary(state, spv::OpINotEqual, boolean, status, ConstantU32(state, BindlessNull)));
+        unreadable = unreadable != 0u ? Binary(state, spv::OpLogicalOr, boolean, unreadable, samplerNeeded) : samplerNeeded;
+    }
     auto redo = Binary(state, spv::OpLogicalAnd, boolean, exec, Binary(state, spv::OpUGreaterThanEqual, boolean, status, ConstantU32(state, BindlessMiss)));
-    if (probe.unreadable != 0u) redo = Binary(state, spv::OpLogicalAnd, boolean, redo, Unary(state, spv::OpLogicalNot, boolean, probe.unreadable));
+    if (unreadable != 0u) redo = Binary(state, spv::OpLogicalAnd, boolean, redo, Unary(state, spv::OpLogicalNot, boolean, unreadable));
     auto result = EmitValueOrDefaultIfCondition(state, redo, uvec4, probe.result, [&] {
         const auto record = ConstantBool(state, true);
         const auto looked = state.module.AllocateId();
         state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], probe.image, probe.sampler, probe.samplerWords, probe.extra, pc, record);
         return looked;
     });
-    if (probe.unreadable != 0u) {
-        result = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, probe.unreadable), uvec4, result, [&] {
+    if (unreadable != 0u) {
+        result = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, unreadable), uvec4, result, [&] {
             const auto read = EmitBindlessArguments(ctx, inst, memory, true).probe;
             const auto record = ConstantBool(state, true);
             const auto looked = state.module.AllocateId();
@@ -3525,8 +3530,12 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     };
     std::array<std::uint32_t, 8> words{};
     const auto imageUsable = read(image, imageCount, 8u, words);
+    auto null = either(equal(imageCount, constant(0u)), both(equal(words[0], constant(0u)), equal(binary(spv::OpBitwiseAnd, u32, words[1], constant(0xffu)), constant(0u))));
+    auto unbound = equal(imageCount, constant(Table::DescriptorWords));
+    for (const auto word : words) unbound = both(unbound, equal(word, constant(0xffffffffu)));
+    null = either(null, unbound);
     std::array<std::uint32_t, 8> samplerRead{};
-    const auto samplerUsable = addressed ? read(sampler, samplerCount, 4u, samplerRead) : ConstantBool(state, true);
+    const auto samplerUsable = addressed ? read(sampler, Select(state, u32, both(imageUsable, null), constant(0u), samplerCount), 4u, samplerRead) : ConstantBool(state, true);
     std::array<std::uint32_t, Table::KeyWords> key{};
     for (std::uint32_t word = 0; word < Table::DescriptorWords; ++word) {
         const auto mask = BindlessImageAbi::MaskedDescriptorWord(word, 0xffffffffu);
@@ -3537,10 +3546,6 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     key[Table::SamplerClassWord] = BindlessExtract(state, extra, 2u);
     for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = addressed ? samplerRead[word] : BindlessExtract(state, samplerParameter, word);
     const auto slow = negate(both(imageUsable, samplerUsable));
-    auto null = either(equal(imageCount, constant(0u)), both(equal(words[0], constant(0u)), equal(binary(spv::OpBitwiseAnd, u32, words[1], constant(0xffu)), constant(0u))));
-    auto unbound = equal(imageCount, constant(Table::DescriptorWords));
-    for (const auto word : words) unbound = both(unbound, equal(word, constant(0xffffffffu)));
-    null = either(null, unbound);
     if (addressed) null = either(null, binary(spv::OpINotEqual, boolean, binary(spv::OpBitwiseAnd, u32, counts, constant(BindlessSamplerRejected)), constant(0u)));
     state.module.AddFunction(spv::OpStore, foundVariable, ConstantU32CompositeZero(state, 4u));
     EmitIfCondition(state, both(negate(slow), negate(null)), [&] {
