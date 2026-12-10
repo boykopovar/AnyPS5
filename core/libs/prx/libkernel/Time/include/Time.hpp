@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -66,6 +67,16 @@ inline bool KernelTraceWaitEnabled() {
 }
 
 template <class TSleep>
+bool SleepEndedByWake(TSleep& sleep, std::uint64_t nanos) {
+    if constexpr (std::is_same_v<std::invoke_result_t<TSleep&, std::uint64_t>, bool>) {
+        return sleep(nanos);
+    } else {
+        sleep(nanos);
+        return false;
+    }
+}
+
+template <class TSleep>
 void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
     if (nanos == 0 || !KernelGuestClockPauseEnabled_nid_no_patch()) {
         sleep(nanos);
@@ -78,7 +89,7 @@ void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
     auto remaining = nanos;
     bool held = false;
     for (;;) {
-        sleep(remaining);
+        if (SleepEndedByWake(sleep, remaining)) return;
         if (KernelGuestClockPausedNanos_nid_no_patch() != pausedBefore) {
             held = true;
             KernelNotifyGuestSleepObserver_nid_no_patch(true);

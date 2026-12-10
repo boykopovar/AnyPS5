@@ -307,6 +307,16 @@ static void SatisfiedSleepDoesNotSleepThePauseAgain() {
     Require(GuestNanos() - start >= Millisecond);
 }
 
+static void WokenSleepReturnsAfterAPause() {
+    unsigned calls = 0;
+    SleepGuestNanos(100 * Millisecond, false, [&](std::uint64_t) {
+        ++calls;
+        PauseFor(Millisecond);
+        return true;
+    });
+    Require(calls == 1);
+}
+
 static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
     constexpr std::uint64_t requested = 500 * Millisecond;
     unsigned calls = 0;
@@ -469,6 +479,7 @@ int main(int argc, char** argv) {
     LibcxxSleepForSpanningPauseWaitsOutThePause();
     LongSleepRemainderIgnoresGpuCompletions();
     SatisfiedSleepDoesNotSleepThePauseAgain();
+    WokenSleepReturnsAfterAPause();
     SleepSpanningTwoPausesRetriesAnEarlyWake();
     ResumeWaitEndsWithTheObservedPause();
     ResumeWaitEndsAtAPassedDeadline();
