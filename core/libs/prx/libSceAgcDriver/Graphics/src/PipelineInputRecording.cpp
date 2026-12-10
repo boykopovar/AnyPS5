@@ -178,6 +178,7 @@ struct StageInputs {
     std::uint64_t storeChecks = 0;
     InputStoreStamp observedStore;
     std::uint64_t storeGeneration = GraphicsWriteFailed + 1;
+    std::uint32_t localWrites = 0;
 };
 
 StageInputs& registeredInputs() {
@@ -205,6 +206,20 @@ struct InputWriteResult {
 };
 
 InputWriteResult writeInputs(std::span<const InputRequest> requests, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics) {
+    struct LocalWrite {
+        LocalWrite() {
+            auto& registered = registeredInputs();
+            std::lock_guard lock(registered.mutex);
+            ++registered.localWrites;
+        }
+        ~LocalWrite() {
+            auto& registered = registeredInputs();
+            std::lock_guard lock(registered.mutex);
+            --registered.localWrites;
+        }
+        LocalWrite(const LocalWrite&) = delete;
+        LocalWrite& operator=(const LocalWrite&) = delete;
+    } localWrite;
     using ComputeKey = std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>;
     const auto requestKey = [](const PipelineInputRequest& request) {
         return RequestKey{request.id, request.stage, request.sourceVersion, request.output};
@@ -499,7 +514,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
             auto& registered = registeredInputs();
             std::lock_guard lock(registered.mutex);
             const auto now = std::chrono::steady_clock::now();
-            const bool checkStore = now >= registered.nextStoreCheck;
+            const bool checkStore = now >= registered.nextStoreCheck && registered.localWrites == 0;
             if (checkStore) {
                 const auto stamp = inputStoreStamp(PipelineInputsPath());
                 if (registered.observedStore != stamp) {
