@@ -489,18 +489,32 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& record
     return ref.slot;
 }
 
+bool TextureService::freshImageSlot(VkImageView view) const {
+    const auto found = imageSlots.find(view);
+    return found != imageSlots.end() && found->second.references == 1u;
+}
+
+bool TextureService::freshSamplerSlot(VkSampler sampler) const {
+    const auto found = samplerSlots.find(sampler);
+    return found != samplerSlots.end() && found->second.references == 1u;
+}
+
 void TextureService::discard(const BindlessResolution& resolution, Recorder& recorder) {
     if (resolution.owner != nullptr) recorder.Keep(resolution.owner);
     if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
 }
 
-void TextureService::releaseResolution(const BindlessResolution& resolution, Recorder& recorder) {
+void TextureService::releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh, bool samplerFresh) {
     const auto serial = recorder.OpenSerial();
+    const auto free = [&](DescriptorHeap::Array array, std::uint32_t slot, bool fresh) {
+        if (fresh) table.Heap().Rollback(array, slot);
+        else table.Heap().Release(array, slot, serial);
+    };
     if (resolution.view != VK_NULL_HANDLE) {
         auto found = imageSlots.find(resolution.view);
         Require(found != imageSlots.end() && found->second.references != 0u, "a bindless entry released an image slot it did not hold");
         if (--found->second.references == 0u) {
-            table.Heap().Release(DescriptorHeap::Array::SampledImages, found->second.slot, serial);
+            free(DescriptorHeap::Array::SampledImages, found->second.slot, imageFresh);
             imageSlots.erase(found);
         }
     }
@@ -508,7 +522,7 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
         auto found = samplerSlots.find(resolution.sampler);
         Require(found != samplerSlots.end() && found->second.references != 0u, "a bindless entry released a sampler slot it did not hold");
         if (--found->second.references == 0u) {
-            table.Heap().Release(DescriptorHeap::Array::Samplers, found->second.slot, serial);
+            free(DescriptorHeap::Array::Samplers, found->second.slot, samplerFresh);
             samplerSlots.erase(found);
         }
     }
@@ -555,21 +569,23 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     if (resolution.perUse) stagedPerUse.insert(key);
     auto value = resolution.value;
     value.slot = acquireImage(resolution.view, resolution.layout, recorder);
+    const bool imageFresh = freshImageSlot(resolution.view);
     try {
         value.samplerSlot = acquireSampler(resolution.sampler, recorder);
     } catch (...) {
         auto partial = resolution;
         partial.sampler = VK_NULL_HANDLE;
         partial.owner.reset();
-        releaseResolution(partial, recorder);
+        releaseResolution(partial, recorder, imageFresh);
         throw;
     }
+    const bool samplerFresh = freshSamplerSlot(resolution.sampler);
     try {
         insertValue(key, value, recorder);
     } catch (...) {
         auto partial = resolution;
         partial.owner.reset();
-        releaseResolution(partial, recorder);
+        releaseResolution(partial, recorder, imageFresh, samplerFresh);
         throw;
     }
     if (resolution.owner != nullptr) {
@@ -674,6 +690,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         discard(fresh, recorder);
         throw;
     }
+    const bool imageFresh = freshImageSlot(fresh.view);
     try {
         value.samplerSlot = acquireSampler(fresh.sampler, recorder);
     } catch (...) {
@@ -681,16 +698,17 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         auto partial = fresh;
         partial.sampler = VK_NULL_HANDLE;
         partial.owner.reset();
-        releaseResolution(partial, recorder);
+        releaseResolution(partial, recorder, imageFresh);
         throw;
     }
+    const bool samplerFresh = freshSamplerSlot(fresh.sampler);
     try {
         insertValue(key, value, recorder);
     } catch (...) {
         if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
         auto partial = fresh;
         partial.owner.reset();
-        releaseResolution(partial, recorder);
+        releaseResolution(partial, recorder, imageFresh, samplerFresh);
         throw;
     }
     found = entries.find(key);

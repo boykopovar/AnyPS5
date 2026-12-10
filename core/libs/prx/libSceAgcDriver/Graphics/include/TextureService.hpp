@@ -262,7 +262,9 @@ private:
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder);
-    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
+    bool freshImageSlot(VkImageView view) const;
+    bool freshSamplerSlot(VkSampler sampler) const;
+    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::span<const std::uint64_t> kept = {});
