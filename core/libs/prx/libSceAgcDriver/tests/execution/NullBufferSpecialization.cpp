@@ -71,10 +71,10 @@ alignas(256) constexpr std::array Codes{LoadCode(0u), LoadCode(1u), LoadCode(2u)
 alignas(256) constexpr std::array VectorCodes{VectorCode(8u), VectorCode(9u), VectorCode(10u)};
 alignas(256) constexpr std::array AtomicCodes{AtomicCode(12u), AtomicCode(13u), AtomicCode(14u)};
 alignas(256) constexpr std::array RawCodes{RawCode(16u), RawCode(17u), RawCode(18u)};
+alignas(256) constexpr std::array AtomicOrCodes{AtomicOrCode(20u), AtomicOrCode(21u), AtomicOrCode(22u)};
 alignas(256) constexpr std::array FormattedVectorCodes{VectorCode(20u), VectorCode(21u), VectorCode(22u)};
 alignas(256) constexpr std::array TypedLoadCodes{TypedLoadCode(24u), TypedLoadCode(25u), TypedLoadCode(26u)};
 alignas(256) constexpr std::array TypedStoreCodes{TypedStoreCode(28u), TypedStoreCode(29u), TypedStoreCode(30u)};
-alignas(256) constexpr std::array AtomicOrCodes{AtomicOrCode(20u), AtomicOrCode(21u), AtomicOrCode(22u)};
 
 std::array<std::uint32_t, 4> Descriptor(const void* data, std::uint32_t records, std::uint32_t format, std::uint32_t stride = 0u) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -401,10 +401,10 @@ int main(int argc, char** argv) {
             NullFormattedVector(*device, mode);
             NullAtomic(*device, mode);
             NullRawReadOnly(*device, mode);
+            NullBoundNullAtomicOr(*device, mode);
             NullTypedReadOnly(*device, mode);
             NullTypedWritten(*device, mode);
             FormattedReadOnly(*device, mode);
-            NullBoundNullAtomicOr(*device, mode);
             std::printf("null buffer specialization mode=%u passed\n", static_cast<unsigned>(mode));
         }
         std::puts("null buffer specialization tests passed");

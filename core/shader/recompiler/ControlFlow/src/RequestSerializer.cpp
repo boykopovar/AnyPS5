@@ -606,8 +606,14 @@ MeshTargetLimits readMeshTargetLimits(Reader& reader) {
 }
 
 constexpr std::uint32_t LegacyDescriptorLimitsRequestVersion = 66u;
-constexpr std::uint32_t LegacyBindlessImagesRequestVersion = 68u;
-constexpr std::uint32_t LegacyBindlessGraphicsFieldsRequestVersion = 69u;
+constexpr std::uint32_t SplitlessDescriptorLimitsRequestVersion = 70u;
+constexpr std::uint32_t SplitlessBindlessImagesRequestVersion = 71u;
+constexpr std::uint32_t SplitlessGraphicsFieldsRequestVersion = 72u;
+constexpr std::uint32_t SplitlessBindlessGraphicsFieldsRequestVersion = 73u;
+
+bool splitlessVersion(std::uint32_t version) {
+    return version >= SplitlessDescriptorLimitsRequestVersion && version <= SplitlessBindlessGraphicsFieldsRequestVersion;
+}
 constexpr auto DescriptorLimitsRequestBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
 
 std::array<std::uint32_t*, 24> descriptorLimitFields(DescriptorTargetLimits& limits) {
@@ -663,7 +669,7 @@ MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
     configuration.provokingVertex = reader.ReadU32();
     configuration.esgsItemSize = version >= 4u ? reader.ReadU32() : 4u;
     if (version >= 31u) configuration.outputPrimitiveSize = reader.ReadU32();
-    if (version >= 67u && version != LegacyBindlessImagesRequestVersion && version != LegacyBindlessGraphicsFieldsRequestVersion) configuration.verticesPerPrimitive = reader.ReadU32();
+    if (version >= 67u) configuration.verticesPerPrimitive = reader.ReadU32();
     return configuration;
 }
 
@@ -1014,6 +1020,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.meshWindowBuffer);
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
+    writer.WriteBool(request.target.splitWaveGroups);
     const bool writeLimits = descriptorLimits || (graphicsVersion && request.target.descriptorLimits.has_value());
     if (graphicsVersion || request.target.bindlessImages) writer.WriteBool(writeLimits);
     if (writeLimits) {
@@ -1044,7 +1051,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > BindlessGraphicsFieldsRequestVersion || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > BindlessGraphicsFieldsRequestVersion || version == 50u || (version >= 58u && version <= 61u) || version == 69u) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1128,7 +1135,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     const auto remaining = reader.Remaining();
     const bool legacyDescriptorLimits = version == LegacyDescriptorLimitsRequestVersion &&
         (remaining == DescriptorLimitsRequestBytes || remaining == DescriptorLimitsRequestBytes + 1u);
-    if ((version >= LegacyDescriptorLimitsRequestVersion && version <= ReplayOptionsRequestVersion && !legacyDescriptorLimits) || version >= DescriptorLimitsRequestVersion) {
+    if (version >= LegacyDescriptorLimitsRequestVersion && !legacyDescriptorLimits) {
         result.request.context.convertedSamples = reader.ReadBool();
         result.request.context.layerRowSamples = reader.ReadBool();
         result.request.target.robustBufferAccess2 = reader.ReadBool();
@@ -1141,10 +1148,11 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.float16HostNans = reader.ReadBool();
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
-    const bool graphicsVersion = version == LegacyBindlessGraphicsFieldsRequestVersion || version == GraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
-    result.request.target.bindlessImages = version == LegacyBindlessImagesRequestVersion || version == BindlessImagesRequestVersion ||
-        version == LegacyBindlessGraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
-    const bool descriptorLimits = legacyDescriptorLimits || version == DescriptorLimitsRequestVersion ||
+    if (version >= 68u && !splitlessVersion(version)) result.request.target.splitWaveGroups = reader.ReadBool();
+    const bool graphicsVersion = version == SplitlessGraphicsFieldsRequestVersion || version == SplitlessBindlessGraphicsFieldsRequestVersion || version == GraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
+    result.request.target.bindlessImages = version == SplitlessBindlessImagesRequestVersion || version == BindlessImagesRequestVersion ||
+        version == SplitlessBindlessGraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
+    const bool descriptorLimits = legacyDescriptorLimits || version == SplitlessDescriptorLimitsRequestVersion || version == DescriptorLimitsRequestVersion ||
         ((graphicsVersion || result.request.target.bindlessImages) && reader.ReadBool());
     if (descriptorLimits) {
         DescriptorTargetLimits limits;

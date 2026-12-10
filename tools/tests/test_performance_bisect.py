@@ -1159,6 +1159,28 @@ class CheckpointTests(GitHistoryCase):
         self.assertEqual(resumed["first_bad"]["commit"], self.interrupted)
         self.assertEqual(resumed["previous_good"]["commit"], self.commits[3])
 
+    def test_resume_writes_report_elsewhere_after_output_failure(self):
+        self.interrupt = False
+        local_report = self.output
+        unavailable = self.root / "unavailable"
+        unavailable.write_bytes(b"existing file")
+        self.output = unavailable / "report.json"
+        with self.assertRaises(OSError):
+            self.run_bisect()
+
+        checkpoint = json.loads(self.checkpoint.read_text(encoding="utf-8"))
+        self.assertEqual(set(checkpoint["measurements"]), set(self.samples))
+        self.assertGreater(len(checkpoint["measurements"]), 2)
+        self.assertEqual(unavailable.read_bytes(), b"existing file")
+
+        self.output = local_report
+        self.samples.clear()
+        report = self.run_bisect(resume=True)
+        self.assertEqual(self.samples, [self.good])
+        self.assertEqual(report["first_bad"]["commit"], self.interrupted)
+        self.assertEqual(report["previous_good"]["commit"], self.commits[3])
+        self.assertEqual(json.loads(local_report.read_text(encoding="utf-8")), report)
+
     def test_resume_rejects_changed_inputs_and_host_identity(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_bisect()
