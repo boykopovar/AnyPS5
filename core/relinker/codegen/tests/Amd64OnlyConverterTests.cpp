@@ -768,6 +768,26 @@ void converterInPlaceFollower() {
     require(tail(ripSite, 8) == Bytes{0xF2, 0x0F, 0x11, 0x05, 0x00, 0x00, 0x00, 0x00} && ripSite.Relocations.size() == 1 && ripSite.Relocations[0].SiteTarget == 12 + 0x40 && ripSite.Relocations[0].InstructionEnd == ripSite.ReturnBranchOffset, "Moved MOVNTSD has the wrong bytes or relocation");
     const auto monitor = convert({0x0F, 0x01, 0xFA});
     require(monitor.Trampolines.size() == 1 && monitor.Trampolines[0].Length == 7 && tail(monitor.Trampolines[0], 3) == Bytes{0x0F, 0x1F, 0x00}, "MONITORX after a short EXTRQ was not moved into its stub as a NOP");
+    const auto intelXsaveopt = convert({0x0F, 0xAE, 0x37});
+    require(intelXsaveopt.Trampolines.size() == 1 && intelXsaveopt.Trampolines[0].Length == 7 && tail(intelXsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x37}, "XSAVEOPT after a short EXTRQ was rewritten for an Intel host");
+
+    const auto rosetta = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto convertRosetta = [&](const Bytes& leading, const Bytes& following) {
+        Bytes file(0x300, 0xCC);
+        Bytes text = leading;
+        text.insert(text.end(), following.begin(), following.end());
+        text.push_back(0xC3);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return rosetta->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto xsaveopt = convertRosetta({0x66, 0x0F, 0x79, 0xCA}, {0x0F, 0xAE, 0x37});
+    require(xsaveopt.Trampolines.size() == 1 && xsaveopt.Trampolines[0].Length == 7 && tail(xsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "XSAVEOPT after a short EXTRQ was not moved into its stub as XSAVE");
+    const auto ripXsaveopt = convertRosetta({0x66, 0x0F, 0x79, 0xCA}, {0x0F, 0xAE, 0x35, 0x40, 0x00, 0x00, 0x00});
+    require(ripXsaveopt.Trampolines.size() == 1 && ripXsaveopt.Trampolines[0].Length == 11, "RIP-relative XSAVEOPT after a short EXTRQ was not moved into its stub");
+    const auto& ripXsaveSite = ripXsaveopt.Trampolines[0];
+    require(tail(ripXsaveSite, 7) == Bytes{0x0F, 0xAE, 0x25, 0x00, 0x00, 0x00, 0x00} && ripXsaveSite.Relocations.size() == 1 && ripXsaveSite.Relocations[0].SiteTarget == 11 + 0x40 && ripXsaveSite.Relocations[0].InstructionEnd == ripXsaveSite.ReturnBranchOffset, "Moved RIP-relative XSAVEOPT has the wrong bytes or relocation");
+    const auto rdtscpXsaveopt = convertRosetta({0x0F, 0x01, 0xF9}, {0x0F, 0xAE, 0x37});
+    require(rdtscpXsaveopt.KeptCount == 0 && rdtscpXsaveopt.Trampolines.size() == 1 && rdtscpXsaveopt.Trampolines[0].Length == 6 && tail(rdtscpXsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "RDTSCP followed by XSAVEOPT was not lowered together in one stub");
 }
 
 void converterClzero() {
@@ -1095,6 +1115,16 @@ void converterWideStoreWindows() {
     expected = halves;
     expected.insert(expected.end(), {0x0F, 0xC7, 0xF0});
     require(withRdseed.Trampolines.size() == 1 && withRdseed.Trampolines[0].Length == 7 && body(withRdseed.Trampolines[0]) == expected && withRdseed.Reports.size() == 1, "A 256-bit store followed by an in-place site did not move its replacement into the stub");
+
+    const auto withXsaveopt = convert(withStore({}, {0x0F, 0xAE, 0x37, 0xC3}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0xAE, 0x27});
+    require(withXsaveopt.Trampolines.size() == 1 && withXsaveopt.Trampolines[0].Length == 7 && body(withXsaveopt.Trampolines[0]) == expected && withXsaveopt.Reports.size() == 1, "A 256-bit store followed by XSAVEOPT did not move its XSAVE replacement into the stub");
+
+    const auto withRipXsaveopt = convert(withStore({}, {0x0F, 0xAE, 0x35, 0x40, 0x00, 0x00, 0x00, 0xC3}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0xAE, 0x25, 0x00, 0x00, 0x00, 0x00});
+    require(withRipXsaveopt.Trampolines.size() == 1 && withRipXsaveopt.Trampolines[0].Length == 11 && body(withRipXsaveopt.Trampolines[0]) == expected && withRipXsaveopt.Trampolines[0].Relocations.size() == 1 && withRipXsaveopt.Trampolines[0].Relocations[0].SiteTarget == 0x4B && withRipXsaveopt.Trampolines[0].Relocations[0].InstructionEnd == 18, "A 256-bit store followed by a RIP-relative XSAVEOPT did not relocate its XSAVE replacement");
 
     const auto withClwb = convert(withStore({}, {0x66, 0x0F, 0xAE, 0x37, 0xC3}));
     expected = halves;
