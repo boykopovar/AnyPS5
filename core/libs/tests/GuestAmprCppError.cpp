@@ -222,12 +222,10 @@ static void CheckGuardNesting() {
     __cxa_guard_release_nid_postfix(&guardB);
     Require(__cxa_guard_acquire_nid_postfix(&guardB) == 0, 66);
 
-    std::atomic<bool> teardownOk {false};
+    static std::atomic<bool> teardownOk {false};
+    teardownOk.store(false, std::memory_order_relaxed);
     struct TeardownGuardProbe {
-        std::atomic<bool>* done;
-        bool armed {false};
         ~TeardownGuardProbe() {
-            if (!armed) return;
             std::array<std::uint64_t, 80> lateGuards {};
             for (std::size_t i = 0; i < lateGuards.size(); ++i)
                 if (__cxa_guard_acquire_nid_postfix(&lateGuards[i]) != 1) return;
@@ -235,12 +233,12 @@ static void CheckGuardNesting() {
                 __cxa_guard_release_nid_postfix(&lateGuards[i - 1]);
             for (std::size_t i = 0; i < lateGuards.size(); ++i)
                 if (__cxa_guard_acquire_nid_postfix(&lateGuards[i]) != 0) return;
-            done->store(true, std::memory_order_release);
+            teardownOk.store(true, std::memory_order_release);
         }
     };
-    std::thread([&] {
-        thread_local TeardownGuardProbe probe {&teardownOk, false};
-        probe.armed = true;
+    std::thread([] {
+        thread_local TeardownGuardProbe probe {};
+        static_cast<void>(probe);
         std::array<std::uint64_t, 80> threadGuards {};
         for (std::size_t i = 0; i < threadGuards.size(); ++i)
             Require(__cxa_guard_acquire_nid_postfix(&threadGuards[i]) == 1, 67);
