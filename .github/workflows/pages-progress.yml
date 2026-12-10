@@ -39,7 +39,9 @@ jobs:
           python3 tools/progress.py --require-shader-source "$RUNNER_TEMP/progress"
           site=$(gh api "repos/$GH_REPO/pages" --jq .html_url)
           if curl -fsSL "${site%/}/progress.json?$GITHUB_SHA" -o "$RUNNER_TEMP/deployed.json" &&
-            cmp -s "$RUNNER_TEMP/deployed.json" "$RUNNER_TEMP/progress/progress.json"; then
+            jq -eS 'del(.open_pr_progress)' "$RUNNER_TEMP/deployed.json" > "$RUNNER_TEMP/deployed-baseline.json" &&
+            jq -eS . "$RUNNER_TEMP/progress/progress.json" > "$RUNNER_TEMP/generated-baseline.json" &&
+            cmp -s "$RUNNER_TEMP/deployed-baseline.json" "$RUNNER_TEMP/generated-baseline.json"; then
             echo "Progress unchanged, Pages not deployed" >> "$GITHUB_STEP_SUMMARY"
           else
             gh workflow run pages.yml --ref main
