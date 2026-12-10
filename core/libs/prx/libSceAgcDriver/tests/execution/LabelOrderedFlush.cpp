@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -182,7 +183,11 @@ struct LabelReadbacks {
     static LabelReadbacks Sample() { return {StorageTexture::OccasionalLabelStores(), StorageTexture::CompletionLabelStores()}; }
 };
 
-LabelReadbacks LabelAfterStore(const Surface& surface, std::uint32_t* label, std::uint32_t width = Side, std::uint32_t height = Side, std::uint32_t tile = TileR64KBX, std::span<const std::uint32_t> code = StoreCode, std::uint32_t expected = Stored, std::uint32_t threads = 8, std::uint32_t rows = 1, std::size_t minimumStored = 8) {
+LabelReadbacks LabelAfterStore(const Surface& surface, std::uint32_t* label,
+    std::uint32_t width = Side, std::uint32_t height = Side, std::uint32_t tile = TileR64KBX,
+    std::span<const std::uint32_t> code = StoreCode, std::uint32_t expected = Stored,
+    std::uint32_t threads = 8, std::uint32_t rows = 1, std::size_t minimumStored = 8,
+    const std::function<void()>& beforeIdle = {}) {
     std::vector<std::uint32_t> words;
     Store(words, surface.Texels(), width, height, tile, code, threads, rows);
     const auto labelAddress = AddressOf(label);
@@ -201,6 +206,7 @@ LabelReadbacks LabelAfterStore(const Surface& surface, std::uint32_t* label, std
         const auto stored = std::count(landed.begin(), landed.end(), expected);
         Require(static_cast<std::size_t>(stored) >= minimumStored, "label ordered flush: the label was visible before the image store it follows (" + std::to_string(stored) + " of " + std::to_string(minimumStored) + " expected texels)");
     }
+    if (beforeIdle) beforeIdle();
     AgcDriverWaitIdle_nid_postfix();
     return atLabel;
 }
@@ -284,18 +290,19 @@ int main(int argc, char** argv) {
                     "label ordered flush: the initial store was not counted only as occasional (before/at label/after idle: occasional " +
                     std::to_string(occasional) + "/" + std::to_string(atLabel.occasional) + "/" + std::to_string(afterIdle.occasional) +
                     ", completion " + std::to_string(completion) + "/" + std::to_string(atLabel.completion) + "/" + std::to_string(afterIdle.completion) + ")");
-            *label = 0;
-            const auto repeatedWriteFlip = StorageTexture::FlipSerial();
-            LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
-            Require(StorageTexture::FlipSerial() == repeatedWriteFlip, "label ordered flush: the repeated image store crossed a flip boundary");
-            Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion + 1u,
-                    "label ordered flush: the repeated same-flip store was not counted only as a completion readback");
             auto* surfaceBytes = reinterpret_cast<std::uint8_t*>(surface.Texels());
             std::uint8_t firstValue = 0;
             std::memcpy(&firstValue, &Stored, 1);
             constexpr std::uint8_t lastValue = 0x72;
-            surfaceBytes[0] = firstValue;
-            surfaceBytes[LargeSurfaceBytes - 1] = lastValue;
+            *label = 0;
+            const auto repeatedWriteFlip = StorageTexture::FlipSerial();
+            LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t), [&] {
+                surfaceBytes[0] = firstValue;
+                surfaceBytes[LargeSurfaceBytes - 1] = lastValue;
+            });
+            Require(StorageTexture::FlipSerial() == repeatedWriteFlip, "label ordered flush: the repeated image store crossed a flip boundary");
+            Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion + 1u,
+                    "label ordered flush: the repeated same-flip store was not counted only as a completion readback");
             AgcDriver::GuestMemory::FlushGpuWrites(AddressOf(surface.Texels()), LargeSurfaceBytes);
             Require(surfaceBytes[0] == firstValue && surfaceBytes[LargeSurfaceBytes - 1] == lastValue, "label ordered flush: a later CPU edge write was replaced by the completed image result");
             std::array<std::uint8_t, sizeof(StoredAgain)> expectedPattern{};
