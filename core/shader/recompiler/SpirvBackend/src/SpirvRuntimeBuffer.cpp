@@ -1297,9 +1297,14 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
     const auto preserve = [&](const RuntimeDescriptor& resource, const auto& read) -> std::uint32_t {
         if (previous == 0u || GcnGuestShaders()) return read();
         const auto discarded = Binary(state, spv::OpINotEqual, TypeBool(state), field(state, resource.word3, 30u, 2u), ConstantU32(state, 0u));
-        // OpSelect takes a composite Object 1 and Object 2 only from SPIR-V 1.4, and the two-dword value is a struct: branch for that one.
-        if (components != 2u) return Select(state, type, discarded, previous, read());
-        return EmitValueIfElse(state, discarded, type, [&] { return previous; }, read);
+        if (components == 1u) return Select(state, type, discarded, previous, read());
+        // Below SPIR-V 1.4 OpSelect on a vector needs a bool vector condition, and cannot select the two-dword struct: branch for that one.
+        if (components == 2u) return EmitValueIfElse(state, discarded, type, [&] { return previous; }, read);
+        const auto condition = state.module.AllocateId();
+        std::vector<std::uint32_t> words{spv::OpCompositeConstruct, TypeBoolVector(state, components), condition};
+        words.insert(words.end(), components, discarded);
+        state.module.AddFunction(words);
+        return Select(state, type, condition, previous, read());
     };
     const auto formattedRead = [&](const RuntimeDescriptor& resource) {
         return EmitValueOrDefaultIfCondition(state, resource.valid, type, zero, [&] { return formattedDispatch(context, instruction, resource, components, false, 0u); });
