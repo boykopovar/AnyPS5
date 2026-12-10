@@ -483,6 +483,30 @@ void RunAliasReuse(std::string_view mode, bool reuse) {
     if (memo && reuse) Require(after.aliasesReused - before.aliasesReused == 1 && after.aliasesListed == before.aliasesListed, arm + "a memo hit with no guest view mapped since listed the aliases again");
     if (memo && !reuse) Require(after.aliasesReused == before.aliasesReused && after.aliasesListed - before.aliasesListed == 1, arm + "a memo hit reused its kept alias list with reuse off");
 
+    pendingBegin = reinterpret_cast<std::uintptr_t>(memory + Bytes + offset);
+    pendingEnd = pendingBegin + length;
+    before = GuestMemory::DigestMemoCounted();
+    const bool keptPending = check();
+    after = GuestMemory::DigestMemoCounted();
+    pendingBegin = pendingEnd = 0;
+    Require(keptPending, arm + "the first view did not match while a GPU write was pending through a guest view on the kept alias list");
+    if (memo) Require(after.hits == before.hits && after.pending - before.pending == 1, arm + "a GPU write pending through a guest view on the kept alias list was answered from the memo");
+    if (memo && reuse) Require(after.aliasesReused - before.aliasesReused == 1 && after.aliasesListed == before.aliasesListed, arm + "a GPU write pending through a kept alias was not checked against the kept alias list");
+    if (memo && !reuse) Require(after.aliasesReused == before.aliasesReused && after.aliasesListed - before.aliasesListed == 1, arm + "a pending GPU write check reused its kept alias list with reuse off");
+    Require(check(), arm + "the first view did not match after the GPU write pending through the kept alias retired");
+
+    auto* const keptDevice = static_cast<std::byte*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, Bytes));
+    Require(keptDevice != nullptr, arm + "cannot map a host view of the alias backing");
+    pendingBegin = reinterpret_cast<std::uintptr_t>(memory + Bytes + offset);
+    pendingEnd = pendingBegin + length;
+    keptDevice[offset + 21] ^= std::byte{0x08};
+    const bool keptStale = check();
+    keptDevice[offset + 21] ^= std::byte{0x08};
+    pendingBegin = pendingEnd = 0;
+    UnmapViewOfFile(keptDevice);
+    Require(!keptStale, arm + "a GPU write through a guest view on the kept alias list was answered from the memo");
+    Require(check(), arm + "the first view did not match after the GPU write through the kept alias was undone");
+
     GuestArena::GuestArenaMap_nid_postfix(late, Bytes, section, 0, PAGE_READWRITE);
     auto* const device = static_cast<std::byte*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, Bytes));
     Require(device != nullptr, arm + "cannot map a host view of the alias backing");
