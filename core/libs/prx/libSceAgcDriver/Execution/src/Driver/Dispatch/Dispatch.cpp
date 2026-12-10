@@ -538,7 +538,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
         std::shared_ptr<SplitTableCallParts> split;
         try {
-            split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule);
+            split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule, [&] {
+                if (pipelineCandidate && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "split_table_call");
+            });
         } catch (const std::exception& error) {
             if (resolving) throw;
             std::string reason = error.what();
@@ -686,6 +688,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     timing.Mark("decode_key_device_setup");
     bool readsClear = false;
     const bool queueMisses = pipelineCandidate && DispatchMissItemsEnabled() && !noDispatchCache && !stampValidate() && !verifyDataHits();
+    const bool pendingAtStart = queueMisses && DrawPipeline::Queue0().Busy();
     bool lateItem = false;
     bool recipeLess = false;
     const char* drainSite = "cache_miss";
@@ -817,6 +820,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             return;
         } catch (const std::exception& error) {
             if (resolving) throw;
+            if (lateItem && pendingAtStart) {
+                DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "item_refused");
+                const RecaptureScope recapture;
+                dispatch(queue, packet, submission, indirectArguments);
+                return;
+            }
             std::string dump;
             if (dumpShaders) {
                 const auto regions = shaderMemory->Regions();

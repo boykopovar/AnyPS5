@@ -546,6 +546,8 @@ Every drain of queue 0's pipelined draws that has to wait for queued items is a 
   - `not_candidate`: the dispatch cannot be a pipelined item.
   - `cache_miss`, `cache_unchecked` (the dispatch cache is off or stamp-validated) and `verify_data`.
   - `reads_queued`: a queued item writes what the dispatch reads.
+  - `split_table_call`: a dispatch that calls through a table reads the table and runs after the queued items.
+  - `item_refused`: the capture of a dispatch that missed the dispatch cache was refused while items were queued; the dispatch is captured again after them.
   - `writes_unbounded` and `no_recipe`.
   - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` would have queued.
 - `packet`, elsewhere: `group_ahead` (group capture ahead of the packet), `metadata_pass`, `depth_render_control`, `indirect_buffer_written` and `indirect_buffer_changed`.
