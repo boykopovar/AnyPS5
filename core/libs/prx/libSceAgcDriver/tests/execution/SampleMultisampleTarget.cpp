@@ -1486,6 +1486,134 @@ void HtileHiZPatch(AgcDriver::VulkanDevice& device) {
     std::puts("the HTILE Hi-Z patch kernel writes the bounds of cleared tiles only; over a native depth owner it is skipped when it writes no byte and kept when it changes a cleared tile");
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 40> HtileHiZWholeWordCode{
+    0xbfa00002u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x360e048fu, 0x3612068fu,
+    0x360c028fu, 0x360a008fu, 0x7d840ef9u, 0x06868680u, 0x7d8412f9u, 0x06868880u, 0x7d840cf9u, 0x06868a80u,
+    0x7d840a80u, 0xd5010006u, 0x00180902u, 0xd5010007u, 0x00200903u, 0xd5010005u, 0x00280901u, 0xd5010004u,
+    0x01a80900u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u, 0x06068605u, 0x7d8a00f9u, 0x06068804u,
+    0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u, 0xe0782000u, 0x80000408u, 0xbf810000u};
+
+std::vector<std::uint32_t> HtileHiZUserData(std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+    return {static_cast<std::uint32_t>(address), (static_cast<std::uint32_t>(address >> 32u) & 0xffffu) | (16u << 16u), records, 0x01016facu, value};
+}
+
+void DispatchHtileHiZWholeWord(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t records, std::uint32_t value) {
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+    const auto userData = HtileHiZUserData(address, records, value);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(HtileHiZWholeWordCode.data()), std::as_bytes(std::span(HtileHiZWholeWordCode))}}};
+    ShaderRecompiler::RecompileRequest request{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(HtileHiZWholeWordCode.data()), HtileHiZWholeWordCode, 0u, {}}, {32u, 0u, userData, compute, std::nullopt, std::nullopt, memory}, device.Target(), {0u, 0u, 0u, 128u}};
+    request.useCache = false;
+    device.Dispatch(ShaderRecompiler::Recompile(request), records / 32u, 1u, 1u);
+}
+
+void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint32_t records = 64u;
+    constexpr std::uint32_t value = 0x12345670u;
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+    const std::array<std::uint32_t, 5> packet{0u, records / 32u, 1u, 1u, 1u};
+    Block buffer(BlockBytes);
+    std::vector<std::uint32_t> original(records * 4u);
+    for (std::uint32_t index = 0; index < original.size(); ++index) {
+        const auto kind = index % 4u;
+        original[index] = kind == 0u ? 0xfffffff0u : kind == 1u ? 0x0000000fu | (index << 12u) : kind == 2u ? index << 4u : 0xabc00005u;
+    }
+    std::memcpy(buffer.data, original.data(), original.size() * 4u);
+    DispatchHtileHiZWholeWord(device, buffer.Address(), records, value);
+    device.WaitIdle();
+    const auto* words = reinterpret_cast<const std::uint32_t*>(buffer.data);
+    for (std::uint32_t index = 0; index < original.size(); ++index) Require(words[index] == ((original[index] & 15u) == 0u ? value : original[index]), "the whole-word HTILE Hi-Z patch kernel did not replace cleared tiles only, at word " + std::to_string(index));
+    const auto userData = HtileHiZUserData(buffer.Address(), records, value);
+    const auto whole = MatchHtileClearedHiZPatch(HtileHiZWholeWordCode, userData, compute, packet, 0u);
+    Require(whole && whole->address == buffer.Address() && whole->bytes == records * 16u && whole->value == value && !whole->keepLow12, "the whole-word HTILE Hi-Z patch kernel was not recognized as replacing whole words");
+    const auto kept = MatchHtileClearedHiZPatch(HtileHiZPatchCode, userData, compute, packet, 0u);
+    Require(kept && kept->keepLow12, "the HTILE Hi-Z patch kernel that keeps the low 12 bits was not recognized as keeping them");
+    auto renamed = HtileHiZWholeWordCode;
+    renamed[1] = 0xd746000cu;
+    renamed[4] = 0x8000000cu;
+    renamed[38] = 0x8000040cu;
+    Require(MatchHtileClearedHiZPatch(renamed, userData, compute, packet, 0u).has_value(), "the whole-word HTILE Hi-Z patch with its index in another register was not recognized");
+    const std::array<std::pair<std::size_t, std::uint32_t>, 4> changes{{{6u, 0x360e0487u}, {18u, 0x00180702u}, {27u, 0x7d8a0507u}, {34u, 0xbf800000u}}};
+    const std::array<const char*, 4> what{"tests 3 low bits", "selects user data 3", "compares a word with another word", "stores under a mask that misses one word"};
+    for (std::size_t change = 0; change < changes.size(); ++change) {
+        auto altered = HtileHiZWholeWordCode;
+        altered[changes[change].first] = changes[change].second;
+        Require(!MatchHtileClearedHiZPatch(altered, userData, compute, packet, 0u), std::string("a kernel that ") + what[change] + " was recognized as the HTILE Hi-Z patch");
+    }
+    Require(!MatchHtileClearedHiZPatch(std::span(HtileHiZWholeWordCode).first(37u), userData, compute, packet, 0u), "a whole-word HTILE Hi-Z patch with no store was recognized");
+    std::puts("the whole-word HTILE Hi-Z patch kernel replaces cleared tiles only and is recognized by what it stores, not by its registers");
+}
+
+int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    namespace Harness = DepthFastClearHarness;
+    {
+        Block probe(BlockBytes);
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> zero{};
+        const bool stored = device.FillBuffer(probe.Address(), 4096u, zero);
+        device.WaitIdle();
+        if (!stored) {
+            std::puts("skipped the HTILE Hi-Z patch after-state: the device cannot fill imported guest memory");
+            return VulkanTestSkipped;
+        }
+    }
+    const auto shaders = Harness::Compile(device);
+    const auto context = device.graphicsContext();
+    constexpr auto bytes = static_cast<std::uint32_t>(Harness::HtileBytes);
+    struct Outcome {
+        bool known = false;
+        bool cleared = false;
+        bool waited = false;
+        bool took = false;
+        std::uint32_t first = 0;
+    };
+    const auto run = [&](std::optional<std::uint32_t> filled, bool record, bool keep) {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            const auto pattern = filled.has_value() ? std::array<std::uint32_t, 4>{*filled, *filled, *filled, *filled} : std::array<std::uint32_t, 4>{0x010u, 0x0a0u, 0x150u, 0x3f0u};
+            Require(device.FillBuffer(htile.Address(), bytes, pattern), "the HTILE write before the Hi-Z patch was not recorded on the GPU");
+            if (!filled.has_value()) device.NoteHtileMask({htile.Address(), bytes, 0x3f0u, 0u});
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
+        }
+        outcome.known = after.has_value();
+        if (record) DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        if (keep && after.has_value()) device.NoteHtileMask(*after);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = *reinterpret_cast<const std::uint32_t*>(htile.data);
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto before = HtileHiZPatchCounts();
+    const auto taken = run(0u, true, true);
+    const auto unregistered = run(0u, true, false);
+    const auto masked = run(std::nullopt, true, true);
+    const auto unrecorded = run(std::nullopt, false, true);
+    const auto expanded = run(0xfu, true, true);
+    const auto counts = HtileHiZPatchCounts();
+    std::printf("HTILE Hi-Z patch after a fill of 0: known=%d took=%d cleared=%d waited=%d first=0x%08x; not registered: took=%d cleared=%d; after a mask clear: known=%d took=%d cleared=%d waited=%d; mask clear with no patch write: took=%d cleared=%d; after a fill of 0xf: known=%d took=%d cleared=%d\n", taken.known, taken.took, taken.cleared, taken.waited, taken.first, unregistered.took, unregistered.cleared, masked.known, masked.took, masked.cleared, masked.waited, unrecorded.took, unrecorded.cleared, expanded.known, expanded.took, expanded.cleared);
+    Require(taken.known && taken.took && taken.cleared && !taken.waited && taken.first == 0xfffc000fu, "a depth bind after a whole-word HTILE Hi-Z patch over a pending fill of 0 waited for the GPU or did not take the clear");
+    Require(!unregistered.took && unregistered.cleared, "a depth bind after an HTILE Hi-Z patch with no after-state took one or lost the clear");
+    Require(masked.known && masked.took && masked.cleared && !masked.waited, "a depth bind after a whole-word HTILE Hi-Z patch over a pending mask clear waited for the GPU or did not take the clear");
+    Require(!unrecorded.took && unrecorded.cleared, "an HTILE Hi-Z patch after-state was taken although no write of the patch was recorded after it");
+    Require(expanded.known && !expanded.took && !expanded.cleared, "a depth bind after an HTILE Hi-Z patch over expanded tiles took a clear");
+    Require(counts.fromFill >= before.fromFill + 3u && counts.fromMask >= before.fromMask + 2u && counts.registered >= before.registered + 3u && counts.taken >= before.taken + 2u, "the HTILE Hi-Z patch counters did not count the before-states, registrations and the binds that took one");
+    std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear takes the patched words without a GPU wait; an unregistered after-state, one with no patch write after it, or one that clears nothing reads the HTILE back");
+    return 0;
+}
+
 void Readback(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -2967,6 +3095,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask") return UniformInitialCmask(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask_refusal") { UniformInitialCmaskRefusal(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch") { HtileHiZPatch(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch-whole-word") { HtileHiZPatchWholeWord(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch-after-clear") return HtileHiZPatchAfterClear(*device);
         Block block(4u * BlockBytes);
         Block other(BlockBytes);
         Block output(2u * 1024u * 1024u);
