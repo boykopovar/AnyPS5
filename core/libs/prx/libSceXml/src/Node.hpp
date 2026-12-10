@@ -18,4 +18,9 @@ XmlString* NodeValue(XmlString* result, const XmlNode* self);
 int NodeChildNodes(const XmlNode* self, XmlHandle* list);
 int NodeAttributes(const XmlNode* self, XmlHandle* list);
 
+XmlNodeId* NodeAppendChild(XmlNodeId* result, XmlNode* self, XmlNodeId child);
+XmlNodeId* NodeRemoveChild(XmlNodeId* result, XmlNode* self, XmlNodeId child);
+XmlNodeId* NodeInsertBefore(XmlNodeId* result, XmlNode* self, XmlNodeId newChild, XmlNodeId refChild);
+XmlHandle* NodeGetOwnerDocument(XmlHandle* result, const XmlNode* self);
+
 }

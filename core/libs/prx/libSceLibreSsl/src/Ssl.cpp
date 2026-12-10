@@ -214,6 +214,20 @@ Ssl3StateInternal& RequiredSsl3Internal(const LibreSslSsl& connection, const cha
     return *state.internal;
 }
 
+static_assert(offsetof(LibreSslCert, dhTemporaryAuto) == 48 && offsetof(LibreSslCert, ecdhTemporaryAuto) == 72);
+
+std::int64_t SetCertificateAuto(LibreSslSsl* ssl, int LibreSslCert::* field, std::int64_t argument, const char* function) {
+    const LibreSslSsl& connection = Connection(ssl, function);
+    Method(connection, function);
+    auto* const certificate = static_cast<LibreSslCert*>(connection.cert);
+    const int value = static_cast<int>(argument);
+    const int savedErrno = errno;
+    const bool written = certificate && GuestCopyOut_nid_no_patch(&(certificate->*field), &value, sizeof(value));
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(function);
+    return 1;
+}
+
 bool Ssl3ControlNotModelled(int command) {
     switch (command) {
     case ControlSetTmpRsa:
@@ -231,9 +245,7 @@ bool Ssl3ControlNotModelled(int command) {
     case ControlSetTlsExtStatusResponse:
     case ControlSetGroups:
     case ControlSetGroupsList:
-    case ControlSetEcdhAuto:
     case ControlGetServerTmpKey:
-    case ControlSetDhAuto:
     case ControlSetChain:
     case ControlAddChainCert:
     case ControlGetSharedGroup:
@@ -435,6 +447,10 @@ std::int64_t APS5_VABI SSL_ctrl_nid_postfix(LibreSslSsl* ssl, int command, std::
         Method(connection, __func__);
         return static_cast<int>(RequiredSsl3(connection, __func__).flags);
     }
+    case ControlSetDhAuto:
+        return SetCertificateAuto(ssl, &LibreSslCert::dhTemporaryAuto, argument, __func__);
+    case ControlSetEcdhAuto:
+        return SetCertificateAuto(ssl, &LibreSslCert::ecdhTemporaryAuto, argument, __func__);
     case ControlSetTlsExtDebugArgument:
         Method(Connection(ssl, __func__), __func__);
         Internal(ssl, __func__).tlsextDebugArg = pointer;

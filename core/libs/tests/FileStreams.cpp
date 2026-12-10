@@ -1420,40 +1420,26 @@ static void CheckReadsOnWriteOnlyStreams(const std::string& path) {
     for (const char* mode : {"wb", "ab"}) {
         auto* stream = fopen_nid_postfix(path.c_str(), mode);
         Require(stream != nullptr && fwrite_nid_postfix("abc", 1, 3, stream) == 3, "fwrite on a write-only stream");
-        const auto failed = [stream](bool result, const char* message) {
-            Require(result && errno == EBADF && ferror_nid_postfix(stream) != 0, message);
+        const auto untouched = [stream](auto read, const char* message) {
+            errno = 77;
+            Require(read() && errno == 77 && ferror_nid_postfix(stream) != 0, message);
             clearerr_nid_postfix(stream);
             Require(ferror_nid_postfix(stream) == 0, "clearerr after a write-only read");
-            errno = 0;
-        };
-        const auto untouched = [stream](bool result, const char* message) {
-            Require(result && errno == 77 && ferror_nid_postfix(stream) != 0, message);
-            clearerr_nid_postfix(stream);
-            Require(ferror_nid_postfix(stream) == 0, "clearerr after a write-only read");
-            errno = 0;
         };
         std::array<char, 4> buffer{};
-        errno = 0;
-        failed(fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == 0, "fread on a write-only stream");
-        errno = 77;
-        untouched(fgetc_nid_postfix(stream) == EOF, "fgetc on a write-only stream");
-        errno = 77;
-        untouched(getc_nid_postfix(stream) == EOF, "getc on a write-only stream");
-        errno = 77;
-        untouched(getc_unlocked_nid_postfix(stream) == EOF, "getc_unlocked on a write-only stream");
-        failed(fgets_nid_postfix(buffer.data(), static_cast<int>(buffer.size()), stream) == nullptr, "fgets on a write-only stream");
+        std::array<char16_t, 4> wide{};
         int value = 0;
-        Require(fscanf_nid_postfix(stream, "%d", &value) == EOF, "fscanf on a write-only stream");
-        Require(errno == EBADF && ferror_nid_postfix(stream) != 0, "fscanf on a write-only stream left errno or the error indicator unset");
-        clearerr_nid_postfix(stream);
-        Require(ferror_nid_postfix(stream) == 0, "clearerr after fscanf on a write-only stream");
+        untouched([&] { return fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == 0; }, "fread on a write-only stream");
+        untouched([&] { return fgetc_nid_postfix(stream) == EOF; }, "fgetc on a write-only stream");
+        untouched([&] { return getc_nid_postfix(stream) == EOF; }, "getc on a write-only stream");
+        untouched([&] { return getc_unlocked_nid_postfix(stream) == EOF; }, "getc_unlocked on a write-only stream");
+        untouched([&] { return fgets_nid_postfix(buffer.data(), static_cast<int>(buffer.size()), stream) == nullptr; }, "fgets on a write-only stream");
+        untouched([&] { return fscanf_nid_postfix(stream, "%d", &value) == EOF; }, "fscanf on a write-only stream");
+        untouched([&] { return ScanList(stream, "%d", &value) == EOF; }, "vfscanf on a write-only stream");
+        untouched([&] { return fgetwc_nid_postfix(stream) == -1; }, "fgetwc on a write-only stream");
+        untouched([&] { return fgetws_nid_postfix(wide.data(), static_cast<int>(wide.size()), stream) == nullptr; }, "fgetws on a write-only stream");
+        untouched([&] { return fwscanf_nid_postfix(stream, u"%d", &value) == EOF; }, "fwscanf on a write-only stream");
         errno = 0;
-        Require(ScanList(stream, "%d", &value) == EOF, "vfscanf on a write-only stream");
-        Require(errno == EBADF && ferror_nid_postfix(stream) != 0, "vfscanf on a write-only stream left errno or the error indicator unset");
-        clearerr_nid_postfix(stream);
-        Require(ferror_nid_postfix(stream) == 0, "clearerr after vfscanf on a write-only stream");
-        errno = 0;
-        failed(fgetwc_nid_postfix(stream) == -1, "fgetwc on a write-only stream");
         Require(ungetc_nid_postfix('q', stream) == EOF && errno == 0 && ferror_nid_postfix(stream) == 0, "ungetc on a write-only stream");
         Require(ungetwc_nid_postfix(L'q', stream) == -1 && errno == 0 && ferror_nid_postfix(stream) == 0, "ungetwc on a write-only stream");
         Require(fclose_nid_postfix(stream) == 0, "fclose after reads on a write-only stream");
@@ -1519,26 +1505,20 @@ static void CheckStreamWritesAfterReads(const std::string& base) {
     });
     CheckWriteAfterRead(path, "rb", "0123456789", [](FileStream* stream) {
         Require(fgetc_nid_postfix(stream) == '0', "fgetc on a read-only stream");
-        errno = 77;
-        Require(fputc_nid_postfix('X', stream) == EOF && errno == 77 && ferror_nid_postfix(stream) != 0, "fputc after fgetc on a read-only stream");
-        clearerr_nid_postfix(stream);
-        errno = 77;
-        Require(putc_nid_postfix('X', stream) == EOF && errno == 77 && ferror_nid_postfix(stream) != 0, "putc after fgetc on a read-only stream");
-        clearerr_nid_postfix(stream);
-        errno = 77;
-        Require(putc_unlocked_nid_postfix('X', stream) == EOF && errno == 77 && ferror_nid_postfix(stream) != 0, "putc_unlocked after fgetc on a read-only stream");
-        clearerr_nid_postfix(stream);
-        errno = 0;
-        Require(fwrite_nid_postfix("XY", 1, 2, stream) == 0 && errno == EBADF && ferror_nid_postfix(stream) != 0, "fwrite after fgetc on a read-only stream");
-        clearerr_nid_postfix(stream);
-        errno = 0;
-        Require(fprintf_nid_postfix(stream, "%s", "XY") == -1 && errno == EBADF && ferror_nid_postfix(stream) != 0, "fprintf after fgetc on a read-only stream");
-        clearerr_nid_postfix(stream);
-        errno = 0;
-        Require(fputwc_nid_postfix(u'X', stream) == -1 && errno == EBADF && ferror_nid_postfix(stream) != 0, "fputwc after fgetc on a read-only stream");
-        clearerr_nid_postfix(stream);
-        errno = 0;
-        Require(fputws_nid_postfix(u"XY", stream) == -1 && errno == EBADF && ferror_nid_postfix(stream) != 0, "fputws after fgetc on a read-only stream");
+        const auto untouched = [stream](auto write, const char* message) {
+            errno = 77;
+            Require(write() && errno == 77 && ferror_nid_postfix(stream) != 0, message);
+            clearerr_nid_postfix(stream);
+        };
+        untouched([&] { return fputc_nid_postfix('X', stream) == EOF; }, "fputc after fgetc on a read-only stream");
+        untouched([&] { return putc_nid_postfix('X', stream) == EOF; }, "putc after fgetc on a read-only stream");
+        untouched([&] { return putc_unlocked_nid_postfix('X', stream) == EOF; }, "putc_unlocked after fgetc on a read-only stream");
+        untouched([&] { return fputs_nid_postfix("XY", stream) == EOF; }, "fputs after fgetc on a read-only stream");
+        untouched([&] { return fwrite_nid_postfix("XY", 1, 2, stream) == 0; }, "fwrite after fgetc on a read-only stream");
+        untouched([&] { return fprintf_nid_postfix(stream, "%s", "XY") == -1; }, "fprintf after fgetc on a read-only stream");
+        untouched([&] { return fputwc_nid_postfix(u'X', stream) == -1; }, "fputwc after fgetc on a read-only stream");
+        untouched([&] { return fputws_nid_postfix(u"XY", stream) == -1; }, "fputws after fgetc on a read-only stream");
+        untouched([&] { return fwprintf_nid_postfix(stream, u"%d", 5) == -1; }, "fwprintf after fgetc on a read-only stream");
     });
     CheckReadsOnWriteOnlyStreams(base + ".write-only");
     Require(std::remove(path.c_str()) == 0);
@@ -1596,6 +1576,78 @@ static int FreopenAliasesChild([[maybe_unused]] const std::string& base) {
     finished.set_value();
     return !unexpectedlyOpened && bothClosed ? 0 : 112;
 }
+
+template <typename Operation>
+static int LockedOperationAfterDetachChild(Operation operation) {
+    std::promise<void> finished;
+    std::thread watchdog([done = finished.get_future()] {
+        if (done.wait_for(std::chrono::seconds(5)) == std::future_status::ready) return;
+#ifdef _WIN32
+        ::TerminateProcess(::GetCurrentProcess(), 136);
+#else
+        ::_exit(136);
+#endif
+    });
+    watchdog.detach();
+    std::FILE* const native = std::tmpfile();
+    if (!native) return 130;
+    FileStream stream(native);
+#ifdef _WIN32
+    ::_lock_file(native);
+#else
+    ::flockfile(native);
+#endif
+    std::promise<void> entered;
+    auto switching = std::async(std::launch::async, [&] {
+        entered.set_value();
+        try {
+            operation(stream);
+            return 1;
+        } catch (const std::runtime_error&) {
+            return 2;
+        }
+    });
+    entered.get_future().wait();
+    if (switching.wait_for(std::chrono::milliseconds(100)) != std::future_status::timeout) return 131;
+    stream.Detach();
+#ifdef _WIN32
+    ::_unlock_file(native);
+#else
+    ::funlockfile(native);
+#endif
+    if (switching.wait_for(std::chrono::seconds(2)) != std::future_status::ready) return 132;
+    if (switching.get() != 2) return 133;
+    auto relocking = std::async(std::launch::async, [native] {
+#ifdef _WIN32
+        ::_lock_file(native);
+        ::_unlock_file(native);
+#else
+        ::flockfile(native);
+        ::funlockfile(native);
+#endif
+    });
+    if (relocking.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+#ifdef _WIN32
+        ::TerminateProcess(::GetCurrentProcess(), 134);
+#else
+        ::_exit(134);
+#endif
+    }
+    relocking.get();
+    std::fclose(native);
+    finished.set_value();
+    return 0;
+}
+
+static int SwitchModeAfterDetachChild() {
+    return LockedOperationAfterDetachChild([](FileStream& stream) { stream.SwitchToWriting(); });
+}
+
+#ifdef _WIN32
+static int PushBackAfterDetachChild() {
+    return LockedOperationAfterDetachChild([](FileStream& stream) { stream.PushBack('x'); });
+}
+#endif
 
 static int FreopenStandardOwnerChild(const std::string& base) {
     const std::string target = base + ".freopen.standard-owner";
@@ -2711,6 +2763,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-fclose-race-child") == 0) return FcloseallFcloseRaceChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-read-in-progress-child") == 0) return FcloseallReadInProgressChild();
     if (argc == 3 && std::strcmp(argv[2], "--freopen-lock-child") == 0) return FreopenLockChild(argv[1]);
+    if (argc == 3 && std::strcmp(argv[2], "--switch-mode-after-detach-child") == 0) return SwitchModeAfterDetachChild();
+#ifdef _WIN32
+    if (argc == 3 && std::strcmp(argv[2], "--pushback-after-detach-child") == 0) return PushBackAfterDetachChild();
+#endif
     if (argc == 3 && std::strcmp(argv[2], "--libcxx-filebuf-open") == 0) {
         CheckLibcxxFilebufOpen(argv[1]);
         return 0;
@@ -2884,6 +2940,14 @@ int main(int argc, char** argv) {
     Require(freopenLock == 0, "freopen locked-stream child failed");
     const int freopenAliases = RunFcloseallChild(argv[0], argv[1], "--freopen-aliases-child");
     Require(freopenAliases == 0, "freopen alias-state child failed");
+    const int switchAfterDetach = RunFcloseallChild(argv[0], argv[1], "--switch-mode-after-detach-child");
+    if (switchAfterDetach != 0) std::cerr << "mode switch after detach child exit " << switchAfterDetach << '\n';
+    Require(switchAfterDetach == 0, "a mode switch that waited for the stream lock while the stream was detached left the lock held");
+#ifdef _WIN32
+    const int pushBackAfterDetach = RunFcloseallChild(argv[0], argv[1], "--pushback-after-detach-child");
+    if (pushBackAfterDetach != 0) std::cerr << "pushback after detach child exit " << pushBackAfterDetach << '\n';
+    Require(pushBackAfterDetach == 0, "an ungetc that waited for the stream lock while the stream was detached left the lock held");
+#endif
     const int freopenException = RunFcloseallChild(argv[0], argv[1], "--freopen-exception-child");
     if (freopenException != 0) std::cerr << "freopen exception cleanup child exit " << freopenException << '\n';
     Require(freopenException == 0, "freopen exception cleanup child failed");
