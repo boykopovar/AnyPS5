@@ -3946,7 +3946,11 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     recorder.FlushStoresOverlapping(address, bytes);
     const auto offset = Graphics::HostImportOffset(*import, address);
     const auto target = import->buffer;
-    const auto record = [address, bytes, offset, target, uniform, patternWords, patternBuffer](const Graphics::Context& context, Graphics::Recorder& on) {
+    std::vector<VkBufferCopy> patternCopies;
+    if (!uniform && patternBuffer != nullptr) {
+        for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) patternCopies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
+    }
+    const auto record = [address, bytes, offset, target, uniform, patternWords, patternBuffer, patternCopies](const Graphics::Context& context, Graphics::Recorder& on) {
         VkAccessFlags covered = 0;
         const auto commands = on.Commands(Graphics::PassBreak::Fill, &covered);
         const auto timing = on.BeginGpuTiming(CommandClass::Fill);
@@ -3968,9 +3972,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
             context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, target, offset, bytes, patternWords[0]);
         } else if (patternBuffer != nullptr) {
             ++patternFills;
-            std::vector<VkBufferCopy> copies;
-            for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) copies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
-            context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), target, static_cast<std::uint32_t>(copies.size()), copies.data());
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), target, static_cast<std::uint32_t>(patternCopies.size()), patternCopies.data());
         } else {
             ++patternFills;
             // A 16-byte pattern is seeded once and doubled in place until the range is covered.
