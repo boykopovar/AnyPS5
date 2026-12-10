@@ -361,10 +361,10 @@ struct CertificateFixture {
         validity = TestX509Validity{&notBefore, &notAfter};
 
         info = LibreSslX509CertInfo{
-            &version, &serial, &sigAlg, &issuer, &validity, &subject, &pubkey,
+            &version, &serial, reinterpret_cast<LibreSslX509Algorithm*>(&sigAlg), &issuer, reinterpret_cast<LibreSslX509Validity*>(&validity), &subject, reinterpret_cast<LibreSslX509PublicKey*>(&pubkey),
             nullptr, nullptr, &extStack, {},
         };
-        cert = LibreSslX509{&info, &sigAlg, &signature, 1, 1};
+        cert = LibreSslX509{&info, reinterpret_cast<LibreSslX509Algorithm*>(&sigAlg), &signature, 1, 1};
     }
 };
 
@@ -836,7 +836,7 @@ void CheckErrorsAndGuardPages() {
     Require(errno == 33, "errno preserved on null BIO with unmapped cert");
     {
         CertificateFixture badSerial;
-        badSerial.info.serialNumber = guardPage;
+        badSerial.info.serialNumber = static_cast<Asn1String*>(guardPage);
         Require(X509_print_ex_nid_postfix(nullptr, &badSerial.cert, X509FlagCompat, X509FlagNoHeader | X509FlagNoVersion) == 0);
     }
 
@@ -848,7 +848,7 @@ void CheckErrorsAndGuardPages() {
 
     {
         CertificateFixture bad;
-        bad.info.issuer = guardPage;
+        bad.info.issuer = static_cast<LibreSslX509Name*>(guardPage);
         errno = 77;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped issuer");
         Require(errno == 77, "errno preserved on guard page issuer");
