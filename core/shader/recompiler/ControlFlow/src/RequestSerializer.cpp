@@ -995,6 +995,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.meshWindowBuffer);
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
+    writer.WriteBool(request.target.splitWaveGroups);
     if (request.graphics && request.graphics->tessellation) writer.WriteBool(request.graphics->tessellation->onChip);
     if (request.graphics && request.graphics->tessellation) {
         const auto& constants = request.graphics->tessellationConstants;
@@ -1012,7 +1013,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 72u || version == 50u || (version >= 58u && version <= 61u) || (version >= 68u && version <= 70u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 72u || version == 50u || (version >= 58u && version <= 61u) || (version >= 69u && version <= 70u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1106,6 +1107,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.float16HostNans = reader.ReadBool();
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
+    if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
     if (version >= 71u && result.request.graphics && result.request.graphics->tessellation) result.request.graphics->tessellation->onChip = reader.ReadBool();
     if (version >= 72u && result.request.graphics && result.request.graphics->tessellation && reader.ReadBool()) {
         auto& constants = result.request.graphics->tessellationConstants.emplace();
