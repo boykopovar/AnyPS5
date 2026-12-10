@@ -3604,6 +3604,109 @@ bool rewatchUnderImageTests(const Device& device) {
     return true;
 }
 
+bool owedRewatchUnderImageTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto& base = device.GetContext();
+    constexpr std::size_t block = 65536;
+    constexpr std::size_t size = 8 * block;
+    if (base.hostImportAlignment == 0 || base.hostImportAlignment > block || !WriteWatched()) {
+        std::cout << "host imports within 64 KiB or write watching unavailable: an owed rewatch under a storage image not tested\n";
+        return false;
+    }
+    std::unique_lock gpu(GpuMutex());
+    PrepareImportWatch(base);
+    void* memory = AllocateWatched(size + 2 * block, block);
+    Require(memory != nullptr, "no watched block although write watching is on");
+    auto* other = static_cast<std::byte*>(memory) + size + block;
+    struct Release {
+        void* memory;
+        void* other;
+        bool registered = false;
+        ~Release() {
+            try {
+                if (registered) {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(memory);
+                    mutation.Remove(other);
+                }
+            } catch (...) {
+            }
+            ReleaseWatched(memory, size + 2 * block);
+        }
+    } release{memory, other};
+    const auto address = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x5a, size);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory, size, true, true, true);
+        mutation.Add(other, block, true, true, true);
+        release.registered = true;
+    }
+    TextureDetiler detiler(base);
+    auto context = base;
+    context.detiler = &detiler;
+    GuestTextureResource resource{};
+    const auto imageAddress = address + 3 * block;
+    resource.baseAddress = imageAddress;
+    resource.width = 128;
+    resource.height = 128;
+    resource.mipCount = 1;
+    resource.tileMode = TextureTileMode::kR64KBX;
+    resource.dimension = TextureDimension::k2D;
+    resource.format = 56;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    Require(DescribeSurface(resource).guestBytes == block, "unexpected surface size");
+    Recorder recorder(context);
+    recorder.Activate();
+    ClearHostImports(context.device);
+    const auto* import = HostImportFor(context, address, size);
+    if (import == nullptr || !import->unwatched || Watched(address, size)) {
+        std::cout << "this device keeps a 512 KiB import in the write watch: an owed rewatch under a storage image not tested\n";
+        ClearHostImports(context.device);
+        return false;
+    }
+    {
+        auto image = StorageTexture::Create(context, detiler, resource, 0);
+        if (Watched(imageAddress, block)) {
+            std::cout << "the storage image put its memory back in the write watch: an owed rewatch under a storage image not tested\n";
+            image.reset();
+            recorder.Sync();
+            ClearHostImports(context.device);
+            return false;
+        }
+        recorder.Sync();
+        struct Disarm {
+            ~Disarm() { SetImportWalkFailureForTest(0); }
+        } disarm;
+        SetImportWalkFailureForTest(3, address);
+        ClearHostImports(context.device);
+        Require(!Watched(address, imageAddress - address), "the memory before the storage image was watched again although its walk was refused");
+        Require(Watched(imageAddress + block, address + size - imageAddress - block), "the memory of the retired import past the storage image was left out of the write watch");
+        Require(!Watched(imageAddress, block), "the memory under a live storage image was watched again");
+        const auto walks = RewatchWalks();
+        Require(HostImportFor(context, reinterpret_cast<std::uint64_t>(other), block) != nullptr, "the registration past the gap was not imported");
+        Require(RewatchWalks() == walks, "a drain walked a refused piece beside a storage image again although nothing changed");
+        SetImportWalkFailureForTest(0);
+        image->Detach();
+        image.reset();
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    ClearHostImports(context.device);
+    Require(Watched(imageAddress, block), "the memory a storage image kept out of the write watch was not watched again by the next drain once the image was gone");
+    Require(!Watched(address, imageAddress - address), "the refused memory before the storage image was watched again although nothing changed");
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, size);
+    Require(HostImportFor(context, reinterpret_cast<std::uint64_t>(other), block) != nullptr, "the registration past the gap was not imported again");
+    const bool rewatched = Watched(address, imageAddress - address);
+    ClearHostImports(context.device);
+    Require(rewatched, "the refused memory before the storage image was not watched again after a change over it");
+    std::cout << "an owed rewatch under a storage image tests passed\n";
+    return true;
+}
+
 bool settleInitialDccTests(const Device& device, bool ordered = false) {
     using namespace AgcDriver::GuestMemory;
     struct ResetObservationHook {
@@ -21231,6 +21334,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--settle-retire-only") return settleRetireTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--settle-storage-image-only") return settleStorageImageTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--rewatch-under-image-only") return rewatchUnderImageTests(device) ? 0 : 77;
+        if (argc == 2 && std::string_view(argv[1]) == "--owed-rewatch-under-image-only") return owedRewatchUnderImageTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--reimport-bench") return reimportBench(device);
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-cut-only") return hostImportCutTests(device);
 #endif
