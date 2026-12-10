@@ -4691,6 +4691,7 @@ bool Recorder::SubmittedWorkRunning() const {
     const auto newest = inFlight.back()->serial;
     if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
         reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
+        if (reachedSerial != 0) faultBatchProgress.NoteReached(reachedSerial);
         return newest > reachedSerial;
     }
     return !gpuDone(*inFlight.back());
