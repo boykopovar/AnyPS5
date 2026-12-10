@@ -1438,7 +1438,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     const std::array<std::uint64_t, 5> siteKey{request.shader.codeAddress, codeHash, code.size(), static_cast<std::uint64_t>(swappc.userDataBaseRegister) << 32u | swappc.userDataCount, swappc.waveSize};
     std::shared_ptr<const Site> site;
     {
-        std::lock_guard lock(sitesMutex);
+        auto lock = LockPreparation(sitesMutex);
         if (const auto found = sites.find(siteKey); found != sites.end()) site = found->second;
     }
     if (site == nullptr) {
@@ -1448,7 +1448,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
             auto tableCalls = ShaderRecompiler::FindTableCalls(decoded->program, swappc);
             if (tableCalls.size() == 1u) decoded->call = std::move(tableCalls[0]);
         }
-        std::lock_guard lock(sitesMutex);
+        auto lock = LockPreparation(sitesMutex);
         if (sites.size() >= 1024u) sites.clear();
         site = sites.emplace(siteKey, std::move(decoded)).first->second;
     }
