@@ -679,6 +679,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         if (retryProducer) {
             fresh.address = found->second.resolution.address;
             fresh.bytes = found->second.resolution.bytes;
+            fresh.state = prepared.state != nullptr ? prepared.state : found->second.resolution.state;
         }
     }
     auto value = fresh.value;
@@ -776,6 +777,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 again = !permanent && refusalSerial != memory->MappingSerial();
                 if (!again) {
                     if (!permanent && item.address != 0u && item.bytes != 0u) {
+                        resolution.state = item.state;
                         BindlessProducerQuery query{&resolution, item.address, item.address + item.bytes};
                         const auto scanned = resolver->ProducerSerial();
                         resolver->ScanProducers(std::span(&query, 1));
@@ -783,6 +785,8 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                         if (retryProducer) {
                             resolution.address = item.address;
                             resolution.bytes = item.bytes;
+                        } else {
+                            resolution.state.reset();
                         }
                     }
                     resolution.value.fault = refuse(item.key, refusal, permanent);

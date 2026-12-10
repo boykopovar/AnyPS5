@@ -643,6 +643,10 @@ public:
             ++producerSerial;
         }
         for (auto& query : queries) {
+            if (query.resolution->owner == nullptr) {
+                const auto state = std::static_pointer_cast<std::uint32_t>(query.resolution->state);
+                ++(state != nullptr && Surface(*state) == query.begin ? ownerlessPrepared : ownerlessUnprepared);
+            }
             query.pending = (producer && query.begin <= *producer && *producer < query.end) ||
                 std::ranges::any_of(producers, [&](std::uint64_t address) { return query.begin <= address && address < query.end; });
         }
@@ -671,6 +675,8 @@ public:
     std::optional<std::uint64_t> producer;
     std::set<std::uint64_t> producers;
     std::uint64_t producerSerial = 0;
+    std::uint64_t ownerlessPrepared = 0;
+    std::uint64_t ownerlessUnprepared = 0;
     bool refuseWhilePending = false;
     bool settleOnPrepare = false;
     bool settleOnScan = false;
@@ -1310,6 +1316,7 @@ void pendingProducerTests(const Device& device) {
     service.Revalidate(recorder);
     const auto racedValue = service.Find(racedKey).value();
     Require(racedValue.fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, racedValue.slot), "a producer change during the first refusal's scan lost the retry range");
+    Require(fixture.resolver->ownerlessPrepared != 0u && fixture.resolver->ownerlessUnprepared == 0u, "a producer scan of a refused entry's retry range lost the prepared descriptor its source compatibility check reads");
     recorder.Sync();
 }
 

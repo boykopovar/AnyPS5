@@ -2164,6 +2164,10 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
     return cachedTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare);
 }
 
+bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
+    return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
+}
+
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
     Require(first.size() == 8 && second.size() == 8, "sampled texture keys take eight descriptor words");
     const VkComponentMapping components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};

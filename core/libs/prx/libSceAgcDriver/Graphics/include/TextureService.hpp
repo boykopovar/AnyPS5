@@ -69,6 +69,7 @@ struct BindlessResolution {
     std::uint64_t generation = 0;
     bool perUse = false;
     bool dcc = false;
+    std::shared_ptr<void> state;
 };
 
 struct BindlessProducerQuery {
