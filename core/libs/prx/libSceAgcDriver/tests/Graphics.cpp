@@ -17089,6 +17089,11 @@ int main(int argc, char** argv) {
             registeredReadableRetiringTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--lease-blocks") {
+            RunGuestAllocationTests();
+            RunGuestLeaseWaitTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--unused-viewport-depth") {
             UnusedViewportDepthTests();
             DepthClipTests();
