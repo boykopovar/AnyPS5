@@ -2881,8 +2881,12 @@ bool RebaseTable(ReusedTable& table, const TableState& state) {
     if (table.mappingRanges.empty() || table.state.depthSurfaces != state.depthSurfaces || table.state.claims != state.claims || table.state.links != state.links) return false;
     std::vector<TableRange> changes;
     auto rebased = table.state;
-    if (rebased.unwatched != state.unwatched && !GuestMemory::UnwatchChangesSince(rebased.unwatched, changes, rebased.unwatched)) return false;
-    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(rebased.allocations, changes, rebased.allocations)) return false;
+    try {
+        if (rebased.unwatched != state.unwatched && !GuestMemory::UnwatchChangesSince(rebased.unwatched, changes, rebased.unwatched)) return false;
+        if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(rebased.allocations, changes, rebased.allocations)) return false;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     if (rebased != CurrentTableState() || ChangedTableRange(table.mappingRanges, changes)) return false;
     table.state = rebased;
     table.collectEpoch = 0;
