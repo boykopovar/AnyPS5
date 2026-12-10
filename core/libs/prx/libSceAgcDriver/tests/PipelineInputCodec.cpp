@@ -142,8 +142,13 @@ int main() try {
         RequireCodec(static_cast<bool>(out), "could not write the graphics input fixture");
     }
     const auto graphicsContents = ReadPipelineInputs(graphicsFile);
-    if (!graphicsContents.recordErrors || !graphicsContents.skipped.contains("incompatible: graphics recipe format") ||
-        graphicsContents.graphics.size() != 1 ||
+    const auto rejectedOnce = [&](const char* reason) {
+        const auto found = graphicsContents.skipped.find(reason);
+        return found != graphicsContents.skipped.end() && found->second == 1;
+    };
+    if (!graphicsContents.recordErrors || !rejectedOnce("incompatible: graphics recipe format") ||
+        !rejectedOnce("unreadable: malformed graphics recipe") || !rejectedOnce("unreadable: malformed graphics stages") ||
+        !rejectedOnce("unreadable: graphics input id mismatch") || graphicsContents.graphics.size() != 1 ||
         graphicsContents.graphics.front().id != graphics.id || graphicsContents.graphics.front().recipe != graphics.recipe) {
         for (const auto& [reason, count] : graphicsContents.skipped) {
             std::fprintf(stderr, "%s (%llu)\n", reason.c_str(), static_cast<unsigned long long>(count));
