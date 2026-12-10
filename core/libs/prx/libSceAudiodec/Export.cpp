@@ -51,8 +51,9 @@ constexpr std::uint32_t M4AAC_CONFIG_RAW = 2;
 constexpr std::int32_t M4AAC_RESULT_DECODE_ERROR = -4;
 constexpr std::int32_t M4AAC_RESULT_INSUFFICIENT_DATA = -5;
 constexpr std::uint32_t MP3_FRAME_SAMPLES = 1152;
+constexpr std::uint32_t MP3_MIN_FRAME_SAMPLES = 576;
 constexpr std::uint32_t MP3_MAX_CHANNELS = 2;
-constexpr std::uint32_t AAC_FRAME_SAMPLES = 1024;
+constexpr std::uint32_t AAC_MIN_FRAME_SAMPLES = 960;
 constexpr std::uint32_t AAC_HE_FRAME_SAMPLES = 2048;
 constexpr std::uint32_t AAC_MAX_CHANNELS = 8;
 
@@ -313,14 +314,14 @@ int32_t APS5_VABI sceAudiodecCreateDecoder(AudiodecCtrl* ctrl, uint32_t codec_ty
             }
         } else if (codec_type == TYPE_MP3) {
             instance.decoder = Audiodec::CreateMp3(param.mp3.i_bw_pcm);
-            instance.minFramePcmBytes = static_cast<std::size_t>(MP3_FRAME_SAMPLES) * sampleBytesOf(param.mp3.i_bw_pcm);
+            instance.minFramePcmBytes = static_cast<std::size_t>(MP3_MIN_FRAME_SAMPLES) * sampleBytesOf(param.mp3.i_bw_pcm);
             instance.maxFramePcmBytes = static_cast<std::size_t>(MP3_FRAME_SAMPLES) * MP3_MAX_CHANNELS * sampleBytesOf(param.mp3.i_bw_pcm);
         } else {
             if (const std::int32_t result = createAac(&param.m4aac, &info.m4aac, instance); result != 0) {
                 instance = {};
                 return result;
             }
-            instance.minFramePcmBytes = static_cast<std::size_t>(AAC_FRAME_SAMPLES) * sampleBytesOf(param.m4aac.i_bw_pcm);
+            instance.minFramePcmBytes = static_cast<std::size_t>(AAC_MIN_FRAME_SAMPLES) * sampleBytesOf(param.m4aac.i_bw_pcm);
             instance.maxFramePcmBytes = static_cast<std::size_t>(AAC_HE_FRAME_SAMPLES)
                 * AAC_MAX_CHANNELS * sampleBytesOf(param.m4aac.i_bw_pcm);
             if (!copyOut(localCtrl.pBsiInfo, &info.m4aac, infoSize)) {
