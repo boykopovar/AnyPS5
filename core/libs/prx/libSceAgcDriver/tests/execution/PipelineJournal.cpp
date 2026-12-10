@@ -54,7 +54,9 @@
 #include <iterator>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1351,6 +1353,19 @@ int main(int argc, char** argv) {
                         "retranslation did not restore the request fields or disable the shader disk cache");
                 const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
                 Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
+                Require(input.switches == CurrentPipelineInputSwitches(), "the recorded translation switches differ from the recording process");
+                auto switched = input;
+                const auto optimizer = std::ranges::find(switched.switches, std::string("APS5_SPIRV_OPT"), &std::pair<std::string, std::string>::first);
+                if (optimizer == switched.switches.end()) switched.switches.emplace_back("APS5_SPIRV_OPT", "0");
+                else optimizer->second += "0";
+                std::ranges::sort(switched.switches);
+                bool refused = false;
+                try {
+                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(switched));
+                } catch (const std::invalid_argument& error) {
+                    refused = std::string_view(error.what()).find("APS5_SPIRV_OPT") != std::string_view::npos;
+                }
+                Require(refused, "an input recorded under another translation switch was restored without naming the switch");
                 const auto path = PipelineInputsPath();
                 {
                     std::ofstream torn(path, std::ios::binary | std::ios::app);

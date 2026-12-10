@@ -171,6 +171,10 @@ std::filesystem::path PipelineInputsPath() {
     return path;
 }
 
+const PipelineInputSwitches& CurrentPipelineInputSwitches() {
+    return translationSwitches();
+}
+
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture) {
     try {

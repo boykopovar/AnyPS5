@@ -8,6 +8,8 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace AgcDriver::Tools {
 
@@ -34,6 +36,21 @@ private:
 DecodedPipelineInput DecodePipelineInput(const Graphics::PipelineInputRequest& input) {
     auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
     if (decoded.request.shader.stage != input.stage) throw std::invalid_argument("the recorded shader stage differs from the serialized request");
+    const auto& current = Graphics::CurrentPipelineInputSwitches();
+    if (input.switches != current) {
+        const auto value = [](const Graphics::PipelineInputSwitches& switches, const std::string& name) {
+            const auto found = std::ranges::find(switches, name, &std::pair<std::string, std::string>::first);
+            return found == switches.end() ? std::string("unset") : "'" + found->second + "'";
+        };
+        auto names = input.switches;
+        names.insert(names.end(), current.begin(), current.end());
+        for (const auto& [name, ignored] : names) {
+            const auto recorded = value(input.switches, name);
+            const auto here = value(current, name);
+            if (recorded != here) throw std::invalid_argument("incompatible: translation switch " + name + " was " + recorded + " when the input was recorded and is " + here + " here");
+        }
+        throw std::invalid_argument("incompatible: the recorded translation switches differ from this process's");
+    }
     bool gcnGuestShaders = false;
     if (auto error = Graphics::ApplyPipelineInputTarget(input.target, decoded.request.target, gcnGuestShaders); !error.empty()) {
         throw std::invalid_argument(std::move(error));
