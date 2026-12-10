@@ -52,6 +52,7 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -178,9 +179,20 @@ constexpr std::int32_t MaximumAbsSample = 32767;
 using TransportRecordedFunction = std::int32_t(APS5_VABI*)(WebRtcAudioTransport*, const void*, std::size_t, std::size_t, std::size_t, std::uint32_t, std::uint32_t, std::int32_t, std::uint32_t, bool, std::uint32_t*, WebRtcOptionalInt64);
 using TransportNeedMorePlayDataFunction = std::int32_t(APS5_VABI*)(WebRtcAudioTransport*, std::size_t, std::size_t, std::size_t, std::uint32_t, void*, std::size_t*, std::int64_t*, std::int64_t*);
 
-bool CopyObject(WebRtcAudioDeviceBuffer& local, const WebRtcAudioDeviceBuffer* buffer) {
+bool CopyObject(WebRtcAudioDeviceBuffer& local, WebRtcAudioDeviceBuffer* buffer) {
     ErrnoGuard guard;
-    return GuestCopyIn_nid_no_patch(&local, buffer, sizeof(local));
+    const auto* const base = reinterpret_cast<const unsigned char*>(buffer);
+    constexpr std::size_t RatesBegin = offsetof(WebRtcAudioDeviceBuffer, recordingSampleRate);
+    constexpr std::size_t RatesEnd = offsetof(WebRtcAudioDeviceBuffer, playing);
+    if (!GuestCopyIn_nid_no_patch(&local, base, RatesBegin))
+        return false;
+    if (!GuestCopyIn_nid_no_patch(reinterpret_cast<unsigned char*>(&local) + RatesEnd, base + RatesEnd, sizeof(local) - RatesEnd))
+        return false;
+    local.recordingSampleRate = std::atomic_ref<std::uint32_t>(buffer->recordingSampleRate).load();
+    local.playoutSampleRate = std::atomic_ref<std::uint32_t>(buffer->playoutSampleRate).load();
+    local.recordingChannels = std::atomic_ref<std::uint64_t>(buffer->recordingChannels).load();
+    local.playoutChannels = std::atomic_ref<std::uint64_t>(buffer->playoutChannels).load();
+    return true;
 }
 
 template<typename TField> bool CopyField(TField& field, const WebRtcAudioDeviceBuffer* buffer, const std::size_t offset) {
@@ -239,6 +251,21 @@ constexpr std::size_t SamplesDataOffset = offsetof(WebRtcAudioDeviceBufferSample
 constexpr std::size_t SamplesCapacityOffset = offsetof(WebRtcAudioDeviceBufferSamples, capacity);
 constexpr std::size_t SamplesSizeOffset = offsetof(WebRtcAudioDeviceBufferSamples, size);
 
+class PendingSamples {
+public:
+    explicit PendingSamples(std::int16_t* data) : data(data) {}
+    ~PendingSamples() {
+        if (data)
+            _ZdaPv_nid_postfix(data);
+    }
+    void Release() { data = nullptr; }
+    PendingSamples(const PendingSamples&) = delete;
+    PendingSamples& operator=(const PendingSamples&) = delete;
+
+private:
+    std::int16_t* data;
+};
+
 std::int16_t MaxAbsValue(const std::int16_t* samples, const std::size_t count) {
     int maximum = 0;
     for (std::size_t index = 0; index < count; ++index) {
@@ -266,7 +293,7 @@ std::int64_t UpdateOffset(WebRtcTimestampAligner& aligner, const std::int64_t ca
     constexpr std::int32_t WindowSize = 100;
     const std::int64_t difference = CheckedSub(systemTimeUs, capturerTimeUs);
     const std::int64_t error = CheckedSub(difference, aligner.offsetUs);
-    if (std::llabs(error) > ResetThresholdUs) {
+    if (error < -ResetThresholdUs || error > ResetThresholdUs) {
         aligner.framesSeen = 0;
         aligner.clipBiasUs = 0;
     }
@@ -367,6 +394,7 @@ std::int32_t APS5_VABI SetRecordedBufferWithTimestamp_nid_no_patch(WebRtcAudioDe
     bool grew = false;
     if (!PrepareSamples(recorded, count, grew))
         throw std::invalid_argument(Message);
+    PendingSamples pending(grew ? recorded.data : nullptr);
     if (count != 0) {
         const std::size_t bytes = SampleBytes(count);
         bool copied = false;
@@ -375,11 +403,8 @@ std::int32_t APS5_VABI SetRecordedBufferWithTimestamp_nid_no_patch(WebRtcAudioDe
             const GuestArena::HostWrite write(recorded.data, bytes);
             copied = write.Open() && GuestCopyIn_nid_no_patch(recorded.data, audioSamples, bytes);
         }
-        if (!copied) {
-            if (grew)
-                _ZdaPv_nid_postfix(recorded.data);
+        if (!copied)
             throw std::invalid_argument(Message);
-        }
     }
     std::int32_t recStatCount = local.recStatCount;
     std::int16_t maxAbs = 0;
@@ -390,11 +415,9 @@ std::int32_t APS5_VABI SetRecordedBufferWithTimestamp_nid_no_patch(WebRtcAudioDe
         if (maxAbs > 0)
             onlySilence = false;
     }
-    if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recBuffer) + SamplesDataOffset, recorded.data)) {
-        if (grew)
-            _ZdaPv_nid_postfix(recorded.data);
+    if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recBuffer) + SamplesDataOffset, recorded.data))
         throw std::invalid_argument(Message);
-    }
+    pending.Release();
     if (grew && previous)
         _ZdaPv_nid_postfix(const_cast<std::int16_t*>(previous));
     if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recBuffer) + SamplesCapacityOffset, recorded.capacity) ||
@@ -403,8 +426,8 @@ std::int32_t APS5_VABI SetRecordedBufferWithTimestamp_nid_no_patch(WebRtcAudioDe
     if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, recStatCount), static_cast<std::int16_t>(recStatCount)) ||
         !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, onlySilenceRecorded), onlySilence) ||
         !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, captureTimestampNs), capture) ||
-        !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, alignOffsyncEstimationTime), estimation) ||
-        !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, timestampAligner), aligner))
+        !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, timestampAligner), aligner) ||
+        !StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, alignOffsyncEstimationTime), estimation))
         throw std::invalid_argument(Message);
     UpdateStats(buffer, true, maxAbs, samplesPerChannel, Message);
     return 0;
@@ -460,11 +483,10 @@ std::int32_t APS5_VABI RequestPlayoutData_nid_no_patch(WebRtcAudioDeviceBuffer* 
     if (playout.size != count) {
         if (!PrepareSamples(playout, count, grew))
             throw std::invalid_argument(Message);
-        if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, playBuffer) + SamplesDataOffset, playout.data)) {
-            if (grew)
-                _ZdaPv_nid_postfix(playout.data);
+        PendingSamples pending(grew ? playout.data : nullptr);
+        if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, playBuffer) + SamplesDataOffset, playout.data))
             throw std::invalid_argument(Message);
-        }
+        pending.Release();
         if (grew && previous)
             _ZdaPv_nid_postfix(const_cast<std::int16_t*>(previous));
         if (!StoreField(buffer, offsetof(WebRtcAudioDeviceBuffer, playBuffer) + SamplesCapacityOffset, playout.capacity) ||

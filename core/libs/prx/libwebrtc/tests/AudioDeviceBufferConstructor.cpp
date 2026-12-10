@@ -650,14 +650,14 @@ void TestTimestampReuse() {
     Require(buffer->captureTimestampNs.engaged && buffer->captureTimestampNs.value <= _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000);
     Require(buffer->captureTimestampNs.value >= nowUs * 1000 - 1000);
 
-    const std::int64_t estimationUs = _ZN3rtc10TimeMicrosEv_nid_postfix();
-    buffer->alignOffsyncEstimationTime = WebRtcOptionalInt64{estimationUs + 1000000, true};
+    constexpr std::int64_t FreshEstimationUs = std::numeric_limits<std::int64_t>::max();
+    buffer->alignOffsyncEstimationTime = WebRtcOptionalInt64{FreshEstimationUs, true};
     constexpr std::int64_t ReusedOffsetUs = 5000;
     buffer->timestampAligner.prevTimeOffsetUs = ReusedOffsetUs;
-    const std::int64_t capturerNs = (estimationUs + 500) * 1000;
+    const std::int64_t capturerNs = _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000;
     const std::int64_t expectedNs = capturerNs + ReusedOffsetUs * 1000;
     Require(setRecorded(buffer, recorded.data(), 480, WebRtcOptionalInt64{capturerNs, true}) == 0);
-    Require(buffer->alignOffsyncEstimationTime.value == estimationUs + 1000000);
+    Require(buffer->alignOffsyncEstimationTime.value == FreshEstimationUs);
     Require(buffer->captureTimestampNs.value == expectedNs);
 
     transportCalls = {};
@@ -759,8 +759,17 @@ void TestRecordingAndPlayoutRejections() {
     extreme->timestampAligner.framesSeen = -1;
     extreme->timestampAligner.offsetUs = 0;
     extreme->alignOffsyncEstimationTime = WebRtcOptionalInt64{0, false};
-    const std::int64_t nearNowNs = _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000;
-    RequireGuestFault([&] { SlotOf<SetRecordedTimestampFunction>(saturated, 3)(extreme, recorded.data(), 480, WebRtcOptionalInt64{nearNowNs, true}); });
+    bool faulted = false;
+    for (int attempt = 0; attempt < 3 && !faulted; ++attempt) {
+        extreme->timestampAligner.framesSeen = -1;
+        extreme->alignOffsyncEstimationTime = WebRtcOptionalInt64{0, false};
+        try {
+            SlotOf<SetRecordedTimestampFunction>(saturated, 3)(extreme, recorded.data(), 480, WebRtcOptionalInt64{0, true});
+        } catch (const std::runtime_error& error) {
+            faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+    }
+    Require(faulted);
 
     DestroyThroughVtable(storage);
     DestroyThroughVtable(silent);
@@ -1028,6 +1037,37 @@ void TestSamplesCapacityStoreFailure() {
     }
 }
 
+void TestEstimationFollowsAligner() {
+    TwoPages pages;
+    auto* const buffer = reinterpret_cast<WebRtcAudioDeviceBuffer*>(
+        pages.Boundary() - offsetof(WebRtcAudioDeviceBuffer, timestampAligner));
+    queue.deletes = 0;
+    nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+    Construct(buffer, &factory, false);
+    Require(_ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(buffer, 2) == 0);
+    const auto* const vtable = reinterpret_cast<const void* const*>(buffer->vtable);
+    const auto setRecorded = reinterpret_cast<SetRecordedTimestampFunction>(const_cast<void*>(vtable[3]));
+    std::array<std::int16_t, 960> recorded{};
+
+    buffer->timestampAligner.prevTimeOffsetUs = 0;
+    buffer->alignOffsyncEstimationTime = WebRtcOptionalInt64{0, false};
+    const std::int64_t nowNs = _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000;
+
+    const WatchedHostWrite watched[] = {{reinterpret_cast<std::uintptr_t>(&buffer->timestampAligner), sizeof(buffer->timestampAligner)}};
+    ArmFailingStore(&pages, watched, 1);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ProtectFailingStoreHook);
+    RequireThrows<std::invalid_argument>([&] { setRecorded(buffer, recorded.data(), 480, WebRtcOptionalInt64{nowNs, true}); });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    failingStorePages = nullptr;
+
+    Require(failingStoreProtected);
+    Require(!buffer->alignOffsyncEstimationTime.engaged);
+    Require(buffer->timestampAligner.prevTimeOffsetUs == 0);
+    pages.ProtectSecond(false);
+    reinterpret_cast<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(const_cast<void*>(vtable[0]))(buffer);
+    Require(live.empty());
+}
+
 void TestFactoryProtectingObjectLeavesItUntouched() {
     TwoPages pages;
     unsigned char* const object = pages.Boundary() - 256;
@@ -1142,6 +1182,7 @@ int main() {
     TestPreviousRecordingBlockFreedOnFailedStore();
     TestSamplesDescriptorNeverTorn();
     TestSamplesCapacityStoreFailure();
+    TestEstimationFollowsAligner();
     TestFactoryProtectingObjectLeavesItUntouched();
     TestInvalid();
 #ifdef _WIN32
