@@ -333,7 +333,7 @@ private:
     void prebuildSkippedDispatch(const QueueState& queue, std::uint32_t initiator, const Submission& submission);
     static void CloseSkippedPrebuilds();
     static ShaderMemory::PendingWrite prebuildPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
-    static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects);
+    static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, bool splitWaveGroups);
     static std::uint64_t mixDispatchKey(std::uint64_t key, std::uint64_t value);
     enum class AheadArguments { None, Matched, Differed };
     struct IndirectSource {
