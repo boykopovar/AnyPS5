@@ -714,6 +714,7 @@ public:
     bool AnyLayerPending() const;
 
 private:
+    static bool flushSelected(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, std::span<const StorageTexture* const> boundOnly);
     std::atomic<std::uint64_t> provedEpoch{0};
     std::atomic<std::uint64_t> provedProof{0};
     std::atomic<std::uint64_t> provedPending{0};
