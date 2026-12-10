@@ -1,6 +1,7 @@
 #include "PipelineRetranslate.hpp"
 #include "PipelineInputsCheck.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -114,8 +115,12 @@ std::uint32_t parameter(const AgcDriver::Graphics::PipelineInputStage& stage, Pi
     return index < stage.parameters.size() ? stage.parameters[index] : 0u;
 }
 
-ShaderRecompiler::RecompileResult RegenerateStage(const AgcDriver::Graphics::PipelineInputStage& stage, const AgcDriver::Graphics::GraphicsPipelineRecipe& recipe, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ShaderRecompiler::SpirvTarget& target) {
+ShaderRecompiler::RecompileResult RegenerateStage(const AgcDriver::Graphics::PipelineInputStage& stage, const AgcDriver::Graphics::GraphicsPipelineRecipe& recipe, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult* fragment, const ShaderRecompiler::SpirvTarget& target) {
     using Stage = ShaderRecompiler::ShaderStage;
+    const auto decodedFragment = [&]() -> const ShaderRecompiler::RecompileResult& {
+        if (fragment == nullptr) throw std::runtime_error("the generated stage needs its fragment input request");
+        return *fragment;
+    };
     std::optional<ShaderRecompiler::GeometryStageLimits> limits;
     if (parameter(stage, PipelineInputGeneratorParameter::GeometryLimits) != 0u) {
         limits = ShaderRecompiler::GeometryStageLimits{parameter(stage, PipelineInputGeneratorParameter::MaxGeometryInputComponents), parameter(stage, PipelineInputGeneratorParameter::MaxGeometryOutputComponents), parameter(stage, PipelineInputGeneratorParameter::MaxGeometryOutputVertices),
@@ -125,15 +130,15 @@ ShaderRecompiler::RecompileResult RegenerateStage(const AgcDriver::Graphics::Pip
     ShaderRecompiler::RecompileResult result;
     switch (stage.generator) {
         case PipelineInputGenerator::RectList: {
-            auto shaders = ShaderRecompiler::BuildRectListShaders(vertex, fragment, target);
+            auto shaders = ShaderRecompiler::BuildRectListShaders(vertex, decodedFragment(), target);
             result = stage.stage == Stage::TessellationControl ? std::move(last ? shaders.lastVertexControl : shaders.control) : std::move(shaders.evaluation);
             break;
         }
         case PipelineInputGenerator::BarycentricGeometry:
-            result = ShaderRecompiler::BuildBarycentricGeometryShader(vertex, fragment, target, limits);
+            result = ShaderRecompiler::BuildBarycentricGeometryShader(vertex, decodedFragment(), target, limits);
             break;
         case PipelineInputGenerator::BarycentricTessellation: {
-            auto shaders = ShaderRecompiler::BuildBarycentricTessellationShaders(vertex, fragment, target, parameter(stage, PipelineInputGeneratorParameter::MaxFragmentInputComponents), last ? 2u : 0u);
+            auto shaders = ShaderRecompiler::BuildBarycentricTessellationShaders(vertex, decodedFragment(), target, parameter(stage, PipelineInputGeneratorParameter::MaxFragmentInputComponents), last ? 2u : 0u);
             result = stage.stage == Stage::TessellationControl ? std::move(shaders.control) : std::move(shaders.evaluation);
             break;
         }
@@ -190,11 +195,12 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
     std::optional<DecodedPipelineInput> decodedVertex;
     for (std::size_t index = 0; index < input.stages.size(); ++index) {
         if (!input.stages[index].Generated()) continue;
-        if (!vertex || !fragment) {
-            return {BuildOutcome::Refused, "a generated stage needs its vertex and fragment input requests"};
+        const bool needsFragment = input.stages[index].generator != PipelineInputGenerator::TessellationCaptureGeometry;
+        if (!vertex || (needsFragment && !fragment)) {
+            return {BuildOutcome::Refused, needsFragment ? "a generated stage needs its vertex and fragment input requests" : "a generated stage needs its vertex input request"};
         }
         if (!decodedVertex) decodedVertex = DecodePipelineInput(LoadRequest(sourcePath, *vertex->input));
-        generated.push_back(RegenerateStage(input.stages[index], recipe, *vertex->shader, *fragment->shader,
+        generated.push_back(RegenerateStage(input.stages[index], recipe, *vertex->shader, fragment != nullptr ? &*fragment->shader : nullptr,
                                             decodedVertex->decoded.request.target));
         stages[index].program = &generated.back();
     }
@@ -410,6 +416,10 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     RunParallel(jobs.size(), workers, [&](std::size_t index) {
         auto& [key, job] = *jobs[index];
         if (cancelled()) return;
+        if (const auto limit = DriverDetail::MaxComputeSpirvWords(); limit != 0 && job.shader->spirv.size() > limit) {
+            job.result = {BuildOutcome::Refused, "the compute module is above APS5_MAX_COMPUTE_SPIRV_WORDS"};
+            return;
+        }
         try {
             job.result = device.BuildRetranslatedCompute(*job.shader, key.second, job.heap);
         } catch (const std::exception& error) {

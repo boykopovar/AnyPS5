@@ -3534,7 +3534,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     for (std::size_t index = 0; index < masked.blends.size(); ++index) {
         if (!outputs.contains(static_cast<std::uint32_t>(index))) {
             masked.blends[index].colorWriteMask = 0;
-        } else if (masked.blends[index].colorWriteMask == 0) {
+        } else if (masked.blends[index].colorWriteMask == 0 && std::ranges::none_of(masked.colors, [&](const Graphics::ColorTarget& color) { return color.exportIndex == index && color.partialWriteMask != 0u; })) {
             return {Outcome::Refused, "the fragment stage writes an attachment whose original colour write mask was not recorded"};
         }
     }
