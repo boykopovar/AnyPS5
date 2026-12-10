@@ -1215,9 +1215,6 @@ configure_windows_unwind(agc_pipeline_warm)
 if(WIN32)
     target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
 endif()
-if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "SkippedDispatchPrebuild" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
-    add_dependencies(agc_driver_skipped_dispatch_prebuild_tests agc_pipeline_warm)
-endif()
 
 add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)
 target_include_directories(agc_journal_compute_bench PRIVATE
