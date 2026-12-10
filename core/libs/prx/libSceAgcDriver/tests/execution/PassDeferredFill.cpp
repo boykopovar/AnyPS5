@@ -239,9 +239,13 @@ int main() {
         std::fill(Pixels().begin(), Pixels().end(), std::byte{0});
         Draw(*device, empty);
         before = Passes();
+        const auto fillBreak = static_cast<std::size_t>(AgcDriver::Graphics::PassBreak::Fill);
+        const auto fillBreaksBefore = AgcDriver::Graphics::DrawPassBreaks()[fillBreak];
         Fill(*device, Later().data(), sizeof(Later()), Zero, "a fill of the vertices a later draw reads");
         Draw(*device, later);
         ExpectPasses(before, 1u, 0u, "a draw reading the memory a fill wrote after the pass began");
+        const auto fillBreaks = AgcDriver::Graphics::DrawPassBreaks()[fillBreak] - fillBreaksBefore;
+        Expect(fillBreaks == (deferring ? 0u : 1u), std::string(deferring ? "a deferred fill ended the open pass itself" : "a fill recorded at once did not end the open pass") + " before the draw reading its memory");
         Settle(*device);
         Expect(Lit(Read()) == 0u, "a draw read its vertices from before the fill recorded ahead of it");
 
