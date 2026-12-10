@@ -1725,10 +1725,52 @@ static void CheckReservationHintWithoutRoomAbove() {
 
 static void CheckFixedVirtualReservation() {
     constexpr std::size_t page = 0x4000;
+    constexpr int separateReservation = 0x400090;
     void* probe = nullptr;
     Require(sceKernelReserveVirtualRange(&probe, page * 4, 0, 0) == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(probe), page * 4) == 0);
     void* const requested = static_cast<unsigned char*>(probe) + page;
+    void* whole = probe;
+    Require(sceKernelReserveVirtualRange(&whole, page * 4, 0x10, 0) == 0);
+    void* plain = requested;
+    Require(sceKernelReserveVirtualRange(&plain, page * 2, 0x90, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(plain == requested);
+    void* pooledOverlap = nullptr;
+    Require(sceKernelMemoryPoolReserve(requested, page * 2, 0, separateReservation, &pooledOverlap) == SCE_KERNEL_ERROR_ENOMEM);
+    void* middle = requested;
+    Require(sceKernelReserveVirtualRange(&middle, page * 2, separateReservation, 0) == 0);
+    Require(middle == requested);
+    VirtualQueryInfo nested{};
+    Require(sceKernelVirtualQuery(middle, 0, &nested, sizeof(nested)) == 0);
+    const auto middleAddress = reinterpret_cast<std::uintptr_t>(middle);
+    Require(nested.start == middleAddress && nested.end == middleAddress + page * 2);
+    Require(!nested.is_committed && nested.protection == 0 && !nested.is_direct && !nested.is_flexible);
+    const auto wholeAddress = reinterpret_cast<std::uintptr_t>(whole);
+    VirtualQueryInfo left{};
+    Require(sceKernelVirtualQuery(whole, 0, &left, sizeof(left)) == 0);
+    Require(left.start == wholeAddress && left.end == middleAddress);
+    auto* tail = static_cast<unsigned char*>(whole) + page * 3;
+    VirtualQueryInfo right{};
+    Require(sceKernelVirtualQuery(tail, 0, &right, sizeof(right)) == 0);
+    Require(right.start == middleAddress + page * 2 && right.end == wholeAddress + page * 4);
+
+    auto* boundaryStart = static_cast<unsigned char*>(middle) + page;
+    void* boundaryOverlap = boundaryStart;
+    Require(sceKernelReserveVirtualRange(&boundaryOverlap, page * 2, separateReservation, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(boundaryOverlap == boundaryStart);
+    Require(sceKernelVirtualQuery(boundaryStart, 0, &nested, sizeof(nested)) == 0);
+    Require(nested.start == middleAddress && nested.end == middleAddress + page * 2);
+    Require(sceKernelVirtualQuery(tail, 0, &right, sizeof(right)) == 0);
+    Require(right.start == middleAddress + page * 2 && right.end == wholeAddress + page * 4);
+
+    Require(sceKernelMprotect(tail, page, 3) == 0);
+    Require(sceKernelMprotect(tail, page, 0) == 0);
+    void* alreadyBacked = tail;
+    Require(sceKernelReserveVirtualRange(&alreadyBacked, page, separateReservation, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(alreadyBacked == tail);
+    void* misaligned = static_cast<unsigned char*>(requested) + 1;
+    Require(sceKernelReserveVirtualRange(&misaligned, page, separateReservation, 0) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(whole), page * 4) == 0);
     void* fixed = requested;
     Require(sceKernelReserveVirtualRange(&fixed, page * 2, 0x400010, 0) == 0);
     Require(fixed == requested);
@@ -1757,7 +1799,7 @@ static void CheckFixedVirtualReservation() {
     Require(sceKernelVirtualQuery(remapped, 0, &revived, sizeof(revived)) == 0);
     Require(revived.is_direct);
     void* conflictTarget = reserved;
-    const int conflict = sceKernelReserveVirtualRange(&conflictTarget, page * 2, 0x90, 0);
+    const int conflict = sceKernelReserveVirtualRange(&conflictTarget, page * 2, separateReservation, 0);
     Require(conflict == SCE_KERNEL_ERROR_ENOMEM);
     Require(conflictTarget == reserved);
     VirtualQueryInfo conflictState{};
@@ -5625,6 +5667,10 @@ int main(int argc, char** argv) {
 #else
     setenv("APS5_PIN_WAIT_MS", "1000", 1);
 #endif
+    if (argc == 2 && std::strcmp(argv[1], "fixed-reservation") == 0) {
+        CheckFixedVirtualReservation();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "fixed-anonymous") == 0) {
         CheckPosixFixedAnonymousMapping();
         CheckPosixFixedAnonymousReleasesFlexibleAccounting();

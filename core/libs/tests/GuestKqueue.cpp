@@ -232,6 +232,21 @@ static void KsemReadWrite() {
         Require(failed[0].data == GuestEinval && failed[0].fflags == 0);
         RequireFailure(Apply(kq, Change(ident, filter, EvDelete)), GuestEnoent);
     }
+    RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteWrite)), GuestEinval);
+    RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteRevoke)), GuestEinval);
+    RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvDelete)), GuestEnoent);
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "ksem") == SceOk);
+    Require(sceKernelAddReadEvent(eq, static_cast<int>(id), 1, nullptr) == SceEinval);
+    Require(sceKernelAddWriteEvent(eq, static_cast<int>(id), 1, nullptr) == SceEinval);
+    Require(sceKernelAddFileEvent(eq, static_cast<int>(id), static_cast<int>(NoteWrite), nullptr) == SceEinval);
+    Require(sceKernelAddFileEvent(eq, static_cast<int>(id), static_cast<int>(NoteRevoke), nullptr) == SceEinval);
+    Require(sceKernelAddReadEvent(0, static_cast<int>(id), 1, nullptr) == SceEbadf);
+    Require(sceKernelAddWriteEvent(0, static_cast<int>(id), 1, nullptr) == SceEbadf);
+    Require(sceKernelAddFileEvent(0, static_cast<int>(id), static_cast<int>(NoteWrite), nullptr) == SceEbadf);
+    Require(sceKernelDeleteReadEvent(eq, static_cast<int>(id)) == SceEnoent);
+    Require(sceKernelDeleteWriteEvent(eq, static_cast<int>(id)) == SceEnoent);
+    Require(sceKernelDeleteEqueue(eq) == SceOk);
     Require(ksem_destroy_nid_postfix(id) == 0);
 #ifdef _WIN32
     Require(_close(0) == 0);
@@ -758,7 +773,7 @@ static void SocketPair() {
     const std::string payload(1000, 'p');
     Require(send_nid_postfix(pair[1], payload.data(), payload.size(), 0) == static_cast<std::int64_t>(payload.size()));
     Require(Poll(space, events, 4) == 1 && events[0].filter == EvfiltWrite);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     Require(events[0].data <= idle - static_cast<std::intptr_t>(payload.size()));
 #else
     Require(events[0].data > 0 && events[0].data <= idle);
