@@ -468,7 +468,7 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
         if (ownChannels) {
             const auto own = equal(state, selectors[output], ConstantU32(state, 2u));
             if (output >= info.componentCount) reserved = Binary(state, spv::OpLogicalOr, TypeBool(state), reserved, own);
-            selectors[output] = Select(state, u32, own, ConstantU32(state, 4u + output), selectors[output]);
+            selectors[output] = Select(state, u32, own, ConstantU32(state, output < info.componentCount ? 4u + output : 0u), selectors[output]);
         }
         selected[output] = Binary(state, spv::OpUMod, u32, Binary(state, spv::OpISub, u32, selectors[output], ConstantU32(state, 4u)), ConstantU32(state, info.componentCount));
     }
@@ -711,7 +711,8 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
         if (!GcnGuestShaders()) {
             const auto own = equal(state, selectors[output], constant(2u));
             if (memory.gpuDescriptor) reserved = Binary(state, spv::OpLogicalOr, boolean, reserved, both(state, own, Binary(state, spv::OpUGreaterThanEqual, boolean, constant(output), componentCount)));
-            selectors[output] = Select(state, u32, own, constant(4u + output), selectors[output]);
+            const auto ownSelector = Select(state, u32, Binary(state, spv::OpULessThan, boolean, constant(output), componentCount), constant(4u + output), constant(0u));
+            selectors[output] = Select(state, u32, own, ownSelector, selectors[output]);
         }
         selected[output] = Binary(state, spv::OpUMod, u32, Binary(state, spv::OpISub, u32, selectors[output], constant(4u)), componentCount);
     }
