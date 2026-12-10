@@ -1340,7 +1340,8 @@ int APS5_VABI sceNpUtilNumChars(const char* text) {
 
 int APS5_VABI sceNpJwsHs256GetEncodeSize(std::uint32_t payloadSize, std::uint32_t* encodeSize) {
     if (encodeSize == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    *encodeSize = ((payloadSize + 2) / 3) * 4 + 0x5E;
+    const std::uint32_t size = ((payloadSize + 2) / 3) * 4 + 0x5E;
+    if (!GuestCopyOut_nid_no_patch(encodeSize, &size, sizeof(size))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 

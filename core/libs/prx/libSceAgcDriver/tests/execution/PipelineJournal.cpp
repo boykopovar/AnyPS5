@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -31,6 +32,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <utility>
@@ -44,6 +46,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <random>
 #include <span>
 #include <string>
@@ -1066,6 +1069,116 @@ void UndecodableModuleIsNotExpanded() {
 
 }
 
+std::filesystem::path PipelineCacheFile() {
+    std::vector<std::filesystem::path> found;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(ShaderRecompiler::ShaderCacheDirectory())) {
+        if (entry.is_regular_file() && entry.path().extension() == ".bin" && entry.path().filename().string().starts_with("vk-pipelines-")) found.push_back(entry.path());
+    }
+    Require(found.size() == 1, "the shader cache directory holds " + std::to_string(found.size()) + " pipeline cache files instead of one");
+    return found.front();
+}
+
+std::vector<char> FileBytes(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    Require(static_cast<bool>(file), "cannot read " + path.string());
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+void DispatchProgram(AgcDriver::VulkanDevice& device, std::uint32_t salt, const std::string& what) {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    std::memset(compute.data, Fill, compute.bytes);
+    const auto code = ComputeCode(salt);
+    const auto words = AddressWords(compute);
+    const auto result = CompileCompute(device, code, words, 32);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.WaitIdle();
+    if (salt == 0) {
+        ExpectConstantStore(compute, what.c_str());
+        return;
+    }
+    const auto* bytes = compute.data;
+    Require(std::any_of(bytes, bytes + Threads * LaneBytes, [](auto value) { return value != Fill; }), what + ": the dispatch stored nothing");
+}
+
+int PipelineCacheSwitchTests() {
+    using AgcDriver::Graphics::PipelineCache;
+    Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+    const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+    constexpr std::uint16_t redTexel = 0x801f;
+    constexpr std::size_t FileHeaderBytes = 24;
+    constexpr std::size_t VulkanHeaderBytes = 32;
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the recording device could not be opened");
+        device->WaitForPipelineJournalReplay();
+        DispatchProgram(*device, 0, "recording run: the dispatch");
+        std::memset(target.data, 0, target.bytes);
+        Draw(*device, DecodeTarget(target), Program(red));
+        ExpectTexel(*device, target, redTexel, "recording run: the draw");
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    const auto file = PipelineCacheFile();
+    const auto recorded = FileBytes(file);
+    if (recorded.size() == FileHeaderBytes + VulkanHeaderBytes) {
+        std::printf("pipeline cache load and save switches skipped, the device has no pipeline data in its pipeline cache: the saved file holds only its %zu header bytes\n", recorded.size());
+        return VulkanTestSkipped;
+    }
+    Require(recorded.size() > FileHeaderBytes + VulkanHeaderBytes, "the recording run saved a pipeline cache of " + std::to_string(recorded.size()) + " bytes, which holds no pipeline");
+    const auto payloadBytes = recorded.size() - FileHeaderBytes;
+    SetEnvironment("APS5_PIPELINE_CACHE_NO_LOAD", "1");
+    {
+        const auto loaded = PipelineCache::LoadedBytes();
+        const auto before = Snapshot();
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device without the cache file could not be opened");
+        Require(PipelineCache::LoadedBytes() == loaded, "APS5_PIPELINE_CACHE_NO_LOAD=1 loaded " + std::to_string(PipelineCache::LoadedBytes() - loaded) + " bytes of the pipeline cache file");
+        device->WaitForPipelineJournalReplay();
+        const auto replayed = Snapshot();
+        Require(replayed.journal.replayedGraphics - before.journal.replayedGraphics == 1 && replayed.journal.replayedCompute - before.journal.replayedCompute == 1 && replayed.journal.replayRejected == before.journal.replayRejected && replayed.journal.replayFailed == before.journal.replayFailed, "the journal replay with an empty pipeline cache did not build one graphics and one compute pipeline");
+        Require(device->ComputePipelinesCreated() == 1, "the journal replay with an empty pipeline cache did not create the compute pipeline");
+        DispatchProgram(*device, 0, "empty cache: the replayed dispatch");
+        Require(device->ComputePipelinesCreated() == 1, "the dispatch with an empty pipeline cache built a compute pipeline the replay had built");
+        std::memset(target.data, 0, target.bytes);
+        Draw(*device, DecodeTarget(target), Program(red));
+        ExpectTexel(*device, target, redTexel, "empty cache: the draw through the replayed pipeline");
+        const auto drawn = Snapshot();
+        Require(drawn.store.hits == replayed.store.hits + 1 && drawn.store.misses == replayed.store.misses, "the draw with an empty pipeline cache did not find the replayed pipeline");
+        DispatchProgram(*device, 1, "empty cache: a new dispatch");
+        device->SavePipelineCache();
+        Require(FileBytes(file) == recorded, "a requested save with APS5_PIPELINE_CACHE_NO_LOAD=1 changed the pipeline cache file");
+    }
+    Require(FileBytes(file) == recorded, "teardown with APS5_PIPELINE_CACHE_NO_LOAD=1 changed the pipeline cache file");
+    SetEnvironment("APS5_PIPELINE_CACHE_NO_LOAD", "");
+    SetEnvironment("APS5_PIPELINE_CACHE_NO_SAVE", "1");
+    {
+        const auto loaded = PipelineCache::LoadedBytes();
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device that does not save could not be opened");
+        Require(PipelineCache::LoadedBytes() - loaded == payloadBytes, "APS5_PIPELINE_CACHE_NO_SAVE=1 loaded " + std::to_string(PipelineCache::LoadedBytes() - loaded) + " of the " + std::to_string(payloadBytes) + " bytes of the pipeline cache file");
+        device->WaitForPipelineJournalReplay();
+        DispatchProgram(*device, 2, "no save: a new dispatch");
+        device->SavePipelineCache();
+        Require(FileBytes(file) == recorded, "a requested save with APS5_PIPELINE_CACHE_NO_SAVE=1 changed the pipeline cache file");
+    }
+    Require(FileBytes(file) == recorded, "teardown with APS5_PIPELINE_CACHE_NO_SAVE=1 changed the pipeline cache file");
+    SetEnvironment("APS5_PIPELINE_CACHE_NO_LOAD", "0");
+    SetEnvironment("APS5_PIPELINE_CACHE_NO_SAVE", "0");
+    {
+        const auto loaded = PipelineCache::LoadedBytes();
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device with both switches at 0 could not be opened");
+        Require(PipelineCache::LoadedBytes() - loaded == payloadBytes, "with both switches at 0 the device loaded " + std::to_string(PipelineCache::LoadedBytes() - loaded) + " of the " + std::to_string(payloadBytes) + " bytes of the pipeline cache file");
+        device->WaitForPipelineJournalReplay();
+        DispatchProgram(*device, 3, "both switches at 0: a new dispatch");
+    }
+    Require(FileBytes(file) != recorded, "with both switches at 0 teardown did not save the pipelines built since the file was written");
+    SetEnvironment("APS5_PIPELINE_CACHE_NO_LOAD", "");
+    SetEnvironment("APS5_PIPELINE_CACHE_NO_SAVE", "");
+    std::puts("pipeline cache load and save switches passed");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--background-fallback") {
@@ -1082,6 +1195,8 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
+        const bool cacheSwitches = argc >= 2 && std::string(argv[1]) == "--cache-switches";
+        if (cacheSwitches) SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
@@ -1104,6 +1219,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--bindless-switch") return BindlessSwitchTests();
+        if (cacheSwitches) return PipelineCacheSwitchTests();
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");

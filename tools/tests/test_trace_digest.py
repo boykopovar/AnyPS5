@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 from functools import lru_cache
 import gzip
@@ -885,6 +886,18 @@ class TraceDigestTests(unittest.TestCase):
                     trace.write_bytes(gzip.compress(data) if trace.suffix == ".gz" else data)
                     self.assertEqual(self.json_output(trace), expected)
 
+    def test_utf16_bom_plain_trace_matches_native_gzip(self):
+        events = [dict(event, args={"name": "worker \u03a9"}) if event["name"] == "thread_name" and event["tid"] == 1
+                  else event for event in EVENTS]
+        text = json.dumps({"traceEvents": events}, ensure_ascii=False)
+        self.trace.write_bytes(gzip.compress(text.encode("utf-8")))
+        expected = self.json_output(self.trace)
+        plain = self.trace.with_suffix("")
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            with self.subTest(encoding=encoding):
+                plain.write_bytes(bom + (text + "\r\n").encode(encoding))
+                self.assertEqual(self.json_output(plain), expected)
+
     def test_utf8_bom_summary_preserves_the_digest(self):
         expected = self.json_output(self.trace)
         summary = self.trace.with_name("aps5-summary.jsonl")
@@ -960,6 +973,16 @@ class TraceDigestTests(unittest.TestCase):
         summary = Path(self.directory.name) / "unrelated-summary.jsonl"
         summary.write_text(json.dumps(dict(SUMMARY, trace="other.json.gz")) + "\n", encoding="utf-8")
         self.assertIsNone(trace_digest.load_summary(summary, self.trace))
+
+    def test_cli_rejects_an_explicit_summary_for_another_trace(self):
+        summary = Path(self.directory.name) / "unrelated-summary.jsonl"
+        summary.write_text(json.dumps(dict(SUMMARY, trace="other.json.gz")) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), "--summary", str(summary), "--json"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(str(summary), result.stderr)
+        self.assertIn(self.trace.name, result.stderr)
 
     def test_frames_end_at_the_window(self):
         result = self.result()

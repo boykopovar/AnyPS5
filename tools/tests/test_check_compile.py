@@ -415,6 +415,30 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("src/foo.cpp:1:1: error: no", result.stderr)
 
+    def test_a_symlinked_source_matches_direct_compiler_invocation(self):
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not compiler:
+            self.skipTest("requires GCC or Clang")
+        source = self.source("src/unit.c", '#include "local.h"\nint value = LOCAL;\n')
+        self.source("overlay/local.h", "#define LOCAL 1\n")
+        alias = self.root / "overlay" / "unit.c"
+        try:
+            alias.symlink_to(source)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"symbolic links are unavailable: {error}")
+        for operand in (str(alias), os.path.relpath(alias, self.build)):
+            with self.subTest(operand=operand):
+                self.manifest([{"directory": str(self.build), "file": str(alias),
+                                "arguments": [compiler, "-c", operand, "-o", "unit.o"]}])
+                direct = subprocess.run([compiler, "-fsyntax-only", operand], cwd=self.build,
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace")
+                result = self.tool("overlay/unit.c")
+                self.assertEqual(result.returncode, direct.returncode, result.stdout + result.stderr + direct.stderr)
+                if direct.returncode == 0:
+                    self.assertIn("1 translation units compile", result.stdout)
+                else:
+                    self.assertIn(direct.stderr, result.stderr)
+
     def test_symbolic_link_loops_are_reported_without_a_traceback(self):
         loop = self.root / "loop.cpp"
         other = self.root / "other.cpp"
@@ -576,6 +600,22 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         result = self.tool("--base", "HEAD")
         self.assertEqual(result.returncode, 1)
         self.assertIn("changed.cpp:1:1: error: no", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
+    def test_automatic_selection_keeps_a_trailing_space_in_the_checkout(self):
+        root = self.root.with_name(self.root.name + " ")
+        self.root.rename(root)
+        self.addCleanup(root.rename, self.root)
+        self.root, self.build = root, root / "build"
+        self.failing("changed.cpp", "changed.cpp: error: selected source checked\n")
+        subprocess.run(["git", "add", "changed.cpp"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "add"], cwd=root, check=True)
+        self.source("changed.cpp", "int updated;\n")
+
+        result = self.tool("--base", "HEAD")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("changed.cpp: error: selected source checked", result.stderr)
 
     def test_files_changed_only_on_the_base_since_the_branch_point_are_not_checked(self):
         script = self.compiler("import sys\nsys.stderr.write(sys.argv[-1] + ': error: no\\n')\nsys.exit(1)\n")
