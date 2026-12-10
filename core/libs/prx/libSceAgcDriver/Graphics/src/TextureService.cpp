@@ -391,7 +391,8 @@ void TextureService::workerLoop() {
                         const auto done = before - prepared.size();
                         totals.missesResolved += done;
                         totals.workerCommitted += done;
-                        missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
+                        if (missPending.empty()) missPending = std::move(prepared);
+                        else missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
                         throw;
                     }
                     totals.missesResolved += before;
@@ -491,17 +492,21 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
     if (resolution.view != VK_NULL_HANDLE) {
         auto found = imageSlots.find(resolution.view);
         Require(found != imageSlots.end() && found->second.references != 0u, "a bindless entry released an image slot it did not hold");
-        if (--found->second.references == 0u) {
+        if (found->second.references == 1u) {
             table.Heap().Release(DescriptorHeap::Array::SampledImages, found->second.slot, serial);
             imageSlots.erase(found);
+        } else {
+            --found->second.references;
         }
     }
     if (resolution.sampler != VK_NULL_HANDLE) {
         auto found = samplerSlots.find(resolution.sampler);
         Require(found != samplerSlots.end() && found->second.references != 0u, "a bindless entry released a sampler slot it did not hold");
-        if (--found->second.references == 0u) {
+        if (found->second.references == 1u) {
             table.Heap().Release(DescriptorHeap::Array::Samplers, found->second.slot, serial);
             samplerSlots.erase(found);
+        } else {
+            --found->second.references;
         }
     }
     if (resolution.owner != nullptr) {
@@ -718,6 +723,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             install(item.key, std::move(resolution), recorder);
         }
     } catch (...) {
+        if (!lock.owns_lock()) lock.lock();
         prepared.erase(prepared.begin(), prepared.begin() + static_cast<std::ptrdiff_t>(index));
         throw;
     }
@@ -970,7 +976,8 @@ void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
         commitPrepared(prepared, recorder, lock);
     } catch (...) {
         totals.missesResolved += before - prepared.size();
-        missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
+        if (missPending.empty()) missPending = std::move(prepared);
+        else missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
         throw;
     }
     totals.missesResolved += before;
