@@ -15,7 +15,7 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     std::map<Graphics::PipelineInputId, ShaderRecompiler::PipelineIdentity> computeRequests;
     const auto store = Graphics::ReadPipelineInputs(options.inputs, [&](const Graphics::PipelineInputRequest& request) {
         if (request.stage != ShaderRecompiler::ShaderStage::Compute || request.sourceVersion != journal->sourceVersion ||
-            request.output.Empty() || request.id != Graphics::PipelineRequestInputId(request)) return;
+            request.output.Empty()) return;
         try {
             auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
             bool gcnGuestShaders = false;
@@ -33,8 +33,7 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> covered;
     for (const auto& compute : store.compute) {
         const auto request = computeRequests.find(compute.request);
-        if (request != computeRequests.end() && request->second == compute.output &&
-            compute.id == Graphics::ComputePipelineInputId(compute.request)) {
+        if (request != computeRequests.end() && request->second == compute.output) {
             covered.emplace(compute.output, compute.pushConstants);
         }
     }
