@@ -372,6 +372,64 @@ void TestScratchLoadTranslation() {
         }
         EXPECT_EQ(carryAdds, 1u);
     }
+
+    {
+        const std::array<std::uint32_t, 2> words = {0xF4140075u, 0x00000000u};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.source0.kind, RdnaOperandKind::VccLo);
+        EXPECT_EQ(inst.dataDwordCount, 1u);
+
+        IrProgram program;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+
+        const IrValue* load = nullptr;
+        const IrValue* baseAdd = nullptr;
+        std::uint32_t baseAdds = 0u;
+        for (const auto* val : block.Instructions()) {
+            if (val->Opcode() == IrOpcode::LoadAddressU32) load = val;
+            if (val->Opcode() == IrOpcode::IAddCarry32) {
+                baseAdd = val;
+                ++baseAdds;
+            }
+        }
+        EXPECT_EQ(load != nullptr, true);
+        EXPECT_EQ(baseAdds, 1u);
+        if (load == nullptr || baseAdd == nullptr) return;
+        EXPECT_EQ(baseAdd->Argument(0)->Opcode() == IrOpcode::GetVccLo, true);
+        const IrValue* low = load->Argument(1);
+        EXPECT_EQ(low != nullptr, true);
+        if (low == nullptr) return;
+        EXPECT_EQ(low->Opcode() == IrOpcode::CompositeExtractU32x2, true);
+        if (low->Opcode() != IrOpcode::CompositeExtractU32x2) return;
+        EXPECT_EQ(low->Argument(0) == baseAdd, true);
+        EXPECT_EQ(low->Argument(1)->HasImmediate(), true);
+        if (low->Argument(1)->HasImmediate()) EXPECT_EQ(low->Argument(1)->ImmediateU32(), 0u);
+        const IrValue* high = load->Argument(2);
+        EXPECT_EQ(high != nullptr, true);
+        if (high == nullptr) return;
+        EXPECT_EQ(high->Opcode() == IrOpcode::IAdd32, true);
+        if (high->Opcode() != IrOpcode::IAdd32) return;
+        const IrValue* carried = high->Argument(0);
+        EXPECT_EQ(carried != nullptr, true);
+        if (carried == nullptr) return;
+        EXPECT_EQ(carried->Opcode() == IrOpcode::IAdd32, true);
+        if (carried->Opcode() != IrOpcode::IAdd32) return;
+        EXPECT_EQ(carried->Argument(0)->Opcode() == IrOpcode::GetVccHi, true);
+        const IrValue* carry = carried->Argument(1);
+        EXPECT_EQ(carry != nullptr, true);
+        if (carry == nullptr) return;
+        EXPECT_EQ(carry->Opcode() == IrOpcode::CompositeExtractU32x2, true);
+        if (carry->Opcode() != IrOpcode::CompositeExtractU32x2) return;
+        EXPECT_EQ(carry->Argument(0) == baseAdd, true);
+        EXPECT_EQ(carry->Argument(1)->HasImmediate(), true);
+        if (carry->Argument(1)->HasImmediate()) EXPECT_EQ(carry->Argument(1)->ImmediateU32(), 1u);
+        const MemoryInfo& memory = program.Resources().memoryInfo.at(load->Flags<MemoryFlags>().index);
+        EXPECT_EQ(memory.kind == ResourceKind::Scratch, true);
+    }
 }
 
 void TestScratchLoadAddressValues() {

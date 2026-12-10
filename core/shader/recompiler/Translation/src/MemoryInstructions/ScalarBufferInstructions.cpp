@@ -55,8 +55,8 @@ bool TranslationContext::sScratchLoad(const RdnaInstruction& inst) {
     if (inst.family != RdnaInstructionFamily::SMEM) {
         throw std::runtime_error("sScratchLoad requires an SMEM instruction");
     }
-    if (inst.source0.kind != RdnaOperandKind::ScalarRegister) {
-        throw std::runtime_error("scalar scratch base must be a scalar register");
+    if (inst.source0.kind != RdnaOperandKind::ScalarRegister && inst.source0.kind != RdnaOperandKind::VccLo) {
+        throw std::runtime_error("scalar scratch base must be a scalar register or VCC");
     }
     MemoryInfo memory;
     memory.kind = ResourceKind::Scratch;
