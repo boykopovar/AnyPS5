@@ -396,10 +396,7 @@ void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Sh
         accept();
         return;
     }
-    guarded([&] {
-        recordLocked(std::move(call), prologueCall, shaders);
-        if (accept) accept();
-    });
+    guarded([&] { recordLocked(std::move(call), prologueCall, shaders, accept); });
 }
 
 template <typename Body> void FrameRecorder::guarded(Body&& body) {
@@ -448,20 +445,25 @@ void FrameRecorder::stopAfterFailure(std::exception_ptr error) noexcept {
     }
 }
 
-void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders) {
+void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept) {
+    const auto accepted = [&] {
+        if (accept) accept();
+    };
     if (state == State::Waiting) {
-        if (!prologueCall) return;
+        if (!prologueCall) return accepted();
         std::set<std::uint64_t> blocks;
         collectShaderPages(shaders, blocks, prologueHostPages, readShaderBytes);
+        accepted();
         call.ordinal = ++ordinal;
         prologue.push_back(std::move(call));
         return;
     }
-    if (state != State::Recording) return;
+    if (state != State::Recording) return accepted();
     if (!prologueCall || !shaders.empty()) emitDelta(std::nullopt, shaders);
-    if (state != State::Recording) return;
-    call.ordinal = ++ordinal;
+    if (state != State::Recording) return accepted();
     std::tie(call.accepted, call.completed) = DriverDetail::Driver::Get().SerialProgress();
+    accepted();
+    call.ordinal = ++ordinal;
     writer->WriteCall(call);
     ++recordedCalls;
 }

@@ -81,7 +81,7 @@ private:
 
     FrameCall make(FrameCallKind kind);
     void record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders = {}, const std::function<void()>& accept = {});
-    void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders);
+    void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept = {});
     template <typename Body> void guarded(Body&& body);
     void stopAfterFailure(std::exception_ptr error) noexcept;
     void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt, std::span<const Shader* const> shaders = {});
