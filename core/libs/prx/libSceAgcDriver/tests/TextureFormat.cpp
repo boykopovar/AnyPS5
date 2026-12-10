@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <array>
 #include <cmath>
 #include <limits>
@@ -352,6 +353,51 @@ void fillContractTests() {
     for (std::size_t index = 0; index < large.size(); ++index) Require(large[index] == (index < 1000u ? halfOne[index % 8u] : std::byte{0}), "a clear fill over many elements did not repeat the element up to the last whole one");
 }
 
+void singleComponentDccClearTests() {
+    std::array<std::byte, 16> texels{};
+    struct Format {
+        VkFormat vk;
+        std::size_t bytes;
+        std::uint32_t one;
+    };
+    const std::array formats{
+        Format{VK_FORMAT_R8_UNORM, 1u, 0xffu},
+        Format{VK_FORMAT_R16_SNORM, 2u, 0x7fffu},
+        Format{VK_FORMAT_R16_SINT, 2u, 0x7fffu},
+        Format{VK_FORMAT_R16_SFLOAT, 2u, 0x3c00u},
+        Format{VK_FORMAT_R32_SFLOAT, 4u, 0x3f800000u},
+        Format{VK_FORMAT_R32_UINT, 4u, 0xffffffffu},
+    };
+    struct Clear {
+        DccKeys keys;
+        bool alphaOnMsb;
+        bool one;
+    };
+    const std::array clears{
+        Clear{DccKeys::Clear0000, false, false}, Clear{DccKeys::Clear0000, true, false},
+        Clear{DccKeys::Clear0001, false, false}, Clear{DccKeys::Clear0001, true, true},
+        Clear{DccKeys::Clear1110, false, true}, Clear{DccKeys::Clear1110, true, false},
+        Clear{DccKeys::Clear1111, false, true}, Clear{DccKeys::Clear1111, true, true},
+    };
+    for (const auto& format : formats) {
+        for (const auto& clear : clears) {
+            texels.fill(std::byte{0x5a});
+            Require(FillDccClear(format.vk, clear.keys, clear.alphaOnMsb, texels), "a single-channel DCC clear was not encoded");
+            const auto expected = clear.one ? format.one : 0u;
+            for (std::size_t i = 0; i < texels.size(); ++i) {
+                const auto byte = static_cast<std::byte>((expected >> ((i % format.bytes) * 8u)) & 0xffu);
+                Require(texels[i] == byte, "a single-channel DCC clear filled the wrong channel value");
+            }
+        }
+    }
+    std::array legacyTexels{0u, 0u};
+    const bool previousProfile = ShaderRecompiler::GcnGuestShaders();
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    const bool filled = FillDccClear(VK_FORMAT_R32_UINT, DccKeys::Clear0001, false, std::as_writable_bytes(std::span(legacyTexels)));
+    ShaderRecompiler::SetGcnGuestShaders(previousProfile);
+    Require(filled && legacyTexels == std::array{0xffffffffu, 0xffffffffu}, "the GCN single-channel DCC clear changed");
+}
+
 void guestFormatLookupTests() {
     Require(FindGuestTextureFormat(VK_FORMAT_R8_UNORM, 1) == 1u, "format 1 must look up from R8_UNORM");
     Require(FindGuestTextureFormat(VK_FORMAT_R8G8B8A8_UNORM, 4) == 56u, "format 56 must look up from R8G8B8A8_UNORM");
@@ -462,6 +508,7 @@ void RunTextureFormatTests() {
     singleDccKeysTests();
     packedFloatDccClearTests();
     fillContractTests();
+    singleComponentDccClearTests();
     gcnBufferFormatTests();
     guestFormatLookupTests();
 }

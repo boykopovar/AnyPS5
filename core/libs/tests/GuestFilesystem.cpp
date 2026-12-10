@@ -925,11 +925,34 @@ static void CheckNmount() {
     fails({{errmsg, sizeof(errmsg)}, {reinterpret_cast<void*>(0x10), 8}, pathName, pathValue}, 14);
 }
 
+static void TestPathResolutionKeepsErrno() {
+    const auto root = std::filesystem::absolute("anyps5-resolution-errno-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directories(root));
+    AddPathAlias_nid_no_patch("/resolution-errno", root.string().c_str());
+    constexpr int Untouched = 71;
+    errno = Untouched;
+    static_cast<void>(ResolvePath_nid_no_patch("/resolution-errno/path.bin"));
+    Require(errno == Untouched);
+    static_cast<void>(ResolvePathOrRelinkedModule_nid_no_patch("/resolution-errno/module.bin"));
+    Require(errno == Untouched);
+    static_cast<void>(ResolveArchivedPath_nid_no_patch("/resolution-errno/archived.bin", false));
+    Require(errno == Untouched);
+    static_cast<void>(ResolveDiskPath_nid_no_patch("/resolution-errno/disk.bin"));
+    Require(errno == Untouched);
+    auto* stream = fopen_nid_postfix("/resolution-errno/stream.bin", "w");
+    Require(stream != nullptr && errno == Untouched);
+    Require(fclose_nid_postfix(stream) == 0);
+    RemovePathAlias_nid_no_patch("/resolution-errno");
+    std::filesystem::remove_all(root);
+}
+
 int main() {
     TestParentTraversal();
     TestRelinkedModuleNames();
     TestRelinkedModuleNameCase();
     TestWindowsVerbatimPath();
+    TestPathResolutionKeepsErrno();
 #ifdef _WIN32
     TestWindowsVerbatimUncPath();
     TestCaseSensitiveHostDirectory();
@@ -1035,6 +1058,10 @@ int main() {
                 Require(sceKernelLseek(end, 1, whence) == static_cast<int>(0x8002001du));
                 Require(lseek_nid_postfix(end, -1, whence) == -1 && *__error_nid_postfix() == 29);
                 Require(sceKernelLseek(end, -100, whence) == static_cast<int>(0x8002001du));
+            }
+            for (const int whence : {-1, 3, 4, 5}) {
+                Require(lseek_nid_postfix(end, 0, whence) == -1 && *__error_nid_postfix() == 29);
+                Require(sceKernelLseek(end, 0, whence) == static_cast<int>(0x8002001du));
             }
         }
         char piped[8]{};
