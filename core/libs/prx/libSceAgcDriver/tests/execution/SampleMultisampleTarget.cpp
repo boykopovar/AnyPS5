@@ -1596,21 +1596,57 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
         ClearDepthSurfaces(context.device);
         return outcome;
     };
+    enum class Current { Cleared, Mixed, Expanded };
+    const auto current = [&](Current words, bool fillBetween) {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        device.WaitIdle();
+        auto* htileWords = reinterpret_cast<std::uint32_t*>(htile.data);
+        for (std::uint32_t index = 0; index < bytes / 4u; ++index) htileWords[index] = words == Current::Cleared || (words == Current::Mixed && index % 3u != 1u) ? 0u : 0xfffc000fu;
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
+            if (fillBetween) Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE fill after the Hi-Z patch's read was not recorded on the GPU");
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        device.WaitIdle();
+        outcome.first = htileWords[0];
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
     const auto before = HtileHiZPatchCounts();
     const auto taken = run(0u, true, true);
     const auto unregistered = run(0u, true, false);
     const auto masked = run(std::nullopt, true, true);
     const auto unrecorded = run(std::nullopt, false, true);
     const auto expanded = run(0xfu, true, true);
+    const auto clearedNow = current(Current::Cleared, false);
+    const auto keptNow = current(Current::Mixed, false);
+    const auto raced = current(Current::Expanded, true);
     const auto counts = HtileHiZPatchCounts();
-    std::printf("HTILE Hi-Z patch after a fill of 0: known=%d took=%d cleared=%d waited=%d first=0x%08x; not registered: took=%d cleared=%d; after a mask clear: known=%d took=%d cleared=%d waited=%d; mask clear with no patch write: took=%d cleared=%d; after a fill of 0xf: known=%d took=%d cleared=%d\n", taken.known, taken.took, taken.cleared, taken.waited, taken.first, unregistered.took, unregistered.cleared, masked.known, masked.took, masked.cleared, masked.waited, unrecorded.took, unrecorded.cleared, expanded.known, expanded.took, expanded.cleared);
+    std::printf("HTILE Hi-Z patch after a fill of 0: known=%d took=%d cleared=%d waited=%d first=0x%08x; not registered: took=%d cleared=%d; after a mask clear: known=%d took=%d cleared=%d waited=%d; mask clear with no patch write: took=%d cleared=%d; after a fill of 0xf: known=%d took=%d cleared=%d waited=%d; nothing pending, cleared tiles: known=%d took=%d cleared=%d waited=%d first=0x%08x; nothing pending, some tiles expanded: known=%d took=%d cleared=%d waited=%d; a fill between the read and the patch: known=%d took=%d cleared=%d\n", taken.known, taken.took, taken.cleared, taken.waited, taken.first, unregistered.took, unregistered.cleared, masked.known, masked.took, masked.cleared, masked.waited, unrecorded.took, unrecorded.cleared, expanded.known, expanded.took, expanded.cleared, expanded.waited, clearedNow.known, clearedNow.took, clearedNow.cleared, clearedNow.waited, clearedNow.first, keptNow.known, keptNow.took, keptNow.cleared, keptNow.waited, raced.known, raced.took, raced.cleared);
     Require(taken.known && taken.took && taken.cleared && !taken.waited && taken.first == 0xfffc000fu, "a depth bind after a whole-word HTILE Hi-Z patch over a pending fill of 0 waited for the GPU or did not take the clear");
     Require(!unregistered.took && unregistered.cleared, "a depth bind after an HTILE Hi-Z patch with no after-state took one or lost the clear");
     Require(masked.known && masked.took && masked.cleared && !masked.waited, "a depth bind after a whole-word HTILE Hi-Z patch over a pending mask clear waited for the GPU or did not take the clear");
     Require(!unrecorded.took && unrecorded.cleared, "an HTILE Hi-Z patch after-state was taken although no write of the patch was recorded after it");
-    Require(expanded.known && !expanded.took && !expanded.cleared, "a depth bind after an HTILE Hi-Z patch over expanded tiles took a clear");
-    Require(counts.fromFill >= before.fromFill + 3u && counts.fromMask >= before.fromMask + 2u && counts.registered >= before.registered + 3u && counts.taken >= before.taken + 2u, "the HTILE Hi-Z patch counters did not count the before-states, registrations and the binds that took one");
-    std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear takes the patched words without a GPU wait; an unregistered after-state, one with no patch write after it, or one that clears nothing reads the HTILE back");
+    Require(expanded.known && expanded.took && !expanded.cleared && !expanded.waited, "a depth bind after an HTILE Hi-Z patch over a pending fill of expanded tiles took a clear or read the HTILE back");
+    Require(clearedNow.known && clearedNow.took && clearedNow.cleared && !clearedNow.waited && clearedNow.first == 0xfffc000fu, "a depth bind after an HTILE Hi-Z patch over cleared tiles with no write pending waited for the GPU or did not take the clear");
+    Require(keptNow.known && keptNow.took && !keptNow.cleared && !keptNow.waited, "a depth bind after an HTILE Hi-Z patch over partly expanded tiles with no write pending read the HTILE back or took a clear");
+    Require(raced.known && !raced.took && raced.cleared, "an HTILE Hi-Z patch after-state read from memory was taken although another write over the HTILE was recorded before the patch");
+    Require(counts.fromFill >= before.fromFill + 3u && counts.fromMask >= before.fromMask + 2u && counts.fromCurrent >= before.fromCurrent + 3u && counts.registered >= before.registered + 5u && counts.taken >= before.taken + 5u && counts.kept >= before.kept + 2u, "the HTILE Hi-Z patch counters did not count the before-states, registrations and the binds that took one");
+    std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear, or over current memory with no write pending, takes the patched words without a GPU wait, cleared or not; an unregistered after-state, one with no patch write after it, or one read before another write reads the HTILE back");
     return 0;
 }
 

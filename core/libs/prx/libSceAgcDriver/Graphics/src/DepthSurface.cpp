@@ -4118,13 +4118,16 @@ void forgetHtileReads(std::uint64_t address, std::size_t bytes) {
     forgetOverlapping(untrackedHtileScans(), address, bytes);
 }
 
+bool overlapsDepthGuard(std::uint64_t address, std::uint64_t bytes) {
+    if (!anyDepthGuard().load(std::memory_order_acquire) || !mayOverlapDepthGuard(address, bytes)) return false;
+    std::shared_lock lock(depthGuardMutex());
+    return std::ranges::any_of(depthGuards(), [&](const auto& range) { return range.active->load(std::memory_order_acquire) && address < range.address + range.bytes && range.address < address + bytes; });
+}
+
 bool RoutesToNativeDepthOwner(const DepthTarget& target) {
     if (target.samples != 1u) return true;
-    if (target.htileAddress == 0 || !anyDepthGuard().load(std::memory_order_acquire)) return false;
-    const auto bytes = static_cast<std::uint64_t>(HtileMetadataBytes(target.extent));
-    if (!mayOverlapDepthGuard(target.htileAddress, bytes)) return false;
-    std::shared_lock lock(depthGuardMutex());
-    return std::ranges::any_of(depthGuards(), [&](const auto& range) { return range.active->load(std::memory_order_acquire) && target.htileAddress < range.address + range.bytes && range.address < target.htileAddress + bytes; });
+    if (target.htileAddress == 0) return false;
+    return overlapsDepthGuard(target.htileAddress, static_cast<std::uint64_t>(HtileMetadataBytes(target.extent)));
 }
 
 std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
@@ -4184,10 +4187,12 @@ struct HiZPatchCounters {
     std::atomic<std::uint64_t> skipped{0};
     std::atomic<std::uint64_t> fromFill{0};
     std::atomic<std::uint64_t> fromMask{0};
+    std::atomic<std::uint64_t> fromCurrent{0};
     std::atomic<std::uint64_t> noPending{0};
     std::atomic<std::uint64_t> unknown{0};
     std::atomic<std::uint64_t> registered{0};
     std::atomic<std::uint64_t> taken{0};
+    std::atomic<std::uint64_t> kept{0};
     std::atomic<std::int64_t> lastReport{0};
 };
 
@@ -4202,7 +4207,7 @@ void reportHiZPatches() {
     auto last = counters.lastReport.load(std::memory_order_relaxed);
     if (nowMs - last < 10000 || !counters.lastReport.compare_exchange_strong(last, nowMs)) return;
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
-    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu; unknown: %llu no pending write, %llu other pending writes; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.noPending), count(counters.unknown), count(counters.registered), count(counters.taken));
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu, from current memory with no write pending %llu; unknown: %llu no pending write (memory guarded or unreadable), %llu other pending writes; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE (%llu of them found it not cleared)\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.fromCurrent), count(counters.noPending), count(counters.unknown), count(counters.registered), count(counters.taken), count(counters.kept));
 }
 
 std::optional<HtileMaskClear> registeredMaskClear(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
@@ -4226,6 +4231,15 @@ std::optional<std::pair<VkImageAspectFlags, std::uint32_t>> htileAfterMaskClear(
     if (((clear->value >> 8u) & 0x3u) == 0) return std::pair<VkImageAspectFlags, std::uint32_t>{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0xfffff3ffu};
     if ((clear->mask & 0x3f0u) != 0) return std::nullopt;
     return std::pair<VkImageAspectFlags, std::uint32_t>{VK_IMAGE_ASPECT_DEPTH_BIT, (clear->value & 0x3f0u) | 0xfffff00fu};
+}
+
+bool htileKeptByHiZPatch(const Recorder& recorder, const DepthTarget& target, std::size_t bytes) {
+    const auto clear = registeredMaskClear(recorder, target.htileAddress, bytes);
+    if (!clear.has_value() || !clear->fromHiZPatch) return false;
+    const auto inside = [&](std::uint64_t address) { return address >= target.htileAddress && address - target.htileAddress < bytes; };
+    const bool depthKept = (clear->value & 0xfu) != 0u || inside(clear->depthKept);
+    const bool stencilKept = ((clear->value >> 8u) & 0x3u) != 0u || inside(clear->stencilKept);
+    return depthKept && (!target.htileStencil || stencilKept);
 }
 
 bool storeHtileOnGpu(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::uint32_t word) {
@@ -4326,6 +4340,10 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             std::lock_guard lock(htileReadsMutex());
             htileReads()[target.htileAddress] = {bytes, generation};
             return known->first;
+        } else if (htileKeptByHiZPatch(*recorder, target, bytes)) {
+            hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
+            hiZPatchCounters().kept.fetch_add(1u, std::memory_order_relaxed);
+            return 0;
         }
     }
     std::vector<std::uint32_t> words(bytes / 4u);
@@ -5598,6 +5616,34 @@ bool SkipNoOpHtileHiZPatch(const HtileClearedHiZPatch& patch) {
     return true;
 }
 
+namespace {
+
+template<class Patched>
+std::optional<HtileMaskClear> htileHiZPatchOverCurrent(const Recorder& recorder, const HtileClearedHiZPatch& patch, const Patched& patched) {
+    if (overlapsDepthGuard(patch.address, patch.bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(patch.address), patch.bytes)) return std::nullopt;
+    std::vector<std::uint32_t> words(patch.bytes / 4u);
+    try {
+        GuestMemory::Read(patch.address, std::as_writable_bytes(std::span(words)), 4);
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+    if (recorder.PendingWriteOverlaps(patch.address, patch.bytes)) return std::nullopt;
+    HtileMaskClear after{patch.address, patch.bytes, 0u, ~0u};
+    std::uint32_t any = 0u;
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const auto word = patched(words[index]);
+        after.value &= word;
+        any |= word;
+        if (after.depthKept == 0u && (word & 0xfu) != 0u) after.depthKept = patch.address + index * 4u;
+        if (after.stencilKept == 0u && ((word >> 8u) & 0x3u) != 0u) after.stencilKept = patch.address + index * 4u;
+    }
+    after.mask = after.value ^ any;
+    after.fromCurrent = true;
+    return after;
+}
+
+}
+
 std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const HtileClearedHiZPatch& patch) {
     auto& counters = hiZPatchCounters();
     std::optional<HtileMaskClear> after;
@@ -5612,7 +5658,9 @@ std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const H
         const auto note = recorder->NewestWriteNote(patch.address, patch.bytes);
         const auto patched = [&](std::uint32_t word) { return (word & 15u) != 0u ? word : patch.keepLow12 ? (word & 0xfffu) | (patch.value & ~0xfffu) : patch.value; };
         if (note == 0u || !recorder->PendingWriteOverlaps(patch.address, patch.bytes)) {
-            counters.noPending.fetch_add(1u, std::memory_order_relaxed);
+            after = htileHiZPatchOverCurrent(*recorder, patch, patched);
+            if (after.has_value()) counters.fromCurrent.fetch_add(1u, std::memory_order_relaxed);
+            else counters.noPending.fetch_add(1u, std::memory_order_relaxed);
         } else if (const auto landed = htileAfterPendingFills(*recorder, patch.address, patch.bytes)) {
             counters.fromFill.fetch_add(1u, std::memory_order_relaxed);
             after = HtileMaskClear{patch.address, patch.bytes, 0u, patched(*landed)};
@@ -5643,10 +5691,12 @@ HtileHiZPatchStatistics HtileHiZPatchCounts() {
     statistics.skipped = counters.skipped.load();
     statistics.fromFill = counters.fromFill.load();
     statistics.fromMask = counters.fromMask.load();
+    statistics.fromCurrent = counters.fromCurrent.load();
     statistics.noPending = counters.noPending.load();
     statistics.unknown = counters.unknown.load();
     statistics.registered = counters.registered.load();
     statistics.taken = counters.taken.load();
+    statistics.kept = counters.kept.load();
     return statistics;
 }
 
@@ -5748,12 +5798,14 @@ void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear) {
     const auto end = clear.address + clear.bytes;
     std::uint64_t note = 0;
     bool covers = false;
-    for (const auto& write : recorder->PendingWritesOver(clear.address, clear.bytes)) {
+    const auto writes = recorder->PendingWritesOver(clear.address, clear.bytes);
+    for (const auto& write : writes) {
         if (write.note <= note) continue;
         note = write.note;
         covers = write.begin <= clear.address && write.end >= end;
     }
     if (clear.afterNote != 0u && (recorder->Id() != clear.recorderId || note <= clear.afterNote)) covers = false;
+    if (clear.fromCurrent && (recorder->Id() != clear.recorderId || std::ranges::any_of(writes, [&](const auto& write) { return write.note != note; }))) covers = false;
     std::lock_guard lock(htileMasksMutex());
     auto& masks = htileMasks();
     std::erase_if(masks, [&](const HtileMaskWrite& write) { return clear.address < write.clear.address + write.clear.bytes && write.clear.address < end; });

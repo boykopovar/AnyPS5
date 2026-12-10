@@ -134,6 +134,9 @@ struct HtileMaskClear {
     std::uint64_t afterNote = 0;
     std::uint64_t recorderId = 0;
     bool fromHiZPatch = false;
+    bool fromCurrent = false;
+    std::uint64_t depthKept = 0;
+    std::uint64_t stencilKept = 0;
 };
 std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 struct HtileClearedHiZPatch {
@@ -151,10 +154,12 @@ struct HtileHiZPatchStatistics {
     std::uint64_t skipped = 0;
     std::uint64_t fromFill = 0;
     std::uint64_t fromMask = 0;
+    std::uint64_t fromCurrent = 0;
     std::uint64_t noPending = 0;
     std::uint64_t unknown = 0;
     std::uint64_t registered = 0;
     std::uint64_t taken = 0;
+    std::uint64_t kept = 0;
 };
 HtileHiZPatchStatistics HtileHiZPatchCounts();
 void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear);
