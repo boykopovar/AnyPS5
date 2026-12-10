@@ -167,6 +167,23 @@ class Tests(unittest.TestCase):
                 finally:
                     link.unlink()
                     target.rename(link)
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        self.fixture()
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen([sys.executable, str(TOOLS / SCRIPT), "--root", str(self.root)],
+                                       stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 0)
 
 
 if __name__ == "__main__":
