@@ -3575,6 +3575,7 @@ void heapMirrorRetryTests(const Context& context) {
         std::cout << "write watch unavailable or the address space cache is off: heap mirror retries not tested\n";
         return;
     }
+    SetImportRetireCredit(false);
     constexpr std::size_t bytes = 1u << 20u;
     constexpr int builds = 70;
     auto importing = context;
@@ -5533,6 +5534,152 @@ void sparseJoinedHeapMirrorTests(const Context& context, const BdaTestAccess& ac
 #endif
 }
 
+void sparseJoinedHeapGapTests(const Context& context, const BdaTestAccess& access) {
+    constexpr std::size_t half = 1u << 20u;
+    constexpr std::size_t reserved = 4 * half;
+    constexpr std::size_t page = 65536;
+#ifdef _WIN32
+    if (!GuestArena::GuestArenaAvailable_nid_postfix() || !GuestArena::GuestArenaWriteWatched_nid_postfix()) {
+        std::cout << "guest arena unavailable or not write-watched: sparse heaps with holes not tested\n";
+        return;
+    }
+    void* block = GuestArena::GuestArenaAllocate_nid_postfix(reserved, page);
+    auto* guest = static_cast<std::uint8_t*>(block);
+    for (const auto offset : {std::size_t{0}, half, 2 * half, 3 * half}) GuestArena::GuestArenaCommit_nid_postfix(guest + offset, 2 * page, PAGE_READWRITE, page);
+#else
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        std::cout << "write watch unavailable: sparse heaps with holes not tested\n";
+        return;
+    }
+    void* mapping = mmap(nullptr, reserved + page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED, "cannot reserve the sparse heap with holes");
+    auto* guest = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(mapping) + page - 1) & ~std::uintptr_t{page - 1});
+    for (const auto offset : {std::size_t{0}, half, 2 * half, 3 * half}) Require(mprotect(guest + offset, 2 * page, PROT_READ | PROT_WRITE) == 0, "cannot commit the sparse heap pages");
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(guest, reserved);
+    void* block = guest;
+#endif
+    auto* hole = guest + half;
+    std::memset(guest, 0x5a, 2 * page);
+    std::memset(hole, 0x99, 2 * page);
+    std::memset(guest + 2 * half, 0x6b, 2 * page);
+    std::memset(guest + 3 * half, 0x7c, 2 * page);
+    const auto base = reinterpret_cast<std::uintptr_t>(block);
+    const auto sweep = [&] {
+        GuestBufferMemory memory(context);
+        memory.AcquireRegistered();
+        memory.Upload(true);
+        memory.WriteBack();
+    };
+    const auto unwatch = [&](void* pointer, std::size_t bytes) {
+#ifndef _WIN32
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pointer, bytes);
+#else
+        (void)pointer;
+        (void)bytes;
+#endif
+    };
+    sweep();
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, guest, reserved, true, true, true);
+        GuestAllocations::GuestAllocationsUnmap_nid_postfix(mutation, hole, half, [](const void*, std::size_t, const void*, bool) {});
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        unwatch(hole, half);
+    }
+    const auto view = [&](GuestBufferMemory& memory) {
+        memory.AddWritable(base, reserved);
+        memory.Upload(false);
+        std::uint32_t adjustment = 0;
+        const auto bound = memory.Descriptor(base, reserved, adjustment);
+        Require(adjustment == 0 && bound.range >= 3 * half + page, "a sparse heap with holes is adjusted or short");
+        return bound;
+    };
+    const auto before = MirrorCounters();
+    VkDescriptorBufferInfo first{};
+    {
+        GuestBufferMemory memory(context);
+        first = view(memory);
+        const auto bytes = access.bytes(first.buffer);
+        Require(bytes[first.offset + 8] == std::byte{0x5a} && bytes[first.offset + 2 * half + 8] == std::byte{0x6b} && bytes[first.offset + 3 * half + 8] == std::byte{0x7c}, "a sparse heap with holes did not read its members");
+        Require(bytes[first.offset + half + 8] == std::byte{} && bytes[first.offset + half + page + 8] == std::byte{}, "a hole of a sparse heap did not read as zeros");
+        bytes[first.offset + 2 * half + 16] = std::byte{0x77};
+        bytes[first.offset + half + 16] = std::byte{0x55};
+        memory.WriteBack();
+    }
+    const auto made = MirrorCounters();
+    Require(made.sparseBinds == before.sparseBinds + 1 && made.heapMirrors == before.heapMirrors + 1, "the members of a sparse heap with holes were not mirrored as one");
+    Require(guest[2 * half + 16] == 0x77, "a store to a member past a hole was not written back");
+    Require(hole[16] == 0x99, "a store into a hole was written to the host memory there");
+    guest[2 * half + 16] = 0x6b;
+    {
+        GuestBufferMemory memory(context);
+        const auto again = view(memory);
+        Require(again.buffer == first.buffer && access.bytes(again.buffer)[again.offset + 2 * half + 16] == std::byte{0x6b}, "a sparse heap with holes did not refresh its member");
+        memory.WriteBack();
+    }
+    Require(MirrorCounters().rebuilds == made.rebuilds && MirrorCounters().sparseBinds == made.sparseBinds + 1, "a sparse heap with unchanged holes did not reuse its mirror");
+    {
+        std::memset(hole, 0x4d, page);
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, hole, page, true, true, true);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+#ifndef _WIN32
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(hole, page);
+#endif
+    }
+    const auto remapped = MirrorCounters();
+    {
+        GuestBufferMemory memory(context);
+        const auto joined = view(memory);
+        const auto bytes = access.bytes(joined.buffer);
+        Require(bytes[joined.offset + half + 8] == std::byte{0x4d} && bytes[joined.offset + 2 * half + 8] == std::byte{0x6b}, "a piece mapped back into a hole did not join the sparse heap with its own bytes");
+        Require(bytes[joined.offset + half + page + 8] == std::byte{}, "the rest of a hole did not read as zeros once a piece was mapped back");
+        bytes[joined.offset + half + 24] = std::byte{0x21};
+        bytes[joined.offset + half + page + 24] = std::byte{0x55};
+        memory.WriteBack();
+    }
+    Require(MirrorCounters().sparseBinds == remapped.sparseBinds + 1, "a sparse heap with a piece mapped back into a hole was not mirrored");
+    Require(hole[24] == 0x21, "a store to a piece mapped back into a hole was not written back");
+    Require(hole[page + 24] == 0x99, "a store into the rest of a hole was written to the host memory there");
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, hole);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+        unwatch(hole, page);
+    }
+    sweep();
+    Require(MirrorCounters().heapMirrors == before.heapMirrors && MirrorCounters().heapBytes == before.heapBytes, "the mirror of a sparse heap with holes outlived its ranges");
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, guest, half, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, guest + 2 * half, 2 * half, true, true, true);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+    const auto apart = MirrorCounters();
+    {
+        GuestBufferMemory memory(context);
+        memory.AddWritable(base, reserved);
+        memory.Upload(false);
+        memory.WriteBack();
+    }
+    Require(MirrorCounters().sparseBinds == apart.sparseBinds && MirrorCounters().heapMirrors == apart.heapMirrors, "two allocations with a gap between them were mirrored as one sparse heap");
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest + 2 * half);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+    sweep();
+#ifdef _WIN32
+    GuestArena::GuestArenaReset_nid_postfix(block, reserved);
+    GuestArena::GuestArenaRelease_nid_postfix(block, reserved);
+#else
+    GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(guest, reserved);
+    munmap(mapping, reserved + page);
+#endif
+}
+
 void joinedHeapMirrorPartialImportTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t half = 1u << 20u;
     constexpr std::size_t committed = 2 * half;
@@ -6102,6 +6249,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     hostWriteWatchExclusionTests();
     sparseHeapMirrorTests(context, access);
     sparseJoinedHeapMirrorTests(context, access);
+    sparseJoinedHeapGapTests(context, access);
     joinedHeapMirrorPartialImportTests(context, access);
     Require(AddressCopyOverflow({{0x1000, 0x3000, 0x2000, "uncommitted pages"}}, 0x2000).empty(), "copies within the limit were refused");
     const auto copies = AddressCopyOverflow({{0x1000, 0x2000, 0x1000, "not mirrored"}, {0x10000, 0x30000, 0x18000, "uncommitted pages"}}, 0x2000);

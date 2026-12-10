@@ -386,6 +386,36 @@ void DefineInputs(SpirvEmitterState& state) {
             state.module.AddAnnotation(spv::OpDecorate, state.sampleMaskInputVariable, spv::DecorationFlat);
         }
     }
+    const bool locks = state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks;
+    if (state.program.Resources().stage == IrShaderStage::Pixel && locks && !DemoteToHelperAvailable(state)) {
+        const auto read = std::find_if(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::HelperInvocation && input.variableId != 0u; });
+        if (read != state.inputs.end()) {
+            state.lockHelperVariable = read->variableId;
+        } else {
+            state.lockHelperVariable = DefineInterfaceVariable(state, TypeBool(state), spv::StorageClassInput, "gl_HelperInvocation");
+            state.module.AddAnnotation(spv::OpDecorate, state.lockHelperVariable, spv::DecorationBuiltIn, spv::BuiltInHelperInvocation);
+        }
+    }
+}
+
+bool DemoteToHelperAvailable(const SpirvEmitterState& state) {
+    const bool capability = std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityDemoteToHelperInvocation)) != state.supportedCapabilities.end();
+    const bool extension = std::find(state.supportedExtensions.begin(), state.supportedExtensions.end(), "SPV_EXT_demote_to_helper_invocation") != state.supportedExtensions.end();
+    return capability && (state.spirvVersion >= 0x00010600u || extension);
+}
+
+std::uint32_t EmitLockSkipsInvocation(SpirvEmitterState& state) {
+    if (state.program.Resources().stage != IrShaderStage::Pixel) return ConstantBool(state, false);
+    const auto helper = state.module.AllocateId();
+    if (state.lockHelperVariable != 0u) {
+        state.module.AddFunction(spv::OpLoad, TypeBool(state), helper, state.lockHelperVariable);
+        return helper;
+    }
+    if (!DemoteToHelperAvailable(state)) FailEmit("a texel or qword lock in a pixel program needs gl_HelperInvocation or OpIsHelperInvocationEXT");
+    state.module.EmitCapability(spv::CapabilityDemoteToHelperInvocation);
+    if (state.spirvVersion < 0x00010600u) state.module.EmitExtension("SPV_EXT_demote_to_helper_invocation");
+    state.module.AddFunction(spv::OpIsHelperInvocationEXT, TypeBool(state), helper);
+    return helper;
 }
 
 constexpr std::uint32_t MaxClipDistances = 8u;
@@ -607,13 +637,42 @@ void DefineDescriptors(SpirvEmitterState& state) {
             const auto& image = *selected;
             const auto name = "image_" + std::to_string(static_cast<std::uint32_t>(binding.kind));
             state.imageVariables.at(ImageBindingIndex(binding.kind)) = Define(ArrayType(ImageType(state, image)), name.c_str(), spv::StorageClassUniformConstant);
-            if ((image.atomic64 && state.requirements.imageAtomicLocks) || std::ranges::any_of(binding.resources, [&](std::uint32_t resource) { return state.program.Info().images.at(resource).targetMerge; })) state.module.AddAnnotation(spv::OpDecorate, state.imageVariables.at(ImageBindingIndex(binding.kind)), spv::DecorationCoherent);
+            const auto narrowAtomics = std::ranges::any_of(binding.resources, [&](std::uint32_t resource) {
+                const auto& candidate = state.program.Info().images.at(resource);
+                return candidate.narrowAtomicCompatible && std::ranges::any_of(ResourceMaterializer::RuntimeImageModes(candidate), [&](const ImageResource& mode) { return NarrowImageAtomicBits(mode) != 0u && DescriptorBindingForImage(mode) == binding.kind; });
+            });
+            if ((image.atomic64 && state.requirements.imageAtomicLocks) || narrowAtomics || std::ranges::any_of(binding.resources, [&](std::uint32_t resource) { return state.program.Info().images.at(resource).targetMerge; })) state.module.AddAnnotation(spv::OpDecorate, state.imageVariables.at(ImageBindingIndex(binding.kind)), spv::DecorationCoherent);
             if (image.dimension == RdnaImageDimension::Dim1D || image.dimension == RdnaImageDimension::Dim1DArray) {
                 state.module.EmitCapability(image.resourceClass == ImageResourceClass::Sampled ? spv::CapabilitySampled1D : spv::CapabilityImage1D);
             }
             break;
         }
         }
+    }
+    if (state.bindlessImages) {
+        RequireTableIndexing(state);
+        const auto define = [&](std::uint32_t type, const std::string& name, std::uint32_t storage, std::uint32_t binding) {
+            const auto variable = state.module.DefineGlobalVariable(TypePointer(state, storage, type), storage);
+            state.module.AddName(variable, name.c_str());
+            state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, BindlessImageAbi::HeapDescriptorSet);
+            state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, binding);
+            return variable;
+        };
+        const auto& info = state.program.Info();
+        bool sampled = false;
+        for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
+            if (!ResourceMaterializer::BindlessImage(info, stage, resource)) continue;
+            for (const auto& mode : info.runtimeImageModes.at(resource)) {
+                if (!TableModeEmitted(mode)) continue;
+                const auto kind = DescriptorBindingForImage(mode);
+                if (std::any_of(state.bindlessImageVariables.begin(), state.bindlessImageVariables.end(), [&](const SpirvTableImageVariable& variable) { return variable.kind == kind; })) continue;
+                state.bindlessImageVariables.push_back({kind, define(state.module.Type(spv::OpTypeRuntimeArray, ImageType(state, mode)), "bindless_images_" + std::to_string(static_cast<std::uint32_t>(kind)), spv::StorageClassUniformConstant, BindlessImageAbi::SampledImageBinding)});
+                if (mode.dimension == RdnaImageDimension::Dim1D || mode.dimension == RdnaImageDimension::Dim1DArray) state.module.EmitCapability(spv::CapabilitySampled1D);
+            }
+            for (const auto& pair : info.sampledPairs) sampled = sampled || pair.image == resource;
+        }
+        if (sampled) state.bindlessSamplerVariable = define(state.module.Type(spv::OpTypeRuntimeArray, state.module.Type(spv::OpTypeSampler)), "bindless_samplers", spv::StorageClassUniformConstant, BindlessImageAbi::SamplerBinding);
+        state.bindlessHeaderVariable = define(StorageBufferBlockType(state), "bindless_header", spv::StorageClassStorageBuffer, BindlessImageAbi::HeaderBinding);
     }
     if (LdsInDeviceMemory(state)) {
         state.ldsBufferVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassStorageBuffer, StorageBufferBlockType(state)), spv::StorageClassStorageBuffer);

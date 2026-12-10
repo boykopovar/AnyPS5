@@ -361,7 +361,7 @@ std::size_t FindText(const String& string, const char* needle, std::size_t posit
     const std::size_t length = string.text->length;
     if (!count) return position <= length ? position : missing;
     if (position >= length || count > length - position) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) GuestFault_nid_no_patch(__func__);
     const char* begin = string.text->characters;
     const char* cursor = begin + position;
     while (cursor < begin + length) {
@@ -379,7 +379,7 @@ std::size_t ReverseFindText(const String& string, const char* needle, std::size_
     const std::size_t length = string.text->length;
     if (!count) return std::min(position, length);
     if (count > length) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) GuestFault_nid_no_patch(__func__);
     std::size_t index = std::min(position, length - count);
     for (;;) {
         const char* candidate = string.text->characters + index;
@@ -1395,7 +1395,7 @@ void AssignPayload(Node& destination, const Node& source) {
     if (source.type == TypeReal) { AssignReal(destination, source.real); return; }
     if (source.type == TypeString) {
         const auto* string = source.string;
-        if (!string) NotImplemented_nid_no_patch(__func__);
+        if (!string) return;
         if (!string->text) return;
         SetType(destination, TypeString);
         if (destination.string && destination.string->text != string->text) AssignText(*destination.string, View(*string), true);
@@ -1403,7 +1403,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeArray) {
         const auto* array = source.array;
-        if (!array) NotImplemented_nid_no_patch(__func__);
+        if (!array) return;
         if (!array->items) return;
         SetType(destination, TypeArray);
         if (destination.array) AssignArray(*destination.array, *array);
@@ -1411,7 +1411,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeObject) {
         const auto* object = source.object;
-        if (!object) NotImplemented_nid_no_patch(__func__);
+        if (!object) return;
         if (!object->items) return;
         SetType(destination, TypeObject);
         if (destination.object) AssignObject(*destination.object, *object);
@@ -2021,6 +2021,17 @@ bool GuestTextLength(const char* text, std::size_t& length) {
         }
         offset += count;
     }
+}
+
+bool GuestBufferReadable(const void* address, std::size_t size) {
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto current = reinterpret_cast<std::uintptr_t>(address) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - current % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, static_cast<const char*>(address) + offset, step)) return false;
+        offset += step;
+    }
+    return true;
 }
 
 struct ScopedString {
@@ -2920,7 +2931,11 @@ Object* _ZN3sce4Json5Value12s_nullobjectE = nullptr;
 std::size_t _ZN3sce4Json6String4nposE = static_cast<std::size_t>(-1);
 
 void APS5_VABI _ZN3sce4Json6StringC1Ev(String* self) { Construct(*self, std::string_view{}); }
-void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) { Construct(*self, text ? text : ""); }
+void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) {
+    std::size_t length = 0;
+    if (text && !GuestTextLength(text, length)) text = nullptr;
+    Construct(*self, text ? std::string_view{text, length} : std::string_view{""});
+}
 void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) { Construct(*self, *other); }
 void APS5_VABI _ZN3sce4Json6StringD1Ev(String* self) { Destroy(*self); }
 String* APS5_VABI _ZN3sce4Json6StringaSERKS1_(String* self, const String* other) {
@@ -2932,7 +2947,10 @@ bool APS5_VABI _ZNK3sce4Json6String5emptyEv(const String* self) { return View(*s
 std::size_t APS5_VABI _ZNK3sce4Json6String6lengthEv(const String* self) { return View(*self).size(); }
 std::size_t APS5_VABI _ZNK3sce4Json6String4sizeEv(const String* self) { return View(*self).size(); }
 std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) { return self->text ? self->text->capacity : 0; }
-bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) { return text != nullptr && CompareText(Characters(*self), text) == 0; }
+bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
+    std::size_t length = 0;
+    return text != nullptr && GuestTextLength(text, length) && CompareText(Characters(*self), text) == 0;
+}
 bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* other) { return other != nullptr && CompareText(Characters(*self), Characters(*other)) == 0; }
 void APS5_VABI _ZN3sce4Json6String5clearEv(String* self) { ClearText(*self); }
 void APS5_VABI _ZN3sce4Json6String6resizeEm(String* self, std::size_t count) {
@@ -2953,11 +2971,15 @@ String* APS5_VABI _ZN3sce4Json6String6appendERKS1_(String* self, const String* o
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKc(String* self, const char* text) {
     if (!text) throw std::invalid_argument("sce::Json::String::append: null text");
-    AppendText(*self, text);
+    std::size_t length = 0;
+    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::append: unreadable text");
+    AppendText(*self, std::string_view{text, length});
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKcm(String* self, const char* text, std::size_t length) {
     if (!text && length) throw std::invalid_argument("sce::Json::String::append: null text");
+    if (length && !GuestBufferReadable(text, length))
+        throw std::invalid_argument("sce::Json::String::append: unreadable text");
     AppendText(*self, {text ? text : "", length});
     return self;
 }
@@ -2977,16 +2999,32 @@ String* APS5_VABI _ZNK3sce4Json6String6substrEmm(String* result, const String* s
 char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) {
     return !self->text ? 0 : index < self->text->length ? self->text->characters[index] : emptyCharacters[0];
 }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) { return FindText(*self, needle, position, needle ? std::strlen(needle) : 0); }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) { return FindText(*self, needle, position, count); }
+std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) {
+    std::size_t count = 0;
+    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    return FindText(*self, needle, position, count);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
+    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    return FindText(*self, needle, position, count);
+}
 std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const String* needle, std::size_t position) { return FindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) { return ReverseFindText(*self, needle, position, needle ? std::strlen(needle) : 0); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) { return ReverseFindText(*self, needle, position, count); }
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) {
+    std::size_t count = 0;
+    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    return ReverseFindText(*self, needle, position, count);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
+    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    return ReverseFindText(*self, needle, position, count);
+}
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindERKS1_m(const String* self, const String* needle, std::size_t position) { return ReverseFindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEcm(const String* self, char character, std::size_t position) { return FindText(*self, &character, position, 1); }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEcm(const String* self, char character, std::size_t position) { return ReverseFindText(*self, &character, position, 1); }
 int APS5_VABI _ZNK3sce4Json6String7compareEPKc(const String* self, const char* text) {
     if (!text) throw std::invalid_argument("sce::Json::String::compare: null text");
+    std::size_t length = 0;
+    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
     return CompareText(Characters(*self), text);
 }
 int APS5_VABI _ZNK3sce4Json6String7compareERKS1_(const String* self, const String* other) {
@@ -3502,6 +3540,15 @@ Value* APS5_VABI _ZN3sce4Json5ValueaSERKS1_(Value* self, const Value* other) {
     AssignNode(NodeOf(*self), NodeOf(*other));
     return self;
 }
+bool DegenerateCollectionSource(const Value& value) {
+    switch (value.type) {
+    case TypeString: return value.string == nullptr;
+    case TypeArray: return value.array == nullptr;
+    case TypeObject: return value.object == nullptr;
+    default: return false;
+    }
+}
+
 void APS5_VABI _ZN3sce4Json5Value4swapERS1_(Value* self, Value* other) {
     RequireGuestValueReadableWritable(self, __func__);
     RequireGuestValueReadableWritable(other, __func__);
@@ -3511,6 +3558,7 @@ void APS5_VABI _ZN3sce4Json5Value4swapERS1_(Value* self, Value* other) {
         if (parent == self) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     for (auto* parent = self->parent; parent; parent = parent->parent)
         if (parent == other) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (DegenerateCollectionSource(*self) || DegenerateCollectionSource(*other)) return;
     Node temporary{};
     try {
         AssignNode(temporary, NodeOf(*self));

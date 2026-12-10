@@ -1,5 +1,6 @@
 #include "../PortabilitySubset.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -66,7 +67,7 @@ constexpr std::size_t AllocationBytes = BlockBytes + RegistrationGapBytes;
 constexpr std::uint64_t Budget = 1ull << 20u;
 constexpr std::uint64_t Ceiling = Budget + Budget / 4u;
 
-std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperties> devices, std::string_view request) {
+std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperties> devices, std::string_view request, std::optional<std::size_t> requestedIndex = std::nullopt) {
     const auto rankDeviceType = [](VkPhysicalDeviceType type) {
         switch (type) {
             case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 3;
@@ -80,11 +81,12 @@ std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperti
     for (std::size_t index = 0; index < devices.size(); ++index) {
         const auto& candidate = devices[index];
         if (candidate.apiVersion < VK_API_VERSION_1_1) continue;
+        if (requestedIndex.has_value() && index != *requestedIndex) continue;
         const std::string_view name(candidate.deviceName);
         if (!request.empty() && std::search(name.begin(), name.end(), request.begin(), request.end(), [](char left, char right) {
             return std::tolower(static_cast<unsigned char>(left)) == std::tolower(static_cast<unsigned char>(right));
         }) == name.end()) continue;
-        const int rank = request.empty() ? rankDeviceType(candidate.deviceType) : 4;
+        const int rank = request.empty() && !requestedIndex.has_value() ? rankDeviceType(candidate.deviceType) : 4;
         if (rank <= selectedRank) continue;
         selected = index;
         selectedRank = rank;
@@ -107,6 +109,10 @@ void deviceSelectionTests() {
         properties("CPU", VK_PHYSICAL_DEVICE_TYPE_CPU),
     };
     Require(!selectDevice({}, {}).has_value(), "an empty device list selected a device");
+    Require(selectDevice(devices, {}, 0u) == 0u, "ANYPS5_GPU_INDEX=0 did not select the first device over the discrete GPU");
+    Require(selectDevice(devices, "rtx 5080", 1u) == 1u, "ANYPS5_GPU_INDEX with a matching name did not select the device");
+    Require(!selectDevice(devices, "rtx 5080", 0u).has_value(), "ANYPS5_GPU_INDEX selected a device whose name does not match ANYPS5_GPU");
+    Require(!selectDevice(devices, {}, devices.size()).has_value(), "an out-of-range ANYPS5_GPU_INDEX selected a device");
     Require(selectDevice(devices, {}) == 1u, "default selection did not prefer the discrete GPU");
     Require(selectDevice(devices, "AMD") == 0u, "the AMD request did not select the integrated GPU");
     Require(selectDevice(devices, "NVIDIA") == 1u, "the NVIDIA request did not select the discrete GPU");
@@ -162,7 +168,9 @@ public:
             std::vector<VkPhysicalDeviceProperties> deviceProperties(devices.size());
             for (std::size_t index = 0; index < devices.size(); ++index) physicalProperties(devices[index], &deviceProperties[index]);
             const char* requestedName = std::getenv("ANYPS5_GPU");
-            const auto selectedIndex = selectDevice(deviceProperties, requestedName != nullptr ? requestedName : "");
+            const auto requestedIndex = AgcDriver::RequestedGpuIndex();
+            const auto selectedIndex = selectDevice(deviceProperties, requestedName != nullptr ? requestedName : "", requestedIndex);
+            Require(selectedIndex.has_value() || !requestedIndex.has_value(), "no Vulkan 1.1 device at ANYPS5_GPU_INDEX=" + std::to_string(requestedIndex.value_or(0)) + (requestedName != nullptr && *requestedName != '\0' ? std::string(" matching ANYPS5_GPU=\"") + requestedName + "\"" : std::string()));
             Require(selectedIndex.has_value(), requestedName != nullptr && *requestedName != '\0' ? std::string("no Vulkan 1.1 device matching ANYPS5_GPU=\"") + requestedName + "\"" : "no Vulkan 1.1 device");
             context.physical = devices[*selectedIndex];
             const auto extensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
@@ -768,7 +776,7 @@ bool lookupChangedTests(Context context) {
 
 bool demandBudgetForTest() {
     const char* value = std::getenv("APS5_TEXTURE_BUDGET_DEMAND");
-    return value != nullptr && *value != '\0' && *value != '0';
+    return value == nullptr || *value != '0';
 }
 
 void reportedBudgetTests(const Context& context) {
@@ -1280,12 +1288,25 @@ void secondUseTests(const Context& context) {
     const auto capacity = static_cast<std::size_t>(Budget / bytes);
     Require(capacity >= 2u && capacity < Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
     for (std::size_t surface = 1; surface < capacity; ++surface) Sampled(context, block.Surface(surface));
+    const auto address = block.Surface(capacity);
+    const std::array ranges{std::pair{address, address + SurfaceBytes}};
+    const auto subscription = AgcDriver::GuestMemory::SubscribeWrites(ranges);
+    const auto before = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
+    for (unsigned lookup = 0; lookup < 2; ++lookup) {
+        const auto refused = Sampled(context, address);
+        Require(refused->Released(), "a texture refused by the full cache was available for resource-cache reuse");
+    }
+    const auto notices = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) - before;
+    Require(notices == 0, "two refused texture lookups sent " + std::to_string(notices) + " release notices to the surface subscriber");
     Recorder::CountPresent();
-    auto first = Sampled(context, block.Surface(capacity));
+    auto first = Sampled(context, address);
     Require(TextureCacheUsage().sampledEntries == capacity && first.use_count() == 1, "the first use in a frame of a texture the cache does not hold was cached in place of one the last frame used");
-    const auto second = Sampled(context, block.Surface(capacity));
-    Require(Sampled(context, block.Surface(capacity)) == second, "a texture used a second time in a frame whose least recently used entry is from the last frame was not cached");
+    const auto second = Sampled(context, address);
+    Require(Sampled(context, address) == second, "a texture used a second time in a frame whose least recently used entry is from the last frame was not cached");
     Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture admitted on its second use left the cache over its budget");
+    const auto admitted = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
+    ClearCachedTextures(context.device);
+    Require(second->Released() && AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) > admitted, "evicting the admitted texture did not notify its surface subscriber");
 }
 
 void earlyMissTests(const Context& context) {
@@ -2015,7 +2036,8 @@ int main(int argc, char** argv) {
             device = std::make_unique<Device>(!disableStorageImageMultisample);
         } catch (const std::exception& error) {
             const char* requestedName = std::getenv("ANYPS5_GPU");
-            if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr || (requestedName != nullptr && *requestedName != '\0')) throw;
+            const char* requestedIndex = std::getenv("ANYPS5_GPU_INDEX");
+            if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr || (requestedName != nullptr && *requestedName != '\0') || (requestedIndex != nullptr && *requestedIndex != '\0')) throw;
             std::printf("skipped, no usable Vulkan device: %s\n", error.what());
             return VulkanTestSkipped;
         }

@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -97,27 +98,30 @@ void Pass(std::vector<std::uint32_t>& commands) {
     AgcDriverWaitIdle_nid_postfix();
 }
 
-void NoShaderLibraryBuiltUnderTheGpuMutex() {
+void NoGraphicsPipelineBuiltUnderTheGpuMutex(bool inlineDraws) {
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
     for (std::size_t i = 0; i < Sources.size(); ++i) Sources[i] = {static_cast<float>(i + 1) / static_cast<float>(Draws + 1), 0.0f, 0.0f, 1.0f};
     auto commands = EveryDraw();
     Pass(commands);
+    const auto recorded = AgcDriver::Graphics::TakeVkDrawCounts();
+    Require(recorded.direct + recorded.indexed + recorded.indirect + recorded.mesh >= Draws, "the submitted fixture draws did not reach Vulkan");
     const auto locked = AgcDriver::Graphics::GraphicsPipelineLibraryLockedTotals();
     Require(locked[1] == 0 && locked[2] == 0, "a first-visit draw built its pre-rasterization (" + std::to_string(locked[1]) + ") or fragment (" + std::to_string(locked[2]) + ") shader pipeline library while the GPU mutex was held; the draw path must prebuild them before taking GuestMemory::GpuMutex()");
+    if (inlineDraws) Require(locked[0] == 0 && locked[3] == 0 && locked[4] == 0, "a first-visit inline draw built its vertex input (" + std::to_string(locked[0]) + ") or fragment output (" + std::to_string(locked[3]) + ") pipeline library or linked its pipeline (" + std::to_string(locked[4]) + ") while the GPU mutex was held");
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
-        NoShaderLibraryBuiltUnderTheGpuMutex();
+        NoGraphicsPipelineBuiltUnderTheGpuMutex(argc > 1 && std::string_view(argv[1]) == "inline");
         AgcDriverShutdown_nid_postfix();
-        std::cout << "no graphics shader pipeline library was built under the GPU mutex\n";
+        std::cout << "graphics pipeline lock checks passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

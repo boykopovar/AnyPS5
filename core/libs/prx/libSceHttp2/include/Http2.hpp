@@ -31,6 +31,11 @@ using Http2AuthInfoCallback = int (APS5_VABI*)(int request, int authType, const 
 using Http2CookieRecvCallback = int (APS5_VABI*)(int requestId, const char* url, const char* cookieHeader, std::size_t headerLen, void* userArg);
 using Http2CookieSendCallback = int (APS5_VABI*)(int requestId, const char* url, const char* cookieHeader, void* userArg);
 
+namespace GuestSceHttp2Test {
+using AsyncPublishHook = void (*)(void*);
+void SetAsyncPublishHookForTests_nid_no_patch(AsyncPublishHook hook, void* data) noexcept;
+}
+
 extern "C" {
 
 int APS5_VABI sceHttp2AddRequestHeader(int id, const char* name, const char* value, uint32_t mode);
@@ -81,8 +86,8 @@ int APS5_VABI sceHttp2WebSocketSetPingInterval(std::int32_t requestId, std::uint
 int APS5_VABI sceHttp2WebSocketSetPingTimeout(std::int32_t requestId, std::uint32_t timeoutMicroseconds);
 int APS5_VABI sceHttp2AddCookie(int cookieBoxId, const char* url, const char* cookie, std::size_t cookieLength);
 int APS5_VABI sceHttp2AuthCacheFlush(int libHttp2CtxId);
-int APS5_VABI sceHttp2CookieExport(void);
-int APS5_VABI sceHttp2CookieImport(void);
+int APS5_VABI sceHttp2CookieExport(int cookieBoxId, void* buffer, std::size_t size, std::size_t* requiredSize);
+int APS5_VABI sceHttp2CookieImport(int cookieBoxId, const void* buffer, std::size_t size);
 int APS5_VABI sceHttp2GetAuthEnabled(int id, int* isEnable);
 int APS5_VABI sceHttp2GetAutoRedirect(int id, int* enable);
 int APS5_VABI sceHttp2GetCookie(int cookieBoxId, const char* url, char* cookie, std::size_t* required, std::size_t prepared);
