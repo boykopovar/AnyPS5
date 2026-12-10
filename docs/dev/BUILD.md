@@ -673,6 +673,8 @@ Use the same GPU, shader cache key and runtime switches used to record the journ
 
 The tool reserves host memory before launching, cancels remaining work when available memory drops below the stop threshold and terminates if memory drops below the kill threshold. On macOS, the tool checks its physical memory footprint before warming and the watchdog samples it every 200 ms. The tool terminates if a sample exceeds `--memory-cap-mib`. `--help` lists the limits, worker count and exit codes. Run the tool while the workload that uses the cache is stopped.
 
+To warm bindless heap pipelines, record with `APS5_BINDLESS_IMAGES=1`, `APS5_RUNTIME_DESCRIPTOR_FIELDS=1` and `APS5_PIPELINE_INPUTS=1`, so that each recorded request carries the heap capacities it was translated for. Then run the tool with `--retranslate <older cache key in hex>` and the same switches. The compile-only device builds the heap's set layouts and compiles a heap pipeline only when its recorded capacities equal the device's. A heap recipe without recorded capacities, with other capacities, or on a device without the heap stays in the journal for the live device and is reported as deferred.
+
 ## Build inspection tools
 
 - `tools/compile_database_inventory.py <database>` groups the raw records of a saved compilation database without invoking a compiler or build tool.
