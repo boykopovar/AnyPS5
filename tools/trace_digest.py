@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import codecs
 import collections
 import gzip
 import heapq
@@ -10,6 +11,7 @@ import os
 import re
 import sys
 import zlib
+from io import TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -270,8 +272,11 @@ class Trace:
 
 
 def load_trace(path):
-    opener = gzip.open if str(path).lower().endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig") as handle:
+    compressed = str(path).lower().endswith(".gz")
+    opener = gzip.open if compressed else open
+    with opener(path, "rb") as source, TextIOWrapper(source, encoding="utf-8-sig") as handle:
+        if not compressed and source.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            handle.reconfigure(encoding="utf-16")
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -845,7 +850,7 @@ def main(arguments=None):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("trace", help="aps5-trace-*.json.gz (or .json), or a .jsonl summary file with APS5_TRACE_SUMMARY_EVERY lines")
-    parser.add_argument("--summary", help="file with the summary line (default: aps5-summary.jsonl next to the trace)")
+    parser.add_argument("--summary", help="require a matching record in this file (default: try aps5-summary.jsonl next to the trace)")
     parser.add_argument("--stacks", help="collapsed-stack file of APS5_SAMPLE_WORKER (<file stem>.collapsed.txt)")
     parser.add_argument("--thread", action="append", default=[], metavar="NAME",
                         help="include event tracks with this exact thread name; repeat to select several tracks")
@@ -885,6 +890,8 @@ def main(arguments=None):
     if options.thread:
         trace.select_threads(options.thread)
     summary = load_summary(options.summary, options.trace)
+    if options.summary and summary is None:
+        parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:

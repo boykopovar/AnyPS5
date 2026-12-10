@@ -36,6 +36,9 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_replay_cold_pipelines PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+        set_property(TEST agc_driver_frame_replay agc_driver_frame_replay_cold_pipelines APPEND PROPERTY ENVIRONMENT_MODIFICATION
+                "APS5_PROFILE_DRAW=unset:" "APS5_PROFILE_GPU=unset:" "APS5_TRACE_FRAMES=unset:" "APS5_TRACE_SECONDS=unset:"
+                "APS5_TRACE_TRIGGER_FILE=unset:" "APS5_TRACE_SUMMARY_EVERY=unset:" "APS5_TRACE_BENCH=unset:")
         add_test(NAME agc_driver_frame_replay_reservation_error COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> reservation_error)
         set_tests_properties(agc_driver_frame_replay_reservation_error PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame replay reservation error;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"

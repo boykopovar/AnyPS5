@@ -718,10 +718,12 @@ void CheckCondattrClock() {
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Realtime);
     Require(scePthreadCondattrSetclock(&attr, Monotonic) == 0);
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Monotonic);
-    Require(scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    bool getclockThrew = false;
-    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::invalid_argument&) { getclockThrew = true; }
-    Require(getclockThrew);
+    bool unwritableFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
+    bool nullFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::runtime_error& error) { nullFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(nullFaulted);
     Require(scePthreadCondattrDestroy(&attr) == 0 && attr == nullptr);
     clock = -1;
     Require(scePthreadCondattrGetclock(&attr, &clock) == SCE_KERNEL_ERROR_EINVAL && clock == -1);
@@ -1194,6 +1196,10 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(fchdir_nid_postfix(target) == 0 && readMarker(-100) == 'o');
     Require(chdir_nid_postfix(previous) == 0);
     Require(mkdirat_nid_postfix(target, "created", 0755) == 0);
+#ifndef _WIN32
+    Require(mkfifoat_nid_postfix(-100, (moved / "pipe").string().c_str(), 0600) == 0 && std::filesystem::is_fifo(moved / "pipe"));
+    Require(std::filesystem::remove(moved / "pipe"));
+#endif
     Require(std::filesystem::is_directory(moved / "created") && !std::filesystem::exists(original / "created"));
     Require(unlinkat_nid_postfix(duplicate, "created", 0x800) == 0);
     Require(sceKernelRename(moved.string().c_str(), twice.string().c_str()) == 0);

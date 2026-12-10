@@ -235,7 +235,8 @@ void flatten(const NpUniversalDataSystemEventPropertyObject& object, const std::
             flatten(**child, path, properties);
             continue;
         }
-        properties.push_back({std::move(path), unsignedValue(value), Describe(value)});
+        const bool scalar = !std::holds_alternative<std::shared_ptr<NpUniversalDataSystemEventPropertyArray>>(value);
+        properties.push_back({std::move(path), unsignedValue(value), Describe(value), scalar});
     }
 }
 
