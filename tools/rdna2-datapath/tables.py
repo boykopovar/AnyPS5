@@ -19,7 +19,7 @@ def build(work):
 
 
 def solve(binary, data, op, parity):
-    result = subprocess.run([str(binary), "solve", op, str(data / f"{op}_e{parity}.bin")], capture_output=True, text=True)
+    result = subprocess.run([str(binary), "solve", op, str(data / f"{op}_e{parity}.bin")], capture_output=True, text=True, encoding="utf-8")
     sys.stderr.write(result.stderr)
     if result.returncode != 0:
         raise SystemExit(f"{op} at exponent parity {parity}: some segments have no exact fit")
@@ -61,7 +61,7 @@ def main():
         for name, op in UNITS:
             match = re.search(rf"constexpr DatapathUnit {name}\{{([^}}]*)\}};", emitter)
             emitted = [int(value.strip().rstrip("u")) for value in match.group(1).split(",")] if match else None
-            solver = [int(value) for value in subprocess.run([str(binary), "units", op], capture_output=True, text=True, check=True).stdout.split()]
+            solver = [int(value) for value in subprocess.run([str(binary), "units", op], capture_output=True, text=True, encoding="utf-8", check=True).stdout.split()]
             same = emitted == solver
             print(f"{name}: {'matches' if same else 'differs from'} {EMITTER.name}")
             failed += not same
