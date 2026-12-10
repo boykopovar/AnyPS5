@@ -3,6 +3,7 @@
 #include "Translation/TranslationContext.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -140,6 +141,23 @@ bool isUnlinkedCall(const ControlFlowGraph& cfg, std::uint32_t programCounter) {
 
 bool isCodeTableLoad(const ControlFlowGraph& cfg, std::uint32_t programCounter) {
     return std::find(cfg.codeTableLoadProgramCounters.begin(), cfg.codeTableLoadProgramCounters.end(), programCounter) != cfg.codeTableLoadProgramCounters.end();
+}
+
+void validateLiftedOffsets(const RdnaProgram& decoded, const ControlFlowGraph& cfg, const TranslateOptions& options) {
+    constexpr std::uint32_t NullScalarOffset = 0x7du;
+    if (options.stage != ShaderStageKind::Compute) throw std::runtime_error("only a compute program lifts load offsets");
+    if (options.liftedOffsets.size() > LiftedOffsetCapacity) throw std::runtime_error("a program lifts more load offsets than " + std::to_string(LiftedOffsetCapacity));
+    for (std::size_t index = 0; index < options.liftedOffsets.size(); ++index) {
+        const auto programCounter = options.liftedOffsets[index];
+        if (index != 0u && programCounter <= options.liftedOffsets[index - 1u]) throw std::runtime_error("lifted load offsets are not in ascending order");
+        const auto found = std::ranges::find_if(decoded.instructions, [&](const RdnaInstruction& instruction) { return instruction.programCounter == programCounter; });
+        const bool load = found != decoded.instructions.end() && found->family == RdnaInstructionFamily::SMEM && (found->op == RdnaOpcode::SBufferLoadDword || found->op == RdnaOpcode::SBufferLoadDwordx2);
+        if (!load || ((found->rawWords[1] >> 25u) & 0x7fu) == NullScalarOffset || isCodeTableLoad(cfg, programCounter)) {
+            char reason[128];
+            std::snprintf(reason, sizeof(reason), "a lifted load offset at pc 0x%x is not an s_buffer_load_dword or _dwordx2 with an SGPR offset", programCounter);
+            throw std::runtime_error(reason);
+        }
+    }
 }
 
 template<typename TAction>
@@ -643,6 +661,11 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
 
     IrProgram program;
     program.SetWaveSize(options.waveSize);
+    if (!options.liftedOffsets.empty()) {
+        validateLiftedOffsets(decoded, cfg, options);
+        program.Metadata().liftedOffsets.assign(options.liftedOffsets.begin(), options.liftedOffsets.end());
+        program.Metadata().liftedOffsetValues.assign(options.liftedOffsets.size(), 0u);
+    }
     std::uint32_t windowBase = NumVectorRegs;
     std::uint32_t indexedReadBase = NumVectorRegs;
     std::uint32_t indexedWriteBase = NumVectorRegs;

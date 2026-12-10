@@ -117,6 +117,8 @@ private:
         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
         append(key, request.context.splitState.size());
         for (const auto word : request.context.splitState) append(key, word);
+        append(key, request.context.liftedOffsets.size());
+        for (const auto programCounter : request.context.liftedOffsets) append(key, programCounter);
     }
 
     static void appendMesh(std::vector<std::uint64_t>& key, const RecompileRequest& request) {

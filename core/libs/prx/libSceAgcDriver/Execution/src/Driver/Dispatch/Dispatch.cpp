@@ -7,6 +7,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetLift.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetTwins.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -391,6 +393,68 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }
 }
 
+namespace {
+
+bool LiftOffsetTwins() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_LIFT_OFFSET_TWINS");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+struct OffsetLiftState {
+    std::filesystem::path path = OffsetLiftRecordPath();
+    OffsetLiftPlanner planner{path.empty() ? OffsetLiftRecord{} : LoadOffsetLiftRecord(path)};
+    std::mutex mutex;
+};
+
+OffsetLiftState& offsetLift() {
+    static OffsetLiftState state;
+    return state;
+}
+
+void saveOffsetLiftRecord(OffsetLiftState& state) noexcept {
+    try {
+        if (state.path.empty() || !state.planner.Registry().TakeChanged()) return;
+        std::lock_guard lock(state.mutex);
+        if (!SaveOffsetLiftRecord(state.path, state.planner.Registry().Record())) std::fprintf(stderr, "[offset-lift] could not write the family record %s\n", state.path.string().c_str());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] could not write the family record (%s)\n", error.what());
+    }
+}
+
+std::vector<std::uint32_t> offsetLiftPlan(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address) {
+    if (!LiftOffsetTwins() || snapshot->type != 0) return {};
+    try {
+        auto& state = offsetLift();
+        auto result = state.planner.Plan(address, snapshot, codeOffset, std::span(snapshot->code).subspan(codeOffset));
+        saveOffsetLiftRecord(state);
+        if (result.failure) std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), result.failure->c_str());
+        if (result.announce) {
+            const auto totals = state.planner.Registry().Totals();
+            std::fprintf(stderr, "[offset-lift] 0x%llx: lifting %zu load offsets (families seen: %zu, from the record: %zu, widened: %zu)\n", static_cast<unsigned long long>(address), result.plan.size(), totals.families, totals.fromRecord, totals.widenings);
+        }
+        return std::move(result.plan);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), error.what());
+        return {};
+    }
+}
+
+void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address, const std::string& reason) noexcept {
+    try {
+        auto& state = offsetLift();
+        state.planner.Refuse(address, std::span(snapshot->code).subspan(codeOffset), reason.find("lift") != std::string::npos);
+        saveOffsetLiftRecord(state);
+        std::fprintf(stderr, "[offset-lift] 0x%llx: the lifted build failed (%s); building its family literal\n", static_cast<unsigned long long>(address), reason.c_str());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: could not refuse its family (%s)\n", static_cast<unsigned long long>(address), error.what());
+    }
+}
+
+}
+
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
     PerformanceTimer timing("Driver.Dispatch");
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
@@ -546,6 +610,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             return;
         }
     }
+    const auto liftPlan = offsetLiftPlan(registeredShader, codeOffset, address);
+    request.context.liftedOffsets = liftPlan;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static std::atomic<double> captureMs{0}, keyMs{0}, recompileMs{0}, deviceMs{0};
     static std::atomic<std::uint64_t> cacheHits{0};
@@ -790,6 +856,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             }
             timing.Mark("materialize");
+            static const bool traceTwins = std::getenv("APS5_TRACE_OFFSET_TWINS") != nullptr;
+            if (traceTwins) {
+                static OffsetTwinTable twins;
+                if (const auto line = twins.Note(address, request.shader.code)) std::fprintf(stderr, "%s\n", line->c_str());
+            }
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -804,6 +875,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             NoteDispatchDropped(address);
             return;
         } catch (const std::exception& error) {
+            if (!request.context.liftedOffsets.empty()) {
+                refuseOffsetLift(registeredShader, codeOffset, address, error.what());
+                if (resolving) throw;
+                dispatch(queue, packet, submission, indirectArguments);
+                return;
+            }
             if (resolving) throw;
             std::string dump;
             if (dumpShaders) {
