@@ -90,7 +90,39 @@ constexpr std::uint32_t NegExpected[Rows][Cases] = {
     {1u, 1u, 1u, 1u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
 };
 
-constexpr const char* Names[2][Cases] = {
+alignas(256) constexpr std::array<std::uint32_t, 84> ConstCode{
+    0x34020084u, 0x34060086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xd4890114u, 0x000208c1u, 0xd501000au, 0x00510280u,
+    0xd4890014u, 0x20020881u, 0xd501000bu, 0x00510280u, 0xd4890014u, 0x200208ffu, 0x80008001u, 0xd501000cu, 0x00510280u,
+    0xd4a90114u, 0x000208d0u, 0xd501000du, 0x00510280u, 0xd4a90114u, 0x200208c0u, 0xd501000eu, 0x00510280u, 0xd4a90114u,
+    0x000208ffu, 0x80008001u, 0xd501000fu, 0x00510280u, 0xd4810114u, 0x000208d0u, 0xd5010010u, 0x00510280u, 0xd4810014u,
+    0x20020880u, 0xd5010011u, 0x00510280u, 0xd4810114u, 0x000208ffu, 0x80008001u, 0xd5010012u, 0x00510280u, 0xd4c10014u,
+    0x200208c1u, 0xd5010013u, 0x00510280u, 0xd4c10114u, 0x20020881u, 0xd5010014u, 0x00510280u, 0xd4c10014u, 0x200208ffu,
+    0x80008001u, 0xd5010015u, 0x00510280u, 0xd4a10014u, 0x200208d0u, 0xd5010016u, 0x00510280u, 0xd4a10114u, 0x000208ffu,
+    0x80008001u, 0xd5010017u, 0x00510280u, 0xd4e10114u, 0x20020881u, 0xd5010018u, 0x00510280u, 0xd4e10014u, 0x200208ffu,
+    0x80008001u, 0xd5010019u, 0x00510280u, 0xe0781000u, 0x80010a03u, 0xe0781010u, 0x80010e03u, 0xe0781020u, 0x80011203u,
+    0xe0781030u, 0x80011603u, 0xbf810000u,
+};
+
+constexpr std::uint32_t ConstExpected[Rows][Cases] = {
+    {0u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u, 0u},
+    {0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 0u, 0u},
+    {0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+    {0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u},
+    {0u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+    {0u, 1u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u},
+};
+
+constexpr const char* Names[3][Cases] = {
     {
         "v_cmp_lt_i16_e64 abs0",
         "v_cmp_lt_i16_e64 abs1",
@@ -126,6 +158,24 @@ constexpr const char* Names[2][Cases] = {
         "v_cmp_lt_u64_e64 neg1",
         "v_cmp_lt_u64_e64 neg0",
         "v_cmp_lt_u64_e64 abs0 neg0",
+    },
+    {
+        "v_cmp_lt_i16_e64 -1 abs0",
+        "v_cmp_lt_i16_e64 1 neg0",
+        "v_cmp_lt_i16_e64 0x80008001 neg0",
+        "v_cmp_lt_u16_e64 -16 abs0",
+        "v_cmp_lt_u16_e64 64 abs0 neg0",
+        "v_cmp_lt_u16_e64 0x80008001 abs0",
+        "v_cmp_lt_i32_e64 -16 abs0",
+        "v_cmp_lt_i32_e64 0 neg0",
+        "v_cmp_lt_i32_e64 0x80008001 abs0",
+        "v_cmp_lt_u32_e64 -1 neg0",
+        "v_cmp_lt_u32_e64 1 abs0 neg0",
+        "v_cmp_lt_u32_e64 0x80008001 neg0",
+        "v_cmp_lt_i64_e64 -16 neg0",
+        "v_cmp_lt_i64_e64 0x80008001 abs0",
+        "v_cmp_lt_u64_e64 1 abs0 neg0",
+        "v_cmp_lt_u64_e64 0x80008001 neg0",
     },
 };
 
@@ -248,11 +298,40 @@ void TestDecodedModifiers() {
     }
 }
 
+void TestRefusedSdwa64BitCompares() {
+    struct Form {
+        const char* name;
+        std::uint32_t opcode;
+        bool refused;
+    };
+    constexpr std::array<Form, 4> Forms{{
+        {"v_cmp_lt_u32_sdwa", 0xc1u, false},
+        {"v_cmp_lt_i64_sdwa", 0xa1u, true},
+        {"v_cmp_lt_u64_sdwa", 0xe1u, true},
+        {"v_cmpx_lt_u64_sdwa", 0xf1u, true},
+    }};
+    constexpr std::uint32_t VopcEncoding = 0x7c000000u;
+    constexpr std::uint32_t SdwaSource = 0xf9u;
+    constexpr std::uint32_t Source1 = 5u;
+    constexpr std::uint32_t DwordSelectors = (6u << 24u) | (6u << 16u) | 4u;
+    for (const auto& form : Forms) {
+        const std::array<std::uint32_t, 2> words{VopcEncoding | (form.opcode << 17u) | (Source1 << 9u) | SdwaSource, DwordSelectors};
+        bool refused = false;
+        try {
+            ShaderRecompiler::DecodeRdnaInstruction(0u, words, 0u);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        Require(refused == form.refused, std::string(form.name) + (form.refused ? " must throw std::invalid_argument" : " must decode"));
+    }
+}
+
 }
 
 int main() {
     try {
         TestDecodedModifiers();
+        TestRefusedSdwa64BitCompares();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (device->Target().subgroupSize < Threads) {
@@ -261,6 +340,7 @@ int main() {
         }
         Check(*device, AbsCode, Names[0], AbsExpected);
         Check(*device, NegCode, Names[1], NegExpected);
+        Check(*device, ConstCode, Names[2], ConstExpected);
         std::puts("VOP3 integer compare source modifier tests passed");
         return 0;
     } catch (const std::exception& error) {

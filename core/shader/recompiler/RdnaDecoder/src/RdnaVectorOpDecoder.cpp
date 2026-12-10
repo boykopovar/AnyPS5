@@ -992,6 +992,16 @@ bool isVopcFloat64CompareOpcode(RdnaOpcode opcode) {
     }
 }
 
+bool isVopcInteger64CompareOpcodeId(std::uint32_t opcode) {
+    constexpr std::uint32_t CompareGroupMask = ~0x7u;
+    constexpr std::uint32_t SignedCompares = 0xa0u;
+    constexpr std::uint32_t SignedExecCompares = 0xb0u;
+    constexpr std::uint32_t UnsignedCompares = 0xe0u;
+    constexpr std::uint32_t UnsignedExecCompares = 0xf0u;
+    const std::uint32_t group = opcode & CompareGroupMask;
+    return group == SignedCompares || group == SignedExecCompares || group == UnsignedCompares || group == UnsignedExecCompares;
+}
+
 bool isVopcFloatCompareOpcode(RdnaOpcode opcode) {
     if (isVopcFloat64CompareOpcode(opcode)) {
         return true;
@@ -2508,7 +2518,7 @@ RdnaInstruction DecodeRdnaVopc(std::uint32_t programCounter, std::span<const std
 
     if (src0 == 249u) {
         instruction.op = lookupVectorOpcode(vopcOpcodes, opcode, "VOPC", opcode, "VOPC SDWA opcode is not implemented");
-        if (isVopcFloat64CompareOpcode(instruction.op)) {
+        if (isVopcFloat64CompareOpcode(instruction.op) || isVopcInteger64CompareOpcodeId(opcode)) {
             throw std::invalid_argument("VOPC SDWA modifier is not supported for opcode");
         }
         instruction.destination.kind = isVopcCompareExec(instruction.op) ? RdnaOperandKind::ExecLo : RdnaOperandKind::VccLo;
