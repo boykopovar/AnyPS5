@@ -57,6 +57,9 @@ int main() {
     VideoOutTestEnvironment environment;
     static_assert(StatusSize == 128, "the flip status is 128 bytes");
 
+    Require(Flip(-1, nullptr, "a null output with handle -1") == InvalidAddress, "a null output with handle -1 is not refused with the address error");
+    Require(Flip(UnknownHandle, nullptr, "a null output with an unknown handle") == InvalidAddress, "a null output with an unknown handle is not refused with the address error");
+
     int handle = 0;
     try {
         handle = sceVideoOutOpen(SystemUser, MainBus, 0, nullptr);
@@ -87,8 +90,6 @@ int main() {
     Require(Untouched(buffer, 0), "a closed handle wrote the output");
     Require(Pending(handle, "IsFlipPending on a closed handle") == InvalidHandle, "IsFlipPending on a closed handle is not refused with the handle error");
 
-    Require(Flip(-1, nullptr, "a null output with handle -1") == InvalidAddress, "a null output with handle -1 is not refused with the address error");
-    Require(Flip(UnknownHandle, nullptr, "a null output with an unknown handle") == InvalidAddress, "a null output with an unknown handle is not refused with the address error");
     Require(Flip(handle, nullptr, "a null output with a closed handle") == InvalidAddress, "a null output with a closed handle is not refused with the address error");
     const int second = sceVideoOutOpen(SystemUser, MainBus, 0, nullptr);
     Require(second > 0, "the second sceVideoOutOpen failed");
