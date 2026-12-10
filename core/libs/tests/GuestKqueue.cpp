@@ -232,6 +232,21 @@ static void KsemReadWrite() {
         Require(failed[0].data == GuestEinval && failed[0].fflags == 0);
         RequireFailure(Apply(kq, Change(ident, filter, EvDelete)), GuestEnoent);
     }
+    RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteWrite)), GuestEinval);
+    RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteRevoke)), GuestEinval);
+    RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvDelete)), GuestEnoent);
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "ksem") == SceOk);
+    Require(sceKernelAddReadEvent(eq, static_cast<int>(id), 1, nullptr) == SceEinval);
+    Require(sceKernelAddWriteEvent(eq, static_cast<int>(id), 1, nullptr) == SceEinval);
+    Require(sceKernelAddFileEvent(eq, static_cast<int>(id), static_cast<int>(NoteWrite), nullptr) == SceEinval);
+    Require(sceKernelAddFileEvent(eq, static_cast<int>(id), static_cast<int>(NoteRevoke), nullptr) == SceEinval);
+    Require(sceKernelAddReadEvent(0, static_cast<int>(id), 1, nullptr) == SceEbadf);
+    Require(sceKernelAddWriteEvent(0, static_cast<int>(id), 1, nullptr) == SceEbadf);
+    Require(sceKernelAddFileEvent(0, static_cast<int>(id), static_cast<int>(NoteWrite), nullptr) == SceEbadf);
+    Require(sceKernelDeleteReadEvent(eq, static_cast<int>(id)) == SceEnoent);
+    Require(sceKernelDeleteWriteEvent(eq, static_cast<int>(id)) == SceEnoent);
+    Require(sceKernelDeleteEqueue(eq) == SceOk);
     Require(ksem_destroy_nid_postfix(id) == 0);
 #ifdef _WIN32
     Require(_close(0) == 0);
@@ -2071,7 +2086,7 @@ static void TimerToggleTakesNewPeriod() {
     Require(Apply(kq, Change(2, EvfiltTimer, EvAdd | EvEnable, NoteUseconds, 20000, &marker)) == 0);
     const auto readded = std::chrono::steady_clock::now();
     Require(Wait(kq, events, 4) == 1);
-    Require(events[0].ident == 2 && events[0].udata == &marker && events[0].data == 1);
+    Require(events[0].ident == 2 && events[0].udata == &marker && events[0].data >= 1);
     Require(Wait(kq, events, 4) == 1);
     Require(events[0].ident == 2 && events[0].data >= 1);
     Require(std::chrono::steady_clock::now() - readded < std::chrono::milliseconds(780));

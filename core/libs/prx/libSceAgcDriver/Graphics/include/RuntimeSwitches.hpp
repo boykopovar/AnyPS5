@@ -42,6 +42,7 @@ enum class RuntimeSwitch : std::size_t {
     NoHashedRecordIndices,
     WindowSelects,
     BindlessKeepRecent,
+    SplitWaveGroups,
     Count,
 };
 

@@ -18,7 +18,7 @@ import package_headers
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_FILES = ("index.html", "app.css", "app.mjs", "archive.mjs", "batch.mjs", "failure-report.mjs", "i18n.mjs", "output-directory.mjs", "worker.mjs",
-             "native/relinker_wasm.mjs", "native/relinker_wasm.wasm")
+             "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "LICENSE")
 
 
 def resolve_release_path(path):
@@ -455,8 +455,8 @@ def package_web(build, output, version, revision):
         raise ValueError("Web release revision must be a full commit SHA")
     epoch = package_headers.source_date_epoch()
     source = build / "web"
-    for name in WEB_FILES:
-        file = source / name
+    entries = [((ROOT if name == "LICENSE" else source) / name, name) for name in WEB_FILES]
+    for file, _ in entries:
         if not file.is_file() or file.stat().st_size == 0:
             raise RuntimeError(f"Missing or empty web release file: {file}")
     name = f"web-{version}.zip"
@@ -467,8 +467,8 @@ def package_web(build, output, version, revision):
     with tempfile.TemporaryDirectory(prefix=".release-", dir=output) as temporary:
         asset = Path(temporary) / name
         with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
-            for file in WEB_FILES:
-                add_zip_file(archive, source / file, file, epoch)
+            for file, member in entries:
+                add_zip_file(archive, file, member, epoch)
             manifest = "web-release.json" if epoch is None else dated_zip_info("web-release.json", epoch)
             archive.writestr(manifest, json.dumps({"tag": version, "revision": revision}) + "\n")
         asset.replace(destination)
