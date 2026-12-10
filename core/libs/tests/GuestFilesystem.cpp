@@ -943,6 +943,10 @@ static void TestPathResolutionKeepsErrno() {
     auto* stream = fopen_nid_postfix("/resolution-errno/stream.bin", "w");
     Require(stream != nullptr && errno == Untouched);
     Require(fclose_nid_postfix(stream) == 0);
+    errno = Untouched;
+    auto* directory = fopen_nid_postfix("/resolution-errno", "r");
+    Require(directory != nullptr && errno == Untouched);
+    Require(fclose_nid_postfix(directory) == 0);
     RemovePathAlias_nid_no_patch("/resolution-errno");
     std::filesystem::remove_all(root);
 }

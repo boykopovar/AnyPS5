@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import codecs
 import collections
 import gzip
 import heapq
@@ -10,6 +11,7 @@ import os
 import re
 import sys
 import zlib
+from io import BufferedReader, TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -184,6 +186,7 @@ class Trace:
         self.threads = {}
         self.slices = collections.defaultdict(list)
         self.presents = []
+        self.window_end = None
         self.folded = collections.defaultdict(list)
         self.batched = []
         self.losses = []
@@ -234,6 +237,8 @@ class Trace:
                 tid = _event_tid(event, index)
                 self.folded[tid].append((_event_number(event, "ts", index),
                     sum(_event_value(value, "args value", index) for value in _event_args(event, index).values())))
+            elif phase == "i" and event.get("name") == "present window end":
+                self.window_end = _event_number(event, "ts", index)
         self.presents.sort(key=lambda present: present[0])
         for slices in self.slices.values():
             slices.sort(key=lambda entry: (entry[0], -entry[1]))
@@ -261,8 +266,16 @@ class Trace:
     def name(self, tid):
         return self.threads.get(tid, f"tid {tid}")
 
+    def frame_boundaries(self):
+        bounds = [ts for ts, _ in self.presents]
+        if self.window_end is not None:
+            bounds.append(self.window_end)
+        return bounds
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
+        if end is None:
+            end = self.window_end
         if end is None:
             end = starts[-1] if starts else 0.0
         bounds = [start for start in starts if start < end] + [end]
@@ -270,8 +283,13 @@ class Trace:
 
 
 def load_trace(path):
-    opener = gzip.open if str(path).lower().endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig") as handle:
+    compressed = str(path).lower().endswith(".gz")
+    opener = gzip.open if compressed else open
+    with opener(path, "rb") as source, TextIOWrapper(
+        BufferedReader(source) if compressed else source, encoding="utf-8-sig"
+    ) as handle:
+        if handle.buffer.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            handle.reconfigure(encoding="utf-16")
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -294,28 +312,31 @@ def resolve_summary_path(path):
     return resolved
 
 
-def load_summary_lines(path, numbered=False, label=None):
+def _iter_summary_records(path, label=None):
     display = label if label is not None else path
     try:
-        text = Path(path).read_text(encoding="utf-8-sig")
+        with Path(path).open(encoding="utf-8-sig") as handle:
+            for number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line, object_pairs_hook=unique_json_object)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
+                except RecursionError as error:
+                    raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
+                except ValueError as error:
+                    raise ValueError(f"{display}:{number}: {error}") from error
+                if not isinstance(record, dict):
+                    raise ValueError(f"{display}:{number}: summary record must be an object")
+                yield number, record
     except UnicodeDecodeError as error:
         raise ValueError(f"{display}: {error}") from error
-    records = []
-    for number, line in enumerate(text.split("\n"), 1):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line, object_pairs_hook=unique_json_object)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
-        except RecursionError as error:
-            raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
-        except ValueError as error:
-            raise ValueError(f"{display}:{number}: {error}") from error
-        if not isinstance(record, dict):
-            raise ValueError(f"{display}:{number}: summary record must be an object")
-        records.append((number, record) if numbered else record)
-    return records
+
+
+def load_summary_lines(path, numbered=False, label=None):
+    records = _iter_summary_records(path, label=label)
+    return list(records) if numbered else [record for _, record in records]
 
 
 def load_summary(path, trace_path):
@@ -327,14 +348,17 @@ def load_summary(path, trace_path):
             return None
         candidate = resolve_summary_path(hint)
     label = Path(path) if path else hint
-    lines = load_summary_lines(candidate, label=label)
     name = Path(trace_path).name
     alternate = name[:-3] if name.lower().endswith(".gz") else name + ".gz"
-    for filename in (name, alternate):
-        for line in reversed(lines):
-            if line.get("trace") == filename:
-                return line
-    return None
+    exact = None
+    alias = None
+    for _, record in _iter_summary_records(candidate, label=label):
+        trace = record.get("trace")
+        if trace == name:
+            exact = record
+        elif trace == alternate:
+            alias = record
+    return exact if exact is not None else alias
 
 
 def load_stacks(path):
@@ -845,7 +869,7 @@ def main(arguments=None):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("trace", help="aps5-trace-*.json.gz (or .json), or a .jsonl summary file with APS5_TRACE_SUMMARY_EVERY lines")
-    parser.add_argument("--summary", help="file with the summary line (default: aps5-summary.jsonl next to the trace)")
+    parser.add_argument("--summary", help="require a matching record in this file (default: try aps5-summary.jsonl next to the trace)")
     parser.add_argument("--stacks", help="collapsed-stack file of APS5_SAMPLE_WORKER (<file stem>.collapsed.txt)")
     parser.add_argument("--thread", action="append", default=[], metavar="NAME",
                         help="include event tracks with this exact thread name; repeat to select several tracks")
@@ -885,6 +909,8 @@ def main(arguments=None):
     if options.thread:
         trace.select_threads(options.thread)
     summary = load_summary(options.summary, options.trace)
+    if options.summary and summary is None:
+        parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:

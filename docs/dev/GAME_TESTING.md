@@ -23,6 +23,7 @@ onto a different target. Exit status 1 lists differences to review. Status 2 mea
   - Linux: `relinker --registry src/eboot.elf app.elf`
   - Windows: `relinker --windows --registry src/eboot.elf app.exe`. Without `--windows` the output is an ELF file whatever its name, and Windows refuses to start it (exit code 216, "not compatible with the version of Windows").
   - macOS: `relinker --macos --registry --to-rosetta src/eboot.elf app` on Apple silicon with Rosetta. Use `--to-intel` on Intel Macs. `tools/title_run.py` selects these flags for local smoke runs when the build contains the macOS runtime libraries.
+  - `tools/unwrap_self.py --verbose <input> <output>` also prints the container size, the offset of the inner ELF and the numbers of program headers and SELF records, then one line per program header with its type, virtual address, file size and new file offset, adding the old offset when the segment moved. A refused container, or an error reading the input or writing the output, exits with status 2.
 - A dump whose `app0` holds `ampr_assets.index` and `ampr_assets-*.pak` was repacked for [ampr_emu](https://github.com/drakmor/ampr_emu): the packed files were removed from `app0`, and only ampr_emu reads the packs. Restore them first with ampr_emu's `tools/ampr_pack.py unpack --index app0/ampr_assets.index --output <dir>` and copy the files missing from `app0`. Without them a Unity title stops at start-up on the missing `Media/Resources/unity default resources`.
 - Convert every module the title loads from its own folders (`sce_module/`, `Media/Modules/`, `Media/Plugins/`). Unity titles need `--module-dir Media/Modules --module-dir Media/Plugins`. The relinker writes each converted module as `<name>.guest.prx` into `app0/` beside the output, in the module's own folder, and lists it in the `Arrange the files like this` tree it prints. Keep the original `.prx` next to it.
 - `libs/` holds only AnyPS5's own libraries, from `build/core/libs/libs` (not `unpatched/`). A game module placed there fails to load (error 193 on Windows). A self-built `libs/` on Windows also needs `libgcc_s_seh-1.dll`, `libstdc++-6.dll` and `libwinpthread-1.dll` from the toolchain's `mingw64/bin`, or every library fails with error 126 ([USAGE](../user/USAGE.md#runtime-layout)).
@@ -116,6 +117,7 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
   The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.
   A comparison without frame selectors also needs at least one complete frame in each capture. If it reports that
   none were recorded, collect a longer window with at least two presents before retrying.
+  `trace_timeline.py --width <pixels>` sets the width in pixels of the time axis of the HTML page; it defaults to 1000.
   `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
 ## Measuring performance
@@ -168,6 +170,8 @@ python tools/title_run.py compare baseline/summary.json candidate/summary.json
 ```
 
 The table groups saved outcomes by title and by cold or warm run label. A run with no recognized label appears under `unknown`. FPS samples, medians and ranges use only rendering runs with a recorded FPS. Missing titles are listed on the side where they were absent. Use `--json` to retain the outcome order in each group. Compare runs made on the same machine with matched content, settings and scenes.
+
+A run of `tools/title_run.py` that writes these summaries also takes two options that `compare` does not accept. `--titles <file>` reads another title catalog in place of `tools/titles.json`, also for `--smoke`. `--note <text>` is stored as `build.note` in `summary.json`, and a smoke run also prints it on the first line of `summary.md` after the commit ID (and `(dirty)` for a modified tree), for example `--note "main + #6814"`.
 
 ## Clean window captures
 

@@ -464,6 +464,80 @@ void TestReadBioLifecycle() {
     SSL_CTX_free_nid_postfix(context);
 }
 
+struct TestAeadContext {
+    const void* aead;
+    void* state;
+};
+
+struct TestAeadMethod {
+    unsigned char lengths[4];
+    void* init;
+    void (APS5_VABI* cleanup)(TestAeadContext* context);
+    void* seal;
+    void* open;
+};
+
+int aeadCleanups = 0;
+
+void APS5_VABI CleanupAead(TestAeadContext* context) {
+    Require(context->state == &aeadCleanups, "AEAD cleanup receives its context");
+    ++aeadCleanups;
+}
+
+const TestAeadMethod CleaningAead{{}, nullptr, CleanupAead, nullptr, nullptr};
+const TestAeadMethod FaultingAead{{}, nullptr, nullptr, nullptr, nullptr};
+
+void* NewAeadContext(const TestAeadMethod* method) {
+    auto* context = static_cast<TestAeadContext*>(AllocateZeroed(1, sizeof(TestAeadContext) + 32));
+    context->aead = method;
+    context->state = &aeadCleanups;
+    return context;
+}
+
+void FillCipherState(LibreSslSsl* ssl, const TestAeadMethod* writeMethod) {
+    ssl->encReadCtx = EVP_CIPHER_CTX_new_nid_postfix();
+    ssl->readHash = EVP_MD_CTX_create_nid_postfix();
+    ssl->internal->encWriteCtx = EVP_CIPHER_CTX_new_nid_postfix();
+    ssl->internal->writeHash = EVP_MD_CTX_create_nid_postfix();
+    ssl->internal->aeadReadCtx = NewAeadContext(&CleaningAead);
+    ssl->internal->aeadWriteCtx = writeMethod ? NewAeadContext(writeMethod) : AllocateZeroed(1, sizeof(TestAeadContext));
+    Require(ssl->encReadCtx && ssl->readHash && ssl->internal->encWriteCtx && ssl->internal->writeHash, "live cipher state");
+}
+
+bool CipherStateCleared(const LibreSslSsl* ssl) {
+    return !ssl->encReadCtx && !ssl->readHash && !ssl->internal->encWriteCtx && !ssl->internal->writeHash &&
+        !ssl->internal->aeadReadCtx && !ssl->internal->aeadWriteCtx;
+}
+
+void TestClearCipherState() {
+    LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslSsl* ssl = SSL_new_nid_postfix(context);
+    Require(context != nullptr && ssl != nullptr, "cipher state SSL");
+    const int empty = allocations;
+    FillCipherState(ssl, nullptr);
+    aeadCleanups = 0;
+    SSL_set_connect_state_nid_postfix(ssl);
+    Require(CipherStateCleared(ssl) && allocations == empty && aeadCleanups == 1, "SSL_set_connect_state frees the cipher, AEAD and hash contexts");
+    SSL_set_connect_state_nid_postfix(ssl);
+    Require(CipherStateCleared(ssl) && allocations == empty, "SSL_set_connect_state without cipher state");
+
+    FillCipherState(ssl, &FaultingAead);
+    Require(ThrowsRuntimeError([&] { SSL_set_connect_state_nid_postfix(ssl); }, "faults on"), "an EVP_AEAD without cleanup faults");
+    Require(!ssl->encReadCtx && !ssl->internal->encWriteCtx && !ssl->internal->aeadReadCtx && ssl->internal->aeadWriteCtx, "contexts before the faulting AEAD are released");
+    static_cast<TestAeadContext*>(ssl->internal->aeadWriteCtx)->aead = &CleaningAead;
+
+    aeadCleanups = 0;
+    SSL_free_nid_postfix(ssl);
+    Require(aeadCleanups == 1, "SSL_free cleans the remaining AEAD context");
+    ssl = SSL_new_nid_postfix(context);
+    Require(ssl != nullptr, "second cipher state SSL");
+    FillCipherState(ssl, &CleaningAead);
+    aeadCleanups = 0;
+    SSL_free_nid_postfix(ssl);
+    Require(aeadCleanups == 2, "SSL_free cleans both AEAD contexts");
+    SSL_CTX_free_nid_postfix(context);
+}
+
 }
 
 int main() {
@@ -489,6 +563,7 @@ int main() {
     TestUnattached();
     TestAttachedControls();
     TestReadBioLifecycle();
+    TestClearCipherState();
     Require(allocations == 0, "every allocation is released");
     return 0;
 }
