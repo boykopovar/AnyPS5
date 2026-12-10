@@ -546,12 +546,12 @@ void ClearAeadContext(void*& slot, const char* function) {
     if (copy.aead) {
         const auto method = ReadGuestPreservingErrno<AeadMethod>(copy.aead, function, "unreadable EVP_AEAD");
         if (!method.cleanup) GuestFault_nid_no_patch(function);
-        method.cleanup(context);
-        const void* cleared = nullptr;
         const int savedErrno = errno;
-        const bool written = GuestCopyOut_nid_no_patch(&context->aead, &cleared, sizeof(cleared));
+        const bool writable = GuestWritable_nid_no_patch(&context->aead, sizeof(context->aead));
         errno = savedErrno;
-        if (!written) throw std::invalid_argument(std::string(function) + ": unwritable AEAD context");
+        if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable AEAD context");
+        method.cleanup(context);
+        context->aead = nullptr;
     }
     free_nid_postfix(context);
     slot = nullptr;
