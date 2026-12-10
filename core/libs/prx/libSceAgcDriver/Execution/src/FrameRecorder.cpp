@@ -435,6 +435,11 @@ void FrameRecorder::stopAfterFailure(std::exception_ptr error) noexcept {
         if (state == State::Waiting) {
             GuestMemory::SetOwnStoreCompare(false);
             GuestMemory::SetLeftWatchCompare(false);
+            if (writer == nullptr) return;
+            writer.reset();
+            state = State::Done;
+            std::fprintf(stderr, "[frame-capture] the capture failed while starting and was not finished (%s)\n", failureReason(error).c_str());
+            return;
         }
         if (writer != nullptr) stop(failureReason(error).c_str());
     } catch (const std::exception& failure) {
