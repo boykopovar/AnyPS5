@@ -776,7 +776,7 @@ bool lookupChangedTests(Context context) {
 
 bool demandBudgetForTest() {
     const char* value = std::getenv("APS5_TEXTURE_BUDGET_DEMAND");
-    return value != nullptr && *value != '\0' && *value != '0';
+    return value == nullptr || *value != '0';
 }
 
 void reportedBudgetTests(const Context& context) {

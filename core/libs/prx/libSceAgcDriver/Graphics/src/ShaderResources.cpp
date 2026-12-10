@@ -813,7 +813,7 @@ std::uint64_t forcedCacheBudget() {
 bool demandBudget() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_TEXTURE_BUDGET_DEMAND");
-        return text != nullptr && *text != '\0' && *text != '0';
+        return text == nullptr || *text != '0';
     }();
     return enabled;
 }
