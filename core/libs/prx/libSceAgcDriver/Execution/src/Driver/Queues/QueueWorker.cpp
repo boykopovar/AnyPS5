@@ -133,7 +133,9 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
                 driver.forgetUnfinishedWrites(driver.workers.at(0), labelWrites);
                 const auto found = std::find(driver.queue0Uncommitted.begin(), driver.queue0Uncommitted.end(), received);
                 if (found != driver.queue0Uncommitted.end()) driver.queue0Uncommitted.erase(found);
-                notify = driver.idleWaiters != 0 || driver.orderHolders.load(std::memory_order_acquire) != 0 || completionsPending();
+                const bool storesPending = driver.queue0Uncommitted.empty() && Graphics::StorageTexture::AnyPending();
+                if (storesPending) driver.idleEpoch.fetch_add(1, std::memory_order_release);
+                notify = storesPending || driver.idleWaiters != 0 || driver.orderHolders.load(std::memory_order_acquire) != 0 || completionsPending();
             }
             if (notify) driver.changed.notify_all();
         }
@@ -228,7 +230,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 if (traceGpu && pending.empty()) std::fprintf(stderr, "[gpu] %.1f idle queue=0x%x\n", TraceMs(), id);
                 const auto ready = [&] { return failure || stopping || !pending.empty(); };
                 const auto allQueuesIdle = [&] {
-                    return runningWorkers.load(std::memory_order_acquire) == 0
+                    return runningWorkers.load(std::memory_order_acquire) == 0 && queue0Uncommitted.empty()
                         && std::all_of(workers.begin(), workers.end(), [](const auto& item) { return item.second.pending.empty(); });
                 };
                 const auto idleResultsPending = [&] {

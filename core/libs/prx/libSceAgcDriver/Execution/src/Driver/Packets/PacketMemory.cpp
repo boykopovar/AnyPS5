@@ -387,7 +387,7 @@ bool Driver::copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint
 bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
     if (opcode != 0x50 || queue != 0 || packet.size() < 7 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
     const auto source = ((packet[1] >> 29u) & 3u) | ((packet[6] >> 24u) & 4u) | ((packet[6] >> 25u) & 8u);
-    if (Pm4::DmaDestination(packet) == Pm4::DmaSelectGds && gdsWritesPending(packet, device.Load().get())) return false;
+    if (Pm4::DmaDestination(packet) == Pm4::DmaSelectGds && (DrawPipeline::Queue0().OverlapsExcept(DrawPipeline::CommitKind::DmaWrite, Pm4::GdsAddress() + packet[4], Pm4::DmaBytes(packet)) || gdsWritesPending(packet, device.Load().get()))) return false;
     constexpr std::size_t immediateLimit = std::size_t{16} << 20u;
     constexpr std::size_t gpuStoreLimit = 65536;
     if (source == 2 && Pm4::DmaBytes(packet) > gpuStoreLimit && Pm4::DmaDestination(packet) != Pm4::DmaSelectGds) {
