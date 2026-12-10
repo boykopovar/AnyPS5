@@ -2012,6 +2012,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             std::size_t capped = 0;
             std::uint64_t releasing = 0;
             auto scan = cache.entries.end();
+            if (scan == cache.entries.begin()) storageBudget(context, std::max(cache.bytes + entry.accounted, StorageTexture::LiveBudgetBytes()));
             while (scan != cache.entries.begin()) {
                 const auto cachedAndNew = cache.bytes + entry.accounted;
                 const auto live = StorageTexture::LiveBudgetBytes();
