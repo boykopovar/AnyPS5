@@ -313,7 +313,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         }, [] {
             RunHook(PreparationStarted);
             if (Prebuilds().closed.load(std::memory_order_acquire)) throw std::runtime_error("the skipped dispatch prebuilds are closed");
-        });
+        }, localDevice);
         const auto& snapshot = *shader;
         require(snapshot.type == 0, "compute program refers to a non-compute shader");
         const auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
