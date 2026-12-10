@@ -7,6 +7,7 @@ configure_windows_unwind(agc_recorder_batch_fences_tests)
 if(BUILD_TESTING)
     set_target_properties(agc_recorder_batch_fences_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_recorder_batch_fences COMMAND agc_recorder_batch_fences_tests)
+    set_tests_properties(agc_recorder_batch_fences PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_recorder_batch_fences PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
