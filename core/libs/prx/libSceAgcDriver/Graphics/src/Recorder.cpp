@@ -5831,11 +5831,15 @@ bool Recorder::Reap() {
     return inFlight.empty();
 }
 
-void Recorder::ReapForSubmission() {
+std::exception_ptr Recorder::ReapForSubmission() {
     Reap();
-    if (GuestMemory::GpuMutex().HeldByThisThread() && Active() == this && storageReclaimRequested) {
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
         storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
     }
+    return nullptr;
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
