@@ -476,7 +476,9 @@ void ValidateSampleMask(const Context& context, const State& state, std::span<co
     if (!SampleMaskAfterEarlyTests(context, state, shaders)) return;
     const auto full = (1u << state.samples) - 1u;
     Require(std::ranges::all_of(state.quadSampleMask, [&](std::uint16_t mask) { return (mask & full) == 0u || (mask & full) == full; }), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported when it removes some but not all samples of a pixel: the early tests would run the program for a pixel whose kept samples all fail them");
-    Require(!DepthStencilWrites(state), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported for this draw that writes depth or stencil: the early tests would write them for the masked pixels");
+    if (!DepthStencilWrites(state)) return;
+    const auto refusal = MaskedDepthRestoreRefusal(context, state);
+    Require(refusal.empty(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported for this draw that writes depth or stencil: the early tests write them for the masked pixels, and " + refusal);
 }
 
 void ValidateLeadingSamples(const State& state, std::span<const CompiledShader> shaders) {
@@ -1014,7 +1016,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const auto invocations = state.stages.vertexWaveSize == 64u && context.subgroup.subgroupSize == 32u ? mesh.threadsPerGroup / 2u : mesh.threadsPerGroup;
         ValidateMeshLimits(context, mesh, invocations);
     }
-    const auto pushStages = PushConstantStages(shaders);
+    const auto pushStages = DrawPushStages(PushConstantStages(shaders), state.tessellationCapture != nullptr && !state.stages.mesh);
     Require(pushStages == 0 || context.limits.maxPushConstantsSize >= PushBlockBytes(dynamicRendering), "graphics push constant range exceeds device limit");
     if (dynamicRendering) {
         for (const auto& shader : shaders) Require(shader.program->pushConstants.empty() || (shader.pushConstantOffset >= PipelinePushSlotBytes) == (shader.stage == ShaderRecompiler::ShaderStage::Fragment), "a stage's push constants lie outside its push constant slot");
@@ -1665,7 +1667,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, state.meshLayerBase);
     append(key, state.meshLayerCount);
-    append(key, PushConstantStages(shaders));
+    append(key, DrawPushStages(PushConstantStages(shaders), state.tessellationCapture != nullptr && !state.stages.mesh));
     append(key, BindlessHeapStages(shaders));
     append(key, input.bindings.size());
     static_assert(sizeof(VkVertexInputBindingDescription) == 3 * sizeof(std::uint32_t) && offsetof(VkVertexInputBindingDescription, binding) == 0 && offsetof(VkVertexInputBindingDescription, stride) == 4 && offsetof(VkVertexInputBindingDescription, inputRate) == 8 && sizeof(VkVertexInputRate) == sizeof(std::uint32_t));

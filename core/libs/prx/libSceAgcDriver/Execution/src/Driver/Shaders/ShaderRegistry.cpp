@@ -16,6 +16,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
 #include "CompiledVariant.hpp"
+#include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -2514,12 +2515,20 @@ public:
         {
             std::unique_lock lock(mutex);
             if (threads != 0 && !closed) {
-                const auto sequence = ++submitted;
-                if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
-                else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
+                const auto sequence = submitted + 1;
+                const auto position = unfinished.insert(sequence).first;
+                auto owner = owned.end();
+                try {
+                    if (prepared != nullptr) owner = owned.emplace(prepared, sequence);
+                    if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
+                    else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
+                } catch (...) {
+                    if (owner != owned.end()) owned.erase(owner);
+                    unfinished.erase(position);
+                    throw;
+                }
+                submitted = sequence;
                 if (program != 0) waitingPrograms.fetch_add(1, std::memory_order_relaxed);
-                unfinished.insert(sequence);
-                if (prepared != nullptr) owned.emplace(prepared, sequence);
                 lock.unlock();
                 ready.notify_one();
                 return;
@@ -2768,13 +2777,13 @@ std::uint64_t RegistrationPrepareCommitBudgetBytes() {
 
 bool RegistrationPrepareWithinMemoryBudget() {
     const auto privateBytes = ReadProcessPrivateBytes();
-    return !privateBytes || RegistrationPreparationAllowed(*privateBytes, RegistrationPrepareCommitBudgetBytes());
+    return !privateBytes || RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(*privateBytes, ShaderRecompiler::ShaderDiskCache::MappedBytes()), RegistrationPrepareCommitBudgetBytes());
 }
 
 void LogRegistrationPrepareDeferred() {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true, std::memory_order_relaxed)) return;
-    APS5_LOG_OUT("%s", "process private memory reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
+    APS5_LOG_OUT("%s", "process private memory and mapped shader cache files reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
 }
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
@@ -3061,6 +3070,7 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     }
     for (auto& stage : prepared) {
         if (stage.entry.handle == nullptr) continue;
+        ShaderRecompiler::ReleaseUndrawnResourcePlan(*stage.entry.handle);
         const auto& entries = transaction.Read(*stage.snapshot).entries;
         const auto duplicate = std::ranges::any_of(entries, [&](const auto& existing) { return existing.codeOffset == stage.entry.codeOffset && existing.handle->artifact == stage.entry.handle->artifact; });
         if (!duplicate) transaction.Edit(*stage.snapshot).entries.push_back(std::move(stage.entry));
