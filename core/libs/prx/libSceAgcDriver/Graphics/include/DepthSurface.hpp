@@ -160,6 +160,12 @@ struct HtileHiZPatchStatistics {
     std::uint64_t registered = 0;
     std::uint64_t taken = 0;
     std::uint64_t kept = 0;
+    std::uint64_t bindNone = 0;
+    std::uint64_t bindUncovered = 0;
+    std::uint64_t bindNewer = 0;
+    std::uint64_t bindUnexpressed = 0;
+    std::uint64_t bindStoreRefused = 0;
+    std::uint64_t bindNative = 0;
 };
 HtileHiZPatchStatistics HtileHiZPatchCounts();
 void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear);

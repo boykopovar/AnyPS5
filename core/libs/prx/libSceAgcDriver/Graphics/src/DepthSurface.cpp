@@ -4193,7 +4193,21 @@ struct HiZPatchCounters {
     std::atomic<std::uint64_t> registered{0};
     std::atomic<std::uint64_t> taken{0};
     std::atomic<std::uint64_t> kept{0};
+    std::atomic<std::uint64_t> bindNone{0};
+    std::atomic<std::uint64_t> bindUncovered{0};
+    std::atomic<std::uint64_t> bindNewer{0};
+    std::atomic<std::uint64_t> bindUnexpressed{0};
+    std::atomic<std::uint64_t> bindStoreRefused{0};
+    std::atomic<std::uint64_t> bindNative{0};
+    std::atomic<std::uint32_t> bindExamples{0};
     std::atomic<std::int64_t> lastReport{0};
+    struct Range {
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+        std::uint64_t patches = 0;
+    };
+    std::mutex rangesMutex;
+    std::vector<Range> ranges;
 };
 
 HiZPatchCounters& hiZPatchCounters() {
@@ -4208,6 +4222,89 @@ void reportHiZPatches() {
     if (nowMs - last < 10000 || !counters.lastReport.compare_exchange_strong(last, nowMs)) return;
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
     AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu, from current memory with no write pending %llu; unknown: %llu no pending write (memory guarded or unreadable), %llu other pending writes; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE (%llu of them found it not cleared)\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.fromCurrent), count(counters.noPending), count(counters.unknown), count(counters.registered), count(counters.taken), count(counters.kept));
+    std::string ranges;
+    {
+        std::lock_guard lock(counters.rangesMutex);
+        for (const auto& range : counters.ranges) {
+            char text[96];
+            std::snprintf(text, sizeof(text), "%s0x%llx+0x%zx x%llu", ranges.empty() ? "" : ", ", static_cast<unsigned long long>(range.address), range.bytes, static_cast<unsigned long long>(range.patches));
+            ranges += text;
+        }
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-states at depth binds (cumulative): reads of the HTILE with a write pending: %llu with no Hi-Z after-state over it, %llu whose registered range does not cover the bind's HTILE, %llu after a newer write over it, %llu not expressible for the target, %llu whose GPU store was refused; %llu binds routed to a native depth owner with one registered and a write pending; patches per range: %s\n", count(counters.bindNone), count(counters.bindUncovered), count(counters.bindNewer), count(counters.bindUnexpressed), count(counters.bindStoreRefused), count(counters.bindNative), ranges.empty() ? "none" : ranges.c_str());
+}
+
+void noteHiZPatchRange(const HtileClearedHiZPatch& patch) {
+    auto& counters = hiZPatchCounters();
+    std::lock_guard lock(counters.rangesMutex);
+    const auto found = std::ranges::find_if(counters.ranges, [&](const auto& range) { return range.address == patch.address && range.bytes == patch.bytes; });
+    if (found != counters.ranges.end()) {
+        ++found->patches;
+        return;
+    }
+    constexpr std::size_t KeptRanges = 16;
+    if (counters.ranges.size() >= KeptRanges) return;
+    counters.ranges.push_back({patch.address, patch.bytes, 1u});
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patch range %zu: 0x%llx+0x%zx (%s, value 0x%08x)\n", counters.ranges.size(), static_cast<unsigned long long>(patch.address), patch.bytes, patch.keepLow12 ? "keep-low-12" : "whole-word", patch.value);
+}
+
+std::optional<HtileMaskWrite> hiZMaskOver(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    std::optional<HtileMaskWrite> found;
+    std::lock_guard lock(htileMasksMutex());
+    for (const auto& write : htileMasks()) {
+        if (write.recorderId == recorder.Id() && write.clear.fromHiZPatch && write.clear.address < address + bytes && address < write.clear.address + write.clear.bytes) found = write;
+    }
+    return found;
+}
+
+void exampleHiZBind(const char* reason, const DepthTarget& target, std::size_t bytes, const HtileMaskWrite& write, std::uint64_t newest) {
+    if (hiZPatchCounters().bindExamples.fetch_add(1u, std::memory_order_relaxed) >= 8u) return;
+    const auto& clear = write.clear;
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-state not taken at a depth bind: %s; bind HTILE 0x%llx+0x%zx (stencil %d, first slice %u, samples %u), registered 0x%llx+0x%zx on note %llu (mask 0x%08x value 0x%08x, from %s), newest note over the bind's HTILE %llu\n", reason, static_cast<unsigned long long>(target.htileAddress), bytes, target.htileStencil ? 1 : 0, static_cast<unsigned>(target.firstSlice), static_cast<unsigned>(target.samples), static_cast<unsigned long long>(clear.address), clear.bytes, static_cast<unsigned long long>(write.note), clear.mask, clear.value, clear.fromCurrent ? "current memory" : "a pending fill or mask clear", static_cast<unsigned long long>(newest));
+}
+
+void noteHiZBindRead(const Recorder& recorder, const DepthTarget& target, std::size_t bytes, bool storeRefused) {
+    auto& counters = hiZPatchCounters();
+    const auto write = hiZMaskOver(recorder, target.htileAddress, bytes);
+    if (!write.has_value()) {
+        counters.bindNone.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    const auto newest = recorder.NewestWriteNote(target.htileAddress, bytes);
+    const char* reason = nullptr;
+    if (write->clear.address > target.htileAddress || write->clear.address + write->clear.bytes < target.htileAddress + bytes) {
+        counters.bindUncovered.fetch_add(1u, std::memory_order_relaxed);
+        reason = "the registered range does not cover the bind's HTILE";
+    } else if (write->note != newest) {
+        counters.bindNewer.fetch_add(1u, std::memory_order_relaxed);
+        reason = "a newer write over the HTILE";
+    } else if (storeRefused) {
+        counters.bindStoreRefused.fetch_add(1u, std::memory_order_relaxed);
+        reason = "the GPU store of the expanded words was refused";
+    } else {
+        counters.bindUnexpressed.fetch_add(1u, std::memory_order_relaxed);
+        reason = "not expressible for this target";
+    }
+    exampleHiZBind(reason, target, bytes, *write, newest);
+    reportHiZPatches();
+}
+
+void noteHiZNativeBind(const Context& context, const DepthTarget& target) {
+    if (target.htileAddress == 0u) return;
+    const auto* recorder = RecorderFor(context);
+    if (recorder == nullptr) return;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
+    const auto write = hiZMaskOver(*recorder, target.htileAddress, bytes);
+    if (!write.has_value()) return;
+    std::uint64_t newest = 0;
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        if (!recorder->PendingWriteOverlaps(target.htileAddress, bytes)) return;
+        newest = recorder->NewestWriteNote(target.htileAddress, bytes);
+    }
+    hiZPatchCounters().bindNative.fetch_add(1u, std::memory_order_relaxed);
+    exampleHiZBind("routed to a native depth owner", target, bytes, *write, newest);
+    reportHiZPatches();
 }
 
 std::optional<HtileMaskClear> registeredMaskClear(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
@@ -4344,6 +4441,8 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
             hiZPatchCounters().kept.fetch_add(1u, std::memory_order_relaxed);
             return 0;
+        } else {
+            noteHiZBindRead(*recorder, target, bytes, known.has_value());
         }
     }
     std::vector<std::uint32_t> words(bytes / 4u);
@@ -4997,7 +5096,9 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     ClaimMultisampleTargetMemory(target.address, planeBytes(target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u));
     if (target.stencilAddress != 0u) ClaimMultisampleTargetMemory(target.stencilAddress, planeBytes(1u));
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, HtileMetadataBytes(target.extent));
-    auto htileCleared = RoutesToNativeDepthOwner(target) ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
+    const bool nativeOwner = RoutesToNativeDepthOwner(target);
+    if (nativeOwner) noteHiZNativeBind(context, target);
+    auto htileCleared = nativeOwner ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
@@ -5646,6 +5747,7 @@ std::optional<HtileMaskClear> htileHiZPatchOverCurrent(const Recorder& recorder,
 
 std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const HtileClearedHiZPatch& patch) {
     auto& counters = hiZPatchCounters();
+    noteHiZPatchRange(patch);
     std::optional<HtileMaskClear> after;
     auto* recorder = RecorderFor(context);
     if (recorder == nullptr || patch.bytes == 0u || patch.address % 4u != 0u || patch.bytes % 4u != 0u) {
@@ -5697,6 +5799,12 @@ HtileHiZPatchStatistics HtileHiZPatchCounts() {
     statistics.registered = counters.registered.load();
     statistics.taken = counters.taken.load();
     statistics.kept = counters.kept.load();
+    statistics.bindNone = counters.bindNone.load();
+    statistics.bindUncovered = counters.bindUncovered.load();
+    statistics.bindNewer = counters.bindNewer.load();
+    statistics.bindUnexpressed = counters.bindUnexpressed.load();
+    statistics.bindStoreRefused = counters.bindStoreRefused.load();
+    statistics.bindNative = counters.bindNative.load();
     return statistics;
 }
 

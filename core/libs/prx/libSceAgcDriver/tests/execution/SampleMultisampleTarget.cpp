@@ -1597,7 +1597,8 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
         return outcome;
     };
     enum class Current { Cleared, Mixed, Expanded };
-    const auto current = [&](Current words, bool fillBetween) {
+    enum class Twist { None, FillBetween, HalfPatch, FillAfter };
+    const auto current = [&](Current words, Twist twist) {
         Block depth(BlockBytes);
         Block htile(BlockBytes);
         const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
@@ -1610,12 +1611,16 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
         std::optional<HtileMaskClear> after;
         {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
-            if (fillBetween) Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE fill after the Hi-Z patch's read was not recorded on the GPU");
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), twist == Twist::HalfPatch ? bytes / 2u : bytes, 0u, false});
+            if (twist == Twist::FillBetween) Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE fill after the Hi-Z patch's read was not recorded on the GPU");
         }
         outcome.known = after.has_value();
-        DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        DispatchHtileHiZWholeWord(device, htile.Address(), (twist == Twist::HalfPatch ? bytes / 2u : bytes) / 16u, 0u);
         if (after.has_value()) device.NoteHtileMask(*after);
+        if (twist == Twist::FillAfter) {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), 4096u, std::array<std::uint32_t, 4>{}), "the HTILE fill after the Hi-Z patch was not recorded on the GPU");
+        }
         const auto waits = Recorder::ThreadHookWaits();
         const auto taken = HtileHiZPatchCounts().taken;
         outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
@@ -1632,11 +1637,15 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     const auto masked = run(std::nullopt, true, true);
     const auto unrecorded = run(std::nullopt, false, true);
     const auto expanded = run(0xfu, true, true);
-    const auto clearedNow = current(Current::Cleared, false);
-    const auto keptNow = current(Current::Mixed, false);
-    const auto raced = current(Current::Expanded, true);
+    const auto clearedNow = current(Current::Cleared, Twist::None);
+    const auto keptNow = current(Current::Mixed, Twist::None);
+    const auto raced = current(Current::Expanded, Twist::FillBetween);
+    const auto beforeRefusals = HtileHiZPatchCounts();
+    const auto half = current(Current::Cleared, Twist::HalfPatch);
+    const auto uncovered = HtileHiZPatchCounts();
+    const auto newer = current(Current::Expanded, Twist::FillAfter);
     const auto counts = HtileHiZPatchCounts();
-    std::printf("HTILE Hi-Z patch after a fill of 0: known=%d took=%d cleared=%d waited=%d first=0x%08x; not registered: took=%d cleared=%d; after a mask clear: known=%d took=%d cleared=%d waited=%d; mask clear with no patch write: took=%d cleared=%d; after a fill of 0xf: known=%d took=%d cleared=%d waited=%d; nothing pending, cleared tiles: known=%d took=%d cleared=%d waited=%d first=0x%08x; nothing pending, some tiles expanded: known=%d took=%d cleared=%d waited=%d; a fill between the read and the patch: known=%d took=%d cleared=%d\n", taken.known, taken.took, taken.cleared, taken.waited, taken.first, unregistered.took, unregistered.cleared, masked.known, masked.took, masked.cleared, masked.waited, unrecorded.took, unrecorded.cleared, expanded.known, expanded.took, expanded.cleared, expanded.waited, clearedNow.known, clearedNow.took, clearedNow.cleared, clearedNow.waited, clearedNow.first, keptNow.known, keptNow.took, keptNow.cleared, keptNow.waited, raced.known, raced.took, raced.cleared);
+    std::printf("HTILE Hi-Z patch after a fill of 0: known=%d took=%d cleared=%d waited=%d first=0x%08x; not registered: took=%d cleared=%d; after a mask clear: known=%d took=%d cleared=%d waited=%d; mask clear with no patch write: took=%d cleared=%d; after a fill of 0xf: known=%d took=%d cleared=%d waited=%d; nothing pending, cleared tiles: known=%d took=%d cleared=%d waited=%d first=0x%08x; nothing pending, some tiles expanded: known=%d took=%d cleared=%d waited=%d; a fill between the read and the patch: known=%d took=%d cleared=%d; patch over half the HTILE: took=%d cleared=%d; a fill after the patch: took=%d cleared=%d\n", taken.known, taken.took, taken.cleared, taken.waited, taken.first, unregistered.took, unregistered.cleared, masked.known, masked.took, masked.cleared, masked.waited, unrecorded.took, unrecorded.cleared, expanded.known, expanded.took, expanded.cleared, expanded.waited, clearedNow.known, clearedNow.took, clearedNow.cleared, clearedNow.waited, clearedNow.first, keptNow.known, keptNow.took, keptNow.cleared, keptNow.waited, raced.known, raced.took, raced.cleared, half.took, half.cleared, newer.took, newer.cleared);
     Require(taken.known && taken.took && taken.cleared && !taken.waited && taken.first == 0xfffc000fu, "a depth bind after a whole-word HTILE Hi-Z patch over a pending fill of 0 waited for the GPU or did not take the clear");
     Require(!unregistered.took && unregistered.cleared, "a depth bind after an HTILE Hi-Z patch with no after-state took one or lost the clear");
     Require(masked.known && masked.took && masked.cleared && !masked.waited, "a depth bind after a whole-word HTILE Hi-Z patch over a pending mask clear waited for the GPU or did not take the clear");
@@ -1645,6 +1654,8 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     Require(clearedNow.known && clearedNow.took && clearedNow.cleared && !clearedNow.waited && clearedNow.first == 0xfffc000fu, "a depth bind after an HTILE Hi-Z patch over cleared tiles with no write pending waited for the GPU or did not take the clear");
     Require(keptNow.known && keptNow.took && !keptNow.cleared && !keptNow.waited, "a depth bind after an HTILE Hi-Z patch over partly expanded tiles with no write pending read the HTILE back or took a clear");
     Require(raced.known && !raced.took && raced.cleared, "an HTILE Hi-Z patch after-state read from memory was taken although another write over the HTILE was recorded before the patch");
+    Require(half.known && !half.took && half.cleared && uncovered.bindUncovered == beforeRefusals.bindUncovered + 1u, "a depth bind over an HTILE that a Hi-Z patch covered only in part took its after-state or did not name that refusal");
+    Require(newer.known && !newer.took && !newer.cleared && counts.bindNewer == uncovered.bindNewer + 1u, "a depth bind after a write newer than the Hi-Z patch took its after-state or did not name that refusal");
     Require(counts.fromFill >= before.fromFill + 3u && counts.fromMask >= before.fromMask + 2u && counts.fromCurrent >= before.fromCurrent + 3u && counts.registered >= before.registered + 5u && counts.taken >= before.taken + 5u && counts.kept >= before.kept + 2u, "the HTILE Hi-Z patch counters did not count the before-states, registrations and the binds that took one");
     std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear, or over current memory with no write pending, takes the patched words without a GPU wait, cleared or not; an unregistered after-state, one with no patch write after it, or one read before another write reads the HTILE back");
     return 0;
