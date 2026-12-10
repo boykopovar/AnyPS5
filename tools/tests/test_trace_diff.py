@@ -29,6 +29,12 @@ def events(draw_us, extra_thread=False):
     return items
 
 
+def with_duplicate_present(items):
+    first = items[-2]
+    duplicate = {**first, "args": {"present": first["args"]["present"] - 1}}
+    return [*items[:-2], duplicate, *items[-2:]]
+
+
 def stepped(overrides):
     items = [
         {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
@@ -176,6 +182,22 @@ class DiffTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs at least one complete frame in each capture"):
             trace_diff.compare(a, b, a_frames=(0, 1))
 
+    def test_whole_capture_diff_rejects_unframed_timings(self):
+        items = events(8000)
+        markers = [item for item in items if item["name"] == "present"]
+        work = [item for item in items if item["name"] != "present"]
+        framed = write_trace(self.tmp.name, "whole.json.gz", items)
+        for presents in (0, 1):
+            unframed = write_trace(self.tmp.name, "unframed.json.gz", work + markers[:presents])
+            for a, b, options in ((unframed, framed, []), (framed, unframed, ["--json"])):
+                with self.subTest(presents=presents, a=a):
+                    result = subprocess.run([sys.executable, trace_diff.__file__, a, b, *options],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(str(unframed), result.stderr)
+                    self.assertIn("complete frame", result.stderr)
+
     def test_identical_traces_have_zero_deltas(self):
         result = self.diff(events(10000), events(10000))
         self.assertEqual(set(result), {"a", "b", "frames", "threads", "slices"})
@@ -185,6 +207,38 @@ class DiffTests(unittest.TestCase):
             self.assertAlmostEqual(row["wait_delta_ms_per_frame"], 0.0)
         for row in result["slices"]:
             self.assertAlmostEqual(row["delta_ms_per_frame"], 0.0)
+
+    def test_unwindowed_capture_rejects_duplicate_present_timestamps(self):
+        items = events(6000)
+        a = write_trace(self.tmp.name, "a.json.gz", items)
+        b = write_trace(self.tmp.name, "repeated.json.gz", with_duplicate_present(items))
+        for options in ([], ["--a-frames", "0:1"]):
+            with self.subTest(options=options):
+                result = subprocess.run([sys.executable, trace_diff.__file__, a, b, "--json", *options],
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(str(b), result.stderr)
+                self.assertIn("strictly increasing present timestamps", result.stderr)
+
+    def test_selected_window_can_exclude_duplicate_present_timestamps(self):
+        items = events(6000)
+        a = write_trace(self.tmp.name, "a.json.gz", items)
+        b = write_trace(self.tmp.name, "repeated.json.gz", with_duplicate_present(items))
+        result = trace_diff.compare(a, b, b_frames=(1, 1))
+        self.assertEqual(result["frames"], {"a": 1, "b": 1})
+        for row in result["slices"]:
+            self.assertEqual(row["delta_ms_per_frame"], 0.0)
+
+    def test_mixed_comparison_rejects_empty_frames_without_slice_events(self):
+        items = events(6000)
+        a = write_trace(self.tmp.name, "a.json.gz", items)
+        for markers in ([], [items[-2]]):
+            with self.subTest(presents=len(markers)):
+                b = write_trace(self.tmp.name, "empty.json.gz", markers)
+                with self.assertRaisesRegex(trace_diff.FrameWindowError, "needs at least one complete frame") as error:
+                    trace_diff.compare(a, b, a_frames=(0, 1))
+                self.assertIn(str(b), str(error.exception))
 
     def test_busier_side_shows_a_positive_delta(self):
         result = self.diff(events(10000), events(16000))

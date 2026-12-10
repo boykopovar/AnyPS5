@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "NpUniversalDataSystem.hpp"
+
 namespace Uds {
 
 Value Clone(const Value& value) {
@@ -233,7 +235,8 @@ void flatten(const NpUniversalDataSystemEventPropertyObject& object, const std::
             flatten(**child, path, properties);
             continue;
         }
-        properties.push_back({std::move(path), unsignedValue(value), Describe(value)});
+        const bool scalar = !std::holds_alternative<std::shared_ptr<NpUniversalDataSystemEventPropertyArray>>(value);
+        properties.push_back({std::move(path), unsignedValue(value), Describe(value), scalar});
     }
 }
 
@@ -305,6 +308,7 @@ NpTrophy2Event StatEvent(const NpUniversalDataSystemEvent& event) {
 }
 
 Uds::Value& NpUniversalDataSystemEventPropertyObject::Set(std::string_view key, Uds::Value value) {
+    Uds::NotifyEventPropertyCheckpoint(Uds::EventPropertyCheckpoint::MutationBegin);
     for (auto& [name, stored] : properties) {
         if (name == key) {
             stored = std::move(value);
@@ -329,6 +333,7 @@ NpUniversalDataSystemEventPropertyObject NpUniversalDataSystemEventPropertyObjec
 }
 
 Uds::Value& NpUniversalDataSystemEventPropertyArray::Add(Uds::Value value) {
+    Uds::NotifyEventPropertyCheckpoint(Uds::EventPropertyCheckpoint::MutationBegin);
     return values.emplace_back(std::move(value));
 }
 

@@ -51,19 +51,22 @@ class Build:
         self.ctest = ctest_program(cache)
         self.encoding = "utf-8"
         if sys.platform == "win32":
-            codepage = self.run("-t", "wincodepage").strip()
+            try:
+                codepage = self.run("-t", "wincodepage", errors="replace").strip()
+            except subprocess.CalledProcessError as error:
+                detail = (error.stderr or "").strip() or error
+                raise ValueError(f"{self.program} -t wincodepage failed; select_tests needs a build directory generated for Ninja 1.11 or newer: {detail}") from error
             self.encoding = {"Build file encoding: UTF-8": "utf-8", "Build file encoding: ANSI": "mbcs"}[codepage]
 
-    def run(self, *args):
+    def run(self, *args, errors="strict"):
         return subprocess.run([self.program, "-C", self.path, *args], capture_output=True, text=True,
-                              encoding=self.encoding, check=True).stdout
+                              encoding=self.encoding, errors=errors, check=True).stdout
 
     def absolute(self, path):
         absolute = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.path, path))
-        for root in (self.path, self.source):
-            real = real_path(root)
-            if inside(absolute, real) and not inside(absolute, root):
-                return root.rstrip(os.sep) + absolute[len(real.rstrip(os.sep)):]
+        for root in sorted((self.path, self.source), key=len, reverse=True):
+            if inside(absolute, root):
+                return real_path(root).rstrip(os.sep) + absolute[len(root.rstrip(os.sep)):]
         return absolute
 
     def key(self, path):
@@ -71,9 +74,12 @@ class Build:
 
     def repo(self, path):
         absolute = self.absolute(path)
-        if inside(absolute, self.path) or not inside(absolute, self.source):
+        source, build = real_path(self.source), real_path(self.path)
+        if not inside(absolute, source):
             return None
-        return relative(absolute, self.source)
+        if inside(build, source) and inside(absolute, build):
+            return None
+        return relative(absolute, source)
 
     def query(self, targets):
         found = {}
@@ -154,9 +160,10 @@ class Build:
 
     def output(self, path):
         absolute = self.absolute(path)
-        if not inside(absolute, self.path):
+        build = real_path(self.path)
+        if not inside(absolute, build):
             return None
-        return relative(absolute, self.path)
+        return relative(absolute, build)
 
     def target(self, test):
         command = test.get("command") or []
@@ -416,7 +423,9 @@ def plan(build, graph, picked):
     run = {i: t["name"] for i, t in enumerate(listed, 1) if t["name"] in names}
     if any(not t.get("command") for t in listed if t["name"] in names):
         return run, build.leaves(), len(listed)
-    keep = {build.output(a) for t in listed if t["name"] in names for a in paths(t.get("command") or [])}
+    kept_tests = [t for t in listed if t["name"] in names]
+    keep = {build.target(t) for t in kept_tests}
+    keep.update(build.output(a) for t in kept_tests for a in paths(t.get("command") or []))
     skip = {build.target(t) for t in listed if t["name"] not in names} - keep - {None}
     targets = [t for t in build.leaves() if t not in skip]
     return run, targets + build.outputs(sorted(keep - set(targets) - {None})), len(listed)
@@ -471,9 +480,13 @@ def main(argv=None):
         try:
             selection = read_test_selection(selected)
         except FileNotFoundError:
-            return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
+            selection = None
         except (OSError, ValueError, RecursionError) as error:
             parser.error(f"{selected}: {error}. Run select again to regenerate the test selection")
+        if not shutil.which(command[0]):
+            parser.error(f"ctest not found: {command[0]}")
+        if selection is None:
+            return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
         if selection:
             command.append("--no-tests=error")
@@ -515,7 +528,9 @@ def main(argv=None):
             parser.error(f"ctest -R {args.regex}: {diagnostic}")
         if not listed:
             parser.error(f"no test matches {args.regex}")
-        wanted = {build.output(path) for test in listed for path in paths(test.get("command") or [])} - {None}
+        wanted = {build.target(test) for test in listed}
+        wanted.update(build.output(path) for test in listed for path in paths(test.get("command") or []))
+        wanted.discard(None)
         for target in build.outputs(sorted(wanted)):
             print(target)
         return 0

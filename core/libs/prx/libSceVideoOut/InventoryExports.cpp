@@ -264,7 +264,9 @@ int APS5_VABI sceVideoOutGetMonitorInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceVideoOutGetOutputStatusEx() {
+int APS5_VABI sceVideoOutGetOutputStatusEx(int handle, void* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1064,7 +1066,9 @@ int APS5_VABI libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch() {
 }
 APS5_EXPORT("rJmjlPlreu4", libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch);
 
-int APS5_VABI sceVideoOutGetFlipStatusNative() {
+int APS5_VABI sceVideoOutGetFlipStatusNative(int handle, void* status) {
+    if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!OpenPort(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);
 }
 

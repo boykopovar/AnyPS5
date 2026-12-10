@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
 #include <cstdint>
@@ -127,11 +128,21 @@ std::int64_t Control(Bio* bio, int command, BioInfoCallback callback) {
 }
 
 template <class TFunction>
-bool ThrowsInvalidArgument(TFunction function) {
+bool ThrowsInvalidArgument(TFunction function, const char* expectedMessage = nullptr) {
     try {
         function();
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::invalid_argument& error) {
+        return !expectedMessage || std::strstr(error.what(), expectedMessage) != nullptr;
+    }
+    return false;
+}
+
+template <class TFunction>
+bool ThrowsRuntimeError(TFunction function, const char* expectedMessage = nullptr) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        return !expectedMessage || std::strstr(error.what(), expectedMessage) != nullptr;
     }
     return false;
 }
@@ -206,12 +217,325 @@ void TestReadBioCallback(Bio* sslBio, LibreSslSsl* ssl, Bio* forward) {
 }
 
 void TestUnattached() {
-    Bio* bio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+    constexpr std::uint64_t UninitializedBio = 0x20fff078;
+    const BioMethod* method = BIO_f_ssl_nid_postfix();
+    Bio* bio = BIO_new_nid_postfix(method);
     Require(bio != nullptr, "SSL BIO");
-    Require(ThrowsInvalidArgument([&] { Control(bio, SetCallback, FirstInfo); }), "setting the info callback on an unattached SSL BIO throws");
-    Require(ThrowsInvalidArgument([&] { Control(bio, GetCallback, FirstInfo); }), "forwarding from an unattached SSL BIO throws");
-    Require(ThrowsInvalidArgument([&] { Control(bio, 99, nullptr); }), "any other command on an unattached SSL BIO throws");
+    ERR_clear_error_nid_postfix();
+    Require(ThrowsInvalidArgument([&] { Control(bio, SetCallback, FirstInfo); }, "SSL BIO callback control: null SSL"),
+        "setting the info callback on an unattached SSL BIO throws");
+    Require(ThrowsInvalidArgument([&] { Control(bio, GetCallback, FirstInfo); }, "SSL BIO callback control: null SSL"),
+        "forwarding from an unattached SSL BIO throws");
+    Require(ThrowsInvalidArgument([&] { Control(bio, 99, nullptr); }, "SSL BIO callback control: null SSL"),
+        "any other command on an unattached SSL BIO throws");
+    Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == 0 && BIO_ctrl_nid_postfix(bio, 13, 0, nullptr) == 0 &&
+        BIO_ctrl_nid_postfix(bio, 11, 0, nullptr) == 0 && BIO_ctrl_nid_postfix(bio, 101, 0, nullptr) == 0,
+        "unattached pending, write-pending, flush and state-machine controls return 0");
+    Require(ERR_get_error_nid_postfix() == 0, "unattached controls queue no error");
+    Require(BIO_write_nid_postfix(bio, "abc", 3) == -2 && bio->bytesWritten == 0,
+        "BIO_write on an unattached SSL BIO returns -2");
+    Require(ERR_get_error_nid_postfix() == UninitializedBio && ERR_get_error_nid_postfix() == 0,
+        "BIO_write on an unattached SSL BIO queues BIO_R_UNINITIALIZED");
+    Require(BIO_puts_nid_postfix(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "BIO_puts on an unattached SSL BIO returns -2");
+    Require(ERR_get_error_nid_postfix() == UninitializedBio && ERR_get_error_nid_postfix() == 0,
+        "BIO_puts on an unattached SSL BIO queues BIO_R_UNINITIALIZED");
+    Require(method->puts(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "direct SSL puts on an unattached SSL BIO returns -2");
+    Require(ERR_get_error_nid_postfix() == UninitializedBio && ERR_get_error_nid_postfix() == 0,
+        "direct SSL puts on an unattached SSL BIO queues BIO_R_UNINITIALIZED");
+    Require(method->read(bio, nullptr, 1) == 0 && method->write(bio, nullptr, 1) == 0,
+        "direct SSL read and write with null buffer on an unattached SSL BIO return 0");
+    char output[4]{};
+    bio->flags = 0xf;
+    bio->retryReason = 3;
+    Require(ThrowsInvalidArgument([&] { method->read(bio, output, sizeof(output)); }, "SSL BIO: null SSL"),
+        "direct SSL read on an unattached SSL BIO throws before invoking SSL_read");
+    Require(bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL read on an unattached SSL BIO preserves retry state on throw");
+    Require(ThrowsInvalidArgument([&] { method->write(bio, "abc", 3); }, "SSL BIO: null SSL"),
+        "direct SSL write on an unattached SSL BIO throws before invoking SSL_write");
+    Require(bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL write on an unattached SSL BIO preserves retry state on throw");
+    Require(ERR_get_error_nid_postfix() == 0, "direct SSL read and write throws queue no error");
+    bio->flags = 0;
+    bio->retryReason = 0;
     Require(BIO_free_nid_postfix(bio) == 1, "free unattached SSL BIO");
+}
+
+void TestAttachedControls() {
+    constexpr int SetSsl = 109;
+    constexpr int GetSsl = 110;
+    constexpr int Pending = 10;
+    constexpr int Flush = 11;
+    constexpr int WritePending = 13;
+    constexpr int DoStateMachine = 101;
+    constexpr std::uint64_t ConnectionTypeNotSet = 0x1404e090;
+    constexpr std::uint64_t Uninitialized = 0x1404e114;
+
+    LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    Require(context != nullptr, "attached SSL context");
+    LibreSslSsl* ssl = SSL_new_nid_postfix(context);
+    Require(ssl != nullptr, "attached SSL");
+    Bio* readBio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Bio* writeBio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Require(readBio != nullptr && writeBio != nullptr, "attached memory BIOs");
+    ssl->rbio = readBio;
+    ssl->wbio = writeBio;
+    Bio* sslBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+    Require(sslBio != nullptr, "attached SSL BIO");
+
+    ERR_clear_error_nid_postfix();
+    Require(BIO_ctrl_nid_postfix(sslBio, SetSsl, 1, ssl) == 1, "attaching an SSL returns 1");
+    Require(sslBio->initialized == 1 && sslBio->shutdown == 1 && sslBio->next == readBio, "attaching records the SSL and its read BIO");
+    Require(readBio->references == 2, "attaching takes a reference on the read BIO");
+    void* attached = nullptr;
+    Require(BIO_ctrl_nid_postfix(sslBio, GetSsl, 0, &attached) == 1 && attached == ssl, "the attached SSL is returned");
+    Require(BIO_ctrl_nid_postfix(sslBio, GetSsl, 0, nullptr) == 0, "get SSL with null output returns 0");
+    Require(BIO_ctrl_nid_postfix(sslBio, 3, 0, nullptr) == 0, "info control returns 0");
+    Require(BIO_ctrl_nid_postfix(sslBio, 8, 0, nullptr) == 1, "get close returns the shutdown flag");
+    Require(BIO_ctrl_nid_postfix(sslBio, 9, 0, nullptr) == 1 && BIO_ctrl_nid_postfix(sslBio, 8, 0, nullptr) == 0,
+        "set close clears shutdown");
+    Require(BIO_ctrl_nid_postfix(sslBio, 9, 1, nullptr) == 1 && BIO_ctrl_nid_postfix(sslBio, 8, 0, nullptr) == 1,
+        "set close restores shutdown");
+    Require(ThrowsRuntimeError([&] { BIO_ctrl_nid_postfix(sslBio, 1, 0, nullptr); }), "unsupported attached control throws");
+    Require(ThrowsRuntimeError([&] { BIO_ctrl_nid_postfix(sslBio, SetSsl, 1, ssl); }) && sslBio->next == readBio && readBio->references == 2,
+        "attaching a second SSL is not implemented and leaves the attachment alone");
+
+    Require(BIO_write_nid_postfix(readBio, "abcde", 5) == 5, "fill the read BIO");
+    Require(BIO_write_nid_postfix(writeBio, "xyz", 3) == 3, "fill the write BIO");
+    Require(BIO_ctrl_nid_postfix(sslBio, Pending, 0, nullptr) == 5, "pending reports the read BIO without a session");
+    Require(BIO_ctrl_nid_postfix(sslBio, WritePending, 0, nullptr) == 0, "write pending reports the write BIO");
+
+    readBio->flags |= 0x9;
+    readBio->retryReason = 2;
+    sslBio->flags = 0xf;
+    Require(BIO_ctrl_nid_postfix(sslBio, Flush, 0, nullptr) == 1, "flush returns the write BIO result");
+    Require(sslBio->flags == 0x9 && sslBio->retryReason == 2, "flush copies the read BIO retry flags and reason");
+
+    Require(BIO_ctrl_nid_postfix(sslBio, DoStateMachine, 0, nullptr) == -1, "handshake without a connect state fails");
+    Require(sslBio->flags == 0 && sslBio->retryReason == 0, "a failed handshake without a retry leaves no retry state");
+    Require(ERR_get_error_nid_postfix() == ConnectionTypeNotSet && ERR_get_error_nid_postfix() == 0, "handshake without a connect state queues CONNECTION_TYPE_NOT_SET");
+
+    char output[4]{};
+    sslBio->flags = 0xf;
+    sslBio->retryReason = 3;
+    Require(BIO_f_ssl_nid_postfix()->read(sslBio, output, 4) == -1, "read before the handshake fails");
+    Require(sslBio->flags == 0 && sslBio->retryReason == 0, "a failed read before the handshake clears the retry state");
+    Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0, "read before the handshake queues UNINITIALIZED");
+    sslBio->flags = 0xf;
+    sslBio->retryReason = 3;
+    Require(BIO_write_nid_postfix(sslBio, "x", 1) == -1, "write before the handshake fails");
+    Require(sslBio->flags == 0 && sslBio->retryReason == 0, "a failed write before the handshake clears the retry state");
+    Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0, "write before the handshake queues UNINITIALIZED");
+
+    Bio* unattachedBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+    LibreSslSsl* noReadSsl = SSL_new_nid_postfix(context);
+    Bio* noReadWrite = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Require(unattachedBio != nullptr && noReadSsl != nullptr && noReadWrite != nullptr, "SSL without a read BIO");
+    noReadSsl->wbio = noReadWrite;
+    Require(BIO_ctrl_nid_postfix(unattachedBio, SetSsl, 1, noReadSsl) == 1 && unattachedBio->next == nullptr, "attaching an SSL without a read BIO records none");
+    Require(ThrowsInvalidArgument([&] { BIO_ctrl_nid_postfix(unattachedBio, Flush, 0, nullptr); }), "flush without a read BIO throws");
+    Require(BIO_free_nid_postfix(unattachedBio) == 1, "free the SSL BIO without a read BIO");
+    Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0, "freeing an SSL without a read BIO queues the shutdown error");
+
+    Require(BIO_free_nid_postfix(sslBio) == 1, "free the attached SSL BIO");
+    Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0, "freeing an attached SSL queues the shutdown error");
+    Require(readBio->references == 1, "BIO_free with BIO_CLOSE releases SSL's reference and keeps next_bio's reference");
+    Require(BIO_free_nid_postfix(readBio) == 1, "free the read BIO");
+
+    LibreSslSsl* renegSsl = SSL_new_nid_postfix(context);
+    Bio* renegBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+    Require(renegSsl != nullptr && renegBio != nullptr, "renegotiation SSL BIO");
+    SSL_set_connect_state_nid_postfix(renegSsl);
+    Require(BIO_ctrl_nid_postfix(renegBio, SetSsl, 1, renegSsl) == 1, "attach renegotiation SSL");
+    void* s3Internal = SslLayout::Read<void*>(renegSsl->s3, SslLayout::Ssl3InternalPointer);
+    SslLayout::Write<int>(s3Internal, SslLayout::Ssl3InternalRenegotiate, 1);
+    Require(ThrowsRuntimeError([&] { BIO_ctrl_nid_postfix(renegBio, DoStateMachine, 0, nullptr); },
+        "SSL_do_handshake: pending renegotiation"), "handshake with pending S3I renegotiation throws");
+    Require(BIO_free_nid_postfix(renegBio) == 1, "free renegotiation SSL BIO");
+
+    SSL_CTX_free_nid_postfix(context);
+}
+
+std::int64_t APS5_VABI CountReadBioFree(Bio* bio, int operation, const char*, int, std::int64_t, std::int64_t result) {
+    if (operation == 1 && bio->callbackArgument) {
+        ++(*reinterpret_cast<int*>(bio->callbackArgument));
+    }
+    return result;
+}
+
+void APS5_VABI CountSslFree(void*, void* pointer, LibreSslExData*, int, std::int64_t, void*) {
+    if (pointer) {
+        ++(*static_cast<int*>(pointer));
+    }
+}
+
+struct TrackedSslAttachment {
+    LibreSslSsl* ssl = nullptr;
+    Bio* readBio = nullptr;
+    Bio* sslBio = nullptr;
+    int sslFreed = 0;
+    int readFreed = 0;
+};
+
+void AttachTrackedReadBio(LibreSslCtx* context, int closeFlag, int sslFreeIndex, TrackedSslAttachment& attachment) {
+    constexpr int SetSsl = 109;
+    attachment.ssl = SSL_new_nid_postfix(context);
+    attachment.readBio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    attachment.sslBio = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+    Require(attachment.ssl != nullptr && attachment.readBio != nullptr && attachment.sslBio != nullptr, "tracked SSL BIO attachment");
+    attachment.readBio->callback = CountReadBioFree;
+    attachment.readBio->callbackArgument = reinterpret_cast<char*>(&attachment.readFreed);
+    Require(SSL_set_ex_data_nid_postfix(attachment.ssl, sslFreeIndex, &attachment.sslFreed) == 1, "attach SSL ex_data counter");
+    attachment.ssl->rbio = attachment.readBio;
+    Require(attachment.readBio->references == 1 && attachment.sslFreed == 0 && attachment.readFreed == 0, "initial read BIO reference count is 1");
+    Require(BIO_ctrl_nid_postfix(attachment.sslBio, SetSsl, closeFlag, attachment.ssl) == 1, "BIO_set_ssl returns 1");
+    Require(attachment.sslBio->shutdown == closeFlag && attachment.sslBio->initialized == 1 && attachment.sslBio->next == attachment.readBio,
+        "BIO_set_ssl records shutdown, init and next");
+    Require(attachment.readBio->references == 2 && attachment.sslFreed == 0 && attachment.readFreed == 0,
+        "BIO_set_ssl increments the read BIO reference count to 2");
+}
+
+void TestReadBioLifecycle() {
+    constexpr std::uint64_t Uninitialized = 0x1404e114;
+    constexpr int BioNoClose = 0;
+    constexpr int BioClose = 1;
+
+    LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    Require(context != nullptr, "lifecycle SSL context");
+    const int sslFreeIndex = SSL_get_ex_new_index_nid_postfix(0, nullptr, nullptr, nullptr, CountSslFree);
+    Require(sslFreeIndex >= 0, "SSL ex_data free index");
+
+    {
+        TrackedSslAttachment closeSingle{};
+        AttachTrackedReadBio(context, BioClose, sslFreeIndex, closeSingle);
+        ERR_clear_error_nid_postfix();
+        Require(BIO_free_nid_postfix(closeSingle.sslBio) == 1, "BIO_free on BIO_CLOSE SSL BIO returns 1");
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free on BIO_CLOSE SSL BIO queues shutdown error");
+        Require(closeSingle.sslFreed == 1 && closeSingle.readFreed == 0 && closeSingle.readBio->references == 1,
+            "BIO_free with BIO_CLOSE frees SSL and leaves the next_bio reference on the read BIO");
+        Require(BIO_free_nid_postfix(closeSingle.readBio) == 1 && closeSingle.readFreed == 1,
+            "BIO_free on the read BIO frees it after BIO_CLOSE BIO_free");
+    }
+
+    {
+        TrackedSslAttachment noCloseSingle{};
+        AttachTrackedReadBio(context, BioNoClose, sslFreeIndex, noCloseSingle);
+        ERR_clear_error_nid_postfix();
+        Require(BIO_free_nid_postfix(noCloseSingle.sslBio) == 1, "BIO_free on BIO_NOCLOSE SSL BIO returns 1");
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free on BIO_NOCLOSE SSL BIO shuts down SSL");
+        Require(noCloseSingle.sslFreed == 0 && noCloseSingle.readFreed == 0 && noCloseSingle.readBio->references == 2,
+            "BIO_free with BIO_NOCLOSE keeps SSL alive and preserves both read BIO references");
+        SSL_free_nid_postfix(noCloseSingle.ssl);
+        Require(noCloseSingle.sslFreed == 1 && noCloseSingle.readFreed == 0 && noCloseSingle.readBio->references == 1,
+            "SSL_free after BIO_NOCLOSE BIO_free drops SSL's reference and keeps the filter's reference");
+        Require(BIO_free_nid_postfix(noCloseSingle.readBio) == 1 && noCloseSingle.readFreed == 1,
+            "BIO_free on the read BIO frees it after BIO_NOCLOSE teardown");
+    }
+
+    {
+        TrackedSslAttachment closeChain{};
+        AttachTrackedReadBio(context, BioClose, sslFreeIndex, closeChain);
+        ERR_clear_error_nid_postfix();
+        LibreSslFreeBioChain_nid_no_patch(closeChain.sslBio);
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free_all on BIO_CLOSE SSL BIO shuts down SSL");
+        Require(closeChain.sslFreed == 1 && closeChain.readFreed == 1,
+            "BIO_free_all with BIO_CLOSE frees both SSL and the chained read BIO");
+    }
+
+    {
+        TrackedSslAttachment noCloseChain{};
+        AttachTrackedReadBio(context, BioNoClose, sslFreeIndex, noCloseChain);
+        ERR_clear_error_nid_postfix();
+        LibreSslFreeBioChain_nid_no_patch(noCloseChain.sslBio);
+        Require(ERR_get_error_nid_postfix() == Uninitialized && ERR_get_error_nid_postfix() == 0,
+            "BIO_free_all on BIO_NOCLOSE SSL BIO shuts down SSL");
+        Require(noCloseChain.sslFreed == 0 && noCloseChain.readFreed == 0 && noCloseChain.readBio->references == 1,
+            "BIO_free_all with BIO_NOCLOSE drops the filter's reference and leaves SSL holding the read BIO");
+        SSL_free_nid_postfix(noCloseChain.ssl);
+        Require(noCloseChain.sslFreed == 1 && noCloseChain.readFreed == 1,
+            "SSL_free after BIO_NOCLOSE BIO_free_all frees SSL and the read BIO");
+    }
+
+    SSL_CTX_free_nid_postfix(context);
+}
+
+struct TestAeadContext {
+    const void* aead;
+    void* state;
+};
+
+struct TestAeadMethod {
+    unsigned char lengths[4];
+    void* init;
+    void (APS5_VABI* cleanup)(TestAeadContext* context);
+    void* seal;
+    void* open;
+};
+
+int aeadCleanups = 0;
+
+void APS5_VABI CleanupAead(TestAeadContext* context) {
+    Require(context->state == &aeadCleanups, "AEAD cleanup receives its context");
+    ++aeadCleanups;
+}
+
+const TestAeadMethod CleaningAead{{}, nullptr, CleanupAead, nullptr, nullptr};
+const TestAeadMethod FaultingAead{{}, nullptr, nullptr, nullptr, nullptr};
+
+void* NewAeadContext(const TestAeadMethod* method) {
+    auto* context = static_cast<TestAeadContext*>(AllocateZeroed(1, sizeof(TestAeadContext) + 32));
+    context->aead = method;
+    context->state = &aeadCleanups;
+    return context;
+}
+
+void FillCipherState(LibreSslSsl* ssl, const TestAeadMethod* writeMethod) {
+    ssl->encReadCtx = EVP_CIPHER_CTX_new_nid_postfix();
+    ssl->readHash = EVP_MD_CTX_create_nid_postfix();
+    ssl->internal->encWriteCtx = EVP_CIPHER_CTX_new_nid_postfix();
+    ssl->internal->writeHash = EVP_MD_CTX_create_nid_postfix();
+    ssl->internal->aeadReadCtx = NewAeadContext(&CleaningAead);
+    ssl->internal->aeadWriteCtx = writeMethod ? NewAeadContext(writeMethod) : AllocateZeroed(1, sizeof(TestAeadContext));
+    Require(ssl->encReadCtx && ssl->readHash && ssl->internal->encWriteCtx && ssl->internal->writeHash, "live cipher state");
+}
+
+bool CipherStateCleared(const LibreSslSsl* ssl) {
+    return !ssl->encReadCtx && !ssl->readHash && !ssl->internal->encWriteCtx && !ssl->internal->writeHash &&
+        !ssl->internal->aeadReadCtx && !ssl->internal->aeadWriteCtx;
+}
+
+void TestClearCipherState() {
+    LibreSslCtx* context = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+    LibreSslSsl* ssl = SSL_new_nid_postfix(context);
+    Require(context != nullptr && ssl != nullptr, "cipher state SSL");
+    const int empty = allocations;
+    FillCipherState(ssl, nullptr);
+    aeadCleanups = 0;
+    SSL_set_connect_state_nid_postfix(ssl);
+    Require(CipherStateCleared(ssl) && allocations == empty && aeadCleanups == 1, "SSL_set_connect_state frees the cipher, AEAD and hash contexts");
+    SSL_set_connect_state_nid_postfix(ssl);
+    Require(CipherStateCleared(ssl) && allocations == empty, "SSL_set_connect_state without cipher state");
+
+    FillCipherState(ssl, &FaultingAead);
+    Require(ThrowsRuntimeError([&] { SSL_set_connect_state_nid_postfix(ssl); }, "faults on"), "an EVP_AEAD without cleanup faults");
+    Require(!ssl->encReadCtx && !ssl->internal->encWriteCtx && !ssl->internal->aeadReadCtx && ssl->internal->aeadWriteCtx, "contexts before the faulting AEAD are released");
+    static_cast<TestAeadContext*>(ssl->internal->aeadWriteCtx)->aead = &CleaningAead;
+
+    aeadCleanups = 0;
+    SSL_free_nid_postfix(ssl);
+    Require(aeadCleanups == 1, "SSL_free cleans the remaining AEAD context");
+    ssl = SSL_new_nid_postfix(context);
+    Require(ssl != nullptr, "second cipher state SSL");
+    FillCipherState(ssl, &CleaningAead);
+    aeadCleanups = 0;
+    SSL_free_nid_postfix(ssl);
+    Require(aeadCleanups == 2, "SSL_free cleans both AEAD contexts");
+    SSL_CTX_free_nid_postfix(context);
 }
 
 }
@@ -237,6 +561,9 @@ int main() {
     SSL_free_nid_postfix(ssl);
     SSL_CTX_free_nid_postfix(context);
     TestUnattached();
+    TestAttachedControls();
+    TestReadBioLifecycle();
+    TestClearCipherState();
     Require(allocations == 0, "every allocation is released");
     return 0;
 }
