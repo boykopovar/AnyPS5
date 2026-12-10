@@ -4668,7 +4668,11 @@ bool Recorder::SubmittedWorkRunning() const {
 }
 
 bool Recorder::gpuDone(const Batch& batch) const {
-    if (!fenceless) return fenceStatus(batch.fence) == VK_SUCCESS;
+    if (!fenceless) {
+        if (fenceStatus(batch.fence) != VK_SUCCESS) return false;
+        if (batch.serial != 0) faultBatchProgress.NoteReached(batch.serial);
+        return true;
+    }
     return batch.serial != 0 && (batch.serial <= reachedSerial || batch.serial <= readTimeline());
 }
 
