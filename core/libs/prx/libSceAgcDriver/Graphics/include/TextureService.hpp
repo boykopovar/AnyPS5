@@ -260,7 +260,6 @@ private:
         std::uint64_t lastUsed = 0;
         std::uint64_t createdFrame = 0;
         bool retryProducer = false;
-        std::optional<std::uint64_t> producerSerial;
         bool producerPending = false;
     };
     struct SlotRef {
@@ -290,7 +289,7 @@ private:
     BindlessResolution take(const DeviceImageKeys::Key& key);
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
     void scanProducers(std::span<const DeviceImageKeys::Key> keys);
-    bool pendingNow(const DeviceImageKeys::Key& key, bool pending, std::optional<std::uint64_t> scanned);
+    bool pendingNow(const DeviceImageKeys::Key& key, bool pending);
     BindlessResolution settle(const BindlessPrepared& prepared);
     void collectCommitted(BindlessPrepared& prepared);
     std::optional<BindlessStaleReason> memoryChange(std::uint64_t address, std::uint64_t bytes, std::uint64_t generation, const BindlessCommitted& committed);

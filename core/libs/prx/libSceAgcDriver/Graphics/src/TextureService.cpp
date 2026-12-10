@@ -706,7 +706,6 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         kept.committed = std::move(fresh.committed);
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
-        found->second.producerSerial.reset();
         if (!kept.perUse && perUseKeys.erase(key) != 0u) ++perUseEpoch;
         else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         return;
@@ -1033,7 +1032,6 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
 }
 
 void TextureService::scanProducers(std::span<const DeviceImageKeys::Key> keys) {
-    const auto serial = resolver->ProducerSerial();
     std::vector<BindlessProducerQuery> queries;
     std::vector<Entry*> selected;
     for (const auto& key : keys) {
@@ -1047,15 +1045,11 @@ void TextureService::scanProducers(std::span<const DeviceImageKeys::Key> keys) {
     }
     if (queries.empty()) return;
     resolver->ScanProducers(queries);
-    const auto settledSerial = resolver->ProducerSerial();
-    for (std::size_t index = 0; index < selected.size(); ++index) {
-        selected[index]->producerPending = queries[index].pending;
-        selected[index]->producerSerial = settledSerial == serial ? serial : std::nullopt;
-    }
+    for (std::size_t index = 0; index < selected.size(); ++index) selected[index]->producerPending = queries[index].pending;
 }
 
-bool TextureService::pendingNow(const DeviceImageKeys::Key& key, bool pending, std::optional<std::uint64_t> scanned) {
-    if (!pending || resolver->ProducerSerial() == scanned) return pending;
+bool TextureService::pendingNow(const DeviceImageKeys::Key& key, bool pending) {
+    if (!pending) return false;
     const std::array<DeviceImageKeys::Key, 1> rescanned{key};
     scanProducers(rescanned);
     const auto found = entries.find(key);
@@ -1090,7 +1084,6 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     lock.unlock();
     for (const auto& [begin, end] : surfaces) memory->Collect(begin, static_cast<std::size_t>(end - begin));
     lock.lock();
-    const auto scanned = resolver->ProducerSerial();
     scanProducers(keys);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
     for (const auto& key : keys) {
@@ -1110,7 +1103,7 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     for (const auto& [key, pending] : stale) {
         if (!entries.contains(key)) continue;
         ++totals.servedStale;
-        replace(key, recorder, lock, nullptr, pendingNow(key, pending, scanned));
+        replace(key, recorder, lock, nullptr, pendingNow(key, pending));
     }
 }
 
@@ -1531,7 +1524,6 @@ void TextureService::Revalidate(Recorder& recorder) {
     for (const auto& [key, entry] : entries) {
         if (entry.resolution.owner != nullptr || entry.retryProducer) keys.push_back(key);
     }
-    const auto scanned = resolver->ProducerSerial();
     scanProducers(keys);
     std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
     for (const auto& key : keys) {
@@ -1551,7 +1543,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     for (const auto& [key, pending] : stale) {
         if (!entries.contains(key)) continue;
         ++totals.stale;
-        const auto now = pendingNow(key, pending, scanned);
+        const auto now = pendingNow(key, pending);
         const auto found = prepared.find(key);
         if (found == prepared.end()) {
             replace(key, recorder, lock, nullptr, now);
