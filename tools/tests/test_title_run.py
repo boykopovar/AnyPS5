@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -750,6 +751,22 @@ class PreparationTests(unittest.TestCase):
         self.assertIsNotNone(again)
         again.close()
 
+    def test_work_lock_failure_reports_the_path_and_error(self):
+        title_id = "PPSA00001"
+        games = self.root / "games"
+        package(games / title_id, title_id)
+        out = self.root / "out"
+        lock = out.resolve() / "work" / f"{title_id}.lock"
+        locking = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        failure = OSError(errno.EINVAL, "filesystem does not support locking")
+
+        with patch(locking, side_effect=failure), self.assertRaises(SystemExit) as message:
+            title_run.main(["--games", str(games), "--out", str(out), title_id])
+
+        self.assertIn(f"cannot acquire work lock {lock}", str(message.exception))
+        self.assertIn(failure.strerror, str(message.exception))
+        self.assertEqual(list(out.iterdir()), [out / "work"])
+
     def test_work_lock_is_released_with_a_retained_failure_traceback(self):
         title_id = "PPSA00001"
         package(self.root / "games" / title_id, title_id)
@@ -1347,7 +1364,7 @@ class PreparationTests(unittest.TestCase):
     def prepare_with_relinker_report(self, report, entry=None, source=None, second=0):
         source = source or self.other_modules_package()
         build = self.root / "build"
-        (build / "core/libs/libs").mkdir(parents=True)
+        (build / "core/libs/libs").mkdir(parents=True, exist_ok=True)
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
@@ -1355,21 +1372,30 @@ class PreparationTests(unittest.TestCase):
 
         def convert(command, stdout, **kwargs):
             commands.append(command)
-            if len(commands) == 1:
-                stdout.write("Converted modules: 1\n" + report)
-                stdout.flush()
-                Path(command[-1]).write_bytes(b"first conversion")
-                return subprocess.CompletedProcess(command, 0)
-            stdout.write("Converted modules: 2\n")
+            if callable(report):
+                code, output, binary = report(command, work, len(commands))
+            elif len(commands) == 1:
+                code, output, binary = 0, "Converted modules: 1\n" + report, b"first conversion"
+            else:
+                code, output, binary = second, "Converted modules: 2\n", b"second conversion"
+            stdout.write(output)
             stdout.flush()
-            Path(command[-1]).write_bytes(b"second conversion")
-            return subprocess.CompletedProcess(command, second)
+            Path(command[-1]).write_bytes(binary)
+            return subprocess.CompletedProcess(command, code)
 
         with unittest.mock.patch.object(title_run.subprocess, "run", side_effect=convert), \
                 unittest.mock.patch.object(title_run, "host_is_intel", return_value=False):
             executable = title_run.prepare("PPSA00001", {"package": source}, entry or {}, "linux", build, work)
         staged = sorted(path.relative_to(work / "input").as_posix() for path in (work / "input").rglob("*") if path.is_file())
         return executable, commands, staged, work
+
+    def staged_package(self, files):
+        source = package(self.root / "pkg", "PPSA00001")
+        elf = b"\x7fELF" + bytes(60)
+        for name in files:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(elf)
+        return source
 
     def test_prepare_converts_a_needed_module_the_relinker_reports(self):
         report = "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"
@@ -1381,6 +1407,20 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((work / "relink.log").read_text(encoding="utf-8"),
                          "Converted modules: 1\n" + report + "Relinking with --module-dir modules\nConverted modules: 2\n")
         self.assertEqual((work / "app0/modules/libPlugin.prx").read_bytes(), b"\x7fELF" + bytes(60))
+
+    def test_prepare_leaves_out_modules_the_build_ships(self):
+        source = self.other_modules_package()
+        for name in ("extra/libShipped.prx", "modules/libshipped.sprx"):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(b"\x7fELF" + bytes(60))
+        (self.root / "build/core/libs/libs").mkdir(parents=True)
+        (self.root / "build/core/libs/libs/libShipped.prx").write_bytes(b"shipped library")
+        report = ("Needed module not converted: libShipped.prx at extra/libShipped.prx; add --module-dir extra\n"
+                  "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n")
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, source=source)
+        self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
+        self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
+        self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
@@ -1396,7 +1436,107 @@ class PreparationTests(unittest.TestCase):
         executable, commands, staged, work = self.prepare_with_relinker_report(report, second=1)
         self.assertIsNone(executable)
         self.assertEqual(commands[1][1:-2], ["--module-dir", "."])
-        self.assertEqual(staged, ["eboot.elf", "sce_module/libc.prx", "top.prx"])
+        self.assertEqual(staged, ["Media/Plugins/extra.SPRX", "eboot.elf", "modules/libPlugin.prx",
+                                  "sce_module/libc.prx", "sce_module/nested/libNested.prx", "top.prx"])
+        self.assertFalse((work / "app0").exists())
+
+    def test_prepare_discovers_chained_module_dirs_across_rounds(self):
+        source = self.staged_package(("eboot.bin", "sce_module/libc.prx", "explicit/libExplicit.prx", "alpha/A.prx",
+                                      "alpha/nested/libNestedUnused.prx", "beta/B.prx", "gamma/C.prx", "unused/libUnused.prx"))
+        entry = {"relink": ["--module-dir", "explicit", "--registry"]}
+        chain = [("alpha", "A.prx"), ("beta", "B.prx"), ("gamma", "C.prx")]
+
+        def convert(command, work, round_number):
+            self.assertTrue((work / "input/unused/libUnused.prx").is_file())
+            self.assertTrue((work / "input/alpha/nested/libNestedUnused.prx").is_file())
+            if round_number <= len(chain):
+                directory, module = chain[round_number - 1]
+                self.assertTrue((work / "input" / directory / module).is_file())
+                return 0, f"Converted modules: {round_number + 1}\nNeeded module not converted: {module} at {directory}/{module}; add --module-dir {directory}\n", f"round {round_number}".encode()
+            return 0, f"Converted modules: {round_number + 1}\n", f"round {round_number}".encode()
+
+        executable, commands, staged, work = self.prepare_with_relinker_report(convert, entry, source=source)
+        self.assertEqual(executable.read_bytes(), b"round 4")
+        self.assertEqual([command[1:-2] for command in commands], [
+            ["--module-dir", "explicit", "--registry"],
+            ["--module-dir", "alpha", "--module-dir", "explicit", "--registry"],
+            ["--module-dir", "alpha", "--module-dir", "beta", "--module-dir", "explicit", "--registry"],
+            ["--module-dir", "alpha", "--module-dir", "beta", "--module-dir", "gamma", "--module-dir", "explicit", "--registry"],
+        ])
+        self.assertEqual(staged, ["alpha/A.prx", "beta/B.prx", "eboot.elf", "explicit/libExplicit.prx", "gamma/C.prx", "sce_module/libc.prx"])
+        self.assertFalse((work / "input/unused").exists())
+        self.assertFalse((work / "input/alpha/nested").exists())
+        self.assertEqual((work / "app0/beta/B.prx").read_bytes(), b"\x7fELF" + bytes(60))
+        self.assertEqual((work / "app0/gamma/C.prx").read_bytes(), b"\x7fELF" + bytes(60))
+        self.assertEqual((work / "relink.log").read_text(encoding="utf-8"), (
+            "Converted modules: 2\nNeeded module not converted: A.prx at alpha/A.prx; add --module-dir alpha\n"
+            "Relinking with --module-dir alpha\n"
+            "Converted modules: 3\nNeeded module not converted: B.prx at beta/B.prx; add --module-dir beta\n"
+            "Relinking with --module-dir alpha --module-dir beta\n"
+            "Converted modules: 4\nNeeded module not converted: C.prx at gamma/C.prx; add --module-dir gamma\n"
+            "Relinking with --module-dir alpha --module-dir beta --module-dir gamma\n"
+            "Converted modules: 5\n"))
+
+    def test_prepare_stops_when_relinker_makes_no_progress(self):
+        reports = [
+            "Converted modules: 1\nNeeded module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n",
+            ("Converted modules: 2\n"
+             "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"
+             "Needed module not converted: extra.SPRX at Media/Plugins/extra.SPRX; add --module-dir Media/Plugins\n"
+             "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"),
+            ("Converted modules: 3\n"
+             "Needed module not converted: extra.SPRX at Media/Plugins/extra.SPRX; add --module-dir Media/Plugins\n"
+             "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"),
+        ]
+
+        def convert(command, work, round_number):
+            self.assertLessEqual(round_number, len(reports))
+            return 0, reports[round_number - 1], f"round {round_number}".encode()
+
+        executable, commands, staged, work = self.prepare_with_relinker_report(convert)
+        self.assertEqual(executable.read_bytes(), b"round 3")
+        self.assertEqual([command[1:-2] for command in commands], [
+            [],
+            ["--module-dir", "modules"],
+            ["--module-dir", "modules", "--module-dir", "Media/Plugins"],
+        ])
+        self.assertEqual(staged, ["Media/Plugins/extra.SPRX", "eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
+        self.assertFalse((work / "input/sce_module/nested").exists())
+
+    def test_prepare_retries_followup_relinker_when_locked(self):
+        source = self.other_modules_package()
+        build = self.root / "build"
+        (build / "core/libs/libs").mkdir(parents=True)
+        (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
+        work = self.root / "work"
+        work.mkdir()
+        commands = []
+        attempts = 0
+
+        def convert(command, stdout, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            commands.append(command)
+            if attempts == 1:
+                stdout.write("Converted modules: 1\nNeeded module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n")
+                stdout.flush()
+                Path(command[-1]).write_bytes(b"first conversion")
+                return subprocess.CompletedProcess(command, 0)
+            if attempts == 2:
+                err = OSError("locked")
+                err.winerror = 32
+                raise err
+            stdout.write("Converted modules: 2\n")
+            stdout.flush()
+            Path(command[-1]).write_bytes(b"second conversion")
+            return subprocess.CompletedProcess(command, 0)
+
+        with unittest.mock.patch.object(title_run.subprocess, "run", side_effect=convert), \
+                unittest.mock.patch.object(title_run, "host_is_intel", return_value=False), \
+                unittest.mock.patch.object(title_run.time, "sleep"):
+            executable = title_run.prepare("PPSA00001", {"package": source}, {}, "linux", build, work)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(executable.read_bytes(), b"second conversion")
 
     def test_clean_up_keeps_the_directories_staged_before_the_scan(self):
         source = package(self.root / "pkg", "PPSA00001")
@@ -1476,6 +1616,11 @@ class PreparationTests(unittest.TestCase):
         out = self.root / "out"
         build = self.root / "build"
         build.mkdir()
+        source = self.root / "source"
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=AnyPS5", "-c", "user.email=anyps5@example.invalid", "-c", "commit.gpgsign=false",
+                        "commit", "-q", "--allow-empty", "-m", "source"], check=True)
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n", encoding="utf-8")
         done = subprocess.run([sys.executable, str(Path(title_run.__file__)), "--games", str(self.root / "games"), "--out", str(out),
                                "--build", str(build), "--runs", "1", "PPSA00001"],
                               capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252"}, timeout=120)
@@ -1496,7 +1641,8 @@ class PreparationTests(unittest.TestCase):
             return work / title_id
 
         with patch.object(title_run, "prepare", side_effect=prepare) as prepared, \
-                patch.object(title_run, "Session") as session, patch("sys.stdout"):
+                patch.object(title_run, "Session") as session, patch("sys.stdout"), \
+                patch.object(title_run, "git", side_effect=lambda root, *args: "abc1234" if args[0] == "rev-parse" else ""):
             session.return_value.alive.return_value = False
             session.return_value.exit_code.return_value = 0
             result = title_run.main(["--games", str(games), "--out", str(out), "--runs", "2", first, second, first])
@@ -1531,6 +1677,7 @@ class PreparationTests(unittest.TestCase):
         with tempfile.TemporaryFile("w+", encoding="utf-8") as stdout, tempfile.TemporaryFile("w+", encoding="utf-8") as stderr:
             with unittest.mock.patch.object(title_run, "prepare", side_effect=prepare), \
                     unittest.mock.patch.object(title_run, "run_title", side_effect=run_title), \
+                    unittest.mock.patch.object(title_run, "git", side_effect=lambda root, *args: "abc1234" if args[0] == "rev-parse" else ""), \
                     unittest.mock.patch("sys.stdout", stdout), unittest.mock.patch("sys.stderr", stderr):
                 title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--build", str(self.root / "build"), "--titles", str(titles),
                                 "--runs", "2", "--compare", str(previous), "--json", "PPSA00001"])
@@ -1541,6 +1688,193 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("PPSA00001: --content lacks pak0.pak; running without\n", progress)
         self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: exited\n", progress)
         self.assertIn(f"written to {out.resolve()}", progress)
+
+    def cancelled_main(self, prepare, run_title):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        out = self.root / "out"
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as stdout:
+            with unittest.mock.patch.object(title_run, "prepare", side_effect=prepare), \
+                    unittest.mock.patch.object(title_run, "run_title", side_effect=run_title), \
+                    unittest.mock.patch("sys.stdout", stdout):
+                result = title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--build", str(self.root / "build"),
+                                         "--runs", "2", "PPSA00001"])
+            stdout.seek(0)
+            printed = stdout.read()
+        [report] = out.glob("*/summary.json")
+        lock = title_run.lock_work(out / "work/PPSA00001.lock")
+        self.assertIsNotNone(lock)
+        lock.close()
+        return result, printed, json.loads(report.read_text(encoding="utf-8")), report.with_suffix(".md").read_text(encoding="utf-8")
+
+    def test_cancelling_a_run_records_the_completed_runs_and_the_cancelled_one(self):
+        def prepare(title_id, found, entry, platform, build, work):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("", encoding="utf-8")
+            return work / title_id
+
+        results = iter([{"outcome": "exited", "exit_code": 0, "seconds": 0.1, "presents": 0, "fps": 0.0, "first_error": "", "warnings": {},
+                         "frames": [], "report": None, "os": "", "gpu": "", "driver": "", "cpu": ""}, KeyboardInterrupt()])
+
+        def run_title(*args, **kwargs):
+            result = next(results)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        result, printed, summary, markdown = self.cancelled_main(prepare, run_title)
+        self.assertEqual(result, title_run.CANCELLED_EXIT)
+        self.assertEqual(summary["cancelled"], {"title": "PPSA00001", "name": "Game", "run": 2})
+        self.assertEqual([run["outcome"] for run in summary["titles"]["PPSA00001"]["runs"]], ["exited"])
+        self.assertIn("Cancelled: Game (PPSA00001) during run 2", markdown)
+        self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: cancelled\n", printed)
+
+    def test_cancelling_the_preparation_records_no_run(self):
+        def prepare(*args):
+            raise KeyboardInterrupt
+
+        result, printed, summary, markdown = self.cancelled_main(prepare, None)
+        self.assertEqual(result, title_run.CANCELLED_EXIT)
+        self.assertEqual(summary["cancelled"], {"title": "PPSA00001", "name": "Game", "run": None})
+        self.assertEqual(summary["titles"], {})
+        self.assertIn("Cancelled: Game (PPSA00001) during preparation", markdown)
+        self.assertIn("PPSA00001 preparation: cancelled\n", printed)
+
+    def test_a_cancelled_run_kills_its_session(self):
+        work = self.root / "work"
+        work.mkdir()
+        with patch.object(title_run, "Session") as session, patch.object(title_run.time, "sleep", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            session.return_value.alive.return_value = True
+            title_run.run_title(work / "PPSA00001.exe", work, self.root / "run1", 60, {})
+        session.return_value.kill.assert_called_once_with()
+
+    def test_a_stop_signal_while_the_title_starts_kills_it(self):
+        number = getattr(title_run.signal, title_run.STOP_SIGNALS[0])
+        work = self.root / "work"
+        work.mkdir()
+        popen = subprocess.Popen
+        stages = {"process": None}
+        if os.name == "nt":
+            stages.update(job=(title_run.kernel32, "AssignProcessToJobObject"), watcher=(title_run.threading.Event, "wait"))
+
+        def interrupting(function):
+            def call(*args, **kwargs):
+                result = function(*args, **kwargs)
+                title_run.signal.raise_signal(number)
+                return result
+            return call
+
+        for stage, target in stages.items():
+            with self.subTest(stage=stage):
+                children = []
+
+                def start(command, *args, **kwargs):
+                    child = popen([sys.executable, "-c", "import time; time.sleep(60)"], *args, **kwargs)
+                    children.append(child)
+                    self.addCleanup(lambda: child.poll() is None and (child.kill(), child.wait()))
+                    return child
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(title_run.subprocess, "Popen", interrupting(start) if target is None else start))
+                    if target is not None:
+                        stack.enter_context(patch.object(*target, interrupting(getattr(*target))))
+                    stack.enter_context(title_run.cancel_on_stop_signals())
+                    with self.assertRaises(KeyboardInterrupt):
+                        title_run.run_title(work / "PPSA00001.exe", work, self.root / f"run-{stage}", 60, {})
+                self.assertEqual(len(children), 1)
+                self.assertTrue(wait_until(lambda: children[0].poll() is not None, 5), f"the title outlived a stop signal during {stage}")
+
+    def held_work(self):
+        work = self.root / "work"
+        work.mkdir()
+        held = (work / "PPSA00001.exe").open("wb")
+        self.addCleanup(held.close)
+        return work, held
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_resetting_waits_for_a_file_held_open_for_a_moment(self):
+        work, held = self.held_work()
+        release = threading.Timer(0.5, held.close)
+        release.start()
+        self.addCleanup(release.join)
+        title_run.reset_work(work)
+        self.assertEqual(list(work.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_resetting_stops_waiting_for_a_file_that_stays_open(self):
+        work, _ = self.held_work()
+        started = time.monotonic()
+        with patch.object(title_run, "LOCKED_SECONDS", 0.5), self.assertRaisesRegex(OSError, "still in use by another process after 0.5 s"):
+            title_run.reset_work(work)
+        self.assertLess(time.monotonic() - started, 5)
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_starting_waits_for_an_executable_held_for_a_moment(self):
+        popen = subprocess.Popen
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise OSError(13, "The process cannot access the file because it is being used by another process", None, 32)
+            return popen(*args, **kwargs)
+
+        with patch.object(title_run.subprocess, "Popen", side_effect=start), \
+                title_run.running([sys.executable, "-c", "import time; time.sleep(60)"], Path.cwd(), dict(os.environ),
+                                  subprocess.DEVNULL, subprocess.DEVNULL) as session:
+            self.assertTrue(session.alive())
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(session.alive())
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows-specific")
+    def test_a_refused_job_assignment_fails_at_once_without_relaunching(self):
+        popen = subprocess.Popen
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(popen(*args, **kwargs))
+            return attempts[-1]
+
+        started = time.monotonic()
+        with patch.object(title_run.subprocess, "Popen", side_effect=start), \
+                patch.object(title_run.kernel32, "AssignProcessToJobObject", return_value=0), \
+                patch.object(title_run.ctypes, "get_last_error", return_value=5), \
+                self.assertRaises(OSError) as caught:
+            with title_run.running([sys.executable, "-c", "import time; time.sleep(60)"], Path.cwd(), dict(os.environ),
+                                   subprocess.DEVNULL, subprocess.DEVNULL):
+                pass
+        self.assertEqual(getattr(caught.exception, "winerror", None), 5)
+        self.assertNotIn("still in use", str(caught.exception))
+        self.assertEqual(len(attempts), 1)
+        self.assertLess(time.monotonic() - started, 5)
+        attempts[0].wait(10)
+        self.assertIsNotNone(attempts[0].poll())
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_a_stop_signal_ends_the_wait_for_a_held_executable(self):
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(args)
+            title_run.cancellation["pending"] = True
+            raise OSError(13, "The process cannot access the file because it is being used by another process", None, 32)
+
+        started = time.monotonic()
+        with patch.object(title_run.subprocess, "Popen", side_effect=start), self.assertRaises(KeyboardInterrupt):
+            with title_run.running([sys.executable, "-c", "pass"], Path.cwd(), dict(os.environ), subprocess.DEVNULL, subprocess.DEVNULL):
+                pass
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(title_run.cancellation["pending"])
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_stop_signal_cancels_and_the_previous_handler_returns(self):
+        number = getattr(title_run.signal, title_run.STOP_SIGNALS[0])
+        previous = title_run.signal.getsignal(number)
+        with title_run.cancel_on_stop_signals():
+            with self.assertRaises(KeyboardInterrupt):
+                title_run.signal.raise_signal(number)
+            self.assertEqual(title_run.signal.getsignal(number), title_run.signal.SIG_IGN)
+        self.assertEqual(title_run.signal.getsignal(number), previous)
 
 
 def wait_until(condition, seconds=10):
@@ -1820,9 +2154,33 @@ class SessionTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "LoadExec hand-over is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
     def test_exit_code_of_the_last_process(self):
-        session = self.start("import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time, sys; time.sleep(1); sys.exit(7)'])")
-        self.assertTrue(wait_until(lambda: not session.alive()))
-        self.assertEqual(session.exit_code(), 7)
+        for status in (0, 7, 259):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                parent_status = 7 if status == 0 else 0
+                launch, release, child_pid = (Path(directory) / name for name in ("launch", "release", "child-pid"))
+                child = (f"import sys, time; from pathlib import Path; release = Path({str(release)!r})\n"
+                         f"while not release.exists(): time.sleep(0.01)\nsys.exit({status})")
+                parent = (f"import subprocess, sys, time; from pathlib import Path; launch = Path({str(launch)!r})\n"
+                          "while not launch.exists(): time.sleep(0.01)\n"
+                          f"child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+                          f"Path({str(child_pid)!r}).write_text(str(child.pid)); sys.exit({parent_status})")
+                session = self.start(parent, interactive=True)
+                self.assertIn(session.process.pid, session.process_ids())
+                launch.touch()
+                self.assertTrue(wait_until(lambda: session.process.poll() == parent_status))
+                pid = int(child_pid.read_text())
+                self.assertIn(pid, session.process_ids())
+                self.assertTrue(session.alive())
+                active = title_run.wintypes.DWORD()
+                self.assertTrue(title_run.kernel32.GetExitCodeProcess(session.handles[pid], ctypes.byref(active)))
+                self.assertEqual(active.value, 259)
+                self.assertEqual(session.exit_code(), parent_status)
+                with patch.object(session, "process_ids", return_value=set()):
+                    self.assertEqual(session.exit_code(), parent_status)
+                release.touch()
+                self.assertTrue(wait_until(lambda: not session.alive()))
+                self.assertEqual(session.exit_code(), status)
+                self.assertEqual(title_run.classify(True, session.exit_code(), None, False, None), "crashed" if status else "exited")
 
     @unittest.skipUnless(os.name == "nt", "job process list is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
@@ -2563,6 +2921,72 @@ class LinkFileTests(unittest.TestCase):
             title_run.link_file(source, target)
             self.assertEqual(target.read_bytes(), b'data')
             self.assertTrue(source.exists())
+
+
+class RetryCancellationAndRunTimerTests(unittest.TestCase):
+    def test_retry_while_locked_checks_pending_cancellation_before_action(self):
+        calls = 0
+
+        def fake_sleep(_seconds):
+            title_run.cancellation["pending"] = True
+
+        def action():
+            nonlocal calls
+            calls += 1
+            err = OSError("locked")
+            err.winerror = 32
+            raise err
+
+        title_run.cancellation["pending"] = False
+        try:
+            with patch.object(title_run.time, "sleep", side_effect=fake_sleep):
+                with self.assertRaises(KeyboardInterrupt):
+                    title_run.retry_while_locked(action, "cannot start test")
+            self.assertEqual(calls, 1)
+            self.assertFalse(title_run.cancellation["pending"])
+        finally:
+            title_run.cancellation["pending"] = False
+
+    def test_run_title_starts_timer_after_running_enters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+            run_dir = root / "run1"
+            exe = work / "PPSA00001"
+            exe.write_bytes(b"")
+
+            class FakeSession:
+                def __init__(self):
+                    self.checks = 0
+
+                def alive(self):
+                    self.checks += 1
+                    return self.checks <= 2
+
+                def send_new_windows_to_back(self):
+                    pass
+
+                def close(self):
+                    pass
+
+                def exit_code(self):
+                    return 0
+
+            now = {"t": 100.0}
+
+            @contextlib.contextmanager
+            def fake_running(*_args, **_kwargs):
+                now["t"] += 15.0
+                yield FakeSession()
+
+            with patch.object(title_run, "running", side_effect=fake_running), \
+                    patch.object(title_run.time, "monotonic", side_effect=lambda: now["t"]), \
+                    patch.object(title_run.time, "sleep", side_effect=lambda d: now.__setitem__("t", now["t"] + d)):
+                result = title_run.run_title(exe, work, run_dir, 10, {})
+
+            self.assertEqual(result["outcome"], "exited")
+            self.assertEqual(result["seconds"], 0.2)
 
 
 if __name__ == "__main__":

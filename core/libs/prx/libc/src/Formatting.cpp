@@ -159,11 +159,17 @@ bool HasNarrowScan(const char* format, const char* conversions) {
 bool HasNarrowCharacterScan(const char* format) {
     return HasNarrowScan(format, "c");
 }
-#else
-bool ScansInProcess(const char* format) {
-    return HasGuestWideScan(format) || HasNarrowScan(format, "cxXipaAeEfFgG");
-}
 #endif
+
+const char* PercentDirectiveEnd(const char* cursor) {
+    if (*cursor == '*') ++cursor;
+    while (std::isdigit(static_cast<unsigned char>(*cursor))) ++cursor;
+    if (*cursor == 'h' || *cursor == 'l') {
+        const char first = *cursor++;
+        if (*cursor == first) ++cursor;
+    } else if (*cursor != '\0' && std::strchr("jztL", *cursor)) ++cursor;
+    return *cursor == '%' ? cursor + 1 : nullptr;
+}
 
 const char* CutAtQuadScanDirective(const char* format, std::string& head) {
     const char* const quad = LibcDetail::FindQuadScanDirective(format);
@@ -303,18 +309,48 @@ bool DecimalOutOfRange(const std::string& field) {
     return errno == ERANGE && (std::isinf(value) || value == 0.0L);
 }
 
+constexpr unsigned char QuietLongDoubleNaN[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
+
 template <typename T>
 void StoreDefaultNaN(void* target, std::size_t bytes) {
     T value{};
     std::memcpy(&value, target, std::min(bytes, sizeof(value)));
     if (!std::isnan(value)) return;
     if (bytes == 10) {
-        constexpr unsigned char quiet[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
-        std::memcpy(target, quiet, sizeof(quiet));
+        std::memcpy(target, QuietLongDoubleNaN, sizeof(QuietLongDoubleNaN));
     } else {
         value = std::numeric_limits<T>::quiet_NaN();
         std::memcpy(target, &value, bytes);
     }
+}
+
+void StoreQuietNaN(void* target, const std::string& length) {
+    if (length == "L") {
+        std::memcpy(target, QuietLongDoubleNaN, sizeof(QuietLongDoubleNaN));
+    } else if (length == "l") {
+        const double value = std::numeric_limits<double>::quiet_NaN();
+        std::memcpy(target, &value, sizeof(value));
+    } else {
+        const float value = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(target, &value, sizeof(value));
+    }
+}
+
+std::ptrdiff_t NanSequenceLength(const char* text, unsigned long width) {
+    const std::size_t limit = width == 0 ? std::numeric_limits<std::size_t>::max() : width;
+    std::size_t index = text[0] == '+' || text[0] == '-' ? 1 : 0;
+    for (const char letter : {'n', 'a', 'n'}) {
+        if ((text[index] | 0x20) != letter) return 0;
+        ++index;
+    }
+    if (index >= limit || text[index] != '(') return 0;
+    for (++index; index < limit; ++index) {
+        const char character = text[index];
+        if (character == ')') return static_cast<std::ptrdiff_t>(index + 1);
+        const char lower = static_cast<char>(character | 0x20);
+        if (!(character >= '0' && character <= '9') && !(lower >= 'a' && lower <= 'z') && character != '_') return -1;
+    }
+    return -1;
 }
 
 std::string ScanLength(const std::string& length, char conversion) {
@@ -430,13 +466,16 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             while (std::isspace(source.Peek())) source.Skip();
             continue;
         }
-        if (*cursor != '%' || cursor[1] == '%') {
-            const char expected = *cursor == '%' ? '%' : *cursor;
-            cursor += *cursor == '%' ? 2 : 1;
-            if (expected == '%') while (std::isspace(source.Peek())) source.Skip();
+        const char* const percentEnd = *cursor == '%' ? PercentDirectiveEnd(cursor + 1) : nullptr;
+        if (*cursor != '%' || percentEnd != nullptr) {
+            const bool percent = percentEnd != nullptr;
+            const char expected = percent ? '%' : *cursor;
+            cursor = percent ? percentEnd : cursor + 1;
+            if (percent) while (std::isspace(source.Peek())) source.Skip();
             if (static_cast<unsigned char>(expected) >= 0x80) return finish(assigned);
-            if (source.Peek() != static_cast<unsigned char>(expected)) return finish(!converted && source.Peek() == EOF ? EOF : assigned);
+            if (source.Peek() != static_cast<unsigned char>(expected)) return finish(percent && !converted && source.Peek() == EOF ? EOF : assigned);
             source.Skip();
+            if (percent) converted = true;
             continue;
         }
         ++cursor;
@@ -637,6 +676,17 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             if (prefix == HexPrefix::InputFailure) return finish(converted ? assigned : EOF);
             if (prefix == HexPrefix::MatchingFailure) return finish(assigned);
         }
+        if constexpr (TSource::Contiguous) if (floating) {
+            const std::ptrdiff_t sequence = NanSequenceLength(source.Remaining(), width);
+            if (sequence < 0) return finish(assigned);
+            if (sequence > 0) {
+                if (!suppress) StoreQuietNaN(target, length);
+                source.Advance(sequence);
+                converted = true;
+                if (!suppress) ++assigned;
+                continue;
+            }
+        }
         if constexpr (!TSource::Contiguous) if (floating && source.MalformedFloatAhead(width)) return finish(assigned);
         const int savedError = errno;
         int consumed = -1;
@@ -792,7 +842,16 @@ int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaLis
     va_copy(copy, *reinterpret_cast<std::va_list*>(args));
     const int previousError = errno;
     errno = 0;
+#ifdef __APPLE__
+    ::flockfile(native);
+    const bool streamFailed = (native->_flags & __SERR) != 0;
+    native->_flags &= static_cast<short>(~__SERR);
+#endif
     const int result = std::vfprintf(native, format, copy);
+#ifdef __APPLE__
+    if (streamFailed) native->_flags |= __SERR;
+    ::funlockfile(native);
+#endif
     errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError;
     va_end(copy);
 #endif
@@ -899,13 +958,18 @@ int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
 
 #else
 
+static int PrintHost(const char* format, std::va_list args) {
+    auto* output = GuestStandardOutputForWriting_nid_no_patch();
+    return output ? std::vfprintf(output, format, args) : -1;
+}
+
 int APS5_VABI printf_nid_postfix(const char* format, ...) {
     const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
     if (!operation.Open()) { errno = 9; return -1; }
     std::va_list args;
     va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : std::vfprintf(GuestStandardOutputFile_nid_no_patch(), format, args);
+    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : PrintHost(format, args);
     va_end(args);
     return result;
 }
@@ -916,7 +980,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
     std::va_list args;
     va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : std::vfprintf(GuestStandardOutputFile_nid_no_patch(), format, args);
+    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : PrintHost(format, args);
     va_end(args);
     return result;
 }
@@ -942,9 +1006,6 @@ int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
 int APS5_VABI vsscanf_nid_postfix(const char* input, const char* format, VaList* args) {
     std::string head;
     format = CutAtQuadScanDirective(format, head);
-#ifdef _WIN32
-    if (!ScansInProcess(format)) return LibcDetail::ScanWindows(input, format, args);
-#endif
     LibcDetail::FormatArguments arguments(args);
     return ScanGuest(input, format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
 }
@@ -1002,10 +1063,16 @@ int APS5_VABI vprintf_nid_postfix(const char* str, VaList* c) {
     if (RequiresGuestFormatting(str)) return LibcDetail::PrintWindows(str, c);
     std::va_list copy;
     va_copy(copy, *reinterpret_cast<std::va_list*>(c));
-    const int result = std::vfprintf(GuestStandardOutputFile_nid_no_patch(), str, copy);
+    const int result = PrintHost(str, copy);
     va_end(copy);
     return result;
 #endif
+}
+
+int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args) {
+    const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
+    if (!operation.Open()) { errno = 9; return -1; }
+    return LibcDetail::PrintWindows(format, args);
 }
 
 int APS5_VABI vsprintf_nid_postfix(char* str, const char* format, VaList* args) {
