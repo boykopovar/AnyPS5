@@ -342,9 +342,16 @@ static std::uint64_t APS5_VABI LibcMonotonicNanos() {
 static void APS5_VABI LibcRelativeSleep(std::uint64_t nanos) {
     SleepGuestNanos(nanos, false, [](std::uint64_t remaining) { TimedWait::SleepUntil(TimedWait::NowNanos() + remaining); });
 }
+static bool LibcUsesKernelMonotonicClock() {
+#ifdef _WIN32
+    return true;
+#else
+    return PauseEnabled();
+#endif
+}
 static const bool g_clockSourceInstalled = [] {
     LibcSetProcessTimeSource_nid_no_patch(&sceKernelGetProcessTime);
-    LibcSetMonotonicTimeSource_nid_no_patch(&LibcMonotonicNanos);
+    if (LibcUsesKernelMonotonicClock()) LibcSetMonotonicTimeSource_nid_no_patch(&LibcMonotonicNanos);
     if (PauseEnabled()) LibcSetRelativeSleep_nid_no_patch(&LibcRelativeSleep);
     return true;
 }();
