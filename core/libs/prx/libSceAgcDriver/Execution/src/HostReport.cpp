@@ -502,7 +502,7 @@ std::vector<std::string> BootFeatureEnvironment(std::vector<std::string>* redact
 #endif
 #ifdef _WIN32
     const EnvironmentBlock environment;
-    if (environment.block == nullptr) return entries;
+    if (environment.block == nullptr) throw std::runtime_error("cannot read the process environment");
     for (const wchar_t* variable = environment.block; *variable != L'\0'; variable += std::wcslen(variable) + 1) {
         auto entry = UppercaseEnvironmentName(encodeNarrow(variable, CP_UTF8));
         if (bootFeatureName(entry)) entries.push_back(std::move(entry));

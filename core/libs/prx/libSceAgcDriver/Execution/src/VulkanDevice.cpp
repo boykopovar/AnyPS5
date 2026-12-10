@@ -3202,6 +3202,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
 #endif
             const auto manifest = FormatBootFeatureManifest(environment, BootFeatureSwitches, redactions);
             std::fwrite(manifest.data(), 1, manifest.size(), stderr);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[features] manifest failed: %s\n", error.what());
         } catch (...) {
             std::fprintf(stderr, "[features] manifest failed: unknown error\n");
         }
