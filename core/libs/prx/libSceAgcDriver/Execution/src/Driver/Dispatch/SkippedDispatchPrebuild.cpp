@@ -203,7 +203,7 @@ void RunPrebuild(const std::shared_ptr<Ticket>& ticket, const std::shared_ptr<Vu
         if (const auto limit = MaxComputeSpirvWords(); limit != 0 && result->spirv.size() > limit) throw std::runtime_error("above APS5_MAX_COMPUTE_SPIRV_WORDS");
         RunHook(JobMaterialized);
         if (state.closed.load(std::memory_order_acquire)) return;
-        outcome = localDevice->PrebuildComputePipeline(*result, address);
+        outcome = localDevice->PrebuildComputePipeline(*result, address, false);
     } catch (...) {
         outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
     }
@@ -231,10 +231,9 @@ void CountRefusal(GuestMemory::WaitRefusal reason) {
 
 ShaderMemory::PendingWrite Driver::prebuildPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte>) {
     if ((DrawPipeline::Active() || DrawFinisher::OnFinisherThread()) && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().Overlaps(address, bytes)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
-    std::uint64_t ValidateCounters::*reason = nullptr;
     PendingView pending;
     pending.Load();
-    if (Get().classifyPendingWrite(address, bytes, reason, pending) != ShaderMemory::PendingWrite::None) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
+    if (pending.Overlaps(address, bytes)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
     return ShaderMemory::PendingWrite::None;
 }
 
@@ -268,7 +267,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
             state.closedSkips.Add();
             return;
         }
-        if (state.active >= ItemLimit) {
+        if (state.active >= ItemLimit || state.bytes >= ByteLimit) {
             state.overBudget.Add();
             return;
         }
