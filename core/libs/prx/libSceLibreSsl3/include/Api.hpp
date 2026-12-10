@@ -187,6 +187,8 @@ static_assert(offsetof(Asn1Object_nid_no_patch, length) == 20);
 static_assert(offsetof(Asn1Object_nid_no_patch, data) == 24);
 static_assert(offsetof(Asn1Object_nid_no_patch, flags) == 32);
 
+Asn1Object_nid_no_patch* DuplicateObject_nid_no_patch(const Asn1Object_nid_no_patch* source);
+
 struct LibreSsl3X509Validity {
     void* notBefore;
     void* notAfter;
@@ -456,6 +458,7 @@ int APS5_VABI X509_CRL_get0_by_cert_nid_postfix(LibreSsl3X509Crl* crl, LibreSsl3
 void APS5_VABI ERR_load_PEM_strings_nid_postfix(void);
 void APS5_VABI OpenSSL_add_all_digests_nid_postfix(void);
 int APS5_VABI EVP_PKEY_base_id_nid_postfix(const LibreSsl3EvpPkey* key);
+int APS5_VABI EVP_PKEY_id_nid_disambig1_nid_postfix(const LibreSsl3EvpPkey* key);
 int APS5_VABI Unknown_PBYz0kpXwg8_nid_no_patch();
 int APS5_VABI X509_new_nid_postfix();
 void APS5_VABI RSA_get0_factors_nid_postfix(const LibreSsl3Rsa* rsa, const void** p, const void** q);
