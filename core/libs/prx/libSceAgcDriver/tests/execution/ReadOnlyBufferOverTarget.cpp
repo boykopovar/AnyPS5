@@ -94,7 +94,7 @@ std::array<std::uint32_t, 4> Descriptor(const void* pointer, std::uint32_t bytes
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, bytes, 0x31016facu};
 }
 
-void AppendDraw(std::vector<std::uint32_t>& commands, std::uintptr_t color, const Shape& shape, const std::uint32_t* code, const std::array<std::uint32_t, 4>& descriptor) {
+void AppendDraw(std::vector<std::uint32_t>& commands, std::uintptr_t color, const Shape& shape, const std::uint32_t* code, const std::array<std::uint32_t, 4>& descriptor, std::uint32_t info = 0x28028) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(code);
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
@@ -105,7 +105,7 @@ void AppendDraw(std::vector<std::uint32_t>& commands, std::uintptr_t color, cons
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
-        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
+        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, info},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, ((shape.width - 1u) << 14u) | 3u},
         {0x3b8, 0x9000000u | (shape.tileMode << 14u)}, {0x1e0, 0},
         {0xc, 0}, {0xd, (4u << 16u) | shape.width},
@@ -302,6 +302,25 @@ void CountShadowPublish(std::uint64_t begin, std::uint64_t end) {
     if (begin < shadowedEnd.load(std::memory_order_relaxed) && shadowedBegin.load(std::memory_order_relaxed) < end) shadowPublishes.fetch_add(1, std::memory_order_relaxed);
 }
 
+void RefusedOverAnotherImage(std::byte* base) {
+    const auto color = reinterpret_cast<std::uintptr_t>(base + Margin);
+    std::fill(base, base + Margin + TargetBytes + Margin, Kept);
+    std::vector<std::uint32_t> first;
+    AppendDraw(first, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)));
+    Submit(std::move(first));
+    AgcDriver::Graphics::StorageTexture::FlushPending(color, TargetBytes, nullptr, "test read");
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)), 0x28428);
+    AppendDraw(commands, color, Linear, GreenCode.data(), Descriptor(base + Margin, 4));
+    try {
+        Submit(std::move(commands));
+    } catch (const std::exception& error) {
+        if (std::string(error.what()).find("shader buffer reads the render target while another image with pending results overlaps it") != std::string::npos) return;
+        throw;
+    }
+    Require(false, "resident target under an 8_8_8_8 UINT draw's results: a draw with a read-only V# over the target was accepted while the other image's results were pending");
+}
+
 void ReadsEarlierDraws(Target target) {
     const auto covered = target.RedTexels();
     std::size_t read = 0;
@@ -348,6 +367,7 @@ int main() {
                 std::puts("read-only buffer over the render target: unit shadows are off, so the resident tiled target case is skipped");
             }
             AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(region->Data()), region->bytes, nullptr, "test release");
+            RefusedOverAnotherImage(region->Data());
         } else {
             std::puts("read-only buffer over the render target: no host import on this device, so the resident target case is skipped");
         }

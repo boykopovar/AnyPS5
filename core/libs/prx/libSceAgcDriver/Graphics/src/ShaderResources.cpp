@@ -6503,6 +6503,7 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
     static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
     Require(target == nullptr || !(written || allWritten) || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes), "writable shader buffer aliases the render target");
     Require(target == nullptr || target->samples == 1 || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes), "shader buffer aliases the multisampled render target");
+    Require(target == nullptr || !overlap(address, declaredSize, target->MemoryAddress(), target->bytes) || !PendingStorageOverlaps(target->MemoryAddress(), target->bytes, StorageTexture::BoundTargets()), "shader buffer reads the render target while another image with pending results overlaps it");
     Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
     written = written || allWritten;
     const std::uint64_t recordBytes = descriptor.Stride() != 0 ? descriptor.Stride() : extent;

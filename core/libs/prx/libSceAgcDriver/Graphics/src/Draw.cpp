@@ -1501,6 +1501,7 @@ void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarg
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
                 Require(!(written || allWritten) || !overlap(address, size, targetAddress, target.bytes), "writable shader buffer aliases the render target");
                 Require(target.samples == 1 || !overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the multisampled render target");
+                Require(!overlap(address, size, targetAddress, target.bytes) || !PendingStorageOverlaps(targetAddress, target.bytes, StorageTexture::BoundTargets()), "shader buffer reads the render target while another image with pending results overlaps it");
                 Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
             }
         }
@@ -5315,7 +5316,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (!lean && (!resolved.moved.empty() || resolved.resources->HasStagedCopies() || rebasedTemplate)) {
         if (rebasedTemplate && contentKey != nullptr) SharedResourceCache().Remove(*contentKey, resolved.resources.get());
         if (resolved.resources->SpaceReuse()) static_cast<void>(resolved.resources->ReleaseSpace());
-        resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots);
+        resolved.resources = WithBoundTargets(targets, [](const TargetBinding& binding) { return binding.resident.get(); }, [&] { return std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots); });
         resolved.moved.clear();
     }
     if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
@@ -6189,7 +6190,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         }
         if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     }
-    CheckBufferAliases(shaders, state.color, draw.indexAddress, inputs.indexBytes);
+    WithBoundTargets(targets.Span(), resident, [&] { CheckBufferAliases(shaders, state.color, draw.indexAddress, inputs.indexBytes); });
     if (recipe.hasDepth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
     SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);
