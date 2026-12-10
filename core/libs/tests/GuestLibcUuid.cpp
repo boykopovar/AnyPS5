@@ -151,6 +151,52 @@ static void RequireGuestAccessGuards() {
     ReleasePage(unreadable);
 }
 
+static void RequireReadWriteGuards() {
+    auto* readOnly = ProtectedPage(true);
+    auto* unreadable = ProtectedPage(false);
+    const auto* badRead = reinterpret_cast<const GuestUuid*>(unreadable);
+    auto* badWrite = reinterpret_cast<GuestUuid*>(readOnly);
+    auto* badStatus = reinterpret_cast<std::uint32_t*>(readOnly);
+    GuestUuid sample = Parse(Sample, 0);
+    GuestUuid local{};
+    char* text = nullptr;
+    errno = 4321;
+    Require(Throws([&] { uuid_compare_nid_postfix(badRead, &sample, nullptr); }));
+    Require(Throws([&] { uuid_compare_nid_postfix(&sample, badRead, nullptr); }));
+    Require(Throws([&] { uuid_compare_nid_postfix(nullptr, badRead, nullptr); }));
+    Require(Throws([&] { uuid_equal_nid_postfix(badRead, &sample, nullptr); }));
+    Require(Throws([&] { uuid_equal_nid_postfix(&sample, badRead, nullptr); }));
+    Require(Throws([&] { uuid_equal_nid_postfix(badRead, nullptr, nullptr); }));
+    Require(Throws([&] { uuid_is_nil_nid_postfix(badRead, nullptr); }));
+    Require(Throws([&] { uuid_hash_nid_postfix(badRead, nullptr); }));
+    Require(Throws([&] { uuid_to_string_nid_postfix(badRead, &text, nullptr); }));
+    Require(Throws([&] { uuid_to_string_nid_postfix(&sample, reinterpret_cast<char**>(readOnly), nullptr); }));
+    Require(Throws([&] { uuid_create_nil_nid_postfix(badWrite, nullptr); }));
+    Require(Throws([&] { uuid_create_nil_nid_postfix(&local, badStatus); }));
+    Require(Throws([&] { uuid_from_string_nid_postfix(reinterpret_cast<const char*>(unreadable), &local, nullptr); }));
+    Require(Throws([&] { uuid_from_string_nid_postfix(Sample, badWrite, nullptr); }));
+    Require(Throws([&] { uuid_from_string_nid_postfix(Sample, &local, badStatus); }));
+    Require(Throws([&] { uuid_is_nil_nid_postfix(nullptr, badStatus); }));
+    Require(errno == 4321);
+    Require(text == nullptr);
+    for (std::size_t i = 0; i < PageBytes(); ++i) Require(readOnly[i] == 0x5a);
+    ReleasePage(readOnly);
+    ReleasePage(unreadable);
+
+    const std::size_t page = PageBytes();
+    unsigned char* pages = WritableThenReadOnlyPages();
+    char* terminated = reinterpret_cast<char*>(pages + page - (std::strlen(Sample) + 1));
+    std::memcpy(terminated, Sample, std::strlen(Sample) + 1);
+    GuestUuid parsed{};
+    std::uint32_t status = 0xffffffffu;
+    uuid_from_string_nid_postfix(terminated, &parsed, &status);
+    Require(status == 0 && uuid_equal_nid_postfix(&parsed, &sample, nullptr) == 1);
+    char* unterminated = reinterpret_cast<char*>(pages + page - 4);
+    std::memcpy(unterminated, "0123", 4);
+    Require(Throws([&] { uuid_from_string_nid_postfix(unterminated, &parsed, nullptr); }));
+    ReleasePages(pages);
+}
+
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     const GuestUuid sample = Parse(Sample, 0);
@@ -215,8 +261,9 @@ int main() {
     Require(status == 0);
     uuid_from_string_nid_postfix("01234567-89ab-cdef-0123-45678zabcdef", nullptr, &status);
     Require(status == 2);
-    uuid_create_nil_nid_postfix(nullptr, &status);
-    Require(status == 0);
+    Require(Throws([&] { uuid_create_nil_nid_postfix(nullptr, &status); }));
+    Require(Throws([&] { uuid_from_string_nid_postfix("", nullptr, &status); }));
+    Require(Throws([&] { uuid_from_string_nid_postfix(nullptr, nullptr, &status); }));
 
     Require(uuid_compare_nid_postfix(nullptr, nullptr, nullptr) == 0);
     Require(uuid_compare_nid_postfix(nullptr, &sample, nullptr) == -1);
@@ -231,5 +278,6 @@ int main() {
     Require(uuid_equal_nid_postfix(&sample, &later, nullptr) == 0);
     RequireGuestAccessGuards();
     RequireFaultAtPageBoundary();
+    RequireReadWriteGuards();
     return 0;
 }
