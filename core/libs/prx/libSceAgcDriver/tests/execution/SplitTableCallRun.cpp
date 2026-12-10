@@ -321,13 +321,20 @@ void RequireChainBeforeCallee(const std::vector<std::uint32_t>& code) {
 
 int RunBindless(AgcDriver::VulkanDevice& device) {
     if (device.BindlessService() == nullptr) {
-        std::puts("split table call bindless run skipped, the device lacks the bindless image heap");
+        const auto& reason = device.BindlessUnsupportedReason();
+        Require(!reason.empty(), "--bindless requires APS5_BINDLESS_IMAGES=1 and an initialized texture service");
+        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, reason);
+        std::printf("split table call bindless run skipped, the device lacks %s\n", reason.c_str());
         return VulkanTestSkipped;
     }
     for (const auto [lanes, hostWave] : {std::pair{32u, 32u}, std::pair{64u, 32u}, std::pair{64u, 64u}}) {
         Lanes = lanes;
         Prepare();
         const auto target = device.ComputeTarget(hostWave);
+        if (target.subgroupSize != hostWave) {
+            std::printf("split table call: skipped guest wave %u on host subgroup %u\n", lanes, hostWave);
+            continue;
+        }
         const auto caller = HeapCaller();
         const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(caller);
         const auto calls = ShaderRecompiler::FindTableCalls(program, ShaderRecompiler::SwappcInfo{false, 0u, UserData, Lanes});

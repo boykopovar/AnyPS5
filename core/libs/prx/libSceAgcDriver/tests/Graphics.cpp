@@ -9008,7 +9008,8 @@ void samplerTableNonSeamlessCubeTests() {
                 const std::array<std::uint32_t, 4> words{0x92u | (entry == flaggedEntry ? 1u << 28u : 0u), (4u * 256u) << 12u, 0u, 0u};
                 for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
                     samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), words.begin(), words.end());
-                    samplers.samplerDepthCompare.push_back(variant >= 2u);
+                    samplers.samplerDepthCompare.push_back(variant == 2u || variant == 3u);
+                    samplers.samplerIntegerBorder.push_back(variant == 4u);
                 }
             }
             const auto samplerBinding = samplers.binding;
@@ -9067,6 +9068,7 @@ void samplerTableCapabilityTests() {
         for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
             samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), item.words.begin(), item.words.end());
             samplers.samplerDepthCompare.push_back(false);
+            samplers.samplerIntegerBorder.push_back(variant == 4u);
         }
         program.bindings.push_back(std::move(samplers));
         const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
@@ -9130,7 +9132,8 @@ void samplerTableDeviceLimitTests(std::optional<std::uint32_t> selected = std::n
                 const auto& words = entry == badEntry ? invalid[kind] : valid;
                 for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
                     samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), words.begin(), words.end());
-                    samplers.samplerDepthCompare.push_back(variant >= 2u);
+                    samplers.samplerDepthCompare.push_back(variant == 2u || variant == 3u);
+                    samplers.samplerIntegerBorder.push_back(variant == 4u);
                 }
             }
             const auto samplerBinding = samplers.binding;
@@ -9332,8 +9335,9 @@ void tableUpdateAfterBindTests() {
     argumentLimits.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSampledImages = 1000000;
     Require(ImageTableCapacity(argumentLimits) == 0u && SamplerTableCapacity(argumentLimits) == 0u && !ImageTableUpdateAfterBind(argumentLimits) && !SamplerTableUpdateAfterBind(argumentLimits), "tables beyond the regular descriptor limits were enabled without update-after-bind sampled images");
     argumentLimits.sampledImageUpdateAfterBind = true;
+    constexpr auto expectedSamplerCapacity = Abi::SamplerElementBudget - Abi::SamplerElementBudget % Abi::SamplerEntryElements;
     Require(ImageTableCapacity(argumentLimits) == ShaderRecompiler::RuntimeAbi::StageCount * Abi::ImageElementBudget && ImageTableUpdateAfterBind(argumentLimits), "an image table beyond the regular descriptor limits did not take the update-after-bind limits");
-    Require(SamplerTableCapacity(argumentLimits) == Abi::SamplerElementBudget && SamplerTableUpdateAfterBind(argumentLimits), "a sampler table beyond the regular descriptor limits did not take the update-after-bind limits");
+    Require(SamplerTableCapacity(argumentLimits) == expectedSamplerCapacity && SamplerTableUpdateAfterBind(argumentLimits), "a sampler table beyond the regular descriptor limits did not take the update-after-bind limits");
     auto regularLimits = argumentLimits;
     regularLimits.limits.maxPerStageDescriptorSamplers = 1048576;
     regularLimits.limits.maxPerStageDescriptorSampledImages = 1048576;
@@ -9341,7 +9345,7 @@ void tableUpdateAfterBindTests() {
     regularLimits.limits.maxDescriptorSetSamplers = 1048576;
     regularLimits.limits.maxDescriptorSetSampledImages = 1048576;
     Require(ImageTableCapacity(regularLimits) == ShaderRecompiler::RuntimeAbi::StageCount * Abi::ImageElementBudget && !ImageTableUpdateAfterBind(regularLimits), "an image table within the regular descriptor limits took the update-after-bind path");
-    Require(SamplerTableCapacity(regularLimits) == Abi::SamplerElementBudget && !SamplerTableUpdateAfterBind(regularLimits), "a sampler table within the regular descriptor limits took the update-after-bind path");
+    Require(SamplerTableCapacity(regularLimits) == expectedSamplerCapacity && !SamplerTableUpdateAfterBind(regularLimits), "a sampler table within the regular descriptor limits took the update-after-bind path");
 
     const auto tableContext = [] {
         auto context = mockContext();
@@ -9425,6 +9429,7 @@ void tableUpdateAfterBindTests() {
             for (std::uint32_t element = 0; element < count; ++element) {
                 samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), valid.begin(), valid.end());
                 samplers.samplerDepthCompare.push_back(false);
+                samplers.samplerIntegerBorder.push_back(element % Abi::SamplerEntryElements == 4u);
             }
             program.bindings.push_back(std::move(samplers));
             const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
@@ -17672,6 +17677,13 @@ int main(int argc, char** argv) {
         RunTextureFormatTests();
         RunTextureTilingTests();
         RunGuestTextureResourceTests();
+        ShaderRecompiler::SpirvTarget heapTarget;
+        heapTarget.bindlessImages = true;
+        heapTarget.meshWindowBuffer = true;
+        AgcDriver::Graphics::ShaderStages meshStages;
+        Require(AgcDriver::Graphics::DrawShaderTarget(heapTarget, meshStages).bindlessImages, "an ordinary draw lost its heap target");
+        meshStages.tessellationGeometry.emplace();
+        Require(!AgcDriver::Graphics::DrawShaderTarget(heapTarget, meshStages).bindlessImages, "a tessellation mesh window kept the heap enabled across draw stages");
         RunDepthSurfaceReuseTests();
         RunGuestSamplerResourceTests();
         RunLastRecordIndicesTests();
