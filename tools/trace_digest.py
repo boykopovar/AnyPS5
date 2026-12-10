@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import codecs
 import collections
 import gzip
 import heapq
@@ -10,6 +11,7 @@ import os
 import re
 import sys
 import zlib
+from io import BufferedReader, TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -184,6 +186,7 @@ class Trace:
         self.threads = {}
         self.slices = collections.defaultdict(list)
         self.presents = []
+        self.window_end = None
         self.folded = collections.defaultdict(list)
         self.batched = []
         self.losses = []
@@ -234,6 +237,8 @@ class Trace:
                 tid = _event_tid(event, index)
                 self.folded[tid].append((_event_number(event, "ts", index),
                     sum(_event_value(value, "args value", index) for value in _event_args(event, index).values())))
+            elif phase == "i" and event.get("name") == "present window end":
+                self.window_end = _event_number(event, "ts", index)
         self.presents.sort(key=lambda present: present[0])
         for slices in self.slices.values():
             slices.sort(key=lambda entry: (entry[0], -entry[1]))
@@ -261,8 +266,16 @@ class Trace:
     def name(self, tid):
         return self.threads.get(tid, f"tid {tid}")
 
+    def frame_boundaries(self):
+        bounds = [ts for ts, _ in self.presents]
+        if self.window_end is not None:
+            bounds.append(self.window_end)
+        return bounds
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
+        if end is None:
+            end = self.window_end
         if end is None:
             end = starts[-1] if starts else 0.0
         bounds = [start for start in starts if start < end] + [end]
@@ -270,8 +283,13 @@ class Trace:
 
 
 def load_trace(path):
-    opener = gzip.open if str(path).lower().endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig") as handle:
+    compressed = str(path).lower().endswith(".gz")
+    opener = gzip.open if compressed else open
+    with opener(path, "rb") as source, TextIOWrapper(
+        BufferedReader(source) if compressed else source, encoding="utf-8-sig"
+    ) as handle:
+        if handle.buffer.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            handle.reconfigure(encoding="utf-16")
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
