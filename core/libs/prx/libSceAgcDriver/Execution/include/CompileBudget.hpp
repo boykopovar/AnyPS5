@@ -332,7 +332,8 @@ inline std::optional<CgroupMount> Cgroup2MountFor(const std::vector<CgroupMount>
 CompileBudget& BackgroundCompileBudget(VkDriverId driver);
 
 inline std::uint64_t CompileReserveFor(std::uint64_t installed, const char* configured) {
-    return std::max(installed / 8u, CompileSettingFor("APS5_COMPILE_RESERVE_MB", configured, std::numeric_limits<std::uint64_t>::max() >> 20u).value_or(0) << 20u);
+    if (const auto mib = CompileSettingFor("APS5_COMPILE_RESERVE_MB", configured, std::numeric_limits<std::uint64_t>::max() >> 20u)) return *mib << 20u;
+    return installed / 8u;
 }
 
 class CompileMemory {

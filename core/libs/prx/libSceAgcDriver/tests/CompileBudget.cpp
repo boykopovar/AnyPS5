@@ -84,7 +84,8 @@ void CheckReservePolicy() {
     Require(CompileReserveFor(0, "8192") == 8 * GiB, "APS5_COMPILE_RESERVE_MB=8192 is not 8 GiB");
     Require(CompileReserveFor(64 * GiB, nullptr) == 8 * GiB, "no configured reserve did not keep an eighth of installed memory");
     Require(CompileReserveFor(64 * GiB, "10240") == 10 * GiB, "APS5_COMPILE_RESERVE_MB=10240 on a 64 GiB host kept " + std::to_string(CompileReserveFor(64 * GiB, "10240") / MiB) + " MiB free, not 10240");
-    Require(CompileReserveFor(128 * GiB, "10240") == 16 * GiB, "a configured reserve below an eighth of installed memory lowered the reserve");
+    Require(CompileReserveFor(128 * GiB, "10240") == 10 * GiB, "a configured reserve below an eighth of installed memory did not replace it");
+    Require(CompileReserveFor(64 * GiB, "0") == 0u, "APS5_COMPILE_RESERVE_MB=0 kept a reserve");
     Require(CompileReserveFor(0, "17592186044415") == std::uint64_t{17592186044415u} << 20u, "the largest APS5_COMPILE_RESERVE_MB that fits in bytes was not taken");
     for (const char* rejected : {"-1", "-10240", "10G", "1e4", "17592186044416", "99999999999999999999999"}) Require(CompileReserveFor(64 * GiB, rejected) == 8 * GiB, std::string("APS5_COMPILE_RESERVE_MB=") + rejected + " reserved " + std::to_string(CompileReserveFor(64 * GiB, rejected) / MiB) + " MiB instead of an eighth of installed memory");
 }
