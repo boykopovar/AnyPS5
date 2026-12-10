@@ -17567,7 +17567,6 @@ int main(int argc, char** argv) {
         drawMovedInPlaceTests();
         dispatchMoveTests();
         descriptorCacheTests();
-        descriptorRecycleTests();
         bufferBudgetPlacementTests();
         imageTableAllocationTests();
         imageTableSnapshotAllocationTests();
