@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (CrashesOldLlvmpipe(*device, part, parts)) {
-            std::printf("skipped, %s segfaults on this part before Mesa 26.2, which has the fix 63b89856\n", device->DriverInfo().c_str());
+            std::printf("skipped, unproven on CPU Vulkan (llvmpipe): %s segfaults on this part before Mesa 26.2, which has the fix 63b89856\n", device->DriverInfo().c_str());
             return VulkanTestSkipped;
         }
         const bool wave64 = device->Target().subgroupSize >= 32u;
