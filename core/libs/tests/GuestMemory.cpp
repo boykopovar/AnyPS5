@@ -1754,6 +1754,15 @@ static void CheckFixedVirtualReservation() {
     Require(sceKernelVirtualQuery(tail, 0, &right, sizeof(right)) == 0);
     Require(right.start == middleAddress + page * 2 && right.end == wholeAddress + page * 4);
 
+    auto* boundaryStart = static_cast<unsigned char*>(middle) + page;
+    void* boundaryOverlap = boundaryStart;
+    Require(sceKernelReserveVirtualRange(&boundaryOverlap, page * 2, separateReservation, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(boundaryOverlap == boundaryStart);
+    Require(sceKernelVirtualQuery(boundaryStart, 0, &nested, sizeof(nested)) == 0);
+    Require(nested.start == middleAddress && nested.end == middleAddress + page * 2);
+    Require(sceKernelVirtualQuery(tail, 0, &right, sizeof(right)) == 0);
+    Require(right.start == middleAddress + page * 2 && right.end == wholeAddress + page * 4);
+
     Require(sceKernelMprotect(tail, page, 3) == 0);
     Require(sceKernelMprotect(tail, page, 0) == 0);
     void* alreadyBacked = tail;
