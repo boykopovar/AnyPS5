@@ -359,7 +359,9 @@ int Run(const Options& options) {
     const auto blobBefore = BlobBytes(directory);
     const auto started = std::chrono::steady_clock::now();
     AgcDriver::VulkanDevice::PipelineWarmTotals totals;
+    using AgcDriver::Graphics::PipelineCacheSaveOutcome;
     AgcDriver::Tools::RetranslateReport retranslated;
+    std::optional<PipelineCacheSaveOutcome> publication;
     bool probing = false;
     {
         AgcDriver::VulkanDevice::CompileOnly mode;
@@ -373,12 +375,20 @@ int Run(const Options& options) {
             if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, sourcePath, device, options.workers, [&] { return watchdog.Stopped(); });
             else totals = device.WarmPipelineJournal();
         }
+        if (!watchdog.Stopped() && !options.dryRun && (captured || AgcDriver::Graphics::PipelineJournalTotals().loadedHeaderValid)) {
+            publication = device.PublishPipelineCache();
+        }
     }
     watchdog.Finish();
     const bool stopped = watchdog.Stopped();
     const bool samplingFailed = watchdog.SamplingFailed();
     const auto lowest = std::min(available, watchdog.LowestBytes());
     AgcDriver::StopProfileOutput_nid_no_patch();
+    const bool published = !publication || *publication == PipelineCacheSaveOutcome::Saved || *publication == PipelineCacheSaveOutcome::Unchanged;
+    if (publication) {
+        const char* outcome = *publication == PipelineCacheSaveOutcome::Saved ? "saved" : published ? "unchanged" : "failed";
+        std::fprintf(stdout, "[pipeline-warm] cache publication %s\n", outcome);
+    }
     if (captured) {
         std::fprintf(stdout, "[pipeline-retranslate] compute records: %zu verified, %zu deferred, %zu uncovered; %zu build jobs\n",
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
@@ -386,6 +396,7 @@ int Run(const Options& options) {
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
         if (samplingFailed) return Failed;
         if (stopped) return Memory;
+        if (!published) return Uncovered;
         if (retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;
         return retranslated.deferred == 0 && retranslated.graphicsDeferred == 0 && retranslated.graphicsSubstituted == 0 ? Done : Deferred;
     }
@@ -403,6 +414,7 @@ int Run(const Options& options) {
     std::fflush(stdout);
     if (samplingFailed) return Failed;
     if (stopped || journal.replayMemoryRefused != 0) return Memory;
+    if (!published) return Failed;
     switch (AgcDriver::PipelineWarm::JudgeJournal(journal.loadedHeaderValid, journal.replayFailed, journal.replayRejected)) {
         case AgcDriver::PipelineWarm::JournalOutcome::Done: return Done;
         case AgcDriver::PipelineWarm::JournalOutcome::Uncovered:

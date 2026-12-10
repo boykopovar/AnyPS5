@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "ShaderCacheDirectory.hpp"
@@ -554,55 +555,6 @@ struct RecordSpan {
     ShaderRecompiler::PipelineIdentity identity{};
     std::vector<ShaderRecompiler::PipelineIdentity> needs;
     bool decodable = false;
-};
-
-class PayloadHash {
-public:
-    explicit PayloadHash(std::uint64_t bytes) : hash(bytes * Multiplier) {}
-
-    void Update(std::span<const std::byte> bytes) {
-        while (!bytes.empty()) {
-            const auto take = std::min(bytes.size(), carry.size() - carryBytes);
-            std::memcpy(carry.data() + carryBytes, bytes.data(), take);
-            carryBytes += take;
-            bytes = bytes.subspan(take);
-            if (carryBytes == carry.size()) {
-                std::uint64_t chunk = 0;
-                std::memcpy(&chunk, carry.data(), sizeof(chunk));
-                Mix(chunk);
-                carryBytes = 0;
-            }
-        }
-    }
-
-    [[nodiscard]] std::uint64_t Finish() {
-        if (carryBytes != 0) {
-            std::uint64_t chunk = 0;
-            std::memcpy(&chunk, carry.data(), carryBytes);
-            Mix(chunk ^ 0x8000000000000000ull);
-            carryBytes = 0;
-        }
-        hash ^= hash >> 33u;
-        hash *= 0xff51afd7ed558ccdull;
-        hash ^= hash >> 33u;
-        hash *= 0xc4ceb9fe1a85ec53ull;
-        hash ^= hash >> 33u;
-        return hash;
-    }
-
-private:
-    static constexpr std::uint64_t Multiplier = 0x9e3779b97f4a7c15ull;
-
-    void Mix(std::uint64_t chunk) {
-        chunk *= 0xff51afd7ed558ccdull;
-        chunk ^= chunk >> 32u;
-        hash = (hash ^ chunk) * Multiplier;
-        hash = (hash << 27u) | (hash >> 37u);
-    }
-
-    std::uint64_t hash;
-    std::array<std::byte, 8> carry{};
-    std::size_t carryBytes = 0;
 };
 
 struct SpanScan {
