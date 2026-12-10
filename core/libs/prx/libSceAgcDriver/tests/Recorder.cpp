@@ -9433,6 +9433,23 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         GpuMutex().lock();
         Require(fresh, "a read while a trapped image waited for its store did not see the stored results");
 
+        rewrite(0x81);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(PageInaccessible(memory + offset), "a label did not trap the small tiled image before its store failed");
+        StorageTexture::SetStoreFailureForTest(true);
+        bool storeThrew = false;
+        try {
+            static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None));
+        } catch (const std::runtime_error&) {
+            storeThrew = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(storeThrew, "the injected store failure did not reach the flush");
+        Require(PageInaccessible(memory + offset), "a store of a trapped image that threw gave back its pages");
+        Require(StorageTexture::FindPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes)) != nullptr, "a store of a trapped image that threw did not leave it pending");
+        Require(readUnlocked([&] { return holds(0x81); }), "a read of a trapped image whose store threw did not see its results");
+        Require(!PageInaccessible(memory + offset), "the store a read made after a failed store did not release the trap");
+
 #ifdef _WIN32
         const std::uint64_t page = 4096;
 #else
@@ -9473,6 +9490,24 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
         Require(PageInaccessible(pageBytes), "a label did not trap the image a neighbouring CPU store left pending");
         Require(readUnlocked([&] { return holdsIn(linearA, static_cast<std::size_t>(layoutA.guestBytes), 0x63); }), "a read of the re-trapped image did not see its pending results");
+        rewriteImage(imageA, 8u, 0x65);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(PageInaccessible(pageBytes), "a label did not trap a lone pending linear image before its store failed");
+        rewriteImage(imageB, 8u, 0x66);
+        StorageTexture::SetStoreFailureForTest(true);
+        bool sharedStoreThrew = false;
+        try {
+            static_cast<void>(StorageTexture::FlushPending(linearA.baseAddress, static_cast<std::size_t>(linearB.baseAddress + layoutB.guestBytes - linearA.baseAddress), nullptr, "idle", PublishScope::None));
+        } catch (const std::runtime_error&) {
+            sharedStoreThrew = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(sharedStoreThrew, "the injected store failure did not reach the flush of two images on a shared page");
+        Require(StorageTexture::FindPending(linearB.baseAddress, static_cast<std::size_t>(layoutB.guestBytes)) == nullptr, "a flush whose first store threw did not store the image next to it");
+        Require(StorageTexture::FindPending(linearA.baseAddress, static_cast<std::size_t>(layoutA.guestBytes)) != nullptr, "a store of a trapped image that threw next to a CPU store did not leave it pending");
+        Require(PageInaccessible(pageBytes), "a CPU store next to a trapped image whose store threw left that image pending without its trap");
+        Require(readUnlocked([&] { return holdsIn(linearA, static_cast<std::size_t>(layoutA.guestBytes), 0x65) && holdsIn(linearB, static_cast<std::size_t>(layoutB.guestBytes), 0x66); }), "a read of a trapped image whose store threw next to a CPU store did not see both images' results");
+        Require(!PageInaccessible(pageBytes), "the store a read made after a failed store next to a CPU store did not release the trap");
 
         auto outer = resource;
         outer.baseAddress = address;
