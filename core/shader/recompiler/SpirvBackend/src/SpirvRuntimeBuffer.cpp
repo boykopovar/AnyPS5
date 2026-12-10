@@ -1294,10 +1294,11 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
     const auto type = components == 1u ? TypeU32(state) : TypeU32Composite(state, components);
     const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
     const std::uint32_t previous = instruction.ArgumentCount() > 4u ? context.Arg(instruction, 4u) : 0u;
-    // A branch, not OpSelect: the type is a vector or (for two dwords) a struct, and OpSelect takes a scalar condition for those only from SPIR-V 1.4.
     const auto preserve = [&](const RuntimeDescriptor& resource, const auto& read) -> std::uint32_t {
         if (previous == 0u || GcnGuestShaders()) return read();
         const auto discarded = Binary(state, spv::OpINotEqual, TypeBool(state), field(state, resource.word3, 30u, 2u), ConstantU32(state, 0u));
+        // OpSelect takes a composite Object 1 and Object 2 only from SPIR-V 1.4, and the two-dword value is a struct: branch for that one.
+        if (components != 2u) return Select(state, type, discarded, previous, read());
         return EmitValueIfElse(state, discarded, type, [&] { return previous; }, read);
     };
     const auto formattedRead = [&](const RuntimeDescriptor& resource) {
