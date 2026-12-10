@@ -517,11 +517,20 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
             const bool checkStore = now >= registered.nextStoreCheck && registered.localWrites == 0;
             if (checkStore) {
                 const auto stamp = inputStoreStamp(PipelineInputsPath());
-                if (registered.observedStore != stamp) {
+                const bool changed = registered.observedStore != stamp;
+                if (changed) {
                     ++registered.storeGeneration;
                     registered.observedStore = stamp;
                 }
                 std::erase_if(registered.graphics, [](const auto& entry) { return entry.first.expired(); });
+                if (changed) {
+                    for (auto& [owner, inputs] : registered.graphics) {
+                        std::erase_if(inputs.publications, [&](const auto& entry) {
+                            const auto generation = entry.second->load(std::memory_order_acquire);
+                            return generation != GraphicsWritePending && generation != registered.storeGeneration;
+                        });
+                    }
+                }
                 ++registered.storeChecks;
                 registered.nextStoreCheck = now + std::chrono::milliseconds(250);
             }
