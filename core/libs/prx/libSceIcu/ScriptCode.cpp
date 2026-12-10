@@ -9,13 +9,29 @@
 
 #include "prx/libSceIcu/ScriptCode.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/uchar.h"
 #include "unicode/uloc.h"
 #include "unicode/uscript.h"
+#include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -58,6 +74,85 @@ ScriptCodes CodesFromLocale(const char* locale) {
     return Codes({code});
 }
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+std::size_t HostPageSize() {
+    static const std::size_t pageSize = [] {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : std::size_t{4096};
+#elif !defined(__EMSCRIPTEN__)
+        const long size = sysconf(_SC_PAGESIZE);
+        return size > 0 ? static_cast<std::size_t>(size) : std::size_t{4096};
+#else
+        return std::size_t{4096};
+#endif
+    }();
+    return pageSize;
+}
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) &&
+        GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyIn(const void* source, T& out) {
+    return CopyInBytes(&out, source, sizeof(T));
+}
+
+bool CopyOutBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes) &&
+        GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyOut(void* destination, const T& value) {
+    return CopyOutBytes(destination, &value, sizeof(T));
+}
+
+bool CopyInCString(const char* source, std::string& out) {
+    out.clear();
+    if (!source) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    const std::size_t pageSize = HostPageSize();
+    std::array<char, 4096> chunk{};
+    std::size_t offset = 0;
+    while (true) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+        const auto current = base + offset;
+        const std::size_t pageRemaining = pageSize - (current % pageSize);
+        const std::size_t toRead = std::min(pageRemaining, chunk.size());
+        if (!CopyInBytes(chunk.data(), reinterpret_cast<const void*>(current), toRead)) return false;
+        if (const void* terminator = std::memchr(chunk.data(), '\0', toRead)) {
+            out.append(chunk.data(), static_cast<const char*>(terminator) - chunk.data());
+            return true;
+        }
+        out.append(chunk.data(), toRead);
+        if (offset > std::numeric_limits<std::size_t>::max() - toRead) return false;
+        offset += toRead;
+    }
+}
+
 }
 
 extern "C" {
@@ -65,29 +160,34 @@ extern "C" {
 std::int32_t APS5_VABI uscript_getCode_nid_postfix(const char* nameOrAbbrOrLocale, std::int32_t* fillIn, std::int32_t capacity,
                                                    std::int32_t* error) {
     if (!error) APS5_INVALID_ARG_EX;
-    std::int32_t previous;
-    if (!GuestCopyIn_nid_no_patch(&previous, error, sizeof(previous))) NotImplemented_nid_no_patch(__func__);
+    std::int32_t previous = 0;
+    if (!CopyIn(error, previous))
+        throw std::invalid_argument("uscript_getCode: unreadable error pointer");
     if (previous > U_ZERO_ERROR) return 0;
     UErrorCode status = U_ZERO_ERROR;
     ScriptCodes found;
     if (!nameOrAbbrOrLocale || (fillIn ? capacity < 0 : capacity != 0)) {
         status = U_ILLEGAL_ARGUMENT_ERROR;
     } else {
-        if (!std::strchr(nameOrAbbrOrLocale, '-') && !std::strchr(nameOrAbbrOrLocale, '_')) {
-            const auto code = Icu68ScriptForName(nameOrAbbrOrLocale);
+        std::string name;
+        if (!CopyInCString(nameOrAbbrOrLocale, name))
+            throw std::invalid_argument("uscript_getCode: unreadable name or locale");
+        if (!std::strchr(name.c_str(), '-') && !std::strchr(name.c_str(), '_')) {
+            const auto code = Icu68ScriptForName(name.c_str());
             if (code != USCRIPT_INVALID_CODE) found = Codes({code});
         }
-        if (found.length == 0) found = CodesFromLocale(nameOrAbbrOrLocale);
+        if (found.length == 0) found = CodesFromLocale(name.c_str());
         if (found.length == 0) NotImplemented_nid_no_patch(__func__);
         if (found.length > capacity) {
             status = U_BUFFER_OVERFLOW_ERROR;
-        } else if (!GuestCopyOut_nid_no_patch(fillIn, found.codes.data(), found.length * sizeof(found.codes[0]))) {
-            NotImplemented_nid_no_patch(__func__);
+        } else if (!CopyOutBytes(fillIn, found.codes.data(), static_cast<std::size_t>(found.length) * sizeof(found.codes[0]))) {
+            throw std::invalid_argument("uscript_getCode: unwritable output buffer");
         }
     }
     if (status != U_ZERO_ERROR) {
         const std::int32_t updated = status;
-        if (!GuestCopyOut_nid_no_patch(error, &updated, sizeof(updated))) NotImplemented_nid_no_patch(__func__);
+        if (!CopyOut(error, updated))
+            throw std::invalid_argument("uscript_getCode: unwritable error pointer");
     }
     return status == U_ILLEGAL_ARGUMENT_ERROR ? 0 : found.length;
 }

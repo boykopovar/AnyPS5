@@ -474,7 +474,7 @@ public:
         if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) return;
         const auto storable = allocate(usage | VK_IMAGE_USAGE_STORAGE_BIT, storageFlags);
         const auto source = image;
-        recordToGeneral(recorder.Commands(), storable.image);
+        recordToGeneral(recorder.Commands(PassBreak::Copy), storable.image);
         RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkImageCopy region{};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1612,7 +1612,7 @@ void requireNoTextureHost(const Context& context, const ColorTarget& target) {
     }
 }
 
-MultisampleTarget& acquire(const Context& context, const ColorTarget& requested, std::optional<VkClearColorValue> initialClear = std::nullopt, std::shared_ptr<Buffer> initialUpload = {}, std::vector<std::byte> initialBaseline = {}) {
+MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& requested, const MultisampleTarget* expected = nullptr, VkImage expectedImage = VK_NULL_HANDLE) {
     discardRetiredTargets();
     for (const auto& target : targets()) {
         if (!target->active->load(std::memory_order_acquire)) continue;
@@ -1620,8 +1620,10 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
         auto use = requested;
         use.format = target->target.format;
         const bool takesRegisterState = target->TakesRegisterState(use);
-        if (takesRegisterState) target->CheckTextureImport();
-        if (takesRegisterState || recreated(target->target, use)) {
+        const bool recreate = takesRegisterState || recreated(target->target, use);
+        if (expected != nullptr && (target.get() != expected || target->image != expectedImage || recreate)) return nullptr;
+        if (recreate) {
+            if (takesRegisterState) target->CheckTextureImport();
             {
                 std::unique_lock lock(guardedMutex());
                 if (!target->active->load(std::memory_order_acquire)) continue;
@@ -1632,7 +1634,7 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
             target->use->hostOnly.store(true, std::memory_order_release);
             guard(context, use, target->active, target->metadataValid, target->use, target);
             target->ApplyFastClear(use);
-            return *target;
+            return target.get();
         }
         {
             std::unique_lock lock(guardedMutex());
@@ -1659,8 +1661,13 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
         target->ApplyFastClear(use);
         collectFmaskWrites(target->target);
         stampUse(*target->use, target->target.address, guardedColorBytes(target->target));
-        return *target;
+        return target.get();
     }
+    return nullptr;
+}
+
+MultisampleTarget& acquire(const Context& context, const ColorTarget& requested, std::optional<VkClearColorValue> initialClear = std::nullopt, std::shared_ptr<Buffer> initialUpload = {}, std::vector<std::byte> initialBaseline = {}) {
+    if (auto* existing = acquireExisting(context, requested)) return *existing;
     const auto& use = requested;
     requireNoTextureHost(context, use);
     auto target = std::make_shared<MultisampleTarget>(context, use, false, initialClear, std::move(initialUpload), std::move(initialBaseline));
@@ -2040,7 +2047,6 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
         requireNoTextureHost(context, target);
     }
     if (target.dccAddress != 0u || target.cmaskFastClear) return;
-    Require(target.cmaskAddress == 0u, "initial multisample color contents with CMASK require a modeled metadata import");
     Require(singleSliceAtBase(target), "initial multisample array, volume or mip contents are not implemented");
     Require(FindGuestColorTargetFormat(target.format, target.elementBytes).has_value(), "initial multisample color format or element size is unsupported");
     Require(target.elementBytes != 0u && target.elementBytes <= 16u && 16u % target.elementBytes == 0u, "initial multisample color texel size is not implemented");
@@ -2073,6 +2079,7 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
     }
     std::shared_ptr<Buffer> upload;
     if (!clear) {
+        Require(target.cmaskAddress == 0u, "initial multisample color contents with CMASK require a modeled metadata import");
         Require(!target.fmaskCompression, "nonuniform compressed multisample color import is not implemented");
         Require(target.tileMode == ColorTileMode::RenderTarget, "nonuniform initial multisample color tiling is not implemented");
         const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, target.elementBytes, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
@@ -2116,6 +2123,18 @@ VkImageView MultisampleTargetView(const Context& context, const ColorTarget& tar
     owner = acquired.shared_from_this();
     if (image != nullptr) *image = acquired.image;
     return acquired.View(target.format);
+}
+
+bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& target, const std::shared_ptr<void>& owner, VkImage image, VkImageView view) {
+    if (owner == nullptr || target.samples <= 1 || target.staged) return false;
+    storeEarlierStorageResults(target);
+    const DccPublication publication(target);
+    TargetsLock lock;
+    auto* existing = acquireExisting(context, target, static_cast<const MultisampleTarget*>(owner.get()), image);
+    if (existing == nullptr || existing->View(target.format) != view) return false;
+    existing->drawn = true;
+    ++existing->contents;
+    return true;
 }
 
 void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner) {

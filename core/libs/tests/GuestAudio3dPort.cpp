@@ -435,6 +435,31 @@ void CheckAudioOutPorts() {
     Require(sceAudio3dAudioOutClose(open_handle) == INVALID_PORT, "audio out double close after port close");
 }
 
+void CheckRejectedOpenKeepsFrameSize() {
+    Audio3dOpenParameters parameters = Defaults();
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for the rejected-open frame size check");
+    Audio3dOpenParameters rejected = Defaults();
+    rejected.granularity = 0;
+    std::uint32_t rejectedId = 7;
+    Require(Open(rejected, &rejectedId) == INVALID_PARAMETER, "zero granularity is rejected");
+    Require(rejectedId == 7, "the rejected open leaves the port id untouched");
+    errno = 71;
+    Require(sceAudio3dBedWrite(0, 2, 0, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 1) == INVALID_PARAMETER,
+            "a one-sample bed with an unreadable source is rejected after the rejected open");
+    Require(errno == 71, "the rejected bed preserves errno");
+    Require(sceAudio3dPortAdvance(0) == 0, "the open port still advances after the rejected open");
+    RequireLevel(1, 1, "the advance queues one frame");
+    const int handle = sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1);
+    Require(handle > 0, "audio out still opens at the frame size of the successful open");
+    Require(sceAudio3dAudioOutClose(handle) == 0, "close the audio out handle");
+    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, 0, 48000, 1) == INVALID_PARAMETER,
+            "the rejected granularity is not the frame size");
+    Require(sceAudio3dPortPush(0, 1) == 0, "sync push still opens the host output at the frame size");
+    RequireLevel(0, 2, "sync push drains the mixed frame");
+    Require(sceAudio3dPortClose(0) == 0, "close after the rejected-open frame size check");
+}
+
 void CheckObjectAttributes() {
     float value = 0.5f;
     Audio3dAttribute attribute{5, 0, &value, sizeof(value)};
@@ -788,8 +813,8 @@ void CheckPs4Process() {
             "a PS4 process stores the parameter block before validating the user id");
     Require(sceAudio3dPortAdvance(0) == NOT_SUPPORTED,
             "a failed PS4 open updates the buffer mode before validating the user id");
-    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, defaults.granularity, 48000, 1) == INVALID_PARAMETER,
-            "a failed PS4 open updates the granularity before validating the user id");
+    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, changed.granularity, 48000, 1) == INVALID_PARAMETER,
+            "a failed PS4 open does not resize the frame of the open port");
 
     Require(Open(defaults, &id) == OUT_OF_RESOURCES && id == 7,
             "a PS4 process stores valid parameters before checking the open port");
@@ -801,8 +826,8 @@ void CheckPs4Process() {
             "a PS4 process stores the parameter block before validating its values");
     Require(sceAudio3dPortAdvance(0) == NOT_SUPPORTED,
             "an invalid-value PS4 open still updates the buffer mode");
-    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, defaults.granularity, 48000, 1) == INVALID_PARAMETER,
-            "an invalid-value PS4 open still updates the granularity");
+    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 3, 0, changed.granularity, 48000, 1) == INVALID_PARAMETER,
+            "an invalid-value PS4 open does not resize the frame of the open port");
 
     Require(Open(defaults, &id) == OUT_OF_RESOURCES && id == 7,
             "a PS4 process restores default parameters before checking the open port");
@@ -876,6 +901,7 @@ int main(int argc, char** argv) {
     CheckPushKeepsRealTime();
     CheckFlush();
     CheckAudioOutPorts();
+    CheckRejectedOpenKeepsFrameSize();
     CheckObjectAttributes();
     CheckObjectAttributeGuestMemory();
     CheckBed();

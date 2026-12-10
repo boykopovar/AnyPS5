@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver { class VulkanDevice; }
@@ -82,12 +83,14 @@ void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D);
+std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second);
 bool AnyPendingCpuWrites(const Context& context);
 bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes);
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words);
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding);
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv);
+void LastRecordIndicesSorted(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 
 // The cached storage image of a surface (render targets use it as their resident image); brought up
@@ -140,6 +143,7 @@ public:
     // The layout for `key` (binding, type, count, stage flags per binding, as ShaderResources builds
     // it from `bindings`), created on first use.
     VkDescriptorSetLayout Layout(std::span<const std::uint32_t> key, std::span<const VkDescriptorSetLayoutBinding> bindings, bool updateAfterBind = false, std::span<const VkDescriptorBindingFlags> flags = {});
+    std::optional<std::vector<VkDescriptorBindingFlags>> BindingFlags(VkDescriptorSetLayout layout) const;
     struct SetAllocation {
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -175,6 +179,7 @@ private:
     PFN_vkFreeDescriptorSets freeDescriptorSets = nullptr;
     mutable AgcDriver::Mutex mutex;
     std::map<std::vector<std::uint32_t>, VkDescriptorSetLayout> layouts;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorBindingFlags>> layoutFlags;
     struct Pool {
         VkDescriptorPool handle = VK_NULL_HANDLE;
         std::size_t liveSets = 0;
@@ -205,6 +210,54 @@ struct ImageTableReuseCounts {
     std::uint64_t entryMemoHits = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
+enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
+enum class TableVramDuplicate : std::uint8_t { StorageCopy, Extent, Layers, Levels, Swizzle, Nothing, Count };
+enum class TableVramMiss : std::uint8_t { DepthCopy, OtherCopy, CopyBesideSnapshot, DepthCompare, Dcc, MinLod, Format, Extent, Pitch, Tile, Layers, Levels, Fits, Count };
+struct TableVramImage {
+    const void* identity = nullptr;
+    std::uint64_t base = 0;
+    std::uint64_t guestBytes = 0;
+    std::uint64_t viewedGuestBytes = 0;
+    std::uint64_t required = 0;
+    std::uint64_t allocated = 0;
+    std::uint32_t format = 0;
+    TableVramClass kind = TableVramClass::Other;
+    bool standalone = false;
+    bool storageCopy = false;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t layers = 0;
+    std::uint32_t levels = 0;
+    std::uint32_t swizzle = 0;
+    GuestTextureResource surface{};
+    bool depthCopy = false;
+    bool depthCompare = false;
+    bool residentLevels = false;
+    std::uint32_t viewedLevels = 0;
+};
+TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& other);
+struct TableVramSummary {
+    std::uint64_t images = 0;
+    std::uint64_t bases = 0;
+    std::uint64_t guest = 0;
+    std::uint64_t viewedGuest = 0;
+    std::uint64_t required = 0;
+    std::uint64_t allocated = 0;
+    std::uint64_t unviewed = 0;
+    std::uint64_t standalone = 0;
+    std::uint64_t standalonePages = 0;
+    std::uint64_t overlapping = 0;
+    std::uint64_t sameBaseFormat = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramDuplicate::Count)> duplicates{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramDuplicate::Count)> duplicateImages{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramMiss::Count)> misses{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramMiss::Count)> missImages{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramClass::Count)> classImages{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramClass::Count)> classGuest{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramClass::Count)> classAllocated{};
+};
+TableVramSummary SummarizeTableVram(std::vector<TableVramImage> images);
+std::string TableVramLine(std::uint32_t entries, const char* outcome, std::uint64_t bound, const TableVramSummary& summary);
 std::uint64_t SampledTexturesCleared();
 std::uint64_t SampledSnapshotsDigested();
 std::uint64_t SampledTexturesImported();
@@ -247,6 +300,7 @@ public:
         DrawBindings(const DrawBindings&) = delete;
         DrawBindings& operator=(const DrawBindings&) = delete;
         struct Snapshot {
+            std::size_t allocation;
             std::uint64_t address;
             std::shared_ptr<Buffer> buffer;
             VkDeviceSize offset = 0;
@@ -286,7 +340,7 @@ public:
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
-    enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, Count };
+    enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
         MoveRefusal refusal = MoveRefusal::None;
         std::size_t buffers = 0;
@@ -295,13 +349,14 @@ public:
     };
     static const char* MoveRefusalName(MoveRefusal refusal);
     std::optional<std::vector<MovedBuffer>> MovedDispatchBuffers(const CompiledShader& shader, Recorder* recorder, std::size_t maxBytes, MoveProof& proof) const;
+    bool MovedInputsPending(const CompiledShader& shader) const;
     static std::size_t MaxDrawSnapshotBytes();
     static std::size_t DrawUploadLimit();
     void WriteBack();
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder);
+    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr, const CompiledShader* compute = nullptr);
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
@@ -319,6 +374,9 @@ public:
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
+    bool RebaseSpace();
+    bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
+    static std::uint64_t DrawSetWrites();
     bool SpaceHeld() const { return guestMemory.SpaceHeld(); }
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const { return guestMemory.SnapshotsServedInPlace(snapshots); }
     std::shared_ptr<const void> ReleaseSpace() { return guestMemory.ReleaseSpace(); }
@@ -512,6 +570,7 @@ private:
         std::uint32_t adjustment;
     };
     void writeDataWords(VkCommandBuffer commands, std::size_t allocation, std::span<const std::uint32_t> words) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> readsLeftInPlace(const DrawBindings& bindings) const;
     bool dataBufferHolds(std::size_t allocation, std::span<const std::uint32_t> words) const;
 
     struct Binding {
@@ -598,9 +657,6 @@ private:
         GuestTextureResource resource{};
         std::uint64_t guestBytes = 0;
         VkComponentMapping components{};
-        // Sampled elements: the keys read in stage A and the collect made BEFORE stage B's checks
-        // (the generation the entry moves to when they pass).
-        DccKeys keys = DccKeys::Uncompressed;
         std::uint64_t generation = 0;
         // The cache entry's object, storage source, keys and generation as of stage A (texture null:
         // no entry, the full lookup makes one).
@@ -713,6 +769,7 @@ private:
     };
     std::vector<ImagePosition> indexImagePositions;
     bool rebound = false;
+    bool spaceRebased = false;
     // T1 (design_cpu_final M3): brings the overlapping surfaces' own objects up to date exactly as
     // the full walk's lookups would, in the walk's binding order, without the lookups: a storage
     // image's Refresh (which stores the foreign images over its surface first), a view's source's
@@ -777,8 +834,9 @@ private:
         std::uint32_t element;
     };
     std::vector<FaultDescriptor> faultDescriptors;
+    std::vector<std::size_t> tableDescriptors;
     void prepareFaultSlot() const;
-    void writeDrawSets(DrawBindings& result, std::span<const std::size_t> selected, const BdaResources* faultRecord) const;
+    void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);
     mutable std::vector<VkDescriptorPoolSize> drawPoolSizes;
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
@@ -822,6 +880,7 @@ private:
     std::vector<SamplerSource> samplerSources;
     bool readsBorderColorTable = false;
     bool reusable = false;
+    bool unresolvedLiveTableEntry = false;
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
@@ -831,10 +890,12 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    std::uint64_t depthSerialSeen = 0;
     std::uint64_t provedEpoch = 0;
     std::uint64_t provedProof = 0;
     std::uint64_t provedPending = 0;
     std::uint64_t provedRetired = 0;
+    std::uint64_t provedDepth = 0;
     bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report);
     // The import table's identity when the direct regions' serials were last proved.
     HostImportsProof importsProof;

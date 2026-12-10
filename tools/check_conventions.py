@@ -50,6 +50,12 @@ NOTES = {".md", ".markdown", ".rst", ".log", ".patch", ".diff"}
 AGENT_FILES = {
     "agents.md", "claude.md", "gemini.md", ".cursorrules", "copilot-instructions.md",
     ".windsurfrules", "windsurf.md", "chatgpt.md", ".chatgptrules", ".aider.conf.yml",
+    "agent.md", "agents.override.md", "claude.local.md", "qwen.md", "warp.md",
+    ".clinerules", ".goosehints", ".rules",
+}
+AGENT_FOLDERS = {
+    ".claude", ".clinerules", ".cursor", ".devin", ".gemini", ".junie", ".kiro", ".qwen", ".windsurf",
+    ".github/instructions",
 }
 DEBT = "docs/dev/TechnicalDebt.md"
 DEBT_DIR = "docs/dev/debt/"
@@ -90,7 +96,11 @@ NAMESPACE = re.compile(r"\bnamespace\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:inli
 LINKAGE = re.compile(r'\bextern\s*""\s*$')
 ALIGNMENT_LIMIT = 8192
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
-FENCE = re.compile(r"^ {0,3}(```|~~~).*?^ {0,3}\1[ \t]*\r?$|^ {0,3}(?:```|~~~).*\Z", re.S | re.M)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+BLOCK_START = re.compile(r"^[ \t]*(?:[>#]|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})")
+LIST_ITEM = re.compile(r"^( {0,3})([-*+]|\d{1,9}[.)])([ \t]+|$)")
+NESTED_ITEM = re.compile(r"^( *)([-*+]|\d{1,9}[.)])([ \t]+|$)")
 BACKSLASH_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 BACKTICKS = re.compile(r"`+")
 INLINE = re.compile(BACKSLASH_ESCAPE.pattern + r"|`+")
@@ -247,6 +257,7 @@ class Check:
             source = raw.split("\n")
             stripped = cpp_text(raw)
             expanded = expand_abi_aliases(stripped).split("\n")
+            plain = stripped.split("\n")
             masked = cpp_text(raw, preserve_comments=True).split("\n")
             assembly = asm_exports(raw) if core and path.startswith("core/libs/prx/") else {}
             constants, starts = None, None
@@ -254,7 +265,7 @@ class Check:
                 bare = masked[number - 1]
                 if ("//" in bare or "/*" in bare) and not ALLOWED_COMMENT.match(bare) and not license_run(source, expanded, number - 1):
                     self.report("comment", path, number)
-                ext = EXTENSION.search(bare)
+                ext = EXTENSION.search(plain[number - 1])
                 if ext:
                     self.report("extension", path, number, ext.group(0))
                 if "alignas" in bare:
@@ -408,8 +419,9 @@ class Check:
         for path, lines in self.files(lambda p: p.name == "CMakeLists.txt" or p.suffix == ".cmake"):
             if path == "cmake/SystemDeps.cmake":
                 continue
+            code = cmake_code(self.show(path)).split("\n")
             for number, text in lines:
-                if SYSTEM_DEPENDENCY.search(text.split("#", 1)[0]):
+                if SYSTEM_DEPENDENCY.search(code[number - 1] if 0 < number <= len(code) else text.split("#", 1)[0]):
                     self.report("system-dependency", path, number, text.strip())
         for number, text in self.added.get(".gitmodules", []):
             match = re.match(r"\s*path\s*=\s*(\S+)", text)
@@ -476,7 +488,7 @@ class Check:
                 files[path] = list(enumerate(self.show(path).split("\n"), 1))
         for path, lines in files.items():
             source = self.show(path)
-            fenced = fenced_lines(source)
+            code = code_lines(source)
             entries = debt_entries(source) if is_debt(path) else {}
             bases = link_bases(path, source)
             for number, text in lines:
@@ -485,7 +497,7 @@ class Check:
                     expected = f"{DEBT_DIR}{name}.md" if name else DEBT
                     if path != expected:
                         self.report("debt-file", path, number, expected)
-                if number in fenced:
+                if number in code:
                     continue
                 for target, resolved in links(bases[number], text):
                     if resolved not in self.tree and resolved not in self.dirs:
@@ -501,14 +513,37 @@ class Check:
                     continue
                 checked = {number for number, _ in files.get(path, [])}
                 source = self.show(path)
-                fenced = fenced_lines(source)
+                code = code_lines(source)
                 bases = link_bases(path, source)
                 for number, text in enumerate(source.split("\n"), 1):
-                    if number in checked or number in fenced:
+                    if number in checked or number in code:
                         continue
                     for target, resolved in links(bases[number], text):
                         if resolved in deleted and resolved not in self.tree and resolved not in self.dirs:
                             self.report("doc-link", path, number, target)
+        removed = {}
+        if getattr(self, "base", None):
+            for path, status in self.status.items():
+                if status != "M" or path.startswith("3rdparty/") or PurePosixPath(path).suffix != ".md":
+                    continue
+                lost = heading_anchors(git("show", f"{self.base}:{path}")) - self.anchors(path)
+                if lost:
+                    removed[path] = lost
+        if removed:
+            self.read([path for path in self.tree if PurePosixPath(path).suffix == ".md" and not path.startswith("3rdparty/")])
+            for path in sorted(self.tree):
+                if path.startswith("3rdparty/") or PurePosixPath(path).suffix != ".md" or path in deleted:
+                    continue
+                checked = {number for number, _ in files.get(path, [])}
+                source = self.show(path)
+                code = code_lines(source)
+                bases = link_bases(path, source)
+                for number, text in enumerate(source.split("\n"), 1):
+                    if number in checked or number in code:
+                        continue
+                    for target, resolved, fragment in fragment_links(bases[number], text):
+                        if fragment in removed.get(resolved, ()):
+                            self.report("doc-anchor", path, number, target)
 
     def debt_entries(self):
         known = {label for labels in DEBT_LABELS.values() for label in labels}
@@ -606,17 +641,38 @@ class Check:
             lines = [(number, KEY.match(re.sub(r"(^|\s)#.*", "", text))) for number, text in enumerate(source, 1)]
             lines = [(number, len(match[1]), match[2].strip("'\""), match[3] or "") for number, match in lines if match]
             triggers = [entry for entry in lines if entry[1] == 0 and entry[2] == "on"]
-            if not triggers or pull_request_filtered(lines, triggers[0]):
+            if not triggers or pull_request_filtered(lines, triggers[0], source):
                 continue
             for number, name, needs, condition in jobs(lines, source):
                 if name != "eligibility" and ("eligibility" not in needs or "needs.eligibility.outputs." not in condition):
                     self.report("ci-gate", path, number, name)
 
     def commits(self):
-        for line in filter(None, git("log", "--no-merges", "--format=%h %s", f"{self.base}..{self.head}").split("\n")):
-            sha, subject = line.split(" ", 1)
-            if not CONVENTIONAL.match(subject):
-                self.report("commit-subject", "", 0, f"{sha} {subject}")
+        for line in filter(None, git("log", "--no-merges", "--format=%H %h %s", f"{self.base}..{self.head}").split("\n")):
+            commit, short, subject = line.split(" ", 2)
+            if CONVENTIONAL.match(subject):
+                continue
+            headers = git("cat-file", "commit", commit, text=False).partition(b"\n\n")[0]
+            if sum(line.startswith(b"parent ") for line in headers.splitlines()) < 2:
+                self.report("commit-subject", "", 0, f"{short} {subject}")
+
+    def environment_source_paths(self, ref, tokens, extensions=CPP):
+        patterns = [arg for token in tokens for arg in ("-e", token)]
+        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core"],
+                                capture_output=True, encoding="utf-8", errors="replace")
+        if result.returncode not in (0, 1):
+            result.check_returncode()
+        paths = {entry.partition(":")[2] for entry in result.stdout.split("\0") if entry}
+        return {path for path in paths if PurePosixPath(path).suffix in extensions}
+
+    def switch_literals(self, paths, load):
+        reads = {}
+        for path in sorted(paths):
+            text = env_reference.cpp_reads(load(path))
+            for reader, match in env_reference.line_reads(text):
+                if reader == "SwitchOn":
+                    reads.setdefault(match.group("name"), (path, text.count("\n", 0, match.start()) + 1))
+        return reads
 
     def env_reference(self):
         doc = "docs/dev/ENVIRONMENT.md"
@@ -635,23 +691,51 @@ class Check:
                         dropped.update(env_reference.documented_pattern(env_reference.PREFIXES).findall(line[1:]))
                 elif line.startswith("+"):
                     number += 1
-                    for _, match in env_reference.line_reads(line[1:]):
-                        added.setdefault(match.group("name"), (path, number))
+                    for reader, match in env_reference.line_reads(line[1:]):
+                        if reader != "SwitchOn":
+                            added.setdefault(match.group("name"), (path, number))
                 elif line.startswith("-"):
-                    removed.update(match.group("name") for _, match in env_reference.line_reads(line[1:]))
+                    removed.update(match.group("name") for reader, match in env_reference.line_reads(line[1:])
+                                   if reader != "SwitchOn")
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
+        changed_core = {path for path in self.status.keys() | self.renamed_from
+                        if path.startswith("core/") and PurePosixPath(path).suffix in CPP}
+        head_switches = self.environment_source_paths(self.head, ("SwitchOn",)) if changed_core or dropped else set()
+        base_switches = self.environment_source_paths(self.base, ("SwitchOn",)) if changed_core else set()
+        previous = self.switch_literals(base_switches & changed_core, lambda path: git("show", f"{self.base}:{path}"))
+        current = self.switch_literals(head_switches & changed_core, self.show)
+        removed_switches = previous.keys() - current.keys()
+        removed.update(removed_switches)
+        for name in current.keys() - previous.keys():
+            added.setdefault(name, current[name])
         if not added and not removed and not dropped:
             return
         reads = set()
         need_reads = sorted(removed | dropped)
+        verify_in_source = removed_switches | ((removed | dropped) if head_switches else set())
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
             result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
                                      self.head, "--", ":(top)core"],
                                     capture_output=True, encoding="utf-8", errors="replace")
             for line in result.stdout.split("\n"):
-                reads.update(match.group("name") for _, match in env_reference.line_reads(line))
+                reads.update(match.group("name") for reader, match in env_reference.line_reads(line)
+                             if reader != "SwitchOn" and match.group("name") not in verify_in_source)
+        missing = verify_in_source - reads
+        if missing:
+            tokens = sorted(missing) if len(missing) <= 64 else env_reference.PREFIXES
+            paths = self.environment_source_paths(self.head, tokens, CPP | {".py"})
+            self.read(paths)
+            for source in paths:
+                strip_comments = env_reference.python_reads if PurePosixPath(source).suffix == ".py" else env_reference.cpp_reads
+                text = strip_comments(self.show(source))
+                reads.update(match.group("name") for _, match in env_reference.line_reads(text))
+        if set(need_reads) - reads:
+            readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS)
+            candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in CPP]
+            reads.update(env_reference.reads_with_includes(
+                map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)
         documented = set(pattern.findall(self.show(doc))) if doc in self.tree else set()
         if git("ls-tree", "--full-tree", "--name-only", self.target, "--", doc).strip() == doc:
@@ -665,9 +749,11 @@ class Check:
         for name in sorted(dropped & reads - documented):
             self.report("env-reference", doc, 0, f"{name} is still read by the code but this pull request removes its row")
 
-    def pull_request(self, title, body):
-        if not CONVENTIONAL.match(title):
+    def pull_request(self, title, body, check_title=True, check_body=True):
+        if check_title and not CONVENTIONAL.match(title):
             self.report("pr-title", "", 0, title)
+        if not check_body:
+            return
         body = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
         sections = dict(zip(SECTION.findall(body), SECTION.split(body)[2::2]))
         for name in ("What", "Tested", "Checklist"):
@@ -696,17 +782,65 @@ def utf8(data):
 
 def fenced_lines(text):
     inside = set()
-    for match in FENCE.finditer(text):
-        first = text.count("\n", 0, match.start()) + 1
-        inside.update(range(first, first + match.group(0).count("\n") + 1))
+    fence = None
+    for number, line in enumerate(text.split("\n"), 1):
+        if fence is None:
+            match = FENCE.match(line)
+            if match and (match.group(1)[0] == "~" or "`" not in line[match.end():]):
+                fence = match.group(1)
+                inside.add(number)
+        else:
+            inside.add(number)
+            if re.fullmatch(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*\r?", line):
+                fence = None
     return inside
+
+
+def indented_code_lines(text):
+    inside = set()
+    content, previous_blank, block = None, True, False
+    for number, line in enumerate(text.split("\n"), 1):
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        item = LIST_ITEM.match(expanded)
+        if item is None and content is not None and content <= indent <= content + 3:
+            item = NESTED_ITEM.match(expanded)
+        if item:
+            content = indent + len(item.group(2)) + max(1, len(item.group(3).expandtabs(4)))
+            block = False
+        elif indent >= (4 if content is None else content + 4) and (block or previous_blank):
+            inside.add(number)
+            block = True
+        else:
+            block = False
+            if expanded.strip() and content is not None and indent < content:
+                content = None
+        previous_blank = not expanded.strip()
+    return inside
+
+
+def code_lines(text):
+    return fenced_lines(text) | indented_code_lines(text)
+
+
+def setext_title(line):
+    stripped = line.removesuffix("\r")
+    if not stripped.strip() or len(stripped) - len(stripped.lstrip(" ")) > 3:
+        return None
+    if BLOCK_START.match(stripped) or HEADING.match(stripped) or SETEXT.match(stripped):
+        return None
+    title = stripped.strip()
+    return title if any(ch.isalnum() for ch in title) else None
 
 
 def link_syntax(text):
     def blank(value):
         return re.sub(r"[^\r\n]", " ", value)
 
-    text = FENCE.sub(lambda match: blank(match[0]), text)
+    lines = text.split("\n")
+    for number in fenced_lines(text):
+        lines[number - 1] = re.sub(r"[^\r]", " ", lines[number - 1])
+    text = "\n".join(lines)
     parts = []
     cursor = 0
     while match := INLINE.search(text, cursor):
@@ -748,18 +882,44 @@ MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 
 def heading_anchors(text):
     """The fragments GitHub gives the headings of a Markdown document: link text only, lowercase, punctuation dropped, spaces
-    turned into hyphens, and -1, -2, ... for a repeated heading. Headings inside code blocks are not headings."""
-    fenced = fenced_lines(text)
+    turned into hyphens, and -1, -2, ... for a repeated heading. ATX and Setext headings count; headings and their Setext
+    underline inside code blocks are not headings."""
+    code = code_lines(text)
+    lines = text.split("\n")
     seen, anchors = {}, set()
-    for number, line in enumerate(text.split("\n"), 1):
-        match = HEADING.match(line.removesuffix("\r"))
-        if number in fenced or not match:
-            continue
-        title = MARKDOWN_LINK.sub(r"\1", match.group(2)).lower()
+
+    def record(title):
+        title = MARKDOWN_LINK.sub(r"\1", title).lower()
         base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
         count = seen.get(base, 0)
-        anchors.add(base if count == 0 else f"{base}-{count}")
+        anchor = f"{base}-{count}" if count else base
+        while anchor in anchors:
+            count += 1
+            anchor = f"{base}-{count}"
+        anchors.add(anchor)
         seen[base] = count + 1
+
+    paragraph = []
+    for number, line in enumerate(lines, 1):
+        stripped = line.removesuffix("\r")
+        if number in code or not stripped.strip():
+            paragraph = []
+            continue
+        match = HEADING.match(stripped)
+        if match:
+            record(match.group(2))
+            paragraph = []
+            continue
+        if SETEXT.match(stripped):
+            if paragraph:
+                record(" ".join(paragraph))
+            paragraph = []
+            continue
+        title = setext_title(stripped)
+        if title:
+            paragraph.append(title)
+        else:
+            paragraph = []
     return anchors
 
 
@@ -891,7 +1051,7 @@ def flow_mapping(value):
     return result if not stack else {}
 
 
-def pull_request_filtered(lines, trigger):
+def pull_request_filtered(lines, trigger, source=()):
     _, _, _, value = trigger
     if value:
         if value.lstrip().startswith("{"):
@@ -899,6 +1059,17 @@ def pull_request_filtered(lines, trigger):
             return "pull_request" not in triggers or bool({"paths", "paths-ignore"} & flow_mapping(triggers["pull_request"]).keys())
         return "pull_request" not in re.findall(r"[A-Za-z_]+", value)
     triggers = block(lines, lines.index(trigger))
+    if not triggers:
+        items = []
+        for text in source[trigger[0]:]:
+            text = re.sub(r"(^|\s)#.*", "", text).rstrip()
+            if not text:
+                continue
+            item = re.fullmatch(r"\s*-\s+(.*)", text)
+            if not item:
+                break
+            items.append(item[1].strip("'\""))
+        return "pull_request" not in items
     for index, (_, indent, name, value) in enumerate(triggers):
         if name == "pull_request" and indent == triggers[0][1]:
             if value:
@@ -982,6 +1153,9 @@ def allowed_notes(path):
     p = PurePosixPath(path)
     if p.name.lower() in AGENT_FILES:
         return path == "AGENTS.md"
+    parent = f"/{p.parent.as_posix().lower()}/"
+    if any(f"/{folder}/" in parent for folder in AGENT_FOLDERS):
+        return False
     if p.suffix.lower() not in NOTES:
         return None
     return path in ("README.md", "CONTRIBUTING.md") or p.parts[0] == ".github" or p.parts[:2] in (("docs", "dev"), ("docs", "user"))
@@ -1006,6 +1180,10 @@ def cmake_comments(text):
 
 def _blank_span(raw):
     return _NON_NEWLINE.sub(lambda match: " " * (match.end() - match.start()), raw) if "\n" in raw else " " * len(raw)
+
+
+def cmake_code(text):
+    return CMAKE_TOKEN.sub(lambda match: match.group() if match.group().startswith("\\") else _blank_span(match.group()), text)
 
 
 def _numeric_token_end(text, pos, floor):
@@ -1333,5 +1511,5 @@ if __name__ == "__main__":
     if pr:
         check.pull_request(pr["title"], pr["body"])
     elif args.title is not None or args.body:
-        check.pull_request(args.title or "", body)
+        check.pull_request(args.title or "", body, check_title=args.title is not None, check_body=bool(args.body))
     raise SystemExit(output(check, os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")))

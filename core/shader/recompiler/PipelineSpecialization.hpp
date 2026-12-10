@@ -2,6 +2,7 @@
 #define CORE_SHADER_RECOMPILER_PIPELINESPECIALIZATION_HPP
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace ShaderRecompiler {
 
@@ -20,10 +21,13 @@ inline constexpr std::uint32_t BufferBase = 0u;
 inline constexpr std::uint32_t BufferWords = 4u;
 inline constexpr std::uint32_t ImageBase = 1024u;
 inline constexpr std::uint32_t ImageWords = 5u;
+inline constexpr std::uint32_t PackedStoreSwizzleModeBase = 65408u;
 inline constexpr std::uint32_t ImageComponentBase = 65536u;
 inline constexpr std::uint32_t ImageComponentBits = 2u;
 inline constexpr std::uint32_t NormalizedImageBase = 65664u;
+inline constexpr std::uint32_t CompareReferenceFormatBase = 65920u;
 inline constexpr std::uint32_t D16TowardZeroBase = 65792u;
+inline constexpr std::uint32_t RectListCullNan = 65407u;
 inline constexpr std::uint32_t ImageNormalizedValues = 1u << (4u * ImageComponentBits);
 enum class ImageComponentConstant : std::uint32_t { None, Zero, IntegerOne, FloatOne };
 inline constexpr std::uint32_t VertexBase = 4096u;
@@ -64,6 +68,7 @@ inline constexpr std::uint32_t FmaskFormatBase = 58048u;
 inline constexpr std::uint32_t VolumeGatherBase = 58176u;
 inline constexpr std::uint32_t GatherImageShapeBase = 58432u;
 inline constexpr std::uint32_t StorageReadBase = 58560u;
+inline constexpr std::uint32_t HalfBorderUnnormalizedBase = 58688u;
 
 inline constexpr std::uint32_t DescriptorIndex(std::uint32_t binding, std::uint32_t element) {
     return DescriptorIndexBase + binding * DescriptorIndexStride + element;
@@ -79,6 +84,26 @@ inline constexpr bool IsDispatchSupplied(std::uint32_t id) {
 
 inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
     return id >= AtomicLockTableBase && id < AtomicLockTableBase + AtomicLockTableWords;
+}
+
+inline bool RuntimeBufferStride(bool compute) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr;
+    return compute && enabled;
+}
+
+inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typed, bool readOnly) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
+    static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
+    static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    if (!compute || !enabled) return false;
+    if (descriptorFormatted) return formattedFormat && readOnly;
+    return !typed || typedFormat;
+}
+
+inline bool RuntimeBufferAlignment(bool compute, bool readOnly) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") == nullptr;
+    static const bool written = std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr;
+    return compute && enabled && (readOnly || written);
 }
 
 }
