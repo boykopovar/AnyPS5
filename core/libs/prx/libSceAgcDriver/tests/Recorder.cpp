@@ -19171,7 +19171,7 @@ std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory
     return *cache;
 }
 
-void pipelineCacheHeaderTests(const Device& device) {
+int pipelineCacheHeaderTests(const Device& device) {
     const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-header-test-" + std::to_string(std::random_device{}()));
     Require(root.native().size() < 225, "the pipeline cache header test requires a temporary root shorter than 225 characters");
 #ifdef _WIN32
@@ -19209,7 +19209,24 @@ void pipelineCacheHeaderTests(const Device& device) {
     auto context = device.GetContext();
     PipelineCacheFileProbe probe(context);
     PipelineCache cache(context, device.Properties());
-    cache.SaveNow();
+    std::string firstSave;
+    {
+        StderrCapture capture;
+        cache.SaveNow();
+        firstSave = capture.Finish();
+    }
+    if (firstSave.find("[pipeline-cache] not saving to ") != std::string::npos) {
+        std::error_code listError;
+        bool persisted = false;
+        const bool present = std::filesystem::exists(versionDirectory, listError);
+        Require(!listError, "the pipeline cache version directory could not be examined: " + listError.message());
+        if (present) {
+            for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) persisted = persisted || entry.path().extension() == ".bin";
+        }
+        Require(!persisted, "a pipeline cache without a valid Vulkan header was persisted");
+        std::cout << "skipped, the device does not return a pipeline cache with a valid Vulkan header, so nothing is saved and the long-path reuse is not tested\n";
+        return 77;
+    }
     const auto file = pipelineCacheFileIn(versionDirectory);
     Require(file.native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
     std::vector<std::byte> stored;
@@ -19246,6 +19263,7 @@ void pipelineCacheHeaderTests(const Device& device) {
     Require(ShaderRecompiler::ReadWholeFile(file, retained) && retained == stored, "an unreadable long pipeline cache file was overwritten");
 #endif
     std::cout << "long-path pipeline cache header reused without reloading\n";
+    return 0;
 }
 
 int pipelineCacheFileTests(const Device& device) {
@@ -21285,8 +21303,7 @@ int main(int argc, char** argv) {
         }
 
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-cache-header-only") {
-            pipelineCacheHeaderTests(device);
-            return 0;
+            return pipelineCacheHeaderTests(device);
         }
 
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-pool-only") {
