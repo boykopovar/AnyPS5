@@ -556,6 +556,18 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
+std::vector<std::byte> EncodePipelineInputRecipeKey(GraphicsPipelineRecipe recipe) {
+    auto& state = recipe.state;
+    state.depthBiasClamp = state.depth && state.depthBias && state.depthBiasClamp != 0.0f ? 1.0f : 0.0f;
+    return EncodeGraphicsPipelineRecipe(recipe);
+}
+
+PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe) {
+    GraphicsPipelineRecipe decoded;
+    if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) throw std::invalid_argument("invalid graphics pipeline recipe");
+    return hashId(EncodePipelineInputRecipeKey(std::move(decoded)), 0x5049475243ull);
+}
+
 PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe) {
     Bytes bytes;
     bytes.Raw(static_cast<std::uint64_t>(stages.size()));
@@ -587,9 +599,9 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest,
     const std::function<void(const PipelineInputGraphics&)>& visitGraphics) {
     PipelineInputsContents contents;
-    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t, ShaderRecompiler::PipelineIdentity>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
-    std::set<PipelineInputId> seenGraphics;
+    std::set<std::pair<PipelineInputId, PipelineInputId>> seenGraphics;
     std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
     const auto badRecord = [&](const std::string& reason) {
@@ -624,7 +636,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 request.sourceVersion = build.Raw<std::uint64_t>();
                 if (!build.Done()) return badRecord("unreadable: malformed build");
                 if (PipelineRequestInputId(request) != id) return badRecord("unreadable: input id mismatch");
-                if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (!seenRequests.emplace(id, request.stage, request.sourceVersion, request.output).second) return skipped("duplicate: record held twice");
                 if (visitRequest) return visitRequest(request);
                 if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
                     return badRecord("unreadable: decoded pipeline input requests exceed 512 MiB");
@@ -660,7 +672,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 for (auto& stage : decoded.stages) stage.identity = {};
                 if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
                     return badRecord("unreadable: graphics input id mismatch");
-                if (!seenGraphics.insert(id).second) return skipped("duplicate: record held twice");
+                if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 if (visitGraphics) return visitGraphics(graphics);
                 contents.graphics.push_back(std::move(graphics));
