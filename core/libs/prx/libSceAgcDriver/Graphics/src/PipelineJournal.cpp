@@ -1507,6 +1507,8 @@ private:
         }
         std::uint64_t spirvBytes = 0;
         for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
+        const CompileBudget::Hold hold(BackgroundCompileBudget(context.driverId), spirvBytes, stop.get_token());
+        if (!hold.Admitted()) return;
         const CompileMemory::Background admission(PipelineCompileMemory(context.compileMemory), spirvBytes, stop.get_token());
         if (stop.stop_requested()) return;
         if (!admission.Admitted()) {
