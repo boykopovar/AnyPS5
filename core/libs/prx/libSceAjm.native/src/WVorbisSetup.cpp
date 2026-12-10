@@ -12,6 +12,7 @@ constexpr int OutputTooSmall = static_cast<int>(0x8A6E0003u);
 constexpr int InvalidSetup = static_cast<int>(0x8A6E0004u);
 constexpr int UnknownCodebook = static_cast<int>(0x8A6E0005u);
 constexpr int CodebookFailure = static_cast<int>(0x8A6E0006u);
+constexpr std::size_t PartLengthMax = 0xFFFF;
 constexpr std::uint8_t SetupMagic[] {5, 'v', 'o', 'r', 'b', 'i', 's'};
 constexpr std::uint32_t CodebookIdMax = 0x255;
 constexpr std::uint32_t FloorPositionsMax = 63;
@@ -371,6 +372,7 @@ int AjmWVorbisBuildSetupPacket_nid_no_patch(std::int32_t channels, const std::ui
     for (std::size_t bit = copyStart; bit < copyEnd; ++bit) out.Write(copy.Read(1), 1);
     out.Write(1, 1);
     out.Align();
+    if (packet.size() > PartLengthMax) return InvalidSetup;
     packet[sizeof(SetupMagic)] = static_cast<std::uint8_t>(packet.size());
     packet[sizeof(SetupMagic) + 1] = static_cast<std::uint8_t>(packet.size() >> 8);
 

@@ -174,8 +174,12 @@ int APS5_VABI sceAjmDecWVorbisCreateSetupPacket(WVorbisSetupPacketParameter* par
     const int result = AjmWVorbisBuildSetupPacket_nid_no_patch(p.channels, input.data(), input.size(), p.outputCapacity, packet);
     if (result != 0) return result;
     const std::size_t outputSize = packet.size();
-    if (!GuestCopyOut_nid_no_patch(p.output, packet.data(), outputSize)) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    const std::size_t previousOutputSize = p.outputSize;
     if (!GuestCopyOut_nid_no_patch(&parameter->outputSize, &outputSize, sizeof(outputSize))) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    if (!GuestCopyOut_nid_no_patch(p.output, packet.data(), outputSize)) {
+        GuestCopyOut_nid_no_patch(&parameter->outputSize, &previousOutputSize, sizeof(previousOutputSize));
+        return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 

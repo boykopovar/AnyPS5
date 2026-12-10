@@ -1,6 +1,13 @@
 #include "prx/libSceAjm.native/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -17,6 +24,7 @@ extern "C" {
 
 namespace {
 
+constexpr int InvalidParameter = static_cast<int>(0x8A6E0001u);
 constexpr int OutputTooSmall = static_cast<int>(0x8A6E0003u);
 constexpr int InvalidSetup = static_cast<int>(0x8A6E0004u);
 constexpr int UnknownCodebook = static_cast<int>(0x8A6E0005u);
@@ -153,25 +161,25 @@ void TestOutputLimits() {
     Require(Build(in, 4, 6).result == OutputTooSmall, "a capacity below the 7 leading bytes is refused before the input is read");
     Require(Build(in, 4, 7).result == InvalidSetup, "a short input is refused before a capacity of 7 or more is");
     Shape unknown;
-    unknown.ids = {0x256};
+    unknown.ids = std::vector<std::uint32_t> {0x256};
     Require(Build(unknown, 7).result == UnknownCodebook, "an unknown codebook is refused before a capacity of 7 or more is");
 }
 
 void TestCodebookIds() {
     for (const std::uint32_t id : {0x256u, 0x3FFu}) {
         Shape shape;
-        shape.ids = {id};
+        shape.ids = std::vector<std::uint32_t> {id};
         const Call call = Build(shape);
         Require(call.result == UnknownCodebook && call.outputSize == Untouched, "a codebook id above 0x255 is refused");
     }
     Shape last;
-    last.ids = {0x255};
+    last.ids = std::vector<std::uint32_t> {0x255};
     Require(Build(last).result == 0, "codebook id 0x255 is the last one");
     Shape pair;
-    pair.ids = {0, 3};
+    pair.ids = std::vector<std::uint32_t> {0, 3};
     const Call both = Build(pair);
     Shape second;
-    second.ids = {3};
+    second.ids = std::vector<std::uint32_t> {3};
     const Call single = Build(second);
     Require(both.result == 0 && single.result == 0, "two codebooks are accepted");
     Require(both.output[9] == 1 && Little(both.output.data() + 7, 2) == Part1Size, "the codebook count is copied and the ids are not");
@@ -275,6 +283,71 @@ void TestEveryField() {
     subclass.Put(0, 6).Put(1, 5).Put(0, 4).Put(0, 3).Put(1, 2).Put(0, 8).Put(2, 8);
     PutTail(subclass);
     RequireWholeCopy(subclass, 2, "a subclass book that is not a codebook ends its floor");
+}
+
+Bits WideMapping(std::uint32_t channels) {
+    Bits in;
+    in.Put(0, 8).Put(0, 10);
+    in.Put(0, 6).Put(1, 5).Put(0, 4).Put(0, 3).Put(0, 2).Put(0, 8);
+    in.Put(1, 2).Put(7, 4).Put(0x55, 7);
+    in.Put(0, 6).Put(2, 2).Put(0, 24).Put(0x1234, 24).Put(31, 24).Put(0, 6).Put(0, 8).Put(0, 3).Put(0, 1);
+    in.Put(0, 6).Put(1, 1).Put(1, 4).Put(0, 1).Put(0, 2);
+    for (std::uint32_t channel = 0; channel < channels; ++channel) in.Put(0, 4);
+    in.Put(0, 8).Put(0, 8).Put(0, 8).Put(0, 8).Put(0, 8).Put(0, 8);
+    in.Put(0, 6).Put(1, 1).Put(0, 8);
+    return in;
+}
+
+void TestFirstPartLength() {
+    constexpr std::uint32_t Channels = 130995;
+    const Bits fits = WideMapping(Channels);
+    const Call largest = Build(fits, fits.bytes.size(), 70000, static_cast<std::int32_t>(Channels));
+    Require(largest.result == 0 && Little(largest.output.data() + 7, 2) == 0xFFFF, "a first part of 0xFFFF bytes is accepted");
+    Require(largest.outputSize == 0xFFFF + sizeof(BaselinePacket) - Part1Size, "the codebook record follows the largest first part");
+    const Bits over = WideMapping(Channels + 1);
+    Require(over.bytes.size() <= 0x10000, "the longer input stays inside the read limit");
+    const Call refused = Build(over, over.bytes.size(), 70000, static_cast<std::int32_t>(Channels + 1));
+    Require(refused.result == InvalidSetup && refused.outputSize == Untouched && Unwritten(refused, 0), "a first part past 0xFFFF bytes is refused");
+}
+
+void TestGuestPointers() {
+    const Bits in = Input({});
+    std::vector<std::uint8_t> output(256, Fill);
+    WVorbisSetupPacketParameter param {sizeof(WVorbisSetupPacketParameter), 2, 0, reinterpret_cast<const void*>(std::uintptr_t {0x10}), in.bytes.size(), output.data(), output.size(), Untouched};
+    Require(sceAjmDecWVorbisCreateSetupPacket(&param) == InvalidParameter, "an unreadable input is refused");
+    Require(param.outputSize == Untouched && output[0] == Fill, "an unreadable input writes nothing");
+    param.input = in.bytes.data();
+    param.output = reinterpret_cast<void*>(std::uintptr_t {0x10});
+    Require(sceAjmDecWVorbisCreateSetupPacket(&param) == InvalidParameter, "an unwritable output is refused");
+    Require(param.outputSize == Untouched, "the written size is restored when the output cannot be written");
+
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(memory != nullptr, "a page is allocated");
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* memory = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED, "a page is allocated");
+#endif
+    auto* fixed = reinterpret_cast<WVorbisSetupPacketParameter*>(memory);
+    *fixed = {sizeof(WVorbisSetupPacketParameter), 2, 0, in.bytes.data(), in.bytes.size(), output.data(), output.size(), Untouched};
+#ifdef _WIN32
+    DWORD previous;
+    Require(VirtualProtect(memory, page, PAGE_READONLY, &previous) != 0, "the page is made read-only");
+#else
+    Require(mprotect(memory, page, PROT_READ) == 0, "the page is made read-only");
+#endif
+    Require(sceAjmDecWVorbisCreateSetupPacket(fixed) == InvalidParameter, "a parameter whose written size cannot be stored is refused");
+    Require(fixed->outputSize == Untouched && std::all_of(output.begin(), output.end(), [](std::uint8_t byte) { return byte == Fill; }),
+            "the packet is not written when its size cannot be stored");
+#ifdef _WIN32
+    Require(VirtualFree(memory, 0, MEM_RELEASE) != 0, "the page is released");
+#else
+    Require(munmap(memory, page) == 0, "the page is released");
+#endif
 }
 
 struct Word {
@@ -471,7 +544,7 @@ void TestEveryCodebook() {
     Totals totals;
     for (std::uint32_t id = 0; id < CodebookCount; ++id) {
         Shape shape;
-        shape.ids = {id};
+        shape.ids = std::vector<std::uint32_t> {id};
         const Call call = Build(shape);
         Require(call.result == 0, "every codebook id up to 0x255 builds");
         CheckRecord(id, call, totals);
@@ -491,6 +564,8 @@ int main() {
     TestCodebookIds();
     TestParserFailures();
     TestEveryField();
+    TestGuestPointers();
+    TestFirstPartLength();
     TestEveryCodebook();
     std::puts("guest ajm wvorbis setup packet: PASS");
 }
