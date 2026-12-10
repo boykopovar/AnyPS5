@@ -3353,35 +3353,62 @@ struct ImageModeKeyHash {
     std::size_t operator()(const ImageModeKey& key) const {
         const auto& image = key.image;
         std::uint64_t hash = key.gcn ? 0x9e3779b97f4a7c15ull : 0xcbf29ce484222325ull;
-        for (const std::uint64_t value : {std::uint64_t{image.source}, std::uint64_t{image.firstUsePc}, static_cast<std::uint64_t>(image.resourceClass), static_cast<std::uint64_t>(image.dimension), static_cast<std::uint64_t>(image.mipMode), static_cast<std::uint64_t>(image.conversionFormat), static_cast<std::uint64_t>(image.packedFormat), std::uint64_t{image.srgbDecodeFormats}, std::uint64_t{image.table}, std::uint64_t{image.maxArrayLayers}, std::uint64_t{image.byElements}, std::uint64_t{image.byComponents}}) {
-            hash = (hash ^ value) * 0x100000001b3ull;
+        const auto mix = [&hash](std::uint64_t value) { hash = (hash ^ value) * 0x100000001b3ull; };
+        for (const std::uint64_t value : {std::uint64_t{image.source}, std::uint64_t{image.firstUsePc}, static_cast<std::uint64_t>(image.resourceClass), static_cast<std::uint64_t>(image.numericClass), static_cast<std::uint64_t>(image.dimension), static_cast<std::uint64_t>(image.mipMode), std::uint64_t{image.mipCount}, static_cast<std::uint64_t>(image.conversionFormat), std::uint64_t{image.shaderSwizzle}, static_cast<std::uint64_t>(image.packedFormat), std::uint64_t{image.srgbDecodeFormats}, std::uint64_t{image.table}, static_cast<std::uint64_t>(image.tableOperation), std::uint64_t{image.maxArrayLayers}, std::uint64_t{image.byElements}, std::uint64_t{image.byComponents}, std::uint64_t{image.emulatedCompare}}) {
+            mix(value);
+        }
+        std::uint64_t flags = 0;
+        for (const bool flag : {image.read, image.written, image.atomic, image.atomic64, image.narrowAtomicCompatible, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.nestedTable, image.targetMerge, image.overwrite.proved}) {
+            flags = flags << 1u | (flag ? 1u : 0u);
+        }
+        mix(flags);
+        mix(image.overwrite.fullGroups);
+        for (const auto& axis : image.overwrite.axes) {
+            for (const std::uint64_t value : {std::uint64_t{axis.groupAxis}, std::uint64_t{axis.tile}, std::uint64_t{axis.offsetRegister}, std::uint64_t{axis.boundRegister}, std::uint64_t{axis.boundImmediate}, std::uint64_t{axis.maxLane}}) mix(value);
+        }
+        for (const auto& range : image.overwrite.ranges) {
+            for (const std::uint64_t value : {std::uint64_t{range.groupAxis}, std::uint64_t{range.scale}, static_cast<std::uint64_t>(static_cast<std::uint32_t>(range.minLane)), static_cast<std::uint64_t>(static_cast<std::uint32_t>(range.maxLane)), std::uint64_t{range.bits}}) mix(value);
         }
         return static_cast<std::size_t>(hash ^ (hash >> 32u));
     }
 };
 
+using ImageModes = std::vector<ImageResource>;
+
+struct ImageModeCache {
+    std::mutex mutex;
+    std::unordered_map<ImageModeKey, std::weak_ptr<const ImageModes>, ImageModeKeyHash> interned;
+};
+
+ImageModeCache& imageModeCache() {
+    static auto* const cache = new ImageModeCache;
+    return *cache;
+}
+
 }
 
 ImageModeList ResourceMaterializer::SharedRuntimeImageModes(const ImageResource& image) {
-    static std::mutex mutex;
-    static std::unordered_map<ImageModeKey, std::weak_ptr<const std::vector<ImageResource>>, ImageModeKeyHash> interned;
-    static std::size_t pruneAt = 1024u;
+    auto& cache = imageModeCache();
     const ImageModeKey key{image, GcnGuestShaders()};
     {
-        std::lock_guard lock(mutex);
-        if (const auto found = interned.find(key); found != interned.end()) {
+        std::lock_guard lock(cache.mutex);
+        if (const auto found = cache.interned.find(key); found != cache.interned.end()) {
             if (auto modes = found->second.lock()) return ImageModeList(std::move(modes));
         }
     }
-    auto modes = std::make_shared<const std::vector<ImageResource>>(runtimeImageModes(image, key.gcn));
-    std::lock_guard lock(mutex);
-    auto& slot = interned[key];
+    auto built = std::make_unique<const ImageModes>(runtimeImageModes(image, key.gcn));
+    std::shared_ptr<const ImageModes> modes(built.release(), [key](const ImageModes* released) {
+        {
+            auto& owner = imageModeCache();
+            std::lock_guard lock(owner.mutex);
+            if (const auto found = owner.interned.find(key); found != owner.interned.end() && found->second.expired()) owner.interned.erase(found);
+        }
+        delete released;
+    });
+    std::lock_guard lock(cache.mutex);
+    auto& slot = cache.interned[key];
     if (auto existing = slot.lock()) return ImageModeList(std::move(existing));
     slot = modes;
-    if (interned.size() >= pruneAt) {
-        std::erase_if(interned, [](const auto& entry) { return entry.second.expired(); });
-        pruneAt = std::max<std::size_t>(1024u, interned.size() * 2u);
-    }
     return ImageModeList(std::move(modes));
 }
 
