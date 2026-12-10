@@ -23,7 +23,6 @@ static constexpr std::uint32_t COMMAND_PORT_VOLUME = 6;
 static constexpr std::uint32_t COMMAND_PORT_MATRIX = 7;
 static constexpr float MAX_PORT_VOLUME = 32.0f;
 static constexpr float MAX_PS4_PORT_VOLUME = 4.0f;
-static constexpr std::size_t DEFAULT_MAX_PORTS = 8;
 static constexpr std::uint64_t PS4_MAX_FILTER_LOCATIONS = 18;
 static constexpr std::uint32_t PS4_FIRST_UNFILTERED_TYPE = 11;
 static constexpr std::uint8_t COMMAND_TYPE_FLOAT = 1;
@@ -265,8 +264,8 @@ void Ngs2Voice::ResetSetup() {
     filters.clear();
     if (!PS4_LIBRARY && rack->rackId == SCE_NGS2_RACK_ID_MASTERING) compressor = {};
     else compressor.gain.fill(1.0f);
-    fbwLevel = 1.0f;
-    lfeLevel = 1.0f;
+    masteringGain.reset();
+    renderedMasteringGain.reset();
     masteringLfe = {};
     channels = 0;
     inputChannels = 0;
@@ -869,7 +868,7 @@ void Ngs2Voice::ApplyPendingControls() {
                 else if constexpr (std::is_same_v<TValue, Ngs2VoicePortMatrixParam>) ports[value.port].matrix = value.matrix_id;
                 else if constexpr (std::is_same_v<TValue, Ngs2MatrixControl>) matrices[value.index] = std::move(value.levels);
                 else if constexpr (std::is_same_v<TValue, Ngs2SamplerVoicePitchParam>) pitch = value.ratio;
-                else if constexpr (std::is_same_v<TValue, Ngs2MasteringVoiceGainParam>) { fbwLevel = value.fbw_level; lfeLevel = value.lfe_level; }
+                else if constexpr (std::is_same_v<TValue, Ngs2MasteringVoiceGainParam>) masteringGain = Ngs2MasteringGain{value.fbw_level, value.lfe_level};
                 else if constexpr (std::is_same_v<TValue, Ngs2SubmixerVoiceUserFxParam>) {
                     userFxHandler = value.handler;
                     userFxData = {value.user_data0, value.user_data1, value.user_data2};
@@ -1222,8 +1221,10 @@ static void ApplyParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
             }
             if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_GAIN || param.id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN) {
                 const auto& gain = ParamAs<Ngs2MasteringVoiceGainParam>(param);
-                voice.fbwLevel = std::clamp(gain.fbw_level, -MAX_MASTERING_GAIN, MAX_MASTERING_GAIN);
-                voice.lfeLevel = std::clamp(gain.lfe_level, -MAX_MASTERING_GAIN, MAX_MASTERING_GAIN);
+                voice.masteringGain = Ngs2MasteringGain{
+                    std::clamp(gain.fbw_level, -MAX_MASTERING_GAIN, MAX_MASTERING_GAIN),
+                    std::clamp(gain.lfe_level, -MAX_MASTERING_GAIN, MAX_MASTERING_GAIN),
+                };
                 return;
             }
             if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_OUTPUT || param.id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_OUTPUT) {
@@ -1274,7 +1275,8 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                 const auto index = param->id & 0x1fu;
                 if (index >= modules.size() || modules[index] != ((param->id >> 8) & 0xffu)) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
             }
-            if (!PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) {
+            if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING &&
+                (!PS4_LIBRARY || Ngs2IsMasteringModuleParam(voice, param->id))) {
                 const int result = Ngs2CheckMasteringParamId(*voice.rack, param->id);
                 if (result != SCE_NGS2_OK) return result;
             }
@@ -1332,9 +1334,12 @@ int APS5_VABI sceNgs2VoiceRunCommands(uintptr_t voice_handle, const Ngs2VoiceCom
         const bool copied = GuestCopyIn_nid_no_patch(localCommands.data(), commands, localCommands.size() * sizeof(Ngs2VoiceCommand));
         errno = savedErrno;
         if (!copied) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
-        const auto isVolume = [](const Ngs2VoiceCommand& command) { return (command.id & 0xffffff) == COMMAND_PORT_VOLUME; };
-        const auto badPort = [&](const Ngs2VoiceCommand& command) { return isVolume(command) && (command.id >> 24) >= voice.ports.size(); };
-        if (voice.ports.size() == DEFAULT_MAX_PORTS && std::any_of(localCommands.begin(), localCommands.end(), badPort) && std::all_of(localCommands.begin(), localCommands.end(), isVolume)) return SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX;
+        const auto isPort = [](const Ngs2VoiceCommand& command) {
+            const auto id = command.id & 0xffffff;
+            return id == COMMAND_PORT_VOLUME || id == COMMAND_PORT_MATRIX;
+        };
+        const auto badPort = [&](const Ngs2VoiceCommand& command) { return isPort(command) && (command.id >> 24) >= voice.ports.size(); };
+        if (std::any_of(localCommands.begin(), localCommands.end(), badPort)) return SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX;
         if (DeferringControls(voice)) {
             if (num_commands > voice.pendingControls.max_size() - voice.pendingControls.size()) throw std::length_error("NGS2: too many buffered voice commands");
             std::vector<Ngs2PendingControl> captured;

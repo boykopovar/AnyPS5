@@ -197,9 +197,6 @@ int APS5_VABI FT_Outline_Render_nid_postfix(GuestLibrary* library, GuestOutline*
     FT_Outline native{header.n_contours, header.n_points, points.data(), tags.data(), contours.data(), header.flags};
     GuestRasterParams raster{};
     if (!params || !CopyIn(&raster, params, sizeof(raster))) return FT_Outline_Render(host, &native, nullptr);
-    if (raster.blackSpans || raster.bitTest || raster.bitSet) {
-        throw std::runtime_error("FT_Outline_Render: black spans and bit callbacks are not implemented");
-    }
     if (!Writable(params, sizeof(*params))) return FT_Err_Invalid_Argument;
     const bool direct = (raster.flags & FT_RASTER_FLAG_DIRECT) != 0;
     const bool usesGraySpans = direct && (raster.flags & FT_RASTER_FLAG_AA) != 0 && raster.graySpans != nullptr;
