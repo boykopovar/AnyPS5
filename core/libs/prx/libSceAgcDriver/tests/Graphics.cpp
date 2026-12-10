@@ -17334,7 +17334,8 @@ void tracedStageHandoffTests() {
             if (!stage.constants.empty()) {
                 hash = 0xcbf29ce484222325ull;
                 for (const auto& [id, value] : stage.constants) {
-                    for (const std::uint64_t word : {std::uint64_t{id}, std::uint64_t{value}}) hash = (hash ^ word) * 0x100000001b3ull;
+                    const auto traced = S::IsAtomicLockTable(id) ? 0u : value;
+                    for (const std::uint64_t word : {std::uint64_t{id}, std::uint64_t{traced}}) hash = (hash ^ word) * 0x100000001b3ull;
                 }
             }
             char entry[64];
@@ -17397,8 +17398,8 @@ void tracedStagesTests() {
     auto moved = context;
     moved.atomicLockTable = 0x0000002000000000ull;
     const auto second = TracedGraphicsStages(moved, state, atomicPair);
-    Require(first == " stages" + expected("vs", module(atomic), specializationTraceHash({{S::AtomicLockTableBase, 0x34560000u}, {S::AtomicLockTableBase + 1u, 0x12u}})) + expected("ps", module(pixel), 0u), "the traced stages of a vertex stage with 64-bit atomics were \"" + first + "\"");
-    Require(second == " stages" + expected("vs", module(atomic), specializationTraceHash({{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0x20u}})) + expected("ps", module(pixel), 0u), "the traced stages of a vertex stage with 64-bit atomics on another lock table were \"" + second + "\"");
+    Require(first == " stages" + expected("vs", module(atomic), specializationTraceHash({{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0u}})) + expected("ps", module(pixel), 0u), "the traced stages of a vertex stage with 64-bit atomics were \"" + first + "\"");
+    Require(second == first, "the traced stages of a vertex stage with 64-bit atomics changed with the lock table's address: \"" + first + "\", then \"" + second + "\"");
     tracedStageHandoffTests();
     std::cout << "graphics traced stage tests passed\n";
 }
