@@ -169,7 +169,7 @@ python tools/title_run.py compare baseline/summary.json candidate/summary.json
 
 The table groups saved outcomes by title and by cold or warm run label. A run with no recognized label appears under `unknown`. FPS samples, medians and ranges use only rendering runs with a recorded FPS. Missing titles are listed on the side where they were absent. Use `--json` to retain the outcome order in each group. Compare runs made on the same machine with matched content, settings and scenes.
 
-`--titles <file>` reads another title catalog in place of `tools/titles.json`, also for `--smoke`. `--note <text>` is stored as `build.note` in `summary.json` and printed on the first line of `summary.md` after the commit ID (and `(dirty)` for a modified tree), for example `--note "main + #6814"`.
+A run of `tools/title_run.py` that writes these summaries also takes two options that `compare` does not accept. `--titles <file>` reads another title catalog in place of `tools/titles.json`, also for `--smoke`. `--note <text>` is stored as `build.note` in `summary.json` and printed on the first line of `summary.md` after the commit ID (and `(dirty)` for a modified tree), for example `--note "main + #6814"`.
 
 ## Clean window captures
 
