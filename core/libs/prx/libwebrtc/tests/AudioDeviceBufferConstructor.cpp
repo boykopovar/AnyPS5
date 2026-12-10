@@ -37,7 +37,8 @@ std::set<void*> live;
 
 void* APS5_VABI TestAllocate(std::size_t size) {
     void* pointer = std::malloc(size ? size : 1);
-    live.insert(pointer);
+    if (pointer)
+        live.insert(pointer);
     return pointer;
 }
 
@@ -74,6 +75,16 @@ template<typename TException, typename TAction> void RequireThrows(TAction actio
         action();
     } catch (const TException&) {
         return;
+    }
+    Require(false, location);
+}
+
+template<typename TAction> void RequireGuestFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::strstr(error.what(), "called with an input the console module faults on") != nullptr)
+            return;
     }
     Require(false, location);
 }
@@ -284,28 +295,6 @@ void TestDestructorRereadsBuffersAfterDelete() {
     Require(live.empty());
 }
 
-void TestUnimplementedVirtuals() {
-    Storage storage;
-    Fill(storage);
-    queue.deletes = 0;
-    nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
-    Construct(Buffer(storage), &factory, false);
-    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
-    std::int16_t samples[2] = {};
-    RequireThrows<std::runtime_error>([&] {
-        SlotOf<std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, const void*, std::size_t)>(storage, 2)(buffer, samples, 1);
-    });
-    RequireThrows<std::runtime_error>([&] {
-        SlotOf<std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, const void*, std::size_t, WebRtcOptionalInt64)>(storage, 3)(buffer, samples, 1, WebRtcOptionalInt64{});
-    });
-    RequireThrows<std::runtime_error>([&] { SlotOf<void(APS5_VABI*)(WebRtcAudioDeviceBuffer*, std::int32_t, std::int32_t)>(storage, 4)(buffer, 10, 20); });
-    RequireThrows<std::runtime_error>([&] { SlotOf<std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*)>(storage, 5)(buffer); });
-    RequireThrows<std::runtime_error>([&] { SlotOf<std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, std::size_t)>(storage, 6)(buffer, 480); });
-    RequireThrows<std::runtime_error>([&] { SlotOf<std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, void*)>(storage, 7)(buffer, samples); });
-    DestroyThroughVtable(storage);
-    Require(queue.deletes == 1);
-}
-
 class ReadOnlyPage {
 public:
     explicit ReadOnlyPage(const void* initial, std::size_t size) {
@@ -345,6 +334,443 @@ private:
     void* _page = nullptr;
     std::size_t _size = 0;
 };
+
+struct FakeTransport {
+    const void* const* vtable;
+};
+
+struct TransportCalls {
+    int recorded = 0;
+    int needMorePlay = 0;
+    const void* samples = nullptr;
+    std::size_t frames = 0;
+    std::size_t bytesPerFrame = 0;
+    std::size_t channels = 0;
+    std::uint32_t sampleRate = 0;
+    std::uint32_t totalDelay = 0;
+    std::int32_t clockDrift = 0;
+    std::uint32_t currentMicLevel = 0;
+    bool keyPressed = false;
+    bool wroteMicLevel = false;
+    WebRtcOptionalInt64 timestamp{0, false};
+    std::size_t samplesOut = 0;
+    std::int16_t fill = 0;
+};
+
+TransportCalls transportCalls;
+
+WebRtcAudioDeviceBuffer* observed = nullptr;
+std::uint64_t observedSize = 0;
+const void* observedData = nullptr;
+const void* observedArgument = nullptr;
+
+std::uintptr_t watchedWriteAddress = 0;
+std::size_t watchedWriteBytes = 0;
+int watchedWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == watchedWriteAddress && bytes == watchedWriteBytes)
+        ++watchedWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() { GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook); }
+    ~ScopedHostWriteHook() { GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr); }
+    ScopedHostWriteHook(const ScopedHostWriteHook&) = delete;
+    ScopedHostWriteHook& operator=(const ScopedHostWriteHook&) = delete;
+};
+
+std::int32_t APS5_VABI DeprecatedRecorded(WebRtcAudioTransport*, const void*, std::size_t, std::size_t, std::size_t, std::uint32_t,
+                                          std::uint32_t, std::int32_t, std::uint32_t, bool, std::uint32_t*) {
+    Require(false);
+    return 0;
+}
+
+std::int32_t APS5_VABI Recorded(WebRtcAudioTransport*, const void* samples, std::size_t frames, std::size_t bytesPerFrame, std::size_t channels,
+                                std::uint32_t sampleRate, std::uint32_t totalDelay, std::int32_t clockDrift, std::uint32_t currentMicLevel,
+                                bool keyPressed, std::uint32_t* newMicLevel, WebRtcOptionalInt64 timestamp) {
+    ++transportCalls.recorded;
+    transportCalls.samples = samples;
+    transportCalls.frames = frames;
+    transportCalls.bytesPerFrame = bytesPerFrame;
+    transportCalls.channels = channels;
+    transportCalls.sampleRate = sampleRate;
+    transportCalls.totalDelay = totalDelay;
+    transportCalls.clockDrift = clockDrift;
+    transportCalls.currentMicLevel = currentMicLevel;
+    transportCalls.keyPressed = keyPressed;
+    transportCalls.timestamp = timestamp;
+    if (newMicLevel) {
+        transportCalls.wroteMicLevel = true;
+        *newMicLevel = 42;
+    }
+    return 0;
+}
+
+std::int32_t APS5_VABI NeedMorePlayData(WebRtcAudioTransport*, std::size_t samples, std::size_t bytesPerFrame, std::size_t channels,
+                                        std::uint32_t sampleRate, void* audioSamples, std::size_t* samplesOut, std::int64_t* elapsedTimeMs,
+                                        std::int64_t* ntpTimeMs) {
+    ++transportCalls.needMorePlay;
+    transportCalls.frames = samples;
+    transportCalls.bytesPerFrame = bytesPerFrame;
+    transportCalls.channels = channels;
+    transportCalls.sampleRate = sampleRate;
+    if (observed) {
+        observedSize = observed->playBuffer.size;
+        observedData = observed->playBuffer.data;
+        observedArgument = audioSamples;
+    }
+    const std::size_t count = transportCalls.samplesOut ? transportCalls.samplesOut : samples * channels;
+    auto* output = static_cast<std::int16_t*>(audioSamples);
+    for (std::size_t index = 0; index < count; ++index) output[index] = transportCalls.fill;
+    if (samplesOut) *samplesOut = count;
+    if (elapsedTimeMs) *elapsedTimeMs = 5;
+    if (ntpTimeMs) *ntpTimeMs = 6;
+    return 0;
+}
+
+void APS5_VABI PullRender(WebRtcAudioTransport*, int, int, std::size_t, std::size_t, void*, std::int64_t*, std::int64_t*) {
+    Require(false);
+}
+
+void APS5_VABI TransportDestroy(WebRtcAudioTransport*) {
+    Require(false);
+}
+
+const std::array<const void*, 8> TransportVtable{
+    nullptr, nullptr,
+    reinterpret_cast<const void*>(&DeprecatedRecorded), reinterpret_cast<const void*>(&Recorded),
+    reinterpret_cast<const void*>(&NeedMorePlayData), reinterpret_cast<const void*>(&PullRender),
+    reinterpret_cast<const void*>(&TransportDestroy), reinterpret_cast<const void*>(&TransportDestroy)};
+
+FakeTransport transport{TransportVtable.data() + 2};
+
+void RegisterTransport(WebRtcAudioDeviceBuffer* buffer) {
+    Require(_ZN6webrtc17AudioDeviceBuffer21RegisterAudioCallbackEPNS_14AudioTransportE_nid_postfix(
+                buffer, reinterpret_cast<WebRtcAudioTransport*>(&transport)) == 0);
+}
+
+void Configure(Storage& storage) {
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    Require(_ZN6webrtc17AudioDeviceBuffer22SetRecordingSampleRateEj_nid_postfix(buffer, 48000) == 0);
+    Require(_ZN6webrtc17AudioDeviceBuffer20SetPlayoutSampleRateEj_nid_postfix(buffer, 48000) == 0);
+    Require(_ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(buffer, 2) == 0);
+    Require(_ZN6webrtc17AudioDeviceBuffer18SetPlayoutChannelsEm_nid_postfix(buffer, 2) == 0);
+}
+
+void Constructed(Storage& storage) {
+    Fill(storage);
+    queue.deletes = 0;
+    nextQueue = reinterpret_cast<WebRtcTaskQueueBase*>(&queue);
+    Construct(Buffer(storage), &factory, false);
+}
+
+using SetRecordedFunction = std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, const void*, std::size_t);
+using SetRecordedTimestampFunction = std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, const void*, std::size_t, WebRtcOptionalInt64);
+using SetVqeDataFunction = void(APS5_VABI*)(WebRtcAudioDeviceBuffer*, std::int32_t, std::int32_t);
+using DeliverFunction = std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*);
+using RequestFunction = std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, std::size_t);
+using GetFunction = std::int32_t(APS5_VABI*)(WebRtcAudioDeviceBuffer*, void*);
+
+void TestRecordingHostWriteGuard() {
+    Storage storage;
+    Constructed(storage);
+    Configure(storage);
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    const auto setRecorded = SlotOf<SetRecordedFunction>(storage, 2);
+    std::array<std::int16_t, 2048> samples{};
+    const ScopedHostWriteHook hook;
+
+    Require(setRecorded(buffer, samples.data(), 480) == 0);
+    const auto* const first = buffer->recBuffer.data;
+    Require(first != nullptr);
+    watchedWriteAddress = reinterpret_cast<std::uintptr_t>(first);
+    watchedWriteBytes = 960 * sizeof(std::int16_t);
+    watchedWriteHits = 0;
+    errno = EDOM;
+    Require(setRecorded(buffer, samples.data(), 480) == 0);
+    Require(watchedWriteHits == 1);
+    Require(errno == EDOM);
+
+    const std::size_t liveBefore = live.size();
+    errno = EDOM;
+    Require(setRecorded(buffer, samples.data(), 500) == 0);
+    Require(errno == EDOM);
+    Require(live.size() == liveBefore);
+    Require(buffer->recBuffer.capacity == 1440 && buffer->recBuffer.data != first);
+
+    watchedWriteAddress = reinterpret_cast<std::uintptr_t>(buffer->recBuffer.data);
+    watchedWriteBytes = 960 * sizeof(std::int16_t);
+    watchedWriteHits = 0;
+    errno = EDOM;
+    Require(setRecorded(buffer, samples.data(), 480) == 0);
+    Require(watchedWriteHits == 1);
+    Require(errno == EDOM);
+
+    DestroyThroughVtable(storage);
+    Require(live.empty());
+}
+
+void TestRecordingAndPlayout() {
+    Storage storage;
+    Constructed(storage);
+    Configure(storage);
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    RegisterTransport(buffer);
+
+    SlotOf<SetVqeDataFunction>(storage, 4)(buffer, 7, 11);
+    Require(At<std::int32_t>(storage, 124) == 7 && At<std::int32_t>(storage, 128) == 11);
+
+    std::array<std::int16_t, 480 * 2> recorded{};
+    for (std::size_t index = 0; index < recorded.size(); ++index) recorded[index] = static_cast<std::int16_t>(index);
+    Require(SlotOf<SetRecordedFunction>(storage, 2)(buffer, recorded.data(), 480) == 0);
+    Require(buffer->recBuffer.size == 960 && buffer->recBuffer.capacity >= 960 && buffer->recBuffer.data != nullptr);
+    Require(std::memcmp(buffer->recBuffer.data, recorded.data(), sizeof(recorded)) == 0);
+    Require(At<std::uint64_t>(storage, 208) == 1 && At<std::uint64_t>(storage, 224) == 480);
+    Require(At<std::int16_t>(storage, 184) == 1 && At<std::int16_t>(storage, 240) == 0);
+
+    transportCalls = {};
+    Require(SlotOf<DeliverFunction>(storage, 5)(buffer) == 0);
+    Require(transportCalls.recorded == 1 && transportCalls.wroteMicLevel);
+    Require(transportCalls.samples == buffer->recBuffer.data && transportCalls.frames == 480);
+    Require(transportCalls.bytesPerFrame == 4 && transportCalls.channels == 2 && transportCalls.sampleRate == 48000);
+    Require(transportCalls.totalDelay == 18 && transportCalls.clockDrift == 0 && transportCalls.currentMicLevel == 0);
+    Require(!transportCalls.keyPressed && !transportCalls.timestamp.engaged);
+
+    const std::int64_t beforeNs = _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000;
+    Require(SlotOf<SetRecordedTimestampFunction>(storage, 3)(buffer, recorded.data(), 480, WebRtcOptionalInt64{beforeNs, true}) == 0);
+    Require(buffer->captureTimestampNs.engaged && buffer->captureTimestampNs.value >= beforeNs);
+    Require(buffer->alignOffsyncEstimationTime.engaged && buffer->alignOffsyncEstimationTime.value > 0);
+    Require(buffer->captureTimestampNs.value <= _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000);
+
+    transportCalls = {};
+    Require(SlotOf<DeliverFunction>(storage, 5)(buffer) == 0);
+    Require(transportCalls.recorded == 1 && transportCalls.timestamp.engaged);
+    Require(transportCalls.timestamp.value == buffer->captureTimestampNs.value);
+
+    transportCalls = {};
+    transportCalls.fill = 1234;
+    transportCalls.samplesOut = 960;
+    observed = buffer;
+    Require(SlotOf<RequestFunction>(storage, 6)(buffer, 480) == 480);
+    observed = nullptr;
+    Require(transportCalls.needMorePlay == 1 && transportCalls.frames == 480);
+    Require(transportCalls.bytesPerFrame == 4 && transportCalls.channels == 2 && transportCalls.sampleRate == 48000);
+    Require(observedSize == 960 && observedData != nullptr && observedArgument == observedData);
+    Require(buffer->playBuffer.size == 960 && buffer->playBuffer.data != nullptr);
+    Require(At<std::uint64_t>(storage, 216) == 1 && At<std::uint64_t>(storage, 232) == 480);
+    Require(At<std::int16_t>(storage, 186) == 1);
+
+    std::array<std::int16_t, 960> playout{};
+    Require(SlotOf<GetFunction>(storage, 7)(buffer, playout.data()) == 480);
+    for (const std::int16_t sample : playout) Require(sample == 1234);
+
+    const auto* const first = buffer->recBuffer.data;
+    Require(SlotOf<SetRecordedFunction>(storage, 2)(buffer, recorded.data(), 240) == 0);
+    Require(buffer->recBuffer.size == 480 && buffer->recBuffer.data == first);
+    const std::size_t liveBefore = live.size();
+    std::array<std::int16_t, 1920> grown{};
+    Require(SlotOf<SetRecordedFunction>(storage, 2)(buffer, grown.data(), 500) == 0);
+    Require(buffer->recBuffer.size == 1000 && buffer->recBuffer.data != first && live.size() == liveBefore);
+    Require(buffer->recBuffer.capacity == 1440);
+
+    transportCalls.samplesOut = 0;
+    Require(SlotOf<RequestFunction>(storage, 6)(buffer, 500) == 500);
+    Require(buffer->playBuffer.size == 1000 && buffer->playBuffer.capacity == 1440);
+
+    DestroyThroughVtable(storage);
+    Require(queue.deletes == 1 && live.empty());
+}
+
+void TestRecordingAndPlayoutWithoutTransport() {
+    Storage storage;
+    Constructed(storage);
+    Configure(storage);
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    std::int16_t samples[4] = {};
+    Require(SlotOf<SetRecordedFunction>(storage, 2)(buffer, samples, 2) == 0);
+    Require(SlotOf<DeliverFunction>(storage, 5)(buffer) == 0);
+    Require(SlotOf<RequestFunction>(storage, 6)(buffer, 480) == 0);
+    Require(buffer->playBuffer.size == 960);
+    Require(At<std::uint64_t>(storage, 216) == 0);
+    DestroyThroughVtable(storage);
+    Require(live.empty());
+}
+
+void TestRecordingStatistics() {
+    Storage storage;
+    Constructed(storage);
+    Configure(storage);
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    RegisterTransport(buffer);
+    const auto setRecorded = SlotOf<SetRecordedFunction>(storage, 2);
+    const auto request = SlotOf<RequestFunction>(storage, 6);
+
+    std::array<std::int16_t, 2> silent{0, 0};
+    for (int count = 0; count < 49; ++count)
+        Require(setRecorded(buffer, silent.data(), 1) == 0);
+    Require(At<std::int16_t>(storage, 184) == 49 && buffer->onlySilenceRecorded);
+    Require(buffer->stats.recCallbacks == 49 && buffer->stats.recSamples == 49 && buffer->stats.maxRecLevel == 0);
+    Require(setRecorded(buffer, silent.data(), 1) == 0);
+    Require(At<std::int16_t>(storage, 184) == 0 && buffer->onlySilenceRecorded && buffer->stats.maxRecLevel == 0);
+
+    std::array<std::int16_t, 2> loud{-30000, 5};
+    for (int count = 0; count < 50; ++count)
+        Require(setRecorded(buffer, loud.data(), 1) == 0);
+    Require(buffer->stats.recCallbacks == 100 && buffer->stats.recSamples == 100);
+    Require(buffer->stats.maxRecLevel == 30000 && !buffer->onlySilenceRecorded);
+    Require(At<std::int16_t>(storage, 184) == 0);
+
+    transportCalls = {};
+    transportCalls.samplesOut = 960;
+    transportCalls.fill = -2000;
+    for (int count = 0; count < 50; ++count)
+        Require(request(buffer, 480) == 480);
+    Require(buffer->stats.playCallbacks == 50 && buffer->stats.playSamples == 24000);
+    Require(buffer->stats.maxPlayLevel == 2000 && At<std::int16_t>(storage, 186) == 0);
+
+    DestroyThroughVtable(storage);
+    Require(live.empty());
+}
+
+void TestTimestampReuse() {
+    Storage storage;
+    Constructed(storage);
+    Configure(storage);
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    RegisterTransport(buffer);
+    const auto setRecorded = SlotOf<SetRecordedTimestampFunction>(storage, 3);
+    std::array<std::int16_t, 960> recorded{};
+
+    Require(!buffer->captureTimestampNs.engaged && !buffer->alignOffsyncEstimationTime.engaged);
+    const std::int64_t nowUs = _ZN3rtc10TimeMicrosEv_nid_postfix();
+    Require(setRecorded(buffer, recorded.data(), 480, WebRtcOptionalInt64{nowUs * 1000, true}) == 0);
+    Require(buffer->alignOffsyncEstimationTime.engaged);
+    Require(buffer->captureTimestampNs.engaged && buffer->captureTimestampNs.value <= _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000);
+    Require(buffer->captureTimestampNs.value >= nowUs * 1000 - 1000);
+
+    const std::int64_t estimationUs = _ZN3rtc10TimeMicrosEv_nid_postfix();
+    buffer->alignOffsyncEstimationTime = WebRtcOptionalInt64{estimationUs + 1000000, true};
+    constexpr std::int64_t ReusedOffsetUs = 5000;
+    buffer->timestampAligner.prevTimeOffsetUs = ReusedOffsetUs;
+    const std::int64_t capturerNs = (estimationUs + 500) * 1000;
+    const std::int64_t expectedNs = capturerNs + ReusedOffsetUs * 1000;
+    Require(setRecorded(buffer, recorded.data(), 480, WebRtcOptionalInt64{capturerNs, true}) == 0);
+    Require(buffer->alignOffsyncEstimationTime.value == estimationUs + 1000000);
+    Require(buffer->captureTimestampNs.value == expectedNs);
+
+    transportCalls = {};
+    Require(SlotOf<DeliverFunction>(storage, 5)(buffer) == 0);
+    Require(transportCalls.timestamp.engaged && transportCalls.timestamp.value == expectedNs);
+
+    DestroyThroughVtable(storage);
+    Require(live.empty());
+}
+
+void TestRecordingAndPlayoutRejections() {
+    Storage storage;
+    Constructed(storage);
+    Configure(storage);
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    RegisterTransport(buffer);
+    const auto setRecorded = SlotOf<SetRecordedFunction>(storage, 2);
+    const auto deliver = SlotOf<DeliverFunction>(storage, 5);
+    const auto request = SlotOf<RequestFunction>(storage, 6);
+    const auto get = SlotOf<GetFunction>(storage, 7);
+
+    RequireThrows<std::invalid_argument>([&] { setRecorded(buffer, nullptr, 480); });
+    Require(buffer->recBuffer.size == 0);
+    RequireThrows<std::invalid_argument>([&] { setRecorded(buffer, reinterpret_cast<const void*>(1), 480); });
+    Require(buffer->recBuffer.size == 0);
+    RequireThrows<std::invalid_argument>([&] { setRecorded(nullptr, nullptr, 1); });
+    RequireThrows<std::invalid_argument>([&] { deliver(nullptr); });
+    RequireThrows<std::invalid_argument>([&] { request(nullptr, 1); });
+    RequireThrows<std::invalid_argument>([&] { get(nullptr, nullptr); });
+
+    const ReadOnlyPage object(storage.bytes, sizeof(WebRtcAudioDeviceBuffer));
+    std::int16_t samples[4] = {};
+    RequireThrows<std::invalid_argument>([&] { setRecorded(static_cast<WebRtcAudioDeviceBuffer*>(object.Get()), samples, 2); });
+
+    Require(SlotOf<RequestFunction>(storage, 6)(buffer, 480) == 480);
+    std::array<std::int16_t, 960> unwritable{};
+    const ReadOnlyPage destination(unwritable.data(), sizeof(unwritable));
+    RequireThrows<std::invalid_argument>([&] { get(buffer, destination.Get()); });
+
+    Storage silent;
+    Constructed(silent);
+    Require(SlotOf<DeliverFunction>(silent, 5)(Buffer(silent)) == 0);
+    Require(SlotOf<RequestFunction>(silent, 6)(Buffer(silent), 480) == 0);
+    Require(Buffer(silent)->playBuffer.size == 0);
+    RequireThrows<std::invalid_argument>([&] { SlotOf<GetFunction>(silent, 7)(Buffer(silent), samples); });
+
+    Storage channelLess;
+    Constructed(channelLess);
+    RegisterTransport(Buffer(channelLess));
+    RequireGuestFault([&] { SlotOf<DeliverFunction>(channelLess, 5)(Buffer(channelLess)); });
+    transportCalls = {};
+    RequireGuestFault([&] { SlotOf<RequestFunction>(channelLess, 6)(Buffer(channelLess), 480); });
+    Require(transportCalls.needMorePlay == 0);
+
+    Storage inconsistent;
+    Constructed(inconsistent);
+    Configure(inconsistent);
+    WebRtcAudioDeviceBuffer* corrupt = Buffer(inconsistent);
+    RegisterTransport(corrupt);
+    corrupt->recBuffer.size = 4;
+    RequireThrows<std::invalid_argument>([&] { SlotOf<DeliverFunction>(inconsistent, 5)(corrupt); });
+    corrupt->recBuffer.size = 0;
+    corrupt->playBuffer = WebRtcAudioDeviceBufferSamples{0, 8, nullptr};
+    RequireThrows<std::invalid_argument>([&] { SlotOf<GetFunction>(inconsistent, 7)(corrupt, samples); });
+    auto* const shortBlock = static_cast<std::int16_t*>(_Znam_nid_postfix(8 * sizeof(std::int16_t)));
+    corrupt->playBuffer = WebRtcAudioDeviceBufferSamples{960, 8, shortBlock};
+    transportCalls = {};
+    RequireThrows<std::invalid_argument>([&] { SlotOf<RequestFunction>(inconsistent, 6)(corrupt, 480); });
+    Require(transportCalls.needMorePlay == 0);
+
+    Storage overflow;
+    Constructed(overflow);
+    Configure(overflow);
+    WebRtcAudioDeviceBuffer* wide = Buffer(overflow);
+    Require(_ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(wide, 0x100000001ull) == 0);
+    RequireThrows<std::invalid_argument>([&] { SlotOf<SetRecordedFunction>(overflow, 2)(wide, samples, 0x100000000ull); });
+    RequireThrows<std::invalid_argument>([&] { SlotOf<SetRecordedFunction>(overflow, 2)(wide, samples, std::numeric_limits<std::size_t>::max()); });
+
+    Storage huge;
+    Constructed(huge);
+    Require(_ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(Buffer(huge), 2) == 0);
+    auto* const shortRecorded = static_cast<std::int16_t*>(_Znam_nid_postfix(64));
+    Buffer(huge)->recBuffer = WebRtcAudioDeviceBufferSamples{0, 0x5555555555555562ull, shortRecorded};
+    RequireThrows<std::invalid_argument>([&] { SlotOf<SetRecordedFunction>(huge, 2)(Buffer(huge), shortRecorded, 0x2AAAAAAAAAAAAAB2ull); });
+
+    Storage saturated;
+    Constructed(saturated);
+    Configure(saturated);
+    WebRtcAudioDeviceBuffer* extreme = Buffer(saturated);
+    extreme->recStatCount = 32767;
+    std::array<std::int16_t, 960> recorded{};
+    Require(SlotOf<SetRecordedFunction>(saturated, 2)(extreme, recorded.data(), 480) == 0);
+    Require(At<std::int16_t>(saturated, 184) == 0);
+    extreme->alignOffsyncEstimationTime = WebRtcOptionalInt64{std::numeric_limits<std::int64_t>::max(), true};
+    extreme->timestampAligner.prevTimeOffsetUs = std::numeric_limits<std::int64_t>::max();
+    RequireThrows<std::invalid_argument>([&] { SlotOf<SetRecordedTimestampFunction>(saturated, 3)(extreme, recorded.data(), 480, WebRtcOptionalInt64{1000, true}); });
+    extreme->timestampAligner.prevTimeOffsetUs = std::numeric_limits<std::int64_t>::min();
+    RequireThrows<std::invalid_argument>([&] { SlotOf<SetRecordedTimestampFunction>(saturated, 3)(extreme, recorded.data(), 480, WebRtcOptionalInt64{-1000, true}); });
+    extreme->timestampAligner.framesSeen = -1;
+    extreme->timestampAligner.offsetUs = 0;
+    extreme->alignOffsyncEstimationTime = WebRtcOptionalInt64{0, false};
+    const std::int64_t nearNowNs = _ZN3rtc10TimeMicrosEv_nid_postfix() * 1000;
+    RequireGuestFault([&] { SlotOf<SetRecordedTimestampFunction>(saturated, 3)(extreme, recorded.data(), 480, WebRtcOptionalInt64{nearNowNs, true}); });
+
+    DestroyThroughVtable(storage);
+    DestroyThroughVtable(silent);
+    DestroyThroughVtable(channelLess);
+    DestroyThroughVtable(inconsistent);
+    DestroyThroughVtable(overflow);
+    DestroyThroughVtable(huge);
+    DestroyThroughVtable(saturated);
+    Require(live.empty());
+}
 
 class TwoPages {
 public:
@@ -495,7 +921,13 @@ int main() {
     TestNullQueue();
     TestDeletingDestructorReleasesBuffers();
     TestDestructorRereadsBuffersAfterDelete();
-    TestUnimplementedVirtuals();
+
+    TestRecordingAndPlayout();
+    TestRecordingHostWriteGuard();
+    TestRecordingAndPlayoutWithoutTransport();
+    TestRecordingStatistics();
+    TestTimestampReuse();
+    TestRecordingAndPlayoutRejections();
     TestFactoryProtectingObjectLeavesItUntouched();
     TestInvalid();
 #ifdef _WIN32
