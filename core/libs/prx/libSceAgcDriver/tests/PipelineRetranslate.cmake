@@ -82,6 +82,7 @@ foreach(switch ANYPS5_NO_SHADER_CACHE APS5_NO_PIPELINE_JOURNAL APS5_NO_PIPELINE_
     expectRefusal("Ordinary build with ${switch}=1" 5 "launch settings disable")
     set(ENV{${switch}} 0)
 endforeach()
+expectRefusal("Ordinary build with APS5_NO_PIPELINE_CACHE=0" 5 "launch settings disable")
 unset(ENV{APS5_NO_PIPELINE_CACHE})
 set(ENV{APS5_PIPELINE_JOURNAL_THREADS} 0)
 expectRefusal("Ordinary build with journal replay disabled" 5 "launch settings disable")
