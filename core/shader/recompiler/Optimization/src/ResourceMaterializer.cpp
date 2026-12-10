@@ -2486,11 +2486,13 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         } else if (const auto reduction = (words.dwords[0] >> 29u) & 3u; reduction == 1u || reduction == 2u) {
             record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Reduction, &words);
         } else {
+            const bool hasBorder = Abi::SamplerClampsToBorder(words.dwords[0]);
+            const std::uint32_t entryElements = hasBorder ? Abi::SamplerBorderEntryElements : Abi::SamplerEntryElements;
             const auto hash = hashWords(std::span(words.dwords.data(), 4u), 0);
             auto index = samplerIndex.Find(hash, [&](std::uint32_t known) {
                 return std::equal(words.dwords.begin(), words.dwords.begin() + 4u, out.samplers[known].words.begin());
             });
-            if (!index.has_value() && out.samplers.size() + Abi::SamplerEntryElements > Abi::SamplerElementBudget) {
+            if (!index.has_value() && out.samplers.size() + entryElements > Abi::SamplerElementBudget) {
                 record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Budget, &words);
             } else {
                 if (!index.has_value()) {
@@ -2505,8 +2507,17 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                             out.samplers.push_back(element);
                         }
                     }
+                    if (hasBorder) {
+                        ImageTableSamplerElement integerElement;
+                        std::copy_n(words.dwords.begin(), 4u, integerElement.words.begin());
+                        integerElement.compare = false;
+                        integerElement.point = true;
+                        integerElement.integerBorder = true;
+                        out.samplers.push_back(integerElement);
+                    }
                     samplerIndex.Insert(hash, *index);
                 }
+                record[Abi::SamplerRecordFlags] = hasBorder ? Abi::SamplerHasIntegerBorderFlag : 0u;
                 record[Abi::SamplerRecordElement] = *index;
             }
         }
@@ -2614,8 +2625,8 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     growMap(out.elements.size());
     out.map.resize(out.map.size() + out.elements.size(), 0u);
     out.map[Abi::HeaderSamplerFaults] = static_cast<std::uint32_t>(out.map.size());
-    growMap(out.samplers.size() / Abi::SamplerEntryElements);
-    out.map.resize(out.map.size() + out.samplers.size() / Abi::SamplerEntryElements, 0u);
+    growMap(out.samplers.size());
+    out.map.resize(out.map.size() + out.samplers.size(), 0u);
     out.faults = static_cast<std::uint32_t>(expectedCount + static_cast<std::size_t>(std::count(outside.begin(), outside.end(), true)));
     return out;
 }

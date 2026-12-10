@@ -84,6 +84,7 @@ struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
     std::uint32_t samplerElement = 0;
+    std::uint32_t samplerHasIntegerBorder = 0;
     bool active = false;
     bool uniform = false;
     bool bindless = false;

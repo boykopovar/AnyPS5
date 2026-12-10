@@ -5598,6 +5598,7 @@ void verifyImageTableBindingGrowth() {
                 image.kind = (index + pass) % 2u == 0u ? sampledKind : storageKind;
                 tables.samplers[index].words = {index, pass, count, index + pass};
                 tables.samplers[index].compare = (index + pass) % 2u != 0u;
+                tables.samplers[index].integerBorder = (index + pass) % 5u == 4u;
             }
             BindingAllocationResult allocation;
             const auto before = allocationCount;
@@ -5607,13 +5608,13 @@ void verifyImageTableBindingGrowth() {
             const auto& images = allocation.bindings[0];
             const auto& samplers = allocation.bindings[1];
             require(images.count == count && images.guestDescriptor.size() == count * 8u && images.imageShapes.size() == count && images.imageDepthCompare.size() == count && images.imageWritten.size() == count && images.imageAtomic.size() == count && images.imageAtomic64.size() == count && images.imageUintStorage.size() == count && images.imageSamplers.size() == count, "image table bindings: image metadata count differs from the descriptors");
-            require(samplers.count == count && samplers.guestDescriptor.size() == count * 4u && samplers.samplerDepthCompare.size() == count, "image table bindings: sampler metadata count differs from the descriptors");
+            require(samplers.count == count && samplers.guestDescriptor.size() == count * 4u && samplers.samplerDepthCompare.size() == count && samplers.samplerIntegerBorder.size() == count, "image table bindings: sampler metadata count differs from the descriptors");
             for (std::uint32_t index = 0; index < count; ++index) {
                 require(std::equal(tables.elements[index].words.begin(), tables.elements[index].words.end(), images.guestDescriptor.begin() + index * 8u), "image table bindings: image words changed");
                 require(images.imageShapes[index] == DescriptorImageShape::Image2D && images.imageDepthCompare[index] == tables.elements[index].depthCompare && images.imageWritten[index] == ((index + pass) % 2u != 0u) && !images.imageAtomic[index] && images.imageSamplers[index] == 0u, "image table bindings: an element inherited another element's metadata");
-                require(std::equal(tables.samplers[index].words.begin(), tables.samplers[index].words.end(), samplers.guestDescriptor.begin() + index * 4u) && samplers.samplerDepthCompare[index] == tables.samplers[index].compare, "image table bindings: sampler words or comparison state changed");
+                require(std::equal(tables.samplers[index].words.begin(), tables.samplers[index].words.end(), samplers.guestDescriptor.begin() + index * 4u) && samplers.samplerDepthCompare[index] == tables.samplers[index].compare && samplers.samplerIntegerBorder[index] == tables.samplers[index].integerBorder, "image table bindings: sampler words or metadata changed");
             }
-            require(allocations <= 11u, ("image table bindings: " + std::to_string(count) + " elements required " + std::to_string(allocations) + " allocations, expected at most one per output array").c_str());
+            require(allocations <= 12u, ("image table bindings: " + std::to_string(count) + " elements required " + std::to_string(allocations) + " allocations, expected at most one per output array").c_str());
         }
     }
 }
@@ -14251,18 +14252,25 @@ void verifySamplerTableDeduplication() {
         column.words = SharedValues<DescriptorValue>(std::vector<DescriptorValue>{s0, s1, s2});
     }
     const auto resolved = ResourceMaterializer::ResolveImageTables(info, snapshot);
-    require(resolved.samplers.size() == (3u + 1u) * Abi::SamplerEntryElements, "sampler table deduplication: duplicate sampler entries across tables were not deduplicated");
+    const std::array<std::uint32_t, 3> expectedElements{0u, Abi::SamplerEntryElements, Abi::SamplerEntryElements + Abi::SamplerBorderEntryElements};
+    require(resolved.samplers.size() == 3u * Abi::SamplerEntryElements + Abi::SamplerBorderEntryElements, "sampler table deduplication: duplicate sampler entries across tables were not deduplicated");
+    require(!resolved.samplers.at(0u).integerBorder && !resolved.samplers.at(1u).integerBorder && !resolved.samplers.at(2u).integerBorder && !resolved.samplers.at(3u).integerBorder, "sampler table deduplication: non-border sampler should not allocate integer border variant");
+    require(!resolved.samplers.at(4u).integerBorder && !resolved.samplers.at(5u).integerBorder && !resolved.samplers.at(6u).integerBorder && !resolved.samplers.at(7u).integerBorder && resolved.samplers.at(8u).integerBorder && resolved.samplers.at(8u).point && !resolved.samplers.at(8u).compare, "sampler table deduplication: border sampler did not append integer border variant at offset 4");
     for (std::uint32_t table = 0u; table < 2u; ++table) {
         const auto mapStart = resolved.map.at(Abi::TableHeader(table) + Abi::TableMapStart);
         for (std::uint32_t key = 0; key < 300u; ++key) {
             const auto record = resolved.map.at(mapStart + key);
             const auto element = resolved.map.at(record + Abi::SamplerRecordElement);
-            require(element == (key % 3u) * Abi::SamplerEntryElements, "sampler table deduplication: record points to the wrong deduplicated sampler element");
-            require((resolved.map.at(record + Abi::SamplerRecordFlags) & Abi::PoisonFlag) == 0u, "sampler table deduplication: deduplicated sampler was poisoned");
+            const auto flags = resolved.map.at(record + Abi::SamplerRecordFlags);
+            const bool expectBorder = (key % 3u) == 1u;
+            require(element == expectedElements[key % 3u], "sampler table deduplication: record points to the wrong deduplicated sampler element");
+            require((flags & Abi::PoisonFlag) == 0u, "sampler table deduplication: deduplicated sampler was poisoned");
+            require(((flags & Abi::SamplerHasIntegerBorderFlag) != 0u) == expectBorder, "sampler table deduplication: integer border flag mismatch");
         }
     }
 
     constexpr std::uint32_t MaxUnique = Abi::SamplerElementBudget / Abi::SamplerEntryElements;
+    static_assert(MaxUnique == 256u);
     std::vector<DescriptorValue> budgetWords;
     budgetWords.reserve(MaxUnique + 1u);
     for (std::uint32_t i = 0; i < MaxUnique + 1u; ++i) {
@@ -14286,7 +14294,7 @@ void verifySamplerTableDeduplication() {
     budgetColumn.words = SharedValues<DescriptorValue>(budgetWords);
 
     const auto budgetResolved = ResourceMaterializer::ResolveImageTables(budgetInfo, budgetSnapshot);
-    require(budgetResolved.samplers.size() == Abi::SamplerElementBudget, "sampler table budget: valid unique samplers did not fill budget");
+    require(budgetResolved.samplers.size() == MaxUnique * Abi::SamplerEntryElements, "sampler table budget: valid unique samplers did not fill budget");
     const auto budgetMapStart = budgetResolved.map.at(Abi::TableHeader(0) + Abi::TableMapStart);
 
     const auto dupRecord = budgetResolved.map.at(budgetMapStart + MaxUnique);
