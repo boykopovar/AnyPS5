@@ -268,7 +268,9 @@ private:
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder);
-    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
+    bool freshImageSlot(VkImageView view) const;
+    bool freshSamplerSlot(VkSampler sampler) const;
+    void releaseResolution(const BindlessResolution& resolution, Recorder& recorder, bool imageFresh = false, bool samplerFresh = false);
     void holdBackings(const BindlessResolution& resolution, Recorder& recorder);
     void discard(const BindlessResolution& resolution, Recorder& recorder, bool outstanding);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
@@ -316,6 +318,8 @@ private:
     std::uint32_t cappedRejection = 0;
     std::uint64_t nextId = 1;
     std::uint64_t evictionEpoch = 0;
+    std::uint64_t victimEpoch = 0;
+    std::optional<std::array<std::uint64_t, 4>> noVictim;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
     std::uint64_t refusalMappingSerial = 0;
