@@ -7666,6 +7666,11 @@ void ShaderResources::resolveImageTables() {
             for (const auto& entry : reused->elements) {
                 if (!entry.rejected && CompletePendingCpuWrites(context, entry.resource.baseAddress, static_cast<std::size_t>(entry.guestBytes))) landed = true;
             }
+            for (const auto index : reused->dccSnapshots) {
+                const auto& resource = reused->elements[index].resource;
+                const auto keyBytes = DccKeyBytes(reused->elements[index].guestBytes);
+                if (keyBytes <= std::numeric_limits<std::uint64_t>::max() - resource.dccAddress && CompletePendingCpuWrites(context, resource.dccAddress, keyBytes)) landed = true;
+            }
             if (landed && !RebaseTable(*reused, CurrentTableState())) reused = nullptr;
         }
         if (reused != nullptr && !reused->representatives.empty() && reused->representatives != variantRepresentatives(context.device, binding, table.elementBase, context.imageTableCapacity)) reused = nullptr;
