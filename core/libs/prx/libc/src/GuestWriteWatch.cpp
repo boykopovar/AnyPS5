@@ -136,6 +136,10 @@ public:
         return _topology.load(std::memory_order_acquire);
     }
 
+    std::uint64_t LinkVersion() const {
+        return _linkVersion.load(std::memory_order_acquire);
+    }
+
     bool AliasRanges(std::uintptr_t begin, std::uintptr_t end, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
         *count = 0;
         if (!Available() || end <= begin || capacity == 0) return false;
@@ -2447,6 +2451,14 @@ bool GuestWriteWatchAliasRanges_nid_postfix(std::uintptr_t address, std::size_t 
 std::uint64_t GuestWriteWatchAliasSerial_nid_postfix() {
 #if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
     return Watch::Get().Topology();
+#else
+    return 0;
+#endif
+}
+
+std::uint64_t GuestWriteWatchLinkSerial_nid_postfix() {
+#if defined(__linux__) && defined(PAGEMAP_SCAN) && defined(UFFD_FEATURE_WP_ASYNC)
+    return Watch::Get().LinkVersion();
 #else
     return 0;
 #endif
