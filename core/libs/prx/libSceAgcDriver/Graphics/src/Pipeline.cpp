@@ -864,7 +864,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     constexpr auto heapSets = ((1u << (ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u)) - 1u) & ~3u;
     const auto heapStages = BindlessHeapStages(shaders);
     const auto heapKey = [&](std::vector<std::byte>& key) {
-        const auto& heap = context.bindlessTable->Heap();
+        const auto& heap = *context.descriptorHeap;
         appendKey(key, heapStages);
         appendKey(key, heap.Capacity(DescriptorHeap::Array::Samplers));
         appendKey(key, heap.Capacity(DescriptorHeap::Array::SampledImages));
