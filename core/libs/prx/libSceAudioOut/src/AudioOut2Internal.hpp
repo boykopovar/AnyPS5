@@ -95,6 +95,7 @@ struct AudioOut2Port {
 
 struct AudioOut2Context {
     std::mutex lock;
+    std::atomic<std::uint64_t> pcmTraceThrough{0};
     std::uint32_t grain = AUDIO_OUT2_DEFAULT_GRAIN;
     std::uint32_t queueDepth = 1;
     // Fallback hardware queue model for a context without an SDL device: pushes that have not
@@ -151,7 +152,7 @@ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2
 AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snapshot = false);
 bool AudioOut2HasPadPorts(const AudioOut2Context& context);
 void AudioOut2TracePcm(const char* stage, std::size_t handle, const AudioOut2Port& port, const void* data, std::uint32_t frames) noexcept;
-void AudioOut2DrainPcmTrace() noexcept;
+void AudioOut2DrainPcmTrace(const AudioOut2Context& context) noexcept;
 // Forgets the ports of a context being destroyed.
 void AudioOut2ReleasePorts(const AudioOut2Context& context);
 

@@ -1,6 +1,7 @@
 #include "AudioOut2Internal.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -50,22 +52,25 @@ public:
         Libc::StartHostThread([this] { Run(); }).detach();
     }
 
-    void Post(std::string_view text) noexcept {
+    std::uint64_t Post(std::string_view text) noexcept {
         std::lock_guard lock(mutex);
-        if (stopped || text.size() > MaxQueuedBytes - queuedBytes) return;
+        if (stopped || text.size() > MaxQueuedBytes - queuedBytes) return 0;
         try {
             queue.emplace_back(text);
         } catch (...) {
-            return;
+            return 0;
         }
         queuedBytes += text.size();
         ready.notify_one();
+        return ++posted;
     }
 
-    std::size_t Drain() noexcept {
+    void Drain(std::uint64_t through) noexcept {
+        if (through == 0) return;
         std::unique_lock lock(mutex);
-        if (idle.wait_for(lock, std::chrono::milliseconds(100), [this] { return stopped || (queue.empty() && !writing); })) return 0;
-        return queue.size() + (writing ? 1 : 0);
+        if (idle.wait_for(lock, std::chrono::milliseconds(100), [&] { return stopped || written >= through; })) return;
+        latePending = std::max<std::uint64_t>(latePending, through - written);
+        ready.notify_one();
     }
 
 private:
@@ -92,18 +97,23 @@ private:
     void Write() {
         for (;;) {
             std::string text;
+            std::uint64_t late = 0;
             {
                 std::unique_lock lock(mutex);
-                ready.wait(lock, [this] { return !queue.empty(); });
-                text = std::move(queue.front());
-                queue.pop_front();
-                queuedBytes -= text.size();
-                writing = true;
+                ready.wait(lock, [this] { return !queue.empty() || latePending != 0; });
+                late = std::exchange(latePending, 0);
+                if (!queue.empty()) {
+                    text = std::move(queue.front());
+                    queue.pop_front();
+                    queuedBytes -= text.size();
+                }
             }
+            if (late != 0) std::fprintf(stderr, "[audioout2-pcm] a context was destroyed after waiting 100 ms with %llu of its records not yet written; they are written after it\n", static_cast<unsigned long long>(late));
+            if (text.empty()) continue;
             if (!WriteRecord(text)) return;
             {
                 std::lock_guard lock(mutex);
-                writing = false;
+                ++written;
             }
             idle.notify_all();
         }
@@ -127,7 +137,9 @@ private:
     std::condition_variable idle;
     std::deque<std::string> queue;
     std::size_t queuedBytes = 0;
-    bool writing = false;
+    std::uint64_t posted = 0;
+    std::uint64_t written = 0;
+    std::uint64_t latePending = 0;
     bool stopped = false;
 };
 
@@ -181,14 +193,17 @@ void AudioOut2TracePcm(const char* stage, std::size_t handle, const AudioOut2Por
     char text[256];
     const int size = std::snprintf(text, sizeof(text), "[audioout2-pcm] stage=%s port=%zu generation=%llu rate=%u channels=%u format=%s frames=%u peak=%g rms=%g nonfinite=%zu\n",
                                    stage, handle, static_cast<unsigned long long>(port.generation), port.samplingFreq, port.channels, port.int16 ? "s16" : "f32", frames, peak, rms, nonfinite);
-    if (size > 0 && static_cast<std::size_t>(size) < sizeof(text)) sink->Post({text, static_cast<std::size_t>(size)});
+    if (size <= 0 || static_cast<std::size_t>(size) >= sizeof(text)) return;
+    const auto sequence = sink->Post({text, static_cast<std::size_t>(size)});
+    if (sequence == 0 || port.context == nullptr) return;
+    auto& through = port.context->pcmTraceThrough;
+    for (auto seen = through.load(std::memory_order_relaxed); seen < sequence && !through.compare_exchange_weak(seen, sequence, std::memory_order_relaxed);) {
+    }
 }
 
-void AudioOut2DrainPcmTrace() noexcept {
+void AudioOut2DrainPcmTrace(const AudioOut2Context& context) noexcept {
     const RestoreErrno restore;
     auto* sink = Sink();
     if (sink == nullptr) return;
-    if (const auto pending = sink->Drain(); pending != 0) {
-        std::fprintf(stderr, "[audioout2-pcm] drain timed out after 100 ms with %zu records not yet written\n", pending);
-    }
+    sink->Drain(context.pcmTraceThrough.load(std::memory_order_relaxed));
 }
