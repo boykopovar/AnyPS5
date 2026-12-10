@@ -961,6 +961,16 @@ class TraceDigestTests(unittest.TestCase):
         summary.write_text(json.dumps(dict(SUMMARY, trace="other.json.gz")) + "\n", encoding="utf-8")
         self.assertIsNone(trace_digest.load_summary(summary, self.trace))
 
+    def test_cli_rejects_an_explicit_summary_for_another_trace(self):
+        summary = Path(self.directory.name) / "unrelated-summary.jsonl"
+        summary.write_text(json.dumps(dict(SUMMARY, trace="other.json.gz")) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), "--summary", str(summary), "--json"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(str(summary), result.stderr)
+        self.assertIn(self.trace.name, result.stderr)
+
     def test_frames_end_at_the_window(self):
         result = self.result()
         self.assertEqual(result["frames"], 3)

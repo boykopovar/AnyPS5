@@ -161,8 +161,13 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
         const auto& definition = rules.stats.at(rule.statId);
         const auto property = std::find_if(event.properties.begin(), event.properties.end(), [&rule](const NpTrophy2EventProperty& candidate) { return candidate.path == rule.input; });
         const auto where = event.name + " $." + rule.input + " for stat " + std::to_string(rule.statId);
-        if (property == event.properties.end()) {
+        if (definition.aggregation == StatAggregation::Count && (rule.input.empty() || (property != event.properties.end() && property->scalar))) {
+            const auto value = stats.Increment(userId, serviceLabel, rule.statId, definition.initial, definition.maximum);
+            changes.updates.push_back({rule.statId, value, rule.input});
+        } else if (property == event.properties.end()) {
             changes.problems.push_back({where, "the event has no such property"});
+        } else if (definition.aggregation == StatAggregation::Count) {
+            changes.problems.push_back({where, property->text + " is not a scalar property"});
         } else if (!property->value) {
             changes.problems.push_back({where, property->text + " is not an unsigned integer"});
         } else if (*property->value < definition.minimum || *property->value > definition.maximum) {
