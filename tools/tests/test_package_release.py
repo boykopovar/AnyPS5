@@ -938,11 +938,35 @@ class ReleasePackageTests(unittest.TestCase):
         license_file = self.source / "3rdparty/vgmstream/COPYING"
         license_file.parent.mkdir(parents=True)
         license_file.write_bytes(b"decoder license")
+        atrac9_license = self.source / "3rdparty/LibAtrac9/LICENSE"
+        atrac9_license.parent.mkdir(parents=True)
+        atrac9_license.write_bytes(b"ATRAC9 license")
         package_release.package("linux", self.build, self.output, "v1")
         with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
             self.assertEqual(archive.read("libs/licenses/vgmstream.txt"), b"decoder license")
         with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
             self.assertEqual(archive.extractfile("libs/licenses/vgmstream.txt").read(), b"decoder license")
+
+    def test_atrac9_decoder_license_in_archives(self):
+        license_file = self.source / "3rdparty/LibAtrac9/LICENSE"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"ATRAC9 license")
+        vgmstream_license = self.source / "3rdparty/vgmstream/COPYING"
+        vgmstream_license.parent.mkdir(parents=True)
+        vgmstream_license.write_bytes(b"decoder license")
+        for module in ("libSceAjm", "libSceAjm.native", "libSceAudiodec", "libSceAudiodec.native"):
+            with self.subTest(module=module):
+                source = self.source / "core/libs/prx" / module
+                source.mkdir()
+                (self.unpatched.parent / (module + ".prx")).write_bytes(b"unpatched decoder")
+                (self.build / "core/libs/libs" / (module + ".prx")).write_bytes(b"decoder")
+                package_release.package("linux", self.build, self.output, "v1")
+                for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    with zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                        self.assertEqual(archive.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
+                    with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                        self.assertEqual(archive.extractfile("libs/licenses/libatrac9.txt").read(), b"ATRAC9 license")
+            source.rmdir()
 
     def test_jemspace_allocator_license_in_archives(self):
         (self.source / "core/libs/prx/libSceJemspace").mkdir()

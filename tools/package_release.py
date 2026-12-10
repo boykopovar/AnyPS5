@@ -190,6 +190,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/icu/LICENSE", "libs/licenses/icu.txt"))
     if "libSceAjm.native.prx" in expected:
         licenses.append((ROOT / "3rdparty/vgmstream/COPYING", "libs/licenses/vgmstream.txt"))
+    if expected & {"libSceAjm.prx", "libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAudiodec.native.prx"}:
+        licenses.append((ROOT / "3rdparty/LibAtrac9/LICENSE", "libs/licenses/libatrac9.txt"))
     if "libSceVorbisDec.prx" in expected:
         licenses.append((ROOT / "3rdparty/ogg/COPYING", "libs/licenses/ogg.txt"))
         licenses.append((ROOT / "3rdparty/vorbis/COPYING", "libs/licenses/vorbis.txt"))
