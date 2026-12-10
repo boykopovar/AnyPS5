@@ -1,5 +1,5 @@
 import argparse
-import fcntl
+import os
 import random
 import struct
 import sys
@@ -82,13 +82,20 @@ def main():
     parser.add_argument("--samples", type=int, default=1 << 20, help=f"inputs per instruction and denormal mode in the model check sweep, at least the {BOUNDARY} boundary inputs")
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
+    if hw_oracle.runtime() == "vulkan":
+        parser.error("HW_ORACLE_RUNTIME=vulkan records the recompiler's output, not the GPU's")
     if args.samples < BOUNDARY:
         parser.error(f"--samples must be at least {BOUNDARY}, the number of boundary inputs")
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / "record.lock").open("w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
             parser.error(f"another record.py is writing {args.output}")
         (args.output / "samples.txt").unlink(missing_ok=True)
         for op, parity in FULL:
