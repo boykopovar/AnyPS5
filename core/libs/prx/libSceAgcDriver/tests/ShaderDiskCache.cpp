@@ -3567,7 +3567,6 @@ void verifyNarrowSignedSpecialization() {
     emit(spv::OpTypePointer, {5u, spv::StorageClassPrivate, 3u});
     emit(spv::OpConstant, {3u, 6u, 0u});
     emit(spv::OpConstant, {3u, 7u, 1u});
-    emit(spv::OpConstant, {3u, 8u, 0xffffffffu});
     emit(spv::OpConstant, {3u, 9u, 7u});
     emit(spv::OpConstant, {3u, 10u, 9u});
     emit(spv::OpVariable, {5u, 12u, spv::StorageClassPrivate, 6u});
@@ -3576,7 +3575,8 @@ void verifyNarrowSignedSpecialization() {
     emit(spv::OpLoad, {3u, 14u, 12u});
     emit(spv::OpIMul, {3u, 15u, 14u, 6u});
     emit(spv::OpISub, {3u, 16u, 15u, 7u});
-    emit(spv::OpIEqual, {4u, 17u, 16u, 8u});
+    emit(spv::OpIAdd, {3u, 19u, 16u, 7u});
+    emit(spv::OpIEqual, {4u, 17u, 19u, 6u});
     emit(spv::OpSelect, {3u, 18u, 17u, 9u, 10u});
     emit(spv::OpStore, {12u, 18u});
     emit(spv::OpStore, {12u, 16u});
