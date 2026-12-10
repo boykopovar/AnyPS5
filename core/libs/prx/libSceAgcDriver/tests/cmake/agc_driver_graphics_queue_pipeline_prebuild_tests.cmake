@@ -34,6 +34,8 @@ if(BUILD_TESTING)
             agc_driver_graphics_queue_pipeline_prebuild_refused
             agc_driver_graphics_queue_pipeline_prebuild_reused_address
             agc_driver_graphics_queue_pipeline_prebuild_reused_address_off
+            agc_driver_graphics_queue_pipeline_prebuild_registered
+            agc_driver_graphics_queue_pipeline_prebuild_registered_off
             agc_driver_graphics_queue_pipeline_prebuild_warmed_root
             PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
