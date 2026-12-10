@@ -824,6 +824,12 @@ public:
             if (bytes > MaxInputBytes - queuedInputBytes) {
                 ++failedInputJobs;
                 failedInputWithoutGeneration = true;
+                if (lastInputGeneration) {
+                    try {
+                        failedInputGenerations.insert(*lastInputGeneration);
+                    } catch (const std::bad_alloc&) {
+                    }
+                }
                 return false;
             }
             Pending pending;
@@ -1121,6 +1127,7 @@ private:
                         pending.input([this](std::uint64_t generation) {
                             std::lock_guard lock(mutex);
                             activeInputGeneration = generation;
+                            lastInputGeneration = generation;
                         });
                     }
                 } else {
@@ -1389,6 +1396,7 @@ private:
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;
     bool failedInputWithoutGeneration = false;
+    std::optional<std::uint64_t> lastInputGeneration;
     std::optional<std::uint64_t> activeInputGeneration;
     std::set<std::uint64_t> failedInputGenerations;
     bool writing = false;
