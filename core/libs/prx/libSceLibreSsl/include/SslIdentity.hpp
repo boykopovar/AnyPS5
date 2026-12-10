@@ -1,5 +1,7 @@
 #pragma once
 
+#include "prx/libSceLibreSsl/include/TlsEngine.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -71,3 +73,4 @@ void ReleaseCertificate(void* certificate, const char* function);
 int UseCertificate(Certificate& certificate, void* guestCertificate, const char* function);
 int UsePrivateKey(Certificate& certificate, void* guestKey, const char* function);
 int CheckCertificateKeyPair(const Certificate& certificate, const char* function);
+void PresentIdentity(void* certificateSlot, LibreSslTls::Connection& connection, const char* function);

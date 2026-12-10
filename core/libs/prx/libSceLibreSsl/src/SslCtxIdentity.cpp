@@ -7,6 +7,7 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/rsa.h>
 #include <mbedtls/x509_crt.h>
+#include <mbedtls/bignum.h>
 
 #include <atomic>
 #include <cerrno>
@@ -235,6 +236,121 @@ bool ReadActiveKey(Certificate* certificate, CertificateKey& active, const char*
     return active.certificate != nullptr;
 }
 
+void AppendDerLength(std::vector<unsigned char>& der, std::size_t length) {
+    if (length < 0x80) {
+        der.push_back(static_cast<unsigned char>(length));
+        return;
+    }
+    std::vector<unsigned char> bytes;
+    while (length) {
+        bytes.insert(bytes.begin(), static_cast<unsigned char>(length & 0xff));
+        length >>= 8;
+    }
+    der.push_back(static_cast<unsigned char>(0x80 | bytes.size()));
+    der.insert(der.end(), bytes.begin(), bytes.end());
+}
+
+void AppendDerInteger(std::vector<unsigned char>& der, const std::vector<unsigned char>& value, const char* function) {
+    if (value.empty())
+        NotImplemented_nid_no_patch((std::string(function) + ": an installed private key with an empty component").c_str());
+    const std::size_t padding = (value[0] & 0x80) ? 1 : 0;
+    der.push_back(0x02);
+    AppendDerLength(der, value.size() + padding);
+    if (padding) der.push_back(0x00);
+    der.insert(der.end(), value.begin(), value.end());
+}
+
+const Bignum* KeyComponent(const void* pointer, const char* function) {
+    if (!pointer)
+        NotImplemented_nid_no_patch((std::string(function) + ": an installed private key whose components are not all populated").c_str());
+    return static_cast<const Bignum*>(pointer);
+}
+
+std::vector<unsigned char> MpiBytes(const mbedtls_mpi& value) {
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(mbedtls_mpi_size(const_cast<mbedtls_mpi*>(&value))));
+    if (!bytes.empty()) mbedtls_mpi_write_binary(const_cast<mbedtls_mpi*>(&value), bytes.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<unsigned char> RsaPrivateKeyDer(const LibreSslRsa& rsa, const char* function) {
+    const std::vector<unsigned char> modulus = BigEndianBytes(*KeyComponent(rsa.n, function));
+    const std::vector<unsigned char> exponent = BigEndianBytes(*KeyComponent(rsa.e, function));
+    const std::vector<unsigned char> privateExponent = BigEndianBytes(*KeyComponent(rsa.d, function));
+    const std::vector<unsigned char> prime1 = BigEndianBytes(*KeyComponent(rsa.p, function));
+    const std::vector<unsigned char> prime2 = BigEndianBytes(*KeyComponent(rsa.q, function));
+    std::vector<unsigned char> exponent1;
+    std::vector<unsigned char> exponent2;
+    std::vector<unsigned char> coefficient;
+    if (rsa.dmp1) exponent1 = BigEndianBytes(*static_cast<const Bignum*>(rsa.dmp1));
+    if (rsa.dmq1) exponent2 = BigEndianBytes(*static_cast<const Bignum*>(rsa.dmq1));
+    if (rsa.iqmp) coefficient = BigEndianBytes(*static_cast<const Bignum*>(rsa.iqmp));
+    if (exponent1.empty() || exponent2.empty() || coefficient.empty()) {
+        mbedtls_mpi prime;
+        mbedtls_mpi other;
+        mbedtls_mpi privateValue;
+        mbedtls_mpi firstModulus;
+        mbedtls_mpi secondModulus;
+        mbedtls_mpi computedExponent1;
+        mbedtls_mpi computedExponent2;
+        mbedtls_mpi computedCoefficient;
+        mbedtls_mpi_init(&prime);
+        mbedtls_mpi_init(&other);
+        mbedtls_mpi_init(&privateValue);
+        mbedtls_mpi_init(&firstModulus);
+        mbedtls_mpi_init(&secondModulus);
+        mbedtls_mpi_init(&computedExponent1);
+        mbedtls_mpi_init(&computedExponent2);
+        mbedtls_mpi_init(&computedCoefficient);
+        int failure = mbedtls_mpi_read_binary(&prime, prime1.data(), prime1.size());
+        failure |= mbedtls_mpi_read_binary(&other, prime2.data(), prime2.size());
+        failure |= mbedtls_mpi_read_binary(&privateValue, privateExponent.data(), privateExponent.size());
+        if (!failure) {
+            failure |= mbedtls_mpi_sub_int(&firstModulus, &prime, 1);
+            failure |= mbedtls_mpi_sub_int(&secondModulus, &other, 1);
+            failure |= mbedtls_mpi_mod_mpi(&computedExponent1, &privateValue, &firstModulus);
+            failure |= mbedtls_mpi_mod_mpi(&computedExponent2, &privateValue, &secondModulus);
+            failure |= mbedtls_mpi_inv_mod(&computedCoefficient, &other, &prime);
+        }
+        if (failure) {
+            mbedtls_mpi_free(&prime);
+            mbedtls_mpi_free(&other);
+            mbedtls_mpi_free(&privateValue);
+            mbedtls_mpi_free(&firstModulus);
+            mbedtls_mpi_free(&secondModulus);
+            mbedtls_mpi_free(&computedExponent1);
+            mbedtls_mpi_free(&computedExponent2);
+            mbedtls_mpi_free(&computedCoefficient);
+            NotImplemented_nid_no_patch((std::string(function) + ": CRT parameters of an installed private key that could not be derived").c_str());
+        }
+        if (exponent1.empty()) exponent1 = MpiBytes(computedExponent1);
+        if (exponent2.empty()) exponent2 = MpiBytes(computedExponent2);
+        if (coefficient.empty()) coefficient = MpiBytes(computedCoefficient);
+        mbedtls_mpi_free(&prime);
+        mbedtls_mpi_free(&other);
+        mbedtls_mpi_free(&privateValue);
+        mbedtls_mpi_free(&firstModulus);
+        mbedtls_mpi_free(&secondModulus);
+        mbedtls_mpi_free(&computedExponent1);
+        mbedtls_mpi_free(&computedExponent2);
+        mbedtls_mpi_free(&computedCoefficient);
+    }
+    std::vector<unsigned char> body;
+    AppendDerInteger(body, std::vector<unsigned char>{0x00}, function);
+    AppendDerInteger(body, modulus, function);
+    AppendDerInteger(body, exponent, function);
+    AppendDerInteger(body, privateExponent, function);
+    AppendDerInteger(body, prime1, function);
+    AppendDerInteger(body, prime2, function);
+    AppendDerInteger(body, exponent1, function);
+    AppendDerInteger(body, exponent2, function);
+    AppendDerInteger(body, coefficient, function);
+    std::vector<unsigned char> der;
+    der.push_back(0x30);
+    AppendDerLength(der, body.size());
+    der.insert(der.end(), body.begin(), body.end());
+    return der;
+}
+
 }
 
 Certificate* NewCertificate() {
@@ -371,6 +487,28 @@ int CheckCertificateKeyPair(const Certificate& certificate, const char* function
     const CertificateKey& active = *certificate.key;
     if (!active.certificate || !active.privateKey) return 0;
     return CheckPair(active.certificate, active.privateKey, function);
+}
+
+void PresentIdentity(void* certificateSlot, LibreSslTls::Connection& connection, const char* function) {
+    if (!certificateSlot) return;
+    Certificate* certificate = static_cast<Certificate*>(certificateSlot);
+    CertificateKey* active = GuestField<CertificateKey*>(&certificate->key, function);
+    if (!active) throw std::invalid_argument(std::string(function) + ": an identity without an active key slot");
+    const CertificateKey pair = GuestField<CertificateKey>(active, function);
+    if (!pair.certificate && !pair.privateKey) return;
+    if (!pair.certificate || !pair.privateKey)
+        NotImplemented_nid_no_patch((std::string(function) + ": a handshake identity that is missing its certificate-key pair").c_str());
+    const std::vector<unsigned char> certificateDer = ReadDer(static_cast<const LibreSslX509*>(pair.certificate), function);
+    if (certificateDer.empty())
+        NotImplemented_nid_no_patch((std::string(function) + ": an installed certificate without a DER encoding").c_str());
+    const auto& key = *static_cast<const SslPkey*>(pair.privateKey);
+    if (key.type != PkeyTypeRsa)
+        NotImplemented_nid_no_patch((std::string(function) + ": an installed identity key that is not RSA").c_str());
+    const auto* rsa = static_cast<const LibreSslRsa*>(key.key);
+    if (!rsa)
+        NotImplemented_nid_no_patch((std::string(function) + ": an installed identity key without an RSA record").c_str());
+    const std::vector<unsigned char> keyDer = RsaPrivateKeyDer(*rsa, function);
+    connection.UseCertificateDer(certificateDer.data(), certificateDer.size(), keyDer.data(), keyDer.size());
 }
 
 extern "C" {

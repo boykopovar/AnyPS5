@@ -535,6 +535,24 @@ void Connection::UseCertificate(const unsigned char* certificatePem, std::size_t
     state->haveIdentity = true;
 }
 
+void Connection::UseCertificateDer(const unsigned char* certificateDer, std::size_t certificateSize, const unsigned char* privateKeyDer,
+                                   std::size_t privateKeySize) {
+    state->RequireUnstarted("UseCertificateDer");
+    if (!certificateDer || !certificateSize) throw std::invalid_argument("LibreSSL TLS engine: empty certificate");
+    if (!privateKeyDer || !privateKeySize) throw std::invalid_argument("LibreSSL TLS engine: empty private key");
+    mbedtls_x509_crt_free(&state->own);
+    mbedtls_x509_crt_init(&state->own);
+    mbedtls_pk_free(&state->key);
+    mbedtls_pk_init(&state->key);
+    state->haveIdentity = false;
+    if (int result = mbedtls_x509_crt_parse_der(&state->own, certificateDer, certificateSize)) Fail("certificate rejected", result);
+    const int parsed = mbedtls_pk_parse_key(&state->key, privateKeyDer, privateKeySize, nullptr, 0, mbedtls_ctr_drbg_random, &state->drbg);
+    if (parsed) Fail("private key rejected", parsed);
+    if (int result = mbedtls_pk_check_pair(&state->own.pk, &state->key, mbedtls_ctr_drbg_random, &state->drbg))
+        Fail("certificate and private key do not match", result);
+    state->haveIdentity = true;
+}
+
 Result Connection::Handshake() {
     auto& self = *state;
     self.BeginOperation();

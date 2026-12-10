@@ -386,6 +386,7 @@
 
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
+#include "prx/libSceLibreSsl/include/SslIdentity.hpp"
 #include "prx/libSceLibreSsl/include/TlsEngine.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -610,6 +611,7 @@ std::unique_ptr<Tls> MakeConnection(LibreSslSsl& ssl, bool server, const char* f
     }
     tls->SetVerifyMode(!server && ssl.verifyMode != 0 ? LibreSslTls::SslVerifyPeer : LibreSslTls::SslVerifyNone);
     if (!server && ssl.tlsextHostname) tls->SetServerName(ssl.tlsextHostname);
+    PresentIdentity(ssl.cert, *tls, function);
     return tls;
 }
 
