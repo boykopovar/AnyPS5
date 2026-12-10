@@ -282,8 +282,8 @@ private:
     ActiveKeys activeKeys(std::uint64_t idleBefore, std::span<const std::uint64_t> kept) const;
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::span<const std::uint64_t> kept = {});
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
-    bool relieveSlots(DescriptorHeap::Array array, Recorder& recorder);
-    void deferReplacement(const DeviceImageKeys::Key& key, DescriptorHeap::Array array, Recorder& recorder);
+    bool relieveSlots(Recorder& recorder);
+    void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
@@ -329,6 +329,7 @@ private:
     std::uint64_t victimEpoch = 0;
     std::optional<std::array<std::uint64_t, 4>> noVictim;
     std::array<std::pair<std::uint64_t, bool>, 2> slotRelief{};
+    std::optional<DescriptorHeap::Array> exhausted;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
     std::uint64_t refusalMappingSerial = 0;
