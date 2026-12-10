@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -1311,15 +1312,18 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     if (drawParameters.indirect && indirectCpu) {
 
         const auto indirect = *drawParameters.indirect;
-        results.reserve(programs.size() + 2u);
-        for (std::size_t i = 0; i < programs.size(); ++i) {
-            if (programResults[i] == nullptr) continue;
-            resultIndex[i] = results.size();
-            results.push_back(ShaderRecompiler::RecompileResult(*programResults[i]));
-            for (auto& stage : stages) {
-                if (stage.program == programResults[i]) stage.program = &results[resultIndex[i]];
+        const bool captureInputs = Graphics::PipelineInputsEnabled();
+        if (!captureInputs) {
+            results.reserve(programs.size() + 2u);
+            for (std::size_t i = 0; i < programs.size(); ++i) {
+                if (programResults[i] == nullptr) continue;
+                resultIndex[i] = results.size();
+                results.push_back(*programResults[i]);
+                for (auto& stage : stages) {
+                    if (stage.program == programResults[i]) stage.program = &results[resultIndex[i]];
+                }
+                programResults[i] = &results[resultIndex[i]];
             }
-            programResults[i] = &results[resultIndex[i]];
         }
         recordQueuedLabelsBeforeRead(submission.queue);
         const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1381,7 +1385,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 }
             }
         }
-        const bool pushWord = drawCachePushWord();
+        const bool pushWord = !captureInputs && drawCachePushWord();
         const bool verifyPushWord = pushWord && verifyDrawPushWord();
         std::uint64_t wordsForwarded = 0, stagesRecompiled = 0, wordsRefused = 0, wordsVerified = 0;
         struct RecordWord {
@@ -1475,11 +1479,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 patched.insert(0);
             }
             for (const auto programIndex : patched) {
-                auto& result = results[resultIndex[programIndex]];
-                const auto pushBytes = result.pushConstants.size();
+                const auto pushBytes = programResults[programIndex]->pushConstants.size();
                 const auto previousInfo = vertexInfos[programIndex];
                 decodeVertexInfo(programIndex);
-                if (pushWord && forwardRecordWords(programIndex, result, previousInfo)) {
+                if (pushWord && forwardRecordWords(programIndex, results[resultIndex[programIndex]], previousInfo)) {
+                    const auto& result = results[resultIndex[programIndex]];
                     wordsForwarded += static_cast<std::uint64_t>(std::count_if(recordWords.begin(), recordWords.end(), [&](const RecordWord& word) { return word.program == programIndex; }));
                     if (!verifyPushWord) continue;
                     const auto fresh = materializeDrawStage(programIndex, pushOffsets[programIndex], queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
@@ -1489,10 +1493,17 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     continue;
                 }
                 if (pushWord) wordsRefused += static_cast<std::uint64_t>(std::count_if(recordWords.begin(), recordWords.end(), [&](const RecordWord& word) { return word.program == programIndex; }));
-                result = *materializeDrawStage(programIndex, pushOffsets[programIndex], queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, programs[programIndex].binary.stage == Stage::TessellationControl || programs[programIndex].binary.stage == Stage::TessellationEvaluation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
-                for (auto& stage : stages) if (stage.program == &result) stage.registeredImageViews = stageCaptures[programIndex].registeredViews.get();
+                auto& programResult = programResults[programIndex];
+                const auto stage = std::ranges::find(stages, programResult, &Graphics::CompiledShader::program);
+                const auto fresh = materializeDrawStage(programIndex, pushOffsets[programIndex], queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, programs[programIndex].binary.stage == Stage::TessellationControl || programs[programIndex].binary.stage == Stage::TessellationEvaluation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
                 if (!rejected.empty()) return DrawVerdict::Rejected;
-                require(result.pushConstants.size() == pushBytes, "patched program changed its push constant layout");
+                require(fresh->pushConstants.size() == pushBytes, "patched program changed its push constant layout");
+                if (captureInputs) programResult = fresh.get();
+                else results[resultIndex[programIndex]] = *fresh;
+                if (stage != stages.end()) {
+                    stage->program = programResult;
+                    stage->registeredImageViews = stageCaptures[programIndex].registeredViews.get();
+                }
                 ++stagesRecompiled;
             }
             fold(*programResults[0], direct);

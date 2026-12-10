@@ -56,7 +56,6 @@ static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "Tessel
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 22u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -644,7 +643,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
-    if (header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
+    if (header.magic != FileMagic || header.format != PipelineJournalFileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
         header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != device) return false;
     scan.headerValid = true;
     auto cursor = padded(sizeof(FileHeader));
@@ -808,7 +807,7 @@ public:
     }
 
     bool Run(std::function<void()> work, std::size_t bytes) {
-        if (path.empty()) return false;
+        if (!work || path.empty()) return false;
         {
             std::lock_guard lock(mutex);
             if (mismatched.load(std::memory_order_relaxed)) return false;
@@ -905,7 +904,7 @@ private:
         if (size >= sizeof(FileHeader)) {
             FileHeader fileHeader;
             if (!file.ReadValue(0, fileHeader)) return false;
-            header = fileHeader.magic == FileMagic && fileHeader.format == FileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
+            header = fileHeader.magic == FileMagic && fileHeader.format == PipelineJournalFileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
         }
         if (header) {
             valid = padded(sizeof(FileHeader));
@@ -1274,7 +1273,7 @@ private:
         }
         std::vector<std::byte> prefix;
         if (fresh) {
-            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const FileHeader header{FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
@@ -1620,9 +1619,11 @@ State CanonicalPipelineState(const State& state) {
     return canonical;
 }
 
-bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage) {
+bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage) {
     using Stage = ShaderRecompiler::ShaderStage;
-    return (state.rectList && (stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation)) || stage == Stage::Geometry;
+    if (stage == Stage::Geometry) return true;
+    const bool tessellation = stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation;
+    return tessellation && (state.rectList || BarycentricPatches(state, shaders));
 }
 
 GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
@@ -1630,7 +1631,7 @@ GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const Vert
     recipe.attachmentLayout = attachmentLayout;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
-        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shader.stage)});
+        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shaders, shader.stage)});
     }
     recipe.vertexInput = vertexInput;
     recipe.mainLayoutKey.assign(resources.mainKey.begin(), resources.mainKey.end());
@@ -1710,7 +1711,7 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
-    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(), "the pipeline journal was written by another build");
+    Require(header.format == PipelineJournalFileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
     auto cursor = padded(sizeof(FileHeader));

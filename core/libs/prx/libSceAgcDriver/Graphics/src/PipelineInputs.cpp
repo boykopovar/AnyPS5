@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
+#include <cstddef>
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -31,8 +33,13 @@ struct RecordHeader {
     std::uint32_t version;
     std::uint64_t payloadBytes;
     std::uint64_t payloadHash;
+    std::uint64_t headerHash;
 };
-static_assert(sizeof(RecordHeader) == 24 && std::is_trivially_copyable_v<RecordHeader>);
+static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
+
+std::uint64_t recordHeaderHash(const RecordHeader& header) {
+    return ShaderRecompiler::HashBytes(std::as_bytes(std::span(&header, 1)).first(offsetof(RecordHeader, headerHash)));
+}
 
 struct FieldHeader {
     std::uint32_t tag;
@@ -190,6 +197,68 @@ bool decodeImageViews(std::span<const std::byte> field, std::vector<PipelineInpu
     return cursor.Done();
 }
 
+Bytes& appendSpecialization(Bytes& bytes, const PipelineInputSpecialization& specialization) {
+    bytes.Raw(static_cast<std::uint32_t>(specialization.size()));
+    for (const auto& [id, value] : specialization) bytes.Raw(id).Raw(value);
+    return bytes;
+}
+
+bool readSpecialization(Cursor& cursor, PipelineInputSpecialization& specialization) {
+    const auto count = cursor.Raw<std::uint32_t>();
+    if (!cursor.Ok() || count > 4096u) return false;
+    specialization.clear();
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto id = cursor.Raw<std::uint32_t>();
+        const auto value = cursor.Raw<std::uint32_t>();
+        specialization.emplace_back(id, value);
+    }
+    return cursor.Ok();
+}
+
+std::vector<std::byte> encodeStages(std::span<const PipelineInputStage> stages) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint64_t>(stages.size()));
+    for (const auto& stage : stages) {
+        bytes.Raw(static_cast<std::uint32_t>(stage.stage)).Raw(static_cast<std::uint32_t>(stage.generator)).Raw(static_cast<std::uint8_t>(stage.substitution)).Raw(stage.pushConstantOffset).Id(stage.request).Identity(stage.output);
+        bytes.Raw(static_cast<std::uint32_t>(stage.parameters.size()));
+        for (const auto value : stage.parameters) bytes.Raw(value);
+        appendSpecialization(bytes, stage.specialization);
+    }
+    return std::move(bytes.out);
+}
+
+bool validShaderStage(std::uint32_t stage) {
+    return stage <= static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh);
+}
+
+bool decodeStages(std::span<const std::byte> bytes, std::vector<PipelineInputStage>& stages) {
+    Cursor cursor(bytes);
+    const auto count = cursor.Raw<std::uint64_t>();
+    if (!cursor.Ok() || count > 8u) return false;
+    stages.clear();
+    for (std::uint64_t index = 0; index < count; ++index) {
+        PipelineInputStage stage;
+        const auto shaderStage = cursor.Raw<std::uint32_t>();
+        if (!validShaderStage(shaderStage)) return false;
+        stage.stage = static_cast<ShaderRecompiler::ShaderStage>(shaderStage);
+        const auto generator = cursor.Raw<std::uint32_t>();
+        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::TessellationCaptureGeometry)) return false;
+        stage.generator = static_cast<PipelineInputGenerator>(generator);
+        const auto substitution = cursor.Raw<std::uint8_t>();
+        if (substitution > static_cast<std::uint8_t>(PipelineInputSubstitution::Copied)) return false;
+        stage.substitution = static_cast<PipelineInputSubstitution>(substitution);
+        stage.pushConstantOffset = cursor.Raw<std::uint32_t>();
+        stage.request = cursor.Id();
+        stage.output = cursor.Identity();
+        const auto parameters = cursor.Raw<std::uint32_t>();
+        if (!cursor.Ok() || parameters > 64u) return false;
+        for (std::uint32_t parameter = 0; parameter < parameters; ++parameter) stage.parameters.push_back(cursor.Raw<std::uint32_t>());
+        if (!readSpecialization(cursor, stage.specialization)) return false;
+        stages.push_back(std::move(stage));
+    }
+    return cursor.Done();
+}
+
 const char* fieldName(std::uint32_t tag) {
     switch (static_cast<PipelineInputField>(tag)) {
         case PipelineInputField::Id: return "id";
@@ -200,6 +269,9 @@ const char* fieldName(std::uint32_t tag) {
         case PipelineInputField::Build: return "build";
         case PipelineInputField::RequestId: return "request id";
         case PipelineInputField::PushConstants: return "push constants";
+        case PipelineInputField::Stages: return "stages";
+        case PipelineInputField::Recipe: return "recipe";
+        case PipelineInputField::RecipeFormat: return "recipe format";
         case PipelineInputField::Target: return "target";
         case PipelineInputField::Context: return "context";
         case PipelineInputField::ImageViews: return "image views";
@@ -211,9 +283,11 @@ std::span<const PipelineInputField> fieldsOf(PipelineInputKind kind) {
     using enum PipelineInputField;
     static constexpr std::array request{Id, Stage, Switches, Target, Context, ImageViews, Request, Output, Build};
     static constexpr std::array compute{Id, RequestId, PushConstants, Output};
+    static constexpr std::array graphics{Id, Stages, RecipeFormat, Recipe};
     switch (kind) {
         case PipelineInputKind::Request: return request;
         case PipelineInputKind::Compute: return compute;
+        case PipelineInputKind::Graphics: return graphics;
     }
     return {};
 }
@@ -243,7 +317,7 @@ std::string parseFields(std::span<const std::byte> payload, PipelineInputKind ki
 }
 
 std::string recordProblem(const RecordHeader& record) {
-    if (record.kind < static_cast<std::uint32_t>(PipelineInputKind::Request) || record.kind > static_cast<std::uint32_t>(PipelineInputKind::Compute)) return "incompatible: unknown record kind " + std::to_string(record.kind);
+    if (record.kind < static_cast<std::uint32_t>(PipelineInputKind::Request) || record.kind > static_cast<std::uint32_t>(PipelineInputKind::Graphics)) return "incompatible: unknown record kind " + std::to_string(record.kind);
     if (record.version < PipelineInputsMinimumRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(PipelineInputsMinimumRecordVersion);
     if (record.version > PipelineInputsRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " above this build's " + std::to_string(PipelineInputsRecordVersion);
     return {};
@@ -311,6 +385,10 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         if (in.gcount() != sizeof(record)) throw std::runtime_error("cannot read a pipeline input record header");
         if (record.payloadBytes > MaxEncodedRecordBytes) {
             scan.oversizedRecord = true;
+            break;
+        }
+        if (recordHeaderHash(record) != record.headerHash) {
+            scan.checksumMismatch = true;
             break;
         }
         const auto payloadOffset = cursor + sizeof(RecordHeader);
@@ -441,7 +519,9 @@ std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::ui
         payload.insert(payload.end(), encoded.begin(), encoded.end());
     }
     Bytes record;
-    record.Raw(RecordHeader{static_cast<std::uint32_t>(kind), version, payload.size(), ShaderRecompiler::HashBytes(payload)}).Span(payload);
+    RecordHeader header{static_cast<std::uint32_t>(kind), version, payload.size(), ShaderRecompiler::HashBytes(payload), 0u};
+    header.headerHash = recordHeaderHash(header);
+    record.Raw(header).Span(payload);
     record.out.resize(static_cast<std::size_t>(padded(record.out.size())));
     return std::move(record.out);
 }
@@ -476,11 +556,39 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
+PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint64_t>(stages.size()));
+    for (const auto& stage : stages) {
+        bytes.Raw(static_cast<std::uint32_t>(stage.stage)).Raw(static_cast<std::uint32_t>(stage.generator)).Raw(stage.pushConstantOffset).Id(stage.request);
+        bytes.Raw(static_cast<std::uint32_t>(stage.parameters.size()));
+        for (const auto value : stage.parameters) bytes.Raw(value);
+        appendSpecialization(bytes, stage.specialization);
+    }
+    if (std::ranges::any_of(stages, &PipelineInputStage::Substituted)) {
+        for (const auto& stage : stages) bytes.Raw(static_cast<std::uint32_t>(stage.substitution));
+    }
+    bytes.Raw(PipelineInputsRecipeVersion).Span(canonicalRecipe);
+    return hashId(bytes.out, 0x5049475000000002ull);
+}
+
+std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics) {
+    using enum PipelineInputField;
+    const std::array<std::pair<std::uint32_t, std::vector<std::byte>>, 4> fields{{
+        {static_cast<std::uint32_t>(Id), idBytes(graphics.id)},
+        {static_cast<std::uint32_t>(Stages), encodeStages(graphics.stages)},
+        {static_cast<std::uint32_t>(RecipeFormat), rawBytes(graphics.recipeFormat)},
+        {static_cast<std::uint32_t>(Recipe), graphics.recipe},
+    }};
+    return EncodePipelineInputRecord(PipelineInputKind::Graphics, PipelineInputsRecordVersion, fields);
+}
+
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest) {
     PipelineInputsContents contents;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
+    std::set<PipelineInputId> seenGraphics;
     std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
     const auto badRecord = [&](const std::string& reason) {
@@ -501,8 +609,8 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 PipelineInputRequest request;
                 request.id = id;
                 std::uint32_t stage = 0;
-                if (!readRaw(at(fields, PipelineInputField::Stage), stage) ||
-                    stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh)) return badRecord("unreadable: malformed stage");
+                if (!readRaw(at(fields, PipelineInputField::Stage), stage) || !validShaderStage(stage))
+                    return badRecord("unreadable: malformed stage");
                 request.stage = static_cast<ShaderRecompiler::ShaderStage>(stage);
                 if (!decodeSwitches(at(fields, PipelineInputField::Switches), request.switches)) return badRecord("unreadable: malformed switches");
                 if (!decodeNamed(at(fields, PipelineInputField::Target), request.target)) return badRecord("unreadable: malformed target");
@@ -533,6 +641,27 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 if (ComputePipelineInputId(compute.request) != id) return badRecord("unreadable: input id mismatch");
                 if (!seenCompute.emplace(id, compute.output, compute.pushConstants).second) return skipped("duplicate: record held twice");
                 contents.compute.push_back(compute);
+            } else if (kind == PipelineInputKind::Graphics) {
+                PipelineInputGraphics graphics;
+                graphics.id = id;
+                if (!decodeStages(at(fields, PipelineInputField::Stages), graphics.stages)) return badRecord("unreadable: malformed graphics stages");
+                if (!readRaw(at(fields, PipelineInputField::RecipeFormat), graphics.recipeFormat)) return badRecord("unreadable: malformed graphics recipe format");
+                if (graphics.recipeFormat != PipelineInputsRecipeVersion) return badRecord("incompatible: graphics recipe format");
+                const auto recipe = at(fields, PipelineInputField::Recipe);
+                GraphicsPipelineRecipe decoded;
+                if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) return badRecord("unreadable: malformed graphics recipe");
+                const bool stagesMatch = std::ranges::equal(graphics.stages, decoded.stages,
+                    [](const PipelineInputStage& input, const GraphicsPipelineRecipe::Stage& stage) {
+                        return input.stage == stage.stage && input.output == stage.identity &&
+                               input.pushConstantOffset == stage.pushConstantOffset && input.Generated() == stage.generated;
+                    });
+                if (!stagesMatch) return badRecord("unreadable: graphics stages differ from recipe");
+                for (auto& stage : decoded.stages) stage.identity = {};
+                if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
+                    return badRecord("unreadable: graphics input id mismatch");
+                if (!seenGraphics.insert(id).second) return skipped("duplicate: record held twice");
+                graphics.recipe.assign(recipe.begin(), recipe.end());
+                contents.graphics.push_back(std::move(graphics));
             }
         });
     } catch (const std::exception& error) {
