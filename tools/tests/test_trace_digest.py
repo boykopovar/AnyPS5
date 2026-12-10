@@ -434,7 +434,7 @@ class TraceDigestTests(unittest.TestCase):
         for record in ("{", '{"trace": }', "{} trailing"):
             for mode in ("capture", "intervals"):
                 with self.subTest(record=record, mode=mode):
-                    path.write_text("{}\n\n" + record + "\n", encoding="utf-8")
+                    path.write_text(json.dumps(SUMMARY) + "\n\n" + record + "\n", encoding="utf-8")
                     with self.assertRaises(ValueError) as raised:
                         if mode == "capture":
                             trace_digest.load_summary(path, self.trace)
