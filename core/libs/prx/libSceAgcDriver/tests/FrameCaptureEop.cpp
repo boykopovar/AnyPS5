@@ -894,7 +894,7 @@ void testRefusalNamesTheFailedCheck() {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
     const auto directory = clearCaptureAndTrigger();
-    const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+    const auto trigger = triggerPath();
     auto* const block = allocate();
     auto* const done = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
     auto* const control = submitParkedRewind(block, done);
@@ -1003,7 +1003,7 @@ void testBusyStartRefusals() {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
     const auto directory = clearCaptureAndTrigger();
-    const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+    const auto trigger = triggerPath();
     const auto started = [&] { return std::filesystem::exists(directory / FrameCaptureWriter::MemoryName); };
     auto& driver = AgcDriver::DriverDetail::Driver::Get();
     auto* const block = allocate();
