@@ -1632,6 +1632,50 @@ VopcSdwaFields decodeVopcSdwaFields(std::uint32_t modifier) {
     return fields;
 }
 
+bool isVopcIntegerCompareOpcode(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::VCmpLtI16:
+        case RdnaOpcode::VCmpEqI16:
+        case RdnaOpcode::VCmpLeI16:
+        case RdnaOpcode::VCmpGtI16:
+        case RdnaOpcode::VCmpNeI16:
+        case RdnaOpcode::VCmpGeI16:
+        case RdnaOpcode::VCmpLtU16:
+        case RdnaOpcode::VCmpEqU16:
+        case RdnaOpcode::VCmpLeU16:
+        case RdnaOpcode::VCmpGtU16:
+        case RdnaOpcode::VCmpNeU16:
+        case RdnaOpcode::VCmpGeU16:
+        case RdnaOpcode::VCmpLtI32:
+        case RdnaOpcode::VCmpEqI32:
+        case RdnaOpcode::VCmpLeI32:
+        case RdnaOpcode::VCmpGtI32:
+        case RdnaOpcode::VCmpNeI32:
+        case RdnaOpcode::VCmpGeI32:
+        case RdnaOpcode::VCmpLtU32:
+        case RdnaOpcode::VCmpEqU32:
+        case RdnaOpcode::VCmpLeU32:
+        case RdnaOpcode::VCmpGtU32:
+        case RdnaOpcode::VCmpNeU32:
+        case RdnaOpcode::VCmpGeU32:
+        case RdnaOpcode::VCmpLtI64:
+        case RdnaOpcode::VCmpEqI64:
+        case RdnaOpcode::VCmpLeI64:
+        case RdnaOpcode::VCmpGtI64:
+        case RdnaOpcode::VCmpNeI64:
+        case RdnaOpcode::VCmpGeI64:
+        case RdnaOpcode::VCmpLtU64:
+        case RdnaOpcode::VCmpEqU64:
+        case RdnaOpcode::VCmpLeU64:
+        case RdnaOpcode::VCmpGtU64:
+        case RdnaOpcode::VCmpNeU64:
+        case RdnaOpcode::VCmpGeU64:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool isVopcCompareExec(RdnaOpcode opcode) {
     switch (opcode) {
         case RdnaOpcode::VCmpxLtF32:
@@ -2004,7 +2048,8 @@ void applyNativeVop3F16PackModifiers(RdnaInstruction& instruction, std::uint32_t
 }
 
 bool supportsNativeVop3SourceModifiers(RdnaOpcode opcode) {
-    if (isVop1FloatSourceOpcode(opcode) || isVopcFloatCompareOpcode(opcode) || isNativeVop3F16TernaryOpcode(opcode)) {
+    if (isVop1FloatSourceOpcode(opcode) || isVopcFloatCompareOpcode(opcode) || isVopcIntegerCompareOpcode(opcode) ||
+        isNativeVop3F16TernaryOpcode(opcode)) {
         return true;
     }
     switch (opcode) {
@@ -2200,8 +2245,9 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
     }
     if (carryInOut || scalarDst) {
         const bool floatCompare = scalarDst && isVopcFloatCompareOpcode(opcode);
+        const bool integerCompare = scalarDst && isVopcIntegerCompareOpcode(opcode);
         const bool divScale = opcode == RdnaOpcode::VDivScaleF32 || opcode == RdnaOpcode::VDivScaleF64;
-        if ((clamp != 0u && !isVop3BMadU64Opcode(opcode) && !isVop3BCarryOpcode(opcode) && !floatCompare) || (omod != 0u && !divScale) || (neg != 0u && !floatCompare && !divScale)) {
+        if ((clamp != 0u && !isVop3BMadU64Opcode(opcode) && !isVop3BCarryOpcode(opcode) && !floatCompare) || (omod != 0u && !divScale) || (neg != 0u && !floatCompare && !integerCompare && !divScale)) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
         return;
