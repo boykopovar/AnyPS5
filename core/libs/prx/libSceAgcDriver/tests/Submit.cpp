@@ -187,6 +187,10 @@ void testNullChainedIndirectBuffer() {
     Packet packet{link.data(), static_cast<std::uint32_t>(link.size()), 0, {}};
     check(sceAgcDriverSubmitDcb(&packet) == 0, "a null chained indirect buffer was rejected");
     AgcDriverWaitIdle_nid_postfix();
+    std::array<std::uint32_t, 4> predicated{0xc0023f01u, 0u, 0u, 4u | (1u << 20u)};
+    Packet predicatedPacket{predicated.data(), static_cast<std::uint32_t>(predicated.size()), 0, {}};
+    const auto message = expectFailure([&] { sceAgcDriverSubmitDcb(&predicatedPacket); });
+    check(message.find("predicated command buffer chains are not implemented") != std::string::npos, "a predicated null chained indirect buffer was not rejected as a predicated chain");
 }
 
 void testReadOnlyResummarize() {
