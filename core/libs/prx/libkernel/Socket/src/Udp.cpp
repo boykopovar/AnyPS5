@@ -53,6 +53,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -189,6 +190,20 @@ struct Socket : KernelSocketPoll::NativeOwner {
 #endif
     }
 };
+int ReceiveError(const Socket& socket) {
+#ifdef _WIN32
+    if (socket.type == 2 && (socket.family == 2 || socket.family == 28) && WSAGetLastError() == WSAECONNRESET) return 61;
+#else
+    static_cast<void>(socket);
+#endif
+    return NativeError();
+}
+#ifdef _WIN32
+bool ReportUnreachable(const Socket& socket, BOOL report) {
+    DWORD returned = 0;
+    return WSAIoctl(socket.value, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr) == 0;
+}
+#endif
 struct Waker {
     NativeSocket value = Invalid;
     Waker() {
@@ -476,7 +491,12 @@ int Disconnect(Socket& socket) {
 #ifdef _WIN32
     sockaddr_storage unspecified{};
     unspecified.ss_family = local.ss_family;
-    if (::connect(socket.value, reinterpret_cast<sockaddr*>(&unspecified), localSize) != 0) return Fail(NativeError());
+    if (!ReportUnreachable(socket, FALSE)) return Fail(NativeError());
+    if (::connect(socket.value, reinterpret_cast<sockaddr*>(&unspecified), localSize) != 0) {
+        const int error = NativeError();
+        ReportUnreachable(socket, TRUE);
+        return Fail(error);
+    }
 #elif defined(__APPLE__)
     sockaddr unspecified{};
     unspecified.sa_family = AF_UNSPEC;
@@ -589,7 +609,8 @@ bool PendingFits(const Socket& socket, void* buffer, std::uint64_t usable, int f
             NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket.type), reinterpret_cast<sockaddr*>(&ignored), &ignoredSize);
         if (peeked >= 0) return true;
         if (WSAGetLastError() == WSAEMSGSIZE) return false;
-        error = NativeError();
+        error = ReceiveError(socket);
+        if (error == 61 && (flags & GuestPeek) == 0) error = 0;
         return true;
     }
     char probe[1];
@@ -1691,13 +1712,28 @@ int GuestSockets::Stat(int descriptor, FileStat* status) {
     int count = 0;
     if (!receiveShut && QueuedBytes(*socket, count) == 0) available = count;
 #endif
+    bool peerClosed = false;
+    if (!receiveShut && available == 0) {
+#ifdef _WIN32
+        WSAPOLLFD entry{socket->value, POLLRDNORM, 0};
+        peerClosed = WSAPoll(&entry, 1, 0) > 0 && (entry.revents & POLLHUP) != 0;
+#elif defined(__APPLE__)
+        pollfd entry{socket->value, POLLIN, 0};
+        char byte;
+        peerClosed = socket->type == 1 && ::poll(&entry, 1, 0) > 0 && (entry.revents & POLLIN) != 0 &&
+                     ::recv(socket->value, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+#else
+        pollfd entry{socket->value, POLLIN | POLLRDHUP, 0};
+        peerClosed = ::poll(&entry, 1, 0) > 0 && (entry.revents & POLLRDHUP) != 0;
+#endif
+    }
     *status = FileStat{};
     if (socket->family == GuestUnix) {
         status->st_dev = NoDevice;
         status->st_ino = inode;
     }
     status->st_mode = 0140000;
-    if (!receiveShut || available > 0) status->st_mode |= 0444;
+    if ((!receiveShut && !peerClosed) || available > 0) status->st_mode |= 0444;
     if (!sendShut) status->st_mode |= 0222;
     status->st_size = available;
     status->st_blksize = static_cast<std::uint32_t>(sendBuffer);
@@ -1705,12 +1741,40 @@ int GuestSockets::Stat(int descriptor, FileStat* status) {
 }
 
 namespace {
+#ifdef __APPLE__
+int QueryHostEvent(int descriptor, short filter, struct kevent& ready, const char* kind) {
+    const auto fail = [&](int error) {
+        throw std::runtime_error(std::string("kevent: querying ") + kind + " " + std::to_string(descriptor) + " failed, host errno " + std::to_string(error));
+    };
+    const int queue = ::kqueue();
+    if (queue < 0) fail(errno);
+    struct Queue {
+        int descriptor;
+        ~Queue() { ::close(descriptor); }
+    } query{queue};
+    if (::fcntl(queue, F_SETFD, FD_CLOEXEC) < 0) fail(errno);
+    struct kevent interest{};
+    EV_SET(&interest, static_cast<std::uintptr_t>(descriptor), filter, EV_ADD, 0, 0, nullptr);
+    const timespec timeout{};
+    int count;
+    do {
+        count = ::kevent(queue, &interest, 1, &ready, 1, &timeout);
+    } while (count < 0 && errno == EINTR);
+    if (count < 0) fail(errno);
+    if (count > 0 && (ready.flags & EV_ERROR)) fail(static_cast<int>(ready.data));
+    return count;
+}
+#endif
+
 std::int64_t ListenQueueLength(NativeSocket socket) {
 #ifdef __linux__
     tcp_info info{};
     socklen_t length = sizeof(info);
     if (getsockopt(socket, IPPROTO_TCP, TCP_INFO, &info, &length) == 0 && length >= offsetof(tcp_info, tcpi_unacked) + sizeof(info.tcpi_unacked))
         return info.tcpi_unacked;
+#elif defined(__APPLE__)
+    struct kevent ready{};
+    return QueryHostEvent(socket, EVFILT_READ, ready, "socket") > 0 ? ready.data : 0;
 #else
     (void)socket;
 #endif
@@ -1797,6 +1861,9 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
 #ifdef __linux__
         int queued = 0;
         if (*data > 0 && ::ioctl(socket->value, SIOCOUTQ, &queued) == 0) *data = std::max<std::int64_t>(0, *data - queued);
+#elif defined(__APPLE__)
+        struct kevent ready{};
+        *data = QueryHostEvent(socket->value, EVFILT_WRITE, ready, "socket") > 0 ? ready.data : 0;
 #endif
     } else if (Listening(*socket)) {
         *data = ListenQueueLength(socket->value);
@@ -1856,26 +1923,8 @@ bool GuestSockets::PipeWriteState(int descriptor, std::int64_t* data, bool* eof,
     if (::fcntl(descriptor, F_GETPATH, path) >= 0) NotImplemented_nid_no_patch(__func__);
     if (errno != EBADF)
         throw std::runtime_error("kevent: identifying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    const int queue = ::kqueue();
-    if (queue < 0)
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    struct Queue {
-        int descriptor;
-        ~Queue() { ::close(descriptor); }
-    } query{queue};
-    if (::fcntl(queue, F_SETFD, FD_CLOEXEC) < 0)
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    struct kevent interest{}, ready{};
-    EV_SET(&interest, static_cast<std::uintptr_t>(descriptor), EVFILT_WRITE, EV_ADD, 0, 0, nullptr);
-    const timespec timeout{};
-    int count;
-    do {
-        count = ::kevent(queue, &interest, 1, &ready, 1, &timeout);
-    } while (count < 0 && errno == EINTR);
-    if (count < 0 || (count > 0 && (ready.flags & EV_ERROR))) {
-        const int error = count < 0 ? errno : static_cast<int>(ready.data);
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(error));
-    }
+    struct kevent ready{};
+    const int count = QueryHostEvent(descriptor, EVFILT_WRITE, ready, "pipe descriptor");
     *eof = count > 0 && (ready.flags & EV_EOF) != 0;
     *writable = count > 0 && !*eof;
     *data = *writable ? ready.data : 0;
@@ -2464,6 +2513,9 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
         socket->connectPending = socket->connectsInHost > 0;
     }
 #endif
+#ifdef _WIN32
+    if (socket->type == 2 && socket->family != GuestUnix && !ReportUnreachable(*socket, TRUE)) return Fail(NativeError());
+#endif
     if (socket->type == 2) socket->localAddressCleared = false;
     return 0;
 }
@@ -2560,7 +2612,7 @@ int APS5_VABI accept_nid_postfix(int descriptor, void* address, std::uint32_t* l
         return Fail(12);
     }
 }
-static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::uint64_t length, int flags) {
+static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::uint64_t length, int flags, std::shared_ptr<Socket>& sender) {
     if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr) {
         if ((flags & ~GuestSendFlags) != 0) return Fail(45);
         if (length > INT_MAX) return Fail(40);
@@ -2569,7 +2621,8 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
         const auto sent = forwards->sendto(descriptor, buffer, length, flags, nullptr, 0, &error);
         return error == 0 ? sent : Fail(error);
     }
-    const auto socket = Lookup(descriptor);
+    sender = Lookup(descriptor);
+    const auto socket = sender;
     if (!socket) return -1;
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
@@ -2633,6 +2686,7 @@ std::int64_t APS5_VABI recv_nid_postfix(int descriptor, void* buffer, std::uint6
         NativeReceiveFlags(flags, socket->type));
 #ifdef _WIN32
     if (result < 0 && (socket->type == 2 || socket->type == 5) && WSAGetLastError() == WSAEMSGSIZE) return static_cast<std::int64_t>(limit);
+    if (result < 0) return Fail(ReceiveError(*socket));
 #endif
     return result < 0 ? Fail(NativeError()) : result;
 }
@@ -2837,7 +2891,7 @@ int APS5_VABI _ioctl_nid_postfix(int descriptor, std::uint64_t request, void* ar
     return ioctl_nid_postfix(descriptor, request, argument);
 }
 static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std::uint64_t length,
-    int flags, const void* address, std::uint32_t addressLength) {
+    int flags, const void* address, std::uint32_t addressLength, std::shared_ptr<Socket>& sender) {
     std::array<unsigned char, 255> destinationCopy;
     if (address) {
         if (const int error = AddressLengthError(address, addressLength)) return Fail(error);
@@ -2855,7 +2909,8 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
         const auto sent = forwards->sendto(descriptor, buffer, length, flags, address, addressLength, &error);
         return error == 0 ? sent : Fail(error);
     }
-    const auto socket = Lookup(descriptor);
+    sender = Lookup(descriptor);
+    const auto socket = sender;
     if (!socket) return -1;
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
@@ -2969,7 +3024,7 @@ std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::u
     if (result < 0 && (socket->type == 2 || socket->type == 5) && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(limit);
 #endif
     if (result < 0) {
-        const int error = NativeError();
+        const int error = ReceiveError(*socket);
 #ifdef __APPLE__
         if (error == 14) DropFaultedDatagram(*socket, flags);
 #endif
@@ -3185,7 +3240,7 @@ public:
 };
 #endif
 static bool ReadGuest(void* destination, const void* source, std::size_t bytes);
-static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* message, int flags) {
+static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* message, int flags, std::shared_ptr<Socket>& sender) {
     GuestMsghdr header{};
     if (!message || !ReadGuest(&header, message, sizeof(header))) return Fail(14);
     if (header.iovLength < 0 || header.iovLength > 1024) return Fail(40);
@@ -3219,24 +3274,15 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
         if (!ReadGuest(buffer.data() + offset, vector.base, vector.length)) return Fail(14);
         offset += vector.length;
     }
-    if (passing) return SendPassing(*passing, header, buffer, flags);
-    return SendToWithoutSignal(descriptor, buffer.data(), buffer.size(), flags, header.name ? name : nullptr, header.name ? header.nameLength : 0u);
+    if (passing) {
+        sender = passing;
+        return SendPassing(*passing, header, buffer, flags);
+    }
+    return SendToWithoutSignal(descriptor, buffer.data(), buffer.size(), flags, header.name ? name : nullptr, header.name ? header.nameLength : 0u, sender);
 }
-static std::shared_ptr<Socket> SignallingSocket(int descriptor, int flags) {
+static std::int64_t SignalBrokenPipe(const std::shared_ptr<Socket>& socket, int flags, std::int64_t result) {
 #ifdef _WIN32
-    if ((flags & GuestNoSignal) != 0) return {};
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? nullptr : found->second;
-#else
-    static_cast<void>(descriptor);
-    static_cast<void>(flags);
-    return {};
-#endif
-}
-static std::int64_t SignalBrokenPipe(const std::shared_ptr<Socket>& socket, std::int64_t result) {
-#ifdef _WIN32
-    if (!socket || result >= 0 || *__error_nid_postfix() != 32) return result;
+    if (!socket || (flags & GuestNoSignal) != 0 || result >= 0 || *__error_nid_postfix() != 32) return result;
     {
         std::lock_guard lock(socket->modeMutex);
         if (socket->options.noSignal) return result;
@@ -3245,21 +3291,25 @@ static std::int64_t SignalBrokenPipe(const std::shared_ptr<Socket>& socket, std:
     *__error_nid_postfix() = 32;
 #else
     static_cast<void>(socket);
+    static_cast<void>(flags);
 #endif
     return result;
 }
 std::int64_t APS5_VABI send_nid_postfix(int descriptor, const void* buffer, std::uint64_t length, int flags) {
-    const auto socket = SignallingSocket(descriptor, flags);
-    return SignalBrokenPipe(socket, SendWithoutSignal(descriptor, buffer, length, flags));
+    std::shared_ptr<Socket> sender;
+    const auto result = SendWithoutSignal(descriptor, buffer, length, flags, sender);
+    return SignalBrokenPipe(sender, flags, result);
 }
 std::int64_t APS5_VABI sendto_nid_postfix(int descriptor, const void* buffer, std::uint64_t length,
     int flags, const void* address, std::uint32_t addressLength) {
-    const auto socket = SignallingSocket(descriptor, flags);
-    return SignalBrokenPipe(socket, SendToWithoutSignal(descriptor, buffer, length, flags, address, addressLength));
+    std::shared_ptr<Socket> sender;
+    const auto result = SendToWithoutSignal(descriptor, buffer, length, flags, address, addressLength, sender);
+    return SignalBrokenPipe(sender, flags, result);
 }
 std::int64_t APS5_VABI sendmsg_nid_postfix(int descriptor, const GuestMsghdr* message, int flags) {
-    const auto socket = SignallingSocket(descriptor, flags);
-    return SignalBrokenPipe(socket, SendMessageWithoutSignal(descriptor, message, flags));
+    std::shared_ptr<Socket> sender;
+    const auto result = SendMessageWithoutSignal(descriptor, message, flags, sender);
+    return SignalBrokenPipe(sender, flags, result);
 }
 #ifdef _WIN32
 static bool GuestPagesAllow(std::uintptr_t start, std::size_t bytes, DWORD allowed) {
@@ -3275,6 +3325,17 @@ static bool Transferred(ssize_t copied, std::size_t bytes, const char* call, int
     throw std::runtime_error(std::string("recvmsg: ") + call + " failed with errno " + std::to_string(errno));
 }
 #endif
+static bool FirstOutputWritable(const std::vector<KernelIovec>& vectors) {
+    for (const auto& vector : vectors) {
+        if (vector.length == 0) continue;
+        const int saved = errno;
+        const GuestArena::HostWrite guard(vector.base, 1);
+        const bool writable = guard.Open() && GuestWritable_nid_no_patch(vector.base, 1);
+        errno = saved;
+        return writable;
+    }
+    return true;
+}
 static bool GuestRange(const void* pointer, std::size_t bytes) {
     const auto start = reinterpret_cast<std::uintptr_t>(pointer);
     return start != 0 && bytes <= UINTPTR_MAX - start;
@@ -3386,6 +3447,12 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
         size = sizeof(native);
         if (const int waited = WaitForTransfer(*socket, false, flags, descriptor)) return Fail(waited);
         shut = ReceiveEnded(*socket);
+        if (socket->type == 1 && !passing && !shut && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
+            char next = 0;
+            const auto pending = ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type));
+            if (pending < 0) return Fail(NativeError());
+            if (pending > 0) return Fail(14);
+        }
 #ifndef _WIN32
         if (passing) {
             std::vector<char> control(CMSG_SPACE(MostPassedDescriptors * sizeof(int)));
@@ -3433,7 +3500,7 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
             NativeReceiveFlags(flags, socket->type), reinterpret_cast<sockaddr*>(&native), &size);
         if (received < 0) {
 #ifdef _WIN32
-            if (!records || WSAGetLastError() != WSAEMSGSIZE) return Fail(NativeError());
+            if (!records || WSAGetLastError() != WSAEMSGSIZE) return Fail(ReceiveError(*socket));
             received = static_cast<std::int64_t>(buffer.size());
 #else
             return Fail(NativeError());
@@ -3709,6 +3776,11 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             }
             if (IsKqueueDescriptor_nid_no_patch(entry.descriptor)) {
                 kqueues.push_back(i);
+                continue;
+            }
+            if (IsKsemDescriptor_nid_no_patch(entry.descriptor) || File::IsNullDevice(entry.descriptor)) {
+                entry.revents = unknownEvents ? GuestPollInvalid : static_cast<short>(entry.events & GuestPollVnodeReady);
+                if (entry.revents) ++ready;
                 continue;
             }
             if (File::IsRandomDevice(entry.descriptor)) {
