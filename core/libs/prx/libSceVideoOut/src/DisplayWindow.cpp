@@ -148,7 +148,7 @@ void DisplayWindow::Destroy() noexcept {
     removeSubclass();
     SDL_DestroyWindow(window);
     window = nullptr;
-    shownTitle.clear();
+    shownTitle = {};
     borderless = false;
 }
 
@@ -335,11 +335,13 @@ void DisplayWindow::pushTitle() {
     static const AppTitle title = GetAppTitle_nid_postfix();
     WindowTitleUpdate::Pipelines pipelines;
     AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
-    char text[256];
-    std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), WindowTitleUpdate::PipelineSuffix(pipelines).c_str());
-    if (shownTitle == text) return;
+    char suffix[96];
+    WindowTitleUpdate::FormatPipelineSuffix(pipelines, suffix, sizeof(suffix));
+    std::array<char, 256> text{};
+    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix);
+    if (text == shownTitle) return;
     shownTitle = text;
-    SDL_SetWindowTitle(window, text);
+    SDL_SetWindowTitle(window, text.data());
 }
 
 void DisplayWindow::installSubclass() {

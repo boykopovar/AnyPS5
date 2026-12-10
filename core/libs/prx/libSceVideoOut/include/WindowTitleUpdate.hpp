@@ -2,7 +2,9 @@
 #define CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_WINDOWTITLEUPDATE_HPP
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 class WindowTitleUpdate {
@@ -25,10 +27,20 @@ public:
         return frameNum == 1 || fpsWindowClosed;
     }
 
+    static void FormatPipelineSuffix(const Pipelines& pipelines, char* out, std::size_t size) noexcept {
+        if (size == 0) return;
+        out[0] = '\0';
+        if (pipelines.replayDone < pipelines.replayTotal) {
+            std::snprintf(out, size, " | pipelines %llu/%llu", static_cast<unsigned long long>(pipelines.replayDone), static_cast<unsigned long long>(pipelines.replayTotal));
+        } else if (pipelines.building != 0) {
+            std::snprintf(out, size, " | building %llu %s (%llu built)", static_cast<unsigned long long>(pipelines.building), pipelines.building == 1 ? "pipeline" : "pipelines", static_cast<unsigned long long>(pipelines.built));
+        }
+    }
+
     static std::string PipelineSuffix(const Pipelines& pipelines) {
-        if (pipelines.replayDone < pipelines.replayTotal) return " | pipelines " + std::to_string(pipelines.replayDone) + "/" + std::to_string(pipelines.replayTotal);
-        if (pipelines.building == 0) return {};
-        return " | building " + std::to_string(pipelines.building) + (pipelines.building == 1 ? " pipeline (" : " pipelines (") + std::to_string(pipelines.built) + " built)";
+        char text[96];
+        FormatPipelineSuffix(pipelines, text, sizeof(text));
+        return text;
     }
 
     bool Flip(std::uint64_t frameNum, Clock::time_point now) {

@@ -3,6 +3,7 @@
 
 #include "prx/libSceVideoOut/include/HostFullscreen.hpp"
 #include "prx/libSceVideoOut/include/WindowTitleUpdate.hpp"
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -65,7 +66,7 @@ private:
     std::uint32_t aspectHeight = 0;
     std::uint64_t frameNum = 0;
     WindowTitleUpdate titleUpdate{WindowTitleUpdate::Clock::now()};
-    std::string shownTitle;
+    std::array<char, 256> shownTitle{};
     bool borderless = false;
     HostWindowRect windowedRect{};
 };
