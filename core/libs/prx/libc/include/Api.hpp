@@ -156,6 +156,8 @@ struct LibcxxRegexErrorObject {
 
 struct LibcxxErrorCode { int value; int reserved; const CategoryObject* category; };
 
+namespace Libcxx { extern const CategoryObject SystemCategory; }
+
 struct LibcxxSystemErrorObject { ExceptionObject base; LibcxxErrorCode code; };
 
 struct FutureErrorObject { const void* vtable; GuestLocale::String message; ErrorCode code; };
