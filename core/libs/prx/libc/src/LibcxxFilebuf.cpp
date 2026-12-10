@@ -465,6 +465,26 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underfl
     return Read(reinterpret_cast<const unsigned char*>(next));
 }
 
+extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix(void* self, int character) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    const auto state = Read(buffer);
+    const auto current = reinterpret_cast<std::uintptr_t>(state.get.current);
+    if (state.file == nullptr || state.get.begin == nullptr ||
+        current <= reinterpret_cast<std::uintptr_t>(state.get.begin))
+        return EOF;
+
+    auto* const previous = reinterpret_cast<unsigned char*>(current - 1);
+    if (character != EOF) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (!(state.openMode & Out) && Read(previous) != byte) return EOF;
+        if (!GuestWritable_nid_no_patch(&buffer->get.current, sizeof(buffer->get.current)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        Write(previous, byte);
+    }
+    Write(&buffer->get.current, reinterpret_cast<char*>(previous));
+    return character == EOF ? 0 : character;
+}
+
 extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character) {
     auto* const buffer = static_cast<Filebuf*>(self);
     auto state = Read(buffer);

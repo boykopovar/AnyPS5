@@ -201,6 +201,18 @@ class PerformanceCsvTests(unittest.TestCase):
         commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
         self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))
 
+    def test_line_selector_can_be_combined_with_trace_selector_for_the_other_input(self):
+        self.before["trace"] = ""
+        other = dict(self.after, trace="")
+        self.baseline.write_text(json.dumps(other) + "\n\n" + json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(Path(performance_csv.__file__)), str(self.baseline), str(self.candidate),
+             "--baseline-line", "3", "--candidate-trace", self.after["trace"]], capture_output=True, timeout=5)
+        rows = self.rows(result)
+        commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
+        self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))
+
     def test_default_output_retains_raw_format_byte_for_byte(self):
         report = performance_compare.compare(self.before, self.after)
         default_render = performance_csv.render_csv(report)

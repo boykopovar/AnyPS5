@@ -18,6 +18,7 @@ struct Args {
     bool skipSceModule = false;
     bool toIntel = false;
     bool toRosetta = false;
+    bool toRosettaReportHostFeatures = false;
     bool toAvx = false;
     bool frameRedZone = false;
     bool writeRegistry = false;
