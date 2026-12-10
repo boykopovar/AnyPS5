@@ -214,6 +214,15 @@ int main() try {
     }
     {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        const auto header = EncodePipelineInputsHeader(0x1234u);
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.close();
+        RequireCodec(static_cast<bool>(out) && ReadPipelineInputsGeneration(file) == 0x1234u, "the store header did not report its generation");
+        std::filesystem::resize_file(file, header.size() - 1u);
+        RequireCodec(!ReadPipelineInputsGeneration(file), "a short store header reported a generation");
+    }
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
         const auto prefix = EncodePipelineInputRequest(request);
         auto damaged = EncodePipelineInputCompute(compute);

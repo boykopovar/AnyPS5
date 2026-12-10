@@ -9,6 +9,7 @@
 #include "ShaderCacheSourceVersion.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -207,7 +208,8 @@ struct InputWriteResult {
     const char* refusal = nullptr;
 };
 
-InputWriteResult writeInputs(std::span<const InputRequest> requests, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics) {
+InputWriteResult writeInputs(std::span<const InputRequest> requests, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics,
+                            const SetPipelineInputGeneration& setTarget) {
     struct LocalWrite {
         LocalWrite() {
             auto& registered = registeredInputs();
@@ -237,6 +239,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         std::uint64_t size = 0;
         std::uint64_t validBytes = 0;
         const char* rejected = nullptr;
+        std::optional<std::uint64_t> generation;
     };
     static Index& index = *new Index;
     static const auto maxBytes = std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
@@ -246,8 +249,13 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     const auto disk = inputStoreStamp(path);
     const auto size = disk.size;
     const auto stamp = disk.modified;
-    if (index.rejected && index.size == size && index.stamp == stamp) throw std::runtime_error(index.rejected);
-    if (index.size != size || index.stamp != stamp) {
+    const auto storedGeneration = index.size == size && index.stamp == stamp && index.generation && size >= EncodePipelineInputsHeader().size() ?
+        ReadPipelineInputsGeneration(path) : std::nullopt;
+    if (index.rejected && index.size == size && index.stamp == stamp) {
+        if (index.generation) setTarget(*index.generation);
+        throw std::runtime_error(index.rejected);
+    }
+    if (index.size != size || index.stamp != stamp || (storedGeneration && storedGeneration != index.generation)) {
         observeInputStore(path, disk, true);
         Index current;
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
@@ -263,8 +271,10 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
             index.size = size;
             index.stamp = stamp;
             index.rejected = reason;
+            if (previous.headerValid) index.generation = previous.generation;
             throw std::runtime_error(reason);
         };
+        if (previous.headerValid) setTarget(previous.generation);
         if (previous.present && !previous.headerValid && !previous.repairableHeader) {
             reject("could not read a compatible pipeline input store");
         }
@@ -276,15 +286,24 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         current.size = size;
         current.validBytes = previous.validBytes;
         current.stamp = stamp;
+        if (previous.headerValid) current.generation = previous.generation;
         index = std::move(current);
     }
+
+    if (!index.generation) index.generation = NewPipelineInputStoreGeneration();
+    setTarget(*index.generation);
 
     const auto refuse = [&](const char* reason) {
         return InputWriteResult{observeInputStore(path, disk, false), reason};
     };
+    const auto cutTornTail = [&] {
+        const std::array<std::uint64_t, 1> lost{*index.generation};
+        if (!MarkPipelineInputsIncomplete(path, 1u, lost)) throw std::runtime_error("could not record the loss of the store's torn tail before cutting it");
+        std::filesystem::resize_file(path, index.validBytes);
+    };
     const auto duplicate = [&] {
         if (index.size != index.validBytes) {
-            std::filesystem::resize_file(path, index.validBytes);
+            cutTornTail();
             index.size = index.validBytes;
             index.stamp = std::filesystem::last_write_time(path);
         }
@@ -326,7 +345,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         return refuse("a graphics recipe refers to a stage input the writer did not store");
     }
     if (additions.empty() && !compute && !addGraphics) return duplicate();
-    if (index.validBytes == 0) records.push_back(EncodePipelineInputsHeader());
+    if (index.validBytes == 0) records.push_back(EncodePipelineInputsHeader(*index.generation));
     for (const auto* request : additions) records.push_back(EncodePipelineInputRequest(*request));
     if (compute) records.push_back(EncodePipelineInputCompute(*compute));
     if (addGraphics) records.push_back(EncodePipelineInputGraphics(*graphics));
@@ -336,7 +355,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     if (index.validBytes > limit || bytesToWrite > limit - index.validBytes) {
         return refuse("the pipeline input store reached its size limit");
     }
-    if (size != index.validBytes) std::filesystem::resize_file(path, index.validBytes);
+    if (size != index.validBytes) cutTornTail();
 
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the pipeline input store");
@@ -449,9 +468,9 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
         const PipelineInputCompute compute{ComputePipelineInputId(input.id), input.id, PushConstantStages(stages) != 0, identity};
         const auto bytes = requestBytes(input);
         const std::array<InputRequest, 1> requests{std::make_shared<const PipelineInputRequest>(std::move(input))};
-        if (RunOnPipelineJournalWriter([requests, compute] {
-            const auto result = writeInputs(requests, &compute, nullptr);
-            if (result.refusal) reportFailure(result.refusal);
+        if (RunOnPipelineJournalWriter([requests, compute](const SetPipelineInputGeneration& setTarget) {
+            const auto result = writeInputs(requests, &compute, nullptr, setTarget);
+            if (result.refusal) throw std::runtime_error(result.refusal);
         }, bytes)) return true;
         reportFailure("the pipeline input writer was unavailable or its queue was full");
     } catch (const std::exception& error) {
@@ -628,11 +647,11 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
         auto bytes = input.recipe.size() + input.stages.size() * sizeof(PipelineInputStage) + sizeof(PipelineInputGraphics);
         for (const auto& request : requests) bytes += requestBytes(*request);
         for (const auto& stage : input.stages) bytes += stage.parameters.size() * sizeof(std::uint32_t) + stage.specialization.size() * sizeof(PipelineInputSpecialization::value_type);
-        if (!RunOnPipelineJournalWriter([input = std::move(input), requests = std::move(requests), pending = std::move(pending), write] {
-            const auto result = writeInputs(requests, nullptr, &input);
+        if (!RunOnPipelineJournalWriter([input = std::move(input), requests = std::move(requests), pending = std::move(pending), write](const SetPipelineInputGeneration& setTarget) {
+            const auto result = writeInputs(requests, nullptr, &input, setTarget);
             write->recorded = result.refusal == nullptr;
             pending->store(result.generation, std::memory_order_release);
-            if (result.refusal) reportFailure(result.refusal);
+            if (result.refusal) throw std::runtime_error(result.refusal);
         }, bytes)) reportFailure("the pipeline input writer was unavailable or its queue was full");
     } catch (const std::exception& error) {
         if (!write) lostDraws.fetch_add(1, std::memory_order_relaxed);
