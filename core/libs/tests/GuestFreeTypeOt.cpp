@@ -496,7 +496,8 @@ void Variations() {
     FT_Long nativeDesign = design;
     Require(variations.mmDesign(face, 1, &design) == FT_Set_MM_Design_Coordinates(oracle, 1, &nativeDesign), "MM design result");
     FT_Fixed nativeBlend = blend;
-    Require(variations.mmBlend(face, 1, &blend) == FT_Set_MM_Blend_Coordinates(oracle, 1, &nativeBlend), "MM blend result");
+    Require(variations.mmBlend(face, 1, &blend) == 0 && FT_Set_Var_Blend_Coordinates(oracle, 1, &nativeBlend) == 0, "MM blend result");
+    Require((face->face_flags & FT_FACE_FLAG_VARIATION) && (oracle->face_flags & FT_FACE_FLAG_VARIATION), "MM blend variation flag");
     Require(FT_Done_Face(oracle) == 0 && FT_Done_FreeType(native) == 0, "release native variation face and library");
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release variation face and library");
 }
