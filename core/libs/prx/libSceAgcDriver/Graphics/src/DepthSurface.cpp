@@ -2074,6 +2074,34 @@ public:
         return texture != nullptr && std::any_of(textures.begin(), textures.end(), [&](const auto& entry) { return entry.second.get() == texture; });
     }
 
+    VkImageAspectFlags PendingClearAspects() const {
+        VkImageAspectFlags aspects = pendingClear;
+        if (!sampling.refusal.empty()) return aspects;
+        if (clearPending || clearGeneration != 0u) aspects |= clearAspects;
+        if (stencilClearGeneration != 0u) aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        return aspects;
+    }
+
+    void NoteClearRaised(VkImageAspectFlags before) const {
+        if ((PendingClearAspects() & ~before) != 0u) noteDepthProducer();
+    }
+
+    std::pair<std::uint64_t, std::uint64_t> ClearedPlaneRange(bool stencil) const {
+        const std::size_t index = stencil ? 2u : 0u;
+        if (samplingActive && index < sampling.initial.size()) return {sampling.initial[index].address, sampling.initial[index].address + sampling.initial[index].bytes};
+        if (stencil) return target.stencilAddress != 0u ? staleStencilRange(*this) : std::pair<std::uint64_t, std::uint64_t>{};
+        return {target.address, target.address + MirrorBytes()};
+    }
+
+    bool ClearPendingIn(std::uint64_t begin, std::uint64_t end) const {
+        const auto aspects = PendingClearAspects();
+        const auto touches = [&](bool stencil) {
+            const auto [first, last] = ClearedPlaneRange(stencil);
+            return first < last && first < end && begin < last;
+        };
+        return ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && touches(false)) || ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && touches(true));
+    }
+
     std::vector<bool> StaleUnitsIn(std::uint64_t planeBytes, std::uint64_t begin, std::uint64_t end) const {
         std::vector<bool> units(staleUnits.size(), false);
         const auto plane = target.address;
@@ -5176,14 +5204,19 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
 }
 
 template <typename Surface>
-static bool holdsPendingResults(const Surface& surface) {
-    const bool pending = surface.clearPending || surface.pendingClear != 0u || surface.AnyStale() || surface.stencilStale || surface.stencilFill.has_value() || surface.depthFill.has_value();
-    return surface.active->load(std::memory_order_acquire) && !surface.retired && pending;
+static bool liveSurface(const Surface& surface) {
+    return surface.active->load(std::memory_order_acquire) && !surface.retired;
+}
+
+template <typename Surface>
+static bool holdsStaleResults(const Surface& surface) {
+    return surface.AnyStale() || surface.stencilStale || surface.stencilFill.has_value() || surface.depthFill.has_value();
 }
 
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes) {
+    const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return holdsPendingResults(*surface) && surface->Overlaps(address, bytes); });
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return liveSurface(*surface) && ((holdsStaleResults(*surface) && surface->Overlaps(address, bytes)) || surface->ClearPendingIn(address, end)); });
 }
 
 template <typename Surface>
@@ -5192,12 +5225,11 @@ static bool flushesResultsIn(const Surface& surface, std::uint64_t begin, std::u
         const auto [stencilBegin, stencilEnd] = staleStencilRange(surface);
         if (stencilBegin < end && begin < stencilEnd) return true;
     }
-    const bool pendingDepthClear = surface.clearPending || (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
-    if (!pendingDepthClear && !surface.AnyStale()) return false;
+    if (!surface.AnyStale()) return false;
     const auto plane = surface.target.address;
     const auto planeBytes = surface.MirrorBytes();
     if (plane >= end || begin >= plane + planeBytes) return false;
-    return pendingDepthClear || surface.AnyStaleIn(planeBytes, begin, end);
+    return surface.AnyStaleIn(planeBytes, begin, end);
 }
 
 void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries) {
@@ -5215,11 +5247,12 @@ void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries) {
     }
     std::lock_guard lock(surfacesMutex());
     for (const auto& surface : surfaces()) {
-        const bool pendingDepthClear = (surface->clearPending || (surface->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) && holdsPendingResults(*surface);
+        const bool clearing = liveSurface(*surface) && surface->PendingClearAspects() != 0u;
         const auto check = [&](DepthResultsQuery& query) {
-            if (!query.over && query.begin < query.end && (pendingDepthClear || !surface->ViewsImage(query.sampled)) && flushesResultsIn(*surface, query.begin, query.end)) query.over = true;
+            if (query.over || query.begin >= query.end) return;
+            if ((clearing && surface->ClearPendingIn(query.begin, query.end)) || (!surface->ViewsImage(query.sampled) && flushesResultsIn(*surface, query.begin, query.end))) query.over = true;
         };
-        if (pendingDepthClear) {
+        if (clearing) {
             for (auto& query : queries) check(query);
         } else if (surface->AnyStale() || surface->stencilStale) {
             for (const auto index : candidates) check(queries[index]);
@@ -5582,6 +5615,7 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
             if (surface->target.stencilAddress != 0u) surface->sampling.Refuse("native multisample depth HTILE mask clear of a stencil surface is not implemented");
             else if (nativeBytes != bytes || nativeBytes < metadata.bytes || !GuestMemory::Accessible(reinterpret_cast<const void*>(metadata.address), metadata.bytes) || !GuestMemory::Watched(metadata.address, metadata.bytes)) surface->sampling.Refuse("native multisample depth incomplete or unproven fast-clear transition is not implemented");
             else {
+                const auto before = surface->PendingClearAspects();
                 surface->clearGeneration = 0u;
                 surface->clearFillFloor = 0u;
                 surface->clearPending = true;
@@ -5590,6 +5624,7 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
                 surface->clearPattern.reset();
                 surface->clearFillNote = 0u;
                 surface->clearStored = false;
+                surface->NoteClearRaised(before);
                 completionCandidate = true;
             }
             existing = true;
@@ -5961,6 +5996,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
                     const auto* recorder = RecorderFor(surface->context);
                     const auto refill = surface->stencilClearGeneration != 0u && surface->stencilClearValue == value && surface->stencilFillNote == 0u && recorder != nullptr ? fillNoteAfter(*recorder, plane, surface->stencilFillFloor, *value * 0x01010101u) : 0u;
                     const auto priorFloor = surface->stencilFillFloor;
+                    const auto before = surface->PendingClearAspects();
                     if (refill != 0u) surface->stencilFillNote = refill;
                     else {
                         surface->stencilClearGeneration = GuestMemory::CollectWritesUncached(plane.address, plane.bytes);
@@ -5969,6 +6005,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
                         surface->stencilFillFloor = recorder != nullptr ? recorder->NewestWriteNote(plane.address, plane.bytes) : 0u;
                         surface->stencilStored = GuestMemory::StoredAllSince_nid_no_patch(plane.address, plane.bytes, plane.generation);
                     }
+                    surface->NoteClearRaised(before);
                 }
             }
         }
@@ -5981,6 +6018,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
                 const auto* recorder = RecorderFor(surface->context);
                 const auto refill = surface->clearGeneration != 0u && surface->clearPattern == pattern && surface->clearFillNote == 0u && recorder != nullptr ? fillNoteAfter(*recorder, metadata, surface->clearFillFloor, pattern) : 0u;
                 const auto priorFloor = surface->clearFillFloor;
+                const auto before = surface->PendingClearAspects();
                 if (surface->clearPending || (surface->clearGeneration != 0u && !surface->clearPattern.has_value())) {
                     surface->clearPending = false;
                     surface->clearCompletionQueued = false;
@@ -6008,6 +6046,7 @@ void NoteDepthMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
                     surface->clearFillFloor = recorder != nullptr ? recorder->NewestWriteNote(metadata.address, metadata.bytes) : 0u;
                     surface->clearStored = GuestMemory::StoredAllSince_nid_no_patch(metadata.address, metadata.bytes, metadata.generation);
                 }
+                surface->NoteClearRaised(before);
             }
             continue;
         }

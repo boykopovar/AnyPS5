@@ -2780,9 +2780,18 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
     const bool htileFill = fill == PlaneFill::Htile || fill == PlaneFill::Both;
     const bool stencilFill = fill == PlaneFill::Stencil || fill == PlaneFill::Both;
     const std::uint8_t stencilValue = one ? 0x11u : 0u;
+    const auto pendingAt = [&](std::uint64_t address) {
+        std::array<DepthResultsQuery, 1> query{{{address, address + 4u, texture.get()}}};
+        DepthSurfacesPendingResultsOverlap(query);
+        Require(query[0].over == DepthSurfacePendingResultsOverlap(address, 4u), "the batched and single depth producer queries disagree over a native multisample plane");
+        return query[0].over;
+    };
+    const auto outside = metadata.Address() + 32768u;
     if (fill != PlaneFill::None) {
         const DepthRaster replace(context, target, view, StencilUse{VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0xc3u});
         sample(fetch, &replace, 0.125f, 0.125f);
+        const auto serial = DepthProducerSerial();
+        if (fault == PlaneFault::None) Require(!pendingAt(memory.Address()) && !pendingAt(stencil.Address()) && !pendingAt(outside), "a settled native multisample target reported pending plane results");
         if (htileFill) {
             NoteDepthMetadataFill(target.htileAddress, metadataBytes, clearWord);
             AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, setWords);
@@ -2797,7 +2806,14 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
             if (fault != PlaneFault::StencilFillUnstored && fault != PlaneFault::StencilFillStoredFirst && fault != PlaneFault::UnmappedPartialStencilFill) storeStencil();
             if (fault == PlaneFault::StencilFillCpuWrite) stencil.Data()[stencilBytes - 1u] ^= std::byte{0x01};
         }
+        if (fault == PlaneFault::None) {
+            Require(DepthProducerSerial() != serial, "a tracked HTILE or stencil plane fill did not move the depth producer serial");
+            Require(pendingAt(memory.Address()) == htileFill, "a tracked HTILE fill was not pending over the depth plane, or a stencil plane fill alone was");
+            Require(pendingAt(stencil.Address()) == stencilFill, "a tracked stencil plane fill was not pending over the stencil plane, or an HTILE fill alone was");
+            Require(!pendingAt(outside), "a tracked HTILE or stencil plane fill was pending outside its planes");
+        }
         Require(CachedSampledTexture(context, words) == texture, "a whole-plane fill replaced the sampled view of a target with a separate stencil plane");
+        if (fault == PlaneFault::None) Require(!pendingAt(memory.Address()) && !pendingAt(stencil.Address()), "a settled HTILE or stencil plane fill stayed pending");
         recorder.Sync();
         if (htileFill) sample(fetch, nullptr, 0.0f, std::nullopt);
         else sample(fetch, nullptr, 0.0f, 0.125f);

@@ -491,6 +491,32 @@ void TestCopiedHtileProvesNoClear(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+void TestPendingDepthClearKeepsOwnStencilView(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc8000000, 0xc8800000, extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    target.htileAddress = htile;
+    target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    const auto stencilView = lookup(context, {target.stencilAddress, FormatR8Uint, extent.width, extent.height});
+    Require(stencilView != nullptr, "the pending clear fixture needs the surface's own stencil view");
+    const auto over = [&](std::uint64_t address, const Texture* sampled) {
+        std::array<DepthResultsQuery, 1> query{{{address, address + 4u, sampled}}};
+        DepthSurfacesPendingResultsOverlap(query);
+        return query[0].over;
+    };
+    Require(over(target.stencilAddress, nullptr) && !over(target.stencilAddress, stencilView.get()), "the pending clear fixture needs a stale stencil plane that the surface's own stencil view reads");
+    NoteHtileDepthClear(htile, bytes);
+    Require(over(target.address, stencilView.get()), "a pending HTILE depth clear did not cover its depth plane");
+    Require(!over(target.stencilAddress, stencilView.get()), "a pending depth-only clear refused the surface's own stencil view over its stale stencil plane");
+    Require(over(target.stencilAddress, nullptr), "a pending depth-only clear hid the stale stencil plane from a foreign view");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestFilledHtileAfterCopyClears(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{1024, 512};
@@ -1602,6 +1628,7 @@ void RunDepthSurfaceReuseTests() {
     TestD16DepthConvertEdgeCases(context);
     TestCoveringStorageOverRetiredSurfaces(context);
     TestCopiedHtileProvesNoClear(context);
+    TestPendingDepthClearKeepsOwnStencilView(context);
     TestFilledHtileAfterCopyClears(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);

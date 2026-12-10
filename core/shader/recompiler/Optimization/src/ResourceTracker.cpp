@@ -2651,12 +2651,13 @@ private:
                 }
             }
         }
+        const auto runtime = RuntimeHeapDependencies();
         for (bool marked = true; marked;) {
             marked = false;
             for (const auto& plan : m_tableColumns) {
                 for (std::size_t index = 0; index < plan.hopReads.size(); index++) {
                     const IrValue* read = plan.hopReads[index];
-                    if (std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
+                    if (runtime.contains(read) || std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
                         continue;
                     }
                     const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* pointer) {
@@ -2674,6 +2675,30 @@ private:
         }
         m_memoryUsersIndexed = false;
         m_memoryUsers.clear();
+    }
+
+    std::unordered_set<const IrValue*> RuntimeHeapDependencies() const {
+        std::unordered_set<const IrValue*> needed;
+        if (!m_bindlessHandles) {
+            return needed;
+        }
+        std::vector<const IrValue*> pending;
+        for (const auto& plan : m_tableColumns) {
+            pending.insert(pending.end(), plan.heap.begin(), plan.heap.end());
+        }
+        while (!pending.empty()) {
+            const IrValue* value = pending.back()->Resolve();
+            pending.pop_back();
+            if (!needed.insert(value).second) {
+                continue;
+            }
+            for (std::size_t argument = 0; argument < value->ArgumentCount(); argument++) {
+                if (const IrValue* operand = value->Argument(argument); operand != nullptr) {
+                    pending.push_back(operand);
+                }
+            }
+        }
+        return needed;
     }
 
     void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words) {

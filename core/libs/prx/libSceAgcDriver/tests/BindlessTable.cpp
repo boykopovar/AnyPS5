@@ -697,6 +697,19 @@ void gpuTests(const Device& device) {
     Require(staleRefused, "a slot was released twice");
     const auto fresh = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(9u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Require(Abi::SlotIndex(fresh) != retiredIndex, "a slot was reused before its retire serial completed");
+    const auto unpublished = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    Require(!table.Heap().Live(DescriptorHeap::Array::SampledImages, unpublished) && table.Heap().PendingReleases() == 1u, "a rolled back slot stayed live or waited for a retire serial");
+    const auto rolledAgain = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(10u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Require(Abi::SlotIndex(rolledAgain) == Abi::SlotIndex(unpublished) && Abi::SlotGeneration(rolledAgain) != Abi::SlotGeneration(unpublished), "a rolled back slot was not reused at once with a new generation");
+    bool staleRollbackRefused = false;
+    try {
+        table.Heap().Rollback(DescriptorHeap::Array::SampledImages, unpublished);
+    } catch (const std::runtime_error&) {
+        staleRollbackRefused = true;
+    }
+    Require(staleRollbackRefused, "a slot was rolled back through a stale generation");
+    table.Heap().Rollback(DescriptorHeap::Array::SampledImages, rolledAgain);
     table.Publish(recorder);
     Require(table.Heap().PendingReleases() == 1u, "a slot was freed while its batch was open");
     auto* slotWords = reinterpret_cast<std::uint32_t*>(fixture.slotList->Bytes().data());

@@ -98,6 +98,7 @@ struct SpirvBindlessProbe {
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
+    std::uint32_t samplerUnreadable = 0;
 };
 
 struct SpirvEmitterState {
