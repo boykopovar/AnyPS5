@@ -129,11 +129,13 @@ std::string ModuleStem(std::string name, const bool windows) {
 std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames, const bool rosettaReportHostFeatures) const {
     std::vector<std::filesystem::path> paths;
     std::map<std::filesystem::path, GuestImage> discovered;
+    const auto normalizedInput = Io::NormalizePath(inputPath);
+    const auto normalizedOutput = Io::NormalizePath(outputPath);
     progress.Report({Domain::ProgressStage::Modules, {}, 0, modules.size()});
     for (auto& module : modules) {
-        const auto path = module.Path.lexically_normal();
-        if (path == inputPath.lexically_normal()) throw Domain::RelinkerException("Module path collides with the input executable: " + Io::Utf8Path(path));
-        if (path == outputPath.lexically_normal()) throw Domain::RelinkerException("Executable output would overwrite an input module: " + Io::Utf8Path(path));
+        const auto path = Io::NormalizePath(module.Path);
+        if (path == normalizedInput) throw Domain::RelinkerException("Module path collides with the input executable: " + Io::Utf8Path(path));
+        if (path == normalizedOutput) throw Domain::RelinkerException("Executable output would overwrite an input module: " + Io::Utf8Path(path));
         const auto relative = path.lexically_relative(root);
         if (relative.empty() || relative.has_root_path() || *relative.begin() == "..") throw Domain::RelinkerException("Module is outside module root: " + Io::Utf8Path(path));
         if (excludedModules.contains(Io::Utf8Path(path.filename()))) throw Domain::RelinkerException("Excluded module supplied to converter: " + Io::Utf8Path(path));
@@ -384,12 +386,12 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         }
     }
     const auto standardDirectory = [&](const std::size_t index) {
-        const auto directory = images[index].SourcePath.parent_path().lexically_normal();
-        return directory == (root / "sce_module").lexically_normal() || directory == (root / "sce_modules").lexically_normal() || directory == (root / "prx").lexically_normal();
+        const auto directory = Io::NormalizePath(images[index].SourcePath.parent_path());
+        return directory == Io::NormalizePath(root / "sce_module") || directory == Io::NormalizePath(root / "sce_modules") || directory == Io::NormalizePath(root / "prx");
     };
     const auto isRuntime = [&](const std::size_t index) {
         return (executableLoadsModules && standardDirectory(index)) ||
-            std::find(runtimeDirectories.begin(), runtimeDirectories.end(), images[index].SourcePath.parent_path().lexically_normal()) != runtimeDirectories.end();
+            std::find(runtimeDirectories.begin(), runtimeDirectories.end(), Io::NormalizePath(images[index].SourcePath.parent_path())) != runtimeDirectories.end();
     };
     std::vector<std::set<std::size_t>> importScopes(images.size());
     for (std::size_t index = 0; index < images.size(); ++index) {
@@ -619,7 +621,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (component != "$ORIGIN" && !component.starts_with("$ORIGIN/") && !component.starts_with('/')) throw Domain::RelinkerException("Guest run path must be absolute or begin with $ORIGIN");
         begin = end + 1;
     }
-    const auto outputDirectory = outputPath.parent_path().lexically_normal();
+    const auto outputDirectory = Io::NormalizePath(outputPath.parent_path());
     std::vector<GuestArtifact> artifacts;
     for (const auto index : order) {
         auto& image = images[index];
@@ -729,7 +731,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             }
         }
         const auto relativeDirectory = appDirectory(image);
-        const auto destination = outputDirectory / relativeDirectory;
+        const auto destination = outputDirectory / Io::NativePath(relativeDirectory).make_preferred();
         const auto target = destination / image.OutputName;
         if (target.lexically_normal() == outputPath.lexically_normal()) throw Domain::RelinkerException("Guest output collides with the executable output");
         Domain::GuestRuntime runtime;
@@ -751,7 +753,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (windows) output = Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, message);
         else {
             std::string guestRunPath = runPath;
-            const auto relativeRoot = outputDirectory.lexically_relative(destination.lexically_normal()).generic_string();
+            const auto relativeRoot = outputDirectory.lexically_relative(Io::NormalizePath(destination)).generic_string();
             for (std::size_t position = 0; (position = guestRunPath.find("$ORIGIN", position)) != std::string::npos;) {
                 position += 7;
                 if (position != guestRunPath.size() && guestRunPath[position] != '/' && guestRunPath[position] != ':') continue;
