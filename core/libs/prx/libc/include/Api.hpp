@@ -391,6 +391,8 @@ int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_po
 int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix(void* self, int character);
 int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character);
 void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(void* self, char* storage, std::int64_t size);
+void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(
+    void* self, const GuestLocale::LibcxxLocale* locale);
 int APS5_VABI fseek_nid_postfix(FileStream* stream, std::int64_t offset, int origin);
 std::int64_t APS5_VABI ftell_nid_postfix(FileStream* stream);
 int APS5_VABI fgetpos_nid_postfix(FileStream* stream, std::int64_t* position);
