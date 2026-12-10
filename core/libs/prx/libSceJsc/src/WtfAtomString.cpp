@@ -123,6 +123,7 @@
 #include "prx/libSceJsc/src/WtfFastMalloc.hpp"
 #include "prx/libSceJsc/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -235,8 +236,7 @@ private:
 };
 
 AtomStringTable& CurrentTable() {
-    thread_local AtomStringTable table;
-    return table;
+    return HostThreadLocal<AtomStringTable, AtomStringTable>();
 }
 
 const Jsc::WtfAbi::PersistenceAllocator& Allocator(const char* function) {
