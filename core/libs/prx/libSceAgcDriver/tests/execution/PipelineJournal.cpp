@@ -1025,7 +1025,7 @@ void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory
 }
 #endif
 
-void CompileOnlyReplayTests() {
+int CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
     using Use = AgcDriver::Graphics::PipelineJournalUse;
@@ -1042,6 +1042,7 @@ void CompileOnlyReplayTests() {
         }
         Require(refused, "a device opened the pipeline cache while the warmer held it");
     }
+    if (OpenVulkanTestDevice() == nullptr) return VulkanTestSkipped;
     Block compute(BlockBytes);
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
@@ -1135,6 +1136,7 @@ void CompileOnlyReplayTests() {
                 "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
     }
     SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    return 0;
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -1430,10 +1432,7 @@ int main(int argc, char** argv) {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
             return 0;
         }
-        if (argc >= 2 && std::string(argv[1]) == "--compile-only") {
-            CompileOnlyReplayTests();
-            return 0;
-        }
+        if (argc >= 2 && std::string(argv[1]) == "--compile-only") return CompileOnlyReplayTests();
         if (argc >= 2 && std::string(argv[1]) == "--compute-bench") {
             ComputeBenchTests();
             std::puts("pipeline journal compute bench passed");
