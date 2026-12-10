@@ -1945,6 +1945,14 @@ bool KeyForDevice(const std::vector<std::uint32_t>& key, VkDevice device) {
     return key.size() >= 3 && key[0] == 0xffffffffu && key[1] == static_cast<std::uint32_t>(handle) && key[2] == static_cast<std::uint32_t>(handle >> 32u);
 }
 
+void applyRenderOverride(State& state, const RenderOverride& renderOverride) {
+    if (renderOverride.disableCull) state.cullMode = VK_CULL_MODE_NONE;
+    if (renderOverride.disableDepthTest) state.depthTest = false;
+    if (renderOverride.disableBlend) {
+        for (auto& blend : state.blends) blend.blendEnable = VK_FALSE;
+    }
+}
+
 void planVertexInput(const Context& context, std::span<const CompiledShader> shaders, VertexInputLayout& built, std::shared_ptr<const VertexInputLayout>& retained) {
     const auto& attributes = shaders.front().program->vertexAttributes;
     if (attributes.empty()) return;
@@ -2021,7 +2029,13 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
     ValidateViewport(context, state.viewport);
     for (const auto& viewport : state.extraViewports) ValidateViewport(context, viewport);
     ValidateDepthBounds(context, state);
-    ValidateSampleMask(context, state, shaders);
+    if (const auto renderOverride = CurrentRenderOverride(); renderOverride.ChangesDrawState()) {
+        auto overridden = state;
+        applyRenderOverride(overridden, renderOverride);
+        ValidateSampleMask(context, overridden, shaders);
+    } else {
+        ValidateSampleMask(context, state, shaders);
+    }
     ValidateLeadingSamples(state, shaders);
     timer.phase(PhaseValidate);
     const auto layoutStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -5087,11 +5101,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     const State* pipelineSource = &baseState;
     if (renderOverride.ChangesDrawState()) {
         overriddenState = baseState;
-        if (renderOverride.disableCull) overriddenState->cullMode = VK_CULL_MODE_NONE;
-        if (renderOverride.disableDepthTest) overriddenState->depthTest = false;
-        if (renderOverride.disableBlend) {
-            for (auto& blend : overriddenState->blends) blend.blendEnable = VK_FALSE;
-        }
+        applyRenderOverride(*overriddenState, renderOverride);
         pipelineSource = &*overriddenState;
     }
     const State& pipelineState = *pipelineSource;
