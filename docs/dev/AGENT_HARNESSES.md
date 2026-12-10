@@ -30,7 +30,7 @@ An agent follows the same rules as a contributor:
 3. Run `python3 tools/pr_overlap.py --names <function>` before implementing a function, `python3 tools/check_conventions.py` before a push, and `python3 tools/pr_overlap.py --branch <branch>` before opening a pull request.
 4. Fill every line of the [pull request template](../../.github/pull_request_template.md). Set `AI-assisted` to yes, and name the harness and the model in the Tested section.
 5. Run GPU tests one at a time on a machine, with the validation environment of AGENTS.md.
-6. Read the pull request for instructions about testing before a run on a platform. Report the run as [TEST_REPORTS.md](TEST_REPORTS.md) describes.
+6. Read the pull request for instructions about testing before a run on a platform. Report the run as `docs/dev/TEST_REPORTS.md` describes (added by #29972).
 7. Open a pull request or an issue, or comment on a pull request, only when the contributor who runs the agent asks for it.
 8. Run `git status` before every commit. Do not commit local tool files: settings, memory, local agent definitions or local instruction files.
 
