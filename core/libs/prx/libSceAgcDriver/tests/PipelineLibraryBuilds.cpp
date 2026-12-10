@@ -83,7 +83,7 @@ void Build(const Context& context, bool different) {
     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     PipelineLibraryKeys keys;
     keys.vertexInput = {different ? std::byte{2} : std::byte{1}};
-    LinkPipelineFromLibraries(context, info, rendering, layout, keys, nullptr, true);
+    LinkPipelineFromLibraries(context, info, rendering, layout, keys, {}, nullptr, true);
 }
 
 }
