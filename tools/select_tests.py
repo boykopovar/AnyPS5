@@ -447,6 +447,51 @@ def escape(name):
     return name.replace("$", "$$").replace(":", "$:").replace(" ", "$ ")
 
 
+def ctest_failed_indices(command):
+    listing = subprocess.run(
+        [*command, "--show-only=human", "--rerun-failed", "-FA", ".*"],
+        capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    indices = re.findall(r"^  Test +# *([1-9][0-9]*): ", listing, re.MULTILINE)
+    total = re.search(r"^Total Tests: *([0-9]+)\s*\Z", listing, re.MULTILINE)
+    if total is None or len(indices) != int(total[1]) or len(set(indices)) != len(indices):
+        raise ValueError("could not read test indices from the CTest rerun listing")
+    return set(indices)
+
+
+def ctest_rerun_arguments(arguments):
+    selectors = argparse.ArgumentParser(prog="select_tests.py ctest", add_help=False, allow_abbrev=False)
+    selectors.add_argument("--rerun-failed", action="store_true")
+    value_options = (
+        ("-L", "--label-regex"),
+        ("-LE", "--label-exclude"),
+        ("-R", "--tests-regex"),
+        ("-E", "--exclude-regex"),
+        ("-I", "--tests-information"),
+        ("--tests-from-file",),
+        ("--exclude-from-file",),
+    )
+    for names in value_options:
+        selectors.add_argument(*names)
+    selectors.add_argument("-U", "--union", nargs="?")
+    value_flags = {name for names in value_options for name in names}
+    tokens = iter(arguments)
+    normalized = []
+    for argument in tokens:
+        if argument in value_flags:
+            value = next(tokens, None)
+            if value is not None:
+                argument = f"{argument}={value}"
+        normalized.append(argument)
+    selectors.add_argument("--preset", action="append", default=[])
+    selectors.add_argument("-C", "--build-config", action="append", default=[])
+    settings, remaining = selectors.parse_known_args(normalized)
+    preset_args = [f"--preset={name}" for name in settings.preset]
+    config_args = [arg for config in settings.build_config for arg in ("-C", config)]
+    index_only_selection = ["-U", "1", "-R", ".*", "-E", ".*"] if preset_args else []
+    registry_args = [*preset_args, *config_args, *index_only_selection]
+    return [*remaining, *registry_args], registry_args
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -487,21 +532,36 @@ def main(argv=None):
             parser.error(f"ctest not found: {command[0]}")
         if selection is None:
             return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
+        arguments = args.arguments
+        rerun_failed = "--rerun-failed" in arguments
+        registry_args = []
+        if rerun_failed:
+            arguments, registry_args = ctest_rerun_arguments(arguments)
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
-        if selection:
-            command.append("--no-tests=error")
         with ctest_index_file(indices) as index_file:
             if selection:
                 try:
                     listing = ctest_listing(command, "-I", index_file)
+                    names = [test["name"] for test in listing["tests"]]
+                    if collections.Counter(names) != collections.Counter(selection.values()):
+                        parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
+                    if registry_args:
+                        registry = ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file)
+                        expected = [selection[index] for index in sorted(selection, key=int)]
+                        if [test["name"] for test in registry["tests"]] != expected:
+                            parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
+                    if rerun_failed:
+                        failed_indices = ctest_failed_indices(command)
+                        selection = {index: name for index, name in selection.items() if index in failed_indices}
                 except subprocess.CalledProcessError as error:
                     parser.error(error.stderr.strip() or str(error))
                 except (ValueError, RecursionError) as error:
                     parser.error(f"could not read the CTest test listing: {error}")
-                names = [test["name"] for test in listing["tests"]]
-                if collections.Counter(names) != collections.Counter(selection.values()):
-                    parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
-            return subprocess.run([*command, *args.arguments, "-I", index_file]).returncode
+            if rerun_failed:
+                Path(index_file).write_text(CTEST_INDEX_PREFIX + ",".join(selection) + "\n", encoding="utf-8")
+            if selection:
+                command.append("--no-tests=error")
+            return subprocess.run([*command, *arguments, "-I", index_file]).returncode
     if args.command == "explain":
         try:
             graph = load_graph(args.graph)

@@ -148,8 +148,11 @@ public:
                 queues(physical, &queueCount, nullptr);
                 std::vector<VkQueueFamilyProperties> families(queueCount);
                 queues(physical, &queueCount, families.data());
-                std::uint32_t candidateFamily = 0;
-                while (candidateFamily < queueCount && (families[candidateFamily].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) ++candidateFamily;
+                std::uint32_t candidateFamily = queueCount;
+                for (std::uint32_t index = 0; index < queueCount; ++index) {
+                    if ((families[index].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) continue;
+                    if (candidateFamily == queueCount || (families[candidateFamily].timestampValidBits == 0u && families[index].timestampValidBits != 0u)) candidateFamily = index;
+                }
                 if (candidateFamily >= queueCount) continue;
                 context.physical = physical;
                 properties = candidate;
@@ -600,6 +603,8 @@ void gpuTests(const Device& device) {
     Fixture fixture(device, Records, Missing, 1u << 16u, 0u, BindlessTable::DefaultRingCapacity, Records + 3u);
     const auto& context = fixture.context;
     auto& table = *fixture.table;
+    std::array<std::shared_ptr<Buffer>, 4> results;
+    for (auto& result : results) result = std::make_shared<Buffer>(context, Threads * 4u, AddressUsage);
     Recorder recorder(context, device.Timeline());
     recorder.Activate();
     std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
@@ -623,8 +628,6 @@ void gpuTests(const Device& device) {
     fixture.order[14] = updated + 1u;
     std::memcpy(fixture.indices->Bytes().data(), fixture.order.data(), fixture.order.size() * 4u);
     const auto lateSlot = fixture.table->Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(3u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    std::array<std::shared_ptr<Buffer>, 4> results;
-    for (auto& result : results) result = std::make_shared<Buffer>(context, Threads * 4u, AddressUsage);
     const auto keptBefore = recorder.OpenKeptBytes();
     table.Publish(recorder);
     Require(recorder.OpenKeptBytes() - keptBefore == table.Totals().buckets * ShaderRecompiler::DeviceImageTableAbi::BucketBytes,
@@ -750,6 +753,8 @@ void discardTests(const Device& device) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     Fixture fixture(device, Records, Missing, 1u << 10u);
     auto& table = *fixture.table;
+    auto initial = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
@@ -758,7 +763,6 @@ void discardTests(const Device& device) {
         imageOf[record] = record % DistinctImages;
         modeOf[record] = RecordMode(record);
     }
-    auto initial = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *initial, 0x775u), Groups);
     recorder.OweHostRead();
@@ -793,7 +797,6 @@ void discardTests(const Device& device) {
         Recorder::FailNextSubmitsForTest(0u);
         Require(failed, "the injected submit failure did not fail the batch");
     }
-    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, 0x778u), Groups);
     recorder.OweHostRead();
@@ -818,6 +821,7 @@ void dedupTests(const Device& device) {
     Fixture fixture(device, Records, Missing, 1u << 10u, 0u, Ring);
     auto& table = *fixture.table;
     Require(table.RingCapacity() == Ring && table.SeenSlots() >= 64u, "the miss ring capacity was not taken from the constructor");
+    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
@@ -834,7 +838,6 @@ void dedupTests(const Device& device) {
         }
     }
     Require(missing.size() > 2u * Ring, "the test's index list touches too few missing records: " + std::to_string(missing.size()));
-    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     const auto batch = [&](std::uint32_t pc) {
         const auto before = table.Totals();
         table.Publish(recorder);
@@ -913,6 +916,12 @@ void growthTests(const Device& device) {
     }
     table.Publish(recorder);
     const auto bucketsAtFirst = table.Totals().buckets;
+    const auto publishGrowth = [&](std::uint32_t previousBuckets) {
+        const auto keptBefore = recorder.OpenKeptBytes();
+        table.Publish(recorder);
+        const auto expected = (static_cast<std::size_t>(table.Totals().buckets) + previousBuckets) * ShaderRecompiler::DeviceImageTableAbi::BucketBytes;
+        Require(recorder.OpenKeptBytes() - keptBefore == expected, "a grown bindless table publication did not charge its staging upload and the retired table to the recorder");
+    };
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x711u), Groups);
     recorder.OweHostRead();
     recorder.Submit();
@@ -927,7 +936,7 @@ void growthTests(const Device& device) {
         grownImage[record] = record % DistinctImages;
         grownMode[record] = RecordMode(record);
         if (record + 1u != Middle) continue;
-        table.Publish(recorder);
+        publishGrowth(bucketsAtFirst);
         bucketsAtMiddle = table.Totals().buckets;
         fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[1], 0x722u), Groups);
         recorder.OweHostRead();
@@ -935,7 +944,7 @@ void growthTests(const Device& device) {
         middleImage = grownImage;
         middleMode = grownMode;
     }
-    table.Publish(recorder);
+    publishGrowth(bucketsAtMiddle);
     const auto bucketsAtEnd = table.Totals().buckets;
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[2], 0x733u), Groups);
     recorder.OweHostRead();
