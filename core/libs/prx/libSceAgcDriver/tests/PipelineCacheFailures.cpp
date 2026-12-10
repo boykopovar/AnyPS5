@@ -560,7 +560,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 16> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo"};
+constexpr std::array<std::string_view, 17> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-link"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -745,6 +745,32 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         Check(creations == createdBefore + 2, "a refused seed reached the Vulkan driver");
         std::printf("%.*s: ignored the sibling, left a marker and did not look again\n", static_cast<int>(mode.size()), mode.data());
         return 0;
+    }
+    if (mode == "seed-link") {
+#ifdef _WIN32
+        Check(false, "seed-link needs symbolic links that a test user can create");
+        return 1;
+#else
+        const auto outsideRoot = root.parent_path() / (root.filename().string() + "-outside");
+        std::filesystem::remove_all(outsideRoot);
+        std::filesystem::create_directories(outsideRoot);
+        const auto outsideFolder = outsideRoot / "folder";
+        std::filesystem::rename(MakeSibling(root, context, properties, older, 4096).parent_path(), outsideFolder);
+        std::filesystem::create_directory_symlink(outsideFolder, root / older);
+        std::filesystem::create_directories(root / newer);
+        std::filesystem::create_symlink(outsideFolder / FileName(), root / newer / FileName());
+        const auto before = Read(outsideFolder / FileName());
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a sibling reached through a link out of the cache root was merged");
+        }
+        Check(Text(marker) == "none\n", "the linked siblings were not skipped");
+        Check(Read(outsideFolder / FileName()) == before, "seeding changed a file outside the cache root");
+        std::filesystem::remove_all(outsideRoot);
+        std::puts("seed-link: a linked sibling folder and a linked sibling file were not read");
+        return 0;
+#endif
     }
     if (mode == "seed-optout") {
         MakeSibling(root, context, properties, older, 4096);

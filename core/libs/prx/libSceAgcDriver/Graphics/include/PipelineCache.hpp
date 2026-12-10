@@ -61,6 +61,8 @@ private:
 
     File readFile() const;
     File readFile(const std::filesystem::path& from) const;
+    File readSibling(const std::filesystem::path& folder) const;
+    void check(File& file) const;
     void seedFromSibling();
     bool markSeeded(std::string_view note) const;
     std::optional<FileHeader> readHeader() const;

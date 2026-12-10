@@ -27,6 +27,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace AgcDriver::Graphics {
@@ -217,30 +222,134 @@ PipelineCache::File PipelineCache::readFile(const std::filesystem::path& from) c
         file.state = exists || error ? FileState::Unreadable : FileState::Missing;
         return file;
     }
+    check(file);
+    return file;
+}
+
+void PipelineCache::check(File& file) const {
     file.state = FileState::Invalid;
     if (file.contents.size() < sizeof(FileHeader)) {
         file.invalidReason = "truncated";
-        return file;
+        return;
     }
     std::memcpy(&file.header, file.contents.data(), sizeof(FileHeader));
     if (file.header.magic != FileMagic || file.header.format != FileFormat) {
         file.invalidReason = "another format";
-        return file;
+        return;
     }
     if (file.header.dataBytes != file.contents.size() - sizeof(FileHeader)) {
         file.invalidReason = "truncated";
-        return file;
+        return;
     }
     const auto data = file.Payload();
     if (ShaderRecompiler::HashBytes(data) != file.header.dataHash) {
         file.invalidReason = "checksum mismatch";
-        return file;
+        return;
     }
     if (const auto problem = payloadProblem(data, properties); problem != nullptr) {
         file.invalidReason = problem;
-        return file;
+        return;
     }
     file.state = FileState::Valid;
+}
+
+PipelineCache::File PipelineCache::readSibling(const std::filesystem::path& folder) const {
+    File file;
+    file.state = FileState::Unreadable;
+    constexpr std::size_t Prefix = sizeof(FileHeader) + sizeof(VulkanHeader);
+    std::uint64_t fileBytes = 0;
+    const auto refuse = [&](const char* reason) {
+        file.state = FileState::Invalid;
+        file.invalidReason = reason;
+        file.contents.clear();
+        return file;
+    };
+#ifdef _WIN32
+    std::error_code error;
+    const auto nativeFolder = hostPath(folder, error);
+    if (error) return file;
+    const auto directory = CreateFileW(nativeFolder.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) file.state = FileState::Missing;
+        return file;
+    }
+    struct Close { HANDLE handle; ~Close() { CloseHandle(handle); } } closeDirectory{directory};
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if (!GetFileInformationByHandleEx(directory, FileAttributeTagInfo, &tag, sizeof(tag))) return file;
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return refuse("its folder is a link or not a directory");
+    const auto nativeFile = hostPath(folder / path.filename(), error);
+    if (error) return file;
+    const auto handle = CreateFileW(nativeFile.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) file.state = FileState::Missing;
+        return file;
+    }
+    Close closeFile{handle};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag))) return file;
+    if ((tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 || GetFileType(handle) != FILE_TYPE_DISK) return refuse("not a regular file");
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0) return file;
+    fileBytes = static_cast<std::uint64_t>(size.QuadPart);
+    const auto read = [&](std::byte* to, std::size_t bytes) {
+        while (bytes != 0) {
+            DWORD count = 0;
+            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, MAXDWORD));
+            if (!ReadFile(handle, to, chunk, &count, nullptr) || count == 0) return false;
+            to += count;
+            bytes -= count;
+        }
+        return true;
+    };
+#else
+    const int directory = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) {
+        if (errno == ENOENT) file.state = FileState::Missing;
+        if (errno == ELOOP || errno == ENOTDIR) return refuse("its folder is a link or not a directory");
+        return file;
+    }
+    const int descriptor = ::openat(directory, path.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const int openError = errno;
+    ::close(directory);
+    if (descriptor < 0) {
+        if (openError == ENOENT) file.state = FileState::Missing;
+        if (openError == ELOOP) return refuse("not a regular file");
+        return file;
+    }
+    struct Close { int descriptor; ~Close() { ::close(descriptor); } } closeFile{descriptor};
+    struct stat status{};
+    if (::fstat(descriptor, &status) != 0) return file;
+    if (!S_ISREG(status.st_mode)) return refuse("not a regular file");
+    if (status.st_size < 0) return file;
+    fileBytes = static_cast<std::uint64_t>(status.st_size);
+    const auto read = [&](std::byte* to, std::size_t bytes) {
+        while (bytes != 0) {
+            const auto count = ::read(descriptor, to, bytes);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return false;
+            to += count;
+            bytes -= static_cast<std::size_t>(count);
+        }
+        return true;
+    };
+#endif
+    if (fileBytes > file.contents.max_size()) return refuse("larger than this host can hold");
+    file.contents.resize(static_cast<std::size_t>(std::min<std::uint64_t>(fileBytes, Prefix)));
+    if (!read(file.contents.data(), file.contents.size())) {
+        file.contents.clear();
+        return file;
+    }
+    if (file.contents.size() < sizeof(FileHeader)) return refuse("truncated");
+    std::memcpy(&file.header, file.contents.data(), sizeof(FileHeader));
+    if (file.header.magic != FileMagic || file.header.format != FileFormat) return refuse("another format");
+    if (file.header.dataBytes != fileBytes - sizeof(FileHeader)) return refuse("truncated");
+    if (const auto problem = payloadProblem(std::span<const std::byte>(file.contents).subspan(sizeof(FileHeader)), properties); problem != nullptr) return refuse(problem);
+    const auto prefix = file.contents.size();
+    file.contents.resize(static_cast<std::size_t>(fileBytes));
+    if (!read(file.contents.data() + prefix, file.contents.size() - prefix)) {
+        file.contents.clear();
+        return file;
+    }
+    check(file);
     return file;
 }
 
@@ -286,14 +395,14 @@ void PipelineCache::seedFromSibling() try {
         const auto folder = it->path().filename();
         const auto& key = folder.native();
         if (key.size() != 16 || key.find_first_not_of(hexDigits) != key.npos || folder == own.filename()) continue;
-        const bool directory = it->is_directory(entryError);
+        const auto kind = it->symlink_status(entryError).type();
         if (entryError == std::errc::no_such_file_or_directory) continue;
         if (entryError) return;
-        if (!directory) continue;
+        if (kind != std::filesystem::file_type::directory) continue;
         const auto candidate = root / folder / path.filename();
         const auto nativeCandidate = hostPath(candidate, entryError);
         if (entryError) return;
-        const auto status = std::filesystem::status(nativeCandidate, entryError);
+        const auto status = std::filesystem::symlink_status(nativeCandidate, entryError);
         if (status.type() == std::filesystem::file_type::not_found) continue;
         if (entryError) return;
         if (status.type() != std::filesystem::file_type::regular) continue;
@@ -310,7 +419,7 @@ void PipelineCache::seedFromSibling() try {
         markSeeded("none");
         return;
     }
-    auto file = readFile(newest);
+    auto file = readSibling(newest.parent_path());
     if (file.state != FileState::Valid) {
         std::fprintf(stderr, "[pipeline-cache] not seeding from %s: %s\n", newest.string().c_str(), file.state == FileState::Invalid ? file.invalidReason : "unreadable");
         if (file.state == FileState::Invalid) markSeeded("refused " + newest.parent_path().filename().string());
