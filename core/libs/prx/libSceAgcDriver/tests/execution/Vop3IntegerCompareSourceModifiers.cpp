@@ -192,7 +192,7 @@ constexpr std::uint32_t CmpxExpected[Rows][Cases] = {
 alignas(256) constexpr std::array<std::uint32_t, 84> FullCode{
     0x34020084u, 0x34060086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xd48b0314u, 0x40020b04u, 0xd501000au, 0x00510280u,
     0xd4ab0314u, 0x20020b04u, 0xd501000bu, 0x00510280u, 0xd4830114u, 0x40020b04u, 0xd501000cu, 0x00510280u, 0xd4c30214u,
-    0x20020b04u, 0xd501000du, 0x00510280u, 0xd4a30114u, 0x60020d04u, 0xd501000eu, 0x00510280u, 0xd4e30014u, 0x60020d04u,
+    0x60020b04u, 0xd501000du, 0x00510280u, 0xd4a30114u, 0x60020d04u, 0xd501000eu, 0x00510280u, 0xd4e30014u, 0x60020d04u,
     0xd501000fu, 0x00510280u, 0xd4e60314u, 0x20020d04u, 0xd5010010u, 0x00510280u, 0xd4e40214u, 0x20020d04u, 0xd5010011u,
     0x00510280u, 0xd4ad0014u, 0x40020b04u, 0xd5010012u, 0x00510280u, 0xd4850314u, 0x20020b04u, 0xd5010013u, 0x00510280u,
     0xd4aa0314u, 0x40020b04u, 0xd5010014u, 0x00510280u, 0xd4ae0114u, 0x40020b04u, 0xd5010015u, 0x00510280u, 0xd4a20114u,
@@ -203,22 +203,22 @@ alignas(256) constexpr std::array<std::uint32_t, 84> FullCode{
 };
 
 constexpr std::uint32_t FullExpected[Rows][Cases] = {
-    {0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 1u, 1u},
-    {0u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 1u, 1u},
+    {0u, 0u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
     {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
     {0u, 0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u},
     {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
-    {0u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
     {0u, 0u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 1u, 1u, 0u, 1u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 1u, 1u},
-    {0u, 0u, 1u, 0u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
-    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 1u, 1u},
+    {0u, 0u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 1u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 140> SgprCode{
@@ -354,7 +354,7 @@ constexpr const char* Names[7][Cases] = {
         "v_cmp_le_i16_e64 abs0 abs1 neg1",
         "v_cmp_le_u16_e64 abs0 abs1 neg0",
         "v_cmp_le_i32_e64 abs0 neg1",
-        "v_cmp_le_u32_e64 abs1 neg0",
+        "v_cmp_le_u32_e64 abs1 neg0 neg1",
         "v_cmp_le_i64_e64 abs0 neg0 neg1",
         "v_cmp_le_u64_e64 neg0 neg1",
         "v_cmp_ge_u64_e64 abs0 abs1 neg0",
