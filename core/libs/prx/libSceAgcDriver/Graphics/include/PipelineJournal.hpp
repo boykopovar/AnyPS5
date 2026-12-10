@@ -95,6 +95,7 @@ void FlushPipelineJournal();
 void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout = std::chrono::seconds(60));
 struct JournalPipelineRecipes {
     std::uint64_t sourceVersion = 0;
+    std::uint64_t device = 0;
     std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
     std::set<std::vector<std::byte>> graphics;
 };

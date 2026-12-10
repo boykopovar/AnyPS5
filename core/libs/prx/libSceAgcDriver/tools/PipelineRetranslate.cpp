@@ -362,6 +362,13 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
                                           const std::filesystem::path& sourcePath, VulkanDevice& device,
                                           unsigned workers, const std::function<bool()>& cancelled) {
     if (!source.headerValid) throw std::runtime_error("the source pipeline input store is incompatible");
+    const auto existingJournalPath = Graphics::PipelineJournalDirectory() / "pipelines.journal";
+    if (std::filesystem::exists(existingJournalPath)) {
+        const auto existingJournal = Graphics::ReadJournalPipelineRecipes(existingJournalPath);
+        if (!existingJournal || existingJournal->device != device.JournalDeviceFingerprint()) {
+            throw std::runtime_error("the target pipeline journal is unreadable or belongs to another device");
+        }
+    }
     if (!device.BindPipelineJournal()) throw std::runtime_error("the target pipeline journal could not be bound");
     const auto outputPath = Graphics::PipelineInputsPath();
     const auto existing = Graphics::ReadPipelineInputs(outputPath, {}, Graphics::PipelineInputReadMode::Metadata);
