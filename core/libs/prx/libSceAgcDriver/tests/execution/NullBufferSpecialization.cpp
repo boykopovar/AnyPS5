@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <span>
 #include <string>
@@ -44,11 +45,24 @@ constexpr std::array<std::uint32_t, 9> AtomicCode(std::uint32_t marker) {
     return {0x34020082u, 0x7e040285u, 0xe0c85000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
 }
 
+constexpr std::array<std::uint32_t, 9> AtomicOrCode(std::uint32_t marker) {
+    return {0x34020082u, 0x7e040285u, 0xe0e85000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
+}
+
+constexpr std::array<std::uint32_t, 8> RawCode(std::uint32_t marker) {
+    return {0x34020082u, 0xe0302000u, 0x80000200u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
+}
+
+constexpr std::uint32_t RawStride = 16u;
+alignas(256) std::array<std::uint32_t, Lanes * RawStride / 4u> RawInput{};
+
 enum class Mode { Direct, Captured, Prepared };
 
 alignas(256) constexpr std::array Codes{LoadCode(0u), LoadCode(1u), LoadCode(2u), LoadCode(3u), LoadCode(4u), LoadCode(5u)};
 alignas(256) constexpr std::array VectorCodes{VectorCode(8u), VectorCode(9u), VectorCode(10u)};
 alignas(256) constexpr std::array AtomicCodes{AtomicCode(12u), AtomicCode(13u), AtomicCode(14u)};
+alignas(256) constexpr std::array RawCodes{RawCode(16u), RawCode(17u), RawCode(18u)};
+alignas(256) constexpr std::array AtomicOrCodes{AtomicOrCode(20u), AtomicOrCode(21u), AtomicOrCode(22u)};
 
 std::array<std::uint32_t, 4> Descriptor(const void* data, std::uint32_t records, std::uint32_t format, std::uint32_t stride = 0u) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -165,6 +179,45 @@ void NullFormattedVector(AgcDriver::VulkanDevice& device, Mode mode) {
     for (const auto& outcome : outcomes) Require(outcome.pipeline == outcomes.front().pipeline && outcome.spirv == outcomes.front().spirv, "null V#s with other DST_SELs or formats made different xyzw modules");
 }
 
+bool RuntimeRawField(const char* group) {
+    return std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv(group) == nullptr;
+}
+
+std::array<std::uint32_t, 4> StridedRawDescriptor() {
+    const auto address = reinterpret_cast<std::uintptr_t>(RawInput.data());
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (RawStride << 16u), Lanes, 0x00005204u};
+}
+
+void NullRawReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
+    const auto& code = RawCodes[static_cast<std::size_t>(mode)];
+    const bool word1 = RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE");
+    const bool word3 = RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT");
+    const auto expect = [&](const std::array<std::uint32_t, 4>& descriptor, const std::string& name) {
+        for (std::uint32_t index = 0; index < RawInput.size(); ++index) RawInput[index] = Pattern(index) ^ 0x5a5a5a5au;
+        auto outcome = Dispatch(device, code, descriptor, name, mode);
+        const bool present = descriptor[2] != 0u && (descriptor[0] != 0u || (descriptor[1] & 0xffffu) != 0u);
+        const auto stride = (descriptor[1] >> 16u) & 0x3fffu;
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            Require(Input[lane] == Pattern(lane) && RawInput[lane] == (Pattern(lane) ^ 0x5a5a5a5au), name + ": a load changed its backing memory");
+            const auto expected = present ? RawInput[lane * stride / 4u] : 0u;
+            Require(Output[lane] == expected, name + ": lane " + std::to_string(lane) + " buffer_load_dword idxen is " + Hex(Output[lane]) + ", expected " + Hex(expected));
+        }
+        return outcome;
+    };
+    const auto same = [](const Outcome& left, const Outcome& right) { return left.pipeline == right.pipeline && left.spirv == right.spirv; };
+    const auto plain = expect(Descriptor(RawInput.data(), Lanes * RawStride, Format32UInt), "raw read-only bound V# without a stride");
+    const auto strided = expect(StridedRawDescriptor(), "raw read-only bound V# with a stride of 16 and dword 3 0x5204");
+    Require(same(strided, plain) == (word1 && word3), std::string("raw read-only: the two bound V#s ") + (word1 && word3 ? "got different modules although the slot's dword 1 and dword 3 are read at run time" : "shared a module although dword 1 or dword 3 is a specialization constant"));
+    for (const auto& [descriptor, name] : {std::pair{GameNull, std::string("raw read-only null V#")}, std::pair{ZeroNull, std::string("raw read-only zero V#")}, std::pair{Descriptor(nullptr, InputBytes, Format32UInt), std::string("raw read-only zero address with records")}, std::pair{Descriptor(RawInput.data(), 0u, Format32UInt), std::string("raw read-only zero records with backing memory")}}) {
+        const auto absent = expect(descriptor, name);
+        Require(same(absent, plain) == word3, name + (word3 ? " did not get the module of the bound V# without a stride although the slot's dword 3 is read at run time and its dword 1 fields are 0 in both" : " got the module of the bound V# without a stride although the slot's dword 3 is a specialization constant"));
+        Require(same(absent, strided) == (word1 && word3), name + (word1 && word3 ? " did not get the module of the strided bound V# although the slot's dword 1 and dword 3 are read at run time" : " got the module of the strided bound V# although dword 1 or dword 3 is a specialization constant"));
+    }
+    const auto again = expect(StridedRawDescriptor(), "raw read-only strided bound V# after the null ones");
+    Require(same(again, strided), "raw read-only: the strided bound slot changed modules after a null V#");
+    std::printf("null buffer specialization: a raw read-only slot, null and bound (dword 1 %s, dword 3 %s): %s\n", word1 ? "at run time" : "a constant", word3 ? "at run time" : "a constant", word1 && word3 ? "one module" : "more than one module");
+}
+
 void NullAtomic(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto& code = AtomicCodes[static_cast<std::size_t>(mode)];
     static_cast<void>(Dispatch(device, code, Descriptor(Input.data(), InputBytes, Format32UInt), "bound atomic", mode));
@@ -181,6 +234,32 @@ void NullAtomic(AgcDriver::VulkanDevice& device, Mode mode) {
     }
 }
 
+void NullBoundNullAtomicOr(AgcDriver::VulkanDevice& device, Mode mode) {
+    const auto& code = AtomicOrCodes[static_cast<std::size_t>(mode)];
+    const bool word3 = RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT");
+    const auto bound = Descriptor(Input.data(), InputBytes, Format32UInt);
+    Require((bound[0] & 3u) == 0u && (bound[2] & 3u) == 0u && ((bound[1] >> 16u) & 0x3fffu) == 0u, "atomic OR: the bound V# is not an aligned base without a stride or a size tail");
+    const auto absent = [&](const std::string& name) {
+        auto outcome = Dispatch(device, code, GameNull, name, mode);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            Require(Output[lane] == 0u, name + ": lane " + std::to_string(lane) + " returned " + Hex(Output[lane]) + ", expected 0");
+            Require(Input[lane] == Pattern(lane), name + ": lane " + std::to_string(lane) + " changed its backing memory to " + Hex(Input[lane]));
+        }
+        return outcome;
+    };
+    const auto same = [](const Outcome& left, const Outcome& right) { return left.pipeline == right.pipeline && left.spirv == right.spirv; };
+    const auto first = absent("atomic OR null V# before any bound slot");
+    const auto written = Dispatch(device, code, bound, "atomic OR bound V#", mode);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        Require(Output[lane] == Pattern(lane), "atomic OR bound V#: lane " + std::to_string(lane) + " returned " + Hex(Output[lane]) + ", expected " + Hex(Pattern(lane)));
+        Require(Input[lane] == (Pattern(lane) | 5u), "atomic OR bound V#: lane " + std::to_string(lane) + " left " + Hex(Input[lane]) + ", expected " + Hex(Pattern(lane) | 5u));
+    }
+    const auto last = absent("atomic OR null V# after the slot was bound");
+    Require(same(last, first), "atomic OR: the null V# changed modules after a dispatch bound the slot");
+    Require(same(written, first) == word3, std::string("atomic OR: the bound V# ") + (word3 ? "did not get the null V#'s module although the slot's dword 3 is read at run time and its stride, size tail and base misalignment are 0 in both" : "got the null V#'s module although the slot's dword 3 is a specialization constant"));
+    std::printf("null buffer specialization: an atomic OR slot, null, bound and null (dword 3 %s): %s\n", word3 ? "at run time" : "a constant", same(written, first) ? "one module" : "two modules");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -194,6 +273,8 @@ int main(int argc, char** argv) {
             NullThenBound(*device, mode);
             NullFormattedVector(*device, mode);
             NullAtomic(*device, mode);
+            NullRawReadOnly(*device, mode);
+            NullBoundNullAtomicOr(*device, mode);
             std::printf("null buffer specialization mode=%u passed\n", static_cast<unsigned>(mode));
         }
         std::puts("null buffer specialization tests passed");

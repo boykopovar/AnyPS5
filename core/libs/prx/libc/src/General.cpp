@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -33,6 +34,7 @@
 #else
 #include <ctime>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/uio.h>
@@ -54,6 +56,7 @@
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -216,19 +219,19 @@ std::error_code MatchNames(const std::filesystem::path& directory, std::span<Nam
     if (!stem && CaseInsensitiveDirectoryWindows(directory)) return MatchNamesWindows(directory, names);
 #endif
     std::error_code error;
-    std::filesystem::directory_iterator entry(directory, error), end;
+    std::filesystem::directory_iterator entry(directory.empty() ? std::filesystem::path(".") : directory, error), end;
     for (; !error && entry != end; entry.increment(error)) {
         const auto filename = entry->path().filename().string();
         for (auto& name : names) {
             if (name.stem) {
                 std::error_code status;
                 if (!SameRelinkedStem(filename, name.name) || !entry->is_regular_file(status) || status) continue;
-                if (!name.path || filename.size() < name.path->filename().string().size()) name.path = entry->path();
+                if (!name.path || filename.size() < name.path->filename().string().size()) name.path = directory / entry->path().filename();
                 continue;
             }
             if (!SameName(filename, name.name)) continue;
             name.ambiguous = name.ambiguous || name.path.has_value();
-            name.path = entry->path();
+            name.path = directory / entry->path().filename();
         }
     }
     return error;
@@ -367,9 +370,22 @@ std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state,
     if (provided.empty()) return std::nullopt;
     return provided.make_preferred();
 }
+bool FitsHostPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return true;
+#else
+    return path.native().size() < PATH_MAX;
+#endif
+}
+std::filesystem::path ShortHostPath(const WorkingDirectory& state, const std::filesystem::path& path) {
+    if (FitsHostPath(path)) return path;
+    const auto relative = path.lexically_relative(state.root);
+    return relative.empty() || *relative.begin() == ".." ? path : relative;
+}
 std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::string>& names, bool module = false) {
     if (auto aliased = ResolveAlias(JoinNames(names), module)) return *aliased;
     if (auto provided = ProvidedPath(state, names)) return *provided;
+    if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, module);
     return ResolveHostPath(state.root, names, module).make_preferred();
 }
 void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names) {
@@ -600,15 +616,39 @@ int SetLongWorkingDirectory(WorkingDirectory& state, const std::filesystem::path
 }
 #endif
 
+#ifndef _WIN32
+std::filesystem::path CanonicalHostPath(const WorkingDirectory& state, std::filesystem::path resolved, std::error_code& error) {
+    if (resolved.is_absolute()) return std::filesystem::canonical(resolved, error);
+    while (!resolved.has_filename() && resolved.has_relative_path()) resolved = resolved.parent_path();
+    auto prefix = resolved;
+    std::vector<std::filesystem::path> tail;
+    while (!FitsHostPath(state.root / prefix) && prefix.has_parent_path()) {
+        tail.push_back(prefix.filename());
+        prefix = prefix.parent_path();
+    }
+    auto canonical = std::filesystem::canonical(state.root / prefix, error);
+    for (auto name = tail.rbegin(); !error && name != tail.rend(); ++name) {
+        prefix /= *name;
+        const auto status = std::filesystem::symlink_status(prefix, error);
+        if (!error && !std::filesystem::exists(status)) error = std::make_error_code(std::errc::no_such_file_or_directory);
+        if (!error && std::filesystem::is_symlink(status)) error = std::make_error_code(std::errc::filename_too_long);
+        canonical /= *name;
+    }
+    return canonical;
+}
+#endif
+
 int SetWorkingDirectory(WorkingDirectory& state, const std::filesystem::path& resolved) {
     std::error_code error;
-    const auto canonical = std::filesystem::canonical(resolved, error);
 #ifdef _WIN32
+    const auto canonical = std::filesystem::canonical(resolved, error);
     if (error) return SetLongWorkingDirectory(state, resolved, error);
-#else
-    if (error) return DirectoryFailure(error);
-#endif
     if (!std::filesystem::is_directory(canonical, error)) return error ? DirectoryFailure(error) : 20;
+#else
+    const auto canonical = CanonicalHostPath(state, resolved, error);
+    if (error) return DirectoryFailure(error);
+    if (!std::filesystem::is_directory(ShortHostPath(state, canonical), error)) return error ? DirectoryFailure(error) : 20;
+#endif
     auto relative = canonical.lexically_relative(state.root);
 #ifdef _WIN32
     if (relative.empty() || *relative.begin() == "..") {
@@ -918,10 +958,12 @@ static std::filesystem::path ResolveLocked(const char* path, bool module, bool a
 }
 
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     return ResolveLocked(path, false, false);
 }
 
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module) {
+    const RestoreErrno restore;
     return ResolveLocked(path, module, true);
 }
 
@@ -959,36 +1001,68 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
     return true;
 }
 
+static bool WatchedWritable(std::uintptr_t address, std::uintptr_t* end) {
+#ifdef __APPLE__
+    const int protection = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(address, *end, end);
+    return protection >= 0 && (protection & PROT_WRITE) != 0;
+#else
+#ifdef _WIN32
+    constexpr std::uintptr_t page = 0x4000;
+    std::uint32_t protection = 0;
+    if (GuestArena::GuestArenaProtection_nid_postfix(address, &protection)) {
+        *end = std::min(*end, (address & ~(page - 1)) + page);
+        return (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+#endif
+    std::uintptr_t trapped = 0;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(address, 1,
+        [](void* context, std::uintptr_t, std::uintptr_t runEnd) { *static_cast<std::uintptr_t*>(context) = runEnd; }, &trapped);
+    *end = std::min(*end, trapped);
+    return trapped != 0;
+#endif
+}
+
+static bool WritableRun(std::uintptr_t address, std::uintptr_t* end) {
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
+        (memory.Protect & PAGE_GUARD) != 0) return false;
+    *end = std::min(*end, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+    return (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 || WatchedWritable(address, end);
+#elif defined(__linux__)
+    const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
+    if (!mapping) return false;
+    *end = std::min(*end, static_cast<std::uintptr_t>(mapping->end));
+    return mapping->writable || WatchedWritable(address, end);
+#elif defined(__APPLE__)
+    mach_vm_address_t region = address;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    const auto result = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+        reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (result != KERN_SUCCESS || region > address) return false;
+    *end = std::min(*end, static_cast<std::uintptr_t>(region + size));
+    return (info.protection & VM_PROT_WRITE) != 0 || WatchedWritable(address, end);
+#else
+    throw std::runtime_error("GuestWritable: no checked write is available on this host");
+#endif
+}
+
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes) {
     const RestoreErrno restore;
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
     for (auto address = start; address < start + bytes;) {
-#ifdef _WIN32
-        MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
-            (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
-#elif defined(__linux__)
-        const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
-        if (!mapping || !mapping->writable) return false;
-        address = mapping->end;
-#elif defined(__APPLE__)
-        mach_vm_address_t region = address;
-        mach_vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info{};
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
-        const auto result = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-            reinterpret_cast<vm_region_info_t>(&info), &count, &object);
-        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-        if (result != KERN_SUCCESS || region > address || (info.protection & VM_PROT_WRITE) == 0) return false;
-        address = region + size;
-#else
-        throw std::runtime_error("GuestWritable: no checked write is available on this host");
-#endif
+        auto end = start + bytes;
+        if (!WritableRun(address, &end)) {
+            end = start + bytes;
+            if (!WritableRun(address, &end)) return false;
+        }
+        address = end;
     }
     return true;
 }
@@ -1151,12 +1225,14 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
 }
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     auto resolved = ResolveLocked(path, false, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
 }
 
 extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     auto resolved = ResolveLocked(path, true, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
@@ -1224,7 +1300,11 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
         auto& state = Directories();
         std::lock_guard lock(state.mutex);
         std::error_code error;
+#ifdef _WIN32
         if (!IsDirectory(state.current, error)) {
+#else
+        if (!std::filesystem::is_directory(ShortHostPath(state, state.current), error)) {
+#endif
             errno = error ? DirectoryFailure(error) : 2; return nullptr;
         }
         const auto relative = state.current.lexically_relative(state.root);

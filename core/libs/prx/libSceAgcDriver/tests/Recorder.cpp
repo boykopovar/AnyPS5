@@ -1157,8 +1157,9 @@ void copiedWriteBackTests(const Device& device, Recorder& recorder) {
     context.hostImportAlignment = 0;
     context.dmaBufImport = false;
     recorder.Sync();
-    alignas(4096) static std::uint32_t block[1024];
-    std::memset(block, 0, sizeof(block));
+    alignas(4096) static std::array<std::uint32_t, 1024> storage;
+    storage.fill(0);
+    auto* const block = storage.data() + 64;
     const auto address = reinterpret_cast<std::uint64_t>(block);
     ShaderRecompiler::RecompileResult program;
     ShaderRecompiler::DescriptorBinding binding;
@@ -1170,6 +1171,12 @@ void copiedWriteBackTests(const Device& device, Recorder& recorder) {
     binding.guestDescriptor = {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) & 0xffffu, 1024, 0x31000000u};
     binding.bufferWritten = {true};
     program.bindings.push_back(binding);
+    auto readable = binding;
+    const auto base = reinterpret_cast<std::uint64_t>(storage.data());
+    readable.binding = 1;
+    readable.guestDescriptor = {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u) & 0xffffu, sizeof(storage), 0x31000000u};
+    readable.bufferWritten = {false};
+    program.bindings.push_back(readable);
     const CompiledShader compute{ShaderRecompiler::ShaderStage::Compute, &program, 0};
     struct Release {
         const Context& context;
@@ -1220,7 +1227,10 @@ void copiedWriteBackTests(const Device& device, Recorder& recorder) {
     const auto first = run(1);
     block[0] = 0x70;
     block[1] = 0x25;
+    storage.front() = 0x31;
+    storage.back() = 0x42;
     first->WriteBackBuffers();
+    Require(storage.front() == 0x31 && storage.back() == 0x42, "a copied write-back changed a byte outside the writable view");
     Require(block[0] == 0x70, "a copied write-back stored the shader's dword over the one the CPU wrote after the upload");
     Require(block[1] == 0x25, "a copied write-back rolled back a dword the shader never touched");
     const auto second = run(2);
@@ -13754,8 +13764,10 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
             ImportWatch decided;
             ~Restore() { SetImportWatch(context, decided); }
         } restore{base, decided};
-        for (const bool changed : {false, true}) {
-            const std::string what = std::string(changed ? "a CPU store that changed a byte" : "a CPU store that left the bytes as they were") + (imported ? " over a watched host import" : " over watched memory");
+        for (const int variant : {0, 1, 2, 3}) {
+            const bool changed = (variant & 1) != 0;
+            const bool uploaded = (variant & 2) != 0;
+            const std::string what = std::string(changed ? "a CPU store that changed a byte" : "a CPU store that left the bytes as they were") + (imported ? " over a watched host import" : " over watched memory") + (uploaded ? " an image was uploaded from" : "");
             void* block = AllocateWatched(bytes, 65536);
             if (block == nullptr) {
                 std::cout << "no write watching: unchanged CPU stamps not tested\n";
@@ -13803,6 +13815,14 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
             Require(DescribeSurface(resource).guestBytes == surfaceBytes, "(c) unexpected surface size");
             {
                 auto image = StorageTexture::Create(context, detiler, resource, 0);
+                if (uploaded) {
+                    recorder.Keep(image);
+                    image->Refresh();
+                    recorder.Submit();
+                    device.WaitQueue();
+                    recorder.Sync();
+                    Require(image->HeldBaselineBytes() != 0 && image->HeldBaselineBytes() < surfaceBytes, "(c) " + what + ": the uploaded image did not retain a compact baseline");
+                }
                 const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 const auto commands = recorder.Commands();
                 recorder.Keep(image);
@@ -13810,7 +13830,12 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                 context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-                image->MarkDirty();
+                if (uploaded) {
+                    image->MarkWholeWritten();
+                    Require(image->OriginalSnapshotBytes() == 0, "(c) " + what + ": the image written whole inside the watch keeps a guest copy of " + std::to_string(image->OriginalSnapshotBytes()) + " bytes");
+                } else {
+                    image->MarkDirty();
+                }
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> beside{{{address - 64, address - 16}, {address + surfaceBytes, address + surfaceBytes + 64}}};
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> touching{{{address - 64, address - 16}, {address + surfaceBytes - 4, address + surfaceBytes}}};
                 Require(!StorageTexture::AnyPendingOverlaps(beside) && StorageTexture::AnyPendingOverlaps(touching), "(c) " + what + ": a set of ranges beside the pending image or touching its last word was answered wrongly");
@@ -13847,6 +13872,109 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
         }
     }
     std::cout << "unchanged CPU stamps: ok\n";
+}
+
+bool rebasedBaselineTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (base.hostImportAlignment == 0) {
+        std::cout << "host imports unavailable: a baseline taken as a unit leaves the watch not tested\n";
+        return false;
+    }
+    constexpr std::size_t unit = 65536;
+    constexpr std::uint32_t side = 256;
+    constexpr std::size_t surfaceBytes = static_cast<std::size_t>(side) * side * 4;
+    constexpr std::size_t lastUnit = surfaceBytes / unit - 1;
+    const auto decided = PrepareImportWatch(base);
+    SetImportWatch(base, ImportWatch::Watch);
+    struct Restore {
+        const Context& context;
+        ImportWatch decided;
+        ~Restore() { SetImportWatch(context, decided); }
+    } restore{base, decided};
+    const auto settle = [&] {
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    for (const bool open : {false, true}) {
+        const std::string what = open ? "with a batch open" : "with the recorder idle";
+        void* block = AllocateWatched(surfaceBytes, unit);
+        if (block == nullptr) {
+            std::cout << "no write watching: a baseline taken as a unit leaves the watch not tested\n";
+            return false;
+        }
+        auto* memory = static_cast<std::uint8_t*>(block);
+        std::memset(memory, 0x5a, surfaceBytes);
+        const auto address = reinterpret_cast<std::uint64_t>(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, surfaceBytes, true, true, true);
+        }
+        struct Unregister {
+            const Context& context;
+            void* block;
+            std::uint64_t address;
+            std::size_t bytes;
+            ~Unregister() {
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(block);
+                }
+                HostImportFor(context, address, bytes);
+                ReleaseWatched(block, bytes);
+            }
+        } unregister{base, block, address, surfaceBytes};
+        AgcDriver::GuestMemory::CollectWritesUncached(address, surfaceBytes);
+        TextureDetiler detiler(base);
+        auto context = base;
+        context.detiler = &detiler;
+        GuestTextureResource resource{};
+        resource.baseAddress = address;
+        resource.width = side;
+        resource.height = side;
+        resource.mipCount = 1;
+        resource.tileMode = TextureTileMode::kR64KBX;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        Require(DescribeSurface(resource).guestBytes == surfaceBytes, "(c) unexpected surface size");
+        {
+            auto image = StorageTexture::Create(context, detiler, resource, 0);
+            recorder.Keep(image);
+            if (!AgcDriver::GuestMemory::Watched(address, surfaceBytes) || HostImportFor(context, address, surfaceBytes) == nullptr) {
+                std::cout << "the image's host import left its memory unwatched: a baseline taken as a unit leaves the watch not tested\n";
+                return false;
+            }
+            image->Refresh();
+            settle();
+            Require(image->HeldBaselineBytes() != 0 && image->HeldBaselineBytes() < surfaceBytes && image->OriginalSnapshotBytes() == 0, "(c) " + what + ": the image uploaded inside the watch did not retain a compact baseline");
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const auto commands = recorder.Commands();
+            recorder.Keep(image);
+            const VkClearColorValue value{{1.0f, 0.0f, 0.0f, 1.0f}};
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            image->MarkDirty();
+            image->WriteBack();
+            settle();
+            Require(AgcDriver::GuestMemory::Watched(address, surfaceBytes), "(c) " + what + ": the image's range left the watch before the test took a unit out");
+            if (open) static_cast<void>(recorder.Commands());
+            AgcDriver::GuestMemory::Unwatch(address + lastUnit * unit, unit);
+            Require(!AgcDriver::GuestMemory::Watched(address + lastUnit * unit, unit) && AgcDriver::GuestMemory::Watched(address, lastUnit * unit), "(c) " + what + ": the last unit did not leave the watch alone");
+            settle();
+            Require(image->OriginalSnapshotBytes() == 0, "(c) " + what + ": the image holds a guest copy of " + std::to_string(image->OriginalSnapshotBytes()) + " bytes after its unit left the watch, so its baseline is not what answers");
+            Require(!image->ChangedOutsideWatch(), "(c) " + what + ": a unit whose stored results nothing changed reports a change outside the watch");
+            memory[lastUnit * unit + 5] = static_cast<std::uint8_t>(memory[lastUnit * unit + 5] ^ 0x17u);
+            Require(image->ChangedOutsideWatch(), "(c) " + what + ": a CPU write into the unit outside the watch after the stored results is not seen");
+        }
+        recorder.Sync();
+    }
+    std::cout << "baseline taken as a unit leaves the watch: ok\n";
+    return true;
 }
 
 bool rewrittenBlockTests(const Device& device, Recorder& recorder) {
@@ -14881,8 +15009,8 @@ public:
     CoverPass(const CoverPass&) = delete;
     CoverPass& operator=(const CoverPass&) = delete;
 
-    bool Draw(Recorder& recorder) const {
-        const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{});
+    bool Draw(Recorder& recorder, bool forced = false) const {
+        const auto start = recorder.StartDrawPass(PassKey, forced, false, PassAccess{});
         const bool continued = start.continued;
         const auto commands = start.commands;
         if (!continued) {
@@ -15795,6 +15923,73 @@ void passContentsTests(const Device& device) {
     Require(cover.Draw(recorder), "an inline draw did not continue the inline pass begun after a secondary one");
     recorder.Submit();
     recorder.Sync();
+}
+
+constexpr const char* PassCloseThread = "pass close reasons";
+
+std::array<std::uint64_t, PassBreakCount> passCloses() {
+    const auto threads = AgcDriver::PerformanceTrace::ThreadTotals();
+    Require(threads.has_value(), "the trace totals cannot be read");
+    std::array<std::uint64_t, PassBreakCount> closes{};
+    for (const auto& thread : *threads) {
+        if (thread.name != PassCloseThread) continue;
+        for (const auto& entry : thread.totals) {
+            for (std::size_t i = 0; i < PassBreakCount; ++i) {
+                if (std::string_view(entry.scope) == PassBreakScopeNames[i]) closes[i] += entry.count;
+            }
+        }
+    }
+    return closes;
+}
+
+void expectClosedBy(const std::array<std::uint64_t, PassBreakCount>& before, PassBreak reason, const std::string& what) {
+    const auto after = passCloses();
+    std::string counted;
+    for (std::size_t i = 0; i < PassBreakCount; ++i) {
+        if (after[i] != before[i]) counted += std::string(" ") + PassBreakScopeNames[i] + " " + std::to_string(after[i] - before[i]);
+    }
+    for (std::size_t i = 0; i < PassBreakCount; ++i) {
+        const std::uint64_t expected = i == static_cast<std::size_t>(reason) ? 1u : 0u;
+        Require(after[i] - before[i] == expected, what + " was not counted once as " + PassBreakScopeNames[static_cast<std::size_t>(reason)] + ":" + (counted.empty() ? std::string(" nothing") : counted));
+    }
+}
+
+void passCloseReasonTests(const Device& device) {
+    using AgcDriver::PerformanceTrace;
+    Require(!PerformanceTrace::Configured(), "the pass close reason test runs with APS5_TRACE_* set");
+    PerformanceTrace::SetOverlayTotals(true);
+    PerformanceTrace::BindThread(PassCloseThread);
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    Require(!cover.Draw(recorder), "the first draw of a batch continued a pass");
+    auto before = passCloses();
+    Require(!cover.Draw(recorder, true), "a forced draw continued the open pass");
+    expectClosedBy(before, PassBreak::Forced, "the close of a pass by a forced draw");
+    before = passCloses();
+    recorder.Commands();
+    expectClosedBy(before, PassBreak::Command, "the close of a pass by a command");
+    recorder.Submit();
+    recorder.Sync();
+    recorder.CountSamples();
+    Require(!cover.Draw(recorder), "the first counted draw of a batch continued a pass");
+    bool segmentClosed = false;
+    for (int draw = 0; draw < 1024 && !segmentClosed; ++draw) {
+        recorder.EndPassSamples();
+        before = passCloses();
+        segmentClosed = !cover.Draw(recorder);
+    }
+    if (recorder.CountsSamplesInSegments()) {
+        Require(segmentClosed, "occlusion samples are counted in segments, but 1024 counted draws never closed the pass for want of a free segment");
+        expectClosedBy(before, PassBreak::Segment, "the close of a pass by a draw with no free occlusion segment");
+    } else {
+        Require(!segmentClosed, "a counted draw closed the pass for want of a free segment although occlusion samples are not counted in segments");
+        std::cout << "occlusion samples are not counted in segments: the segment close is not tested\n";
+    }
+    recorder.EndPassSamples();
+    recorder.Submit();
+    recorder.Sync();
+    PerformanceTrace::SetOverlayTotals(false);
 }
 
 void cmaskPassTests(const Device& device, Recorder& recorder) {
@@ -17032,6 +17227,110 @@ void metadataPassOverMultisampleMemoryTests(const Device& device, Recorder& reco
     }
     Require(!MultisampleColorTargetOverlaps(address, targetBytes), "a CB metadata pass over a single-sample target in a multisampled target's memory left the multisampled target guarded");
     std::cout << "CB metadata pass over a multisampled target's memory tests passed\n";
+}
+
+void recipeDrawOverMultisampleMemoryTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (!device.Graphics() || (base.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+        std::cout << "graphics or 4x color targets unavailable: a draw recorded from its recipe over multisampled memory not tested\n";
+        return;
+    }
+    constexpr std::uint32_t side = 64;
+    constexpr std::size_t bytes = 65536u;
+    constexpr std::size_t multisampledBytes = 4u * bytes;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, multisampledBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, multisampledBytes);
+#endif
+    Require(block != nullptr, "cannot allocate the recipe draw reuse block");
+    std::memset(block, 0, multisampledBytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, multisampledBytes, true, true, true);
+    }
+    TextureDetiler detiler(base);
+    auto context = base;
+    context.detiler = &detiler;
+    context.recorder = &recorder;
+    struct Unregister {
+        const Context& context;
+        Recorder& recorder;
+        void* block;
+        ~Unregister() {
+            recorder.Sync();
+            WaitForOptimizedPipelines(context.device);
+            SharedResourceCache().Clear();
+            ClearMultisampleTargets(context.device);
+            ClearCachedTextures(context.device);
+            recorder.Sync();
+            ClearCachedPipelines(context.device);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+#ifdef _WIN32
+            VirtualFree(block, 0, MEM_RELEASE);
+#else
+            std::free(block);
+#endif
+        }
+    } unregister{context, recorder, block};
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = std::vector<std::uint32_t>(std::begin(COVER_VERT_SPV), std::end(COVER_VERT_SPV));
+    vertex.variantId = 101;
+    ShaderRecompiler::RecompileResult pixel;
+    pixel.spirv = std::vector<std::uint32_t>(std::begin(COVER_FRAG_SPV), std::end(COVER_FRAG_SPV));
+    pixel.variantId = 104;
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &pixel, 0}};
+    State state{};
+    state.stages.path = ShaderPath::Vertex;
+    state.color = {address, {side, side}, VK_FORMAT_R8G8B8A8_UNORM, bytes, 0xe4u, ColorTileMode::RenderTarget, 4};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = {side, side};
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, side, side, -static_cast<float>(side), 0, 1};
+    state.scissor = {{0, 0}, {side, side}};
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    ColorTarget multisampled{};
+    multisampled.address = address;
+    multisampled.surfaceAddress = address;
+    multisampled.extent = {side, side};
+    multisampled.surfaceExtent = multisampled.extent;
+    multisampled.format = VK_FORMAT_R8G8B8A8_UNORM;
+    multisampled.elementBytes = 4;
+    multisampled.bytes = bytes;
+    multisampled.samples = 4;
+    const AgcDriver::Pm4::DrawParameters triangle{0, 3, 0, 1, 0, false};
+    const auto settle = [&] {
+        WaitForOptimizedPipelines(context.device);
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    Draw(context, state, triangle, shaders, {}, &recipe);
+    settle();
+    Require(recipe != nullptr, "the draw that reuses multisampled memory built no recipe");
+    {
+        std::lock_guard gpu(GpuMutex());
+        Require(MultisampleTargetView(context, multisampled) != VK_NULL_HANDLE, "the multisampled target has no view");
+    }
+    settle();
+    Require(MultisampleColorTargetOverlaps(address, bytes), "the multisampled target does not guard the memory the recipe's draw reuses");
+    const auto hit = DrawWithRecipe(context, state, triangle, shaders, {}, *recipe);
+    settle();
+    Require(hit.recorded, std::string("the draw over a multisampled target's memory did not replay its recipe: ") + DrawRecipeMissName(hit.miss));
+    RequireNoMultisampleColorTarget(address, bytes, "a sampled image access");
+    Require(!MultisampleColorTargetOverlaps(address, bytes), "a read behind a draw recorded from its recipe in a multisampled target's memory left the multisampled target guarded");
+    std::vector<std::byte> texels(side * side * 4);
+    ReadColorTarget(state.color, texels);
+    Require(std::ranges::all_of(texels, [](std::byte value) { return value == std::byte{0xff}; }), "a draw recorded from its recipe in a multisampled target's memory did not reach guest memory");
+    std::cout << "Draw recorded from its recipe over a multisampled target's memory tests passed\n";
 }
 
 void tiledResolveTests(const Device& device, Recorder& recorder) {
@@ -18850,6 +19149,20 @@ struct PipelineCacheFileProbe {
     }
 };
 
+std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) files.push_back(entry.path());
+    const auto cache = std::ranges::find_if(files, [](const auto& file) {
+        return file.filename().string().starts_with("vk-pipelines-") && file.extension() == ".bin";
+    });
+    Require(cache != files.end(), "the shader cache directory is missing the pipeline cache file");
+    auto lock = *cache;
+    lock += ".lock";
+    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock; }),
+        "the shader cache directory contains unexpected files alongside the pipeline cache");
+    return *cache;
+}
+
 void pipelineCacheHeaderTests(const Device& device) {
     const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-header-test-" + std::to_string(std::random_device{}()));
     Require(root.native().size() < 225, "the pipeline cache header test requires a temporary root shorter than 225 characters");
@@ -18889,20 +19202,18 @@ void pipelineCacheHeaderTests(const Device& device) {
     PipelineCacheFileProbe probe(context);
     PipelineCache cache(context, device.Properties());
     cache.SaveNow();
-    std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) files.push_back(entry.path());
-    Require(files.size() == 1 && files.front().filename().string().starts_with("vk-pipelines-"), "the long pipeline cache directory does not hold exactly one cache file");
-    Require(files.front().native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
+    const auto file = pipelineCacheFileIn(versionDirectory);
+    Require(file.native().size() > 260, "the pipeline cache header test did not exceed MAX_PATH");
     std::vector<std::byte> stored;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), stored) && !stored.empty(), "the long pipeline cache file was not persisted");
+    Require(ShaderRecompiler::ReadWholeFile(file, stored) && !stored.empty(), "the long pipeline cache file was not persisted");
     const auto creations = probe.creations.load();
     for (int repeat = 0; repeat < 3; ++repeat) cache.SaveNow();
     Require(probe.creations.load() == creations, "an unchanged long-path pipeline cache was reloaded for an idle save");
     std::vector<std::byte> after;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), after) && after == stored, "an idle save changed the long pipeline cache file");
+    Require(ShaderRecompiler::ReadWholeFile(file, after) && after == stored, "an idle save changed the long pipeline cache file");
 #ifdef _WIN32
     std::error_code lockError;
-    const auto lockNative = ShaderRecompiler::NativeCachePath_nid_no_patch(files.front(), lockError);
+    const auto lockNative = ShaderRecompiler::NativeCachePath_nid_no_patch(file, lockError);
     Require(!lockError, "could not resolve long cache path");
     struct FileLockGuard {
         HANDLE handle = INVALID_HANDLE_VALUE;
@@ -18924,7 +19235,7 @@ void pipelineCacheHeaderTests(const Device& device) {
         lockGuard.handle = INVALID_HANDLE_VALUE;
     }
     std::vector<std::byte> retained;
-    Require(ShaderRecompiler::ReadWholeFile(files.front(), retained) && retained == stored, "an unreadable long pipeline cache file was overwritten");
+    Require(ShaderRecompiler::ReadWholeFile(file, retained) && retained == stored, "an unreadable long pipeline cache file was overwritten");
 #endif
     std::cout << "long-path pipeline cache header reused without reloading\n";
 }
@@ -19015,10 +19326,7 @@ int pipelineCacheFileTests(const Device& device) {
         std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
         const auto versionDirectory = directory / version;
         Require(std::filesystem::is_directory(versionDirectory), "the current shader cache version has no directory");
-        std::vector<std::filesystem::path> found;
-        for (const auto& entry : std::filesystem::directory_iterator(versionDirectory)) found.push_back(entry.path());
-        Require(found.size() == 1 && found.front().filename().string().starts_with("vk-pipelines-"), "the current shader cache version's directory does not hold exactly one pipeline cache file");
-        return found.front();
+        return pipelineCacheFileIn(versionDirectory);
     };
     const auto contents = [](const std::filesystem::path& path) {
         std::ifstream stream(path, std::ios::binary);
@@ -21091,6 +21399,7 @@ int main(int argc, char** argv) {
             unchangedCpuStampTests(device, recorder);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--rebased-baseline-only") return rebasedBaselineTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--rewritten-blocks-only") return rewrittenBlockTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--rewritten-stale-units-only") return rewrittenStaleUnitTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--idle-writeback-race-only") {
@@ -21407,6 +21716,15 @@ int main(int argc, char** argv) {
             std::cout << "Pass contents tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pass-close-reasons-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            passCloseReasonTests(device);
+            std::cout << "Pass close reason tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--uncounted-passes-only") {
             if (!device.Graphics()) {
                 std::cout << "skipped, the test queue has no graphics\n";
@@ -21488,6 +21806,7 @@ int main(int argc, char** argv) {
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
             metadataPassOverMultisampleMemoryTests(device, recorder);
+            recipeDrawOverMultisampleMemoryTests(device, recorder);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-descriptors-only") {
@@ -21585,6 +21904,7 @@ int main(int argc, char** argv) {
         msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
         msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
         metadataPassOverMultisampleMemoryTests(device, recorder);
+        recipeDrawOverMultisampleMemoryTests(device, recorder);
         misalignedSnapshotTests(device, recorder);
         misalignedRegionTests(device, recorder);
         pendingUploadGpuCopyTests(device, recorder);
@@ -21637,6 +21957,7 @@ int main(int argc, char** argv) {
         singlePassTests(device, recorder, false);
         singlePassTests(device, recorder, true);
         unchangedCpuStampTests(device, recorder);
+        rebasedBaselineTests(device, recorder);
         rewrittenBlockTests(device, recorder);
         rewrittenStaleUnitTests(device, recorder);
         repeatedNeighbourStoreTests(device, recorder);

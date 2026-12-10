@@ -1,5 +1,6 @@
 import argparse
 import bisect
+import codecs
 import collections
 import gzip
 import heapq
@@ -10,6 +11,7 @@ import os
 import re
 import sys
 import zlib
+from io import TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -27,10 +29,11 @@ The gpu thread's busy time is the union of its retained ranges within the frame 
 and the per-slice inventories retain accumulated durations and can count overlapping work separately.
 
 A summary file written by APS5_TRACE_SUMMARY_EVERY (aps5-summary.jsonl, or any .jsonl) is digested as a table with
-one row per interval and a text sparkline of the frame p99 and of the GPU busy time per present; the lines of
-window captures in the same file are skipped."""
+one row per interval and a text sparkline of the frame p99, of the GPU busy time per present and, when the lines
+carry it, of the process CPU time per present; the lines of window captures in the same file are skipped."""
 
 RAMP = "._:-=+*#%@"
+MISSING = "?"
 INTERVAL_IDENTITY_STRINGS = ("commit", *CONTEXT, *OPTIONAL_STRINGS)
 INTERVAL_IDENTITY_KEYS = (*INTERVAL_IDENTITY_STRINGS, *OPTIONAL_INTEGERS, "dirty", "env")
 ALLOCATION_POOLS = ("buffer_pool", "reference_storage", "staging_shadow", "host_import")
@@ -126,6 +129,26 @@ def is_wait(name):
 def metric_rank(entry):
     name, value = entry
     return -value, name
+
+
+CPU_FIELDS = ("process_cpu_ms_per_present", "thread_cpu_ms_per_present")
+
+
+def validate_cpu(record):
+    if "process_cpu_ms_per_present" in record:
+        interval_number(record["process_cpu_ms_per_present"], "process_cpu_ms_per_present")
+    threads = record.get("thread_cpu_ms_per_present", {})
+    if not isinstance(threads, dict):
+        raise ValueError("thread_cpu_ms_per_present must be an object")
+    for name, value in threads.items():
+        interval_number(value, f"thread_cpu_ms_per_present.{name}")
+
+
+def thread_cpu_text(record):
+    threads = record.get("thread_cpu_ms_per_present")
+    if not threads:
+        return None
+    return "Thread CPU (ms per present): " + ", ".join(f"{markdown_text(name)} {value:.1f}" for name, value in sorted(threads.items(), key=metric_rank))
 
 
 def _event_value(value, label, index):
@@ -249,8 +272,11 @@ class Trace:
 
 
 def load_trace(path):
-    opener = gzip.open if str(path).lower().endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig") as handle:
+    compressed = str(path).lower().endswith(".gz")
+    opener = gzip.open if compressed else open
+    with opener(path, "rb") as source, TextIOWrapper(source, encoding="utf-8-sig") as handle:
+        if not compressed and source.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            handle.reconfigure(encoding="utf-16")
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -434,6 +460,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         validate_device_allocations(summary)
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
+        validate_cpu(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
@@ -560,9 +587,13 @@ def markdown(result):
     summary = result["summary"]
     if summary:
         frame = summary["frame_ms"]
+        threads_cpu = thread_cpu_text(summary)
         lines.append(f"**{markdown_text(summary['window']['spec'])}** from present {summary['window']['first_present']}: {summary['presents']} presents, "
                      f"frame p50 {frame['p50']:.1f} / p90 {frame['p90']:.1f} / p99 {frame['p99']:.1f} / max {frame['max']:.1f} ms, "
-                     f"GPU busy {summary['gpu_busy_ms_per_present']:.1f} ms per present")
+                     f"GPU busy {summary['gpu_busy_ms_per_present']:.1f} ms per present"
+                     + (f", process CPU {summary['process_cpu_ms_per_present']:.1f} ms per present" if "process_cpu_ms_per_present" in summary else ""))
+        if threads_cpu:
+            lines.append(threads_cpu)
         churn = allocation_text(summary)
         if churn:
             lines.append(churn)
@@ -686,6 +717,7 @@ def validate_interval(record):
     validate_device_allocations(record)
     submits_per_present(record)
     gpu_write_waits_per_present(record)
+    validate_cpu(record)
     if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     for field in INTERVAL_IDENTITY_STRINGS:
@@ -702,10 +734,10 @@ def validate_interval(record):
 
 
 def sparkline(values):
-    high = max(values, default=0.0)
+    high = max((value for value in values if value is not None), default=0.0)
     if high <= 0:
-        return RAMP[0] * len(values)
-    return "".join(RAMP[min(len(RAMP) - 1, int(value / high * (len(RAMP) - 1) + 0.5))] for value in values)
+        return "".join(MISSING if value is None else RAMP[0] for value in values)
+    return "".join(MISSING if value is None else RAMP[min(len(RAMP) - 1, int(value / high * (len(RAMP) - 1) + 0.5))] for value in values)
 
 
 def digest_intervals(lines):
@@ -715,15 +747,17 @@ def digest_intervals(lines):
         busiest = min(workers.items(), key=metric_rank, default=None)
         phases = line.get("top_phases_ms_per_frame", {})
         largest = min(phases.items(), key=metric_rank, default=None)
-        rows.append({"start_s": line["interval_start_s"], "end_s": line["interval_end_s"], "presents": line["presents"],
-                     "frame_ms": line["frame_ms"], "gpu_busy_ms_per_present": line["gpu_busy_ms_per_present"],
-                     "busiest_worker": {"thread": busiest[0], "pct": busiest[1]} if busiest else None,
-                     "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
-                     "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
-                     "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
-                     "device_allocations_per_present": line.get("device_allocations_per_present"), "submits": line.get("submits"),
-                     "submits_per_present": submits_per_present(line), "gpu_write_waits": line.get("gpu_write_waits"),
-                     "gpu_write_waits_per_present": gpu_write_waits_per_present(line)})
+        row = {"start_s": line["interval_start_s"], "end_s": line["interval_end_s"], "presents": line["presents"],
+               "frame_ms": line["frame_ms"], "gpu_busy_ms_per_present": line["gpu_busy_ms_per_present"],
+               "busiest_worker": {"thread": busiest[0], "pct": busiest[1]} if busiest else None,
+               "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
+               "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
+               "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
+               "device_allocations_per_present": line.get("device_allocations_per_present"), "submits": line.get("submits"),
+               "submits_per_present": submits_per_present(line), "gpu_write_waits": line.get("gpu_write_waits"),
+               "gpu_write_waits_per_present": gpu_write_waits_per_present(line)}
+        row.update({field: line[field] for field in CPU_FIELDS if field in line})
+        rows.append(row)
     first = lines[0] if lines else {}
     keys = INTERVAL_IDENTITY_KEYS
     changed = [index for index in range(1, len(lines)) if any(lines[index].get(key) != lines[index - 1].get(key) for key in keys)]
@@ -740,13 +774,22 @@ def markdown_intervals(result):
              f"{' (dirty)' if identity.get('dirty') else ''}"]
     if result["identity_changed_at"]:
         lines.append("build, environment, host, resolution or title metadata changed at interval " + ", ".join(str(index + 1) for index in result["identity_changed_at"]))
-    lines += ["", "| # | seconds | presents | p50 | p90 | p99 | max | GPU busy | busiest worker | largest phase |", "|---|---|---|---|---|---|---|---|---|---|"]
+    cpu = any("process_cpu_ms_per_present" in row for row in rows)
+    lines += ["", f"| # | seconds | presents | p50 | p90 | p99 | max | GPU busy |{' CPU |' if cpu else ''} busiest worker | largest phase |",
+              "|---|---|---|---|---|---|---|---|" + ("---|" if cpu else "") + "---|---|"]
     for index, row in enumerate(rows, 1):
         frame = row["frame_ms"]
         worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
+        process = "" if not cpu else " - |" if "process_cpu_ms_per_present" not in row else f" {row['process_cpu_ms_per_present']:.1f} |"
         lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
-                     f"| {frame['p99']:.1f} | {frame['max']:.1f} | {row['gpu_busy_ms_per_present']:.1f} | {worker} | {table_cell(phase)} |")
+                     f"| {frame['p99']:.1f} | {frame['max']:.1f} | {row['gpu_busy_ms_per_present']:.1f} |{process} {worker} | {table_cell(phase)} |")
+    cpu_names = sorted({name for row in rows for name in row.get("thread_cpu_ms_per_present", {})})
+    if cpu_names:
+        lines += ["", "**Thread CPU** (ms per present)", "", "| # | " + " | ".join(table_cell(name) for name in cpu_names) + " |", "|---|" + "---|" * len(cpu_names)]
+        for index, row in enumerate(rows, 1):
+            threads = row.get("thread_cpu_ms_per_present")
+            lines.append(f"| {index} | " + " | ".join("-" if threads is None or name not in threads else f"{threads[name]:.1f}" for name in cpu_names) + " |")
     count_names = sorted({name for row in rows for name in (row["owned_draw_counts"] or {})})
     if count_names:
         lines += ["", "| # | " + " | ".join(table_cell(name) for name in count_names) + " |", "|---|" + "---|" * len(count_names)]
@@ -786,7 +829,11 @@ def markdown_intervals(result):
             lines.append("| " + " | ".join([str(index), *cells]) + " |")
     p99 = [row["frame_ms"]["p99"] for row in rows]
     gpu = [row["gpu_busy_ms_per_present"] for row in rows]
-    lines += ["", "```", f"p99 ms  {sparkline(p99)}  0-{max(p99):.1f}", f"gpu ms  {sparkline(gpu)}  0-{max(gpu):.1f}", "```"]
+    lines += ["", "```", f"p99 ms  {sparkline(p99)}  0-{max(p99):.1f}", f"gpu ms  {sparkline(gpu)}  0-{max(gpu):.1f}"]
+    if cpu:
+        process = [row.get("process_cpu_ms_per_present") for row in rows]
+        lines.append(f"cpu ms  {sparkline(process)}  0-{max(value for value in process if value is not None):.1f}")
+    lines.append("```")
     return "\n".join(lines) + "\n"
 
 
@@ -803,7 +850,7 @@ def main(arguments=None):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("trace", help="aps5-trace-*.json.gz (or .json), or a .jsonl summary file with APS5_TRACE_SUMMARY_EVERY lines")
-    parser.add_argument("--summary", help="file with the summary line (default: aps5-summary.jsonl next to the trace)")
+    parser.add_argument("--summary", help="require a matching record in this file (default: try aps5-summary.jsonl next to the trace)")
     parser.add_argument("--stacks", help="collapsed-stack file of APS5_SAMPLE_WORKER (<file stem>.collapsed.txt)")
     parser.add_argument("--thread", action="append", default=[], metavar="NAME",
                         help="include event tracks with this exact thread name; repeat to select several tracks")
@@ -843,6 +890,8 @@ def main(arguments=None):
     if options.thread:
         trace.select_threads(options.thread)
     summary = load_summary(options.summary, options.trace)
+    if options.summary and summary is None:
+        parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
