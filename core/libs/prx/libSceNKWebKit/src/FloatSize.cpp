@@ -30,14 +30,21 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/FloatSizeExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 
+#include <cerrno>
 #include <stdexcept>
 
 extern "C" {
 
 void APS5_VABI _ZN7WebCore9FloatSizeC1ERKNS_7IntSizeE(WebCore::FloatSize* self, const WebCore::IntSize& size) {
-    if (!self || !GuestWritable_nid_no_patch(self, sizeof(*self))) throw std::invalid_argument("WebCore::FloatSize(IntSize): invalid guest FloatSize");
+    if (!self) throw std::invalid_argument("WebCore::FloatSize(IntSize): invalid guest FloatSize");
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(*self));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(*self));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("WebCore::FloatSize(IntSize): invalid guest FloatSize");
     WebCore::IntSize source;
     if (!GuestCopyIn_nid_no_patch(&source, &size, sizeof(source)))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);

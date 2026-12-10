@@ -163,6 +163,27 @@ class BlockerTests(unittest.TestCase):
     def test_more_checks_than_one_page_is_not_ready(self):
         self.assertEqual(pr_ready.blockers(make(more=True)), ["too many checks to read"])
 
+    def test_a_later_label_page_keeps_an_incomplete_pull_out_of_the_queue(self):
+        data = node()
+        data["labels"]["pageInfo"] = {"hasNextPage": True}
+        pr = pr_ready.pull(data)
+        self.assertEqual(pr_ready.blockers(pr), ["incomplete labels"])
+        self.assertEqual(pr_ready.ranked([pr]), [])
+
+    def test_a_later_review_page_keeps_an_incomplete_pull_out_of_the_queue(self):
+        data = node()
+        data["latestOpinionatedReviews"]["pageInfo"] = {"hasNextPage": True}
+        pr = pr_ready.pull(data)
+        self.assertEqual(pr_ready.blockers(pr), ["incomplete reviews"])
+        self.assertEqual(pr_ready.ranked([pr]), [])
+
+    def test_a_later_review_request_page_keeps_an_incomplete_pull_out_of_the_queue(self):
+        data = node()
+        data["reviewRequests"]["pageInfo"] = {"hasNextPage": True}
+        pr = pr_ready.pull(data)
+        self.assertEqual(pr_ready.blockers(pr), ["incomplete review requests"])
+        self.assertEqual(pr_ready.ranked([pr]), [])
+
     def test_no_checks_at_all_is_not_ready(self):
         data = node()
         data["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
@@ -353,6 +374,16 @@ class MainTests(unittest.TestCase):
         _, out, _ = self.run_main(["--dry-run", "--issue", "3"], [node(number=7)], calls)
         self.assertEqual(calls, [])
         self.assertIn("would change #7", out)
+
+    def test_rejects_nonpositive_queue_issue_before_discovering_repository(self):
+        for issue in ("0", "-1"):
+            with self.subTest(issue=issue):
+                with patch("pr_ready.pr_labels.repository") as repository, \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as status:
+                    pr_ready.main(["--issue", issue])
+                self.assertEqual(status.exception.code, 2)
+                self.assertIn("--issue must be positive", errors.getvalue())
+                repository.assert_not_called()
 
     def test_the_issue_body_is_updated(self):
         calls = []

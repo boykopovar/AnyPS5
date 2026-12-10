@@ -195,9 +195,9 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t samples = 1) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
     AgcDriver::Registers cx;
-    cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+    cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
     cx[0x31b] = 0;
     cx[0x31c] = Float16x4Info;
     const auto log2 = static_cast<std::uint32_t>(std::countr_zero(samples));
@@ -205,10 +205,14 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t 
     cx[0x321] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
-    cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    cx[0x390] = static_cast<std::uint32_t>(address >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.samples == samples && color.bytes * samples == block.bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
+    Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.samples == samples && color.bytes * samples == bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
     return color;
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t samples = 1) {
+    return DecodeTarget(block.Address(), block.bytes, samples);
 }
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, bool alphaToCoverage, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, bool dithered = false, bool sampleMaskExport = false, std::uint8_t ditheredSamples = 8, ShaderRecompiler::SingleSampleDither singleSample = ShaderRecompiler::SingleSampleDither::None) {
@@ -1541,6 +1545,89 @@ void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
     cleanup.Finish();
 }
 
+AgcDriver::Graphics::MapImportGate::Stripes StripesOfRange(std::uint64_t begin, std::uint64_t end) {
+    return AgcDriver::Graphics::MapImportGate::StripesOf(begin, end);
+}
+
+std::uint32_t LowestStripe(const AgcDriver::Graphics::MapImportGate::Stripes& stripes) {
+    for (std::uint32_t index = 0; index < stripes.size(); ++index) {
+        if (stripes[index]) return index;
+    }
+    return static_cast<std::uint32_t>(stripes.size());
+}
+
+std::uint32_t HighestStripe(const AgcDriver::Graphics::MapImportGate::Stripes& stripes) {
+    for (std::uint32_t index = static_cast<std::uint32_t>(stripes.size()); index-- > 0;) {
+        if (stripes[index]) return index;
+    }
+    return 0;
+}
+
+void ResolvePublicationOrderTests(AgcDriver::VulkanDevice& device) {
+    namespace Gate = AgcDriver::Graphics::MapImportGate;
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
+    const std::size_t colorBytes = layout.Bytes() * 4u;
+    const std::size_t stripeBytes = std::size_t{1} << Gate::StripeShift;
+    Require(layout.Bytes() <= stripeBytes, "the resolve destination does not fit below the source's first stripe");
+    std::vector<std::unique_ptr<Block>> blocks;
+    const auto sourceStripes = [&](const Block& block) { return StripesOfRange(block.Address() + stripeBytes, block.Address() + stripeBytes + colorBytes + BlockBytes); };
+    const auto destinationStripes = [&](const Block& block) { return StripesOfRange(block.Address(), block.Address() + layout.Bytes()); };
+    const Block* chosen = nullptr;
+    for (std::uint32_t round = 0; round < 8 && chosen == nullptr; ++round) {
+        blocks.push_back(std::make_unique<Block>(stripeBytes + colorBytes + BlockBytes));
+        const auto held = sourceStripes(*blocks.back());
+        const auto missing = destinationStripes(*blocks.back()) & ~held;
+        if (missing.any() && LowestStripe(missing) < HighestStripe(held)) chosen = blocks.back().get();
+    }
+    Require(chosen != nullptr, "the guest arena gave no resolve destination below a multisampled source in the map-time import gate stripes");
+    const auto source = chosen->Address() + stripeBytes;
+    const auto used = sourceStripes(*chosen) | destinationStripes(*chosen);
+    Require(!used.all(), "the resolve test leaves no free map-time import gate stripe");
+    Gate::Stripes importStripes;
+    importStripes.set(LowestStripe(~used));
+    DccUnwatchCleanup cleanup{device};
+    std::memset(chosen->data, 0, layout.Bytes());
+    std::memset(chosen->data + stripeBytes, 0, colorBytes);
+    std::memset(chosen->data + stripeBytes + colorBytes, 0xc0, BlockBytes);
+    auto target = DecodeTarget(source, colorBytes, 4u);
+    target.dccAddress = source + colorBytes;
+    target.dccPipeAligned = true;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Draw(device, target, false, Float32Export, Program({0.25f, 0.25f, 0.25f, 0.25f}, Float32Export, 1u), false, true);
+    }
+    std::atomic<bool> importHeld{false};
+    std::atomic<bool> importReleased{false};
+    std::atomic<bool> resolveFinished{false};
+    std::jthread import([&] {
+        const Gate::ImportHold hold(importStripes);
+        importHeld.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!resolveFinished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        importReleased.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!importHeld.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(importHeld.load(std::memory_order_acquire), "the map-time import did not take its stripe");
+    const auto before = Gate::CountersForTest();
+    AgcDriver::Graphics::ColorMetadataPass pass{};
+    pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+    pass.source = target;
+    pass.targets = {DecodeTarget(chosen->Address(), layout.Bytes(), 1u)};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.ColorMetadataPass(pass);
+    }
+    const bool resolvedWhileHeld = !importReleased.load(std::memory_order_acquire);
+    resolveFinished.store(true, std::memory_order_release);
+    import.join();
+    const auto after = Gate::CountersForTest();
+    Require(resolvedWhileHeld, "the resolve waited for a map-time import of an unrelated stripe");
+    Require(after.stripedPublications - before.stripedPublications >= 2, "the resolve did not publish through the map-time import gate stripes");
+    std::printf("multisample resolve: source stripes %u-%u, destination from stripe %u, import on stripe %u, %llu striped publications\n", LowestStripe(sourceStripes(*chosen)), HighestStripe(sourceStripes(*chosen)), LowestStripe(destinationStripes(*chosen)), LowestStripe(importStripes), static_cast<unsigned long long>(after.stripedPublications - before.stripedPublications));
+    cleanup.Finish();
+}
+
 #ifndef _WIN32
 const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1708,18 +1795,18 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
 int main(int argc, char** argv) {
     try {
         std::unique_lock setup(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
-        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate")) setup.lock();
+        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate" || std::string_view(argv[1]) == "--resolve-publication-order")) setup.lock();
         const auto device = OpenVulkanTestDevice();
         if (setup.owns_lock()) setup.unlock();
         if (!device) return VulkanTestSkipped;
-        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate")) {
+        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate" || std::string_view(argv[1]) == "--resolve-publication-order")) {
             if (!AgcDriver::GuestMemory::WriteWatched()) {
                 std::puts("skipped, multisample DCC unwatch tests require the guest write watch");
                 return VulkanTestSkipped;
             }
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
             const bool unwatch = std::string_view(argv[1]) == "--dcc-unwatch";
-            if (!unwatch && context.hostImportAlignment == 0) {
+            if (std::string_view(argv[1]) == "--dcc-publish-gate" && context.hostImportAlignment == 0) {
                 std::puts("skipped, host imports are unavailable for the multisample DCC publication gate test");
                 return VulkanTestSkipped;
             }
@@ -1735,6 +1822,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--dcc-publish-gate") {
             DccPublishGateTests(*device);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--resolve-publication-order") {
+            ResolvePublicationOrderTests(*device);
             return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--dcc-srgb-clear") {

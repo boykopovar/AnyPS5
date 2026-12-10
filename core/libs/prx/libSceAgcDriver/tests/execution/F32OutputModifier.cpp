@@ -4,8 +4,6 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -31,6 +29,27 @@ alignas(256) constexpr std::array<std::uint32_t, 46> Code{
     0x0a020d04, 0xd5a40014, 0x1a010104, 0xd5850015, 0x12010104, 0xd5088016, 0x0a020b04, 0xd5088017,
     0x1a020b04, 0xd5038018, 0x12020d04, 0xd54b0019, 0x341a0b04, 0xe0781000, 0x80010a03, 0xe0781010,
     0x80010e03, 0xe0781020, 0x80011203, 0xe0781030, 0x80011603, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 54> LegacyCode{
+    0x34020084, 0x34060086, 0xe0381000, 0x80000401, 0xbf8c3f70, 0xd540000a, 0x041a0b04, 0xd540000b,
+    0x0c1a0b04, 0xd540000c, 0x141a0b04, 0xd540000d, 0x1c1a0b04, 0xd540800e, 0x041a0b04, 0xd540800f,
+    0x0c1a0b04, 0xd5408010, 0x141a0b04, 0xd5408011, 0x1c1a0b04, 0x7e240306, 0xd5060012, 0x00020b04,
+    0x7e260306, 0xd5060013, 0x08020b04, 0x7e280306, 0xd5060014, 0x10020b04, 0x7e2a0306, 0xd5060015,
+    0x18020b04, 0x7e2c0306, 0xd5068016, 0x00020b04, 0x7e2e0306, 0xd5068017, 0x08020b04, 0x7e300306,
+    0xd5068018, 0x10020b04, 0x7e320306, 0xd5068019, 0x18020b04, 0xe0781000, 0x80010a03, 0xe0781010,
+    0x80010e03, 0xe0781020, 0x80011203, 0xe0781030, 0x80011603, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 58> LegacyModeAndSourceCode{
+    0x34020084, 0x34060086, 0xe0381000, 0x80000401, 0xbf8c3f70, 0xbfa50003, 0xd540000a, 0x0c1a0b04,
+    0x7e160306, 0xd506000b, 0x08020b04, 0xbfa50002, 0xd540800c, 0x141a0b04, 0x7e1a0306, 0xd506800d,
+    0x10020b04, 0xbfa50001, 0xd540000e, 0x1c1a0b04, 0x7e1e0306, 0xd506000f, 0x18020b04, 0xbfa50000,
+    0xd5408010, 0x1c1a0b04, 0x7e220306, 0xd5068011, 0x18020b04, 0xd5400212, 0xac1a0b04, 0xd5408213,
+    0xac1a0b04, 0xd5400114, 0x5c1a0b04, 0xd5408115, 0x5c1a0b04, 0x7e2c0306, 0xd5060216, 0x28020b04,
+    0x7e2e0306, 0xd5068217, 0x28020b04, 0x7e300306, 0xd5060118, 0x58020b04, 0x7e320306, 0xd5068119,
+    0x58020b04, 0xe0781000, 0x80010a03, 0xe0781010, 0x80010e03, 0xe0781020, 0x80011203, 0xe0781030,
+    0x80011603, 0xbf810000,
 };
 
 constexpr std::uint32_t Rows[32][4] = {
@@ -209,15 +228,14 @@ void Expect(std::uint32_t tid, std::uint32_t actual, std::uint32_t expected, con
     Require(actual == expected, std::string("f32 output modifier: lane ") + std::to_string(tid) + " " + name + " is " + Hex(actual) + ", expected " + Hex(expected));
 }
 
-void Run(AgcDriver::VulkanDevice& device, const std::optional<ShaderRecompiler::ShaderFloatMode>& floatMode) {
-    for (std::uint32_t tid = 0; tid < Threads; ++tid) Fill(tid, &Input[tid * Inputs]);
+void Run(AgcDriver::VulkanDevice& device, const std::optional<ShaderRecompiler::ShaderFloatMode>& floatMode,
+         std::span<const std::uint32_t> code = Code) {
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
-    const std::span<const std::uint32_t> code(Code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -244,12 +262,198 @@ void Check(const std::uint32_t (&expected)[32][16], const char* mode) {
     }
 }
 
+std::uint32_t ScaleF32(std::uint32_t bits, std::uint32_t omod, std::uint32_t round32) {
+    if (omod == 0u) return bits;
+    const std::uint32_t sign = bits & 0x80000000u;
+    const std::uint32_t mag = bits & 0x7fffffffu;
+    if (mag < 0x00800000u) return 0u;
+    if (mag > 0x7f7fffffu) return bits;
+    if (omod == 3u) return mag < 0x01000000u ? sign : bits - 0x00800000u;
+    const std::uint32_t step = omod == 1u ? 0x00800000u : 0x01000000u;
+    if (mag < 0x7f800000u - step) return bits + step;
+    if (round32 == 1u) return sign == 0u ? 0x7f800000u : 0xff7fffffu;
+    if (round32 == 2u) return sign == 0u ? 0x7f7fffffu : 0xff800000u;
+    if (round32 == 3u) return sign | 0x7f7fffffu;
+    return sign | 0x7f800000u;
+}
+
+std::uint32_t ClampF32(std::uint32_t bits, bool dx10Clamp) {
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return dx10Clamp ? 0u : bits;
+    if ((bits & 0x80000000u) != 0u || (bits & 0x7fffffffu) == 0u) return 0u;
+    return bits >= 0x3f800000u ? 0x3f800000u : bits;
+}
+
+std::uint32_t ApplyLegacyModifiers(std::uint32_t base, std::uint32_t omod, bool clamp,
+                                   const ShaderRecompiler::ShaderFloatMode& mode) {
+    std::uint32_t value = base;
+    if (mode.ieeeMode && (value & 0x7fffffffu) > 0x7f800000u) value |= 0x00400000u;
+    if (!mode.ieeeMode) value = ScaleF32(value, omod, mode.floatMode & 3u);
+    if (clamp) value = ClampF32(value, mode.dx10Clamp);
+    return value;
+}
+
+std::string LegacyCaseLabel(const char* name, std::uint32_t omod, bool clamp,
+                            const ShaderRecompiler::ShaderFloatMode& mode) {
+    return std::string(name) + " omod=" + std::to_string(omod) + " clamp=" + std::to_string(clamp) +
+        " denorm=" + std::to_string((mode.floatMode >> 4u) & 3u) + " round=" + std::to_string(mode.floatMode & 3u) +
+        " ieee=" + std::to_string(mode.ieeeMode) + " dx10=" + std::to_string(mode.dx10Clamp);
+}
+
+void CheckLegacyModifiers(AgcDriver::VulkanDevice& device) {
+    struct Row {
+        std::array<std::uint32_t, 3> operands;
+        std::uint32_t base;
+        std::array<std::uint32_t, 4> sourceModifiedBases;
+        bool exactInDirectedRounding;
+    };
+    constexpr std::array<Row, 11> rows{{
+        {{0x3e800000u, 0x3f000000u, 0x3f000000u}, 0x3f200000u, {0xbf200000u, 0x3ec00000u, 0x3ec00000u, 0x3ec00000u}, true},
+        {{0x00000000u, 0x7f800000u, 0x3ec00000u}, 0x3ec00000u, {0xbec00000u, 0x3ec00000u, 0x3ec00000u, 0x3ec00000u}, true},
+        {{0x3f800000u, 0xbf800000u, 0x3f000000u}, 0xbf000000u, {0xbfc00000u, 0x3fc00000u, 0xbf000000u, 0x3fc00000u}, true},
+        {{0x00800000u, 0x3f800000u, 0x00000000u}, 0x00800000u, {0x80800000u, 0x80800000u, 0x80800000u, 0x80800000u}, true},
+        {{0x80800000u, 0x3f800000u, 0x00000000u}, 0x80800000u, {0x00800000u, 0x80800000u, 0x00800000u, 0x80800000u}, true},
+        {{0x80800000u, 0x3fc00000u, 0x00800000u}, 0x80000000u, {0x00000000u, 0x80000000u, 0x01200000u, 0x80000000u}, true},
+        {{0x7f7fffffu, 0x3f800000u, 0x00000000u}, 0x7f7fffffu, {0xff7fffffu, 0xff7fffffu, 0xff7fffffu, 0xff7fffffu}, true},
+        {{0xff7fffffu, 0x3f800000u, 0x00000000u}, 0xff7fffffu, {0x7f7fffffu, 0xff7fffffu, 0x7f7fffffu, 0xff7fffffu}, true},
+        {{0x00000000u, 0x7f800000u, 0x7fc12345u}, 0x7fc12345u, {0xffc12345u, 0x7fc12345u, 0x7fc12345u, 0x7fc12345u}, true},
+        {{0x00000000u, 0x7f800000u, 0x7f812345u}, 0x7f812345u, {0xff812345u, 0x7f812345u, 0x7f812345u, 0x7f812345u}, true},
+        {{0x3f800001u, 0x3f7fffffu, 0xbf800000u}, 0x00000000u, {0x00000000u, 0xc0000000u, 0xc0000000u, 0xc0000000u}, false},
+    }};
+    for (std::size_t lane = 0; lane < rows.size(); ++lane) {
+        const auto& operands = rows[lane].operands;
+        std::copy(operands.begin(), operands.end(), Input.begin() + lane * Inputs);
+    }
+    constexpr std::array<ShaderRecompiler::ShaderFloatMode, 16> modes{{
+        {0xc0u, false, false, false}, {0xc0u, true, false, false},
+        {0xc0u, false, true, false}, {0xc0u, true, true, false},
+        {0xd0u, false, false, false}, {0xd0u, true, true, false},
+        {0xe0u, true, false, false}, {0xe0u, false, true, false},
+        {0xf0u, false, false, false}, {0xf0u, true, false, false},
+        {0xf0u, false, true, false}, {0xf0u, true, true, false},
+        {0xc1u, false, false, false}, {0xc2u, false, false, false},
+        {0xc3u, false, false, false}, {0xf3u, true, false, false},
+    }};
+    for (const auto& mode : modes) {
+        Run(device, mode, LegacyCode);
+        const std::uint32_t round32 = mode.floatMode & 3u;
+        for (std::uint32_t lane = 0; lane < rows.size(); ++lane) {
+            if (round32 != 0u && !rows[lane].exactInDirectedRounding) continue;
+            for (std::uint32_t slot = 0; slot < Results; ++slot) {
+                const auto omod = slot % 4u;
+                const bool clamp = (slot & 4u) != 0u;
+                const auto expected = ApplyLegacyModifiers(rows[lane].base, omod, clamp, mode);
+                const char* op = slot < 8u ? "v_mad_legacy_f32" : "v_mac_legacy_f32";
+                Expect(lane, Output[lane * Results + slot], expected, LegacyCaseLabel(op, omod, clamp, mode).c_str());
+            }
+        }
+    }
+    struct SlotSpec {
+        const char* name;
+        std::uint8_t sourceIndex;
+        std::uint8_t omod;
+        bool clamp;
+    };
+    constexpr std::array<SlotSpec, Results> modeAndSourceSlots{{
+        {"s_denorm_mode 3 v_mad_legacy_f32", 0u, 1u, false},
+        {"s_denorm_mode 3 v_mac_legacy_f32", 0u, 1u, false},
+        {"s_denorm_mode 2 v_mad_legacy_f32", 0u, 2u, true},
+        {"s_denorm_mode 2 v_mac_legacy_f32", 0u, 2u, true},
+        {"s_denorm_mode 1 v_mad_legacy_f32", 0u, 3u, false},
+        {"s_denorm_mode 1 v_mac_legacy_f32", 0u, 3u, false},
+        {"s_denorm_mode 0 v_mad_legacy_f32", 0u, 3u, true},
+        {"s_denorm_mode 0 v_mac_legacy_f32", 0u, 3u, true},
+        {"v_mad_legacy_f32 -src0 |src1| -src2", 1u, 1u, false},
+        {"v_mad_legacy_f32 -src0 |src1| -src2", 1u, 1u, true},
+        {"v_mad_legacy_f32 |src0| -src1", 2u, 3u, false},
+        {"v_mad_legacy_f32 |src0| -src1", 2u, 3u, true},
+        {"v_mac_legacy_f32 -src0 |src1|", 3u, 1u, false},
+        {"v_mac_legacy_f32 -src0 |src1|", 3u, 1u, true},
+        {"v_mac_legacy_f32 |src0| -src1", 4u, 3u, false},
+        {"v_mac_legacy_f32 |src0| -src1", 4u, 3u, true},
+    }};
+    constexpr std::array<ShaderRecompiler::ShaderFloatMode, 4> dynamicModes{{
+        {0xc0u, false, false, false}, {0xc0u, false, true, false},
+        {0xf0u, true, false, false}, {0xf0u, true, true, false},
+    }};
+    for (const auto& mode : dynamicModes) {
+        Run(device, mode, LegacyModeAndSourceCode);
+        for (std::uint32_t lane = 0; lane < rows.size(); ++lane) {
+            for (std::uint32_t slot = 0; slot < Results; ++slot) {
+                const auto& spec = modeAndSourceSlots[slot];
+                const auto base = spec.sourceIndex == 0u ? rows[lane].base : rows[lane].sourceModifiedBases[spec.sourceIndex - 1u];
+                const auto expected = ApplyLegacyModifiers(base, spec.omod, spec.clamp, mode);
+                Expect(lane, Output[lane * Results + slot], expected, LegacyCaseLabel(spec.name, spec.omod, spec.clamp, mode).c_str());
+            }
+        }
+    }
+}
+
+alignas(256) constexpr std::array<std::uint32_t, 54> MadCode{
+    0x34020084, 0x34060086, 0xe0381000, 0x80000401, 0xbf8c3f70, 0xd541000a, 0x041a0b04, 0xd541000b,
+    0x0c1a0b04, 0xd541000c, 0x141a0b04, 0xd541000d, 0x1c1a0b04, 0xd541800e, 0x041a0b04, 0xd541800f,
+    0x0c1a0b04, 0xd5418010, 0x141a0b04, 0xd5418011, 0x1c1a0b04, 0x7e240306, 0xd51f0012, 0x00020b04,
+    0x7e260306, 0xd51f0013, 0x08020b04, 0x7e280306, 0xd51f0014, 0x10020b04, 0x7e2a0306, 0xd51f0015,
+    0x18020b04, 0x7e2c0306, 0xd51f8016, 0x00020b04, 0x7e2e0306, 0xd51f8017, 0x08020b04, 0x7e300306,
+    0xd51f8018, 0x10020b04, 0x7e320306, 0xd51f8019, 0x18020b04, 0xe0781000, 0x80010a03, 0xe0781010,
+    0x80010e03, 0xe0781020, 0x80011203, 0xe0781030, 0x80011603, 0xbf810000,
+};
+
+void CheckMadModifiers(AgcDriver::VulkanDevice& device) {
+    struct Row {
+        std::array<std::uint32_t, 3> operands;
+        std::array<std::uint32_t, 4> scaled;
+    };
+    constexpr std::array<Row, 12> rows{{
+        {{0x3e800000u, 0x3f000000u, 0x3f000000u}, {0x3f200000u, 0x3fa00000u, 0x40200000u, 0x3ea00000u}},
+        {{0x3f800000u, 0xbf800000u, 0x3f000000u}, {0xbf000000u, 0xbf800000u, 0xc0000000u, 0xbe800000u}},
+        {{0x3f800001u, 0x3f7fffffu, 0xbf800000u}, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00800000u, 0x3f800000u, 0x00000000u}, {0x00800000u, 0x01000000u, 0x01800000u, 0x00000000u}},
+        {{0x80800000u, 0x3f800000u, 0x80000000u}, {0x80800000u, 0x81000000u, 0x81800000u, 0x80000000u}},
+        {{0x7f000000u, 0x3f800000u, 0x7e800000u}, {0x7f400000u, 0x7f800000u, 0x7f800000u, 0x7ec00000u}},
+        {{0xff000000u, 0x3f800000u, 0xfe800000u}, {0xff400000u, 0xff800000u, 0xff800000u, 0xfec00000u}},
+        {{0x40490fdbu, 0x3e800000u, 0xbf000000u}, {0x3e921fb6u, 0x3f121fb6u, 0x3f921fb6u, 0x3e121fb6u}},
+        {{0x7f800000u, 0x3f800000u, 0x3f800000u}, {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u}},
+        {{0xbf800000u, 0x3f800000u, 0x3f800000u}, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x80000000u, 0x3f800000u, 0x80000000u}, {0x80000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x40000000u, 0x40800000u, 0x41000000u, 0x3f800000u}},
+    }};
+    for (std::size_t lane = 0; lane < rows.size(); ++lane) {
+        const auto& operands = rows[lane].operands;
+        std::copy(operands.begin(), operands.end(), Input.begin() + lane * Inputs);
+    }
+    constexpr std::array<std::optional<ShaderRecompiler::ShaderFloatMode>, 6> modes{{
+        std::nullopt,
+        ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false}, ShaderRecompiler::ShaderFloatMode{0xf0u, true, false, false},
+        ShaderRecompiler::ShaderFloatMode{0xf0u, false, false, false}, ShaderRecompiler::ShaderFloatMode{0xc0u, true, true, false},
+        ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false},
+    }};
+    for (const auto& mode : modes) {
+        Run(device, mode, MadCode);
+        const bool ieee = mode.has_value() && mode->ieeeMode;
+        const std::string modeName = mode.has_value() ? "denorm=" + std::to_string((mode->floatMode >> 4u) & 3u) + " ieee=" + std::to_string(mode->ieeeMode) + " dx10=" + std::to_string(mode->dx10Clamp) : std::string("no float mode");
+        for (std::uint32_t lane = 0; lane < rows.size(); ++lane) {
+            for (std::uint32_t slot = 0; slot < Results; ++slot) {
+                const auto omod = slot % 4;
+                const bool clamp = (slot & 4u) != 0u;
+                auto expected = rows[lane].scaled[ieee ? 0 : omod];
+                if (clamp) {
+                    const float value = std::bit_cast<float>(expected);
+                    expected = value <= 0.0f ? 0u : value >= 1.0f ? 0x3f800000u : expected;
+                }
+                const std::string name = std::string(slot < 8 ? "v_mad_f32" : "v_mac_f32_e64") + " omod=" + std::to_string(omod) + " clamp=" + std::to_string(clamp) + " " + modeName;
+                Expect(lane, Output[lane * Results + slot], expected, name.c_str());
+            }
+        }
+    }
+}
+
 }
 
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) Fill(tid, &Input[tid * Inputs]);
         Run(*device, std::nullopt);
         Check(Expected, "no float mode");
         Run(*device, ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false});
@@ -260,6 +464,8 @@ int main() {
         Check(ExpectedIeee, "IEEE=1 f32 denormals flushed");
         Run(*device, ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false});
         Check(ExpectedIeee, "IEEE=1 f32 denormals kept");
+        CheckLegacyModifiers(*device);
+        CheckMadModifiers(*device);
         std::puts("f32 output modifier tests passed");
         return 0;
     } catch (const std::exception& error) {
