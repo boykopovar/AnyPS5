@@ -190,7 +190,77 @@ constexpr std::uint32_t CmpxExpected[Rows][Cases] = {
     {1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u},
 };
 
-constexpr const char* Names[5][Cases] = {
+alignas(256) constexpr std::array<std::uint32_t, 84> FullCode{
+    0x34020084u, 0x34060086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xd48b0314u, 0x40020b04u, 0xd501000au, 0x00510280u,
+    0xd4ab0314u, 0x20020b04u, 0xd501000bu, 0x00510280u, 0xd4830114u, 0x40020b04u, 0xd501000cu, 0x00510280u, 0xd4c30214u,
+    0x20020b04u, 0xd501000du, 0x00510280u, 0xd4a30114u, 0x60020d04u, 0xd501000eu, 0x00510280u, 0xd4e30014u, 0x60020d04u,
+    0xd501000fu, 0x00510280u, 0xd4e60314u, 0x20020d04u, 0xd5010010u, 0x00510280u, 0xd4e40214u, 0x20020d04u, 0xd5010011u,
+    0x00510280u, 0xd4ad0014u, 0x40020b04u, 0xd5010012u, 0x00510280u, 0xd4850314u, 0x20020b04u, 0xd5010013u, 0x00510280u,
+    0xd4aa0314u, 0x40020b04u, 0xd5010014u, 0x00510280u, 0xd4ae0114u, 0x40020b04u, 0xd5010015u, 0x00510280u, 0xd4a20114u,
+    0x20020904u, 0xd5010016u, 0x00510280u, 0xd4e50214u, 0x40020904u, 0xd5010017u, 0x00510280u, 0xbe95037eu, 0xd4f3017eu,
+    0x60020d04u, 0xbe94037eu, 0xbefe0315u, 0xd5010018u, 0x00510280u, 0xbe95037eu, 0xd49d037eu, 0x40020b04u, 0xbe94037eu,
+    0xbefe0315u, 0xd5010019u, 0x00510280u, 0xe0781000u, 0x80010a03u, 0xe0781010u, 0x80010e03u, 0xe0781020u, 0x80011203u,
+    0xe0781030u, 0x80011603u, 0xbf810000u,
+};
+
+constexpr std::uint32_t FullExpected[Rows][Cases] = {
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 1u, 1u, 0u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 1u, 0u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u, 1u, 0u, 1u},
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 140> SgprCode{
+    0x34020084u, 0x34060086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u, 0xd7600016u, 0x00010d04u, 0xbf800004u, 0xd4890214u,
+    0x40002d04u, 0xd501000au, 0x00510280u, 0xd7600016u, 0x00010b04u, 0xbf800004u, 0xd4ae0114u, 0x00020816u, 0xd501000bu,
+    0x00510280u, 0xd7600016u, 0x00010d04u, 0xbf800004u, 0xd48a0014u, 0x20020816u, 0xd501000cu, 0x00510280u, 0xd7600016u,
+    0x00010d04u, 0xbf800004u, 0xd4810214u, 0x00002d04u, 0xd501000du, 0x00510280u, 0xd7600016u, 0x00010d04u, 0xbf800004u,
+    0xd4840014u, 0x20020816u, 0xd501000eu, 0x00510280u, 0xd7600016u, 0x00010704u, 0xbf800004u, 0xd4850114u, 0x00020816u,
+    0xd501000fu, 0x00510280u, 0xd7600016u, 0x00010704u, 0xbf800004u, 0xd4c30014u, 0x40002d04u, 0xd5010010u, 0x00510280u,
+    0xd7600016u, 0x00010704u, 0xbf800004u, 0xd4c60114u, 0x00020816u, 0xd5010011u, 0x00510280u, 0xd7600016u, 0x00011b04u,
+    0xd7600017u, 0x00011b05u, 0xbf800004u, 0xd4a10014u, 0x40002d04u, 0xd5010012u, 0x00510280u, 0xd7600016u, 0x00011b04u,
+    0xd7600017u, 0x00011b05u, 0xbf800004u, 0xd4a40114u, 0x00020816u, 0xd5010013u, 0x00510280u, 0xd7600016u, 0x00011b04u,
+    0xd7600017u, 0x00011b05u, 0xbf800004u, 0xd4a30014u, 0x20020816u, 0xd5010014u, 0x00510280u, 0xd7600016u, 0x00010904u,
+    0xd7600017u, 0x00010905u, 0xbf800004u, 0xd4a20014u, 0x40002d04u, 0xd5010015u, 0x00510280u, 0xd7600016u, 0x00010904u,
+    0xd7600017u, 0x00010905u, 0xbf800004u, 0xd4e10114u, 0x00020816u, 0xd5010016u, 0x00510280u, 0xd7600016u, 0x00010904u,
+    0xd7600017u, 0x00010905u, 0xbf800004u, 0xd4e40014u, 0x40002d04u, 0xd5010017u, 0x00510280u, 0xd7600016u, 0x00010904u,
+    0xd7600017u, 0x00010905u, 0xbf800004u, 0xd4e60014u, 0x20020816u, 0xd5010018u, 0x00510280u, 0xd7600016u, 0x00010d04u,
+    0xbf800004u, 0xd4ad0214u, 0x40002d04u, 0xd5010019u, 0x00510280u, 0xe0781000u, 0x80010a03u, 0xe0781010u, 0x80010e03u,
+    0xe0781020u, 0x80011203u, 0xe0781030u, 0x80011603u, 0xbf810000u,
+};
+
+constexpr std::uint32_t SgprExpected[Rows][Cases] = {
+    {0u, 1u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 1u, 0u, 0u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u},
+    {1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 1u},
+    {1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {1u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 0u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+    {0u, 1u, 0u, 1u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u, 0u, 1u},
+};
+
+constexpr const char* Names[7][Cases] = {
     {
         "v_cmp_lt_i16_e64 abs0",
         "v_cmp_lt_i16_e64 abs1",
@@ -280,6 +350,42 @@ constexpr const char* Names[5][Cases] = {
         "v_cmpx_lt_i64_e64 abs0 neg0",
         "v_cmpx_lt_u64_e64 neg1",
         "v_cmpx_lt_u64_e64 abs0 abs1",
+    },
+    {
+        "v_cmp_le_i16_e64 abs0 abs1 neg1",
+        "v_cmp_le_u16_e64 abs0 abs1 neg0",
+        "v_cmp_le_i32_e64 abs0 neg1",
+        "v_cmp_le_u32_e64 abs1 neg0",
+        "v_cmp_le_i64_e64 abs0 neg0 neg1",
+        "v_cmp_le_u64_e64 neg0 neg1",
+        "v_cmp_ge_u64_e64 abs0 abs1 neg0",
+        "v_cmp_gt_u64_e64 abs1 neg0",
+        "v_cmp_ne_u16_e64 neg1",
+        "v_cmp_ne_i32_e64 abs0 abs1 neg0",
+        "v_cmp_eq_u16_e64 abs0 abs1 neg1",
+        "v_cmp_ge_u16_e64 abs0 neg1",
+        "v_cmp_eq_i64_e64 one source twice abs0 neg0",
+        "v_cmp_ne_u64_e64 one source twice abs1 neg1",
+        "v_cmpx_le_u64_e64 abs0 neg0 neg1",
+        "v_cmpx_ne_i16_e64 abs0 abs1 neg1",
+    },
+    {
+        "v_cmp_lt_i16_e64 v, s (lane 6) abs1 neg1",
+        "v_cmp_ge_u16_e64 s (lane 5), v abs0",
+        "v_cmp_eq_i16_e64 s (lane 6), v neg0",
+        "v_cmp_lt_i32_e64 v, s (lane 6) abs1",
+        "v_cmp_gt_i32_e64 s (lane 6), v neg0",
+        "v_cmp_ne_i32_e64 s (lane 3), v abs0",
+        "v_cmp_le_u32_e64 v, s (lane 3) neg1",
+        "v_cmp_ge_u32_e64 s (lane 3), v abs0",
+        "v_cmp_lt_i64_e64 v, s (lane 13) neg1",
+        "v_cmp_gt_i64_e64 s (lane 13), v abs0",
+        "v_cmp_le_i64_e64 s (lane 13), v neg0",
+        "v_cmp_eq_i64_e64 v, s (lane 4) neg1",
+        "v_cmp_lt_u64_e64 s (lane 4), v abs0",
+        "v_cmp_gt_u64_e64 v, s (lane 4) neg1",
+        "v_cmp_ge_u64_e64 s (lane 4), v neg0",
+        "v_cmp_ne_u16_e64 v, s (lane 6) abs1 neg1",
     },
 };
 
@@ -437,6 +543,8 @@ int main() {
         Check(*device, ConstCode, Names[2], ConstExpected);
         Check(*device, Const2Code, Names[3], Const2Expected);
         Check(*device, CmpxCode, Names[4], CmpxExpected);
+        Check(*device, FullCode, Names[5], FullExpected);
+        Check(*device, SgprCode, Names[6], SgprExpected);
         std::puts("VOP3 integer compare source modifier tests passed");
         return 0;
     } catch (const std::exception& error) {
