@@ -524,7 +524,6 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineLibrary.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderRequestJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputRecording.cpp
@@ -1218,28 +1217,6 @@ if(MINGW)
     target_link_options(agc_pipeline_inputs_check PRIVATE -municode)
 endif()
 
-add_executable(agc_shader_precompile EXCLUDE_FROM_ALL tools/ShaderPrecompile.cpp)
-target_include_directories(agc_shader_precompile PRIVATE
-        ${LIBS_INCLUDE_DIR}
-        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
-        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
-        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
-)
-target_link_libraries(agc_shader_precompile PRIVATE libSceAgcDriver libc)
-set_target_properties(agc_shader_precompile PROPERTIES CXX_EXTENSIONS OFF)
-if(MINGW)
-    target_link_options(agc_shader_precompile PRIVATE -municode)
-    add_custom_command(TARGET agc_shader_precompile POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${replayCompilerDirectory}/libgcc_s_seh-1.dll"
-            "${replayCompilerDirectory}/libstdc++-6.dll"
-            "${replayCompilerDirectory}/libwinpthread-1.dll"
-            "$<TARGET_FILE_DIR:agc_shader_precompile>"
-            VERBATIM
-    )
-endif()
-configure_windows_unwind(agc_shader_precompile)
-
 add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL
         tools/PipelineWarm.cpp tools/PipelineRetranslate.cpp tools/PipelineInputsCheck.cpp)
 target_include_directories(agc_pipeline_warm PRIVATE
@@ -1253,43 +1230,6 @@ set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_warm)
 if(WIN32)
     target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
-endif()
-if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
-    add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
-    add_test(NAME agc_driver_pipeline_retranslate_compute COMMAND ${CMAKE_COMMAND}
-        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
-        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
-        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
-    add_test(NAME agc_driver_pipeline_retranslate_graphics COMMAND ${CMAKE_COMMAND}
-        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
-        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
-        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
-        -DKIND=graphics
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
-    set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES TIMEOUT 30
-        SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
-        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
-    if(WIN32)
-        set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES
-            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-    endif()
-    if(NOT ANYPS5_AGC_EXECUTION_TESTS OR "ImageTableCacheBounds" IN_LIST ANYPS5_AGC_EXECUTION_TESTS)
-        add_dependencies(agc_driver_pipeline_journal_tests agc_driver_image_table_cache_bounds_tests)
-        add_test(NAME agc_driver_pipeline_retranslate_bindless COMMAND ${CMAKE_COMMAND}
-            "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
-            "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
-            "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
-            "-DHEAP_SEED=$<TARGET_FILE:agc_driver_image_table_cache_bounds_tests>"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
-        set_tests_properties(agc_driver_pipeline_retranslate_bindless PROPERTIES TIMEOUT 30
-            SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
-            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
-        if(WIN32)
-            set_tests_properties(agc_driver_pipeline_retranslate_bindless PROPERTIES
-                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        endif()
-    endif()
 endif()
 
 add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)

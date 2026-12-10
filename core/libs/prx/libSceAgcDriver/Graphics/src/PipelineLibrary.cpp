@@ -294,7 +294,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         }
         VkPipeline handle = VK_NULL_HANDLE;
         lock.unlock();
-        const VkResult created = PipelineCompileMemory().Compile(partBytes[part], "vkCreateGraphicsPipelines library", [&] {
+        const VkResult created = PipelineCompileMemory(context.compileMemory).Compile(partBytes[part], "vkCreateGraphicsPipelines library", [&] {
             auto pipelineCacheLock = context.LockPipelineCacheForUse();
             return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &handle);
         });
@@ -339,7 +339,7 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
     create.layout = info.layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     lock.unlock();
-    Check(PipelineCompileMemory().Compile(0, "vkCreateGraphicsPipelines link", [&] {
+    Check(PipelineCompileMemory(context.compileMemory).Compile(0, "vkCreateGraphicsPipelines link", [&] {
         auto pipelineCacheLock = context.LockPipelineCacheForUse();
         return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &create, nullptr, &pipeline);
     }), "vkCreateGraphicsPipelines link");
@@ -355,8 +355,11 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         const auto cache = context.pipelineCache;
         const auto cacheSynchronization = context.pipelineCacheSynchronization;
         const auto libraryLayout = fullLayout;
-        std::function<void()> relink = [slot, createPipelines, cache, cacheSynchronization, libraryLayout, libraries, sampleCounts, attachmentSamples, &store, devicePointer = &device] {
+        const auto relinkBytes = shaderBytes.preRasterization + shaderBytes.fragment;
+        std::function<void()> relink = [slot, createPipelines, cache, cacheSynchronization, libraryLayout, libraries, sampleCounts, attachmentSamples, relinkBytes, compileMemory = context.compileMemory, &store, devicePointer = &device] {
             if (slot->released.load()) return;
+            const CompileMemory::Background admission(PipelineCompileMemory(compileMemory), relinkBytes);
+            if (!admission.Admitted() || slot->released.load()) return;
             auto linkedSamples = sampleCounts ? attachmentSamples(*sampleCounts) : VkAttachmentSampleCountInfoNV{};
             VkPipelineLibraryCreateInfoKHR linked{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
             linked.libraryCount = static_cast<std::uint32_t>(libraries.size());

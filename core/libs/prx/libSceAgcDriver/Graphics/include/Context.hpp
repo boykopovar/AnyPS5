@@ -24,6 +24,10 @@
 #include <string_view>
 #include <vector>
 
+namespace AgcDriver {
+class CompileMemory;
+}
+
 namespace AgcDriver::Graphics {
 
 
@@ -372,6 +376,7 @@ struct Context {
     std::array<VkExtent2D, 4> sampleLocationGridSizes{};
     bool shaderStencilExport = false;
     PipelineCacheSynchronization* pipelineCacheSynchronization = nullptr;
+    CompileMemory* compileMemory = nullptr;
     bool shaderTerminateInvocation = false;
 
     PipelineCacheSynchronization::PipelineUseLock LockPipelineCacheForUse() const {

@@ -668,7 +668,7 @@ struct VulkanDevice::State {
     bool warmStarted = false;
     std::atomic<bool> warmCancelled{false};
     struct WarmCounters {
-        std::atomic<std::uint64_t> needed{0}, created{0}, resident{0}, wouldCompile{0}, unprobed{0}, skipped{0}, refused{0}, cancelled{0};
+        std::atomic<std::uint64_t> needed{0}, created{0}, resident{0}, wouldCompile{0}, unprobed{0}, skipped{0}, refused{0}, cancelled{0}, failed{0};
         std::atomic<double> longestMilliseconds{0};
     } warmCounters;
     void* library = nullptr;
@@ -3357,7 +3357,7 @@ VulkanDevice::PipelineWarmTotals VulkanDevice::WarmPipelineJournal() {
     if (replay != nullptr) replay->Wait();
     const auto& counters = state->warmCounters;
     return {counters.needed.load(), counters.created.load(), counters.resident.load(), counters.wouldCompile.load(),
-        counters.unprobed.load(), counters.skipped.load(), counters.refused.load(), counters.cancelled.load(), counters.longestMilliseconds.load()};
+        counters.unprobed.load(), counters.skipped.load(), counters.refused.load(), counters.cancelled.load(), counters.failed.load(), counters.longestMilliseconds.load()};
 }
 
 void VulkanDevice::CancelPipelineWarm() {
@@ -3425,11 +3425,18 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
         report("cancelled", 0);
         return Outcome::Skipped;
     }
-    const auto context = graphicsContext();
-    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
-    const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
     const auto start = std::chrono::steady_clock::now();
-    const auto created = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay, dryRun);
+    std::shared_ptr<ComputePipelineObjects> created;
+    try {
+        const auto context = graphicsContext();
+        const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
+        created = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay, dryRun);
+    } catch (...) {
+        counters.failed.fetch_add(1, std::memory_order_relaxed);
+        report("failed", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        throw;
+    }
     const auto milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (dryRun) {
         (created != nullptr ? counters.resident : counters.wouldCompile).fetch_add(1, std::memory_order_relaxed);

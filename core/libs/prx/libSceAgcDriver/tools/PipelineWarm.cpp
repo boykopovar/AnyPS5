@@ -425,6 +425,7 @@ int main(int argc, char** argv) {
                          "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
                          "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
+                         "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs or journal records rejected and left unbuilt, 6 deferred inputs.\n";
             return Done;
         }
@@ -437,6 +438,7 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PROFILE_DRAW", "1", true);
         return Run(options);
     } catch (const std::exception& error) {
+        AgcDriver::StopProfileOutput_nid_no_patch();
         std::cerr << "pipeline warm: " << error.what() << '\n';
         return Failed;
     }

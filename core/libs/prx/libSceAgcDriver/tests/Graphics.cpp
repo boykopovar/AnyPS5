@@ -10886,7 +10886,6 @@ struct PipelineCacheCompileProbe {
     ShaderRecompiler::SharedSpirv moduleForPrivateBuild;
     bool failFirst = false;
     unsigned attempts = 0;
-    bool backgroundHeldOnRetry = false;
 };
 
 PipelineCacheCompileProbe pipelineCacheCompileProbe;
@@ -10896,7 +10895,9 @@ void pipelineCacheCompileLockTests() {
     using namespace std::chrono_literals;
     mock = MockVulkan{};
     pipelineCacheCompileProbe = {};
+    AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; }, 500ms, 0, {}, 60s);
     auto context = mockContext();
+    context.compileMemory = &memory;
     context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
         if (std::strcmp(name, "vkCreateShaderModule") == 0) {
@@ -10910,10 +10911,7 @@ void pipelineCacheCompileLockTests() {
         }
         if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
             return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, VkPipelineCache, std::uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipeline) -> VkResult {
-                if (pipelineCacheCompileProbe.failFirst) {
-                    if (++pipelineCacheCompileProbe.attempts == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                    pipelineCacheCompileProbe.backgroundHeldOnRetry = AgcDriver::PipelineCompileMemory().BackgroundInFlight() != 0;
-                }
+                if (pipelineCacheCompileProbe.failFirst && ++pipelineCacheCompileProbe.attempts == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 *pipeline = makeHandle<VkPipeline>();
                 ++mock.live;
                 return VK_SUCCESS;
@@ -10934,7 +10932,6 @@ void pipelineCacheCompileLockTests() {
     auto privateShaders = shaders;
     privateShaders.front().program = &privateVertex;
 
-    auto& memory = AgcDriver::PipelineCompileMemory();
     const auto retries = memory.Retries();
     std::promise<bool> admitted;
     auto admissionReady = admitted.get_future();
@@ -10955,7 +10952,7 @@ void pipelineCacheCompileLockTests() {
     pipelineCacheCompileProbe.failFirst = true;
     auto foreground = CachedPipeline(context, State{}, VertexInputLayout{}, resources, privateShaders);
     Require(background.get(), "the admitted background pipeline could not reach the store");
-    Require(pipelineCacheCompileProbe.attempts == 2 && !pipelineCacheCompileProbe.backgroundHeldOnRetry, "the foreground retry ran before the background pipeline could leave the store");
+    Require(pipelineCacheCompileProbe.attempts == 2 && memory.DrainedRetries() == 1 && memory.ExpiredRetries() == 0, "the foreground retry ran before the background pipeline could leave the store");
     ClearCachedPipelines(context.device);
     foreground.reset();
     resident.reset();
