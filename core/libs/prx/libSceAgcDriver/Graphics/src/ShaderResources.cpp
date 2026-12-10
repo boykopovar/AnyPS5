@@ -6159,11 +6159,12 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     allocation.pNext = variableCount.has_value() ? &variableInfo : nullptr;
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &layout;
+    const auto reusable = [&](const SetAllocation& set) {
+        return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
+    };
     const auto allocateDedicated = [&]() -> SetAllocation {
         dedicated.reserve(dedicated.size() + 1);
-        const auto same = std::find_if(kept.begin(), kept.end(), [&](const SetAllocation& set) {
-            return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
-        });
+        const auto same = std::find_if(kept.begin(), kept.end(), reusable);
         if (same != kept.end()) {
             auto reused = std::move(*same);
             kept.erase(same);
@@ -6212,7 +6213,7 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     const auto create = context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool);
     if (updateAfterBind && (create == VK_ERROR_FRAGMENTATION || create == VK_ERROR_OUT_OF_DEVICE_MEMORY || create == VK_ERROR_OUT_OF_POOL_MEMORY)) {
         std::erase_if(kept, [&](const SetAllocation& set) {
-            if (!set.updateAfterBind) return false;
+            if (!set.updateAfterBind || reusable(set)) return false;
             destroyPool(context.device, set.pool, nullptr);
             return true;
         });
