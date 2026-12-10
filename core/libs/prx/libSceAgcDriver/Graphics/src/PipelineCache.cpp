@@ -482,6 +482,10 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         if (result == VK_SUCCESS) {
             floor = std::max(loadedBytes, data.size());
             mergedWithFile = true;
+        } else if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            merged = VK_NULL_HANDLE;
+            std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver ran out of memory reading it (Vulkan result %d); merging it on the next save\n", path.string().c_str(), static_cast<int>(result));
+            return Failed;
         } else {
             merged = VK_NULL_HANDLE;
             std::fprintf(stderr, "[pipeline-cache] replacing %s: the driver refused it (Vulkan result %d)\n", path.string().c_str(), static_cast<int>(result));
