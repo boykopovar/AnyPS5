@@ -2410,8 +2410,14 @@ void buildRequested(RequestedPipeline& job) {
             ++store.handover.dropped;
             return;
         }
+        try {
+            ++store.runningRequests[claim->device];
+        } catch (const std::exception&) {
+            store.building.erase(found);
+            ++store.handover.dropped;
+            return;
+        }
         claim->queued = false;
-        ++store.runningRequests[claim->device];
     }
     struct Running {
         PipelineStore& store;
@@ -2524,7 +2530,12 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
         job->reserved = true;
         ++store.handover.requested;
     }
-    if (submit([job] { buildRequested(*job); })) return true;
+    try {
+        if (submit([job] { buildRequested(*job); })) return true;
+    } catch (...) {
+        dropRequest(store, hash, claim);
+        throw;
+    }
     dropRequest(store, hash, claim);
     return false;
 }

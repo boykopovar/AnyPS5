@@ -15717,6 +15717,20 @@ void pipelineHandoverRequestTests() {
     ClearCachedPipelines(context.device);
     Require(mock.live == 0, "hand-over pipeline requests leaked Vulkan objects");
 
+    auto throwing = context;
+    throwing.device = makeHandle<VkDevice>();
+    const auto beforeThrow = HandoverPipelineTotals();
+    bool offerThrew = false;
+    try {
+        static_cast<void>(RequestCachedPipeline(throwing, State{}, input(44), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, [](std::function<void()>) -> bool { throw std::bad_alloc(); }));
+    } catch (const std::bad_alloc&) {
+        offerThrew = true;
+    }
+    Require(offerThrew && pool.empty() && since(beforeThrow).dropped == 1, "a request whose submission threw was not dropped");
+    Require(request(throwing, 44) && pool.size() == 1 && since(beforeThrow).requested == 2, "a request whose submission threw kept its claim, so the key was reported as covered");
+    runPool();
+    ClearCachedPipelines(throwing.device);
+
     auto takenOver = context;
     takenOver.device = makeHandle<VkDevice>();
     Require(request(takenOver, 50) && pool.size() == 1, "a request of a new device was not queued");

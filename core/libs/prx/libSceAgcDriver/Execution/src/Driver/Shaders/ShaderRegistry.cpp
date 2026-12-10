@@ -2541,9 +2541,15 @@ public:
         {
             std::lock_guard lock(mutex);
             if (threads == 0 || closed) return false;
-            const auto sequence = ++submitted;
-            tasks.push_back({std::move(task), nullptr, sequence, budgeted, 0});
-            unfinished.insert(sequence);
+            const auto sequence = submitted + 1;
+            const auto position = unfinished.insert(sequence).first;
+            try {
+                tasks.push_back({std::move(task), nullptr, sequence, budgeted, 0});
+            } catch (...) {
+                unfinished.erase(position);
+                throw;
+            }
+            submitted = sequence;
         }
         ready.notify_one();
         return true;
