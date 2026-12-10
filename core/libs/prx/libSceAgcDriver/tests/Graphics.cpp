@@ -15949,6 +15949,7 @@ void pipelineHandoverJoinTests() {
     ClearCachedPipelines(context.device);
     Require(mock.live == 0, "a joined hand-over build leaked Vulkan objects");
 
+    context.device = makeHandle<VkDevice>();
     auto failing = input;
     failing.bindings.front().stride = 32;
     const auto failBefore = HandoverPipelineTotals();
