@@ -361,8 +361,11 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"result": "first bad"})
 
     def test_report_falls_back_to_replace_when_hardlinks_are_unavailable(self):
-        for failure in (PermissionError(errno.EACCES, "denied"), NotImplementedError(), OSError(errno.ENOTSUP, "unsupported")):
-            with self.subTest(failure=type(failure).__name__):
+        windows_unsupported = OSError(errno.EINVAL, "Windows hard links are unsupported")
+        windows_unsupported.winerror = 50
+        for failure in (PermissionError(errno.EACCES, "denied"), NotImplementedError(),
+                        OSError(errno.ENOTSUP, "unsupported"), windows_unsupported):
+            with self.subTest(failure=failure):
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory) / "nested" / "report.json"
                     with patch("os.link", side_effect=failure):

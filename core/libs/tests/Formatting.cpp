@@ -224,6 +224,59 @@ static void CheckDanglingExponentMantissa() {
     }
 }
 
+static void CheckNanSequenceScan() {
+    struct Case {
+        const char* input;
+        const char* format;
+        int result;
+        int consumed;
+        char next;
+    };
+    const Case cases[]{{"nan(12)", "%lf%n%c", 1, 7, '?'}, {"-nan(1)", "%lf%n%c", 1, 7, '?'}, {"+nan()", "%lf%n%c", 1, 6, '?'}, {"nAn(Z9)z", "%lf%n%c", 2, 7, 'z'},
+        {"  nan(1)", "%lf%n%c", 1, 8, '?'}, {"nan(12)", "%7lf%n%c", 1, 7, '?'}, {"nan(12)", "%3lf%n%c", 2, 3, '('}, {"-nan(1)", "%4lf%n%c", 2, 4, '('},
+        {"nan(12)", "%6lf%n%c", 0, -7, '?'}, {"nan(a.b)", "%lf%n%c", 0, -7, '?'}, {"nan(", "%lf%n%c", 0, -7, '?'}, {"nan(12", "%lf%n%c", 0, -7, '?'},
+        {"nan(1 2)", "%lf%n%c", 0, -7, '?'}};
+    using Scanner = int (APS5_VABI*)(const char*, const char*, ...);
+    for (const Scanner scan : {Scanner{sscanf_nid_postfix}, Scanner{ScanList}}) {
+        for (const Case& test : cases) {
+            double value = 1.0;
+            int consumed = -7;
+            char next = '?';
+            const int result = scan(test.input, test.format, &value, &consumed, &next);
+            const bool stored = test.result > 0 ? std::bit_cast<std::uint64_t>(value) == 0x7ff8000000000000ull : value == 1.0;
+            if (result != test.result || consumed != test.consumed || next != test.next || !stored) {
+                std::fprintf(stderr, "sscanf(\"%s\", \"%s\"): result %d, count %d, next %c; expected %d, %d, %c\n", test.input, test.format, result, consumed, next, test.result, test.consumed, test.next);
+                Require(false);
+            }
+        }
+        float single = 0;
+        int consumed = -7;
+        char next = '?';
+        Require(scan("nan(12)x", "%f%n%c", &single, &consumed, &next) == 2 && std::bit_cast<std::uint32_t>(single) == 0x7fc00000u && consumed == 7 && next == 'x');
+        consumed = -7;
+        Require(scan("nan(12)", "%*lf%n", &consumed) == 0 && consumed == 7);
+        consumed = -7;
+        Require(scan("nan(", "%*lf%n", &consumed) == 0 && consumed == -7);
+        double value = 0;
+        int number = 0;
+        consumed = -7;
+        Require(scan("nan(12) 5", "%lf%d%n", &value, &number, &consumed) == 2 && number == 5 && consumed == 9);
+    }
+    for (const Scanner scan : {Scanner{sscanf_s_nid_postfix}, Scanner{ScanListS}}) {
+        unsigned char extended[16];
+        std::memset(extended, 0x55, sizeof(extended));
+        int consumed = -7;
+        Require(scan("-nan(ab)", "%Lf%n", extended, &consumed) == 1 && consumed == 8);
+        constexpr unsigned char quiet[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
+        Require(std::memcmp(extended, quiet, sizeof(quiet)) == 0 && std::all_of(extended + 10, extended + 16, [](unsigned char byte) { return byte == 0x55; }));
+        float single = 1.0f;
+        consumed = -7;
+        Require(scan("nan(a.b)", "%f%n", &single, &consumed) == 0 && single == 1.0f && consumed == -7);
+        double value = 1.0;
+        Require(scan("nan(12)", "%6lf%n", &value, &consumed) == 0 && value == 1.0 && consumed == -7);
+    }
+}
+
 static void CheckDanglingExponentScan() {
     struct Case {
         const char* input;
@@ -1396,6 +1449,7 @@ int main(int argc, char** argv) {
     CheckPositionalUnknownConversion();
     CheckDanglingExponentMantissa();
     CheckDanglingExponentScan();
+    CheckNanSequenceScan();
     CheckSecureCountBeforeInputFailure();
     CheckFloatingScanRange();
     CheckPercentAndLiteralAtEnd();

@@ -13,6 +13,7 @@ TOOL = Path(__file__).resolve().parents[1] / "agc_test_split.py"
 LISTS = agc_test_split.LISTS
 EXECUTION = ["agc_driver_image_tests"]
 FRAGMENTS = agc_test_split.FRAGMENTS
+AGC_TEST_SPLIT_TEST_SHARDS = 4
 
 ALPHA = """    add_test_executable(agc_alpha_tests tests/Alpha.cpp)
     target_link_libraries(agc_alpha_tests PRIVATE libc)
@@ -196,6 +197,21 @@ class ArgumentTests(unittest.TestCase):
         quoted, = agc_test_split.commands('set(A "\npath" tail)\n')
         self.assertEqual(quoted.arguments, ["A", "\npath", "tail"])
 
+    def test_tree_refuses_misplaced_and_unclosed_blocks(self):
+        for text, message in (
+            ("set(A x)\nelse()\n", "line 2: else outside if"),
+            ("foreach(x IN ITEMS a)\n    elseif(B)\nendforeach()\n", "line 2: elseif outside if"),
+            ("endif()\n", "line 1: unmatched endif"),
+            ("if(A)\n    foreach(x IN ITEMS a)\nendif()\n", "line 3: unmatched endif"),
+            ("if(A)\nendforeach()\n", "line 2: unmatched endforeach"),
+            ("set(A x)\nif(A)\n    foreach(x IN ITEMS a)\n    endforeach()\n", "line 2: unclosed if"),
+            ("function(f)\n    if(A)\n    endif()\n", "line 1: unclosed function"),
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(agc_test_split.SplitError) as raised:
+                    agc_test_split.tree(text)
+                self.assertEqual(str(raised.exception), message)
+
 
 class ResolveTests(unittest.TestCase):
     def setUp(self):
@@ -228,7 +244,7 @@ class ResolveTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
 
-    def rebase(self, change, after_split=None, delete=()):
+    def rebase(self, change, after_split=None, delete=(), before_resolve=None):
         self.git("checkout", "-qb", "change")
         self.write(LISTS, change)
         for path in delete:
@@ -243,6 +259,8 @@ class ResolveTests(unittest.TestCase):
             self.commit("test(agc): change a fragment")
         self.git("checkout", "-q", "change")
         self.assertNotEqual(self.git("rebase", "main", check=False).returncode, 0)
+        if before_resolve:
+            before_resolve()
         return self.tool("resolve")
 
     @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
@@ -307,6 +325,30 @@ class ResolveTests(unittest.TestCase):
         self.git("rebase", "--continue")
         self.assertFalse((self.root / FRAGMENTS / "agc_driver_image_tests.cmake").exists())
         self.assertNotIn("agc_driver_image", self.read(LISTS))
+
+    def test_resolve_preserves_a_fragment_deleted_on_both_sides(self):
+        alpha = self.root / FRAGMENTS / "agc_alpha_tests.cmake"
+
+        def later():
+            alpha.unlink()
+
+        change = original(blocks=(BETA.replace("TIMEOUT 40", "TIMEOUT 50"),))
+        result = self.rebase(change, later)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.git("rebase", "--continue")
+        self.assertFalse(alpha.exists())
+        self.assertIn("TIMEOUT 50", self.read(f"{FRAGMENTS}/agc_beta_tests.cmake"))
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
+
+    def test_resolve_stages_a_tracked_fragment_deleted_during_the_rebase(self):
+        alpha = self.root / FRAGMENTS / "agc_alpha_tests.cmake"
+        change = original(blocks=(BETA.replace("TIMEOUT 40", "TIMEOUT 50"),))
+        result = self.rebase(change, before_resolve=alpha.unlink)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        staged = self.git("diff", "--cached", "--name-only", "--diff-filter=D").stdout.splitlines()
+        self.assertEqual(staged, [f"{FRAGMENTS}/agc_alpha_tests.cmake"])
+        self.git("rebase", "--continue")
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
 
     def test_resolve_stages_nothing_when_every_file_conflicts(self):
         def later():
@@ -376,6 +418,13 @@ class FindLoopTests(unittest.TestCase):
         self.assertIsNone(agc_test_split.find_loop(lines, lambda index, text: False, "marker"))
         with self.assertRaises(agc_test_split.SplitError):
             agc_test_split.find_loop(lines, lambda index, text: True, "marker")
+
+    def test_find_loop_refuses_a_loop_without_its_endforeach(self):
+        lines = ["set(A x)", "    foreach(x IN ITEMS a)", "        foreach(y IN ITEMS b)", "        endforeach()"]
+        with self.assertRaises(agc_test_split.SplitError) as raised:
+            agc_test_split.find_loop(lines, lambda index, text: index == 1, "marker")
+        self.assertEqual(str(raised.exception), "line 2: unterminated loop")
+        self.assertEqual(agc_test_split.find_loop(lines + ["    endforeach()"], lambda index, text: index == 1, "marker"), (1, 4, 4))
 class TokenHelperTests(unittest.TestCase):
     def test_until_returns_the_arguments_before_the_first_keyword(self):
         self.assertEqual(agc_test_split.until(["a", "--", "b"], {"--"}), ["a"])
@@ -468,5 +517,48 @@ class CommandErrorTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def agc_test_split_test_shard(shard, shard_count=AGC_TEST_SPLIT_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(AGC_TEST_SPLIT_TEST_SHARDS)
+                   for test in iter_test_cases(agc_test_split_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(agc_test_split_test_shard(shard)))) > 0
+                            for shard in range(AGC_TEST_SPLIT_TEST_SHARDS)))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_agc_test_split.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = agc_test_split_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()
