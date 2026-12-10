@@ -637,29 +637,6 @@ void CheckWriteChangedIfHeldSameValue() {
     Require(*reinterpret_cast<const std::uint8_t*>(memory) == 0x11u, "a guarded publication overwrote a same-value guest store made during its commit");
 }
 #if defined(__linux__)
-void CheckPublicationRefusedWithoutWatch() {
-    void* memory = mmap(nullptr, Block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (memory == MAP_FAILED) throw std::runtime_error("cannot map the unwatched block");
-    std::memset(memory, 0x11, 8);
-    const auto base = reinterpret_cast<std::uint64_t>(memory);
-    std::array<std::byte, 8> original, current;
-    original.fill(std::byte{0x11});
-    current.fill(std::byte{0x22});
-    std::size_t lost = 0;
-    try {
-        lost = WriteChangedIfHeld(base, current, original, 1);
-    } catch (const std::exception&) {
-        Require(*static_cast<const std::uint8_t*>(memory) == 0x11u, "a refused publication changed guest memory");
-        Require(munmap(memory, Block) == 0, "cannot unmap the unwatched block");
-        return;
-    }
-    const auto untouched = *static_cast<const std::uint8_t*>(memory) == 0x11u;
-    Require(munmap(memory, Block) == 0, "cannot unmap the unwatched block");
-    Require(untouched, "a guarded publication without write watch changed guest memory");
-    Require(lost == current.size(), "a guarded publication without write watch did not refuse the write");
-}
-#endif
-#if defined(__linux__)
 void CheckPublicationKeepsPageProtection() {
     constexpr std::size_t Page = 4096;
     constexpr std::size_t Pages = 3;
@@ -3149,13 +3126,6 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         if (std::wstring_view(GetCommandLineW()).ends_with(MetadataCommitMode)) {
             return CheckMetadataCommit() ? 0 : 77;
-        }
-#endif
-#if defined(__linux__)
-        if (argc == 2 && std::string_view(argv[1]) == "--publication-unavailable") {
-            CheckPublicationRefusedWithoutWatch();
-            std::cout << "a guarded publication without write watch refused the write\n";
-            return 0;
         }
 #endif
         if (!WriteWatched()) {

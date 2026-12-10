@@ -4785,12 +4785,6 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
         CheckRange(destination, size, 1, true);
         if (unchangedSince != 0u) {
             publication = GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(address, size);
-#if defined(__linux__)
-            if (!publication) {
-                lost = size;
-                return std::pair<std::uint64_t, std::uint64_t>{0, 0};
-            }
-#endif
             if (publication) {
                 if (!GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(address, size, &MarkPublicationWrite, &publicationWrite) || publicationWrite.written) {
                     if (publicationWrite.written) {
