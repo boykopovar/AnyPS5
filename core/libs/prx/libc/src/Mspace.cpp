@@ -18,6 +18,11 @@
 namespace {
 
 constexpr unsigned MspaceThreadUnsafe = 1;
+// Failure diagnostics: the console sets a mode bit and dumps the arena chunk
+// statistics when an allocation fails. The arena here is our own, so the bit is
+// accepted and has no effect; only the mask matters.
+constexpr unsigned MspaceFailureDiagnostics = 4;
+constexpr unsigned MspaceAcceptedFlags = MspaceThreadUnsafe | MspaceFailureDiagnostics;
 constexpr std::uintptr_t Granule = 16;
 constexpr std::uintptr_t MinimumAlignment = 32;
 constexpr std::uintptr_t ArenaHeaderBytes = 64;
@@ -167,7 +172,7 @@ void* APS5_VABI sceLibcMspaceCreate_nid_postfix(const char* name, void* base,
     (void)name;
     const auto start = reinterpret_cast<std::uintptr_t>(base);
     if (!base || (start & (Granule - 1)) || size < ArenaHeaderBytes + 2 * Granule ||
-        size > std::numeric_limits<std::uintptr_t>::max() - start || (flags & ~MspaceThreadUnsafe) != 0) {
+        size > std::numeric_limits<std::uintptr_t>::max() - start || (flags & ~MspaceAcceptedFlags) != 0) {
         Error(22);
         return nullptr;
     }
