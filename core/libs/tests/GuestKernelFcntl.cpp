@@ -716,6 +716,31 @@ static void RandomDeviceOwnerFailsWithEnotty() {
     }
 }
 
+static void FileAndDirectoryOwnerFailsWithEnotty() {
+    constexpr int GetOwnerCommand = 5;
+    constexpr int SetOwnerCommand = 6;
+    constexpr std::uint64_t SetOwnerRequest = 0x8004667c;
+    constexpr std::uint64_t GetOwnerRequest = 0x4004667b;
+    std::filesystem::create_directory("kernel_fcntl_owner_dir");
+    const int file = sceKernelOpen("kernel_fcntl_owner.bin", CreateReadWrite, 0644);
+    const int directory = sceKernelOpen("kernel_fcntl_owner_dir", OpenDirectory, 0);
+    Require(file >= 0 && directory >= 0);
+    for (const int descriptor : {file, directory}) {
+        RequireFailure(fcntl_nid_postfix(descriptor, GetOwnerCommand), GuestEnotty);
+        RequireFailure(fcntl_nid_postfix(descriptor, SetOwnerCommand, 4242), GuestEnotty);
+        Require(sceKernelFcntl(descriptor, GetOwnerCommand) == SceEnotty);
+        Require(sceKernelFcntl(descriptor, SetOwnerCommand, 4242) == SceEnotty);
+        int owner = 4242;
+        RequireFailure(ioctl_nid_postfix(descriptor, SetOwnerRequest, &owner), GuestEnotty);
+        owner = -1;
+        RequireFailure(ioctl_nid_postfix(descriptor, GetOwnerRequest, &owner), GuestEnotty);
+        Require(owner == -1);
+    }
+    Require(close_nid_postfix(file) == 0 && close_nid_postfix(directory) == 0);
+    std::filesystem::remove("kernel_fcntl_owner.bin");
+    std::filesystem::remove("kernel_fcntl_owner_dir");
+}
+
 static void PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
     constexpr int GetOwnerCommand = 5;
     constexpr int SetOwnerCommand = 6;
@@ -771,6 +796,7 @@ int main() {
     PipeFlagsRoundTrip();
     PipeOwnerRoundTrips();
     RandomDeviceOwnerFailsWithEnotty();
+    FileAndDirectoryOwnerFailsWithEnotty();
     PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
     AsyncRequestSetsTheStatusFlag();
 #ifndef _WIN32
