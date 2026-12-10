@@ -310,6 +310,21 @@ void TestFirstPartLength() {
     Require(refused.result == InvalidSetup && refused.outputSize == Untouched && Unwritten(refused, 0), "a first part past 0xFFFF bytes is refused");
 }
 
+void TestSecondPartLength() {
+    for (const std::size_t copies : {std::size_t {68}, std::size_t {69}}) {
+        Shape shape;
+        shape.ids = std::vector<std::uint32_t>(copies, 7);
+        const Call setup = Build(shape, 70000);
+        Require(setup.result == 0, "a second part of any length is built");
+        const std::size_t second = setup.outputSize - Little(setup.output.data() + 7, 2);
+        Require((second > 0xFFFF) == (copies == 69), "69 copies of codebook 7 take the second part past 0xFFFF bytes");
+        std::vector<std::uint8_t> header(140000, Fill);
+        WVorbisHeaderPacketParameter param {sizeof(WVorbisHeaderPacketParameter), 2, 48000, 16000, 8, 11, 0, setup.output.data(), setup.outputSize, header.data(), header.size(), Untouched};
+        const int result = sceAjmDecWVorbisCreateHeaderPacket(&param);
+        Require(result == (copies == 69 ? InvalidSetup : 0), "the header packet refuses a second part past 0xFFFF bytes and takes one below");
+    }
+}
+
 void TestGuestPointers() {
     const Bits in = Input({});
     std::vector<std::uint8_t> output(256, Fill);
@@ -566,6 +581,7 @@ int main() {
     TestEveryField();
     TestGuestPointers();
     TestFirstPartLength();
+    TestSecondPartLength();
     TestEveryCodebook();
     std::puts("guest ajm wvorbis setup packet: PASS");
 }
