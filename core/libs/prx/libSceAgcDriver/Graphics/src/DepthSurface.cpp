@@ -548,7 +548,7 @@ const char* readStencilPlane(const Context& context, const DepthTarget& target, 
     const auto linearBytes = static_cast<std::size_t>(layout.LinearBytes());
     auto samples = std::make_shared<Buffer>(context, (linearBytes + 3u) & ~std::size_t{3}, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const auto linear = samples->Bytes().first(linearBytes);
-    layout.Detile(tiled, linear);
+    layout.DetileHoisted(tiled, linear);
     if (std::ranges::all_of(linear, [&](std::byte value) { return value == linear.front(); })) {
         state.initialStencil = std::to_integer<std::uint8_t>(linear.front());
         return nullptr;
@@ -566,7 +566,7 @@ const char* readDepthPlane(const Context& context, const DepthTarget& target, co
     const auto linearBytes = static_cast<std::size_t>(layout.LinearBytes());
     auto samples = std::make_shared<Buffer>(context, linearBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const auto linear = samples->Bytes().first(linearBytes);
-    layout.Detile(tiled, linear);
+    layout.DetileHoisted(tiled, linear);
     std::uint32_t first = 0u;
     std::memcpy(&first, linear.data(), sizeof(first));
     bool uniform = true;
