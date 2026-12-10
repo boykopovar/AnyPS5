@@ -216,6 +216,7 @@ Project switches accept `ON` or `OFF`:
 | `-DAPS5_AGC_CREATE_LOG=OFF`      | `ON`    | Stop logging the status of successful `sceAgcCreateShader` calls (`libSceAgcVsh`). |
 | `-DANYPS5_REQUIRE_CPU_LEAD_TEST=ON` | `OFF` | With `BUILD_TESTING=ON`, also register `agc_driver_sparse_dma_buf_cpu_lead`, which runs `agc_driver_sparse_dma_buf_import_tests --require-cpu-lead` and fails instead of skipping when the nonzero-lead dma-buf CPU publish is not exercised, such as on Windows or without an accessible `/dev/udmabuf`. |
 | `-DANYPS5_LIBRESSL_ORACLE=ON`    | `OFF`   | With `BUILD_TESTING=ON`, download LibreSSL 2.5.4 from ftp.openbsd.org at build time, check its SHA-256 and register `guest_libressl_oracle`, which compares `libSceLibreSsl` and `libSceLibreSsl3` exports with it and prints the cases and differences per function. Without the flag nothing is downloaded. |
+| `-DANYPS5_LTO=ON`                | `OFF`   | Build targets with GCC link-time optimization (`-flto`, `-fno-fat-lto-objects`), except targets in `ANYPS5_LTO_EXCLUDE`; requires GCC (`FATAL_ERROR` on other compilers). Intended for local and release GCC builds; default builds and CI keep it off. |
 
 GCC and Clang compile libc with `-ffp-contract=off` whatever the target CPU. Toolchains that default to x86-64-v3, such as GCC 15 on Ubuntu 26.04, would otherwise fuse `a * b + c` into FMA instructions, which changes the last bit of math results that must match the console.
 
@@ -249,6 +250,10 @@ Build configuration parameters:
 | `-DANYPS5_VIDEO_OUT_TEST_DRIVER=<driver>` | SDL video driver for the VideoOut flip tests; `windows` on Windows and `offscreen` elsewhere. |
 | `-DANYPS5_AGC_EXECUTION_TESTS=<names>` | Semicolon-separated file names, without `.cpp`, of the `core/libs/prx/libSceAgcDriver/tests/execution` tests to build. Every other execution test is built from a stub that prints `skipped, this build leaves the test out with ANYPS5_AGC_EXECUTION_TESTS` and exits 77. A name with no source there fails the configure. Empty by default, which builds them all. |
 | `-DAPS5_AGC_PROFILE=<mode>`           | Profile-guided build of `libSceAgcDriver` and its shader recompiler (GCC): `generate` instruments them, `use` builds them with the recorded profile. Empty by default. See [profile-guided driver build](#profile-guided-driver-build). |
+| `-DANYPS5_MARCH=<arch>`                | GCC `-march=<arch>` target override for host-tuned local builds (e.g. `x86-64-v3`, `native`), folded into the shader cache key; empty by default, GCC only. |
+| `-DANYPS5_LTO_JOBS=<n>`                | Parallel `-flto=<n>` codegen jobs per link when `ANYPS5_LTO=ON`; `4` by default. |
+| `-DANYPS5_LTO_LINK_JOBS=<n>`           | Concurrent Ninja link jobs in the `anyps5_lto_link` pool when `ANYPS5_LTO=ON`; `2` by default. |
+| `-DANYPS5_LTO_EXCLUDE=<targets>`       | Semicolon-separated targets built with `INTERPROCEDURAL_OPTIMIZATION OFF` when `ANYPS5_LTO=ON`; defaults to `libc;libkernel;windows_seh_personalities`. |
 
 For a launcher that takes arguments, quote the entire `-D` argument and separate the launcher
 executable and its arguments with semicolons. For example,
