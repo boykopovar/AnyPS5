@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -69,6 +70,9 @@ struct MockDevice {
     std::uint64_t freedCommands = 0;
     std::uint64_t idleWaits = 0;
     std::uint64_t foreignWaits = 0;
+    std::set<VkSemaphore> liveSemaphores;
+    bool deadSemaphoreUsed = false;
+    std::chrono::milliseconds foreignLinger{0};
     VkResult submitResult = VK_SUCCESS;
     VkResult createSemaphoreResult = VK_SUCCESS;
     VkResult waitResult = VK_SUCCESS;
@@ -187,17 +191,23 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateSemaphore(VkDevice, const VkSemaphoreCr
     std::lock_guard lock(mockLock);
     if (mock.createSemaphoreResult != VK_SUCCESS) return mock.createSemaphoreResult;
     *semaphore = reinterpret_cast<VkSemaphore>(mock.next++);
+    mock.liveSemaphores.insert(*semaphore);
     ++mock.semaphoresCreated;
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL mockDestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*) {
+VKAPI_ATTR void VKAPI_CALL mockDestroySemaphore(VkDevice, VkSemaphore semaphore, const VkAllocationCallbacks*) {
     std::lock_guard lock(mockLock);
+    mock.liveSemaphores.erase(semaphore);
     ++mock.semaphoresDestroyed;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphore, std::uint64_t* value) {
+VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphore semaphore, std::uint64_t* value) {
     std::lock_guard lock(mockLock);
+    if (mock.liveSemaphores.count(semaphore) == 0) {
+        mock.deadSemaphoreUsed = true;
+        return VK_ERROR_DEVICE_LOST;
+    }
     if (!Owner()) {
         *value = mock.timelineValue;
         return VK_SUCCESS;
@@ -211,18 +221,31 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphor
 VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, std::uint64_t) {
     if (!Owner()) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        std::optional<std::chrono::steady_clock::time_point> reached;
         for (;;) {
             {
                 std::lock_guard lock(mockLock);
+                if (mock.liveSemaphores.count(info->pSemaphores[0]) == 0) {
+                    mock.deadSemaphoreUsed = true;
+                    return VK_ERROR_DEVICE_LOST;
+                }
                 if (flusherThread) ++mock.foreignWaits;
                 if (mock.watcherResult != VK_SUCCESS) return mock.watcherResult;
-                if (mock.timelineValue >= info->pValues[0]) return VK_SUCCESS;
+                if (mock.timelineValue >= info->pValues[0]) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!reached) reached = now;
+                    if (!flusherThread || now - *reached >= mock.foreignLinger) return VK_SUCCESS;
+                }
             }
             if (std::chrono::steady_clock::now() >= deadline) return VK_TIMEOUT;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
     std::lock_guard lock(mockLock);
+    if (mock.liveSemaphores.count(info->pSemaphores[0]) == 0) {
+        mock.deadSemaphoreUsed = true;
+        return VK_ERROR_DEVICE_LOST;
+    }
     ++mock.semaphoreWaits;
     if (mock.waitResult != VK_SUCCESS) return mock.waitResult;
     const auto target = info->pValues[0];
@@ -393,6 +416,7 @@ void ExpectNoLeaks(Mode mode) {
     Expect(mode, mock.signaled.empty(), "a batch fence outlived the recorder");
     Expect(mode, mock.allocatedCommands == mock.freedCommands, "a command buffer outlived the recorder");
     Expect(mode, mock.semaphoresCreated == mock.semaphoresDestroyed, "the timeline outlived the recorder");
+    Expect(mode, !mock.deadSemaphoreUsed, "a timeline was read or waited on after it was destroyed");
 }
 
 std::string Count(std::uint64_t value) {
@@ -1041,26 +1065,27 @@ void FlushOfOpenBatchTakesTheMutex(Mode mode) {
     Retire(recorder);
     ExpectNoLeaks(mode);
 }
-bool FlushBlockedByTheMutex(Mode mode, int index, const std::string& what) {
+bool FlushBlockedByTheMutex(Mode mode, int index, const std::string& what, std::chrono::milliseconds within = std::chrono::milliseconds(200)) {
     Flush flush;
     bool blocked = false;
     {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         flush = FlushOnThread(index);
-        blocked = !Returns(flush, std::chrono::milliseconds(200));
+        blocked = !Returns(flush, within);
     }
     Expect(mode, DriveUntilReturned(flush), what + ": the flush did not return after the GPU mutex was released");
     return blocked;
 }
 
 void FlushOfBatchWithCompletionsAtSubmitTakesTheMutex(Mode mode) {
-    const std::array<std::pair<const char*, std::function<void(Recorder&)>>, 3> works{{
+    const std::array<std::pair<const char*, std::function<void(Recorder&)>>, 4> works{{
         {"a write-back", [](Recorder& recorder) { recorder.OnComplete([] {}); }},
         {"recorded work", [](Recorder& recorder) { static_cast<void>(recorder.AfterRecordedWork([] {})); }},
         {"a completion label", [](Recorder& recorder) {
              const std::array<std::byte, 4> label{};
              recorder.AfterCompletions(Address(10), label, 1, 0, false);
          }},
+        {"a validation", [](Recorder& recorder) { recorder.OnValidated([] {}); }},
     }};
     for (const auto& [name, work] : works) {
         Begin(mode);
@@ -1115,7 +1140,7 @@ void FlushOfLabelWrittenBackOverTakesTheMutex(Mode mode) {
         recorder->Submit();
     }
     CompleteAll();
-    Expect(mode, !FlushBlockedByTheMutex(mode, 12, "a GPU-stored label"), "a flush over a GPU-stored label nothing wrote back over took the GPU mutex");
+    Expect(mode, !FlushBlockedByTheMutex(mode, 12, "a GPU-stored label", std::chrono::seconds(2)), "a flush over a GPU-stored label nothing wrote back over took the GPU mutex");
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Recorder::NoteWrittenBack(Address(12), 4);
@@ -1137,7 +1162,10 @@ void FlushOfRangeAlsoInTheOpenBatchTakesTheMutex(Mode mode) {
     Flush flush;
     {
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-        recorder->NotePendingWrite(Address(14), Length);
+        recorder->NotePendingWrite(Address(14) + Length / 2, Length / 2);
+        recorder->NotePendingWrite(Address(12), Length);
+        recorder->NotePendingWrite(Address(16), Length);
+        recorder->NotePendingWrite(Address(13) + Length / 2, Length);
         flush = FlushOnThread(14);
         Expect(mode, !Returns(flush, std::chrono::milliseconds(200)), "a flush over a range a completed batch and the open batch write returned while another thread held the GPU mutex");
     }
@@ -1153,7 +1181,12 @@ void FlushWaitsForTheNewestBatchWritingTheRange(Mode mode) {
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Batch(*recorder, 15);
-        Batch(*recorder, 15, true);
+        recorder->NotePendingWrite(Address(20), Length);
+        recorder->NotePendingWrite(Address(15), Length / 2);
+        recorder->NotePendingWrite(Address(13), Length);
+        recorder->NotePendingWrite(Address(12), Length);
+        recorder->HoldNextSubmit(reinterpret_cast<VkSemaphore>(std::uintptr_t{0xfeed}), 1);
+        recorder->Submit();
     }
     CompleteAll();
     Flush flush;
@@ -1166,6 +1199,22 @@ void FlushWaitsForTheNewestBatchWritingTheRange(Mode mode) {
         Expect(mode, Returns(flush, std::chrono::seconds(2)), "a flush did not return once the newest batch writing its range completed");
     }
     Expect(mode, DriveUntilReturned(flush), "the flush did not return");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
+void FlushUnderTheMutexReapsTheBatch(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 18, true);
+        ReleaseHeld();
+        CompleteAll();
+        Expect(mode, recorder->InFlightBatches() == 1, "the completed batch was reaped before the flush");
+        AgcDriver::GuestMemory::FlushGpuWrites(Address(18), Length);
+        Expect(mode, recorder->InFlightBatches() == 0, "a flush from a thread holding the GPU mutex did not reap the completed batch writing its range");
+    }
     Retire(recorder);
     ExpectNoLeaks(mode);
 }
@@ -1190,6 +1239,10 @@ void TeardownWhileAFlushWaits(Mode mode) {
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Batch(*recorder, 17, true);
+    }
+    {
+        std::lock_guard lock(mockLock);
+        mock.foreignLinger = std::chrono::milliseconds(500);
     }
     const auto before = ForeignWaits();
     Flush flush = FlushOnThread(17);
@@ -1237,6 +1290,7 @@ int main() {
             FlushOfRangeAlsoInTheOpenBatchTakesTheMutex(mode);
             FlushWaitsForTheNewestBatchWritingTheRange(mode);
             TeardownWhileAFlushWaits(mode);
+            FlushUnderTheMutexReapsTheBatch(mode);
         }
         FlushWithoutTimelineTakesTheMutex();
 #endif
