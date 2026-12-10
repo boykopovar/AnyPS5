@@ -1526,6 +1526,56 @@ std::array<std::uint32_t, 8> GuestDescriptor(std::uint64_t address, std::uint32_
     };
 }
 
+struct PinnedRead {
+    static inline void* table = nullptr;
+    static inline std::thread remover;
+    static inline std::atomic<bool> removed{false};
+    static inline bool removedDuringRead = false;
+
+    static void Guard(std::uint64_t address, std::size_t) {
+        if (address != reinterpret_cast<std::uint64_t>(table) || remover.joinable()) return;
+        remover = std::thread([] {
+            GuestAllocations::Mutation().Remove(table);
+            removed.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        removedDuringRead = removed.load(std::memory_order_acquire);
+    }
+};
+
+void pinnedReadTests() {
+    constexpr std::size_t TableBytes = 65536u;
+#ifdef _WIN32
+    PinnedRead::table = VirtualAlloc(nullptr, TableBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    PinnedRead::table = std::aligned_alloc(65536, TableBytes);
+#endif
+    Require(PinnedRead::table != nullptr, "cannot allocate the pinned descriptor table");
+    GuestAllocations::Mutation().Add(PinnedRead::table, TableBytes, true, true, false);
+    AgcDriver::GuestMemory::SetReadGuard(&PinnedRead::Guard);
+    AgcDriver::Graphics::GuestBindlessMemory memory;
+    std::array<std::uint32_t, 8> words{};
+    bool read = false;
+    try {
+        read = memory.Read(reinterpret_cast<std::uint64_t>(PinnedRead::table), words);
+    } catch (...) {
+        AgcDriver::GuestMemory::SetReadGuard(nullptr);
+        if (PinnedRead::remover.joinable()) PinnedRead::remover.join();
+        throw;
+    }
+    AgcDriver::GuestMemory::SetReadGuard(nullptr);
+    const bool started = PinnedRead::remover.joinable();
+    if (started) PinnedRead::remover.join();
+#ifdef _WIN32
+    VirtualFree(PinnedRead::table, 0, MEM_RELEASE);
+#else
+    std::free(PinnedRead::table);
+#endif
+    Require(read && started, "the descriptor read of a registered table did not reach its copy");
+    Require(!PinnedRead::removedDuringRead && PinnedRead::removed.load(std::memory_order_acquire), "a guest range was removed while a bindless descriptor read was copying it");
+    std::cout << "a bindless descriptor read keeps its guest range registered until the copy completes\n";
+}
+
 void driverTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
@@ -1551,6 +1601,7 @@ void driverTests(const Device& device) {
         }
         Require(memory.Read(address, words), "a deferred descriptor read did not recover when the GPU lock was released");
     }
+    pinnedReadTests();
     ShaderRecompiler::ImageResource image{};
     image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
     image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
