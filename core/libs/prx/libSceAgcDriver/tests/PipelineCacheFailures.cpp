@@ -560,7 +560,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 17> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-link"};
+constexpr std::array<std::string_view, 19> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-save-alloc", "seed-damaged", "seed-link"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -744,6 +744,57 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         Check(Read(bad) == before && Read(good) == compatible, "a refused seed changed a prior key");
         Check(creations == createdBefore + 2, "a refused seed reached the Vulkan driver");
         std::printf("%.*s: ignored the sibling, left a marker and did not look again\n", static_cast<int>(mode.size()), mode.data());
+        return 0;
+    }
+    if (mode == "seed-save-alloc") {
+        const auto sibling = MakeSibling(root, context, properties, older, 4096);
+        const auto before = Read(sibling);
+        {
+            PipelineCache seeded(context, properties);
+            seeded.SaveNow();
+        }
+        const auto saved = Read(own);
+        Check(saved.size() == 24 + 4096 && Text(marker) == older + "\n", "the seed was not saved and marked");
+        {
+            PipelineCache writer(context, properties, false);
+            Grow(writer.Handle(), 4096, std::byte{0});
+            Mark(writer.Handle(), 63, std::byte{0x42});
+            for (const auto failed : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY}) {
+                {
+                    std::lock_guard lock(mutex);
+                    failSeedCreation = failed;
+                }
+                writer.SaveNow();
+                Check(failSeedCreation == VK_SUCCESS, "the save did not read the seeded cache file");
+                Check(Read(own) == saved, "a save that ran out of driver memory replaced the seeded cache file");
+            }
+            writer.SaveNow();
+            const auto merged = Read(own);
+            Check(merged.size() == 24 + 4096 && merged[24 + 100] == before[24 + 100] && merged[24 + 63] == 0x42, "the save after the driver memory failures did not merge with the seeded cache file");
+        }
+        std::puts("seed-save-alloc: a save that ran out of driver memory kept the seeded cache file and the next save merged with it");
+        return 0;
+    }
+    if (mode == "seed-damaged") {
+        const auto sibling = MakeSibling(root, context, properties, older, 4096);
+        std::filesystem::create_directories(own.parent_path());
+        std::filesystem::copy_file(sibling, own);
+        const auto expected = Read(own);
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 1 && CacheSize(cache.Handle()) == 4096, "the sibling was not merged into a folder holding the same entries");
+            {
+                std::fstream file(own, std::ios::binary | std::ios::in | std::ios::out);
+                const std::array<char, 4> zero{};
+                file.seekp(24 + 200);
+                Check(static_cast<bool>(file.write(zero.data(), zero.size())), "could not damage the folder's cache file");
+            }
+            cache.SaveNow();
+            Check(Read(own) == expected, "a save with a pending seed acknowledged a cache file whose entries were damaged");
+            Check(Text(marker) == older + "\n", "the repaired seed was not marked");
+        }
+        std::puts("seed-damaged: a pending seed was acknowledged only after the damaged cache file was rewritten");
         return 0;
     }
     if (mode == "seed-link") {

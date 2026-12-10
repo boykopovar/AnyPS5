@@ -542,7 +542,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     const auto markPersistedSeed = [&] {
         if (!pendingSeed.empty() && markSeeded(pendingSeed)) pendingSeed.clear();
     };
-    auto disk = fileUnchanged ? File{} : readFile();
+    auto disk = fileUnchanged && pendingSeed.empty() ? File{} : readFile();
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
         return;
@@ -570,6 +570,10 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (result == VK_SUCCESS) {
             floor = std::max(loadedBytes, data.size());
             mergedWithFile = true;
+        } else if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            merged = VK_NULL_HANDLE;
+            std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver ran out of memory reading it (Vulkan result %d); merging it on the next save\n", path.string().c_str(), static_cast<int>(result));
+            return;
         } else {
             merged = VK_NULL_HANDLE;
             std::fprintf(stderr, "[pipeline-cache] replacing %s: the driver refused it (Vulkan result %d)\n", path.string().c_str(), static_cast<int>(result));
@@ -655,7 +659,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
-    if ((disk.state == FileState::Valid && header == disk.header) || (fileUnchanged && header == *settledFile)) {
+    if ((disk.state == FileState::Valid && header == disk.header) || (fileUnchanged && pendingSeed.empty() && header == *settledFile)) {
         settle(header);
         markPersistedSeed();
         return;
