@@ -1062,6 +1062,13 @@ int APS5_VABI _openat_nid_postfix(int fd, const char* path, int flags, ...) {
 }
 
 
+int APS5_VABI mkfifoat_nid_postfix(int fd, const char* path, std::uint16_t mode) {
+    std::string copy;
+    if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
+    if (fd == GuestAtFdcwd || copy[0] == '/') return mkfifo_nid_postfix(copy.c_str(), mode);
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) {
     std::string copy;
     if (const int error = CopyPath(path, copy)) return static_cast<int>(Fail(error));
@@ -1303,9 +1310,9 @@ int APS5_VABI scePthreadCondattrGetclock(const PthreadCondattr* attr, KernelCloc
     if (!attr) return SCE_KERNEL_ERROR_EINVAL;
     PthreadCondattr localAttr{};
     if (!GuestCopyIn_nid_no_patch(&localAttr, attr, sizeof(localAttr)) || !localAttr) return SCE_KERNEL_ERROR_EINVAL;
-    if (!clockId) throw std::invalid_argument("scePthreadCondattrGetclock: null clock id");
+    if (!clockId) GuestFault_nid_no_patch(__func__);
     const auto val = localAttr->_clockid;
-    if (!GuestCopyOut_nid_no_patch(clockId, &val, sizeof(val))) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(clockId, &val, sizeof(val))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

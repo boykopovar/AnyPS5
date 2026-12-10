@@ -43,8 +43,6 @@ enum cairo_hint_metrics_t : int {
 
 extern "C" {
 
-int APS5_VABI cairo_in_fill();
-
 CairoScaledFont* APS5_VABI cairo_scaled_font_create(CairoFontFace* face, const CairoMatrix* fontMatrix,
     const CairoMatrix* ctm, const cairo_font_options_t* options);
 void APS5_VABI cairo_scaled_font_get_font_options(CairoScaledFont* scaledFont, cairo_font_options_t* options);

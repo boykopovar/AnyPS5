@@ -447,11 +447,12 @@ void WriteGuestValue(T* destination, const T& value, const char* caller) {
 template <typename T, typename TExtract>
 FcResult GetPatternTyped(const FcPattern* pattern, const char* object, int id, T* destination, FcType expectedType,
                          TExtract extract, const char* caller) {
+    if (!object) GuestFault_nid_no_patch(caller);
     FcValue found{};
     const auto result = FcPatternGet_nid_postfix(pattern, object, id, &found);
     if (result != FcResultMatch) return result;
     if (found.type != expectedType) return FcResultTypeMismatch;
-    if (!destination) NotImplemented_nid_no_patch(caller);
+    if (!destination) GuestFault_nid_no_patch(caller);
     WriteGuestValue(destination, extract(found), caller);
     return FcResultMatch;
 }
@@ -1039,6 +1040,7 @@ FcResult APS5_VABI FcPatternGetLangSet(const FcPattern* pattern, const char* obj
 }
 
 FcBool APS5_VABI FcPatternAddInteger_nid_postfix(FcPattern* pattern, const char* object, int value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeInteger;
@@ -1048,6 +1050,7 @@ FcBool APS5_VABI FcPatternAddInteger_nid_postfix(FcPattern* pattern, const char*
 }
 
 FcBool APS5_VABI FcPatternAddBool_nid_postfix(FcPattern* pattern, const char* object, FcBool value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeBool;
@@ -1057,6 +1060,7 @@ FcBool APS5_VABI FcPatternAddBool_nid_postfix(FcPattern* pattern, const char* ob
 }
 
 FcBool APS5_VABI FcPatternAddDouble(FcPattern* pattern, const char* object, double value) {
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     try {
         PatternValue entry;
         entry.type = FcTypeDouble;
@@ -1066,7 +1070,7 @@ FcBool APS5_VABI FcPatternAddDouble(FcPattern* pattern, const char* object, doub
 }
 
 FcBool APS5_VABI FcPatternAddString(FcPattern* pattern, const char* object, const FcChar8* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     if (!value) return 0;
     try {
         PatternValue entry;
@@ -1077,7 +1081,7 @@ FcBool APS5_VABI FcPatternAddString(FcPattern* pattern, const char* object, cons
 }
 
 FcBool APS5_VABI FcPatternAddCharSet(FcPattern* pattern, const char* object, const FcCharSet* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     try {
@@ -1089,7 +1093,7 @@ FcBool APS5_VABI FcPatternAddCharSet(FcPattern* pattern, const char* object, con
 }
 
 FcBool APS5_VABI FcPatternAddLangSet(FcPattern* pattern, const char* object, const FcLangSet* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     const auto& validated = RequireLangSet(value, __func__);
@@ -1102,7 +1106,7 @@ FcBool APS5_VABI FcPatternAddLangSet(FcPattern* pattern, const char* object, con
 }
 
 FcBool APS5_VABI FcPatternAddMatrix(FcPattern* pattern, const char* object, const FcMatrix* value) {
-    if (!pattern || !object) NotImplemented_nid_no_patch(__func__);
+    if (!pattern || !object) GuestFault_nid_no_patch(__func__);
     RequirePattern(pattern, __func__);
     if (!value) return 0;
     try {
