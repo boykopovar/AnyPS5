@@ -115,9 +115,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_icu_locale_display_tests PRIVATE libSceIcu libc icu_common)
     configure_windows_unwind(guest_icu_locale_display_tests)
     add_test(NAME guest_icu_locale_display COMMAND guest_icu_locale_display_tests)
-    set_tests_properties(guest_icu_locale_display PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_icu_locale_display_data COMMAND guest_icu_locale_display_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/langdata/src/main/resources/com/ibm/icu/impl/data/icudata/lang")
+    set_tests_properties(guest_icu_locale_display guest_icu_locale_display_data PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_icu_locale_display PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_icu_locale_display guest_icu_locale_display_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()

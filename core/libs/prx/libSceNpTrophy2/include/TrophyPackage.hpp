@@ -99,7 +99,7 @@ TrophyPackage ParseTrophyPackage(std::string_view ucp, std::string_view language
 
 enum class StatType { UInt32, UInt64, Int32 };
 
-enum class StatAggregation { Latest, Max };
+enum class StatAggregation { Latest, Max, Count };
 
 struct StatDefinition {
     StatType type = StatType::UInt64;
