@@ -847,10 +847,12 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
             reported.emplace(context.ReportedBudget());
             cached.device = context.physical;
             cached.read = now;
-            const auto sampled = SampledTextureMemory();
+            const auto budgetMemory = context.BudgetMemory();
+            const auto heap = largestDeviceLocalHeap(budgetMemory);
+            const auto sampled = heap ? SampledTextureMemory(context.device)[*heap] : SampledTextureMemory();
             const auto storage = storageCacheBytes();
             const auto owned = UsageWithoutHostImports(context.memory, *reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
-            snapshot = CalculateStorageTextureBudget(context.BudgetMemory(), &owned, sampled, storage, demandBudget());
+            snapshot = CalculateStorageTextureBudget(budgetMemory, &owned, sampled, storage, demandBudget());
             cached.budget = snapshot.selectedBudget;
             cached.ceiling = snapshot.ceiling;
             cached.calculatedAt = std::chrono::steady_clock::now();
