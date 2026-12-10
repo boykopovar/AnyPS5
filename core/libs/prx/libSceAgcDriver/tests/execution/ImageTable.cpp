@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "DepthFastClearHarness.hpp"
@@ -4333,7 +4334,9 @@ void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     std::copy(floatImage.begin(), floatImage.end(), GraphicsTable.begin());
     std::copy(uintImage.begin(), uintImage.end(), GraphicsTable.begin() + 4);
     std::copy(sintImage.begin(), sintImage.end(), GraphicsTable.begin() + 8);
+    const auto linked = AgcDriver::Graphics::PipelineLibraryCountersOf(device.Device()).linked;
     const auto first = DrawTables(device, 1u, 2u);
+    Require(!device.GraphicsPipelineLibraries() || AgcDriver::Graphics::PipelineLibraryCountersOf(device.Device()).linked > linked, "image table graphics: the table draw was not linked from pipeline libraries");
     for (std::uint32_t vertex = 0; vertex < 3u; ++vertex) Require(VertexResults[vertex * 4u] == UintTexels[0], "image table graphics: the vertex stage read the wrong entry (" + Hex(VertexResults[vertex * 4u]) + ")");
     Require(PixelResults[0] == static_cast<std::uint32_t>(SintTexels[0]), "image table graphics: the pixel stage read the wrong entry (" + Hex(PixelResults[0]) + ")");
     const auto second = DrawTables(device, 2u, 0u);
