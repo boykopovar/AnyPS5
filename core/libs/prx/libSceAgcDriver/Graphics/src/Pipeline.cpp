@@ -1339,7 +1339,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             return;
         }
         const VkPipelineCache pipelineCache = (state.stages.tessellation || barycentricPatches || state.rectList) && !context.tessellationPipelineCache ? VK_NULL_HANDLE : context.pipelineCache;
-        CountPipelineLibraryPath(context.device, libraryPath);
         if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? std::string("graphics libraries") : "graphics, libraries refused: " + std::string(PipelineLibraryPathName(libraryPath)), shaders);
         if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
         else {
@@ -1361,6 +1360,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         timing.Mark("create");
         PerformanceCounters::CountPipeline();
         LogPipelineStatistics_nid_no_patch(context, pipeline, shaders);
+        CountPipelineLibraryPath(context.device, libraryPath);
     } catch (...) {
         release();
         throw;
