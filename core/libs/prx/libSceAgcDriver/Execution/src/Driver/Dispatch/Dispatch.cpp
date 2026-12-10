@@ -778,6 +778,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             if (compiledResult->windowSelects && !localDevice->ComputePipelineReady(*compiledResult)) {
                 stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
+                if (!Graphics::RecordComputePipelineInput(invocation.Request(), request.context.memory, *compiledResult, capture.get())) noDispatchCache = true;
                 request.target.windowSelects = false;
                 request.context.memory = memory;
                 invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
