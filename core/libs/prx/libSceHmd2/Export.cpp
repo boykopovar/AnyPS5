@@ -89,9 +89,7 @@ std::mutex reprojectionMutex;
 Hmd2::ReprojectionState* reprojectionState = nullptr;
 std::uint8_t allowPositionalReprojection = 0;
 
-std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
-    std::lock_guard lock(stateMutex);
-    if (initialized) NotImplemented_nid_no_patch(name);
+std::int32_t BeforeInitialize(std::int32_t answer, const char*) {
     return answer;
 }
 
