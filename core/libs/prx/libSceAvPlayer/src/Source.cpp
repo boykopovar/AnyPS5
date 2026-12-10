@@ -1139,7 +1139,14 @@ private:
             epoch = decoder.epoch;
             skipBefore = decoder.skipBefore;
         }
-        if (timestamp + static_cast<std::uint64_t>(frame.nb_samples) * 1000 / static_cast<std::uint64_t>(frame.sample_rate) <= skipBefore) return true;
+        int firstSample = 0;
+        if (skipBefore > timestamp) {
+            const auto elapsed = skipBefore - timestamp;
+            const auto rate = static_cast<std::uint64_t>(frame.sample_rate);
+            if (elapsed > static_cast<std::uint64_t>(frame.nb_samples) * 1000 / rate) return true;
+            firstSample = static_cast<int>((elapsed * rate + 999) / 1000);
+            if (firstSample >= frame.nb_samples) return true;
+        }
         if (!resampler || resamplerFormat != frame.format || resamplerRate != frame.sample_rate || av_channel_layout_compare(&resamplerLayout, &frame.ch_layout) != 0) {
             swr_free(&resampler);
             av_channel_layout_uninit(&resamplerLayout);
@@ -1159,7 +1166,7 @@ private:
             events.OnError();
             return false;
         }
-        for (int offset = 0; offset < converted; offset += static_cast<int>(AudioChunkSamples)) {
+        for (int offset = firstSample; offset < converted; offset += static_cast<int>(AudioChunkSamples)) {
             const auto samples = std::min<int>(converted - offset, static_cast<int>(AudioChunkSamples));
             std::uint8_t* buffer = nullptr;
             if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;
