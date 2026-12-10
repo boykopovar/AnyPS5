@@ -141,6 +141,7 @@ struct RegisteredInput {
     std::weak_ptr<const ShaderRecompiler::RecompileResult> object;
     std::weak_ptr<const PipelineInputRequest> request;
     std::size_t bytes;
+    PipelineInputSubstitution substitution = PipelineInputSubstitution::None;
 };
 
 struct InputStoreStamp {
@@ -157,6 +158,7 @@ using RequestKey = std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, st
 using GraphicsInputRequests = std::array<std::optional<RequestKey>, static_cast<std::size_t>(ShaderRecompiler::ShaderStage::Mesh) + 1u>;
 struct GraphicsInputKey {
     GraphicsInputRequests requests;
+    std::array<bool, std::tuple_size_v<GraphicsInputRequests>> copied{};
     std::array<VkColorComponentFlags, 8> writeMasks{};
     std::array<std::array<std::uint32_t, 3>, 8> colorExports{};
     std::uint64_t recipe = 0;
@@ -489,6 +491,27 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
     }
 }
 
+void RecordCopiedGraphicsPipelineStage(const ShaderRecompiler::RecompileResult& source,
+                                       const std::shared_ptr<const ShaderRecompiler::RecompileResult>& copy) {
+    if (!copy || !PipelineInputsEnabled() || PipelineJournalReplaying()) return;
+    try {
+        auto& registered = registeredInputs();
+        std::lock_guard lock(registered.mutex);
+        const auto found = registered.entries.find(&source);
+        if (found == registered.entries.end() || found->second.object.expired()) return;
+        auto entry = found->second;
+        entry.object = copy;
+        entry.substitution = PipelineInputSubstitution::Copied;
+        if (registered.entries.size() >= registered.pruneAt) {
+            std::erase_if(registered.entries, [](const auto& registration) { return registration.second.object.expired(); });
+            registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
+        }
+        registered.entries.insert_or_assign(copy.get(), std::move(entry));
+    } catch (const std::exception& error) {
+        reportFailure(error.what());
+    }
+}
+
 std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result) {
     if (!pipelineInputsConfigured()) return 0;
     auto& registered = registeredInputs();
@@ -536,6 +559,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
             }
             GraphicsInputKey key;
             std::array<InputRequest, std::tuple_size_v<GraphicsInputRequests>> captured;
+            std::array<PipelineInputSubstitution, std::tuple_size_v<GraphicsInputRequests>> substitutions{};
             key.recipe = ShaderRecompiler::HashBytes(input.recipe);
             if (shaders.size() > key.requests.size() || state.blends.size() > key.writeMasks.size() ||
                 state.colors.size() > key.colorExports.size()) {
@@ -558,6 +582,8 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 captured[index] = found->second.request.lock();
                 if (const auto& request = captured[index]) {
                     key.requests[index].emplace(request->id, request->stage, request->sourceVersion, request->output);
+                    substitutions[index] = found->second.substitution;
+                    key.copied[index] = substitutions[index] != PipelineInputSubstitution::None;
                 }
             }
             auto& recorded = registered.graphics[pipeline];
@@ -584,6 +610,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 if (stage.Generated()) stage.parameters = generatorParameters(context, state);
                 else if (request) {
                     stage.request = request->id;
+                    stage.substitution = substitutions[index];
                     requests.push_back(std::move(captured[index]));
                 } else return;
                 for (const auto& constant : shader.program->specialization) stage.specialization.emplace_back(constant.id, constant.value);

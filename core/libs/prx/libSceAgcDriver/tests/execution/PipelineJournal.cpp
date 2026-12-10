@@ -171,7 +171,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
           bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
-          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false) {
+          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false,
+          bool copiedStage = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -256,6 +257,11 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         pixelResult = std::move(drawnPixel);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+    if (copiedStage) {
+        auto copy = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
+        AgcDriver::Graphics::RecordCopiedGraphicsPipelineStage(*pixelResult, copy);
+        pixelResult = std::move(copy);
+    }
     if (expectDeferredInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -1601,6 +1607,17 @@ int main(int argc, char** argv) {
                 const auto missing = check();
                 Require(missing.readable && missing.graphics == contents.graphics.size() && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
                         "the checker accepted graphics stages with missing requests");
+                FlushPipelineInputs();
+                Require(std::filesystem::remove(inputs), "could not reset the input store before the copied-stage draw");
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, false, false, false, false, false, true);
+                FlushPipelineInputs();
+                const auto copied = ReadPipelineInputs(inputs);
+                Require(copied.graphics.size() == 1 && std::ranges::any_of(copied.graphics.front().stages, [](const PipelineInputStage& stage) {
+                    return stage.stage == ShaderStage::Fragment && stage.substitution == PipelineInputSubstitution::Copied;
+                }), "a draw through a copied stage was not recorded as a copied stage");
+                const auto copiedCheck = check();
+                Require(copiedCheck.readable && copiedCheck.graphicsMatched == 0 && copiedCheck.graphicsSubstituted == 1,
+                        "a draw through a copied stage was not reported as substituted");
                 return 0;
             }
             if (computeInput) {
