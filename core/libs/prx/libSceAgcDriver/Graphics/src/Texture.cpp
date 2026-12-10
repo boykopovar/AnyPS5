@@ -5697,6 +5697,7 @@ namespace {
 std::atomic<std::uint64_t> flipSerial{0};
 std::atomic<std::uint64_t> occasionalLabelStores{0};
 std::atomic<std::uint64_t> completionLabelStores{0};
+std::atomic<std::uint64_t> occasionalLabelTraps{0};
 }
 
 void StorageTexture::NoteFlip() {
@@ -5713,6 +5714,10 @@ std::uint64_t StorageTexture::OccasionalLabelStores() {
 
 std::uint64_t StorageTexture::CompletionLabelStores() {
     return completionLabelStores.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::OccasionalLabelTraps() {
+    return occasionalLabelTraps.load(std::memory_order_relaxed);
 }
 
 bool StorageTexture::hasTiledReadbackEdges() const {
@@ -7255,7 +7260,12 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
             for (auto* texture : pending.textures) {
-                if ((texture->descriptor.tileMode != TextureTileMode::kLinear && texture->guestBytes > SmallStoreBytes) || texture->readTrapped.load(std::memory_order_acquire)) continue;
+#ifdef _WIN32
+                const bool occasionalTrap = texture->guestBytes <= OccasionalStoreBytes && texture->writtenOccasionally.load(std::memory_order_relaxed);
+#else
+                const bool occasionalTrap = false;
+#endif
+                if ((texture->descriptor.tileMode != TextureTileMode::kLinear && texture->guestBytes > SmallStoreBytes && !occasionalTrap) || texture->readTrapped.load(std::memory_order_acquire)) continue;
                 if (auto alive = texture->weak_from_this().lock()) imported.push_back(std::move(alive));
             }
         }
@@ -7340,6 +7350,20 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > FirstStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
             const bool completionCandidate = completionLabel && texture->repeatedWriteThisFlip.load(std::memory_order_relaxed) && texture->hasTiledReadbackEdges();
+#ifdef _WIN32
+            const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
+            const auto bytes = static_cast<std::size_t>(texture->guestBytes);
+            if (trap && texture->readTrapped.load(std::memory_order_acquire)) {
+                if (!completionCandidate && texture->readTrapGeneration == generation) continue;
+                texture->writtenOccasionally.store(false, std::memory_order_relaxed);
+                if (!completionCandidate && !sharesPage(texture) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                    texture->readTrapGeneration = generation;
+                    continue;
+                }
+                tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), completionCandidate});
+                continue;
+            }
+#endif
             if (!texture->writtenOccasionally.load(std::memory_order_relaxed) && !completionCandidate) continue;
 #if defined(__APPLE__) || defined(_WIN32)
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->readTrapped.load(std::memory_order_acquire) && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
@@ -7347,6 +7371,14 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
 #endif
             const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
             if (!writtenOccasionally && !completionCandidate) continue;
+#ifdef _WIN32
+            if (trap && writtenOccasionally && !completionCandidate && !sharesPage(texture) && storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                texture->readTrapped.store(true, std::memory_order_release);
+                texture->readTrapGeneration = generation;
+                occasionalLabelTraps.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+#endif
             tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), !writtenOccasionally});
         }
     }
