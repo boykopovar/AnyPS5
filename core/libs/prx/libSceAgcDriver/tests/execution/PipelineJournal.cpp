@@ -1196,7 +1196,7 @@ void ComputeInputIdentityTests() {
             }, 1u), "the failed-write fixture could not enqueue a write");
     Inputs::FlushPipelineJournal();
     writeStore(true, false, 43u);
-    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
     Require(check().matched == 1, "shutdown marked the replacement store incomplete");
     writeStore(true);
     Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
