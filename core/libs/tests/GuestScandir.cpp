@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,20 @@ int main(int argc, char** argv) {
     list = nullptr;
     Require(scandir_nid_postfix((base / "absent").string().c_str(), &list, nullptr, alphasort_nid_postfix) == -1 && *__error_nid_postfix() == 2);
     Require(list == nullptr);
+    *__error_nid_postfix() = 0;
+    Require(scandir_nid_postfix(nullptr, &list, nullptr, alphasort_nid_postfix) == -1 && *__error_nid_postfix() == 14);
+    Require(list == nullptr);
+    *__error_nid_postfix() = 0;
+    Require(scandir_nid_postfix(nullptr, nullptr, nullptr, nullptr) == -1 && *__error_nid_postfix() == 14);
+    *__error_nid_postfix() = 0;
+    Require(scandir_nid_postfix((base / "absent").string().c_str(), nullptr, nullptr, alphasort_nid_postfix) == -1 && *__error_nid_postfix() == 2);
+    bool faulted = false;
+    try {
+        scandir_nid_postfix(base.string().c_str(), nullptr, nullptr, alphasort_nid_postfix);
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "scandir_nid_postfix called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted);
 
     const std::filesystem::path many = base / "many";
     Require(std::filesystem::create_directory(many));
