@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -49,6 +48,10 @@ std::atomic<IUrlConfirmation*> g_urlConfirmation{&g_defaultUrlConfirmation};
 SteadyUrlClock g_steadyUrlClock;
 OpenUrlGate g_urlGate(g_steadyUrlClock);
 
+std::atomic<bool> LncUtilInitialized{false};
+
+bool LncUtilReady() { return LncUtilInitialized.load(std::memory_order_relaxed); }
+
 int OpenWebBrowserUrl(const char* uri) {
     const OpenUrlMode mode = OpenUrlModeFromEnvironment("sceSystemServiceLaunchWebBrowser");
     if (mode == OpenUrlMode::Never) return SCE_KERNEL_ERROR_EOPNOTSUPP;
@@ -67,12 +70,7 @@ constexpr MeasuredParameter RegistryParameters[] = {
     {208, 0}, {209, 1}, {210, 71}, {211, 0}, {212, 0}, {213, 0}, {300, 0},
 };
 
-struct ConsoleTimeZone {
-    int minutes;
-    bool summer;
-};
-
-ConsoleTimeZone HostTimeZone() {
+SystemServiceDateTime::ConsoleTimeZone HostTimeZone() {
     const std::time_t now = std::time(nullptr);
     std::tm local{};
 #if defined(_WIN32)
@@ -81,18 +79,7 @@ ConsoleTimeZone HostTimeZone() {
     const bool converted = localtime_r(&now, &local) != nullptr;
 #endif
     if (!converted) throw std::runtime_error("sceSystemServiceParamGetInt: the host local time is unavailable");
-    const std::chrono::sys_days date = std::chrono::year{local.tm_year + 1900} / std::chrono::month{static_cast<unsigned>(local.tm_mon + 1)} / std::chrono::day{static_cast<unsigned>(local.tm_mday)};
-    const auto localSeconds = date.time_since_epoch() + std::chrono::hours{local.tm_hour} + std::chrono::minutes{local.tm_min} + std::chrono::seconds{local.tm_sec};
-    const auto offset = std::chrono::duration_cast<std::chrono::minutes>(localSeconds - std::chrono::seconds{now});
-    const bool summer = local.tm_isdst > 0;
-#if defined(_WIN32)
-    long daylightBias = 0;
-    _get_dstbias(&daylightBias);
-    const int summerMinutes = summer ? static_cast<int>(-daylightBias / 60) : 0;
-#else
-    const int summerMinutes = summer ? 60 : 0;
-#endif
-    return {static_cast<int>(offset.count()) - summerMinutes, summer};
+    return SystemServiceDateTime::ToConsoleTimeZone(now, local);
 }
 
 std::mutex appSuspendBlockMutex;
@@ -156,11 +143,12 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
 }
 
 void StartHostExecutable(HostLaunch& launch) {
+    const auto directory = HostExecutable::LaunchDirectory("sceSystemServiceLoadExec");
     LogFileRelease_nid_no_patch();
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) {
+    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, directory.c_str(), &startup, &process)) {
         throw std::runtime_error("sceSystemServiceLoadExec: CreateProcessW failed with error " + std::to_string(GetLastError()));
     }
     CloseHandle(process.hThread);
@@ -288,6 +276,7 @@ int ListRunningBigApp(const std::string& caller, std::int32_t* appIds, std::uint
     static_cast<void>(caller);
     if (appIds == nullptr || count == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
     if (capacity >= BigAppListCapacityLimit) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+    if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
     std::int32_t currentId = 0;
     std::uint32_t currentCount = 0;
     const int savedErrno = errno;
@@ -554,7 +543,9 @@ bool APS5_VABI sceSystemStateMgrIsShellUIShutdownInProgress() {
 }
 
 int APS5_VABI sceShellCoreUtilGetSocialScreenStatus(bool* active) {
-    return WriteStatusOrRefuse(active, false, SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
+    const bool value = false;
+    if (!GuestCopyOut_nid_no_patch(active, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_OK;
 }
 
 int APS5_VABI sceShellCoreUtilIsEyeToEyeDistanceAdjusted(std::uint32_t userId, std::uint8_t* adjusted) {
@@ -656,13 +647,6 @@ int APS5_VABI sceSystemServiceReceiveEvent(SystemServiceEvent* event) {
  return SYSTEM_SERVICE_ERROR_NO_EVENT;
 }
 
-int APS5_VABI sceAppMessagingTryReceiveMsg(AppMessagingMessage* message) {
- if (message == nullptr) {
-  return APP_MESSAGING_ERROR_NULL_POINTER;
- }
- return APP_MESSAGING_ERROR_NO_MESSAGE;
-}
-
 int APS5_VABI sceSystemServiceReportAbnormalTermination(const void* info) {
  (void)info;
  return SYSTEM_SERVICE_OK;
@@ -753,6 +737,7 @@ int APS5_VABI sceSystemServiceShowControllerSettings(void) {
 }
 
 int APS5_VABI sceLncUtilInitialize() {
+ LncUtilInitialized.store(true, std::memory_order_relaxed);
  return SYSTEM_SERVICE_OK;
 }
 
@@ -780,12 +765,16 @@ int APS5_VABI sceLncUtilGetAppTitleId(std::int32_t appId, char* titleId) {
 }
 
 int APS5_VABI sceLncUtilGetAppId(const char* titleId) {
+ std::string localTitle;
+ if (!ReadTitleId(titleId, &localTitle)) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
+ if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
  return sceSystemServiceGetAppId(titleId);
 }
 
 int APS5_VABI sceLncUtilIsAppLaunched(const char* titleId, bool* launched) {
     std::string localTitle;
     if (!ReadTitleId(titleId, &localTitle) || launched == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
+ if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
  static_cast<void>(sceSystemServiceGetAppId(titleId));
  const bool localLaunched = true;
  const bool copied = GuestCopyOut_nid_no_patch(launched, &localLaunched, sizeof(localLaunched));

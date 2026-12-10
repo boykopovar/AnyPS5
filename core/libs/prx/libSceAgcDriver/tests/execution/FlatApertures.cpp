@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ExecutionHelpers.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -95,17 +96,6 @@ public:
 private:
     std::uint8_t* block = nullptr;
 };
-
-std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(data);
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
-}
-
-std::string Hex(std::uint32_t value) {
-    char text[16];
-    std::snprintf(text, sizeof(text), "0x%08x", value);
-    return text;
-}
 
 std::string Hex64(std::uint64_t value) {
     char text[24];
@@ -349,6 +339,12 @@ void Check(const Row& row, const std::vector<std::uint32_t>& output) {
         if (row.atomic) {
             const auto init = InitValue(lane);
             const auto old = output[lane * 8u];
+            if (row.target == Target::Shared && row.offset % 4u != 0u) {
+                Require(old == 0u, name + ": lane " + std::to_string(lane) + " returned " + Hex(old) + " from an unaligned atomic, expected 0");
+                const auto left = output[lane * 8u + 1u];
+                Require(left == init, name + ": lane " + std::to_string(lane) + " left " + Hex(left) + " after an unaligned atomic, expected " + Hex(init));
+                continue;
+            }
             Require(old == init, name + ": lane " + std::to_string(lane) + " returned " + Hex(old) + ", expected " + Hex(init));
             const auto expected = Apply(row.op, init, a, CmpValue(lane));
             const auto left = output[lane * 8u + 1u];
@@ -459,6 +455,12 @@ std::vector<Row> Rows() {
             rows.push_back(Row{target, true, static_cast<AtomicOp>(op), 32u, 0u, 32u});
         }
     }
+    for (const auto op : {AtomicOp::Swap, AtomicOp::Cmpswap, AtomicOp::Add, AtomicOp::Inc}) {
+        for (const std::uint32_t offset : {1u, 2u, 3u, 6u}) {
+            rows.push_back(Row{Target::Shared, true, op, 32u, offset, 32u});
+            rows.push_back(Row{Target::Shared, true, op, 32u, offset, 64u});
+        }
+    }
     for (const Target target : single) {
         for (std::uint32_t op = 0; op < OpNames.size(); ++op) {
             rows.push_back(Row{target, true, static_cast<AtomicOp>(op), 64u, 0u, 32u});
@@ -495,7 +497,6 @@ int main(int argc, char** argv) {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const bool wave64 = device->Target().subgroupSize >= 32u;
-        const bool int64Atomics = TargetHasCapability(device->Target(), spv::CapabilityInt64Atomics);
         GuestBlock guest;
         std::size_t checked = 0;
         std::map<std::pair<Words, std::uint32_t>, std::size_t> shaders;
@@ -503,12 +504,10 @@ int main(int argc, char** argv) {
             const auto shader = shaders.emplace(std::pair{Kernel(row), row.waveSize}, shaders.size()).first->second;
             if (shader % parts != part) continue;
             if (row.waveSize == 64u && !wave64) continue;
-            if (row.atomic && row.width == 64u && !int64Atomics) continue;
             Run(*device, row, guest);
             ++checked;
         }
         if (!wave64) std::printf("skipped the wave64 rows, subgroup size %u cannot hold a wave64 in two lanes\n", device->Target().subgroupSize);
-        if (!int64Atomics) std::puts("skipped the 64-bit atomic rows, the device has no shaderBufferInt64Atomics");
         std::printf("flat aperture rows checked: %zu\n", checked);
         std::puts("flat aperture tests passed");
         return 0;

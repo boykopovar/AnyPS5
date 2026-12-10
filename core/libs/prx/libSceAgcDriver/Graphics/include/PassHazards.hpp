@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -16,11 +17,19 @@ namespace AgcDriver::Graphics {
 
 using GuestRangeList = std::span<const std::pair<std::uint64_t, std::uint64_t>>;
 
+struct PassAttachment {
+    VkImage image = VK_NULL_HANDLE;
+    bool written = false;
+    std::uint32_t mip = 0;
+    std::uint32_t firstSlice = 0;
+    std::uint32_t sliceCount = 0;
+};
+
 struct PassAccess {
     GuestRangeList reads;
     GuestRangeList writes;
     std::span<const std::pair<VkImage, bool>> images;
-    std::span<const std::pair<VkImage, bool>> attachments;
+    std::span<const PassAttachment> attachments;
     bool anyReads = false;
     bool anyWrites = false;
     GuestRangeList writeOnly = {};
@@ -65,6 +74,7 @@ public:
     void Add(const PassAccess& access);
     void BeginPass() { ++pass; }
     void SealWriteOnly();
+    bool HasWriteOnly() const { return !writeOnly.Empty(); }
     void Clear();
     bool Empty() const;
 
@@ -73,13 +83,16 @@ private:
         VkImage image;
         bool written;
         std::uint64_t pass;
+        std::uint32_t mip = 0;
+        std::uint32_t firstSlice = 0;
+        std::uint32_t sliceCount = 0;
     };
     bool overlapsAny(const GuestRangeSet& set, GuestRangeList ranges) const;
     GuestRangeSet reads;
     GuestRangeSet writes;
     GuestRangeSet writeOnly;
-    std::vector<std::pair<VkImage, bool>> images;
-    std::vector<Attachment> attachments;
+    std::unordered_map<VkImage, bool> images;
+    std::unordered_map<VkImage, std::vector<Attachment>> attachments;
     std::uint64_t pass = 0;
     bool anyReads = false;
     bool anyWrites = false;

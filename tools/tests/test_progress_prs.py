@@ -83,6 +83,24 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {})
         self.assertEqual(progress_prs.measure(self.root, combined), baseline)
 
+    def test_estimate_scans_many_libraries_in_parallel(self):
+        for name in ("libSceOther", "libSceThird"):
+            path = self.root / "core/libs/prx" / name / "Export.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text("int APS5_VABI other() { NotImplemented_nid_no_patch(__func__); return 0; }\n",
+                            encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "more libraries")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        first = self.branch(1, {"first": "1"})
+        with patch.object(progress_prs, "collect_open_prs", return_value=({1: first}, self.base)), \
+                patch("os.cpu_count", return_value=4):
+            result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
+        self.assertTrue(result["available"], result.get("reason"))
+        self.assertEqual((result["baseline"]["done"], result["baseline"]["total"]), (0, 4))
+        self.assertEqual((result["potential"]["done"], result["potential"]["total"]), (1, 4))
+        self.assertEqual(result["pull_requests"], {"open": 1, "included": 1, "excluded": 0})
+
     def test_identical_implementation_is_only_counted_once(self):
         first = self.branch(1, {"first": "1"})
         second = self.branch(2, {"first": "1"})
@@ -216,6 +234,25 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertFalse(result["available"])
         self.assertEqual(result["reason"], "API unavailable")
 
+    def test_estimate_cleanup_preserves_refs_owned_by_another_run(self):
+        other_ref = f"{progress_prs.REFS}/other-run/base"
+        self.git("update-ref", other_ref, self.base)
+        owned_refs = []
+
+        def collect(repo, root, namespace=progress_prs.REFS):
+            ref = f"{namespace}/base"
+            self.git("update-ref", ref, self.base)
+            owned_refs.append(ref)
+            raise RuntimeError("fetch stopped after base")
+
+        with patch.object(progress_prs, "collect_open_prs", side_effect=collect):
+            for _ in range(2):
+                result = progress_prs.estimate("owner/repo", self.root)
+                self.assertEqual(result["reason"], "fetch stopped after base")
+        self.assertEqual(self.git("rev-parse", other_ref).stdout.strip(), self.base)
+        self.assertNotEqual(*owned_refs)
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", progress_prs.REFS).stdout.splitlines(), [other_ref])
+
     def test_unavailable_estimate_survives_missing_checkout_cleanup(self):
         missing = self.root / "missing-checkout"
         self.assertFalse(missing.exists())
@@ -239,6 +276,23 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_missing_dependency_excludes_only_its_dependency_chain(self):
+        pulls = {1: {"depends": {99}, "sha": "first"}, 2: {"depends": {1}, "sha": "second"},
+                 3: {"depends": set(), "sha": "third"}}
+        missing = subprocess.CompletedProcess([], 1, '{"message":"Not Found"}', "gh: Not Found (HTTP 404)\n")
+        merge = subprocess.CompletedProcess([], 0, "tree\0", "")
+
+        def fake_git(root, *args, **kwargs):
+            return subprocess.CompletedProcess([], 1, "", "") if args[0] == "merge-base" else merge
+
+        for number, request in pulls.items():
+            request["ref"] = f"refs/fixture/{number}"
+        with patch.object(progress_prs.subprocess, "run", return_value=missing), \
+                patch.object(progress_prs, "git", side_effect=fake_git), \
+                patch.object(progress_prs, "make_commit", return_value="combined"):
+            result = progress_prs.integrate_pull_requests(Path("fixture"), pulls, "base", "owner/repo")
+        self.assertEqual(result, ("combined", {3}, {1: "unresolved_dependency", 2: "dependency_excluded"}))
+
     def test_fatal_closed_dependency_probe_is_not_an_unresolved_dependency(self):
         pulls = {1: {"depends": {99}, "sha": "head"}}
         with patch.object(progress_prs, "closed_dependency_status", return_value="merged"), \

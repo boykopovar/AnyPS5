@@ -1,5 +1,6 @@
 #include <Cli.hpp>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -75,6 +76,12 @@ void booleanFlags() {
     require(args.windowsDiagnostics, "--windows-diagnostics was ignored");
     require(args.windowsGui, "--windows-gui was ignored");
     require(args.inputPath == "input.elf" && args.outputPath == "output.elf", "flags consumed the positional paths");
+}
+
+void functionSymbolRoots() {
+    const auto args = parse({"--function-symbol-roots", "input.elf", "output.elf"});
+    require(args.functionSymbolRoots, "--function-symbol-roots was ignored");
+    require(args.inputPath == "input.elf" && args.outputPath == "output.elf", "--function-symbol-roots consumed the positional paths");
 }
 
 void trapSdkSyscallStubs() {
@@ -181,6 +188,22 @@ void excludeConflictsWithSkip() {
     const std::string message = "--exclude-sce-module conflicts with --skip-sce-module";
     expectThrows({"--skip-sce-module", "--exclude-sce-module", "m", "input.elf", "output.elf"}, message);
     expectThrows({"--exclude-sce-module", "m", "--skip-sce-module", "input.elf", "output.elf"}, message);
+}
+
+void executableModules() {
+    const auto args = parse({"--executable-module", "GbxGame", "input.elf", "--executable-module", "Main.prx", "output.elf"});
+    require(args.executableModules == std::set<std::string>{"GbxGame", "Main.prx"}, "--executable-module names were not recorded");
+    require(parse({"input.elf", "output.elf"}).executableModules.empty(), "--executable-module has a default");
+    const std::string missing = "--executable-module requires a module name";
+    expectThrows({"--executable-module"}, missing);
+    expectThrows({"--executable-module", "--windows", "input.elf", "output.exe"}, missing);
+    expectThrows({"--executable-module", "--dry-run", "--windows", "input.elf", "output.exe"}, missing);
+    for (const auto* name : {"", "libs/GbxGame", "libs\\GbxGame", "C:GbxGame", "$ORIGIN", "Gbx\nGame", "Gbx\rGame"})
+        expectThrows({"--executable-module", name, "input.elf", "output.elf"}, missing);
+    expectThrows({"--skip-sce-module", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --skip-sce-module");
+    expectThrows({"--executable-module", "GbxGame", "--executable", "picker/picker.bin", "input.elf", "output.elf"}, "--executable-module conflicts with --executable");
+    expectThrows({"--executable", "picker/picker.bin", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --executable");
+    expectThrows({"--verify-patches", "p.toml", "--executable-module", "GbxGame", "in.elf"}, "--executable-module cannot be used with --verify-patches");
 }
 
 void executables() {
@@ -359,6 +382,13 @@ void targetSelection() {
     const std::string rosettaConflict = "--to-rosetta conflicts with --windows";
     expectThrows({"--windows", "--to-rosetta", "input.elf", "output.elf"}, rosettaConflict);
     expectThrows({"--to-rosetta", "--windows", "input.elf", "output.elf"}, rosettaConflict);
+    const auto reportFeatures = parse({"--to-rosetta", "--rosetta-report-host-features", "input.elf", "output.elf"});
+    require(reportFeatures.toRosetta && reportFeatures.toRosettaReportHostFeatures, "--rosetta-report-host-features was not recorded");
+    require(!rosetta.toRosettaReportHostFeatures, "--rosetta-report-host-features was enabled by default");
+    expectThrows({"--rosetta-report-host-features", "input.elf", "output.elf"}, "--rosetta-report-host-features requires --to-rosetta");
+    const std::string reportFeaturesAvxConflict = "--rosetta-report-host-features conflicts with --to-avx";
+    expectThrows({"--macos", "--to-rosetta", "--to-avx", "--rosetta-report-host-features", "input.elf", "output.elf"}, reportFeaturesAvxConflict);
+    expectThrows({"--macos", "--to-avx", "--to-rosetta", "--rosetta-report-host-features", "input.elf", "output.elf"}, reportFeaturesAvxConflict);
     const auto avx = parse({"--macos", "--to-avx", "input.elf", "output.elf"});
     require(avx.toMacos && avx.toAvx && avx.toIntel && !avx.toRosetta, "--to-avx did not imply --to-intel on macOS");
     expectThrows({"--to-avx", "input.elf", "output.elf"}, "--to-avx requires --macos");
@@ -410,12 +440,18 @@ void dryRun() {
         require(args.dryRun && args.writeRegistry, "dry run must preserve conversion options");
         require(args.inputPath == "input.elf" && args.outputPath == "output", "dry run consumed a positional path");
     }
-    require(parse({"--dry-run", "input.elf", "output"}).dryRun, "Linux dry run was ignored");
+    const auto text = parse({"--dry-run", "input.elf", "output"});
+    require(text.dryRun && !text.dryRunJson, "text dry run was ignored");
+    const auto json = parse({"input.elf", "--dry-run-json", "--dry-run", "output"});
+    require(json.dryRun && json.dryRunJson && json.outputPath == "output", "JSON dry run did not preserve its mode and paths");
     require(parse({"--dry-run", "--dry-run", "input.elf", "output"}).dryRun, "repeated dry run was rejected");
     expectThrows({"--dry-run", "--autorun", "input.elf", "output"}, "--dry-run conflicts with --autorun");
     expectThrows({"--autorun", "--dry-run", "input.elf", "output"}, "--dry-run conflicts with --autorun");
     expectThrows({"--verify-patches", "p.toml", "--dry-run", "input.elf"}, "--dry-run cannot be used with --verify-patches");
     expectUsage({"--dry-run", "input.elf"});
+    expectUsage({"--dry-run-json", "input.elf"});
+    expectThrows({"--dry-run-json", "--autorun", "input.elf", "output"}, "--dry-run-json conflicts with --autorun");
+    expectThrows({"--verify-patches", "p.toml", "--dry-run-json", "input.elf"}, "--dry-run-json cannot be used with --verify-patches");
 }
 
 int main() {
@@ -423,6 +459,7 @@ int main() {
         defaults();
         dryRun();
         booleanFlags();
+        functionSymbolRoots();
         trapSdkSyscallStubs();
         positionalsInterleaveWithFlags();
         singleDashIsPositional();
@@ -441,6 +478,7 @@ int main() {
         moduleDirectories();
         sceModulePath();
         targetSelection();
+        executableModules();
         executables();
         unusedFilter();
         unusedFilterRejectsBadValues();

@@ -80,7 +80,7 @@ int main() {
     CheckDualRelease(libSceLibcInternalInventory_144_nid_no_patch, libSceLibcInternalInventory_145_nid_no_patch, libSceLibcInternalInventory_145_nid_no_patch,
         outPath, errPath, "narrow-out|", "narrow-err|", outExpected, errExpected, "narrow-pre-out|", "narrow-pre-err|");
     CheckBeforeInit(_ZNSt8ios_base4InitD2Ev_nid_postfix, outPath, errPath, "narrow-d2-pre-out|", "narrow-d2-pre-err|", outExpected, errExpected);
-    CheckDualRelease(sceLibcInternalUnknown6_080_bTQcNwRc8hE_nid_no_patch, libSceLibcInternalInventory_145_nid_no_patch,
+    CheckDualRelease(_ZNSt8ios_base4InitC2Ev_nid_postfix, libSceLibcInternalInventory_145_nid_no_patch,
         _ZNSt8ios_base4InitD2Ev_nid_postfix, outPath, errPath, "narrow-c2-c1-out|", "narrow-c2-c1-err|", outExpected, errExpected,
         "narrow-d2-pre-out|", "narrow-d2-pre-err|", libSceLibcInternalInventory_144_nid_no_patch);
     CheckDualRelease(libSceLibcInternalInventory_144_nid_no_patch, _ZNSt8ios_base4InitD2Ev_nid_postfix,
