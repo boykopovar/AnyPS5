@@ -483,6 +483,18 @@ void CheckParentContextVerifyMode() {
     SSL_CTX_free_nid_postfix(context);
 }
 
+void CheckForeignMethodContextVerifyMode() {
+    LibreSslCtx parent{};
+    parent.method = TLS_client_method_nid_postfix();
+    std::memset(parent.sidCtx, 0x5A, sizeof(parent.sidCtx));
+    auto* child = reinterpret_cast<LibreSsl3SslCtx*>(&parent);
+    for (const int mode : {0, 1, 3, 0x13, -1, std::numeric_limits<int>::max(), std::numeric_limits<int>::min()}) {
+        parent.verifyMode = mode;
+        Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == mode, "foreign method context verify mode");
+        Require(SSL_CTX_get_verify_mode_nid_postfix(&parent) == mode, "module and parent getters agree");
+    }
+}
+
 void CheckContextQuicMethod() {
     const LibreSsl3SslMethod tls{0, 0, 0x0303, 0x0301, 0x0304};
     const LibreSsl3SslMethod dtls{1, 0, 0xfefd, 0x0302, 0x0303};
@@ -806,6 +818,7 @@ int main() {
     CheckContextTimeout();
     CheckContextVerifyMode();
     CheckParentContextVerifyMode();
+    CheckForeignMethodContextVerifyMode();
     CheckContextQuicMethod();
     CheckContextConstruction();
     CheckRetain<LibreSsl3X509>(X509_up_ref_nid_postfix, 28);
