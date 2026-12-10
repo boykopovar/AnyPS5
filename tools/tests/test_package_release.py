@@ -957,6 +957,24 @@ class ReleasePackageTests(unittest.TestCase):
         with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
             self.assertEqual(archive.extractfile("libs/licenses/jemalloc.txt").read(), b"allocator license")
 
+    def test_glslang_license_in_agc_driver_archives(self):
+        (self.source / "core/libs/prx/libSceAgcDriver").mkdir()
+        (self.unpatched.parent / "libSceAgcDriver.prx").write_bytes(b"unpatched graphics driver")
+        (self.build / "core/libs/libs/libSceAgcDriver.prx").write_bytes(b"graphics driver")
+        for name in ("LICENSE.md", "README.ijg"):
+            notice = self.source / "3rdparty/libjpeg-turbo" / name
+            notice.parent.mkdir(parents=True, exist_ok=True)
+            notice.write_bytes(b"libjpeg-turbo notice")
+        license_file = self.source / "3rdparty/glslang/LICENSE.txt"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"glslang license")
+        package_release.package("linux", self.build, self.output, "v1")
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/licenses/glslang.txt"), b"glslang license")
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/licenses/glslang.txt").read(), b"glslang license")
+
     def test_vorbis_decoder_licenses_in_archives(self):
         (self.source / "core/libs/prx/libSceVorbisDec").mkdir()
         (self.unpatched.parent / "libSceVorbisDec.prx").write_bytes(b"unpatched library")
