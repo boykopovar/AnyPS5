@@ -160,6 +160,7 @@ struct HtileHiZPatchStatistics {
     std::uint64_t registered = 0;
     std::uint64_t taken = 0;
     std::uint64_t kept = 0;
+    std::uint64_t switchedOff = 0;
     std::uint64_t bindNone = 0;
     std::uint64_t bindUncovered = 0;
     std::uint64_t bindNewer = 0;

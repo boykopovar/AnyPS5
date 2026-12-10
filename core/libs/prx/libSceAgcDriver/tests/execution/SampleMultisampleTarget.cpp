@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -1645,6 +1646,39 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     const auto uncovered = HtileHiZPatchCounts();
     const auto newer = current(Current::Expanded, Twist::FillAfter);
     const auto counts = HtileHiZPatchCounts();
+    const auto switched = [&](bool beforePatch) {
+        Block depth(BlockBytes);
+        Block htile(BlockBytes);
+        const Harness::Surface surface{depth.Address(), 0u, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+        Require(Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered, "a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+        Require(Harness::Draw(device, shaders, surface, {}) == 0u, "a draw at depth 0.5 passed LESS against the 0.5 written before it");
+        Outcome outcome;
+        std::optional<HtileMaskClear> after;
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHtileHiZAfterState, beforePatch);
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Require(device.FillBuffer(htile.Address(), bytes, std::array<std::uint32_t, 4>{}), "the HTILE write before the Hi-Z patch was not recorded on the GPU");
+            after = HtileHiZPatchAfter(context, HtileClearedHiZPatch{htile.Address(), bytes, 0u, false});
+        }
+        outcome.known = after.has_value();
+        DispatchHtileHiZWholeWord(device, htile.Address(), bytes / 16u, 0u);
+        if (after.has_value()) device.NoteHtileMask(*after);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHtileHiZAfterState, true);
+        const auto waits = Recorder::ThreadHookWaits();
+        const auto taken = HtileHiZPatchCounts().taken;
+        outcome.cleared = Harness::Draw(device, shaders, surface, {.depthWrite = true}) == Harness::Covered;
+        outcome.waited = Recorder::ThreadHookWaits() != waits;
+        outcome.took = HtileHiZPatchCounts().taken != taken;
+        RuntimeSwitches::Assign(RuntimeSwitch::NoHtileHiZAfterState, false);
+        device.WaitIdle();
+        outcome.first = *reinterpret_cast<const std::uint32_t*>(htile.data);
+        ClearDepthSurfaces(context.device);
+        return outcome;
+    };
+    const auto offAtPatch = switched(true);
+    const auto offAtBind = switched(false);
+    const auto switchedCounts = HtileHiZPatchCounts();
+    std::printf("APS5_NO_HTILE_HIZ_AFTER_STATE set before the patch: known=%d took=%d cleared=%d waited=%d; set between the patch and the bind: known=%d took=%d cleared=%d waited=%d; patches left to the bind's read %llu\n", offAtPatch.known, offAtPatch.took, offAtPatch.cleared, offAtPatch.waited, offAtBind.known, offAtBind.took, offAtBind.cleared, offAtBind.waited, static_cast<unsigned long long>(switchedCounts.switchedOff - counts.switchedOff));
     std::printf("HTILE Hi-Z patch after a fill of 0: known=%d took=%d cleared=%d waited=%d first=0x%08x; not registered: took=%d cleared=%d; after a mask clear: known=%d took=%d cleared=%d waited=%d; mask clear with no patch write: took=%d cleared=%d; after a fill of 0xf: known=%d took=%d cleared=%d waited=%d; nothing pending, cleared tiles: known=%d took=%d cleared=%d waited=%d first=0x%08x; nothing pending, some tiles expanded: known=%d took=%d cleared=%d waited=%d; a fill between the read and the patch: known=%d took=%d cleared=%d; patch over half the HTILE: took=%d cleared=%d; a fill after the patch: took=%d cleared=%d\n", taken.known, taken.took, taken.cleared, taken.waited, taken.first, unregistered.took, unregistered.cleared, masked.known, masked.took, masked.cleared, masked.waited, unrecorded.took, unrecorded.cleared, expanded.known, expanded.took, expanded.cleared, expanded.waited, clearedNow.known, clearedNow.took, clearedNow.cleared, clearedNow.waited, clearedNow.first, keptNow.known, keptNow.took, keptNow.cleared, keptNow.waited, raced.known, raced.took, raced.cleared, half.took, half.cleared, newer.took, newer.cleared);
     Require(taken.known && taken.took && taken.cleared && !taken.waited && taken.first == 0xfffc000fu, "a depth bind after a whole-word HTILE Hi-Z patch over a pending fill of 0 waited for the GPU or did not take the clear");
     Require(!unregistered.took && unregistered.cleared, "a depth bind after an HTILE Hi-Z patch with no after-state took one or lost the clear");
@@ -1657,6 +1691,8 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     Require(half.known && !half.took && half.cleared && uncovered.bindUncovered == beforeRefusals.bindUncovered + 1u, "a depth bind over an HTILE that a Hi-Z patch covered only in part took its after-state or did not name that refusal");
     Require(newer.known && !newer.took && !newer.cleared && counts.bindNewer == uncovered.bindNewer + 1u, "a depth bind after a write newer than the Hi-Z patch took its after-state or did not name that refusal");
     Require(counts.fromFill >= before.fromFill + 3u && counts.fromMask >= before.fromMask + 2u && counts.fromCurrent >= before.fromCurrent + 3u && counts.registered >= before.registered + 5u && counts.taken >= before.taken + 5u && counts.kept >= before.kept + 2u, "the HTILE Hi-Z patch counters did not count the before-states, registrations and the binds that took one");
+    Require(!offAtPatch.known && !offAtPatch.took && offAtPatch.cleared && offAtPatch.waited && switchedCounts.switchedOff == counts.switchedOff + 1u, "with APS5_NO_HTILE_HIZ_AFTER_STATE set an HTILE Hi-Z patch registered an after-state, or the depth bind did not read the HTILE back");
+    Require(offAtBind.known && !offAtBind.took && offAtBind.cleared && offAtBind.waited, "a depth bind took an HTILE Hi-Z after-state registered before APS5_NO_HTILE_HIZ_AFTER_STATE was set instead of reading the HTILE back");
     std::puts("a depth bind after an HTILE Hi-Z patch over a known pending fill or mask clear, or over current memory with no write pending, takes the patched words without a GPU wait, cleared or not; an unregistered after-state, one with no patch write after it, or one read before another write reads the HTILE back");
     return 0;
 }

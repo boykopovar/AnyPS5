@@ -4193,6 +4193,7 @@ struct HiZPatchCounters {
     std::atomic<std::uint64_t> registered{0};
     std::atomic<std::uint64_t> taken{0};
     std::atomic<std::uint64_t> kept{0};
+    std::atomic<std::uint64_t> switchedOff{0};
     std::atomic<std::uint64_t> bindNone{0};
     std::atomic<std::uint64_t> bindUncovered{0};
     std::atomic<std::uint64_t> bindNewer{0};
@@ -4221,7 +4222,7 @@ void reportHiZPatches() {
     auto last = counters.lastReport.load(std::memory_order_relaxed);
     if (nowMs - last < 10000 || !counters.lastReport.compare_exchange_strong(last, nowMs)) return;
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
-    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu, from current memory with no write pending %llu; unknown: %llu no pending write (memory guarded or unreadable), %llu other pending writes; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE (%llu of them found it not cleared)\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.fromCurrent), count(counters.noPending), count(counters.unknown), count(counters.registered), count(counters.taken), count(counters.kept));
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu, from current memory with no write pending %llu; unknown: %llu no pending write (memory guarded or unreadable), %llu other pending writes; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE (%llu of them found it not cleared); %llu patches left to the bind's read with APS5_NO_HTILE_HIZ_AFTER_STATE set\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.fromCurrent), count(counters.noPending), count(counters.unknown), count(counters.registered), count(counters.taken), count(counters.kept), count(counters.switchedOff));
     std::string ranges;
     {
         std::lock_guard lock(counters.rangesMutex);
@@ -4315,6 +4316,7 @@ std::optional<HtileMaskClear> registeredMaskClear(const Recorder& recorder, std:
     for (const auto& write : htileMasks()) {
         if (write.recorderId == recorder.Id() && write.note == newest && write.clear.address <= address && write.clear.address + write.clear.bytes >= address + bytes) clear = write.clear;
     }
+    if (clear.has_value() && clear->fromHiZPatch && RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState)) return std::nullopt;
     return clear;
 }
 
@@ -5748,6 +5750,11 @@ std::optional<HtileMaskClear> htileHiZPatchOverCurrent(const Recorder& recorder,
 std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const HtileClearedHiZPatch& patch) {
     auto& counters = hiZPatchCounters();
     noteHiZPatchRange(patch);
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState)) {
+        counters.switchedOff.fetch_add(1u, std::memory_order_relaxed);
+        reportHiZPatches();
+        return std::nullopt;
+    }
     std::optional<HtileMaskClear> after;
     auto* recorder = RecorderFor(context);
     if (recorder == nullptr || patch.bytes == 0u || patch.address % 4u != 0u || patch.bytes % 4u != 0u) {
@@ -5799,6 +5806,7 @@ HtileHiZPatchStatistics HtileHiZPatchCounts() {
     statistics.registered = counters.registered.load();
     statistics.taken = counters.taken.load();
     statistics.kept = counters.kept.load();
+    statistics.switchedOff = counters.switchedOff.load();
     statistics.bindNone = counters.bindNone.load();
     statistics.bindUncovered = counters.bindUncovered.load();
     statistics.bindNewer = counters.bindNewer.load();
