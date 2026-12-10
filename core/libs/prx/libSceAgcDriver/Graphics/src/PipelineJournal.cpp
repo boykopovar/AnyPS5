@@ -1393,7 +1393,7 @@ private:
                         auto& left = entry.kind == ComputeRecord ? computeLeft : graphicsLeft;
                         if (left != 0) {
                             --left;
-                            if (traced) TracePipelineId("load", entryId(entry).data(), "skipped", "(replay cap)");
+                            if (traced && !cancelled.load(std::memory_order_relaxed)) TracePipelineId("load", entryId(entry).data(), "skipped", "(replay cap)");
                             continue;
                         }
                         kept.push_back(std::move(entry));
@@ -1401,7 +1401,10 @@ private:
                     journal.entries = std::move(kept);
                 }
                 if (traced) {
-                    for (const auto& entry : journal.entries) TracePipelineId("load", entryId(entry).data(), "pending");
+                    for (const auto& entry : journal.entries) {
+                        if (cancelled.load(std::memory_order_relaxed)) break;
+                        TracePipelineId("load", entryId(entry).data(), "pending");
+                    }
                 }
                 loaded = std::move(journal);
             } catch (const std::exception& error) {
@@ -1423,8 +1426,10 @@ private:
             }
         }
         if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            if (PipelineIdsTraced()) {
-                for (auto index = std::min(cursor.load(std::memory_order_relaxed), loaded.entries.size()); index < loaded.entries.size(); ++index) TracePipelineId("load", entryId(loaded.entries[index]).data(), "cancelled");
+            if (const auto claimed = std::min(cursor.load(std::memory_order_relaxed), loaded.entries.size()); PipelineIdsTraced() && claimed < loaded.entries.size()) {
+                char detail[96];
+                std::snprintf(detail, sizeof(detail), "(%llu entries not replayed)", static_cast<unsigned long long>(loaded.entries.size() - claimed));
+                TracePipelineId("load", "unknown", "cancelled", detail);
             }
             loaded = LoadedJournal{};
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
