@@ -97,6 +97,13 @@ class SplitTextTests(unittest.TestCase):
         self.assertLess(lists.index("agc_add_default_test(${agcTest})"), include)
         self.assertLess(include, lists.index("get_directory_property(agcRegisteredTests TESTS)"))
 
+    def test_split_keeps_comment_like_lines_inside_a_quoted_argument(self):
+        text = ("add_test_executable(agc_alpha_tests tests/Alpha.cpp)\n"
+                "set_tests_properties(agc_alpha PROPERTIES PASS_REGULAR_EXPRESSION \"ok\n#done\")\n"
+                "add_test(NAME agc_alpha COMMAND agc_alpha_tests)\n")
+        _lists, fragments = agc_test_split.split_text(text)
+        self.assertIn('"ok\n#done")', fragments["agc_alpha_tests"])
+
     def test_split_keeps_a_loop_over_several_executables(self):
         tweaks = ("    foreach(agcTest IN ITEMS agc_alpha_tests agc_gamma_tests)\n"
                   "        set_target_properties(${agcTest} PROPERTIES FOLDER tests)\n"
@@ -188,6 +195,21 @@ class ArgumentTests(unittest.TestCase):
                     self.assertEqual(following.first, current.last + 1)
         quoted, = agc_test_split.commands('set(A "\npath" tail)\n')
         self.assertEqual(quoted.arguments, ["A", "\npath", "tail"])
+
+    def test_tree_refuses_misplaced_and_unclosed_blocks(self):
+        for text, message in (
+            ("set(A x)\nelse()\n", "line 2: else outside if"),
+            ("foreach(x IN ITEMS a)\n    elseif(B)\nendforeach()\n", "line 2: elseif outside if"),
+            ("endif()\n", "line 1: unmatched endif"),
+            ("if(A)\n    foreach(x IN ITEMS a)\nendif()\n", "line 3: unmatched endif"),
+            ("if(A)\nendforeach()\n", "line 2: unmatched endforeach"),
+            ("set(A x)\nif(A)\n    foreach(x IN ITEMS a)\n    endforeach()\n", "line 2: unclosed if"),
+            ("function(f)\n    if(A)\n    endif()\n", "line 1: unclosed function"),
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(agc_test_split.SplitError) as raised:
+                    agc_test_split.tree(text)
+                self.assertEqual(str(raised.exception), message)
 
 
 class ResolveTests(unittest.TestCase):
@@ -369,6 +391,13 @@ class FindLoopTests(unittest.TestCase):
         self.assertIsNone(agc_test_split.find_loop(lines, lambda index, text: False, "marker"))
         with self.assertRaises(agc_test_split.SplitError):
             agc_test_split.find_loop(lines, lambda index, text: True, "marker")
+
+    def test_find_loop_refuses_a_loop_without_its_endforeach(self):
+        lines = ["set(A x)", "    foreach(x IN ITEMS a)", "        foreach(y IN ITEMS b)", "        endforeach()"]
+        with self.assertRaises(agc_test_split.SplitError) as raised:
+            agc_test_split.find_loop(lines, lambda index, text: index == 1, "marker")
+        self.assertEqual(str(raised.exception), "line 2: unterminated loop")
+        self.assertEqual(agc_test_split.find_loop(lines + ["    endforeach()"], lambda index, text: index == 1, "marker"), (1, 4, 4))
 class TokenHelperTests(unittest.TestCase):
     def test_until_returns_the_arguments_before_the_first_keyword(self):
         self.assertEqual(agc_test_split.until(["a", "--", "b"], {"--"}), ["a"])

@@ -435,27 +435,67 @@ def folded_run_lines(lines, content_indent):
         yield " ".join(paragraph)
 
 
+def workflow_condition_value(lines, start, indent, value):
+    value = _HASH_COMMENT.split(value, 1)[0].strip()
+    block = re.fullmatch(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?", value) is not None
+    explicit = _YAML_INDENT.search(value) if block else None
+    content_indent = indent + int(explicit[0]) if explicit else None
+    parts = [] if block else [value]
+    end = start
+    while end < len(lines):
+        line = lines[end]
+        text = line.lstrip()
+        if text:
+            if not block and text.startswith("#"):
+                end += 1
+                continue
+            line_indent = len(line) - len(text)
+            if line_indent <= indent or (content_indent is not None and line_indent < content_indent):
+                break
+            if block and content_indent is None:
+                content_indent = line_indent
+            parts.append(text if block else _HASH_COMMENT.split(text, 1)[0])
+        end += 1
+    value = ("\n" if block else " ").join(parts).strip()
+    if not block and len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value, end
+
+
+def workflow_condition_is_false(value):
+    return re.fullmatch(r"false|\$\{\{\s*false\s*\}\}", value.strip(), re.IGNORECASE) is not None
+
+
 def workflow_run_lines(content):
     parents = []
     step_key_indent = None
+    step_number = 0
     block_indent = None
     folded = None
     content_indent = None
-    for line in content.splitlines():
+    run_scope = None
+    run_lines = []
+    disabled_jobs = set()
+    disabled_steps = set()
+    lines = content.splitlines()
+    condition_end = 0
+    for index, line in enumerate(lines):
+        if index < condition_end:
+            continue
         text = line.lstrip()
         indent = len(line) - len(text)
         if folded is not None:
             if not text or indent > block_indent:
                 folded.append(line)
                 continue
-            yield from folded_run_lines(folded, content_indent)
+            run_lines.extend((run_scope, command) for command in folded_run_lines(folded, content_indent))
             folded = None
             block_indent = None
         if not text or text.startswith("#"):
             continue
         if block_indent is not None:
             if indent > block_indent:
-                yield line
+                run_lines.append((run_scope, line))
                 continue
             block_indent = None
         sequence = _YAML_SEQUENCE.match(text)
@@ -470,13 +510,24 @@ def workflow_run_lines(content):
             text = text[sequence.end():]
             if step:
                 step_key_indent = key_indent
+                step_number += 1
         match = _YAML_KEY.match(text)
         if match is None:
             continue
         key, value = match[2], match[3] or ""
         if key == "steps" and len(path) == 2 and path[0] == "jobs":
             step_key_indent = None
+        job_condition = len(path) == 2 and path[0] == "jobs"
+        step_condition = step and key_indent == step_key_indent
+        if key == "if" and (job_condition or step_condition):
+            condition, condition_end = workflow_condition_value(lines, index + 1, key_indent, value)
+            if workflow_condition_is_false(condition):
+                if step_condition:
+                    disabled_steps.add((path[1], step_number))
+                else:
+                    disabled_jobs.add(path[1])
         if step and key_indent == step_key_indent and key == "run":
+            run_scope = path[1], step_number
             if value.startswith(("|", ">")):
                 block_indent = key_indent
                 if value.startswith(">"):
@@ -484,10 +535,13 @@ def workflow_run_lines(content):
                     explicit = _YAML_INDENT.search(value.split()[0])
                     content_indent = key_indent + int(explicit[0]) if explicit else None
             elif value:
-                yield value
+                run_lines.append((run_scope, value))
         parents.append((key_indent, key))
     if folded is not None:
-        yield from folded_run_lines(folded, content_indent)
+        run_lines.extend((run_scope, command) for command in folded_run_lines(folded, content_indent))
+    for scope, command in run_lines:
+        if scope[0] not in disabled_jobs and scope not in disabled_steps:
+            yield command
 
 
 def disabled_properties(command, arguments):

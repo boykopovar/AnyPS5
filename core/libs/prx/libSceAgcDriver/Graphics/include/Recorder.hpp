@@ -288,6 +288,7 @@ public:
     static constexpr std::size_t KeptIndexRangeIndices = 4096;
     bool KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest = nullptr);
     void KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest = 0);
+    void OweHostRead();
     void OnComplete(std::function<void()> action);
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
@@ -302,6 +303,22 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    struct WriteSource {
+        std::uint64_t program = 0;
+        std::uint32_t queue = 0;
+        bool indirect = false;
+    };
+    class WriterProgramScope {
+    public:
+        WriterProgramScope(std::uint64_t program, bool indirect);
+        ~WriterProgramScope();
+        WriterProgramScope(const WriterProgramScope&) = delete;
+        WriterProgramScope& operator=(const WriterProgramScope&) = delete;
+
+    private:
+        std::uint64_t previousProgram;
+        bool previousIndirect;
+    };
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether no unfinished batch writes the range any more: no open-batch overlap, and every
@@ -333,6 +350,7 @@ public:
     enum class ReadKind : std::uint8_t { DispatchElement = 0, GpuCopy, AddressBased, Indirect, StorageUpload, CopySource, DrawInput, AddressBasedReadOnly, Count };
     static bool ReadTracking();
     void NotePendingRead(std::uint64_t address, std::size_t bytes, ReadKind kind);
+    void NoteGpuCopyAliases(std::uint64_t serial);
     void NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind);
     using ReadList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     void NotePendingReadList(std::shared_ptr<const ReadList> ranges, ReadKind kind);
@@ -341,6 +359,8 @@ public:
     // place. A hit in an in-flight batch whose fence signaled meanwhile is a miss (one status
     // query per hit). `ignoreSignaled` false: every in-flight batch counts, whatever its fence.
     bool PendingReadOverlaps(std::uint64_t address, std::size_t bytes, bool ignoreSignaled = true) const;
+    enum class GuestTouch : std::uint8_t { None = 0, Reads, Writes, Stores, Completions, Count };
+    GuestTouch UnfinishedGuestTouch() const;
     // The newest batch whose noted read overlaps the range (for the [copyhle] trace and the verify
     // switch): its serial (the open batch reports the serial it will get), recording queue, reader
     // kind, and whether its fence has signaled. Nullopt: no overlap.
@@ -376,8 +396,11 @@ public:
         std::uint64_t rangeBegin;
         std::uint64_t rangeEnd;
         std::size_t batchesToFinish;
+        bool reachOnly = false;
+        WriteSource writer;
+        std::uint64_t reachBytes = 0;
     };
-    std::optional<PendingWriteInfo> DescribePendingWrite(std::uint64_t address, std::size_t bytes) const;
+    std::optional<PendingWriteInfo> DescribePendingWrite(std::uint64_t address, std::size_t bytes, bool classifyReach = false) const;
     // Ends and submits the open batch without waiting.
     void Submit();
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
@@ -387,7 +410,17 @@ public:
     std::uint64_t SubmitAndEpoch();
     std::uint64_t OpenBatchSerial();
     bool HasTimeline() const { return timeline != VK_NULL_HANDLE; }
-    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr);
+    struct IndirectSite {
+        std::uint64_t program = 0;
+        std::uint64_t variant = 0;
+        std::uint64_t arguments = 0;
+        std::uint32_t queue = 0;
+    };
+    static bool CheckGpuIndirect();
+    static std::string IndirectFault();
+    static std::string TakeIndirectFault();
+    bool DispatchArgumentsReady();
+    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr);
     struct StorePageGather {
         VkDeviceAddress fault = 0;
         VkDeviceAddress pages = 0;
@@ -640,6 +673,7 @@ public:
     // The recorder of the current device, for code that only has guest addresses (the flush hook)
     // and for helpers that must not recycle resources the recorded work still uses.
     static Recorder* Active();
+    static bool CanReadWithoutFlush(std::uint64_t address, std::size_t bytes);
     bool RenderPassOpen() const;
     std::uint64_t RenderPassGeneration() const { return passGeneration; }
     VkDevice Device() const { return context.device; }
@@ -820,6 +854,7 @@ private:
         std::vector<std::uint64_t> stampedNotes;
         std::vector<std::int16_t> writeValues;
         std::vector<std::int64_t> writeWords;
+        std::vector<WriteSource> writeSources;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;
@@ -827,6 +862,8 @@ private:
             ReadKind kind;
         };
         std::vector<Read> reads;
+        bool gpuCopyWithUnknownAliases = false;
+        std::uint64_t gpuCopyAliasSerial = 0;
         struct ReadListNote {
             std::shared_ptr<const ReadList> ranges;
             std::size_t position;
@@ -838,6 +875,8 @@ private:
         std::uint64_t predictedSerial = 0;
         AgcDriver::FaultToken firstToken = 0;
         AgcDriver::FaultToken lastToken = 0;
+        std::shared_ptr<Buffer> indirectFault;
+        std::vector<IndirectSite> indirectSites;
         std::uint64_t traceId = 0;
         bool submitted = false;
         bool guestWork = false;
@@ -1071,6 +1110,7 @@ private:
     // `source` is the CountSync source the wait is attributed to.
     void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false, bool publishActions = true);
     void DrainValidationFailure();
+    void latchIndirectFault(const Batch& batch);
     void discard(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;

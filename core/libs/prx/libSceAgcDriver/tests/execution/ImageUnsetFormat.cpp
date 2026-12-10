@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -23,6 +24,7 @@ constexpr std::uint32_t Type2D = 9;
 alignas(256) std::array<std::uint32_t, 64 * Results> Output{};
 alignas(256) std::array<std::uint32_t, 64> Texels{};
 std::vector<std::string> Mismatches;
+bool CheckResinfo = true;
 
 alignas(256) constexpr std::array<std::uint32_t, 29> Code{
     0x34060086u, 0x363c0083u, 0x7e3e0280u, 0x7e400280u, 0x7e440d1eu, 0x064444f0u, 0x104444ffu, 0x3e800000u,
@@ -91,6 +93,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     };
     for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
         for (std::uint32_t index = 0; index < Results; ++index) {
+            if (!CheckResinfo && std::string_view(names[index]).starts_with("image_get_resinfo")) continue;
             const auto actual = Output[lane * Results + index];
             if (actual != 0u) {
                 Mismatches.push_back(run + " FORMAT " + Hex(format) + " DST_SEL " + Hex(swizzle) + " lane " + std::to_string(lane) + " " + names[index] + " is " + Hex(actual) + ", expected 0");
@@ -106,6 +109,8 @@ int main() {
         for (std::uint32_t index = 0; index < Texels.size(); ++index) Texels[index] = 0x41000000u + (index << 16u) + index;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        CheckResinfo = device->graphicsContext().nullDescriptors;
+        if (!CheckResinfo) std::puts("the device has no VK_EXT_robustness2 nullDescriptor: image_get_resinfo not checked");
         for (const auto format : {0u, 0x1ffu}) {
             for (const auto swizzle : {0xfacu, 0u, 0xfffu, 0x924u, 0x6b5u}) {
                 Run(*device, 32, device->Target(), format, swizzle, "wave32");

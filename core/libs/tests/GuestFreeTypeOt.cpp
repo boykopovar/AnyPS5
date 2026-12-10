@@ -5,6 +5,7 @@
 #include "FontFixture.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeTypeOt/libSceFreeTypeOt.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
@@ -23,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -94,6 +96,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "libSceFreeTypeOt: %s\n", message);
     std::exit(1);
+}
+
+void ValidatorRun(decltype(&ft_validator_run_nid_postfix) run) {
+    std::array<std::uint8_t, 120> validator;
+    validator.fill(0xA5);
+    const auto original = validator;
+    Require(run(validator.data()) == -1, "validator run returns failure");
+    Require(validator == original, "validator run leaves its argument unchanged");
+    Require(run(nullptr) == -1, "validator run ignores a null argument");
+    Require(run(reinterpret_cast<void*>(1)) == -1, "validator run ignores an inaccessible argument");
 }
 
 struct ForwardedExports {
@@ -679,7 +691,8 @@ void Outlines() {
     std::vector<GuestVector> copiedPoints(points.size());
     std::vector<unsigned char> copiedTags(tags.size());
     std::vector<std::uint16_t> copiedContours(contours.size());
-    GuestOutline copy{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER};
+    auto copyPtr = std::make_unique<GuestOutline>(GuestOutline{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER});
+    auto& copy = *copyPtr;
     Require(ot.copy(&outline, &copy) == FT_Err_Ok, "copy");
     for (std::size_t index = 0; index < points.size(); ++index) {
         Require(copiedPoints[index].x == points[index].x && copiedPoints[index].y == points[index].y && copiedTags[index] == tags[index], "copied points");
@@ -882,7 +895,7 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    void* library = LoadLibraryA(argv[1]);
+    void* library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) std::fprintf(stderr, "%s\n", dlerror());
@@ -1028,6 +1041,9 @@ int main(int argc, char** argv) {
     Trigonometry();
     Outlines();
     if (forwards) Strokers();
+    decltype(&ft_validator_run_nid_postfix) runValidator = nullptr;
+    Resolve(runValidator, library, patched, "5DQUuOYK190", "ft_validator_run_nid_postfix");
+    ValidatorRun(runValidator);
     std::puts("libSceFreeTypeOt: trigonometry, outline helpers and forwarded exports match FreeType");
     return 0;
 }

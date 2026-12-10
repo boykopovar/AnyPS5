@@ -288,9 +288,12 @@ public:
         return true;
     }
 
+    bool StartAccepted(std::uint64_t startTime) const override {
+        return (duration == 0 || startTime <= duration) && (video.stream >= 0 || audio.stream >= 0);
+    }
+
     int Start(std::uint64_t startTime) override {
-        if (duration != 0 && startTime > duration) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-        if (video.stream < 0 && audio.stream < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+        if (!StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         if (remote) remote->Start();
         for (auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;

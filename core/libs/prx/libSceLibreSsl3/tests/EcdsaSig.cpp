@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <source_location>
+#include <string_view>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -61,8 +62,8 @@ void Run(Getter getter) {
     const auto throws = [&](const LibreSsl3EcdsaSig* source, const void** first, const void** second) {
         try {
             getter(source, first, second);
-        } catch (const std::exception&) {
-            return true;
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).find("faults on") != std::string_view::npos;
         }
         return false;
     };

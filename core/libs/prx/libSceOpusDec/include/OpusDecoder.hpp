@@ -41,11 +41,16 @@ public:
 
     int Terminate(const std::uint32_t* context) {
         if (!context) fail("null context");
+        std::uint32_t id = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&id, context, sizeof(id));
+        errno = savedErrno;
+        if (!copied) fail("unreadable context");
         std::lock_guard lock(mutex);
-        if (!contexts.contains(*context)) fail("unknown context");
+        if (!contexts.contains(id)) fail("unknown context");
         for (const auto& [state, decoder] : decoders)
-            if (decoder->context == *context) fail("termination with live decoders is not implemented");
-        contexts.erase(*context);
+            if (decoder->context == id) fail("termination with live decoders is not implemented");
+        contexts.erase(id);
         return 0;
     }
 

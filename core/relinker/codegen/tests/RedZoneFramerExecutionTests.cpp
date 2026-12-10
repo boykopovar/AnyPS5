@@ -16,13 +16,17 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__x86_64__) && (defined(__linux__) || defined(__APPLE__))
 #include <signal.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
 #endif
+#endif
 
-#if (defined(__linux__) || defined(_WIN32)) && (defined(__x86_64__) || defined(_M_X64))
+#if (defined(__linux__) || defined(_WIN32) || defined(__APPLE__)) && (defined(__x86_64__) || defined(_M_X64))
 
 namespace {
 
@@ -75,6 +79,24 @@ LONG CALLBACK clobberBelowRsp(EXCEPTION_POINTERS* exception) {
 }
 #else
 
+#if defined(__APPLE__)
+void clobberBelowRsp(int, siginfo_t*, void* context) {
+    auto* ucontext = static_cast<ucontext_t*>(context);
+    if (ucontext == nullptr || ucontext->uc_mcontext == nullptr) return;
+    auto& registers = ucontext->uc_mcontext->__ss;
+    const auto rip = static_cast<std::uintptr_t>(registers.__rip);
+    const auto base = reinterpret_cast<std::uintptr_t>(arena);
+    if (rip < base || rip >= base + kArenaBytes) {
+        registers.__rflags &= ~static_cast<std::uint64_t>(0x100);
+        outsideSteps = outsideSteps + 1;
+        return;
+    }
+    if (!calibratingSingleStep)
+        std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(registers.__rsp) - 0x80), kClobber, 0x80);
+    steps = steps + 1;
+}
+#else
+
 void clobberBelowRsp(int, siginfo_t*, void* context) {
     auto& registers = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
     const auto rip = static_cast<std::uintptr_t>(registers[REG_RIP]);
@@ -89,6 +111,7 @@ void clobberBelowRsp(int, siginfo_t*, void* context) {
     steps = steps + 1;
 }
 #endif
+#endif
 
 class ExecutableArena {
 public:
@@ -96,7 +119,11 @@ public:
 #ifdef _WIN32
         arena = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kArenaBytes, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
 #else
+#if defined(__APPLE__)
+        const auto mapped = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+#else
         const auto mapped = mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
         arena = mapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(mapped);
 #endif
     }
@@ -360,7 +387,7 @@ struct Image {
     std::vector<std::size_t> Ends;
 };
 
-Image place(const std::vector<Leaf>& leaves) {
+Image place(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}) {
     Image image;
     std::size_t at = 0x40;
     for (const auto& leaf : leaves) {
@@ -376,6 +403,7 @@ Image place(const std::vector<Leaf>& leaves) {
         image.Bytes.resize(image.Starts[index], 0xcc);
         image.Bytes.insert(image.Bytes.end(), leaves[index].Code.begin(), leaves[index].Code.end());
         image.Ends.push_back(image.Bytes.size());
+        image.Bytes.insert(image.Bytes.end(), gap.begin(), gap.end());
     }
     image.Bytes.resize((image.Bytes.size() + 15) / 16 * 16 + 16, 0xcc);
     require(image.Bytes.size() <= kStubBase, "the leaves do not fit before the stubs");
@@ -474,8 +502,8 @@ std::string hex(const std::uint64_t value) {
     return text.str();
 }
 
-Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves) {
-    const auto image = place(leaves);
+Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}) {
+    const auto image = place(leaves, gap);
     load(image, false);
     std::vector<Run> plain, clobbered;
     for (std::size_t index = 0; index < leaves.size(); ++index) {
@@ -494,7 +522,7 @@ Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves) {
     require(framing.Report.Framed == leaves.size(), "only " + std::to_string(framing.Report.Framed) + " of " + std::to_string(leaves.size()) + " leaves were framed");
     for (std::size_t index = 0; index < leaves.size(); ++index) {
         if (!leaves[index].HostRuns) {
-            std::cout << leaves[index].Name << ": framed but not executed, this CPU cannot execute an instruction in it\n";
+            std::cout << leaves[index].Name << ": framed but not executed, the host CPUID does not report bmi1\n";
             continue;
         }
         const auto calm = run(image.Starts[index], false);
@@ -532,6 +560,7 @@ int main() {
         }
         const SingleStepHandler singleStepHandler;
         runLeaves(framedLeaves());
+        runLeaves(framedLeaves(), std::vector<std::uint8_t>(16, 0x66));
         const auto stubbed = runLeaves(stubbedLeaves());
         require(stubbed.OperandStubs == 3 && stubbed.StubbedOperands == 5, "the leaves were framed with " + std::to_string(stubbed.OperandStubs) + " operand stubs carrying " + std::to_string(stubbed.StubbedOperands) + " rsp operands, not 3 carrying 5");
         const auto backward = runLeaves(backwardStubbedLeaves());
@@ -553,7 +582,11 @@ int main() {
 #else
 
 int main() {
-    std::cout << "skipped: the red-zone framer execution tests require x86-64 Linux or Windows\n";
+#if defined(__APPLE__) && defined(__aarch64__)
+    std::cout << "skipped, an arm64 build cannot execute x86-64 guest code\n";
+#else
+    std::cout << "skipped, the red-zone framer execution tests require an x86-64 Linux, Windows or macOS build\n";
+#endif
     return 77;
 }
 

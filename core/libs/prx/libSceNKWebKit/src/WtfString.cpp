@@ -72,6 +72,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -298,6 +299,23 @@ void CheckBuffer(const void* value, std::size_t length) {
     if (!value && length) throw std::invalid_argument("null WTF character buffer");
 }
 
+constexpr std::size_t GuestPageSize = 4096;
+
+std::string CopyGuestCString(const char* data, const char* function) {
+    const int savedErrno = errno;
+    std::string text;
+    char chunk[GuestPageSize];
+    for (const char* cursor = data;; cursor += GuestPageSize - reinterpret_cast<std::uintptr_t>(cursor) % GuestPageSize) {
+        const std::size_t size = GuestPageSize - reinterpret_cast<std::uintptr_t>(cursor) % GuestPageSize;
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, cursor, size);
+        errno = savedErrno;
+        if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable C string");
+        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, size));
+        text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : size);
+        if (end) return text;
+    }
+}
+
 StringView View(const StringImpl* impl) {
     if (!impl) return {nullptr, 0, true};
     return {impl->data, impl->length, !!(impl->hashAndFlags & 4)};
@@ -410,6 +428,36 @@ bool EqualImpls(const StringImpl* a, const StringImpl* b, bool ignoreCase = fals
 bool EqualBuffer(const StringImpl* impl, const void* buffer, unsigned length, bool is8Bit) {
     if (!impl) return !buffer;
     return buffer && EqualViews(View(impl), {buffer, length, is8Bit});
+}
+
+constexpr unsigned GuestChunkUnits = 2048;
+
+StringView LoadView(const StringView* self, const char* function) {
+    StringView view;
+    if (!GuestCopyIn_nid_no_patch(&view, &Checked(self), sizeof(view))) throw std::invalid_argument(std::string(function) + ": unreadable StringView");
+    return view;
+}
+
+void CopyGuestUnits(char16_t* destination, StringView view, unsigned offset, unsigned count, const char* function) {
+    unsigned char bytes[GuestChunkUnits];
+    const bool copied = view.is8Bit ? GuestCopyIn_nid_no_patch(bytes, static_cast<const unsigned char*>(view.data) + offset, count)
+                                    : GuestCopyIn_nid_no_patch(destination, static_cast<const char16_t*>(view.data) + offset, count * sizeof(char16_t));
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable WTF characters");
+    if (view.is8Bit) std::copy_n(bytes, count, destination);
+}
+
+template<typename Character>
+void CopyWithAsciiCase(StringView view, bool lower, Character* output, const char* function) {
+    CheckBuffer(view.data, view.length);
+    for (unsigned offset = 0; offset < view.length; offset += GuestChunkUnits) {
+        const unsigned count = std::min(GuestChunkUnits, view.length - offset);
+        char16_t units[GuestChunkUnits];
+        CopyGuestUnits(units, view, offset, count, function);
+        Character result[GuestChunkUnits];
+        for (unsigned i = 0; i < count; ++i) result[i] = static_cast<Character>(AsciiCase(units[i], lower));
+        if (!GuestCopyOut_nid_no_patch(output + offset, result, count * sizeof(Character)))
+            throw std::invalid_argument(std::string(function) + ": unwritable output");
+    }
 }
 
 bool Affix(const StringImpl* impl, const char* buffer, unsigned length, bool suffix) {
@@ -723,12 +771,16 @@ void APS5_VABI _ZN3WTF6StringC2EPKDsj(String* self, const char16_t* data, unsign
 
 void APS5_VABI _ZN3WTF6StringC1EPKc(String* self, const char* data) {
     Checked(self);
-    Checked(self).impl = data ? CopyImpl({data, static_cast<unsigned>(std::strlen(data)), true}) : nullptr;
+    if (!data) {
+        Checked(self).impl = nullptr;
+        return;
+    }
+    const std::string text = CopyGuestCString(data, __func__);
+    Checked(self).impl = CopyImpl({text.data(), static_cast<unsigned>(text.size()), true});
 }
 
 void APS5_VABI _ZN3WTF6StringC2EPKc(String* self, const char* data) {
-    Checked(self);
-    Checked(self).impl = data ? CopyImpl({data, static_cast<unsigned>(std::strlen(data)), true}) : nullptr;
+    _ZN3WTF6StringC1EPKc(self, data);
 }
 
 void APS5_VABI _ZN3WTF6StringC1EPKcj(String* self, const char* data, unsigned length) {
@@ -789,7 +841,9 @@ String APS5_VABI _ZN3WTF6String8fromUTF8EPKhm(const unsigned char* data, std::si
 }
 
 String APS5_VABI _ZN3WTF6String8fromUTF8EPKh(const unsigned char* data) {
-    return FromUTF8(data, data ? std::strlen(reinterpret_cast<const char*>(data)) : 0);
+    if (!data) return FromUTF8(nullptr, 0);
+    const std::string text = CopyGuestCString(reinterpret_cast<const char*>(data), __func__);
+    return FromUTF8(reinterpret_cast<const unsigned char*>(text.data()), text.size());
 }
 
 String APS5_VABI _ZN3WTF6String8fromUTF8ERKNS_7CStringE(const CString& value) {
@@ -960,16 +1014,16 @@ std::size_t APS5_VABI _ZNK3WTF10StringView4findES0_j(const StringView* self, Str
 }
 
 void APS5_VABI _ZNK3WTF10StringView26getCharactersWithASCIICaseENS0_15CaseConvertTypeEPDs(const StringView* self, unsigned type, char16_t* output) {
-    auto view = Checked(self);
+    const auto view = LoadView(self, __func__);
     CheckBuffer(output, view.length);
-    for (unsigned i = 0; i < view.length; ++i) output[i] = static_cast<char16_t>(AsciiCase(Unit(view, i), type == 1));
+    CopyWithAsciiCase(view, type == 1, output, __func__);
 }
 
 void APS5_VABI _ZNK3WTF10StringView26getCharactersWithASCIICaseENS0_15CaseConvertTypeEPh(const StringView* self, unsigned type, unsigned char* output) {
-    auto view = Checked(self);
+    const auto view = LoadView(self, __func__);
     CheckBuffer(output, view.length);
     if (!view.is8Bit) throw std::invalid_argument("cannot narrow WTF StringView case output");
-    for (unsigned i = 0; i < view.length; ++i) output[i] = static_cast<unsigned char>(AsciiCase(Unit(view, i), type == 1));
+    CopyWithAsciiCase(view, type == 1, output, __func__);
 }
 
 bool APS5_VABI _ZN3WTF22equalRespectingNullityENS_10StringViewES0_(StringView a, StringView b) {
@@ -996,7 +1050,8 @@ bool APS5_VABI _ZN3WTF5equalEPKNS_10StringImplEPKhj(const StringImpl* impl, cons
 
 bool APS5_VABI _ZN3WTF5equalEPKNS_10StringImplEPKh(const StringImpl* impl, const unsigned char* data) {
     if (!impl || !data) return !impl && !data;
-    return EqualBuffer(impl, data, static_cast<unsigned>(std::strlen(reinterpret_cast<const char*>(data))), true);
+    const std::string text = CopyGuestCString(reinterpret_cast<const char*>(data), __func__);
+    return EqualBuffer(impl, text.data(), static_cast<unsigned>(text.size()), true);
 }
 
 bool APS5_VABI _ZN3WTF20equalIgnoringNullityEPNS_10StringImplES1_(StringImpl* a, StringImpl* b) {
@@ -1006,7 +1061,19 @@ bool APS5_VABI _ZN3WTF20equalIgnoringNullityEPNS_10StringImplES1_(StringImpl* a,
 bool APS5_VABI _ZN3WTF20equalIgnoringNullityEPKDsmPNS_10StringImplE(const char16_t* data, std::size_t length, StringImpl* impl) {
     if (!impl) return !length;
     if (length != impl->length) return false;
-    return EqualViews({data, static_cast<unsigned>(length), false}, View(impl));
+    const StringView guest{data, static_cast<unsigned>(length), false};
+    const auto host = View(impl);
+    CheckBuffer(guest.data, guest.length);
+    CheckBuffer(host.data, host.length);
+    for (unsigned offset = 0; offset < guest.length; offset += GuestChunkUnits) {
+        const unsigned count = std::min(GuestChunkUnits, guest.length - offset);
+        char16_t units[GuestChunkUnits];
+        CopyGuestUnits(units, guest, offset, count, __func__);
+        for (unsigned i = 0; i < count; ++i) {
+            if (units[i] != Unit(host, offset + i)) return false;
+        }
+    }
+    return true;
 }
 
 bool APS5_VABI _ZN3WTF22equalIgnoringASCIICaseEPKNS_10StringImplES2_(const StringImpl* a, const StringImpl* b) {
@@ -1020,13 +1087,13 @@ bool APS5_VABI _ZN3WTF29equalIgnoringASCIICaseNonNullEPKNS_10StringImplES2_(cons
 }
 
 void APS5_VABI _ZN3WTF7CStringC1EPKc(CString* self, const char* data) {
-    auto value = CopyCString(data, (data ? std::strlen(data) : 0));
+    const std::string text = data ? CopyGuestCString(data, __func__) : std::string();
+    auto value = CopyCString(data ? text.data() : nullptr, text.size());
     Checked(self).buffer = std::exchange(value.buffer, nullptr);
 }
 
 void APS5_VABI _ZN3WTF7CStringC2EPKc(CString* self, const char* data) {
-    auto value = CopyCString(data, (data ? std::strlen(data) : 0));
-    Checked(self).buffer = std::exchange(value.buffer, nullptr);
+    _ZN3WTF7CStringC1EPKc(self, data);
 }
 
 void APS5_VABI _ZN3WTF7CStringC1EPKcm(CString* self, const char* data, std::size_t length) {

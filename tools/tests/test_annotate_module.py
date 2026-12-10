@@ -224,6 +224,32 @@ class ImportRelocationTests(unittest.TestCase):
                     annotate_module.Module(image)
         self.assertTrue(annotate_module.Module(build_module()).exports())
 
+    def test_files_that_are_not_elf_are_rejected_by_name(self):
+        module = build_module()
+        for name, image in (("empty", b""), ("shorter than an ELF header", module[:63]),
+                            ("wrong magic", b"MZ\x90\x00" + module[4:])):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(annotate_module.ModuleError, "^not an ELF file$"):
+                    annotate_module.Module(image)
+
+    def test_32_bit_and_big_endian_elf_files_are_rejected_by_name(self):
+        for name, offset, value in (("ELFCLASS32", 4, 1), ("ELFDATA2MSB", 5, 2)):
+            with self.subTest(name=name):
+                image = bytearray(build_module())
+                image[offset] = value
+                with self.assertRaisesRegex(annotate_module.ModuleError, "^not a 64-bit little-endian ELF$"):
+                    annotate_module.Module(image)
+
+    def test_unsupported_elf_version_and_header_size_name_the_field(self):
+        for form, offset, value, message in (("<B", 6, 0, "^unsupported ELF version$"),
+                                             ("<I", 20, 2, "^unsupported ELF version$"),
+                                             ("<H", 52, 63, "^unsupported ELF header size$")):
+            with self.subTest(offset=offset, value=value):
+                image = bytearray(build_module())
+                struct.pack_into(form, image, offset, value)
+                with self.assertRaisesRegex(annotate_module.ModuleError, message):
+                    annotate_module.Module(image)
+
     def test_short_program_headers_cannot_overlap_parser_reads(self):
         image = bytearray(build_module())
         struct.pack_into("<HH", image, 54, 48, 2)

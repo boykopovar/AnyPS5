@@ -13,6 +13,10 @@
 #include <utility>
 #include <vector>
 
+namespace GuestLocale {
+LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
+}
+
 struct GuestLocale::LibcxxLocaleImp {
     std::atomic<std::int64_t> sharedOwners;
     std::vector<GuestLocale::LibcxxFacet*> facets;
@@ -71,7 +75,9 @@ LibcxxLocaleImp* MakeClassic() {
     for (LibcxxLocaleId* id : classicFacetIds) {
         const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(id));
         if (index >= imp->facets.size()) imp->facets.resize(index + 1);
-        imp->facets[index] = &unprovidedFacet;
+        imp->facets[index] = id == &_ZNSt3__15ctypeIcE2idE_nid_postfix
+            ? GuestLocale::LibcxxClassicCtype_nid_no_patch()
+            : &unprovidedFacet;
     }
     return imp.release();
 }

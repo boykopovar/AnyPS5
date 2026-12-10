@@ -155,11 +155,6 @@ int APS5_VABI _WScanf_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Wcsftime_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceLibcInternalUnknown_yc_vi84_2aE_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -182,34 +177,4 @@ int APS5_VABI sceLibcInternalUnknown_n9_NJEULZ_0_nid_no_patch() {
     return 0;
 }
 APS5_EXPORT("n9-NJEULZ-0", sceLibcInternalUnknown_n9_NJEULZ_0_nid_no_patch);
-
-int APS5_VABI _ZNKSt7_MpunctIcE11do_groupingEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt7_MpunctIcE13do_neg_formatEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt7_MpunctIcE13do_pos_formatEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt7_MpunctIcE14do_curr_symbolEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt7_MpunctIcE14do_frac_digitsEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt7_MpunctIcE16do_decimal_pointEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 }

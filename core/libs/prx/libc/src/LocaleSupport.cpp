@@ -94,6 +94,13 @@ GuestLocale::Facet* g_classicFacets[1]{};
 GuestLocale::Implementation g_classicLocale{{&g_localeVtable, 1, 0}, g_classicFacets, 1, 0, false, "C"};
 std::atomic<GuestLocale::Implementation*> g_globalLocale{&g_classicLocale};
 
+GuestLocale::Implementation* InitializedGlobalLocale() {
+    if (auto* global = g_globalLocale.load()) return global;
+    RetainLocale(&g_classicLocale.base);
+    g_globalLocale.store(&g_classicLocale);
+    return &g_classicLocale;
+}
+
 void ValidateCharacterRange(const char* first, const char* last, const char* function) {
     if ((first == nullptr) != (last == nullptr) || last < first) throw std::invalid_argument(std::string(function) + ": invalid character range");
 }
@@ -984,6 +991,16 @@ extern "C" GuestLocale::OutputIterator LibcRepeatWideElement_nid_no_patch(GuestL
     return out;
 }
 
+extern "C" GuestLocale::OutputIterator LibcPutCharacters_nid_no_patch(GuestLocale::OutputIterator out, const char* characters, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) PutCharacter(out, characters[index]);
+    return out;
+}
+
+extern "C" GuestLocale::OutputIterator LibcRepeatCharacter_nid_no_patch(GuestLocale::OutputIterator out, char character, std::size_t count) {
+    for (; count != 0; --count) PutCharacter(out, character);
+    return out;
+}
+
 extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count) {
     return PutInteger(out, stream, fill, digits, count);
 }
@@ -1091,6 +1108,30 @@ std::uintptr_t _ZTVSt7collateIcE_nid_postfix[9] {
     reinterpret_cast<std::uintptr_t>(&CollateTransform),
     reinterpret_cast<std::uintptr_t>(&CollateHash),
 };
+std::uintptr_t _ZTVSt7collateIwE_nid_postfix[9] {
+    0,
+    0,
+    reinterpret_cast<std::uintptr_t>(&DestroyCollate),
+    reinterpret_cast<std::uintptr_t>(&DeleteCollate),
+    reinterpret_cast<std::uintptr_t>(&RetainFacet),
+    reinterpret_cast<std::uintptr_t>(&ReleaseFacet),
+    reinterpret_cast<std::uintptr_t>(&WideCollateCompare),
+    reinterpret_cast<std::uintptr_t>(&WideCollateTransform),
+    reinterpret_cast<std::uintptr_t>(&WideCollateHash),
+};
+std::uintptr_t _ZTVSt8numpunctIwE_nid_postfix[11] {
+    0,
+    0,
+    reinterpret_cast<std::uintptr_t>(&DestroyCollate),
+    reinterpret_cast<std::uintptr_t>(&DeleteCollate),
+    reinterpret_cast<std::uintptr_t>(&RetainFacet),
+    reinterpret_cast<std::uintptr_t>(&ReleaseFacet),
+    reinterpret_cast<std::uintptr_t>(&WideNumpunctDecimalPoint),
+    reinterpret_cast<std::uintptr_t>(&WideNumpunctThousandsSep),
+    reinterpret_cast<std::uintptr_t>(&WideNumpunctGrouping),
+    reinterpret_cast<std::uintptr_t>(&WideNumpunctFalsename),
+    reinterpret_cast<std::uintptr_t>(&WideNumpunctTruename),
+};
 std::uintptr_t _ZTVSt8numpunctIcE_nid_postfix[11] {
     0,
     0,
@@ -1160,8 +1201,24 @@ std::uint64_t _ZNSt8messagesIcE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8messagesIwE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE2idE_nid_postfix = 0;
-std::uintptr_t _ZTVSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[kTimePutCharVtableSlots] {};
-std::uintptr_t _ZTVSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[kTimePutWideVtableSlots] {};
+std::uintptr_t _ZTVSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[kTimePutCharVtableSlots] {
+    0,
+    0,
+    reinterpret_cast<std::uintptr_t>(&DestroyCollate),
+    reinterpret_cast<std::uintptr_t>(&DeleteCollate),
+    reinterpret_cast<std::uintptr_t>(&RetainFacet),
+    reinterpret_cast<std::uintptr_t>(&ReleaseFacet),
+    reinterpret_cast<std::uintptr_t>(&TimePutDoPut),
+};
+std::uintptr_t _ZTVSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[kTimePutWideVtableSlots] {
+    0,
+    0,
+    reinterpret_cast<std::uintptr_t>(&DestroyCollate),
+    reinterpret_cast<std::uintptr_t>(&DeleteCollate),
+    reinterpret_cast<std::uintptr_t>(&RetainFacet),
+    reinterpret_cast<std::uintptr_t>(&ReleaseFacet),
+    reinterpret_cast<std::uintptr_t>(&WideTimePutDoPut),
+};
 std::uintptr_t _ZTVSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[13] {};
 std::uintptr_t _ZTVSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[13] {};
 std::uintptr_t _ZTVSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[17] {};
@@ -1256,7 +1313,7 @@ GuestLocale::Implementation* APS5_VABI _ZNSt6locale5_InitEv_nid_postfix() {
     if (!g_localeInitialized) {
         g_localeInitialized = true;
     }
-    return g_globalLocale.load();
+    return InitializedGlobalLocale();
 }
 
 void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* self) {
@@ -1270,6 +1327,11 @@ void APS5_VABI _ZNSt6locale5facet9_RegisterEv_nid_postfix(GuestLocale::Facet* se
 
 GuestLocale::Implementation* APS5_VABI _ZNSt6locale16_GetgloballocaleEv_nid_postfix() {
     return g_globalLocale.load();
+}
+
+void APS5_VABI LocaleSetGlobal_nid_no_patch(GuestLocale::Implementation* locale) {
+    std::lock_guard<std::mutex> lock(g_localeInitMutex);
+    g_globalLocale.store(locale);
 }
 
 namespace {
@@ -1391,6 +1453,7 @@ std::uint64_t _ZNSt8__sce_v27num_getIwNS_19istreambuf_iteratorIwNS_11char_traits
 std::uint64_t _ZNSt8__sce_v27num_putIwNS_19ostreambuf_iteratorIwNS_11char_traitsIwEEEEE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v28numpunctIwE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v27codecvtIcc9_MbstatetE2idE_nid_postfix = 0;
+std::int64_t _ZNSt8__sce_v27_BADOFFE_nid_postfix = -1;
 std::uint64_t _ZNSt8__sce_v27collateIcE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v27collateIwE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8__sce_v28messagesIcE2idE_nid_postfix = 0;
@@ -2100,8 +2163,8 @@ const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch() {
 
 GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch() {
     std::lock_guard<std::mutex> lock(g_localeInitMutex);
-    GuestLocale::Implementation* global = g_globalLocale.load();
-    if (global != nullptr) global->base.vtable->retain(&global->base);
+    GuestLocale::Implementation* global = InitializedGlobalLocale();
+    global->base.vtable->retain(&global->base);
     return global;
 }
 
@@ -2131,8 +2194,8 @@ GuestLocale::Implementation* LibcSwapGlobalLocale_nid_no_patch(GuestLocale::Impl
     GuestLocale::Implementation* previous = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_localeInitMutex);
-        previous = g_globalLocale.load();
-        if (previous == nullptr || previous->base.vtable == nullptr || previous->base.vtable->retain == nullptr || previous->base.vtable->release == nullptr || previous->base.vtable->deleteObject == nullptr) {
+        previous = InitializedGlobalLocale();
+        if (previous->base.vtable == nullptr || previous->base.vtable->retain == nullptr || previous->base.vtable->release == nullptr || previous->base.vtable->deleteObject == nullptr) {
             throw std::runtime_error("locale::global: invalid global locale");
         }
         if (previous == next) {
@@ -2417,8 +2480,8 @@ void APS5_VABI NumpunctTidy_nid_no_patch(GuestLocale::NumpunctFacet* self) {
     _ZdaPv_nid_postfix(const_cast<char*>(self->truename));
 }
 
-void APS5_VABI NumpunctInit_nid_no_patch(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage*, bool isDefault) {
-    if (self == nullptr) APS5_INVALID_ARG_EX;
+void APS5_VABI NumpunctInit_nid_no_patch(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage* locinfo, bool isDefault) {
+    if (self == nullptr || locinfo == nullptr) APS5_INVALID_ARG_EX;
     const SonyLconv* conventions = localeconv_nid_postfix();
     self->grouping = nullptr;
     self->falsename = nullptr;
@@ -2449,7 +2512,7 @@ void APS5_VABI NumpunctConstruct_nid_no_patch(GuestLocale::NumpunctFacet* self, 
 }
 
 void APS5_VABI NumpunctConstructFromLocinfo_nid_no_patch(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references, bool isDefault) {
-    if (self == nullptr) APS5_INVALID_ARG_EX;
+    if (self == nullptr || locinfo == nullptr) APS5_INVALID_ARG_EX;
     ConstructNumpunctBase(self, references);
     NumpunctInit_nid_no_patch(self, locinfo, isDefault);
 }

@@ -392,9 +392,6 @@ CURLMcode Assign_nid_no_patch(CURLM* multi, Multi* context, int descriptor, void
 }
 
 CURLMcode Fdset_nid_no_patch(CURLM* multi, Multi* context, guest_fd_set* read, guest_fd_set* write, guest_fd_set*, int* maximum) {
-    GuestArena::HostWrite readAccess(read, read ? sizeof(*read) : 0);
-    GuestArena::HostWrite writeAccess(write, write ? sizeof(*write) : 0);
-    GuestArena::HostWrite maximumAccess(maximum, sizeof(*maximum));
     try {
         fd_set readers, writers, exceptions;
         FD_ZERO(&readers);
@@ -408,13 +405,24 @@ CURLMcode Fdset_nid_no_patch(CURLM* multi, Multi* context, guest_fd_set* read, g
             return ForEach(native, [&](curl_socket_t descriptor) {
                 const auto record = View(context, descriptor);
                 if (!record) return false;
-                if (Add(target, record->descriptor)) highest = std::max(highest, record->descriptor);
+                if (record->descriptor < 0 || record->descriptor >= 1024) return true;
+                if (!target) GuestFault_nid_no_patch("curl_multi_fdset");
+                auto* const word = &target->fds_bits[record->descriptor / 64];
+                const GuestArena::HostWrite access(word, sizeof(*word));
+                if (!access.Open() || !GuestWritable_nid_no_patch(word, sizeof(*word))) GuestFault_nid_no_patch("curl_multi_fdset");
+                Add(target, record->descriptor);
+                highest = std::max(highest, record->descriptor);
                 return true;
             });
         };
         if (!project(readers, read) || !project(writers, write)) return CURLM_OUT_OF_MEMORY;
-        *maximum = highest;
         Refresh_nid_no_patch(multi, context);
+        const auto maximumWritable = [maximum] {
+            const GuestArena::HostWrite access(maximum, sizeof(*maximum));
+            return access.Open() && GuestWritable_nid_no_patch(maximum, sizeof(*maximum));
+        };
+        if (!maximum || !maximumWritable() || !GuestCopyOut_nid_no_patch(maximum, &highest, sizeof(highest)))
+            GuestFault_nid_no_patch("curl_multi_fdset");
         return CURLM_OK;
     } catch (const std::bad_alloc&) {
         return CURLM_OUT_OF_MEMORY;

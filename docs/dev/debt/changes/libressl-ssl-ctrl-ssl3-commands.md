@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change SSL_set_verify, SSL_get0_alpn_selected, SSL_set_connect_state, SSL_ctrl
+
+- [SSL_set_verify, SSL_get0_alpn_selected, SSL_set_connect_state, SSL_ctrl](../../../core/libs/prx/libSceLibreSsl/src/Ssl.cpp) (libSceLibreSsl) - nothing is checked on the console. `SSL_ctrl` answers the `ssl3_ctrl` session reuse, renegotiation count, flags, debug argument and host name commands from modelled fields, returns 0 for commands 1, 9 and any no handler knows, and throws for temporary key, status request, group and automatic key commands, DTLS timeout and listen, and commands added by LibreSSL 4.0.0. `SSL_set_connect_state` throws when a cipher or hash context is set, which LibreSSL frees; they are null before a handshake. Layouts and results follow [LibreSSL 2.5.4](https://github.com/libressl/openbsd/tree/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl) `ssl.h`, `ssl_locl.h` and `ssl_lib.c`, the version in the [firmware 13.40 measurements](https://github.com/boykopovar/AnyPS5/discussions/8981#discussioncomment-19111214). Null pointers that LibreSSL dereferences throw

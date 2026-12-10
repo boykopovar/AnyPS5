@@ -425,6 +425,28 @@ class SelectArgumentTests(SelectFixture):
             subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
             subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
 
+    def test_selected_relative_env_runner_keeps_a_shared_executable(self):
+        cmake = self.source / "alpha/CMakeLists.txt"
+        original = cmake.read_text(encoding="utf-8")
+        try:
+            cmake.write_text(original.replace("NAME alpha_data COMMAND alpha_tests",
+                                              "NAME alpha_data COMMAND ${CMAKE_COMMAND} -E env ./alpha_tests${CMAKE_EXECUTABLE_SUFFIX}"),
+                             encoding="utf-8")
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
+            graph = self.build / "relative-env-graph.json"
+            self.tool("dump", self.build, graph)
+            subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+            self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
+            subprocess.run(["ninja", "-C", str(self.build), "-f", "select.ninja", "selected"],
+                           check=True, capture_output=True)
+            output = self.tool("ctest", self.build, "--output-on-failure")
+            self.assertIn("100% tests passed", output)
+        finally:
+            cmake.write_text(original, encoding="utf-8")
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
+
     def test_build_argument_inputs_select_their_consuming_tests(self):
         cmake, source = self.source / "alpha/CMakeLists.txt", self.source / "alpha/tool.c"
         header = self.source / "alpha/tool.h"
@@ -715,6 +737,22 @@ class BuildErrorTests(unittest.TestCase):
                     self.assertIn(str(selected), stderr.getvalue())
                     run.assert_not_called()
 
+    def test_missing_ctest_is_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            (build / "CMakeCache.txt").write_text(f"CMAKE_CTEST_COMMAND:INTERNAL={build / 'gone' / 'ctest'}\n",
+                                                  encoding="utf-8")
+            for selection in (None, '{"1": "unit"}\n'):
+                with self.subTest(selection=selection):
+                    if selection:
+                        (build / "select.tests").write_text(selection, encoding="utf-8")
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), "ctest", directory],
+                                            env={**os.environ, "PATH": ""}, capture_output=True, encoding="utf-8",
+                                            timeout=60)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("ctest not found", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def test_cache_without_the_build_locations_is_reported_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "CMakeCache.txt").write_text("# empty\n", encoding="utf-8")
@@ -756,6 +794,43 @@ class BuildErrorTests(unittest.TestCase):
                 build = select_tests.Build(directory)
                 self.assertEqual(build.path, os.path.normpath(directory))
                 self.assertEqual(build.source, os.path.normpath("C:/work/source"))
+
+    def test_build_tool_without_wincodepage_is_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "CMakeCache.txt").write_text(
+                f"CMAKE_CACHEFILE_DIR:INTERNAL={directory}\nCMAKE_HOME_DIRECTORY:INTERNAL={directory}\n"
+                "CMAKE_MAKE_PROGRAM:FILEPATH=make\n", encoding="utf-8")
+            failure = subprocess.CalledProcessError(1, ["make", "-C", directory, "-t", "wincodepage"],
+                                                    stderr="make: invalid option -- 't'\n")
+            with mock.patch.object(select_tests.sys, "platform", "win32"), \
+                    mock.patch.object(select_tests.subprocess, "run", side_effect=failure), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    select_tests.main(["dump", directory, str(Path(directory) / "graph.json")])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("wincodepage", stderr.getvalue())
+        self.assertIn("invalid option", stderr.getvalue())
+
+    def test_wincodepage_failure_with_non_utf8_diagnostics_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "CMakeCache.txt").write_text(
+                f"CMAKE_CACHEFILE_DIR:INTERNAL={directory}\nCMAKE_HOME_DIRECTORY:INTERNAL={directory}\n"
+                "CMAKE_MAKE_PROGRAM:FILEPATH=make\n", encoding="utf-8")
+            run = subprocess.run
+            child = [sys.executable, "-c",
+                     "import sys; sys.stderr.buffer.write(bytes([0xff]) + b' invalid option'); sys.exit(1)"]
+
+            def failing_probe(command, *args, **kwargs):
+                return run(child, *args, **kwargs)
+
+            with mock.patch.object(select_tests.sys, "platform", "win32"), \
+                    mock.patch.object(select_tests.subprocess, "run", failing_probe), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    select_tests.main(["dump", directory, str(Path(directory) / "graph.json")])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Ninja 1.11", stderr.getvalue())
+        self.assertIn("\ufffd invalid option", stderr.getvalue())
 
     def test_explain_accepts_utf8_bom_in_graph_and_changed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1067,6 +1142,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(count, 1)
         build.tests.assert_called_once_with()
 
+    @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
     def test_selection_of_only_disabled_tests_runs_nothing_and_succeeds(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

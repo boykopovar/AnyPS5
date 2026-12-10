@@ -1,9 +1,11 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -426,6 +428,88 @@ void TestRejectsUpstreamPreconditions() {
     RequireInvalidArgument([] { _ZN6webrtc13FrameCombinerC1Eb_nid_postfix(nullptr, true); });
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    GuardedPages roCombinerPages(sizeof(WebRtcFrameCombiner));
+    auto* roCombiner = roCombinerPages.As<WebRtcFrameCombiner>();
+    _ZN6webrtc13FrameCombinerC1Eb_nid_postfix(roCombiner, false);
+    void* const dumper = roCombiner->dataDumper;
+    roCombinerPages.Protect(Access::ReadOnly);
+
+    auto first = Filled(16000, 1, 100);
+    auto second = Filled(16000, 1, 200);
+    WebRtcAudioFrame* const pair[] = {first.get(), second.get()};
+    auto output = Filled(16000, 1, 7);
+
+    GuardedPages roOutputPages(sizeof(WebRtcAudioFrame));
+    *roOutputPages.As<WebRtcAudioFrame>() = *output;
+    roOutputPages.Protect(Access::ReadOnly);
+
+    GuardedPages roMonoPages(sizeof(WebRtcAudioFrame));
+    *roMonoPages.As<WebRtcAudioFrame>() = *first;
+    roMonoPages.Protect(Access::ReadOnly);
+    WebRtcAudioFrame* const roMonoList[] = {roMonoPages.As<WebRtcAudioFrame>()};
+
+    {
+        const ScopedHostWriteHook hook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roCombiner);
+        g_expectedHostWriteSize = sizeof(WebRtcFrameCombiner);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc13FrameCombinerC1Eb_nid_postfix(roCombiner, false); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roCombiner) + offsetof(WebRtcFrameCombiner, dataDumper);
+        g_expectedHostWriteSize = sizeof(void*);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc13FrameCombinerD1Ev_nid_postfix(roCombiner); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roOutputPages.As<WebRtcAudioFrame>());
+        g_expectedHostWriteSize = sizeof(WebRtcAudioFrame);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { CombineRaw(roCombiner, pair, 2, 1, 16000, 1, roOutputPages.As<WebRtcAudioFrame>()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roMonoPages.As<WebRtcAudioFrame>());
+        g_expectedHostWriteSize = sizeof(WebRtcAudioFrame);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { CombineRaw(roCombiner, roMonoList, 1, 2, 16000, 1, output.get()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roCombiner);
+        g_expectedHostWriteSize = sizeof(WebRtcFrameCombiner);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { CombineRaw(roCombiner, pair, 2, 1, 16000, 2, output.get()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+    }
+
+    _ZdlPv_nid_postfix(dumper);
+}
+
 }
 
 int main() {
@@ -448,6 +532,7 @@ int main() {
     TestRejectsUpstreamPreconditions();
     TestInaccessibleGuestPointersThrow();
     TestLaterFrameFailureLeavesEarlierFramesUnchanged();
+    TestHostWriteGuards();
     TestRemixedFramesAreWrittenAfterEveryFrameIsRead();
     return 0;
 }

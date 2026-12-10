@@ -920,7 +920,12 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
         {
             std::lock_guard lock(g_imeMutex);
             if (!g_session || g_session->param.handler != handler) return 0;
-            if (!g_session->hostInputs.empty()) {
+            if (!g_session->events.empty()) {
+                event = g_session->events.front();
+                g_session->events.pop_front();
+                arg = g_session->param.arg;
+                deliver = true;
+            } else if (!g_session->hostInputs.empty()) {
                 const PendingInput pending = std::move(g_session->hostInputs.front());
                 g_session->hostInputs.pop_front();
                 if (const std::optional<DeferredFilter> deferred = Apply(*g_session, pending)) {
@@ -933,11 +938,6 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     sessionId = g_session->id;
                     sessionRevision = g_session->revision;
                 }
-            } else if (!g_session->events.empty()) {
-                event = g_session->events.front();
-                g_session->events.pop_front();
-                arg = g_session->param.arg;
-                deliver = true;
             } else {
                 return 0;
             }
