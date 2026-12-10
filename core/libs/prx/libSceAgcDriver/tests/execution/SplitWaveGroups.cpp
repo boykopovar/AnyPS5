@@ -450,7 +450,6 @@ void Dispatches(std::span<std::uint32_t> output, bool applies) {
     Same(Run(output, indirect), ExpectedWaves(256, 1024), "a direct 16x16 dispatch after the indirect ones");
     Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == before + (applies ? 1u : 0u), "the direct dispatch beside the indirect ones did not run the split form");
     AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, false);
-    CheckSplitTableCall128();
 }
 
 void Oversized(std::span<std::uint32_t> output) {
@@ -490,15 +489,21 @@ int main(int argc, char** argv) {
         const bool runDispatch = argc == 1 || mode == "--dispatch";
         std::span<std::uint32_t> output;
         bool applies = false;
+        bool waveChecks = runDispatch;
         {
             auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             applies = SplitApplies(*device);
+            if (runDispatch && device->Target().subgroupSize < 32u) {
+                std::printf("wave base dispatches skipped, subgroup size %u cannot hold a wave64 in two lanes\n", device->Target().subgroupSize);
+                waveChecks = false;
+            }
             if (argc == 1 || mode == "--forms") Forms(*device);
-            if (runDispatch || mode == "--oversized") output = GuestOutput();
-            if (runDispatch) ChunkBoundary(*device, output, applies);
+            if (waveChecks || mode == "--oversized") output = GuestOutput();
+            if (waveChecks) ChunkBoundary(*device, output, applies);
         }
-        if (runDispatch) Dispatches(output, applies);
+        if (waveChecks) Dispatches(output, applies);
+        if (runDispatch) CheckSplitTableCall128();
         if (mode == "--oversized") Oversized(output);
         AgcDriverShutdown_nid_postfix();
         std::puts("split wave group tests passed");
