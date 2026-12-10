@@ -2706,7 +2706,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 55, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 56, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -2735,7 +2735,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.shaderSwizzle);
     mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
-    mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
+    mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u) | (image.singleMipPlaneSampleCompatible ? 256u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
@@ -2979,9 +2979,9 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         }
         const bool volumeLoad = (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray) && image.fmaskCompatible && conversion != FmaskExpansion;
         const bool volumeStore = image.dimension == RdnaImageDimension::Dim2DArray && storage && image.written && !image.read && !image.atomic && image.mipMode != ImageMipMode::DynamicStorage;
-        const bool volumePlaneBias = image.dimension == RdnaImageDimension::Dim2D && image.singleMipPlaneBiasCompatible && !storage && image.table == NoTable && conversion == IrBufferFormat::Invalid;
+        const bool volumePlaneSample = image.dimension == RdnaImageDimension::Dim2D && image.singleMipPlaneSampleCompatible && !storage && image.table == NoTable && conversion == IrBufferFormat::Invalid;
         const bool volumeArraySample = image.dimension == RdnaImageDimension::Dim2DArray && image.volumeArraySampleCompatible && !image.adjustedSample && !storage && image.table == NoTable && conversion == IrBufferFormat::Invalid;
-        if ((volumeLoad || volumeStore || volumePlaneBias || volumeArraySample) && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
+        if ((volumeLoad || volumeStore || volumePlaneSample || volumeArraySample) && !depth && packed == IrBufferFormat::Invalid && image.byElements == 0u) {
             auto volume = mode;
             volume.dimension = RdnaImageDimension::Dim3D;
             modes.push_back(volume);
@@ -3259,8 +3259,8 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
             }
         }
     }
-    if (image.singleMipPlaneBiasCompatible && image.dimension == RdnaImageDimension::Dim2D && decoded.dimension == RdnaImageDimension::Dim3D) {
-        if ((descriptor.dwords[4] & 0x1fffu) != 0u || (descriptor.dwords[3] & 0xff000u) != 0u || (descriptor.dwords[5] & 0xf0u) != 0u) return reject(PoisonReason::Dimension, "2D biased sampling of a volume requires one slice and mip level zero only");
+    if (image.singleMipPlaneSampleCompatible && image.dimension == RdnaImageDimension::Dim2D && decoded.dimension == RdnaImageDimension::Dim3D) {
+        if ((descriptor.dwords[4] & 0x1fffu) != 0u || (descriptor.dwords[3] & 0xff000u) != 0u || (descriptor.dwords[5] & 0xf0u) != 0u) return reject(PoisonReason::Dimension, "2D sampling of a volume requires one slice and mip level zero only");
     }
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         const auto& mode = modes[index];
