@@ -560,7 +560,12 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 20> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-lost", "seed-save-alloc", "seed-damaged", "seed-link"};
+constexpr std::array<std::string_view, 22> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-lost", "seed-save-alloc", "seed-damaged", "seed-link", "seed-no-load", "seed-no-save"};
+
+std::byte CacheByte(VkPipelineCache cache, std::size_t index) {
+    std::lock_guard lock(mutex);
+    return caches.at(cache).at(index);
+}
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -594,6 +599,8 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         }
         const auto reopened = PipelineCache(context, properties);
         Check(CacheSize(reopened.Handle()) == 4096 && Text(marker) == older + "\n", "the merged cache or its marker did not survive reopening");
+        Check(CacheByte(reopened.Handle(), 100) == static_cast<std::byte>(before[24 + 100]) && CacheByte(reopened.Handle(), 63) == std::byte{0x42},
+              "the reopened cache lost either the seeded data or the concurrent writer's entry");
         Check(Read(sibling) == before, "the concurrent writers modified the sibling");
         std::puts("seed-concurrent-writer: both same-sized writes survived and the sibling was untouched");
         return 0;
@@ -855,6 +862,23 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         std::puts("seed-link: a linked sibling folder and a linked sibling file were not read");
         return 0;
 #endif
+    }
+    if (mode == "seed-no-load" || mode == "seed-no-save") {
+        MakeSibling(root, context, properties, older, 4096);
+        const char* name = mode == "seed-no-load" ? "APS5_PIPELINE_CACHE_NO_LOAD" : "APS5_PIPELINE_CACHE_NO_SAVE";
+        SetEnvironment(name, "1");
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a cache that does not load or save its file was seeded");
+        }
+        Check(!std::filesystem::exists(marker) && !std::filesystem::exists(own), "a cache that does not load or save its file wrote to the folder");
+        SetEnvironment(name, nullptr);
+        merges = 0;
+        PipelineCache again(context, properties);
+        Check(merges == 1 && CacheSize(again.Handle()) == 4096, "seeding did not run once the switch was removed");
+        std::printf("%.*s: the switch stopped seeding without writing a marker\n", static_cast<int>(mode.size()), mode.data());
+        return 0;
     }
     if (mode == "seed-optout") {
         MakeSibling(root, context, properties, older, 4096);
