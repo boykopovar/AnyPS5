@@ -685,11 +685,26 @@ static bool StandardInputTakesNonblocking() {
 #endif
 }
 
+static bool StandardInputRefusesModeChange() {
+#ifdef _WIN32
+    const HANDLE input = WindowsDescriptorHandle_nid_no_patch(0);
+    DWORD state = 0;
+    if (::GetFileType(input) != FILE_TYPE_PIPE || !::GetNamedPipeHandleStateW(input, &state, nullptr, nullptr, nullptr, nullptr, 0)) return false;
+    DWORD mode = state & (PIPE_READMODE_MESSAGE | PIPE_NOWAIT);
+    return !::SetNamedPipeHandleState(input, &mode, nullptr, nullptr) && ::GetLastError() == ERROR_ACCESS_DENIED;
+#else
+    return false;
+#endif
+}
+
 static void StandardInputFlags() {
     const int flags = fcntl_nid_postfix(0, GetFlags);
     Require(flags >= 0);
     Require((flags & 3) != WriteOnly);
-    if (StandardInputTakesNonblocking()) {
+    if (StandardInputRefusesModeChange()) {
+        Require(ThrowsWith([flags] { fcntl_nid_postfix(0, SetFlags, flags | NonBlocking); }, "fcntl: cannot change the mode of pipe descriptor 0"));
+        Require(fcntl_nid_postfix(0, GetFlags) == flags);
+    } else if (StandardInputTakesNonblocking()) {
         Require(fcntl_nid_postfix(0, SetFlags, flags | NonBlocking) == 0);
         Require(fcntl_nid_postfix(0, GetFlags) == (flags | NonBlocking));
     } else {
@@ -837,7 +852,10 @@ static void NullPlaceholdersKeepNonblockingUnimplemented() {
     Require(close_nid_postfix(queue) == 0);
     std::intptr_t semaphore = 0;
     Require(ksem_init_nid_postfix(&semaphore, 0) == 0);
-    RequireNonblockingUnimplemented(static_cast<int>(semaphore));
+    Require(ThrowsWith([semaphore] { fcntl_nid_postfix(static_cast<int>(semaphore), SetFlags, NonBlocking); }, "fcntl: changing O_NONBLOCK on a character device is not implemented"));
+    int enable = 1;
+    RequireFailure(ioctl_nid_postfix(static_cast<int>(semaphore), NonblockingRequest, &enable), GuestEnotty);
+    Require((fcntl_nid_postfix(static_cast<int>(semaphore), GetFlags) & NonBlocking) == 0);
     Require(ksem_destroy_nid_postfix(semaphore) == 0);
 }
 #endif
