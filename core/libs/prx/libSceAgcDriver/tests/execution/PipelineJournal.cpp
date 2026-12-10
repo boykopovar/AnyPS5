@@ -1318,6 +1318,18 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
+                const auto thirdInput = std::ranges::find_if(extended.requests, [&](const PipelineInputRequest& request) {
+                    return std::ranges::none_of(limited.requests, [&](const PipelineInputRequest& earlier) { return earlier.id == request.id; });
+                });
+                const auto newPipeline = std::ranges::find_if(extended.graphics, [&](const PipelineInputGraphics& graphics) {
+                    return std::ranges::none_of(limited.graphics, [&](const PipelineInputGraphics& earlier) {
+                        return earlier.id == graphics.id && earlier.recipe == graphics.recipe;
+                    });
+                });
+                Require(thirdInput != extended.requests.end() && thirdInput->stage == ShaderStage::Fragment && newPipeline != extended.graphics.end() &&
+                        std::ranges::any_of(newPipeline->stages, [&](const PipelineInputStage& stage) {
+                            return stage.stage == ShaderStage::Fragment && stage.request == thirdInput->id;
+                        }), "the new pipeline does not use the third input variant");
                 Draw(*device, color, code, true, true, 3, true);
                 FlushPipelineInputs();
                 Require(PipelineInputLostDraws() == 2, "the module cap should refuse only the first draw of the new input");
