@@ -560,7 +560,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 19> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-save-alloc", "seed-damaged", "seed-link"};
+constexpr std::array<std::string_view, 20> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-lost", "seed-save-alloc", "seed-damaged", "seed-link"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -744,6 +744,39 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         Check(Read(bad) == before && Read(good) == compatible, "a refused seed changed a prior key");
         Check(creations == createdBefore + 2, "a refused seed reached the Vulkan driver");
         std::printf("%.*s: ignored the sibling, left a marker and did not look again\n", static_cast<int>(mode.size()), mode.data());
+        return 0;
+    }
+    if (mode == "seed-lost") {
+        MakeSibling(root, context, properties, older, 4096);
+        {
+            PipelineCache seeded(context, properties);
+            seeded.SaveNow();
+        }
+        Check(Text(marker) == older + "\n", "the first seed was not marked");
+        std::filesystem::remove(own);
+        merges = 0;
+        {
+            PipelineCache again(context, properties);
+            Check(merges == 1 && CacheSize(again.Handle()) == 4096, "a marked seed whose cache file was removed was not seeded again");
+            again.SaveNow();
+        }
+        Check(Read(own).size() == 24 + 4096 && Text(marker) == older + "\n", "the repeated seed was not saved and marked");
+        {
+            std::fstream file(own, std::ios::binary | std::ios::in | std::ios::out);
+            const std::array<char, 4> zero{};
+            file.seekp(24 + 200);
+            Check(static_cast<bool>(file.write(zero.data(), zero.size())), "could not damage the seeded cache file");
+        }
+        merges = 0;
+        {
+            PipelineCache damaged(context, properties);
+            Check(merges == 1 && CacheSize(damaged.Handle()) == 4096, "a marked seed whose cache file was damaged was not seeded again");
+        }
+        Check(Text(marker) == older + "\n", "the repeated seed after damage was not marked");
+        merges = 0;
+        PipelineCache settled(context, properties);
+        Check(merges == 0 && CacheSize(settled.Handle()) == 4096, "a seed whose cache file loads was merged again");
+        std::puts("seed-lost: a removed or damaged seeded cache was seeded again and a loaded one was not");
         return 0;
     }
     if (mode == "seed-save-alloc") {

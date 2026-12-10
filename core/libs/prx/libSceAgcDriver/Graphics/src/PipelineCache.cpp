@@ -382,7 +382,9 @@ void PipelineCache::seedFromSibling() try {
     auto marker = path;
     marker += ".seeded";
     const auto nativeMarker = hostPath(marker, error);
-    if (error || std::filesystem::exists(nativeMarker, error) || error) return;
+    if (error) return;
+    const bool marked = std::filesystem::exists(nativeMarker, error);
+    if (error || (marked && !seedLost(marker))) return;
     const auto own = path.parent_path();
     const auto root = own.parent_path();
     const auto nativeRoot = hostPath(root, error);
@@ -448,6 +450,16 @@ void PipelineCache::seedFromSibling() try {
     throw;
 } catch (const std::exception& failure) {
     std::fprintf(stderr, "[pipeline-cache] seeding skipped: %s\n", failure.what());
+}
+
+bool PipelineCache::seedLost(const std::filesystem::path& marker) const {
+    if (settledFile.has_value()) return false;
+    std::vector<std::byte> note;
+    if (!ShaderRecompiler::ReadWholeFile(marker, note)) return false;
+    const std::string_view text(reinterpret_cast<const char*>(note.data()), note.size());
+    if (text.empty() || text == "none\n" || text.starts_with("refused ")) return false;
+    std::fprintf(stderr, "[pipeline-cache] %s was seeded before but is missing or was not loaded; seeding it again\n", path.string().c_str());
+    return true;
 }
 
 bool PipelineCache::markSeeded(std::string_view note) const {
