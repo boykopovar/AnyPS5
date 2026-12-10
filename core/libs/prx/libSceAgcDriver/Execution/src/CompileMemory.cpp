@@ -147,7 +147,8 @@ std::optional<std::uint64_t> HostCompileHeadroom() {
 #endif
 }
 
-CompileMemory& PipelineCompileMemory() {
+CompileMemory& PipelineCompileMemory(CompileMemory* override) {
+    if (override != nullptr) return *override;
     static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(std::getenv("APS5_COMPILE_RESERVE_MB")), jobCompileHeadroom);
     return memory;
 }

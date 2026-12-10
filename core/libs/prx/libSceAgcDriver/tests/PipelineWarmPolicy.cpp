@@ -55,6 +55,12 @@ void ParseTests() {
     Require(Throws({"--cache-root", "a", "--kill-free-mib", "9728"}), "a kill threshold at the stop threshold is accepted");
     Require(Throws({"--cache-root", "a", "--reserve-mib", "9000"}), "a reserve below the stop threshold is accepted");
     Require(Throws({"--cache-root", "a", "--cpu-percent", "0"}) && Throws({"--cache-root", "a", "--cpu-percent", "101"}), "a CPU rate outside 1 to 100 % is accepted");
+    Require(Throws({"--cache-root", "a", "--cpu-percent", "50", "--no-job"}), "a CPU rate without the job object is accepted");
+#ifdef _WIN32
+    Require(Parse({"--cache-root", "a", "--cpu-percent", "50"}).cpuPercent == 50, "--cpu-percent was not read");
+#else
+    Require(Throws({"--cache-root", "a", "--cpu-percent", "50"}), "a CPU rate is accepted on a host that cannot cap it");
+#endif
     Require(Throws({"--cache-root", "a", "--fast"}), "an unknown option is accepted");
 }
 

@@ -50,6 +50,7 @@ inline std::uint64_t ParseNumber(std::string_view option, std::string_view text,
 inline Options Parse(std::span<const std::string_view> arguments) {
     Options options;
     bool seenCap = false;
+    bool seenCpu = false;
     for (std::size_t index = 0; index < arguments.size(); ++index) {
         const auto argument = arguments[index];
         const auto value = [&]() -> std::string_view {
@@ -74,10 +75,17 @@ inline Options Parse(std::span<const std::string_view> arguments) {
             seenCap = true;
             options.capMiB = ParseNumber(argument, value(), 0, 1u << 24u);
         }
-        else if (argument == "--cpu-percent") options.cpuPercent = static_cast<unsigned>(ParseNumber(argument, value(), 1, 100));
+        else if (argument == "--cpu-percent" && !seenCpu) {
+            seenCpu = true;
+            options.cpuPercent = static_cast<unsigned>(ParseNumber(argument, value(), 1, 100));
+        }
         else throw std::runtime_error("unknown or repeated argument: " + std::string(argument));
     }
     if (options.help) return options;
+#ifndef _WIN32
+    if (seenCpu) throw std::runtime_error("--cpu-percent caps the CPU rate of the Windows job object; other hosts have no such cap");
+#endif
+    if (seenCpu && !options.job) throw std::runtime_error("--cpu-percent needs the job object that --no-job turns off");
     if (options.cacheRoot.empty()) throw std::runtime_error("--cache-root DIRECTORY is required: the root the title's shader cache uses");
     if (options.probe) options.dryRun = true;
     if (options.killMiB >= options.stopMiB) throw std::runtime_error("--kill-free-mib must be below --stop-free-mib");

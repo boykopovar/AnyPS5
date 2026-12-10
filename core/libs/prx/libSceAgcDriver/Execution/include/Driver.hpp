@@ -61,6 +61,14 @@ struct RetiredOwners {
     std::uint64_t depthPlanes = 0;
 };
 
+struct WorkCounters {
+    std::uint64_t draws = 0;
+    std::uint64_t dispatches = 0;
+    std::uint64_t stampedBatches = 0;
+    std::uint64_t stampedNanoseconds = 0;
+    bool batchStamps = false;
+};
+
 }
 
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes);
@@ -99,6 +107,8 @@ extern "C" void AgcDriverSkippedDispatchPrebuilds_nid_postfix(AgcDriver::Skipped
 extern "C" void AgcDriverSetSkippedPrebuildHook_nid_postfix(void (*hook)(std::uint32_t stage));
 extern "C" bool AgcDriverAwaitSkippedPrebuilds_nid_postfix(std::uint32_t milliseconds);
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
+extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
+extern "C" void AgcDriverRequestBatchStamps_nid_postfix();
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)());
 extern "C" void AgcDriverRegisterShader_nid_postfix(const Shader* shader);
 extern "C" std::uint32_t AgcDriverInstructionWords_nid_postfix(std::span<const std::uint32_t> code, std::uint32_t index);

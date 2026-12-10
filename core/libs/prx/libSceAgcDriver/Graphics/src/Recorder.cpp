@@ -1442,6 +1442,8 @@ void TeardownCheckpointMarkers() noexcept {
 
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
+    std::atomic<std::uint64_t> reached{0};
+    std::atomic<bool> watching{true};
     std::atomic<bool> stop{false};
     std::atomic<std::uint32_t> wakes{0};
     std::thread thread;
@@ -1466,11 +1468,13 @@ struct Recorder::ProgressWatcher {
                 if (result == VK_TIMEOUT) continue;
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
+                    watching.store(false, std::memory_order_release);
                     return;
                 }
                 std::uint64_t value = target;
                 if (counterValue(device, timeline, &value) != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
+                reached.store(seen, std::memory_order_release);
                 KernelWakeSleepers_nid_no_patch();
             }
         });
@@ -2194,13 +2198,13 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
-VkCommandBuffer Recorder::Commands(VkAccessFlags* coveredAccess) {
+VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess) {
     ensureOpen();
     flushDeferredDispatch();
     // Work recorded after a draw's render pass or an inline store run must see their writes: the
     // pass's end and the run's trailing barrier go in first (a per-batch run waits for Submit, or
     // for a caller whose ranges overlap a queued store: FlushStores).
-    if (open->renderPass.open) endOpenRenderPass(PassBreak::Command);
+    if (open->renderPass.open) endOpenRenderPass(closedBy);
     if (open->run.open && !LabelRunsPerBatch()) closeStoreRun();
     if (coveredAccess != nullptr) *coveredAccess = open->coveredAccess;
     open->coveredAccess = 0;
@@ -2218,7 +2222,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     const bool contentsDiffer = pass.open && pass.secondaryContents != secondaryContents;
     if (!pass.open || forced || contentsDiffer || (countingSamples && segmentMode() && !segmentSlotReady(*open))) {
         const auto reason = !pass.open ? pass.closedBy : forced || contentsDiffer ? PassBreak::Forced : PassBreak::Segment;
-        const auto commands = Commands();
+        const auto commands = Commands(reason);
         open->passHazards.Clear();
         setWriteOnlyHazards(false);
         open->passHazards.BeginPass();
@@ -2698,12 +2702,21 @@ std::atomic<std::uint64_t> submissionsAtPresent{0};
 std::atomic<std::uint64_t> settledFrames{0};
 std::atomic<std::uint64_t> settledFrameBusyNs{0};
 std::atomic<bool> batchStampsRequested{false};
+struct StampedTotals { std::uint64_t batches = 0; std::uint64_t nanoseconds = 0; };
+AgcDriver::Mutex stampedMutex;
+StampedTotals stampedTotals;
 std::atomic<std::uint64_t> timingDropped{0};
 struct TimingTotals { std::uint64_t count = 0; double ms = 0; std::uint64_t bytes = 0; };
 AgcDriver::Mutex timingMutex;
 std::map<std::uint64_t, TimingTotals> timingByKey;
 double timingProgramMs = 0, timingClassMs = 0, timingUnionMs = 0, timingBatchMs = 0;
 std::uint64_t timingBatches = 0;
+
+void noteStampedBatch(double nanoseconds) {
+    std::lock_guard lock(stampedMutex);
+    ++stampedTotals.batches;
+    stampedTotals.nanoseconds += static_cast<std::uint64_t>(nanoseconds);
+}
 
 bool DrawOrGpuProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr || Recorder::GpuTimingEnabled();
@@ -2875,6 +2888,11 @@ std::pair<std::uint64_t, double> Recorder::FrameGpuBusy() {
 
 void Recorder::RequestBatchStamps() {
     batchStampsRequested.store(true, std::memory_order_relaxed);
+}
+
+std::pair<std::uint64_t, std::uint64_t> Recorder::StampedBatches() {
+    std::lock_guard lock(stampedMutex);
+    return {stampedTotals.batches, stampedTotals.nanoseconds};
 }
 
 void Recorder::AddGpuTiming(CommandClass which, double nanoseconds, std::uint64_t bytes) {
@@ -3818,6 +3836,7 @@ void Recorder::readGpuTiming(Batch& batch) {
             batch.gpuStartNs = static_cast<double>(stamps[0]) * period;
             batch.gpuEndNs = static_cast<double>(stamps[1]) * period;
             PerformanceTrace::GpuRange("batch", batch.gpuStartNs, batch.gpuEndNs, batch.traceId);
+            noteStampedBatch(batch.gpuEndNs - batch.gpuStartNs);
         }
         return;
     }
@@ -3834,6 +3853,7 @@ void Recorder::readGpuTiming(Batch& batch) {
             batch.gpuStartNs = static_cast<double>(stamps[i * 2]) * period;
             batch.gpuEndNs = static_cast<double>(stamps[i * 2 + 1]) * period;
             PerformanceTrace::GpuRange("batch", batch.gpuStartNs, batch.gpuEndNs, batch.traceId);
+            if (stamps[i * 2 + 1] >= stamps[i * 2]) noteStampedBatch(ns);
             timingBatchMs += ns / 1e6;
             AgcDriver::PerformanceCounters::AddGpuNanoseconds(static_cast<std::uint64_t>(ns));
             continue;
@@ -4670,6 +4690,11 @@ std::uint64_t Recorder::readTimeline() const {
 
 bool Recorder::SubmittedWorkRunning() const {
     if (inFlight.empty()) return false;
+    const auto newest = inFlight.back()->serial;
+    if (fenceless && progressWatcher && progressWatcher->watching.load(std::memory_order_acquire) && newest > reachedSerial) {
+        reachedSerial = std::max(reachedSerial, progressWatcher->reached.load(std::memory_order_acquire));
+        return newest > reachedSerial;
+    }
     return !gpuDone(*inFlight.back());
 }
 
