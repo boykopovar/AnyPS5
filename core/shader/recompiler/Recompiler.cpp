@@ -1371,7 +1371,12 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
     auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
     if (spirv.ContentHash() != module.hash) throw std::runtime_error("ShaderRecompiler: a specialized module built again from its key differs from its first build");
     counts.rebuilt.fetch_add(1, std::memory_order_relaxed);
-    if (!key.empty()) ShaderDiskCache::StoreSpecialized(std::move(key), spirv.Copy());
+    if (!key.empty()) {
+        try {
+            ShaderDiskCache::StoreSpecialized(std::move(key), spirv.Copy());
+        } catch (const std::bad_alloc&) {
+        }
+    }
     module.spirv = spirv.Weaken();
     keepSpecializedWords(spirv);
     return spirv;

@@ -1913,8 +1913,18 @@ private:
                 write(job);
                 return;
             }
-            jobs.push_back(std::move(job));
-            if (jobs.back().words != nullptr) pendingWords.insert_or_assign(std::move(indexKey), jobs.back().words);
+            if (job.words == nullptr) {
+                jobs.push_back(std::move(job));
+            } else {
+                const auto words = job.words;
+                const auto indexed = pendingWords.insert_or_assign(std::move(indexKey), words).first;
+                try {
+                    jobs.push_back(std::move(job));
+                } catch (...) {
+                    if (indexed->second == words) pendingWords.erase(indexed);
+                    throw;
+                }
+            }
         }
         wake.notify_one();
     }
@@ -1930,7 +1940,11 @@ private:
                 jobs.pop_front();
                 writing = true;
                 lock.unlock();
-                write(job);
+                try {
+                    write(job);
+                } catch (const std::exception&) {
+                    writeFailures.fetch_add(1, std::memory_order_relaxed);
+                }
                 lock.lock();
                 if (job.words != nullptr) {
                     if (const auto found = pendingWords.find(job.key); found != pendingWords.end() && found->second == job.words) pendingWords.erase(found);
