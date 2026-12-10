@@ -877,12 +877,13 @@ std::uint64_t GuestCountedDraw(const Block& target, Block& dumps, std::size_t du
     return (counts[1] & ~SampleReady) - (counts[0] & ~SampleReady);
 }
 
-std::uint64_t GuestWritten(const Block& target, const ColorTargetLayout& layout, bool checkerboard, const std::string& what) {
+std::vector<bool> GuestCoverage(const Block& target, const ColorTargetLayout& layout, bool checkerboard, const std::string& what) {
     AgcDriver::Graphics::StorageTexture::FlushPending(target.Address(), target.bytes, nullptr, "test guest read-back");
     AgcDriver::GuestMemory::FlushGpuWrites(target.Address(), target.bytes);
     std::vector<std::uint16_t> stored(target.bytes / 2u);
     AgcDriver::GuestMemory::Read(target.Address(), std::as_writable_bytes(std::span(stored)), 1);
     std::optional<std::uint16_t> written;
+    std::vector<bool> covered(static_cast<std::size_t>(Width) * Height, false);
     std::uint64_t pixels = 0;
     for (std::uint32_t y = 0; y < Height; ++y) {
         for (std::uint32_t x = 0; x < Width; ++x) {
@@ -891,6 +892,7 @@ std::uint64_t GuestWritten(const Block& target, const ColorTargetLayout& layout,
             const bool may = x < ScissorWidth && (!checkerboard || ((x ^ y) & 1u) == 0u);
             if (!written) written = word;
             if (may && word == *written) {
+                covered[static_cast<std::size_t>(y) * Width + x] = true;
                 ++pixels;
                 continue;
             }
@@ -900,7 +902,11 @@ std::uint64_t GuestWritten(const Block& target, const ColorTargetLayout& layout,
         }
     }
     Require(pixels != 0, what + " wrote no pixel");
-    return pixels;
+    return covered;
+}
+
+std::uint64_t CoveredPixels(const std::vector<bool>& covered) {
+    return static_cast<std::uint64_t>(std::ranges::count(covered, true));
 }
 
 int GuestCounted(bool verifyReplay) {
@@ -938,18 +944,31 @@ int GuestCounted(bool verifyReplay) {
         std::memcpy(uncounted.data, filled.data(), uncounted.bytes);
         const std::array<float, 4> full{0.1f, 0.7f, 0.9f, 0.3f};
         const auto controlCounted = GuestCountedDraw(control, dumps, 0, 0xfu, 0u, 0u, Float32Program(full));
-        const auto controlWritten = GuestWritten(control, layout, false, "the guest full write");
+        const auto controlCoverage = GuestCoverage(control, layout, false, "the guest full write");
+        const auto controlWritten = CoveredPixels(controlCoverage);
         std::printf("guest counted: a full write wrote %llu pixels and counted %llu samples (hardware intervals %s)\n", static_cast<unsigned long long>(controlWritten), static_cast<unsigned long long>(controlCounted), precise ? "exact" : "nonzero");
         Require(precise ? controlCounted == controlWritten : controlCounted != 0u, "the guest full write counted " + std::to_string(controlCounted) + " samples for " + std::to_string(controlWritten) + " written pixels");
         const std::array<float, 4> wide{0.6f, 0.2f, 0.8f, 0.4f};
         const auto counted = GuestCountedDraw(merged, dumps, GuestDumpBytes, 0x7u, LateKill, PositionInputs, Float32Program(wide, Kill::BeforeExport));
-        const auto survivors = GuestWritten(merged, layout, true, "the guest killing X, Y and Z merge");
-        std::printf("guest counted: a killing X, Y and Z merge kept %llu pixels and counted %llu samples\n", static_cast<unsigned long long>(survivors), static_cast<unsigned long long>(counted));
-        Require(counted == survivors, "the guest killing X, Y and Z merge counted " + std::to_string(counted) + " samples for " + std::to_string(survivors) + " surviving pixels");
+        const auto survivorCoverage = GuestCoverage(merged, layout, true, "the guest killing X, Y and Z merge");
+        std::uint64_t expectedSurvivors = 0;
+        for (std::uint32_t y = 0; y < Height; ++y) {
+            for (std::uint32_t x = 0; x < Width; ++x) {
+                const auto pixel = static_cast<std::size_t>(y) * Width + x;
+                const bool survives = controlCoverage[pixel] && ((x ^ y) & 1u) == 0u;
+                if (survives) ++expectedSurvivors;
+                if (survivorCoverage[pixel] == survives) continue;
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) is %s by the full write and %s by the checkerboard kill, but the merge %s it", x, y, controlCoverage[pixel] ? "covered" : "not covered", ((x ^ y) & 1u) == 0u ? "kept" : "killed", survives ? "did not write" : "wrote");
+                throw std::runtime_error(std::string("the guest killing X, Y and Z merge") + detail);
+            }
+        }
+        std::printf("guest counted: a killing X, Y and Z merge kept %llu pixels and counted %llu samples\n", static_cast<unsigned long long>(expectedSurvivors), static_cast<unsigned long long>(counted));
+        Require(counted == expectedSurvivors, "the guest killing X, Y and Z merge counted " + std::to_string(counted) + " samples for " + std::to_string(expectedSurvivors) + " pixels that the full write covers and the checkerboard keeps");
         static_cast<void>(GuestCountedDraw(uncounted, dumps, 0, 0x7u, 0u, 0u, Float32Program(wide), false));
-        const auto mergedWritten = GuestWritten(uncounted, layout, false, "the guest X, Y and Z merge without a kill");
-        std::printf("guest counted: an X, Y and Z merge without a kill wrote %llu pixels\n", static_cast<unsigned long long>(mergedWritten));
-        Require(mergedWritten == controlWritten, "the guest X, Y and Z merge without a kill wrote " + std::to_string(mergedWritten) + " pixels, the full write " + std::to_string(controlWritten));
+        const auto mergedCoverage = GuestCoverage(uncounted, layout, false, "the guest X, Y and Z merge without a kill");
+        std::printf("guest counted: an X, Y and Z merge without a kill wrote %llu pixels\n", static_cast<unsigned long long>(CoveredPixels(mergedCoverage)));
+        Require(mergedCoverage == controlCoverage, "the guest X, Y and Z merge without a kill wrote " + std::to_string(CoveredPixels(mergedCoverage)) + " pixels, not exactly the " + std::to_string(controlWritten) + " pixels of the full write");
     }
     if (verifyReplay) {
         const auto drawn = PipelineStoreTotals();
