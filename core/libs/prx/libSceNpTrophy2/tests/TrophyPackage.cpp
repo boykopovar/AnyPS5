@@ -358,6 +358,17 @@ void testEnumStats() {
     bool numericRejected = false;
     for (const auto& message : numericRules.skipped) if (message.find("stat 40 has aggregation \"collection\" for a non-enum data type") != std::string::npos) numericRejected = true;
     check(numericRejected, "a numeric collection statistic was accepted");
+    const char scalarMax[] = R"({"statDefinitionArray":[{"statId":50,"dataType":"enum","aggregation":"max","enumDefinition":{"sourceId":"colors","enumId":1}}]})";
+    const auto scalarRules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", scalarMax}, {"stats_extraction.json", emptyRules}}));
+    bool scalarRejected = false;
+    for (const auto& message : scalarRules.skipped) if (message.find("stat 50 has aggregation \"max\" for a scalar enum data type") != std::string::npos) scalarRejected = true;
+    check(scalarRejected, "a scalar enum with the max aggregation was accepted");
+    const char numericLatest[] = R"({"statDefinitionArray":[{"statId":40,"dataType":"uint64","aggregation":"latest"}]})";
+    const char numericReverse[] = R"({"statsExtractionRuleArray":[{"condition":{"eventName":"MOVE"},"action":{"input":"$.points","convert":"reverse","output":{"statId":40}}}]})";
+    const auto reverseRules = NpTrophy2::ParseStatRules(ucp({{"stats_definition.json", numericLatest}, {"stats_extraction.json", numericReverse}}));
+    bool reverseRejected = false;
+    for (const auto& message : reverseRules.skipped) if (message.find("for MOVE has convert \"reverse\" for a stat that is not an enum set") != std::string::npos) reverseRejected = true;
+    check(reverseRejected && reverseRules.events.empty(), "a reverse conversion on a numeric statistic was accepted");
 }
 
 void testStatRules() {

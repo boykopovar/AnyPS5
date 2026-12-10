@@ -442,6 +442,10 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules, const
         rules.skipped.push_back(name + " has aggregation \"" + (stat.aggregation == StatAggregation::Collection ? "collection" : "eachLatest") + "\" for a non-enum data type");
         return;
     }
+    if (stat.enumScalar && (stat.aggregation == StatAggregation::Max || stat.aggregation == StatAggregation::Count)) {
+        rules.skipped.push_back(name + " has aggregation \"" + (stat.aggregation == StatAggregation::Max ? "max" : "count") + "\" for a scalar enum data type");
+        return;
+    }
     if (const auto* minimum = definition.Find("minValue")) {
         const auto value = minimum->Unsigned();
         if (!value || *value > stat.maximum) {
@@ -552,6 +556,10 @@ void readRule(const Json& rule, std::size_t index, const StatLabels& labels, Sta
     }
     if (!rules.stats.contains(*statId)) {
         rules.skipped.push_back(where + " for " + event->text + " writes stat " + std::to_string(*statId) + ", which has no supported definition");
+        return;
+    }
+    if (convert == StatConvert::Reverse && !rules.stats.at(*statId).enumSet && !rules.stats.at(*statId).statusSet) {
+        rules.skipped.push_back(where + " for " + event->text + " has convert \"reverse\" for a stat that is not an enum set");
         return;
     }
     for (const std::string_view key : {"statName", "sourceId"}) {
