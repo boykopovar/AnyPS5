@@ -1332,6 +1332,18 @@ class ReleasePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"Missing patched libraries: libSceAddressSanitizer\.prx"):
             package_release.package("linux", self.build, self.output, "v1")
 
+        patched = b"patched guest sanitizer"
+        unpatched = b"unpatched guest sanitizer"
+        (self.library.parent / guest_sanitizer).write_bytes(patched)
+        (self.unpatched.parent / guest_sanitizer).write_bytes(unpatched)
+        package_release.package("linux", self.build, self.output, "v1")
+        for name, content in (("prx-linux-v1", patched), ("prx-linux-unpatched-v1", unpatched)):
+            member = f"libs/{guest_sanitizer}"
+            with zipfile.ZipFile(self.output / (name + ".zip")) as archive:
+                self.assertEqual(archive.read(member), content)
+            with tarfile.open(self.output / (name + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile(member).read(), content)
+
         for option in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"):
             with self.subTest(option=option):
                 (self.build / "CMakeCache.txt").write_text(f"{option}:BOOL=ON\n", encoding="utf-8")
@@ -1342,8 +1354,6 @@ class ReleasePackageTests(unittest.TestCase):
                         self.assertEqual(archive.namelist(), expected)
                     with tarfile.open(self.output / (name + ".tar.gz")) as archive:
                         self.assertEqual(archive.getnames(), expected)
-                (self.library.parent / guest_sanitizer).write_bytes(b"stale patched library")
-                (self.unpatched.parent / guest_sanitizer).write_bytes(b"stale unpatched library")
 
     def test_missing_or_ambiguous_tracy_client_preserves_existing_assets(self):
         (self.build / "CMakeCache.txt").write_text("APS5_ENABLE_TRACY:BOOL=ON\n", encoding="utf-8")
