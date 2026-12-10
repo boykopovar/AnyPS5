@@ -2884,6 +2884,7 @@ std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecomp
     if (!TableReuseEnabled() || epoch == 0) return nullptr;
     auto& cache = ReusedTables();
     const std::lock_guard lock(cache.mutex);
+    if (GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return nullptr;
     const auto state = CurrentTableState();
     std::erase_if(cache.tables, [&](const auto& table) { return !RebaseTable(*table, state); });
     const auto found = std::find_if(cache.tables.begin(), cache.tables.end(), [&](const auto& table) {
@@ -2910,7 +2911,7 @@ bool TableCurrent(ReusedTable& table) {
         if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
         table.pendingSerial = serial;
     }
-    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState()) return false;
+    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return false;
     table.collectEpoch = epoch;
     table.collectSince = since;
     return true;
