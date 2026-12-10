@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <jemalloc/jemalloc.h>
 #include <mutex>
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 namespace {
 struct Space {
@@ -249,7 +251,13 @@ int APS5_VABI sceJemspacePosixMemalign(void* p, void** allocation, std::size_t a
     if (!value) {
         return 12;
     }
-    *allocation = value;
+    const int savedErrno = errno;
+    const bool stored = GuestCopyOut_nid_no_patch(allocation, &value, sizeof(value));
+    errno = savedErrno;
+    if (!stored) {
+        anyps5_jemspace_free(value);
+        GuestFault_nid_no_patch(__func__);
+    }
     return 0;
 }
 std::size_t APS5_VABI sceJemspaceMallocUsableSize(const void* allocation) {

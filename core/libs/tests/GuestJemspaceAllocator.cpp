@@ -6,14 +6,23 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <barrier>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include "prx/libc/include/General.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 
 namespace {
@@ -234,6 +243,70 @@ void CheckThreads() {
     Require(sceJemspaceDestroy(space) == 0, "Destroy must succeed after shared workers finish");
 }
 
+class UnwritableResultPage {
+    unsigned char* allocation;
+    std::size_t size;
+public:
+    UnwritableResultPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        allocation = static_cast<unsigned char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(allocation != nullptr, "Allocate the result pages");
+        DWORD previous;
+        Require(VirtualProtect(allocation + size, size, PAGE_NOACCESS, &previous) != 0, "Protect the result page");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "Read the host page size");
+        size = static_cast<std::size_t>(page);
+        allocation = static_cast<unsigned char*>(mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(allocation != MAP_FAILED, "Allocate the result pages");
+        Require(mprotect(allocation + size, size, PROT_NONE) == 0, "Protect the result page");
+#endif
+    }
+    ~UnwritableResultPage() {
+#ifdef _WIN32
+        Require(VirtualFree(allocation, 0, MEM_RELEASE) != 0, "Release the result pages");
+#else
+        Require(munmap(allocation, size * 2) == 0, "Release the result pages");
+#endif
+    }
+    unsigned char* End() const { return allocation + size; }
+};
+
+void CheckPosixMemalignUnwritableResult() {
+    UnwritableResultPage pages;
+    auto* const allocation = reinterpret_cast<void**>(pages.End());
+    std::uintptr_t probe = 0;
+    Require(!GuestCopyOut_nid_no_patch(allocation, &probe, sizeof(probe)), "Qualify the unwritable result page");
+    errno = 71;
+    bool faulted = false;
+    try {
+        sceJemspacePosixMemalign(nullptr, allocation, 16, 64);
+    } catch (const std::runtime_error&) {
+        faulted = true;
+    }
+    Require(faulted, "An unwritable POSIX result must fault");
+    Require(errno == 71, "An unwritable POSIX result must preserve errno");
+    faulted = false;
+    try {
+        sceJemspacePosixMemalign(nullptr, nullptr, 16, 64);
+    } catch (const std::runtime_error&) {
+        faulted = true;
+    }
+    Require(faulted, "A null POSIX result must fault");
+    Require(sceJemspacePosixMemalign(nullptr, allocation, 3, 64) == 22,
+            "An invalid POSIX alignment must return before the result probe");
+    void* pointer = reinterpret_cast<void*>(std::uintptr_t{0x1234});
+    errno = 71;
+    Require(sceJemspacePosixMemalign(nullptr, &pointer, 4096, 64) == 0 && pointer != nullptr &&
+                reinterpret_cast<std::uintptr_t>(pointer) % 4096 == 0,
+            "A writable POSIX result must receive an aligned allocation");
+    Require(errno == 71, "A writable POSIX result must preserve errno");
+    sceJemspaceFree(nullptr, pointer);
+}
+
 }
 
 int main() {
@@ -258,4 +331,5 @@ int main() {
     CheckThreads();
     CheckCoalescedUnmap();
     CheckReporting();
+    CheckPosixMemalignUnwritableResult();
 }
