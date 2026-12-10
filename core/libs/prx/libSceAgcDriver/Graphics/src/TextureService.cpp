@@ -624,16 +624,21 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
             for (std::size_t offset = 0; offset < order.size(); offset += wanted) {
                 const auto end = std::min(order.size(), offset + wanted);
                 for (auto index = offset; index < end; ++index) victims.insert(order[index].second);
+                auto unretired = victims;
                 const auto dropped = table.InsertAfterRetiring(key, [&] {
                     for (const auto& victim : victims) retainRetiringEntry(entries.at(victim), recorder);
                     return makeValue();
                 }, [&](const auto& resident) { return victims.contains(resident); });
                 if (dropped == 0u) continue;
+                retiring.merge(unretired);
+                ++evictionEpoch;
                 Require(dropped == victims.size(), "the texture service selected an absent bindless victim");
                 if (phase != 0u) ++totals.servingEvictions;
                 totals.evicted += dropped;
-                for (const auto& victim : victims) retireEntry(victim, recorder);
-                ++evictionEpoch;
+                for (const auto& victim : victims) {
+                    retireEntry(victim, recorder);
+                    retiring.erase(victim);
+                }
                 return;
             }
         }
