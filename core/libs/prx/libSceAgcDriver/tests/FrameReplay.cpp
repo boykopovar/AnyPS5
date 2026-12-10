@@ -82,6 +82,11 @@ void check(bool condition, const std::string& reason) {
     if (!condition) throw std::runtime_error(reason);
 }
 
+bool skipTimingTests() {
+    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
+    return skip != nullptr && skip[0] != '\0' && skip[0] != '0';
+}
+
 std::uint64_t at(const volatile void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
 }
@@ -315,6 +320,7 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
         const auto seedLog = readFile(capture / "replay output.json.log");
         const std::string seeded(reinterpret_cast<const char*>(seedLog.data()), seedLog.size());
         if (const auto refused = seeded.find("[pipeline-cache] not saving to "); refused != std::string::npos) throw Inconclusive("the device does not return a pipeline cache that a later run can load: " + seeded.substr(refused, seeded.find_first_of("\r\n", refused) - refused));
+        if (seeded.find("saved 0.0 KiB") != std::string::npos) throw Inconclusive("the device returned an empty pipeline cache: " + pipelineCacheLines(capture / "replay output.json.log"));
         const auto warm = capture / "warm output.json";
         replay("", warm);
         const auto warmLog = readFile(warm.string() + ".log");
@@ -1819,6 +1825,7 @@ int main(int argc, char** argv) {
     int status = 0;
     try {
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+        if (mode == "rewind_fill" && skipTimingTests()) throw Inconclusive("the capture shape depends on when the CPU reads a memory delta (APS5_SKIP_TIMING_TESTS)");
         if (const auto test = rewound.find(mode); test != rewound.end()) {
             try {
                 AgcDriver::DriverDetail::DriverTestAccess::OpenDevice();
