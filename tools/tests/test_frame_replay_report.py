@@ -144,6 +144,19 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertEqual(assessment["issues"], [])
         self.assertEqual(report.comparison_metric(native, "p50_ms"), native["frame_ms"]["p50"])
 
+    def test_command_line_reads_bom_encoded_saved_stdout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "replay.json"
+            expected = report.warm_pass_summary(warm_native())
+            stdout = json.dumps(warm_native()) + "\n"
+            for encoding in ("utf-8-sig", "utf-16"):
+                with self.subTest(encoding=encoding):
+                    result.write_bytes(stdout.encode(encoding))
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(report.main([str(result), "--json"]), 0)
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+
     def test_command_line_prints_the_summary_of_a_saved_result(self):
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "replay.json"
@@ -543,7 +556,9 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
 
     def bundle(self, name, *, capture=b"same capture", baseline_environment=None,
-               baseline_executable=b"replay executable", candidate_exit=0, missing_candidate=False):
+               baseline_executable=b"replay executable", candidate_exit=0, missing_candidate=False,
+               repeat=None, trials=1, baseline_native=None, candidate_native=None,
+               baseline_exit=0, candidate_host=None):
         root = self.root / name
         metadata = {"magic": "aps5-frame-capture 1", "frames": 3, "unreadable_bytes": 0,
                     "host_only_sample_bytes": 0, "warnings": []}
@@ -559,23 +574,30 @@ class FrameReplaySweepTests(unittest.TestCase):
             (runtime / "inspect").write_bytes(b"capture inspector")
             (runtime / "library.prx").write_bytes(b"project library")
         arm = {"commit": COMMIT, "replay": "replay", "inspect": "inspect", "library_dirs": ["."]}
-        recipe = {"format": "aps5-frame-replay-recipe/1", "trials": 1, "warmups": 0,
+        recipe = {"format": "aps5-frame-replay-recipe/1", "trials": trials, "warmups": 0,
                   "timeout": 120, "log_mib": 16, "environment": {},
                   "arms": {"baseline": {**arm, "environment": baseline_environment or {}},
                            "candidate": {**arm, "environment": {"APS5_TEST_SETTING": "private setting value"}}}}
+        if repeat is not None:
+            recipe["repeat"] = repeat
         runs = []
-        for name in ("baseline", "candidate"):
-            if name == "candidate" and missing_candidate:
-                continue
-            relative = f"runs/trial-01-{name}"
-            runs.append({"arm": name, "phase": "trial", "iteration": 1, "path": relative})
-            run = root / relative
-            run.mkdir(parents=True)
-            (run / "stdout.txt").write_text(json.dumps(NATIVE), encoding="utf-8")
-            (run / "stderr.txt").write_text(HOST, encoding="utf-8")
-            receipt = {"returncode": candidate_exit if name == "candidate" else 0,
-                       "timed_out": False, "log_limit": False, "io_errors": []}
-            (run / "process.json").write_text(json.dumps(receipt), encoding="utf-8")
+        for iteration in range(1, trials + 1):
+            for arm_name in ("baseline", "candidate"):
+                if arm_name == "candidate" and missing_candidate:
+                    continue
+                relative = f"runs/trial-{iteration:02d}-{arm_name}"
+                runs.append({"arm": arm_name, "phase": "trial", "iteration": iteration, "path": relative})
+                run = root / relative
+                run.mkdir(parents=True)
+                native = baseline_native if arm_name == "baseline" else candidate_native
+                stderr = candidate_host if arm_name == "candidate" and candidate_host is not None else HOST
+                code = baseline_exit if arm_name == "baseline" else candidate_exit
+                if isinstance(code, list):
+                    code = code[iteration - 1]
+                (run / "stdout.txt").write_text(json.dumps(NATIVE if native is None else native), encoding="utf-8")
+                (run / "stderr.txt").write_text(stderr, encoding="utf-8")
+                receipt = {"returncode": code, "timed_out": False, "log_limit": False, "io_errors": []}
+                (run / "process.json").write_text(json.dumps(receipt), encoding="utf-8")
         staged = {"capture": capture_dir, **{arm_name: root / "runtime" / arm_name
                                             for arm_name in ("baseline", "candidate")}}
         original = {"format": "aps5-frame-replay-comparison/1", "complete": not missing_candidate,
@@ -613,6 +635,59 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertNotIn(str(self.root), result.stdout)
         self.assertIn("1 / 1 | 0 / 1 | exit 3 (1) | complete", result.stdout)
         self.assertIn("1 / 1 | 0 / 0 | none recorded | incomplete", result.stdout)
+        self.assertNotIn("Warm wall ms/frame", result.stdout)
+        self.assertNotIn("Warm changes compare", result.stdout)
+        explicit = self.sweep(("Pass | and <tag>", self.bundle("passed-r1", repeat=1)),
+                              ("*Stops* ~~early~~", self.bundle("failed-r1", candidate_exit=3, repeat=1)),
+                              ("_Partial_", self.bundle("incomplete-r1", missing_candidate=True, repeat=1)))
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(explicit.stdout, result.stdout)
+
+    def test_renders_warm_paired_deltas_when_repeat_exceeds_one(self):
+        def scaled_warm(ms_scale, gpu_scale):
+            native = warm_native()
+            for entry in native["passes"]:
+                entry["replay_s"] *= ms_scale
+                entry["gpu_busy_ms"] = None if gpu_scale is None else entry["gpu_busy_ms"] * gpu_scale
+            return native
+
+        base = warm_native()
+        faster = self.bundle("faster", repeat=4, trials=2, baseline_native=base,
+                             candidate_native=scaled_warm(0.8, 0.9))
+        slower = self.bundle("slower", repeat=4, trials=2, baseline_native=base,
+                             candidate_native=scaled_warm(1.25, 1.1), candidate_exit=[0, 3])
+        no_gpu = self.bundle("no-gpu", repeat=4, trials=2, baseline_native=base,
+                             candidate_native=scaled_warm(0.8, None))
+        failed = self.bundle("failed", repeat=4, trials=2, baseline_native=base,
+                             candidate_native=scaled_warm(0.8, 0.9), candidate_exit=3)
+        unpaired = self.bundle("unpaired", repeat=4, trials=2, baseline_native=base,
+                               candidate_native=scaled_warm(0.8, 0.9),
+                               baseline_exit=[0, 3], candidate_exit=[3, 0])
+        mismatched = self.bundle("mismatched", repeat=4, trials=2, baseline_native=base,
+                                 candidate_native=scaled_warm(0.8, 0.9),
+                                 candidate_host=HOST.replace("Test GPU", "Other GPU"))
+
+        result = self.sweep(("Faster | <1>", faster), ("Slower", slower), ("No GPU", no_gpu),
+                            ("Failed", failed), ("Unpaired", unpaired), ("Mismatched", mismatched))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "| Case | Candidate commit | Candidate runtime bytes vs. baseline | Changed environment keys | "
+            "Baseline healthy / attempted | Candidate healthy / attempted | Candidate trial outcomes | "
+            "Comparison state | Warm wall ms/frame median change (pairs) | "
+            "Warm GPU ms/frame median change (pairs) |",
+            result.stdout,
+        )
+        self.assertIn("Warm changes compare each case with its paired baseline trials using passes 2 to 4.", result.stdout)
+        self.assertIn(r"| Faster \| &lt;1&gt; | aaaaaaaaaaaa | same | APS5_TEST_SETTING | 2 / 2 | 2 / 2 | healthy (2) | complete | -20% (2 pairs) | -10% (2 pairs) |", result.stdout)
+        self.assertIn("| Slower | aaaaaaaaaaaa | same | APS5_TEST_SETTING | 2 / 2 | 1 / 2 | exit 3 (1), healthy (1) | complete | +25% (1 pair) | +10% (1 pair) |", result.stdout)
+        self.assertIn("| No GPU | aaaaaaaaaaaa | same | APS5_TEST_SETTING | 2 / 2 | 2 / 2 | healthy (2) | complete | -20% (2 pairs) | unavailable (0 pairs) |", result.stdout)
+        self.assertIn("| Failed | aaaaaaaaaaaa | same | APS5_TEST_SETTING | 2 / 2 | 0 / 2 | exit 3 (2) | complete | unavailable (0 pairs) | unavailable (0 pairs) |", result.stdout)
+        self.assertIn("| Unpaired | aaaaaaaaaaaa | same | APS5_TEST_SETTING | 1 / 2 | 1 / 2 | exit 3 (1), healthy (1) | complete | unavailable (0 pairs) | unavailable (0 pairs) |", result.stdout)
+        self.assertIn("| Mismatched | aaaaaaaaaaaa | same | APS5_TEST_SETTING | 2 / 2 | 2 / 2 | healthy (2) | evidence issues | unavailable (0 pairs) | unavailable (0 pairs) |", result.stdout)
+
+        mixed = self.sweep(("Repeat 1", self.bundle("r1", repeat=1)), ("Repeat 4", faster))
+        self.assertEqual(mixed.returncode, 2)
+        self.assertIn("baseline settings differ", mixed.stderr)
 
     def test_preserves_repeated_spaces_in_case_labels(self):
         first, second = self.bundle("first"), self.bundle("second")

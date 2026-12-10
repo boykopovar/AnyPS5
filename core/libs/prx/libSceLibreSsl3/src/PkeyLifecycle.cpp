@@ -372,7 +372,7 @@ void ReleasePkeyData(LibreSsl3EvpPkey* key) {
     if (key->method) {
         const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(key->method);
         if (method->keyFree) method->keyFree(key);
-    } else if (key->type == RsaType) {
+    } else if (key->type == RsaType || key->type == LibreSsl3PkeyRsaPss) {
         RSA_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3Rsa*>(key->key));
     } else if (key->type == EcType) {
         EC_KEY_free_nid_postfix(static_cast<EcKey*>(key->key));
@@ -405,27 +405,30 @@ void APS5_VABI EVP_PKEY_free_nid_disambig1_nid_postfix(LibreSsl3EvpPkey* key) {
             throw std::invalid_argument(std::string(__func__) + ": unwritable key");
         auto references = std::atomic_ref<std::int32_t>(key->references);
         if (references.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
-        if (copy.type == EcType && copy.key) {
-            auto* ecKey = static_cast<EcKey*>(copy.key);
-            try {
-                RequireReadableGuest(ecKey, __func__, "unreadable EC key");
-                RequireWritableGuest(ecKey, __func__, "unwritable EC key");
-            } catch (...) {
-                references.fetch_add(1, std::memory_order_relaxed);
-                throw;
+        const bool rsaKey = copy.type == RsaType || copy.type == LibreSsl3PkeyRsaPss;
+        void (APS5_VABI* keyFree)(LibreSsl3EvpPkey*) = nullptr;
+        try {
+            if (copy.method) {
+                const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(copy.method);
+                keyFree = IsNativePkeyMethod_nid_no_patch(method) ? method->keyFree
+                                                                  : ReadGuestValue(method, __func__, "unreadable key method").keyFree;
+            } else if (copy.key && copy.type == EcType) {
+                RequireReadableGuest(static_cast<EcKey*>(copy.key), __func__, "unreadable EC key");
+                RequireWritableGuest(static_cast<EcKey*>(copy.key), __func__, "unwritable EC key");
+            } else if (copy.key && rsaKey) {
+                RequireReadableGuest(static_cast<LibreSsl3Rsa*>(copy.key), __func__, "unreadable RSA key");
+                RequireWritableGuest(static_cast<LibreSsl3Rsa*>(copy.key), __func__, "unwritable RSA key");
             }
-            EC_KEY_free_nid_postfix(ecKey);
-            key->key = nullptr;
-        }
-        if (IsNativePkeyMethod_nid_no_patch(copy.method)) {
-            const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(copy.method);
-            if (method->keyFree != nullptr) method->keyFree(key);
-            key->key = nullptr;
-            key->method = nullptr;
-        }
-        if (key->method || key->key) {
+        } catch (...) {
             references.fetch_add(1, std::memory_order_relaxed);
-            NotImplemented_nid_no_patch("EVP_PKEY_free of native LibreSSL3 algorithm data");
+            throw;
+        }
+        if (copy.method) {
+            if (keyFree) keyFree(key);
+        } else if (copy.key && copy.type == EcType) {
+            EC_KEY_free_nid_postfix(static_cast<EcKey*>(copy.key));
+        } else if (copy.key && rsaKey) {
+            RSA_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3Rsa*>(copy.key));
         }
         auto* bytes = reinterpret_cast<volatile unsigned char*>(key);
         for (std::size_t i = 0; i < sizeof(*key); ++i) bytes[i] = 0;
