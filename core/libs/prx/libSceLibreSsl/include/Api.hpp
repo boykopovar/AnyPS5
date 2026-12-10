@@ -661,7 +661,17 @@ struct LibreSslCertKey {
 
 struct LibreSslCert {
     LibreSslCertKey* key;
-    unsigned char rest[248];
+    int valid;
+    std::uint64_t maskKeyExchange;
+    std::uint64_t maskAuthentication;
+    void* dhTemporary;
+    void* dhTemporaryCallback;
+    int dhTemporaryAuto;
+    void* ecdhTemporary;
+    void* ecdhTemporaryCallback;
+    int ecdhTemporaryAuto;
+    LibreSslCertKey keys[7];
+    int references;
 };
 
 struct LibreSslSession {
