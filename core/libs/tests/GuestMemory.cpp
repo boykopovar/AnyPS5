@@ -1735,6 +1735,8 @@ static void CheckFixedVirtualReservation() {
     void* plain = requested;
     Require(sceKernelReserveVirtualRange(&plain, page * 2, 0x90, 0) == SCE_KERNEL_ERROR_ENOMEM);
     Require(plain == requested);
+    void* pooledOverlap = nullptr;
+    Require(sceKernelMemoryPoolReserve(requested, page * 2, 0, separateReservation, &pooledOverlap) == SCE_KERNEL_ERROR_ENOMEM);
     void* middle = requested;
     Require(sceKernelReserveVirtualRange(&middle, page * 2, separateReservation, 0) == 0);
     Require(middle == requested);
@@ -1743,6 +1745,20 @@ static void CheckFixedVirtualReservation() {
     const auto middleAddress = reinterpret_cast<std::uintptr_t>(middle);
     Require(nested.start == middleAddress && nested.end == middleAddress + page * 2);
     Require(!nested.is_committed && nested.protection == 0 && !nested.is_direct && !nested.is_flexible);
+    const auto wholeAddress = reinterpret_cast<std::uintptr_t>(whole);
+    VirtualQueryInfo left{};
+    Require(sceKernelVirtualQuery(whole, 0, &left, sizeof(left)) == 0);
+    Require(left.start == wholeAddress && left.end == middleAddress);
+    auto* tail = static_cast<unsigned char*>(whole) + page * 3;
+    VirtualQueryInfo right{};
+    Require(sceKernelVirtualQuery(tail, 0, &right, sizeof(right)) == 0);
+    Require(right.start == middleAddress + page * 2 && right.end == wholeAddress + page * 4);
+
+    Require(sceKernelMprotect(tail, page, 3) == 0);
+    Require(sceKernelMprotect(tail, page, 0) == 0);
+    void* alreadyBacked = tail;
+    Require(sceKernelReserveVirtualRange(&alreadyBacked, page, separateReservation, 0) == SCE_KERNEL_ERROR_ENOMEM);
+    Require(alreadyBacked == tail);
     void* misaligned = static_cast<unsigned char*>(requested) + 1;
     Require(sceKernelReserveVirtualRange(&misaligned, page, separateReservation, 0) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(whole), page * 4) == 0);

@@ -1345,10 +1345,19 @@ void EraseReservations(const void* addr, size_t len) {
 }
 
 void RecordReservation(const void* addr, size_t len) {
-    EraseReservations(addr, len);
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
     std::lock_guard lock(g_reservationLock);
-    g_reservations.emplace(start, start + len);
+    auto first = g_reservations.lower_bound(start);
+    if (first != g_reservations.begin() && std::prev(first)->second > start) --first;
+    const auto last = g_reservations.lower_bound(end);
+
+    std::map<std::uintptr_t, std::uintptr_t> replacement;
+    if (first != last && first->first < start) replacement.emplace(first->first, start);
+    replacement.emplace(start, end);
+    if (first != last && std::prev(last)->second > end) replacement.emplace(end, std::prev(last)->second);
+    g_reservations.erase(first, last);
+    g_reservations.merge(replacement);
 }
 
 int ReportedProtection(int prot) {
@@ -1994,7 +2003,29 @@ static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutatio
     return used;
 }
 
-int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
+static bool IsUnbackedReservationRange(const void* addr, size_t len) {
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+#ifdef _WIN32
+    for (auto cursor = start; cursor < end;) {
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) ||
+            memory.State != MEM_RESERVE)
+            return false;
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        if (regionEnd <= cursor) return false;
+        cursor = regionEnd;
+    }
+    return true;
+#else
+    std::lock_guard lock(g_protectionLock);
+    const auto next = g_protections.lower_bound(start);
+    return (next == g_protections.end() || next->first >= end) &&
+           (next == g_protections.begin() || std::prev(next)->second.end <= start);
+#endif
+}
+
+int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation) {
     constexpr int GuestMapNoOverwrite = 0x80;
     constexpr int GuestMapNoCoalesce = 0x400000;
     ValidateOutput(addr);
@@ -2009,13 +2040,21 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
         if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
         if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) {
             constexpr int SeparateReservation = GuestMapNoOverwrite | GuestMapNoCoalesce;
-            if ((flags & SeparateReservation) != SeparateReservation || !mutation.Covers(*addr, len) || !Reserved(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
+            if (refinedReservation == nullptr || (flags & SeparateReservation) != SeparateReservation ||
+                !mutation.Covers(*addr, len) || !Reserved(*addr, len))
+                return SCE_KERNEL_ERROR_ENOMEM;
             try {
                 ValidateRange(*addr, len, ValidateAlignment(alignment));
             } catch (const std::invalid_argument&) {
                 return SCE_KERNEL_ERROR_EINVAL;
             }
-            RecordReservation(*addr, len);
+            if (!IsUnbackedReservationRange(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
+            try {
+                RecordReservation(*addr, len);
+            } catch (const std::bad_alloc&) {
+                return SCE_KERNEL_ERROR_ENOMEM;
+            }
+            *refinedReservation = true;
             Trace("reserve within existing reservation %p+0x%zx flags=0x%x align=0x%zx", *addr, len, flags, alignment);
             return 0;
         }
