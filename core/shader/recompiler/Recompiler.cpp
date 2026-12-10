@@ -2784,7 +2784,8 @@ auto recompileReporting(const RecompileRequest& request, Impl&& impl) -> decltyp
     } catch (const std::exception& e) {
         NoteFailureOnce();
         constexpr auto requestSerializer = RequestSerializer{};
-        throw std::runtime_error(std::string("ShaderRecompiler::Recompile: ") + e.what() + "\nRecompileRequest:\n" + requestSerializer.Serialize(request));
+        const char* requestHeader = request.target.runtimeBufferDescriptors ? "\nRecompileRequest (without SpirvTarget::runtimeBufferDescriptors, which it does not record: a replay compiles specialized buffers):\n" : "\nRecompileRequest:\n";
+        throw std::runtime_error(std::string("ShaderRecompiler::Recompile: ") + e.what() + requestHeader + requestSerializer.Serialize(request));
     } catch (...) {
         throw std::runtime_error("ShaderRecompiler::Recompile: unknown exception");
     }
