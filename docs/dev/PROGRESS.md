@@ -11,7 +11,7 @@ python3 tools/progress_prs.py --output open-pr-progress.json
 python3 tools/progress.py --open-pr-estimate open-pr-progress.json /tmp/anyps5-progress
 ```
 
-`progress_prs.py` reads the open pull requests of `--repo` (`GITHUB_REPOSITORY`, else `boykopovar/AnyPS5`) and fetches their heads into the `--root` checkout, this repository by default. An estimate file that cannot be read or does not validate stops `progress.py` with an error.
+`progress_prs.py` reads the open pull requests of `--repo` (`GITHUB_REPOSITORY`, else `boykopovar/AnyPS5`) and fetches their heads into the `--root` checkout, this repository by default. Like `tools/pr_overlap.py`, it lists them through the GitHub CLI and combines them with `git merge-tree --write-tree`, so `gh` must be on `PATH` and signed in (`gh auth login`) or given a `GH_TOKEN`, and Git must be 2.38 or newer. Otherwise it still writes the file, with the estimate marked unavailable and the reason, and the page shows that instead of the estimate. An estimate file that cannot be read or does not validate stops `progress.py` with an error.
 
 ## Library counts
 
