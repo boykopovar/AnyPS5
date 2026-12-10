@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 import io
 import json
@@ -212,6 +213,38 @@ class BundleTests(unittest.TestCase):
         with zipfile.ZipFile(out) as bundle:
             self.assertEqual(json.loads(bundle.read("anyps5-report.json")), {"path": "~/title.elf"})
 
+    def test_bundles_and_redacts_a_powershell_log(self):
+        text = "[sce] opened /home/ana/games/title.elf\r\nserverfestivo: 192.168.1.20 connected\r\n"
+        self.log.write_bytes(codecs.BOM_UTF16_LE + text.encode("utf-16-le"))
+        out, _ = self.bundle()
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5.log"),
+                             b"[sce] opened ~/games/title.elf\n<host>: <ip> connected\n")
+
+    def test_bundles_utf16_log_with_code_units_that_match_the_append_prefix(self):
+        prefix = b"[log] ANYPS5_LOG_FILE: appending to this file, process "
+        title_text = (prefix + b" ").decode("utf-16-le")
+        self.log.write_text(f"{title_text}\n", encoding="utf-16")
+        out, _ = self.bundle()
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5.log"), f"{title_text}\n".encode("utf-8"))
+
+    def test_refuses_mixed_powershell_and_utf8_logs_without_writing_bundle(self):
+        saved = "[sce] opened /home/ana/title.elf\r\n"
+        append = b"[log] ANYPS5_LOG_FILE: appending to this file, process 123\ncontinued\n"
+        for bom, encoding in (
+            (codecs.BOM_UTF16_LE, "utf-16-le"),
+            (codecs.BOM_UTF16_BE, "utf-16-be"),
+            (codecs.BOM_UTF32_LE, "utf-32-le"),
+            (codecs.BOM_UTF32_BE, "utf-32-be"),
+        ):
+            with self.subTest(encoding=encoding):
+                self.log.write_bytes(bom + saved.encode(encoding) + append)
+                out = self.root / "bundle.zip"
+                with self.assertRaisesRegex(ValueError, "log has ambiguous encoding"):
+                    bug_report.make_bundle(self.report, out, log=self.log, **self.identity)
+                self.assertFalse(out.exists())
+
     def test_missing_log_and_input_are_left_out(self):
         _, names = self.bundle(log=self.root / "absent.log", input_config=None)
         self.assertEqual(names, ["README.txt", "anyps5-report.json", "host.txt"])
@@ -309,6 +342,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual(preview.splitlines(), [f"{name} ({size} bytes)" for name, size in sorted(entries.items())])
         for private in (*self.identity.values(), "192.0.2.1", "Mon titre", "cinéma"):
             self.assertNotIn(private, preview)
+
+    def test_preview_gives_recapture_guidance_for_mixed_log(self):
+        private_log = self.root / "serverfestivo-ana.log"
+        private_log.write_bytes(
+            codecs.BOM_UTF16_LE + "opened /home/ana/title.elf".encode("utf-16-le")
+            + b"[log] ANYPS5_LOG_FILE: appending to this file, process 123\n"
+        )
+        target = self.root / "bundle.zip"
+        code, out, err = self.run_main(
+            ["--report", str(self.report), "--log", str(private_log), "--out", str(target), "--preview"]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("capture a fresh log using a single encoding", err)
+        self.assertNotIn(private_log.name, err)
+        self.assertFalse(target.exists())
 
     def test_preview_failure_does_not_echo_private_input_names_or_keys(self):
         invalid = self.root / "serverfestivo-ana.json"
