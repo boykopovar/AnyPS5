@@ -370,15 +370,19 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
                                      '--target', output.relative_to(build).as_posix()],
                                     capture_output=True, encoding='utf-8', errors='replace', timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            version = re.search(r'SourceVersion = 0x([0-9a-f]+)ull', output.read_text(encoding='utf-8')).group(1)
+            text = output.read_text(encoding='utf-8')
+            version = tuple(re.search(rf'{name} = 0x([0-9a-f]+)ull', text).group(1) for name in ('FinalStepVersion', 'FrontVersion'))
             return output, version
 
         debug_output, debug_version = build_version('Debug')
         release_output, release_version = build_version('Release')
-        self.assertNotEqual(debug_version, release_version)
+        self.assertNotEqual(debug_version[0], release_version[0])
+        self.assertNotEqual(debug_version[1], release_version[1])
         self.assertNotEqual(debug_output, release_output)
         fixture.cmake_configure(build, 'Ninja Multi-Config', f'{debug_flags} -DSHADER_CACHE_FIXTURE=3')
-        self.assertNotEqual(build_version('Debug')[1], debug_version)
+        changed = build_version('Debug')[1]
+        self.assertNotEqual(changed[0], debug_version[0])
+        self.assertNotEqual(changed[1], debug_version[1])
         self.assertEqual(build_version('Release')[1], release_version)
 
 
