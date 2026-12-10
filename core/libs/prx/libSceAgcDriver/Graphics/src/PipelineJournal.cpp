@@ -820,6 +820,7 @@ public:
         {
             std::lock_guard lock(mutex);
             if (mismatched.load(std::memory_order_relaxed)) return false;
+            inputWork = true;
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
             if (bytes > MaxInputBytes - queuedInputBytes) {
                 ++failedInputJobs;
@@ -853,6 +854,10 @@ public:
         const auto markerBudget = std::min(timeout / 2, std::chrono::milliseconds(250));
         std::unique_lock lock(mutex);
         const auto idleWriter = [&] { return queue.empty() && !writing; };
+        if (!inputWork) {
+            idle.wait(lock, idleWriter);
+            return;
+        }
         idle.wait_until(lock, deadline - markerBudget, idleWriter);
         if (pendingInputJobs == 0 && failedInputJobs == 0) idle.wait_until(lock, deadline, idleWriter);
         const auto inputJobs = pendingInputJobs + failedInputJobs;
@@ -1396,6 +1401,7 @@ private:
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;
     bool failedInputWithoutGeneration = false;
+    bool inputWork = false;
     std::optional<std::uint64_t> lastInputGeneration;
     std::optional<std::uint64_t> activeInputGeneration;
     std::set<std::uint64_t> failedInputGenerations;
