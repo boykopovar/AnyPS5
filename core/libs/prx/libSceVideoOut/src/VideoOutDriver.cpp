@@ -345,7 +345,8 @@ public:
                     continue;
                 }
                 if (slave) {
-                    slave->captor = request;
+                    if (!request->capture) request->capture = std::make_shared<FlipCapture>();
+                    slave->captor = request->capture;
                     slave->captured = true;
                     held.push_back(std::move(slave));
                 }
@@ -391,6 +392,10 @@ void FlipRequest::ReleaseLocked() noexcept {
         cfg->bufferReuse[index].Complete(reuseTicket);
     }
     terminal = true;
+    if (capture) {
+        int pending = FlipCapture::Pending;
+        capture->state.compare_exchange_strong(pending, FlipCapture::NotShown);
+    }
     cfg->vblankCond.notify_all();
 }
 
@@ -958,7 +963,6 @@ void VideoOutDriver::completeSlaveFlip(FlipRequest& req, bool shown) {
 }
 
 void VideoOutDriver::parkSlaveFlip(std::shared_ptr<FlipRequest> req) {
-    std::shared_ptr<FlipRequest> captor;
     bool shown = false;
     {
         std::lock_guard queueLock(flipQueue->mutex);
@@ -973,35 +977,40 @@ void VideoOutDriver::parkSlaveFlip(std::shared_ptr<FlipRequest> req) {
             flipQueue->changed.NotifyAll();
             return;
         }
-        captor = req->captor;
-        if (!req->captured || !captor->settled) {
+        const int state = req->captured ? req->captor->state.load() : FlipCapture::Pending;
+        if (state == FlipCapture::Pending) {
             flipQueue->parkedSlaveFlips.push_back(std::move(req));
             return;
         }
-        shown = captor->shown;
+        shown = state == FlipCapture::Shown;
     }
     completeSlaveFlip(*req, shown);
     notifyFlipRoom(*flipQueue);
 }
 
 void VideoOutDriver::settleCapturedFlips(FlipRequest& captor) {
+    if (!captor.capture) return;
     bool shown = false;
     {
         std::lock_guard lock(captor.cfg->mutex);
         shown = captor.flipped;
     }
-    std::list<std::shared_ptr<FlipRequest>> captured;
+    int pending = FlipCapture::Pending;
+    captor.capture->state.compare_exchange_strong(pending, shown ? FlipCapture::Shown : FlipCapture::NotShown);
+    settleParkedFlips();
+}
+
+void VideoOutDriver::settleParkedFlips() {
+    std::list<std::shared_ptr<FlipRequest>> settled;
     {
         std::lock_guard queueLock(flipQueue->mutex);
-        captor.settled = true;
-        captor.shown = shown;
         for (auto it = flipQueue->parkedSlaveFlips.begin(); it != flipQueue->parkedSlaveFlips.end();) {
-            if ((*it)->captured && (*it)->captor.get() == &captor) captured.splice(captured.end(), flipQueue->parkedSlaveFlips, it++);
+            if ((*it)->captured && (*it)->captor->state.load() != FlipCapture::Pending) settled.splice(settled.end(), flipQueue->parkedSlaveFlips, it++);
             else ++it;
         }
     }
-    for (const auto& req : captured) completeSlaveFlip(*req, shown);
-    if (!captured.empty()) notifyFlipRoom(*flipQueue);
+    for (const auto& req : settled) completeSlaveFlip(*req, req->captor->state.load() == FlipCapture::Shown);
+    if (!settled.empty()) notifyFlipRoom(*flipQueue);
 }
 
 int VideoOutDriver::SetFlipMaster(int handle, int masterHandle) {
@@ -1118,6 +1127,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 }
             }
             if (current && current->master) parkSlaveFlip(std::move(current));
+            settleParkedFlips();
 
             const bool quit = OnMainThread([&] {
                 SDL_Event event;

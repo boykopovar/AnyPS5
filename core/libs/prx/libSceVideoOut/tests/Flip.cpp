@@ -1673,6 +1673,18 @@ void testFlipMaster() {
     check(sceAgcDriverSubmitDcb(&packet) == 0, "the slave EOP release packet was rejected");
     check(waitFor(overlayCfg, 3, eopArgument), "a slave EOP flip taken by a master flip that finished first did not complete");
 
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 15) == 0, "a slave flip before a skipped master flip was not accepted");
+    std::uint32_t masterToken = 0;
+    check(sceVideoOutSubmitEopFlip(mainHandle, blank, masterMode, 25, &masterToken) == 0, "a master EOP flip was not reserved");
+    alignas(16) std::uint64_t predicate = 0;
+    const auto predicateAddress = reinterpret_cast<std::uintptr_t>(&predicate);
+    std::array<std::uint32_t, 16> skipped{0xc0022000u, 0x30100u, static_cast<std::uint32_t>(predicateAddress), static_cast<std::uint32_t>(predicateAddress >> 32u), 0xc0064901u, 0x06200504u, 0x42010000u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 2u, 0u, masterToken, 0xc0022000u, 0u, 0u, 0u};
+    Packet skippedPacket{skipped.data(), static_cast<std::uint32_t>(skipped.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&skippedPacket) == 0, "the predicated master EOP release was rejected");
+    AgcDriverWaitIdle_nid_postfix();
+    check(waitFor(mainCfg, 3, 22), "a master EOP flip whose release the GPU skipped flipped or stayed pending");
+    check(waitFor(overlayCfg, 3, eopArgument), "a slave flip taken by a master flip that never flipped stayed pending or flipped");
+
     check(sceVideoOutClearFlipMaster(overlayHandle) == 0, "the overlay port's flip master was not cleared");
     check(sceVideoOutClearFlipMaster(overlayHandle) == unsupportedOperation, "a port without a flip master had it cleared");
     check(sceVideoOutClearFlipMaster(mainHandle) == unsupportedOperation, "a flip master without its own master had it cleared");

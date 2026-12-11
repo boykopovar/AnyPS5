@@ -198,6 +198,11 @@ struct VideoOutConfig {
 
 struct FlipQueue;
 
+struct FlipCapture {
+    enum State : int { Pending, Shown, NotShown };
+    std::atomic<int> state = Pending;
+};
+
 struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this<FlipRequest> {
     std::uint64_t reuseTicket = 0;
     std::shared_ptr<VideoOutConfig> cfg;
@@ -215,12 +220,11 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     bool groupCaptured = false;
     std::uint64_t id = 0;
     std::shared_ptr<VideoOutConfig> master;
-    std::shared_ptr<FlipRequest> captor;
+    std::shared_ptr<FlipCapture> captor;
+    std::shared_ptr<FlipCapture> capture;
     bool captured = false;
     bool replaced = false;
     bool flipped = false;
-    bool settled = false;
-    bool shown = false;
     bool reserved = false;
     bool unregistered = false;
     bool ready = false;
@@ -285,6 +289,7 @@ private:
     void processFlip(FlipRequest& req);
     void parkSlaveFlip(std::shared_ptr<FlipRequest> req);
     void settleCapturedFlips(FlipRequest& captor);
+    void settleParkedFlips();
     void completeSlaveFlip(FlipRequest& req, bool shown);
     void finishFlipLocked(FlipRequest& req);
     std::optional<AgcDriver::DisplayBuffer> overlayPlane();
