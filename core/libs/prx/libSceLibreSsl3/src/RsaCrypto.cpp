@@ -983,6 +983,10 @@ bool WriteOutput(unsigned char* to, int size, const Number& result, const char* 
     if (size > 0 && !to) Reject(std::string(function) + ": null output");
     if (size <= 0) return WriteBytes(result, to, static_cast<std::size_t>(size), function);
     std::vector<unsigned char> bytes(static_cast<std::size_t>(size));
+    struct WipeOnExit {
+        std::vector<unsigned char>& bytes;
+        ~WipeOnExit() { Wipe(bytes.data(), bytes.size()); }
+    } wipe{bytes};
     if (!WriteBytes(result, bytes.data(), bytes.size(), function)) return false;
     const int savedErrno = errno;
     bool written = false;
@@ -992,7 +996,6 @@ bool WriteOutput(unsigned char* to, int size, const Number& result, const char* 
             GuestCopyOut_nid_no_patch(to, bytes.data(), bytes.size());
     }
     errno = savedErrno;
-    Wipe(bytes.data(), bytes.size());
     if (!written) Reject(std::string(function) + ": unwritable output");
     return true;
 }
