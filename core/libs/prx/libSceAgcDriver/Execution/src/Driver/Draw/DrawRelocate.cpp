@@ -357,8 +357,7 @@ void Driver::applyShaderDataPatches(DispatchVariant& variant) {
     for (const auto& [binding, word, value] : variant.descriptorPatches) {
         if (binding < rebased->bindings.size() && word < rebased->bindings[binding].guestDescriptor.size()) rebased->bindings[binding].guestDescriptor[word] = value;
     }
-    Graphics::RecordCopiedGraphicsPipelineStage(*variant.compiled, rebased);
-    variant.compiled = std::move(rebased);
+    variant.compiled = Graphics::RecordCopiedGraphicsPipelineStage(*variant.compiled, std::move(rebased));
     variant.shaderDataPatches.clear();
     variant.descriptorPatches.clear();
 }

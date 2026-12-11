@@ -261,9 +261,8 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
     if (copiedStage) {
-        auto copy = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
-        AgcDriver::Graphics::RecordCopiedGraphicsPipelineStage(*pixelResult, copy);
-        pixelResult = std::move(copy);
+        auto copy = std::make_shared<const ShaderRecompiler::RecompileResult>(*pixelResult);
+        pixelResult = AgcDriver::Graphics::RecordCopiedGraphicsPipelineStage(*pixelResult, std::move(copy));
     }
     if (expectDeferredInputs) {
         using namespace AgcDriver::Graphics;

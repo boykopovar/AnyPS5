@@ -137,6 +137,11 @@ struct CapturedStage {
     InputRequest request;
 };
 
+struct CopiedStage {
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> object;
+    InputRequest request;
+};
+
 struct RegisteredInput {
     std::weak_ptr<const ShaderRecompiler::RecompileResult> object;
     std::weak_ptr<const PipelineInputRequest> request;
@@ -506,25 +511,31 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
     }
 }
 
-void RecordCopiedGraphicsPipelineStage(const ShaderRecompiler::RecompileResult& source,
-                                       const std::shared_ptr<const ShaderRecompiler::RecompileResult>& copy) {
-    if (!copy || !PipelineInputsEnabled() || PipelineJournalReplaying()) return;
+std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordCopiedGraphicsPipelineStage(
+    const ShaderRecompiler::RecompileResult& source, std::shared_ptr<const ShaderRecompiler::RecompileResult> copy) {
+    if (!copy || !PipelineInputsEnabled() || PipelineJournalReplaying()) return copy;
     try {
         auto& registered = registeredInputs();
         std::lock_guard lock(registered.mutex);
         const auto found = registered.entries.find(&source);
-        if (found == registered.entries.end() || found->second.object.expired()) return;
+        if (found == registered.entries.end() || found->second.object.expired()) return copy;
+        auto request = found->second.request.lock();
+        if (!request) return copy;
         auto entry = found->second;
-        entry.object = copy;
+        const auto owner = std::make_shared<const CopiedStage>(CopiedStage{copy, std::move(request)});
+        const std::shared_ptr<const ShaderRecompiler::RecompileResult> recorded(owner, owner->object.get());
+        entry.object = recorded;
         entry.substitution = PipelineInputSubstitution::Copied;
         if (registered.entries.size() >= registered.pruneAt) {
             std::erase_if(registered.entries, [](const auto& registration) { return registration.second.object.expired(); });
             registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
         }
-        registered.entries.insert_or_assign(copy.get(), std::move(entry));
+        registered.entries.insert_or_assign(recorded.get(), std::move(entry));
+        return recorded;
     } catch (const std::exception& error) {
         reportFailure(error.what());
     }
+    return copy;
 }
 
 std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result) {
