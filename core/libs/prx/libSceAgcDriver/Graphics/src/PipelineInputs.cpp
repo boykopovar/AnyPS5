@@ -5,6 +5,7 @@
 #include "ShaderDiskCache.hpp"
 #include <cstddef>
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstring>
@@ -529,7 +530,27 @@ std::vector<std::byte> field(PipelineInputField tag, std::span<const std::byte> 
 }
 
 constexpr std::uint64_t MaxDecodedRequestBytes = std::uint64_t{64} << 20u;
-constexpr std::size_t MaxRetainedRequestBytes = std::size_t{512} << 20u;
+constexpr std::size_t RecordBookkeepingBytes = 128u;
+std::atomic<std::size_t> readHoldLimit{std::size_t{512} << 20u};
+
+std::size_t heldRequestBytes(const PipelineInputRequest& request) {
+    auto bytes = sizeof(request) + request.request.size() + request.imageViews.size() * sizeof(PipelineInputImageView);
+    bytes += request.switches.size() * sizeof(PipelineInputSwitches::value_type);
+    for (const auto& [name, value] : request.switches) bytes += name.size() + value.size();
+    for (const auto* named : {&request.target, &request.context}) {
+        bytes += named->size() * sizeof(PipelineInputTarget::value_type);
+        for (const auto& entry : *named) bytes += entry.first.size();
+    }
+    return bytes;
+}
+
+std::size_t heldGraphicsBytes(const PipelineInputGraphics& graphics) {
+    auto bytes = sizeof(graphics) + graphics.recipe.size() + graphics.stages.size() * sizeof(PipelineInputStage);
+    for (const auto& stage : graphics.stages) {
+        bytes += stage.parameters.size() * sizeof(std::uint32_t) + stage.specialization.size() * sizeof(PipelineInputSpecialization::value_type);
+    }
+    return bytes;
+}
 
 std::vector<std::byte> compressRequest(std::string_view text) {
     if (text.size() > MaxDecodedRequestBytes) throw std::length_error("the decoded pipeline input request exceeds 64 MiB");
@@ -708,6 +729,10 @@ PipelineInputId ComputePipelineInputId(const PipelineInputId& request) {
     return hashId(bytes.out, 0x5049435000000002ull);
 }
 
+void SetPipelineInputsReadLimitForTest(std::size_t bytes) {
+    readHoldLimit.store(bytes, std::memory_order_relaxed);
+}
+
 PipelineInputId PipelineInputGapId(PipelineInputGapSubject subject, const ShaderRecompiler::PipelineIdentity& output, std::string_view reason) {
     Bytes bytes;
     bytes.Raw(static_cast<std::uint32_t>(subject)).Identity(output).Text(reason);
@@ -834,7 +859,14 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
     std::set<std::pair<PipelineInputId, PipelineInputId>> seenGraphics;
     std::set<PipelineInputId> seenGaps;
-    std::size_t retainedRequestBytes = 0;
+    const auto holdLimit = readHoldLimit.load(std::memory_order_relaxed);
+    const auto holdLimitReason = "unreadable: pipeline input records exceed the " + std::to_string(holdLimit >> 20u) + " MiB a read holds in memory";
+    std::size_t heldBytes = 0;
+    const auto hold = [&](std::size_t bytes) {
+        if (bytes > holdLimit - heldBytes) return false;
+        heldBytes += bytes;
+        return true;
+    };
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
     const auto badRecord = [&](const std::string& reason) {
         contents.recordErrors = true;
@@ -844,6 +876,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     try {
         scan = scanFile(path, 0, [&](const ScannedRecord& record) {
             ++contents.records;
+            if (!hold(RecordBookkeepingBytes)) return badRecord(holdLimitReason);
             if (const auto problem = recordProblem(record.header); !problem.empty()) return badRecord(problem);
             const auto kind = static_cast<PipelineInputKind>(record.header.kind);
             Fields fields;
@@ -873,13 +906,11 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 if (mode == PipelineInputReadMode::Metadata) {
                     request.recordOffset = record.offset;
                     std::string{}.swap(request.request);
+                    if (!hold(heldRequestBytes(request))) return badRecord(holdLimitReason);
                     contents.requests.push_back(std::move(request));
                     return;
                 }
-                if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
-                    return badRecord("unreadable: decoded pipeline input requests exceed 512 MiB");
-                }
-                retainedRequestBytes += request.request.size();
+                if (!hold(heldRequestBytes(request))) return badRecord(holdLimitReason);
                 contents.requests.push_back(std::move(request));
             } else if (kind == PipelineInputKind::Compute) {
                 PipelineInputCompute compute;
@@ -913,6 +944,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 if (visitGraphics) return visitGraphics(graphics);
+                if (!hold(heldGraphicsBytes(graphics))) return badRecord(holdLimitReason);
                 contents.graphics.push_back(std::move(graphics));
             } else if (kind == PipelineInputKind::Gap) {
                 PipelineInputGap gap;
@@ -931,6 +963,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                     return skipped("unreadable: malformed loss reason");
                 }
                 if (!seenGaps.insert(id).second) return skipped("duplicate: record held twice");
+                if (!hold(sizeof(gap) + gap.reason.size())) return badRecord(holdLimitReason);
                 contents.gaps.push_back(std::move(gap));
             }
         });

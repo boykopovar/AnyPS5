@@ -164,6 +164,7 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, ShaderRecompiler::SpirvTarget& target, bool& gcnGuestShaders);
 [[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
+void SetPipelineInputsReadLimitForTest(std::size_t bytes);
 [[nodiscard]] std::uint64_t NewPipelineInputStoreGeneration();
 [[nodiscard]] std::optional<std::uint64_t> ReadPipelineInputsGeneration(const std::filesystem::path& path);
 [[nodiscard]] bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
