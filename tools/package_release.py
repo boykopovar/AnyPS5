@@ -18,7 +18,7 @@ import package_headers
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB_FILES = ("index.html", "app.css", "app.mjs", "archive.mjs", "batch.mjs", "failure-report.mjs", "i18n.mjs", "output-directory.mjs", "worker.mjs",
-             "native/relinker_wasm.mjs", "native/relinker_wasm.wasm")
+             "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "LICENSE")
 
 
 def resolve_release_path(path):
@@ -168,10 +168,14 @@ def package(platform, build, output, version):
     licenses = []
     if "libSceJemspace.prx" in expected:
         licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
+    if "libSceAgcDriver.prx" in expected:
+        licenses.append((ROOT / "3rdparty/glslang/LICENSE.txt", "libs/licenses/glslang.txt"))
     if "libcurl.prx" in expected:
         licenses.append((ROOT / "3rdparty/curl/COPYING", "libs/licenses/curl.txt"))
     if expected & {"libcurl.prx", "libSceHttp2.prx"}:
         licenses.append((ROOT / "3rdparty/nghttp2/COPYING", "libs/licenses/nghttp2.txt"))
+    if expected & {"libcurl.prx", "libSceSsl.prx"}:
+        licenses.append((ROOT / "3rdparty/mbedtls/LICENSE", "libs/licenses/mbedtls.txt"))
     if "libharfbuzz.prx" in expected:
         licenses.append((ROOT / "3rdparty/harfbuzz/COPYING", "libs/licenses/harfbuzz.txt"))
         licenses.append((ROOT / "3rdparty/harfbuzz/src/ms-use/COPYING", "libs/licenses/harfbuzz-ms-use.txt"))
@@ -190,6 +194,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/icu/LICENSE", "libs/licenses/icu.txt"))
     if "libSceAjm.native.prx" in expected:
         licenses.append((ROOT / "3rdparty/vgmstream/COPYING", "libs/licenses/vgmstream.txt"))
+    if expected & {"libSceAjm.prx", "libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAudiodec.native.prx"}:
+        licenses.append((ROOT / "3rdparty/LibAtrac9/LICENSE", "libs/licenses/libatrac9.txt"))
     if "libSceVorbisDec.prx" in expected:
         licenses.append((ROOT / "3rdparty/ogg/COPYING", "libs/licenses/ogg.txt"))
         licenses.append((ROOT / "3rdparty/vorbis/COPYING", "libs/licenses/vorbis.txt"))
@@ -197,6 +203,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/opus/COPYING", "libs/licenses/opus.txt"))
     if "libSceNKWebKit.prx" in expected:
         licenses.append((ROOT / "3rdparty/quickjs/LICENSE", "libs/licenses/quickjs.txt"))
+    if "libSceJxr.prx" in expected:
+        licenses.append((ROOT / "3rdparty/jxrlib/LICENSE", "libs/licenses/jxrlib.txt"))
     needs_jpeg_notices = bool(expected & {"libSceAgcDriver.prx", "libSceImageUtil.prx", "libSceJpegDec.prx",
                                           "libSceJpegEnc.prx", "libSceJpegParser.prx",
                                           "libSceNKWebKitRequirements.prx", "libSceZlib.prx"})
@@ -221,7 +229,11 @@ def package(platform, build, output, version):
     if platform == "windows":
         runtime = windows_runtime(build)
         files.extend(runtime / name for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"))
+        winpthreads_notice = ROOT / "core/libs/Winpthreads-COPYING.txt"
+        licenses.append((winpthreads_notice, "libs/licenses/winpthreads.txt"))
     licenses.append((ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt"))
+    if expected & {"libc.prx", "libSceAgcDriver.prx"}:
+        licenses.append((ROOT / "3rdparty/zstd/LICENSE", "libs/licenses/zstd.txt"))
     if expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx", "libSceVdecCore.prx", "libSceVideodec2.prx"}:
         ffmpeg_manifest = build / "release-ffmpeg-notices.txt"
         if not ffmpeg_manifest.is_file():
@@ -262,6 +274,9 @@ def package(platform, build, output, version):
         f"prx-{platform}-unpatched-{version}": unpatched,
     }
     names = [stem + suffix for stem in archives for suffix in (".zip", ".tar.gz")] + [asset]
+    if platform == "windows":
+        companion = asset + ".winpthreads-license.txt"
+        names.append(companion)
     for name in names:
         destination = output / name
         if destination.exists() and not destination.is_file():
@@ -291,6 +306,8 @@ def package(platform, build, output, version):
                     add_zip_file(archive, source, destination, epoch)
             write_tar_archive(staging / (stem + ".tar.gz"), entries + licenses, epoch)
         shutil.copy2(binary, staging / asset)
+        if platform == "windows":
+            shutil.copy2(winpthreads_notice, staging / companion)
         if needs_freetype_notices:
             attribution.unlink()
         if needs_jpeg_notices:
@@ -448,8 +465,8 @@ def package_web(build, output, version, revision):
         raise ValueError("Web release revision must be a full commit SHA")
     epoch = package_headers.source_date_epoch()
     source = build / "web"
-    for name in WEB_FILES:
-        file = source / name
+    entries = [((ROOT if name == "LICENSE" else source) / name, name) for name in WEB_FILES]
+    for file, _ in entries:
         if not file.is_file() or file.stat().st_size == 0:
             raise RuntimeError(f"Missing or empty web release file: {file}")
     name = f"web-{version}.zip"
@@ -460,8 +477,8 @@ def package_web(build, output, version, revision):
     with tempfile.TemporaryDirectory(prefix=".release-", dir=output) as temporary:
         asset = Path(temporary) / name
         with zipfile.ZipFile(asset, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
-            for file in WEB_FILES:
-                add_zip_file(archive, source / file, file, epoch)
+            for file, member in entries:
+                add_zip_file(archive, file, member, epoch)
             manifest = "web-release.json" if epoch is None else dated_zip_info("web-release.json", epoch)
             archive.writestr(manifest, json.dumps({"tag": version, "revision": revision}) + "\n")
         asset.replace(destination)
