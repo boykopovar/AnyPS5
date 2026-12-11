@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -99,12 +100,13 @@ class IntervalCsvTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.jsonl"
             path.write_bytes(b"")
-            with subprocess.Popen([sys.executable, trace_intervals_csv.__file__, str(path)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-                process.stdout.close()
-                stderr = process.stderr.read()
-                self.assertEqual(process.wait(timeout=10), 0, stderr)
-                self.assertEqual(stderr, b"")
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            with os.fdopen(write_end, "wb") as output:
+                completed = subprocess.run([sys.executable, trace_intervals_csv.__file__, str(path)],
+                                           stdout=output, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stderr, b"")
 
     def test_actual_cli_and_empty_input(self):
         with tempfile.TemporaryDirectory() as directory:
