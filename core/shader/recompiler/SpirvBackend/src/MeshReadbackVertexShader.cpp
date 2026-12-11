@@ -83,7 +83,23 @@ public:
         const auto parameterCount = static_cast<std::uint32_t>(parameters.size());
         const auto stride = constant64(MeshRecordBytes(parameterCount, layout));
         const auto record = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, vertex, stride));
-        store(position, loadAt(vec4FloatType, record));
+        const auto primitiveSize = MeshRecordPrimitiveSize(layout);
+        auto positionValue = loadAt(vec4FloatType, record);
+        if (primitiveSize >= 2u) {
+            const auto boolType = builder.Type(spv::OpTypeBool);
+            const auto primitiveBase = result(spv::OpISub, ulongType, corner, result(spv::OpUMod, ulongType, corner, constant64(primitiveSize)));
+            const auto firstIndex = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, primitiveBase, constant(uintType, 2u)))));
+            auto degenerate = builder.Constant(spv::OpConstantTrue, boolType);
+            for (std::uint32_t k = 1u; k < primitiveSize; ++k) {
+                const auto other = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, result(spv::OpIAdd, ulongType, primitiveBase, constant64(k)), constant(uintType, 2u)))));
+                degenerate = result(spv::OpLogicalAnd, boolType, degenerate, result(spv::OpIEqual, boolType, other, firstIndex));
+            }
+            const auto degenerateVector = result(spv::OpCompositeConstruct, builder.Type(spv::OpTypeVector, boolType, 4u), degenerate, degenerate, degenerate, degenerate);
+            const auto two = constant(floatType, 0x40000000u);
+            const auto clipped = builder.Constant(spv::OpConstantComposite, vec4FloatType, two, two, two, constant(floatType, 0x3f800000u));
+            positionValue = result(spv::OpSelect, vec4FloatType, degenerateVector, clipped, positionValue);
+        }
+        store(position, positionValue);
         for (std::size_t i = 0; i < outputs.size(); ++i) store(outputs[i], loadAt(vec4FloatType, offset(record, 16ull * (1u + i))));
         const auto extras = MeshRecordExtraOffset(parameterCount);
         const auto outputPointer = builder.Type(spv::OpTypePointer, spv::StorageClassOutput, floatType);

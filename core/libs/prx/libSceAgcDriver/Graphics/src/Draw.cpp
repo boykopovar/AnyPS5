@@ -2372,6 +2372,8 @@ const DrawPlan& takePlan(const Context& context, const State& state, const Pm4::
 }
 
 PreparedDrawPtr PrepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool plan) {
+    const auto meshStages = MeshComputeStages(context, state, shaders);
+    if (!meshStages.empty()) shaders = meshStages;
     PreparedDrawPtr prepared(new PreparedDraw);
     prepared->device = context.device;
     preparedDrawCounters().prepared.Add();
