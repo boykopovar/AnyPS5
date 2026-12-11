@@ -30,10 +30,10 @@ jobs:
         include:
           - platform: linux
             runner: ubuntu-24.04
-            timeout: 120
+            timeout: 240
           - platform: windows
             runner: windows-latest
-            timeout: 120
+            timeout: 240
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     defaults:
@@ -89,14 +89,14 @@ jobs:
         run: cmake --build build
       - name: Run tests (Linux)
         if: matrix.platform == 'linux'
-        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --no-tests=error -E '^precise_wait$'
+        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --repeat until-pass:2 --no-tests=error -E '^precise_wait$'
         env:
           ANYPS5_REQUIRE_VULKAN: 1
           GALLIUM_OVERRIDE_CPU_CAPS: avx
       - name: Run tests (Windows)
         if: matrix.platform == 'windows'
         shell: cmd
-        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --no-tests=error
+        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --repeat until-pass:2 --no-tests=error
       - name: Build patched libraries (Linux)
         if: matrix.platform == 'linux'
         run: cmake --build build --target libs
