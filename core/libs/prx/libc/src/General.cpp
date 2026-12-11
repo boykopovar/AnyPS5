@@ -816,9 +816,13 @@ std::atomic<std::FILE*> g_hostStandardErrorFile{nullptr};
 }
 
 extern "C" void WriteUnbufferedStreamWhole_nid_no_patch(std::FILE* stream) {
+    constexpr long bufferedOrUnbuffered = 0x04c0;
     constexpr long unbuffered = 0x0400;
     auto* const state = reinterpret_cast<UcrtStreamState*>(stream);
     ::_lock_file(stream);
+    if (stream == __acrt_iob_func(2) && (std::atomic_ref<long>(state->flags).load() & bufferedOrUnbuffered) == 0) {
+        std::setvbuf(stream, nullptr, _IONBF, 0);
+    }
     if ((std::atomic_ref<long>(state->flags).load() & unbuffered) != 0 && state->bufferSize == 2) state->bufferSize = 1;
     ::_unlock_file(stream);
 }
