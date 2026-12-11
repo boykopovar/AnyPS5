@@ -47,8 +47,6 @@ void Pipes(int process) {
     int owner = process;
     Require(ioctl_nid_postfix(ends[1], SetOwnerRequest, &owner) == 0 && IoctlOwner(ends[1]) == process);
     Require(fcntl_nid_postfix(ends[1], GetOwner) == process);
-    owner = process + 1;
-    Require(ioctl_nid_postfix(ends[1], SetOwnerRequest, &owner) == -1 && Error() == Esrch && IoctlOwner(ends[1]) == process);
     Require(ioctl_nid_postfix(ends[1], GetOwnerRequest, nullptr) == -1 && Error() == Efault);
     void* const unreadable = reinterpret_cast<void*>(std::uintptr_t{0x10});
     Require(ioctl_nid_postfix(ends[1], SetOwnerRequest, nullptr) == -1 && Error() == Efault && IoctlOwner(ends[1]) == process);

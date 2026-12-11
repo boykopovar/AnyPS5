@@ -669,13 +669,13 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         return 0;
     }
     if (*kind == Kind::Pipe && fd > 2) {
-        if (command == SetOwnerRequest || command == SetGroupRequest) {
+        if (command == SetGroupRequest) {
             int value = 0;
             std::memcpy(&value, input.data(), sizeof(value));
-            return command == SetOwnerRequest ? SetPipeOwner(fd, value) : File::SetPipeProcessGroup(fd, value);
+            return File::SetPipeProcessGroup(fd, value);
         }
-        if (command == GetOwnerRequest || command == GetGroupRequest) {
-            const int value = command == GetGroupRequest ? File::PipeProcessGroup(fd) : -File::PipeProcessGroup(fd);
+        if (command == GetGroupRequest) {
+            const int value = File::PipeProcessGroup(fd);
             if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
             return 0;
         }
