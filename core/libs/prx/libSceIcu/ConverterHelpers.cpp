@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "ucnv_bld.h"
 #include "unicode/ucnv.h"
 #include "ustr_cnv.h"
 #include <algorithm>
@@ -204,6 +205,15 @@ extern "C" {
 void APS5_VABI u_flushDefaultConverter_nid_postfix() {
     const std::lock_guard lock(DefaultConverterMutex);
     u_flushDefaultConverter();
+}
+
+void APS5_VABI ucnv_enableCleanup_nid_postfix() {
+    ucnv_enableCleanup();
+}
+
+std::int32_t APS5_VABI ucnv_flushCache_nid_postfix() {
+    const std::lock_guard lock(DefaultConverterMutex);
+    return ucnv_flushCache();
 }
 
 UConverter* APS5_VABI u_getDefaultConverter_nid_postfix(std::int32_t* errorCode) {
