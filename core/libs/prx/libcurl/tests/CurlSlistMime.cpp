@@ -139,6 +139,14 @@ int main() {
         Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
         Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_NAMELENGTH, std::int64_t{1} << 30, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
         Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_ARRAY, unmappedForms, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_NAMELENGTH, std::int64_t{1}, CURLFORM_NAMELENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
+        Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_NAMELENGTH, std::int64_t{0}, CURLFORM_NAMELENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_BUFFERLENGTH, std::int64_t{1}, CURLFORM_BUFFERLENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
+        Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_BUFFERLENGTH, std::int64_t{0}, CURLFORM_BUFFERLENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
+        Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_CONTENTSLENGTH, std::int64_t{1}, CURLFORM_CONTENTSLENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
+        Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_CONTENTSLENGTH, std::int64_t{0}, CURLFORM_CONTENTSLENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
+        Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_CONTENTLEN, std::int64_t{1}, CURLFORM_CONTENTLEN, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
+        Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_CONTENTLEN, std::int64_t{0}, CURLFORM_CONTENTLEN, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
         Require(last == tail && tail->next == nullptr);
         guest_curl_httppost* emptyLast = nullptr;
         Require(Faults([&] { curl_formadd_nid_postfix(unmappedSlot, &emptyLast, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, "y", CURLFORM_END); }));

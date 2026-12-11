@@ -1225,7 +1225,8 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         static curl_slist placeholderList{placeholder, nullptr};
         std::vector<curl_forms> checked(options);
         for (curl_forms& entry : checked) {
-            if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN) entry.value = nullptr;
+            if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
+                entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
             else if (entry.value && IsFormPointerOption(entry.option))
                 entry.value = entry.option == CURLFORM_CONTENTHEADER ? reinterpret_cast<const char*>(&placeholderList) : placeholder;
         }
