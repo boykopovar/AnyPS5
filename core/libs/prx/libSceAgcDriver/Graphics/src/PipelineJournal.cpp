@@ -1868,7 +1868,7 @@ bool BindPipelineJournal(std::uint64_t deviceFingerprint) {
 
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr) journal->Flush();
+    if (journal != nullptr && !journal->Path().empty()) journal->Flush();
 }
 
 void ReportPipelineJournal() {

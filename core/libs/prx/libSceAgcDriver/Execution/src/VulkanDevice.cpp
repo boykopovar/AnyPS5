@@ -3549,7 +3549,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
         Graphics::RecordGraphicsPipeline(recipe, shaders);
         return {Outcome::Journaled, "a shader embeds a live device address", 0, std::move(encoded)};
     }
-    const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
+    const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), spirvBytes);
     const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
     if (!admission.Admitted()) return {Outcome::Refused, "not enough host memory to compile"};
     if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};

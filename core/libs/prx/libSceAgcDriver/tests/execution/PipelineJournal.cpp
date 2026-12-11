@@ -191,7 +191,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
           bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
-          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false) {
+          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false,
+          bool copiedStage = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -276,6 +277,10 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         pixelResult = std::move(drawnPixel);
     }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+    if (copiedStage) {
+        auto copy = std::make_shared<const ShaderRecompiler::RecompileResult>(*pixelResult);
+        pixelResult = AgcDriver::Graphics::RecordCopiedGraphicsPipelineStage(*pixelResult, std::move(copy));
+    }
     if (expectDeferredInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -1693,9 +1698,9 @@ int main(int argc, char** argv) {
             SetEnvironment("APS5_PIPELINE_INPUTS", "1");
             SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
         }
-        if (graphicsAdmission) SetEnvironment("APS5_PIPELINE_INPUTS_PER_MODULE", "2");
         const bool cacheSwitches = argc >= 2 && std::string(argv[1]) == "--cache-switches";
         if (cacheSwitches) SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
+        if (graphicsAdmission) SetEnvironment("APS5_PIPELINE_INPUTS_PER_MODULE", "2");
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
@@ -1745,6 +1750,18 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
+                const auto thirdInput = std::ranges::find_if(extended.requests, [&](const PipelineInputRequest& request) {
+                    return std::ranges::none_of(limited.requests, [&](const PipelineInputRequest& earlier) { return earlier.id == request.id; });
+                });
+                const auto newPipeline = std::ranges::find_if(extended.graphics, [&](const PipelineInputGraphics& graphics) {
+                    return std::ranges::none_of(limited.graphics, [&](const PipelineInputGraphics& earlier) {
+                        return earlier.id == graphics.id && earlier.recipe == graphics.recipe;
+                    });
+                });
+                Require(thirdInput != extended.requests.end() && thirdInput->stage == ShaderStage::Fragment && newPipeline != extended.graphics.end() &&
+                        std::ranges::any_of(newPipeline->stages, [&](const PipelineInputStage& stage) {
+                            return stage.stage == ShaderStage::Fragment && stage.request == thirdInput->id;
+                        }), "the new pipeline does not use the third input variant");
                 Draw(*device, color, code, true, true, 3, true);
                 FlushPipelineInputs();
                 Require(PipelineInputLostDraws() == 2, "the module cap should refuse only the first draw of the new input");
@@ -1844,6 +1861,23 @@ int main(int argc, char** argv) {
                 Require(strict.readable && strict.graphics == contents.graphics.size() && strict.graphicsMatched == contents.graphics.size() && strict.graphicsSubstituted == 0,
                         "the recorded graphics pipeline was not verified");
                 {
+                    auto older = graphics;
+                    ++older.recipeFormat;
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(older));
+                    for (const auto& recorded : contents.graphics) write(EncodePipelineInputGraphics(recorded));
+                    out.close();
+                    Require(out.good(), "could not write the older recipe coverage fixture");
+                    const auto mixed = check();
+                    Require(mixed.readable && mixed.graphicsMatched == strict.graphicsMatched,
+                            "a graphics record with another recipe format made the store unusable for coverage");
+                }
+                {
                     auto legacyRecipe = recipe;
                     legacyRecipe.state.depth.emplace();
                     legacyRecipe.state.depthBias = true;
@@ -1942,6 +1976,17 @@ int main(int argc, char** argv) {
                 const auto missing = check();
                 Require(missing.readable && missing.graphics == contents.graphics.size() && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
                         "the checker accepted graphics stages with missing requests");
+                FlushPipelineInputs();
+                Require(std::filesystem::remove(inputs), "could not reset the input store before the copied-stage draw");
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, false, false, false, false, false, true);
+                FlushPipelineInputs();
+                const auto copied = ReadPipelineInputs(inputs);
+                Require(copied.graphics.size() == 1 && std::ranges::any_of(copied.graphics.front().stages, [](const PipelineInputStage& stage) {
+                    return stage.stage == ShaderStage::Fragment && stage.substitution == PipelineInputSubstitution::Copied;
+                }), "a draw through a copied stage was not recorded as a copied stage");
+                const auto copiedCheck = check();
+                Require(copiedCheck.readable && copiedCheck.graphicsMatched == 0 && copiedCheck.graphicsSubstituted == 1,
+                        "a draw through a copied stage was not reported as substituted");
                 return 0;
             }
             if (computeInput) {

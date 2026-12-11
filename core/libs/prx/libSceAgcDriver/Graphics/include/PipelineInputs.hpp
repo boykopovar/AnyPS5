@@ -159,6 +159,7 @@ struct PipelineInputsContents {
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest = {},
+    const std::function<void(const PipelineInputGraphics&)>& visitGraphics = {},
     PipelineInputReadMode mode = PipelineInputReadMode::Full);
 [[nodiscard]] std::string ReadPipelineInputRequestBody(const std::filesystem::path& path, const PipelineInputRequest& request);
 
@@ -170,6 +171,8 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
     const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, const ShaderRecompiler::ResourceCapture* capture);
+[[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordCopiedGraphicsPipelineStage(
+    const ShaderRecompiler::RecompileResult& source, std::shared_ptr<const ShaderRecompiler::RecompileResult> copy);
 [[nodiscard]] std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result);
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
                                   const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
