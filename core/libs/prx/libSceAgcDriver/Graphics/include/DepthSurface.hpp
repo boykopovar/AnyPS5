@@ -166,6 +166,7 @@ struct HtileHiZPatchStatistics {
     std::uint64_t bindNewer = 0;
     std::uint64_t bindUnexpressed = 0;
     std::uint64_t bindStoreRefused = 0;
+    std::uint64_t bindSwitchedOff = 0;
     std::uint64_t bindNative = 0;
 };
 HtileHiZPatchStatistics HtileHiZPatchCounts();

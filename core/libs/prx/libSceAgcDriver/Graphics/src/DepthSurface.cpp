@@ -4199,6 +4199,7 @@ struct HiZPatchCounters {
     std::atomic<std::uint64_t> bindNewer{0};
     std::atomic<std::uint64_t> bindUnexpressed{0};
     std::atomic<std::uint64_t> bindStoreRefused{0};
+    std::atomic<std::uint64_t> bindSwitchedOff{0};
     std::atomic<std::uint64_t> bindNative{0};
     std::atomic<std::uint32_t> bindExamples{0};
     std::atomic<std::int64_t> lastReport{0};
@@ -4238,7 +4239,7 @@ void reportHiZPatches() {
             ranges += text;
         }
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-states at depth binds (cumulative): reads of the HTILE with a write pending: %llu with no Hi-Z after-state over it, %llu whose registered range does not cover the bind's HTILE, %llu after a newer write over it, %llu not expressible for the target, %llu whose GPU store was refused; %llu binds routed to a native depth owner with one registered and a write pending; patches per range: %s\n", count(counters.bindNone), count(counters.bindUncovered), count(counters.bindNewer), count(counters.bindUnexpressed), count(counters.bindStoreRefused), count(counters.bindNative), ranges.empty() ? "none" : ranges.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-states at depth binds (cumulative): reads of the HTILE with a write pending: %llu with no Hi-Z after-state over it, %llu whose registered range does not cover the bind's HTILE, %llu after a newer write over it, %llu not expressible for the target, %llu whose GPU store was refused, %llu not taken because APS5_NO_HTILE_HIZ_AFTER_STATE is set; %llu binds routed to a native depth owner with one registered and a write pending; patches per range: %s\n", count(counters.bindNone), count(counters.bindUncovered), count(counters.bindNewer), count(counters.bindUnexpressed), count(counters.bindStoreRefused), count(counters.bindSwitchedOff), count(counters.bindNative), ranges.empty() ? "none" : ranges.c_str());
 }
 
 void noteHiZPatchRange(const HtileClearedHiZPatch& patch) {
@@ -4285,6 +4286,9 @@ void noteHiZBindRead(const Recorder& recorder, const DepthTarget& target, std::s
     } else if (write->note != newest) {
         counters.bindNewer.fetch_add(1u, std::memory_order_relaxed);
         reason = "a newer write over the HTILE";
+    } else if (write->clear.fromHiZPatch && RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState)) {
+        counters.bindSwitchedOff.fetch_add(1u, std::memory_order_relaxed);
+        reason = "APS5_NO_HTILE_HIZ_AFTER_STATE is set";
     } else if (storeRefused) {
         counters.bindStoreRefused.fetch_add(1u, std::memory_order_relaxed);
         reason = "the GPU store of the expanded words was refused";
@@ -5776,7 +5780,7 @@ std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const H
             after = htileHiZPatchOverCurrent(*recorder, patch, patched);
             if (after.has_value()) counters.fromCurrent.fetch_add(1u, std::memory_order_relaxed);
             else counters.noPending.fetch_add(1u, std::memory_order_relaxed);
-        } else if (const auto landed = htileAfterPendingFills(*recorder, patch.address, patch.bytes)) {
+        } else if (const auto landed = !overlapsDepthGuard(patch.address, patch.bytes) && GuestMemory::Accessible(reinterpret_cast<const void*>(patch.address), patch.bytes) ? htileAfterPendingFills(*recorder, patch.address, patch.bytes) : std::nullopt) {
             counters.fromFill.fetch_add(1u, std::memory_order_relaxed);
             after = HtileMaskClear{patch.address, patch.bytes, 0u, patched(*landed)};
         } else if (const auto mask = registeredMaskClear(*recorder, patch.address, patch.bytes); mask.has_value() && ((mask->mask | mask->value) & 15u) == 0u) {
@@ -5818,6 +5822,7 @@ HtileHiZPatchStatistics HtileHiZPatchCounts() {
     statistics.bindNewer = counters.bindNewer.load();
     statistics.bindUnexpressed = counters.bindUnexpressed.load();
     statistics.bindStoreRefused = counters.bindStoreRefused.load();
+    statistics.bindSwitchedOff = counters.bindSwitchedOff.load();
     statistics.bindNative = counters.bindNative.load();
     return statistics;
 }
