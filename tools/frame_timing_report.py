@@ -83,8 +83,11 @@ def main(argv=None):
         rows = [row for row in rows if args.match in row['stage']]
     rows = rows[:args.top]
     if args.json:
-        json.dump({'frames': frames, 'stages': rows}, sys.stdout, indent=2)
-        sys.stdout.write('\n')
+        try:
+            text = json.dumps({'frames': frames, 'stages': rows}, indent=2, allow_nan=False)
+        except ValueError as error:
+            parser.error(f"{args.log}: invalid frame timing data: {error}")
+        sys.stdout.write(text + '\n')
         return 0 if frames else 1
     print(f'{frames} frames')
     for row in rows:

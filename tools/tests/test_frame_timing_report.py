@@ -77,6 +77,17 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertIn(str(path), error.getvalue())
                     self.assertEqual(output.getvalue(), '')
 
+    def test_cli_does_not_emit_nonfinite_json_for_overflowing_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame-timing.log"
+            path.write_text(frame(1000, [("Stage", "(1," + "9" * 400 + ",1)")]), encoding="utf-8")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                frame_timing_report.main([str(path), "--json"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("invalid frame timing data", stderr.getvalue())
+
     def test_cli_rejects_invalid_filters(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'
