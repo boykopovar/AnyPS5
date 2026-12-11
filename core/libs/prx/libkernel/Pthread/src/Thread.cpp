@@ -14,6 +14,7 @@
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
+#include "prx/libc/include/general/ThreadName.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -54,6 +55,8 @@
 
 #ifdef __linux__
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+static std::atomic<std::thread::id> initialThreadId {std::this_thread::get_id()};
 #else
 static const auto initialThreadId = std::this_thread::get_id();
 #endif
@@ -711,6 +714,15 @@ std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& t
     }
     return {};
 }
+
+#ifdef __APPLE__
+extern "C" void MarkInitialPthread_nid_no_patch() {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    initialThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+    for (const auto& [id, candidate] : registry.threads) candidate->initialThread.store(false, std::memory_order_release);
+}
+#endif
 
 PthreadPrivate::~PthreadPrivate() {
     auto& registry = CpuClocks();
@@ -1374,6 +1386,7 @@ static void* StartNativeThread(void* opaque) {
 #if defined(__linux__)
         self->hostTid = static_cast<int>(gettid());
         RegisterGuestStackMapping(self);
+        if (!self->name.empty()) static_cast<void>(ThreadName::SetCurrent(self->name.c_str()));
 #endif
         ApplyGuestAffinity(*self);
         args->initialized.set_value();
@@ -1818,11 +1831,12 @@ int APS5_VABI scePthreadGetthreadid(void) {
 }
 
 int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
-    if (!thread || !name) return SCE_KERNEL_ERROR_EINVAL;
     if (!LockRegisteredGuestThread(thread)) return SCE_KERNEL_ERROR_ESRCH;
     std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
-        return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+    if (name) {
+        if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
+            return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+    }
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     std::lock_guard lock(thread->nameLock);
@@ -1830,6 +1844,9 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
 #ifdef _WIN32
     SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), ThreadDescription(thread->name).c_str());
     ApplyJobAffinity(*thread, thread->nativeHandle);
+#elif defined(__linux__)
+    if (thread == CurrentGuestState().current) static_cast<void>(ThreadName::SetCurrent(thread->name.c_str()));
+    else static_cast<void>(ThreadName::SetTask(thread->hostTid, thread->name.c_str()));
 #endif
     return SCE_OK;
 }

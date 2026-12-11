@@ -41,6 +41,7 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes);
 void ReadCommitted(std::uint64_t address, std::span<std::byte> destination);
 void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destination);
 bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes);
+bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element);
 // EqualsCommitted without the flush hook: the caller has decided that the recorded GPU work
 // writing the range need not be waited for (the dispatch-cache validation in Driver.cpp).
 bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes);
@@ -54,6 +55,7 @@ bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, st
 enum class Compare : std::uint8_t { Equal, Differs, Unmapped };
 Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes);
 void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes));
+void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
 void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
 void Write(std::uint64_t address, std::span<const std::byte> source, std::size_t alignment = 1);
@@ -152,6 +154,7 @@ void SetComparedDecisionHookForTest(void (*hook)());
 bool StoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool DriverStoredOver(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Collect epoch: within one epoch a range already collected is not walked again, CollectWrites
 // returns the current generation instead. A guest write landing between two collects of the same
 // epoch is seen by the next epoch, which is the ordering real hardware gives a CPU write made while a
@@ -225,6 +228,7 @@ std::uint64_t UntrackedHint(std::uint64_t address, std::size_t bytes);
 bool UnchangedSinceCollected(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool CpuWroteSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool UnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool CpuUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
 // Per 64 KiB tracker block of [address, address + bytes) (block 0 holds `address`): `changed[k]`
 // receives whether the block was stamped after generations[k] (UnchangedSince over that block
@@ -309,6 +313,10 @@ unsigned long long CodeOffset(const void* address);
 // every read and store through this interface calls first. Code that reads guest memory directly
 // calls FlushGpuWrites itself.
 void SetFlushHook(void (*hook)(std::uint64_t address, std::size_t bytes));
+void SetQueuedWriteRecorder(bool (*recorder)(std::uint64_t address, std::size_t bytes));
+bool RecordQueuedWrites(std::uint64_t address, std::size_t bytes);
+void SetQueuedWriteSubmitter(void (*submitter)());
+void SubmitQueuedWrites();
 auto CurrentFlushHook() -> void (*)(std::uint64_t address, std::size_t bytes);
 void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void GuardRead(std::uint64_t address, std::size_t bytes);

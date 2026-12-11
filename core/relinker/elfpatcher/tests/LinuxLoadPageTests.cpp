@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -458,6 +459,46 @@ void LargeAlignmentAtAFixedBaseIsRefused() {
     }
 }
 
+void RelocationIntoAReadOnlyOwnerIsRefused() {
+    for (const std::uint64_t offset : {0x1ffcu, 0x2ffcu}) {
+        auto source = Fixture(0x3000);
+        Write<std::uint64_t>(source, 24, 0x400);
+        const std::vector<Domain::ProgramHeader> headers{
+            Load(0, 0, 0x1000, 0x1000, 5),
+            Load(0x1000, 0x1000, 0x2000, 0x2000, 6),
+            Load(0x2000, 0x2000, 0x1000, 0x2000, 4),
+        };
+        Domain::SysVDynamicSection dynamic;
+        dynamic.RelaData.resize(24);
+        Write<std::uint64_t>(dynamic.RelaData, 0, offset);
+        Write<std::uint64_t>(dynamic.RelaData, 8, 8);
+        bool refused = false;
+        try {
+            (void)Patcher().Patch(source, headers, dynamic, 0, "$ORIGIN/libs", false, false, {});
+        } catch (const Domain::RelinkerException& error) {
+            refused = std::string_view(error.what()).find("a writable PT_LOAD segment") != std::string_view::npos
+                && std::string_view(error.what()).find("RELA r_offset") != std::string_view::npos;
+        }
+        Require(refused, "a relocation whose bytes cross into the read-only owner of an overlapping load was accepted");
+    }
+}
+
+void LoadRangeOverflowIsRefused() {
+    auto source = Fixture(0x3000);
+    Write<std::uint64_t>(source, 24, 0x2000);
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0, 0, 0x2000, 0x2000, 7),
+        Load(0x2000, 0x2000, 0x1000, 0xfffffffffffff000ull, 7),
+    };
+    bool refused = false;
+    try {
+        (void)Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
+    } catch (const Domain::RelinkerException& error) {
+        refused = std::string_view(error.what()).find("memory range beyond the address space") != std::string_view::npos;
+    }
+    Require(refused, "a PT_LOAD whose memory range wraps the address space was accepted");
+}
+
 }
 
 int main() {
@@ -480,6 +521,8 @@ int main() {
         CongruentLargeAlignmentOnASharedPage();
         RepairsIncongruentLargeAlignmentAtPageStart();
         LargeAlignmentAtAFixedBaseIsRefused();
+        RelocationIntoAReadOnlyOwnerIsRefused();
+        LoadRangeOverflowIsRefused();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

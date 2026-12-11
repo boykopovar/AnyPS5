@@ -317,6 +317,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
         command += L" " + HostExecutable::QuotedArgument(HostExecutable::Wide(arguments[index], "posix_spawn"));
     if (command.size() >= 32767) throw std::runtime_error("posix_spawn: command line is too long");
     auto environmentBlock = ChildEnvironment(environment);
+    const auto directory = HostExecutable::LaunchDirectory("posix_spawn");
     PROCESS_INFORMATION process{};
     const BOOL created = [&] {
         if (streams.handles[0] == INVALID_HANDLE_VALUE && streams.handles[1] == INVALID_HANDLE_VALUE && streams.handles[2] == INVALID_HANDLE_VALUE) {
@@ -328,7 +329,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
             closed.hStdError = INVALID_HANDLE_VALUE;
             return CreateProcessW(const_cast<wchar_t*>(target.c_str()), command.data(), nullptr, nullptr, FALSE,
                 environmentBlock.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT, environmentBlock.empty() ? nullptr : environmentBlock.data(),
-                nullptr, &closed, &process);
+                directory.c_str(), &closed, &process);
         }
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof(startup);
@@ -349,7 +350,7 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
         const std::unique_ptr<_PROC_THREAD_ATTRIBUTE_LIST, void (*)(_PROC_THREAD_ATTRIBUTE_LIST*)> cleanup(list, DeleteProcThreadAttributeList);
         return CreateProcessW(const_cast<wchar_t*>(target.c_str()), command.data(), nullptr, nullptr, TRUE,
             EXTENDED_STARTUPINFO_PRESENT | (environmentBlock.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT),
-            environmentBlock.empty() ? nullptr : environmentBlock.data(), nullptr, &startup.StartupInfo, &process);
+            environmentBlock.empty() ? nullptr : environmentBlock.data(), directory.c_str(), &startup.StartupInfo, &process);
     }();
     if (!created) {
         const DWORD error = GetLastError();

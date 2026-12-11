@@ -308,12 +308,12 @@ void APS5_VABI FT_Vector_Transform_Scaled_nid_postfix(FreeType::GuestVector* vec
     std::uint64_t jumpBuffer[12];
     const auto address = reinterpret_cast<std::uintptr_t>(validator);
     if (!validator || address > std::numeric_limits<std::uintptr_t>::max() - (JumpBufferOffset + sizeof(jumpBuffer) - 1))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 
     const auto* guestBuffer = reinterpret_cast<const void*>(address + JumpBufferOffset);
     auto* guestError = reinterpret_cast<void*>(address + ErrorOffset);
-    if (!GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer)) ||
-        !GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error)) ||
+        !GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer))) GuestFault_nid_no_patch(__func__);
     longjmp_nid_postfix(jumpBuffer, 1);
 }
 
@@ -359,6 +359,10 @@ void APS5_VABI ft_synthesize_vertical_metrics_nid_postfix(FreeType::GuestGlyphMe
     errno = writeErrno;
 }
 
+int APS5_VABI ft_validator_run_nid_postfix(void*) {
+    return -1;
+}
+
 void* APS5_VABI ft_service_list_lookup_nid_postfix(const GuestServiceDesc* descriptors, const char* service_id) {
     if (!descriptors || !service_id) {
         return nullptr;
@@ -388,7 +392,7 @@ void APS5_VABI ft_validator_init_nid_postfix(void* validator, const std::uint8_t
     };
     static_assert(sizeof(Fields) == 24 && offsetof(Fields, level) == 16 && offsetof(Fields, error) == 20);
     const Fields fields{base, limit, level, 0};
-    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) GuestFault_nid_no_patch(__func__);
 }
 
 }

@@ -186,6 +186,18 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
     Require(false, location);
 }
 
+template <typename TAction>
+void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
 unsigned int Library(std::uint64_t code) { return static_cast<unsigned int>(code >> 24) & ErrorLibraryMask; }
 unsigned int Function(std::uint64_t code) { return static_cast<unsigned int>(code >> 12) & 0xfff; }
 unsigned int Reason(std::uint64_t code) { return static_cast<unsigned int>(code) & 0xfff; }
@@ -875,9 +887,25 @@ void TestUninitializedAndInvalidCalls() {
     bio.flags = BioFlagRead;
     Require(SSL_get_error_nid_postfix(ssl, 0) == SslErrorSyscall);
     Require(SSL_get_error_nid_postfix(ssl, 3) == SslErrorNone);
+    ssl->rbio = nullptr;
+    ssl->internal->rwstate = RwReading;
+    RequireFault([&] { SSL_get_error_nid_postfix(ssl, -1); }, "SSL_get_error_nid_postfix");
+    ssl->wbio = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    ssl->internal->rwstate = RwWriting;
+    RequireFault([&] { SSL_get_error_nid_postfix(ssl, -1); }, "SSL_get_error_nid_postfix");
     ssl->internal->rwstate = RwNothing;
     ssl->rbio = savedRead;
     ssl->wbio = savedWrite;
+    LibreSslSslInternal* const savedInternal = ssl->internal;
+    ssl->internal = nullptr;
+    RequireFault([&] { SSL_connect_nid_postfix(ssl); }, "SSL_connect_nid_postfix");
+    RequireFault([&] { SSL_accept_nid_postfix(ssl); }, "SSL_accept_nid_postfix");
+    RequireFault([&] { SSL_read_nid_postfix(ssl, buffer, 1); }, "SSL_read_nid_postfix");
+    RequireFault([&] { SSL_peek_nid_postfix(ssl, buffer, 1); }, "SSL_peek_nid_postfix");
+    RequireFault([&] { SSL_write_nid_postfix(ssl, buffer, 1); }, "SSL_write_nid_postfix");
+    RequireFault([&] { SSL_shutdown_nid_postfix(ssl); }, "SSL_shutdown_nid_postfix");
+    RequireFault([&] { SSL_get_error_nid_postfix(ssl, -1); }, "SSL_get_error_nid_postfix");
+    ssl->internal = savedInternal;
 
     LibreSslPutError_nid_no_patch(ErrorLibrarySys, 1, 2);
     Require(SSL_get_error_nid_postfix(ssl, -1) == SslErrorSyscall);
@@ -887,16 +915,16 @@ void TestUninitializedAndInvalidCalls() {
     Require(SSL_get_error_nid_postfix(ssl, 1) == SslErrorNone);
     ERR_clear_error_nid_postfix();
 
-    RequireThrows([&] { SSL_connect_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_accept_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_read_nid_postfix(nullptr, buffer, 1); });
-    RequireThrows([&] { SSL_peek_nid_postfix(nullptr, buffer, 1); });
-    RequireThrows([&] { SSL_write_nid_postfix(nullptr, buffer, 1); });
-    RequireThrows([&] { SSL_shutdown_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_pending_nid_postfix(nullptr); });
-    RequireThrows([&] { SSL_pending_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10)); });
-    RequireThrows([&] { SSL_get_error_nid_postfix(nullptr, 0); });
-    RequireThrows([&] { SSL_get_error_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10), 0); });
+    RequireFault([&] { SSL_connect_nid_postfix(nullptr); }, "SSL_connect_nid_postfix");
+    RequireFault([&] { SSL_accept_nid_postfix(nullptr); }, "SSL_accept_nid_postfix");
+    RequireFault([&] { SSL_read_nid_postfix(nullptr, buffer, 1); }, "SSL_read_nid_postfix");
+    RequireFault([&] { SSL_peek_nid_postfix(nullptr, buffer, 1); }, "SSL_peek_nid_postfix");
+    RequireFault([&] { SSL_write_nid_postfix(nullptr, buffer, 1); }, "SSL_write_nid_postfix");
+    RequireFault([&] { SSL_shutdown_nid_postfix(nullptr); }, "SSL_shutdown_nid_postfix");
+    RequireFault([&] { SSL_pending_nid_postfix(nullptr); }, "SSL_pending_nid_postfix");
+    RequireFault([&] { SSL_pending_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10)); }, "SSL_pending_nid_postfix");
+    RequireFault([&] { SSL_get_error_nid_postfix(nullptr, 0); }, "SSL_get_error_nid_postfix");
+    RequireFault([&] { SSL_get_error_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10), 0); }, "SSL_get_error_nid_postfix");
     Require(SSL_get_error_nid_postfix(nullptr, 1) == SslErrorNone);
     RequireThrows([&] { SSL_ctrl_nid_postfix(nullptr, CtrlSetTlsExtHostName, 0, nullptr); });
 
