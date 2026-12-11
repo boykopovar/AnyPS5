@@ -328,6 +328,8 @@ int main() {
         std::cerr << "PreciseLinuxLowTimerSlack did not configure 1ns timer slack\n";
         return 1;
     }
+#endif
+#if defined(__linux__) || defined(__APPLE__)
     for (const unsigned long long nanos : {80000ULL, 1000000ULL}) {
         const auto start = std::chrono::steady_clock::now();
         PreciseSleepFromNanosWithSlack(PreciseMonotonicNanos(), nanos, false);
