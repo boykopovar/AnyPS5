@@ -3418,7 +3418,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
         return Outcome::Skipped;
     }
     const auto spirvBytes = shader.spirv.size() * sizeof(std::uint32_t);
-    const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
+    const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), spirvBytes);
     std::optional<CompileMemory::Background> admission;
     if (!dryRun) {
         admission.emplace(PipelineCompileMemory(), spirvBytes);
