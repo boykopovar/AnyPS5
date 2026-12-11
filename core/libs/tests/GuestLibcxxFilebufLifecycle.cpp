@@ -79,7 +79,10 @@ std::string ReadAll(const char* path) {
     char chunk[64];
     for (;;) {
         const std::size_t got = std::fread(chunk, 1, sizeof(chunk), file);
-        if (got == 0) break;
+        if (got == 0) {
+            Require(std::ferror(file) == 0, "read temporary file for verification");
+            break;
+        }
         content.append(chunk, got);
     }
     std::fclose(file);
