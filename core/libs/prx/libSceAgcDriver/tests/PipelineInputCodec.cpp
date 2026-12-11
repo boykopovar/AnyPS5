@@ -153,14 +153,39 @@ int main() try {
         RequireCodec(static_cast<bool>(out), "could not write the graphics input fixture");
     }
     const auto graphicsContents = ReadPipelineInputs(graphicsFile);
-    if (!graphicsContents.recordErrors || !graphicsContents.skipped.contains("incompatible: graphics recipe format") ||
-        graphicsContents.graphics.size() != 1 ||
+    const auto rejectedOnce = [&](const char* reason) {
+        const auto found = graphicsContents.skipped.find(reason);
+        return found != graphicsContents.skipped.end() && found->second == 1;
+    };
+    if (!graphicsContents.recordErrors || !rejectedOnce("incompatible: graphics recipe format") ||
+        !rejectedOnce("unreadable: malformed graphics recipe") || !rejectedOnce("unreadable: malformed graphics stages") ||
+        !rejectedOnce("unreadable: graphics input id mismatch") || graphicsContents.graphics.size() != 1 ||
         graphicsContents.graphics.front().id != graphics.id || graphicsContents.graphics.front().recipe != graphics.recipe) {
         for (const auto& [reason, count] : graphicsContents.skipped) {
             std::fprintf(stderr, "%s (%llu)\n", reason.c_str(), static_cast<unsigned long long>(count));
         }
         throw std::runtime_error("a rejected graphics record was indexed or hid the valid recipe");
     }
+    const auto olderRecipeFile = root / "older-recipe-inputs";
+    {
+        std::ofstream out(olderRecipeFile, std::ios::binary);
+        for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputGraphics(wrongVersion), EncodePipelineInputGraphics(graphics)}) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        out.close();
+        RequireCodec(static_cast<bool>(out), "could not write the older recipe fixture");
+    }
+    const auto olderRecipe = ReadPipelineInputs(olderRecipeFile);
+    RequireCodec(!olderRecipe.recordErrors && olderRecipe.skipped.contains("incompatible: graphics recipe format") &&
+                 olderRecipe.graphics.size() == 1 && olderRecipe.graphics.front().id == graphics.id,
+                 "a graphics record with another recipe format made the store unusable");
+    unsigned streamedGraphics = 0;
+    const auto streamedGraphicsContents = ReadPipelineInputs(graphicsFile, {}, [&](const PipelineInputGraphics& entry) {
+        RequireCodec(entry.id == graphics.id && entry.recipe == graphics.recipe, "the streamed graphics record changed");
+        ++streamedGraphics;
+    });
+    RequireCodec(streamedGraphics == 1 && streamedGraphicsContents.graphics.empty() && streamedGraphicsContents.validBytes == graphicsContents.validBytes,
+                 "streaming the graphics records changed the valid prefix or retained the recipe");
     for (const bool withPrefix : {false, true}) {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();

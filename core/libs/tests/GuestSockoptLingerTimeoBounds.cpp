@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 
 namespace {
 
@@ -22,6 +23,12 @@ constexpr int ErrorInvalid = 22;
 constexpr int ErrorDomain = 33;
 constexpr int ErrorNotSocket = 38;
 
+#ifdef __APPLE__
+constexpr int LongestHostLinger = 327;
+#else
+constexpr int LongestHostLinger = 65535;
+#endif
+
 struct GuestLinger {
     std::int32_t enabled;
     std::int32_t seconds;
@@ -37,6 +44,18 @@ void Require(bool condition) {
         std::abort();
     }
 }
+
+#ifdef __APPLE__
+template <typename TFunction>
+bool ThrowsRuntimeError(TFunction function) {
+    try {
+        function();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+#endif
 
 void AuditLinger(int descriptor) {
     GuestLinger lingerValue{};
@@ -107,7 +126,13 @@ void AuditLinger(int descriptor) {
     Require(readback.seconds == 12);
 
     lingerValue.enabled = 1;
+#ifdef __APPLE__
     lingerValue.seconds = 65535;
+    Require(ThrowsRuntimeError([&] {
+        setsockopt_nid_postfix(descriptor, SocketLevel, OptionLinger, &lingerValue, sizeof(lingerValue));
+    }));
+#endif
+    lingerValue.seconds = LongestHostLinger;
     *__error_nid_postfix() = 0;
     Require(setsockopt_nid_postfix(descriptor, SocketLevel, OptionLinger, &lingerValue, sizeof(lingerValue)) == 0);
 
@@ -117,7 +142,7 @@ void AuditLinger(int descriptor) {
     Require(getsockopt_nid_postfix(descriptor, SocketLevel, OptionLinger, &readback, &length) == 0);
     Require(length == sizeof(readback));
     Require(readback.enabled == OptionLinger);
-    Require(readback.seconds == 65535);
+    Require(readback.seconds == LongestHostLinger);
 
     lingerValue.enabled = 0;
     lingerValue.seconds = 0;
