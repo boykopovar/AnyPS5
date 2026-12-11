@@ -83,7 +83,7 @@ void Run(AgcDriver::VulkanDevice& device, bool heap, bool lazyFirstPass = false)
     device.WaitIdle();
     for (std::uint32_t iteration = 0u; iteration < guest.size(); ++iteration) {
         const auto expected = iteration % 6u == 0u ? 0xdeadbeefu : iteration % 4u < 2u ? textures[iteration % 2u][0] : 0u;
-        if (lazyFirstPass && guest[iteration].output[0] == 0u) continue;
+        if (lazyFirstPass && expected != 0xdeadbeefu && guest[iteration].output[0] == 0u) continue;
         Require(guest[iteration].output[0] == expected, "bindless resource selection or lifetime failed at " + std::to_string(iteration) + " value=" + std::to_string(guest[iteration].output[0]) + " expected=" + std::to_string(expected));
     }
 }

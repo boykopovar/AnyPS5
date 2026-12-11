@@ -866,6 +866,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
         outcome.lazyFirstLog = first.Finish();
         outcome.lazyRepeated = true;
         lazyFirst.assign(Output.begin(), Output.begin() + groups * threads * 4u);
+        Require(std::all_of(Output.begin() + groups * threads * 4u, Output.end(), [](auto word) { return word == 0xdeadbeefu; }), "bindless heap, lazy: the first dispatch wrote past its output");
         std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
     }
     StderrCapture capture;
@@ -879,7 +880,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.log = capture.Finish();
     outcome.words.assign(Output.begin(), Output.begin() + groups * threads * 4u);
     for (std::size_t word = 0; word < lazyFirst.size(); ++word) {
-        Require(lazyFirst[word] == outcome.words[word] || NullSampleWord(lazyFirst[word]), "bindless heap, lazy: the first dispatch's word " + std::to_string(word) + " is 0x" + Hex(lazyFirst[word]) + ", neither the null sample nor the resolved 0x" + Hex(outcome.words[word]));
+        Require(lazyFirst[word] == outcome.words[word] || (outcome.words[word] != 0xdeadbeefu && NullSampleWord(lazyFirst[word])), "bindless heap, lazy: the first dispatch's word " + std::to_string(word) + " is 0x" + Hex(lazyFirst[word]) + ", neither the null sample nor the resolved 0x" + Hex(outcome.words[word]));
     }
     return outcome;
 }
