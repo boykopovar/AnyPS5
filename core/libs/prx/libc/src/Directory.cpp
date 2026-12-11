@@ -570,9 +570,12 @@ void FreeDirectoryEntries(std::vector<GuestDirectoryEntry*>& entries) {
 }
 
 int APS5_VABI scandir_nid_postfix(const char* path, GuestDirectoryEntry*** namelist, int (APS5_VABI *select)(const GuestDirectoryEntry*), int (APS5_VABI *compar)(const GuestDirectoryEntry* const*, const GuestDirectoryEntry* const*)) {
-    if (path == nullptr || namelist == nullptr) throw std::invalid_argument("scandir: null path or result");
     void* handle = opendir_nid_postfix(path);
     if (handle == nullptr) return -1;
+    if (namelist == nullptr) {
+        closedir_nid_postfix(handle);
+        GuestFault_nid_no_patch(__func__);
+    }
     std::vector<GuestDirectoryEntry*> entries;
     for (;;) {
         errno = 0;
