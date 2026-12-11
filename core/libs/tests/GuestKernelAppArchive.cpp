@@ -647,9 +647,7 @@ int MappingLifecycle(const char* path) {
     Check(shared.address != MapFailed && std::memcmp(shared.address, expected.data(), MapPage * 3) == 0);
     const int upgrade = mprotect_nid_postfix(shared.address, MapPage, 3);
     const int upgradeError = upgrade == 0 ? 0 : *__error_nid_postfix();
-#ifndef __APPLE__
     Check(upgrade == -1 && upgradeError == 13);
-#endif
     Check(mprotect_nid_postfix(shared.address, MapPage, 0) == 0);
     Check(mprotect_nid_postfix(shared.address, MapPage, 1) == 0);
     Check(sceKernelPread(fd, shared.address, 1, 0) == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT));
@@ -1096,9 +1094,7 @@ int MappingTailProtections(const char* directory) {
     auto* tail = static_cast<char*>(mapping.address) + MapPage;
     const int upgrade = mprotect_nid_postfix(tail, MapPage, 3);
     const int upgradeError = upgrade == 0 ? 0 : *__error_nid_postfix();
-#ifndef __APPLE__
     Check(upgrade == -1 && upgradeError == 13);
-#endif
     Check(mprotect_nid_postfix(tail, MapPage, 0) == 0 && mprotect_nid_postfix(tail, MapPage, 1) == 0);
     Check(tail[76] == AppArchiveFixture::Pattern(MapPage + 77).back() && tail[77] == 0);
     Check(sceKernelClose(fd) == 0 && munmap_nid_postfix(mapping.address, MapPage * 2) == 0);

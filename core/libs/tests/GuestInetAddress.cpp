@@ -8,6 +8,12 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -159,16 +165,6 @@ int main() {
     try { __inet_network_nid_postfix(nullptr); } catch (const std::invalid_argument&) { threw = true; }
     Require(threw, "__inet_network null throws");
 
-    auto rejectsRuntime = [](auto&& call, const char* what) {
-        errno = 71;
-        try {
-            call();
-        } catch (const std::runtime_error&) {
-            Require(errno == 71, what);
-            return;
-        }
-        Require(false, what);
-    };
     auto faults = [](auto&& call, const char* exportName, const char* what) {
         errno = 71;
         try {
@@ -187,11 +183,48 @@ int main() {
 
     const auto* badText = reinterpret_cast<const char*>(std::uintptr_t{0x10});
     std::uint32_t out = 0x5a5a5a5a;
-    rejectsRuntime([&] { inet_aton_nid_postfix(badText, &out); }, "inet_aton unreadable text");
+    faults([&] { inet_aton_nid_postfix(badText, &out); }, "inet_aton_nid_postfix", "inet_aton unreadable text faults");
     Require(out == 0x5a5a5a5a, "inet_aton unreadable text preserves out");
-    rejectsRuntime([&] { inet_addr_nid_postfix(badText); }, "inet_addr unreadable text");
-    rejectsRuntime([&] { inet_network_nid_postfix(badText); }, "inet_network unreadable text");
-    rejectsRuntime([&] { __inet_network_nid_postfix(badText); }, "__inet_network unreadable text");
+    faults([&] { inet_addr_nid_postfix(badText); }, "inet_aton_nid_postfix", "inet_addr unreadable text faults");
+    faults([&] { inet_network_nid_postfix(badText); }, "inet_network_nid_postfix", "inet_network unreadable text faults");
+    faults([&] { __inet_network_nid_postfix(badText); }, "inet_network_nid_postfix", "__inet_network unreadable text faults");
+
+    std::size_t page = 0;
+    char* memory = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    page = info.dwPageSize;
+    memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr, "allocate the text pages");
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0, "protect the second page");
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0, "page size");
+    page = static_cast<std::size_t>(size);
+    memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED, "allocate the text pages");
+    Require(mprotect(memory + page, page, PROT_NONE) == 0, "protect the second page");
+#endif
+    char* const pageEnd = memory + page;
+    std::memcpy(pageEnd - 2, "1-", 2);
+    Require(Rejects(pageEnd - 2), "inet_aton stops at the junk before the unreadable page");
+    Require(inet_network_nid_postfix(pageEnd - 2) == 0xffffffffu, "inet_network stops at the junk before the unreadable page");
+    std::memcpy(pageEnd - 3, "10 ", 3);
+    Require(Parses(pageEnd - 3, Network(0, 0, 0, 10)), "inet_aton stops at the space before the unreadable page");
+    Require(inet_addr_nid_postfix(pageEnd - 3) == Network(0, 0, 0, 10), "inet_addr stops at the space before the unreadable page");
+    Require(inet_network_nid_postfix(pageEnd - 3) == 10u, "inet_network stops at the space before the unreadable page");
+    std::memcpy(pageEnd - 3, "1.2", 3);
+    out = 0x5a5a5a5a;
+    faults([&] { inet_aton_nid_postfix(pageEnd - 3, &out); }, "inet_aton_nid_postfix", "inet_aton reads into the unreadable page");
+    Require(out == 0x5a5a5a5a, "inet_aton fault preserves out");
+    faults([&] { inet_network_nid_postfix(pageEnd - 3); }, "inet_network_nid_postfix", "inet_network reads into the unreadable page");
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, 2 * page);
+#endif
 
     return 0;
 }
