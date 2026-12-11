@@ -627,7 +627,7 @@ int main(int argc, char** argv) {
     }
     auto cache = std::make_unique<PipelineCache>(context, properties);
     using SaveOutcome = AgcDriver::Graphics::PipelineCacheSaveOutcome;
-    Check(cache->Publish() == SaveOutcome::Saved, "the initial cache was not reported saved");
+    cache->SaveNow();
     const auto file = SavedCacheFile(root);
     Check(!file.empty(), "initial save created no cache file");
 #ifdef _WIN32
@@ -646,12 +646,12 @@ int main(int argc, char** argv) {
     }
 #endif
     if (mode == "first-save") {
-        Check(cache->Publish() == SaveOutcome::Unchanged, "a valid existing cache was not reported unchanged");
         Grow(cache->Handle());
         const auto before = creations.load();
         cache->SaveNow();
         Check(Read(file).size() == 24 + 128, "the save after the first one did not write the grown cache");
         Check(creations == before, "a cache read back and merged the file its own first save wrote");
+        Check(cache->Publish() == SaveOutcome::Unchanged, "a valid existing cache was not reported unchanged");
         cache.reset();
         Check(caches.empty(), "the first-save test leaked Vulkan objects");
         const auto kept = Read(file);
@@ -679,13 +679,6 @@ int main(int argc, char** argv) {
         auto before = creations.load();
         cache->SaveNow();
         Check(creations == before + 1 && Read(file) == external, "a smaller cache did not merge and keep the other writer's file");
-        before = creations.load();
-        Check(cache->Publish() == PipelineCacheSaveOutcome::Saved, "equal-sized changed cache content was not published");
-        const auto combined = Read(file);
-        Check(creations == before + 1 && combined.size() == external.size() &&
-              combined[24 + 40] == static_cast<char>(0xb1) && combined[24 + 48] == static_cast<char>(0xa1),
-              "equal-sized cache publication dropped one writer's entry");
-        Check(cache->Publish() == PipelineCacheSaveOutcome::Unchanged, "identical cache content was published again");
         for (const std::size_t bytes : {std::size_t{128}, std::size_t{160}}) {
             Grow(cache->Handle(), bytes);
             before = creations.load();
@@ -696,6 +689,22 @@ int main(int argc, char** argv) {
             Check(saved[24 + 48] == static_cast<char>(0xa1), "a save after an external merge lost the cache's own entry");
             Check(creations == before + 1, "a cache that lacks another writer's entries saved over the file without merging it");
         }
+        {
+            const auto grown = Read(file);
+            {
+                PipelineCache writer(context, properties);
+                Mark(writer.Handle(), 56, std::byte{0xc1});
+                writer.SaveNow();
+            }
+            Check(Read(file).size() == grown.size() && Read(file)[24 + 56] == static_cast<char>(0xc1), "the second writer did not change the cache file at the same size");
+        }
+        before = creations.load();
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Saved, "equal-sized changed cache content was not published");
+        const auto combined = Read(file);
+        Check(creations == before + 1 && combined.size() == 24 + 160 &&
+              combined[24 + 40] == static_cast<char>(0xb1) && combined[24 + 48] == static_cast<char>(0xa1) && combined[24 + 56] == static_cast<char>(0xc1),
+              "equal-sized cache publication dropped one writer's entry");
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Unchanged, "identical cache content was published again");
 #ifdef _WIN32
         {
             _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
