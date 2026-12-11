@@ -2151,7 +2151,7 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
                 plan.meshLayerStride = grid->layerStride;
             }
         } else if (state.tessellationCapture == nullptr) {
-            plan.meshLayerStride = std::min(context.meshLimits.maxMeshWorkGroupCount[0], ShaderRecompiler::MeshLayerStrideLimit);
+            plan.meshLayerStride = std::min(MeshDrawRunsAsCompute(context, state) ? context.limits.maxComputeWorkGroupCount[0] : context.meshLimits.maxMeshWorkGroupCount[0], ShaderRecompiler::MeshLayerStrideLimit);
         }
     }
     if (state.stages.tessellation) Require(draw.indexCount % state.stages.tessellation->inputControlPoints == 0, "incomplete tessellation patch");
