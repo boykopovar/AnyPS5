@@ -124,6 +124,18 @@ For an event trace, repeat `--thread <name>` with exact track names to focus the
 Quote a name that contains spaces. This option applies to `aps5-trace-*.json.gz` and uncompressed event traces.
 Use the interval digest without a thread filter for `aps5-summary.jsonl`.
 
+### Investigating missed frame budgets
+
+Run `python tools/trace_digest.py capture.json.gz --budget-ms 16.667 --top 10` for a roughly 60 Hz target.
+Use the target interval for the scene. Add `--json` for the same data under `diagnostics`.
+This requires event timestamps. Summary intervals alone cannot show which scopes overlapped.
+
+1. **Find bursts of slow frames.** Consecutive positive-length frames strictly over budget form a run.
+   Runs are ranked by the sum of their excess milliseconds. Use the start time to locate the burst in
+   `tools/trace_timeline.py`. The last present needs an end marker or matching summary to count as a frame.
+
+`--top` limits the list of runs. Counts cover all positive frame intervals.
+
 ## Shader registers
 
 `APS5_TRACE_SHADER_REGS=all` prints register snapshots for every shader. Set it to a shader code address in hexadecimal to print one shader's registers.

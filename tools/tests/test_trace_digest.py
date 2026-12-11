@@ -65,6 +65,45 @@ def excessive_trace_json(opening, closing):
     raise AssertionError("JSON decoder accepted every bounded nesting probe")
 
 
+class FrameDiagnosticTests(unittest.TestCase):
+    def test_hitch_runs(self):
+        frames = [(i, 0, length, i + 5) for i, length in enumerate([12000, 14000, 10000, 15000])]
+        result = trace_digest.hitch_runs(frames, 10, 1)
+        self.assertEqual((result["over_budget"], result["runs"]), (3, 2))
+        self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
+                                             "peak_ms": 14, "excess_ms": 6}])
+
+    def test_frame_diagnostics(self):
+        with self.assertRaisesRegex(ValueError, "positive frame"):
+            trace_digest.frame_diagnostics(trace_digest.Trace([]), None, 10, 3)
+        trace = trace_digest.Trace(EVENTS)
+        trace.select_threads(["presenter"])
+        result = trace_digest.frame_diagnostics(trace, 40000, 10, 0)
+        self.assertEqual(result["frames"], 3)
+        self.assertEqual(result["over_budget"], 1)
+        self.assertEqual(result["hitches"], [])
+
+    def test_diagnostic_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.json.gz"
+            with gzip.open(path, "wt", encoding="utf8") as output:
+                json.dump(EVENTS + [complete(4, "<a>|b", 0, 5000)], output)
+            for args in ([], ["--budget-ms", "10"], ["--budget-ms", "10", "--json"]):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    trace_digest.main([str(path), *args])
+                if "--json" in args:
+                    self.assertEqual(json.loads(out.getvalue())["diagnostics"]["over_budget"], 1)
+                elif args:
+                    self.assertIn("Frame budget of 10 ms", out.getvalue())
+                else:
+                    self.assertNotIn("Frame budget", out.getvalue())
+            for value in ("0", "-1", "inf", "nan"):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    trace_digest.main([str(path), "--budget-ms", value])
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                trace_digest.main(["interval.jsonl", "--budget-ms", "10"])
+
+
 class TraceWaitAncestryTests(unittest.TestCase):
     def test_digest_classifies_each_slice_once(self):
         events = [complete(1, "Worker.wait" if index % 3 == 0 else "work",
