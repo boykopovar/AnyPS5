@@ -1009,11 +1009,13 @@ void TestFreeGuestPointer() {
 
     {
         TwoPages pages;
-        auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data() + pages.PageSize() - offsetof(LibreSsl3X509Crl, flags));
-        crl->references = 2;
+        auto* const base = pages.Data() + pages.PageSize() - offsetof(LibreSsl3X509Crl, flags);
+        auto* const crl = reinterpret_cast<LibreSsl3X509Crl*>(base);
+        auto* const references = reinterpret_cast<int*>(base + offsetof(LibreSsl3X509Crl, references));
+        *references = 2;
         pages.Protect(1, true);
         X509_CRL_free_nid_postfix(crl);
-        Require(crl->references == 1);
+        Require(*references == 1);
     }
 
     {

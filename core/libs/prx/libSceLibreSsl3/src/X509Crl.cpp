@@ -1672,13 +1672,14 @@ void APS5_VABI X509_CRL_free_nid_postfix(LibreSsl3X509Crl* crl) {
     if (!crl) return;
     int references = 0;
     int savedErrno = errno;
-    const bool readable = GuestCopyIn_nid_no_patch(&references, &crl->references, sizeof(references));
+    auto* const referencesAddress = reinterpret_cast<int*>(reinterpret_cast<std::uint8_t*>(crl) + offsetof(LibreSsl3X509Crl, references));
+    const bool readable = GuestCopyIn_nid_no_patch(&references, referencesAddress, sizeof(references));
     errno = savedErrno;
     if (!readable) GuestFault_nid_no_patch(__func__);
     if (references > 1) {
         const int remaining = references - 1;
         savedErrno = errno;
-        const bool written = GuestCopyOut_nid_no_patch(&crl->references, &remaining, sizeof(remaining));
+        const bool written = GuestCopyOut_nid_no_patch(referencesAddress, &remaining, sizeof(remaining));
         errno = savedErrno;
         if (!written) GuestFault_nid_no_patch(__func__);
         return;
