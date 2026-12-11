@@ -238,7 +238,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.U32(static_cast<std::uint32_t>(state.topology));
     writer.Bool(state.primitiveRestart);
     writer.Bool(state.negativeOneToOne);
-    writer.Bool(state.depthClamp);
+    writer.Raw(state.depthClamp);
     writer.U32(static_cast<std::uint32_t>(state.conservativeRasterization));
     writer.U32(state.cullMode);
     writer.U32(static_cast<std::uint32_t>(state.polygonMode));
@@ -336,7 +336,8 @@ void decodeState(Reader& reader, State& state) {
     state.topology = reader.Enum(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     state.primitiveRestart = reader.Bool();
     state.negativeOneToOne = reader.Bool();
-    state.depthClamp = reader.Bool();
+    state.depthClamp = reader.Raw<RasterDepthClamp>();
+    if (state.depthClamp > RasterDepthClamp::WithClip) reader.Fail();
     state.conservativeRasterization = reader.Enum(VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT);
     state.cullMode = reader.U32();
     state.polygonMode = reader.Enum(VK_POLYGON_MODE_POINT);
@@ -1800,9 +1801,7 @@ void ReportPipelineJournal() {
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
-    std::array<std::uint32_t, 7> words{properties.vendorID, properties.deviceID, properties.driverVersion, 0u, 0u, 0u, 0u};
-    static_assert(VK_UUID_SIZE == 16);
-    std::memcpy(words.data() + 3, properties.pipelineCacheUUID, VK_UUID_SIZE);
+    const std::array<std::uint32_t, 3> words{properties.vendorID, properties.deviceID, properties.driverVersion};
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 
