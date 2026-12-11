@@ -145,6 +145,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvAlu/SpirvAluEmitterRegisters.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvFlowEmitter.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvImageEmitter.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvOutline.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvModuleEmitter.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvBdaLookup.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvBdaFault.cpp
@@ -504,6 +505,25 @@ function(add_shader_recompiler target runtimeTarget)
         if(MINGW)
             target_link_libraries(shader_special_registers_tests PRIVATE libc)
             set_tests_properties(shader_special_registers PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+    if(BUILD_TESTING AND NOT TARGET shader_f16_min_max_key_domain_tests)
+        add_test_executable(shader_f16_min_max_key_domain_tests
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/F16MinMaxKeyDomainTests.cpp")
+        target_link_libraries(shader_f16_min_max_key_domain_tests PRIVATE ${target} ${runtimeTarget})
+        target_include_directories(shader_f16_min_max_key_domain_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Translation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/IntermediateRepresentation/include"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/RdnaDecoder/include")
+        set_target_properties(shader_f16_min_max_key_domain_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(shader_f16_min_max_key_domain_tests)
+        add_test(NAME shader_f16_min_max_key_domain COMMAND shader_f16_min_max_key_domain_tests)
+        set_tests_properties(shader_f16_min_max_key_domain PROPERTIES TIMEOUT 20)
+        if(MINGW)
+            target_link_libraries(shader_f16_min_max_key_domain_tests PRIVATE libc)
+            set_tests_properties(shader_f16_min_max_key_domain PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()
