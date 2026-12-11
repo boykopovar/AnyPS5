@@ -1,6 +1,8 @@
 import argparse
+import errno
 import html
 import json
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -215,7 +217,19 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError) as error:
         print(f"sanitizer_report: {error}", file=sys.stderr)
         return 2
-    sys.stdout.write(output)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 1 if failing else 0
 
 
