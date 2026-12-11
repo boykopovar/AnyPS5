@@ -1116,13 +1116,13 @@ void* NewPolicyMappings(std::span<const unsigned char> value) {
     std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> mappings(allocated, FreePolicyMappings);
     while (!body.empty()) {
         if (EndsDefiniteContent(body)) return nullptr;
-        PolicyMappingValue* mapping = NewPolicyMapping(body);
+        std::unique_ptr<PolicyMappingValue, void (*)(PolicyMappingValue*)> mapping(NewPolicyMapping(body), FreePolicyMapping);
         if (!mapping) return nullptr;
-        if (sk_push_nid_postfix(mappings.get(), mapping) == 0) {
-            FreePolicyMapping(mapping);
+        if (sk_push_nid_postfix(mappings.get(), mapping.get()) == 0) {
             PutError(MallocFailure);
             return nullptr;
         }
+        mapping.release();
     }
     return mappings.release();
 }
