@@ -3,6 +3,7 @@
 #include <nid/NidCompute.hpp>
 #include "SceTypes.hpp"
 #include "prx/libkernel/File/include/KernelStatfs.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <span>
 #include <array>
 #include <cstddef>
@@ -14,18 +15,29 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <source_location>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <winioctl.h>
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <csignal>
+#include <sched.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #endif
 
 static void Require(bool value, std::source_location location = std::source_location::current()) {
@@ -33,6 +45,35 @@ static void Require(bool value, std::source_location location = std::source_loca
         std::fprintf(stderr, "Kernel sys API check failed at line %u\n", location.line());
         std::abort();
     }
+}
+
+#ifdef _WIN32
+static void RemoveLinks(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> links;
+    for (auto entry = std::filesystem::recursive_directory_iterator(root); entry != std::filesystem::recursive_directory_iterator(); ++entry) {
+        const DWORD attributes = GetFileAttributesW(entry->path().c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            links.push_back(entry->path());
+            entry.disable_recursion_pending();
+        }
+    }
+    for (const auto& path : links) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        Require((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? RemoveDirectoryW(path.c_str()) != FALSE : DeleteFileW(path.c_str()) != FALSE);
+    }
+}
+#endif
+
+static std::error_code MakeLink(const std::filesystem::path& target, const std::filesystem::path& link, bool directory) {
+    std::error_code error;
+#ifdef _WIN32
+    const DWORD flags = (directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if (!CreateSymbolicLinkW(link.c_str(), target.c_str(), flags)) error.assign(static_cast<int>(GetLastError()), std::system_category());
+#else
+    if (directory) std::filesystem::create_directory_symlink(target, link, error);
+    else std::filesystem::create_symlink(target, link, error);
+#endif
+    return error;
 }
 
 static void* LoadLibraryFile(const std::filesystem::path& path) {
@@ -69,7 +110,7 @@ static Function LoadFunction(void* module, const char* name, bool patched, const
 
 int main(int argc, char** argv) {
     Require(argc == 4);
-    const auto directory = std::filesystem::absolute(argv[1]);
+    const auto directory = std::filesystem::absolute(ArgumentPath(argv, 1));
     const bool patched = std::strcmp(argv[2], "patched") == 0;
     const std::string test = argv[3];
     auto* sys = LoadLibraryFile(directory / "libkernel_sys.prx");
@@ -79,7 +120,7 @@ int main(int argc, char** argv) {
     const auto open = LoadFunction<int (APS5_VABI*)(const char*, int, int)>(kernel, "open", patched);
     const auto close = LoadFunction<int (APS5_VABI*)(int)>(kernel, "close", patched);
     const auto stat = LoadFunction<std::int64_t (APS5_VABI*)(const char*, FileStat*)>(kernel, "stat", patched);
-    const auto root = std::filesystem::path("anyps5-kernel-sys-paths-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto root = std::filesystem::path("anyps5-kernel-sys-paths-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root));
     const auto path = (root / "data").string();
     { std::ofstream stream(path); stream << "data"; Require(stream.good()); }
@@ -161,8 +202,101 @@ int main(int argc, char** argv) {
         Require(update(-1, nullptr, invalid) == -1 && *error() == 22);
         invalid[0].tv_usec = 1000000;
         Require(update(base, "data", invalid) == -1 && *error() == 22);
+        const auto* unreadableTimes = reinterpret_cast<const KernelTimeval*>(1);
+        Require(update(base, "data", unreadableTimes) == -1 && *error() == 14);
+        Require(update(-100, path.c_str(), unreadableTimes) == -1 && *error() == 14);
         Require(update(base, "data", nullptr) == 0);
         Require(stat(path.c_str(), &info) == 0 && info.st_mtim.tv_sec > 1000000001);
+    } else if (test == "readlink_limits" || test == "readlinkat_limits") {
+        const auto read = LoadFunction<std::int64_t (APS5_VABI*)(const char*, char*, std::size_t)>(sys, "readlink", patched);
+        const auto readAt = LoadFunction<std::int64_t (APS5_VABI*)(int, const char*, char*, std::size_t)>(sys, "readlinkat", patched);
+        Require(std::filesystem::create_directory(root / "end"));
+        const std::error_code setupError = MakeLink("end", root / "p33", true);
+#ifdef _WIN32
+        if (setupError.value() == ERROR_PRIVILEGE_NOT_HELD || setupError == std::errc::permission_denied) {
+            std::fputs("SKIP: Windows symbolic-link privileges unavailable\n", stderr);
+            skipped = true;
+        } else
+#endif
+        {
+            Require(!setupError);
+            for (int index = 32; index > 0; --index)
+                Require(!MakeLink("p" + std::to_string(index + 1), root / ("p" + std::to_string(index)), true));
+            constexpr char target[] = "target-not-followed";
+            Require(!MakeLink(target, root / "end" / "leaf", false));
+            Require(!MakeLink("cycle", root / "end" / "cycle", false));
+            const auto call = [&](int variant, const std::string& suffix, char* output, std::size_t size) {
+                const auto relative = (root / suffix).generic_string();
+                switch (variant) {
+                case 0: return read(relative.c_str(), output, size);
+                case 1: return readAt(base, suffix.c_str(), output, size);
+                case 2: return readAt(-100, relative.c_str(), output, size);
+                default: return readAt(-1, ("/" + relative).c_str(), output, size);
+                }
+            };
+            std::array<char, 64> output{};
+            for (int variant = test == "readlinkat_limits" ? 1 : 0; variant < (test == "readlinkat_limits" ? 4 : 1); ++variant) {
+                for (const auto* prefix : {"p3/", "p2/"}) {
+                    output.fill('z');
+                    Require(call(variant, std::string(prefix) + "leaf", output.data(), output.size()) == sizeof(target) - 1);
+                    Require(std::memcmp(output.data(), target, sizeof(target) - 1) == 0);
+                    Require(output[sizeof(target) - 1] == 'z');
+                    Require(call(variant, std::string(prefix) + "cycle", output.data(), output.size()) == 5);
+                    Require(std::memcmp(output.data(), "cycle", 5) == 0);
+                }
+                output.fill('z');
+                const auto result = call(variant, "p1/leaf", output.data(), output.size());
+                if (result != -1 || *error() != 62)
+                    std::fprintf(stderr, "Expected ELOOP after 33 prefix links; variant %d returned %lld, errno %d\n", variant, static_cast<long long>(result), *error());
+                Require(result == -1 && *error() == 62);
+                for (const auto value : output) Require(value == 'z');
+                Require(call(variant, "p1/leaf", nullptr, 0) == -1 && *error() == 62);
+                Require(call(variant, "p1/leaf", nullptr, 1) == -1 && *error() == 62);
+                Require(call(variant, "p1/missing", output.data(), output.size()) == -1 && *error() == 62);
+                Require(call(variant, "p2/missing", output.data(), output.size()) == -1 && *error() == 2);
+            }
+        }
+    } else if (test == "readlink_remounts") {
+#ifdef __linux__
+        const auto read = LoadFunction<std::int64_t (APS5_VABI*)(const char*, char*, std::size_t)>(sys, "readlink", patched);
+        const auto unshares = [] {
+            const pid_t child = fork();
+            if (child == 0) _exit(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0 ? 0 : 1);
+            int status = 0;
+            return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        };
+        if (!unshares()) {
+            std::fputs("SKIP: unprivileged user and mount namespaces unavailable\n", stderr);
+            skipped = true;
+        } else {
+            Require(std::filesystem::create_directory(root / "end"));
+            Require(!MakeLink("end", root / "p31", true));
+            for (int index = 30; index > 0; --index)
+                Require(!MakeLink("p" + std::to_string(index + 1), root / ("p" + std::to_string(index)), true));
+            Require(!MakeLink("cycle", root / "end" / "cycle", false));
+            const pid_t churn = fork();
+            Require(churn >= 0);
+            if (churn == 0) {
+                prctl(PR_SET_PDEATHSIG, SIGKILL);
+                while (unshares()) {}
+                _exit(1);
+            }
+            const auto path = (root / "p1" / "cycle").generic_string();
+            std::array<char, 16> output{};
+            int failures = 0;
+            for (int call = 0; call < 20000; ++call)
+                if (read(path.c_str(), output.data(), output.size()) != 5) ++failures;
+            int status = 0;
+            const bool churning = waitpid(churn, &status, WNOHANG) == 0;
+            kill(churn, SIGKILL);
+            waitpid(churn, &status, 0);
+            if (failures != 0) std::fprintf(stderr, "readlink through 31 links failed %d of 20000 times while mount namespaces were created\n", failures);
+            Require(churning && failures == 0);
+        }
+#else
+        std::fputs("SKIP: mount namespaces are Linux only\n", stderr);
+        skipped = true;
+#endif
     } else if (test == "symlinkat") {
         const auto link = LoadFunction<int (APS5_VABI*)(const char*, int, const char*)>(sys, "symlinkat", patched);
         *error() = 71;
@@ -230,6 +364,9 @@ int main(int argc, char** argv) {
         Require(false);
     }
     Require(close(file) == 0 && close(base) == 0);
+#ifdef _WIN32
+    RemoveLinks(root);
+#endif
     std::filesystem::remove_all(root);
     return skipped ? 77 : 0;
 }

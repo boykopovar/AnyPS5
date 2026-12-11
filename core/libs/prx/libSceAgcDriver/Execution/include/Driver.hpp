@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <span>
 #include <cstddef>
+#include <exception>
+#include <utility>
+#include <vector>
 #include "SceTypes.hpp"
 #include "SceShaders.hpp"
 
@@ -20,10 +23,35 @@ struct AwaitedWait {
     std::uint32_t bytes = 0;
 };
 
+struct RetiredOwners {
+    std::uint64_t color = 0;
+    std::uint64_t depthOwners = 0;
+    std::uint64_t depthSurfaces = 0;
+    std::uint64_t depthPlanes = 0;
+};
+
+struct WorkCounters {
+    std::uint64_t draws = 0;
+    std::uint64_t dispatches = 0;
+    std::uint64_t stampedBatches = 0;
+    std::uint64_t stampedNanoseconds = 0;
+    bool batchStamps = false;
+};
+
 }
 
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes);
+extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure);
+extern "C" void AgcDriverGpuOwnedRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::exception_ptr* failure);
+extern "C" void AgcDriverResidentOwnersOver_nid_no_patch(std::uint64_t address, std::size_t bytes, bool gpuOnly, std::size_t* owners, std::exception_ptr* failure);
+extern "C" void AgcDriverGuestMemoryChangedSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed, std::uint64_t* generation, std::exception_ptr* failure);
+extern "C" void AgcDriverRetireGpuOwners_nid_no_patch(std::uint64_t address, std::size_t bytes, AgcDriver::RetiredOwners* retired, std::exception_ptr* failure);
+extern "C" void AgcDriverOmitGpuOwnersForTest_nid_no_patch(bool omit);
+extern "C" void AgcDriverGuestMemoryTransaction_nid_no_patch(void (*body)(void* context), void* context, std::exception_ptr* failure);
+extern "C" void AgcDriverSetGuestMemoryTransactionHookForTest_nid_no_patch(void (*hook)());
 extern "C" void AgcDriverWaitIdle_nid_postfix();
+extern "C" void AgcDriverResetReplayQueueState_nid_no_patch();
+extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds);
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords);
 extern "C" void AgcDriverUseGcnShaders_nid_postfix();
 extern "C" void AgcDriverRaiseWorkerThreadPriority_nid_postfix(const char* role);
@@ -36,11 +64,17 @@ extern "C" void AgcDriverSuspendPoint_nid_postfix();
 extern "C" void AgcDriverSerialProgress_nid_postfix(std::uint64_t* accepted, std::uint64_t* completed);
 extern "C" bool AgcDriverHoldSettled_nid_postfix(std::int64_t milliseconds);
 extern "C" void AgcDriverReleaseSettled_nid_postfix();
+extern "C" bool AgcDriverSettledHeld_nid_postfix();
 extern "C" bool AgcDriverSettled_nid_postfix();
 extern "C" std::size_t AgcDriverAwaitedWaits_nid_postfix(AgcDriver::AwaitedWait* waits, std::size_t capacity);
+extern "C" void AgcDriverTrackRewindTails_nid_postfix();
+extern "C" bool AgcDriverRewindTailsUnread_nid_postfix();
+extern "C" void AgcDriverCheckFailure_nid_postfix();
 extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix();
 extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
+extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
+extern "C" void AgcDriverRequestBatchStamps_nid_postfix();
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)());
 extern "C" void AgcDriverRegisterShader_nid_postfix(const Shader* shader);
 extern "C" std::uint32_t AgcDriverInstructionWords_nid_postfix(std::span<const std::uint32_t> code, std::uint32_t index);

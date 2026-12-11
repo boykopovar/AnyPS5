@@ -1,5 +1,6 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/CreationMask.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -7,12 +8,16 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -23,36 +28,85 @@
 
 namespace {
 
+constexpr int GuestEnoent = 2;
 constexpr int GuestEfault = 14;
 constexpr int GuestEbusy = 16;
+constexpr int GuestEexist = 17;
 constexpr int GuestEinval = 22;
+constexpr int GuestEnfile = 23;
+constexpr int GuestEmfile = 24;
 constexpr int GuestEnospc = 28;
 constexpr int GuestEagain = 35;
 constexpr int GuestEtimedout = 60;
 constexpr int GuestEoverflow = 84;
+constexpr int GuestOCreat = 0x0200;
+constexpr int GuestOExcl = 0x0800;
+constexpr std::size_t GuestPathMax = 1024;
 constexpr unsigned SemValueMax = 0x7fffffffu;
 constexpr std::size_t SemMax = 30;
 
 struct Ksem {
     std::mutex lock;
     TimedWait::Condition available;
+    std::uint16_t mode = 0;
+    std::uint32_t user = 0;
+    std::uint32_t group = 0;
+    KernelTimespec born{};
+    KernelTimespec accessed{};
+    KernelTimespec changed{};
     unsigned count = 0;
     unsigned waiters = 0;
+    bool named = false;
+    std::atomic<bool> dead{false};
 };
 
 std::mutex g_ksemLock;
 std::map<int, std::shared_ptr<Ksem>> g_ksems;
+std::map<std::string, std::shared_ptr<Ksem>> g_named;
 
 int Fail(int error) {
     *__error_nid_postfix() = error;
     return -1;
 }
 
+KernelTimespec Timestamp() {
+    KernelTimespec now{};
+    clock_gettime_nid_postfix(0, &now);
+    now.tv_nsec -= now.tv_nsec % 1000;
+    return now;
+}
+
+#ifdef ANYPS5_KSEM_TESTING
+std::atomic<void (*)(std::intptr_t)> g_afterFind{nullptr};
+#endif
+
 std::shared_ptr<Ksem> Find(std::intptr_t id) {
     if (id < 0 || id > INT_MAX) return {};
+    std::shared_ptr<Ksem> ksem;
+    {
+        std::lock_guard lock(g_ksemLock);
+        const auto found = g_ksems.find(static_cast<int>(id));
+        if (found == g_ksems.end() || found->second->dead.load()) return {};
+        ksem = found->second;
+    }
+#ifdef ANYPS5_KSEM_TESTING
+    if (const auto hook = g_afterFind.exchange(nullptr)) hook(id);
+#endif
+    return ksem;
+}
+
+std::shared_ptr<Ksem> FindOpen(int descriptor) {
     std::lock_guard lock(g_ksemLock);
-    const auto found = g_ksems.find(static_cast<int>(id));
-    return found != g_ksems.end() ? found->second : std::shared_ptr<Ksem>{};
+    const auto found = g_ksems.find(descriptor);
+    if (found == g_ksems.end()) return {};
+    return found->second;
+}
+
+std::size_t SemaphoreCount() {
+    std::set<const Ksem*> semaphores;
+    for (const auto& entry : g_ksems) semaphores.insert(entry.second.get());
+    for (const auto& entry : g_named) semaphores.insert(entry.second.get());
+    return semaphores.size();
 }
 
 int ReserveDescriptor() {
@@ -61,6 +115,27 @@ int ReserveDescriptor() {
 #else
     return ::open("/dev/null", O_RDONLY | O_CLOEXEC);
 #endif
+}
+
+std::shared_ptr<Ksem> Create(unsigned value, unsigned mode, bool named) {
+    auto ksem = std::make_shared<Ksem>();
+    ksem->count = value;
+    ksem->named = named;
+    ksem->mode = static_cast<std::uint16_t>(mode & ~File::GetCreationMask_nid_no_patch() & 0777);
+    ksem->user = static_cast<std::uint32_t>(getuid_nid_postfix());
+    ksem->group = static_cast<std::uint32_t>(getgid_nid_postfix());
+    ksem->born = ksem->accessed = ksem->changed = Timestamp();
+    return ksem;
+}
+
+int PublishId(std::intptr_t* idp, int descriptor) {
+    const std::intptr_t id = descriptor;
+    return idp != nullptr && GuestCopyOut_nid_no_patch(idp, &id, sizeof(id)) ? 0 : GuestEfault;
+}
+
+int Discard(int descriptor, int error) {
+    close_nid_postfix(descriptor);
+    return Fail(error);
 }
 
 void DescriptorClosed(int descriptor) {
@@ -77,6 +152,8 @@ int Wait(std::intptr_t id, bool once, const KernelTimespec* abstime) {
     const auto ksem = Find(id);
     if (!ksem) return Fail(GuestEinval);
     std::unique_lock lock(ksem->lock);
+    if (ksem->dead.load()) return Fail(GuestEinval);
+    ksem->accessed = Timestamp();
     if (ksem->count == 0) {
         if (once) return Fail(GuestEagain);
         ++ksem->waiters;
@@ -116,12 +193,50 @@ bool IsKsemDescriptor(int descriptor) {
     return g_ksems.count(descriptor) != 0;
 }
 
+void DuplicateKsemDescriptor(int from, int to) {
+    std::lock_guard lock(g_ksemLock);
+    const auto found = g_ksems.find(from);
+    if (found != g_ksems.end()) g_ksems[to] = found->second;
+}
+
+extern "C" bool IsKsemDescriptor_nid_no_patch(int descriptor) {
+    std::lock_guard lock(g_ksemLock);
+    return g_ksems.count(descriptor) != 0;
+}
+
+bool KsemStat(int descriptor, FileStat& status) {
+    const auto ksem = FindOpen(descriptor);
+    if (!ksem) return false;
+    std::lock_guard lock(ksem->lock);
+    status = {};
+    status.st_mode = static_cast<std::uint16_t>(0100000 | ksem->mode);
+    status.st_uid = ksem->user;
+    status.st_gid = ksem->group;
+    status.st_atim = ksem->accessed;
+    status.st_mtim = ksem->born;
+    status.st_ctim = ksem->changed;
+    status.st_birthtim = ksem->born;
+    return true;
+}
+
+bool KsemChangeMode(int descriptor, std::uint16_t mode) {
+    const auto ksem = FindOpen(descriptor);
+    if (!ksem) return false;
+    std::lock_guard lock(ksem->lock);
+    ksem->mode = static_cast<std::uint16_t>(mode & 0777);
+    return true;
+}
+
 #ifdef ANYPS5_KSEM_TESTING
 extern "C" unsigned KsemWaiterCountForTests_nid_no_patch(std::intptr_t id) {
     const auto ksem = Find(id);
     if (!ksem) return 0;
     std::lock_guard lock(ksem->lock);
     return ksem->waiters;
+}
+
+extern "C" void KsemAfterFindForTests_nid_no_patch(void (*hook)(std::intptr_t id)) {
+    g_afterFind.store(hook);
 }
 #endif
 
@@ -131,31 +246,27 @@ int APS5_VABI ksem_init_nid_postfix(std::intptr_t* idp, unsigned int value) {
     if (value > SemValueMax) return Fail(GuestEinval);
     const int descriptor = ReserveDescriptor();
     if (descriptor < 0) return Fail(GuestEnospc);
-    if (idp == nullptr) {
-        close_nid_postfix(descriptor);
-        return Fail(GuestEfault);
-    }
-    *idp = descriptor;
-    auto ksem = std::make_shared<Ksem>();
-    ksem->count = value;
+    if (const int error = PublishId(idp, descriptor)) return Discard(descriptor, error);
+    auto ksem = Create(value, 0770, false);
     {
         std::lock_guard lock(g_ksemLock);
-        if (g_ksems.size() < SemMax) {
+        if (SemaphoreCount() < SemMax) {
             g_ksems[descriptor] = std::move(ksem);
             return 0;
         }
     }
-    close_nid_postfix(descriptor);
-    return Fail(GuestEnospc);
+    return Discard(descriptor, GuestEnospc);
 }
 
 int APS5_VABI ksem_post_nid_postfix(std::intptr_t id) {
     const auto ksem = Find(id);
     if (!ksem) return Fail(GuestEinval);
     std::lock_guard lock(ksem->lock);
+    if (ksem->dead.load()) return Fail(GuestEinval);
     if (ksem->count == SemValueMax) return Fail(GuestEoverflow);
     ++ksem->count;
     ksem->available.NotifyOne();
+    ksem->changed = Timestamp();
     return 0;
 }
 
@@ -168,18 +279,23 @@ int APS5_VABI ksem_trywait_nid_postfix(std::intptr_t id) {
 }
 
 int APS5_VABI ksem_timedwait_nid_postfix(std::intptr_t id, const KernelTimespec* abstime) {
-    if (abstime != nullptr && (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000)) return Fail(GuestEinval);
-    return Wait(id, false, abstime);
+    KernelTimespec deadline{};
+    if (abstime != nullptr) {
+        if (!GuestCopyIn_nid_no_patch(&deadline, abstime, sizeof(deadline))) return Fail(GuestEfault);
+        if (deadline.tv_nsec < 0 || deadline.tv_nsec >= 1000000000) return Fail(GuestEinval);
+    }
+    return Wait(id, false, abstime != nullptr ? &deadline : nullptr);
 }
 
 int APS5_VABI ksem_getvalue_nid_postfix(std::intptr_t id, int* value) {
     const auto ksem = Find(id);
     if (!ksem) return Fail(GuestEinval);
-    if (value == nullptr) return Fail(GuestEfault);
     int count = 0;
     {
         std::lock_guard lock(ksem->lock);
+        if (ksem->dead.load()) return Fail(GuestEinval);
         count = static_cast<int>(ksem->count);
+        ksem->accessed = Timestamp();
     }
     if (!GuestCopyOut_nid_no_patch(value, &count, sizeof(count))) return Fail(GuestEfault);
     return 0;
@@ -187,12 +303,67 @@ int APS5_VABI ksem_getvalue_nid_postfix(std::intptr_t id, int* value) {
 
 int APS5_VABI ksem_destroy_nid_postfix(std::intptr_t id) {
     const auto ksem = Find(id);
-    if (!ksem) return Fail(GuestEinval);
+    if (!ksem || ksem->named) return Fail(GuestEinval);
     {
         std::lock_guard lock(ksem->lock);
+        if (ksem->dead.load()) return Fail(GuestEinval);
         if (ksem->waiters != 0) return Fail(GuestEbusy);
+        ksem->dead = true;
     }
     return close_nid_postfix(static_cast<int>(id));
+}
+
+int APS5_VABI ksem_open_nid_postfix(std::intptr_t* idp, const char* name, int oflag, std::uint16_t mode, unsigned int value) {
+    if ((oflag & ~(GuestOCreat | GuestOExcl)) != 0) return Fail(GuestEinval);
+    if (value > SemValueMax) return Fail(GuestEinval);
+    const bool named = name != nullptr;
+    const int descriptor = ReserveDescriptor();
+    if (descriptor < 0) {
+        if (!named) return Fail(GuestEnospc);
+        return Fail(errno == ENFILE ? GuestEnfile : GuestEmfile);
+    }
+    if (const int error = PublishId(idp, descriptor)) return Discard(descriptor, error);
+    std::string path;
+    if (named) {
+        if (const int error = CopyGuestString_nid_no_patch(name, GuestPathMax, path)) return Discard(descriptor, error);
+        if (path.empty() || path.front() != '/') return Discard(descriptor, GuestEinval);
+    }
+    const int error = [&] {
+        std::lock_guard lock(g_ksemLock);
+        std::shared_ptr<Ksem> ksem;
+        const auto found = named ? g_named.find(path) : g_named.end();
+        if (found != g_named.end()) {
+            if ((oflag & (GuestOCreat | GuestOExcl)) == (GuestOCreat | GuestOExcl)) return GuestEexist;
+            ksem = found->second;
+        } else {
+            if (named && (oflag & GuestOCreat) == 0) return GuestEnoent;
+            if (SemaphoreCount() >= SemMax) return named ? GuestEnfile : GuestEnospc;
+            ksem = Create(value, mode, named);
+            if (named) g_named.emplace(path, ksem);
+        }
+        g_ksems[descriptor] = std::move(ksem);
+        return 0;
+    }();
+    return error == 0 ? 0 : Discard(descriptor, error);
+}
+
+int APS5_VABI ksem_close_nid_postfix(std::intptr_t id) {
+    const auto ksem = Find(id);
+    if (!ksem || !ksem->named) return Fail(GuestEinval);
+    {
+        std::lock_guard lock(g_ksemLock);
+        const auto found = g_ksems.find(static_cast<int>(id));
+        if (found == g_ksems.end() || found->second != ksem) return Fail(GuestEinval);
+        g_ksems.erase(found);
+    }
+    return close_nid_postfix(static_cast<int>(id));
+}
+
+int APS5_VABI ksem_unlink_nid_postfix(const char* name) {
+    std::string path;
+    if (const int error = CopyGuestString_nid_no_patch(name, GuestPathMax, path)) return Fail(error);
+    std::lock_guard lock(g_ksemLock);
+    return g_named.erase(path) != 0 ? 0 : Fail(GuestEnoent);
 }
 
 }

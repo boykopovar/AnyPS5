@@ -33,12 +33,16 @@ int APS5_VABI sceOpusDecDecode(void* state, const std::uint8_t* data, int bytes,
 
 int APS5_VABI sceOpusDecDestroy(void* state) { return library.Destroy(state); }
 
-int APS5_VABI sceOpusDecCancel() {
+int APS5_VABI sceOpusDecCancel(void* argument1) {
+    if (argument1 == nullptr) return static_cast<int>(ErrorBase);
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceOpusDecCreate() {
+int APS5_VABI sceOpusDecCreate(void* argument1, std::int32_t argument2, std::int32_t argument3) {
+    if (argument1 == nullptr) return static_cast<int>(ErrorBase);
+    if (argument2 != 8000 && argument2 != 12000 && argument2 != 16000 && argument2 != 24000 && argument2 != 48000) return static_cast<int>(ErrorBase + 0x2);
+    if (argument3 != 1 && argument3 != 2) return static_cast<int>(ErrorBase + 0x3);
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -84,87 +88,117 @@ int APS5_VABI sceOpusDecDecodeWithPriorityAndTimeout(void* state, const std::uin
 
 extern "C" {
 
-int APS5_VABI sceOpusDecGetAjmContext() {
+int APS5_VABI sceOpusDecGetAjmContext(const void* state, std::uint32_t* ajmContext) {
+    if (state == nullptr) return static_cast<int>(ErrorBase);
+    if (ajmContext == nullptr) return 0;
     NotImplemented_nid_no_patch(__func__);
 }
 
 }
+
+namespace {
+
+int CheckMultistreamCreate(std::int32_t sampleRate, std::uint32_t channels, std::uint32_t streams, std::uint32_t coupledStreams) {
+    if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return static_cast<int>(ErrorBase + 0x2);
+    if (channels - 1 >= 12) return static_cast<int>(ErrorBase + 0x3);
+    if (streams - 1 >= 12) return static_cast<int>(ErrorBase + 0x16);
+    if (coupledStreams > streams) return static_cast<int>(ErrorBase + 0x17);
+    if (streams + coupledStreams > 12) return static_cast<int>(ErrorBase + 0x3);
+    return 0;
+}
+
+int CheckMultistreamDecode(const void* state, const void* data, std::uint32_t bytes, const void* pcm, std::int32_t capacity) {
+    if (state == nullptr) return static_cast<int>(ErrorBase);
+    if (data == nullptr && bytes != 0) return static_cast<int>(ErrorBase + 0x6);
+    if (bytes > 0x1f4b) return static_cast<int>(ErrorBase + 0x7);
+    if (pcm == nullptr) return static_cast<int>(ErrorBase + 0x8);
+    if (capacity <= 0) return static_cast<int>(ErrorBase + 0x9);
+    return 0;
+}
+
+int CheckMultistreamDecode(const void* state, const void* data, std::uint32_t bytes, const void* pcm, std::int32_t capacity, std::int32_t priority) {
+    if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity)) return result;
+    if (priority < 20 || priority > 100) return static_cast<int>(ErrorBase + 0xa);
+    return 0;
+}
+
+} // namespace
 
 extern "C" {
 
-int APS5_VABI libSceOpusDecUnknown__minus_NcPFjTj5zU_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("-NcPFjTj5zU", libSceOpusDecUnknown__minus_NcPFjTj5zU_nid_no_patch);
+int APS5_VABI sceOpusMultistreamDecInitialize(std::uint32_t* context) { return library.Initialize(context); }
 
-int APS5_VABI libSceOpusDecUnknown_EF6FftzF33M_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("EF6FftzF33M", libSceOpusDecUnknown_EF6FftzF33M_nid_no_patch);
+int APS5_VABI sceOpusMultistreamDecTerminate(const std::uint32_t* context) { return library.Terminate(context); }
 
-int APS5_VABI libSceOpusDecUnknown_I1ugumHd0_plus_A_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceOpusMultistreamDecGetSize(std::int32_t channels, std::int32_t streams, std::int32_t coupledStreams) {
+    if (channels < 1 || channels > 12) return static_cast<int>(ErrorBase + 0x03);
+    if (streams < 1 || streams > 12) return static_cast<int>(ErrorBase + 0x16);
+    if (static_cast<std::uint32_t>(coupledStreams) > static_cast<std::uint32_t>(streams)) return static_cast<int>(ErrorBase + 0x17);
+    if (static_cast<std::uint32_t>(streams) + static_cast<std::uint32_t>(coupledStreams) >= 13) return static_cast<int>(ErrorBase + 0x03);
+    return 0x290;
 }
-APS5_EXPORT("I1ugumHd0+A", libSceOpusDecUnknown_I1ugumHd0_plus_A_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_JZapTsLx0j0_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecCreate(void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t, std::uint32_t streams, std::uint32_t coupledStreams) {
+    if (state == nullptr) return static_cast<int>(ErrorBase);
+    if (const int result = CheckMultistreamCreate(sampleRate, channels, streams, coupledStreams)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("JZapTsLx0j0", libSceOpusDecUnknown_JZapTsLx0j0_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_VsujeTF0_plus_xk_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecCreateEx(const void* context, void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t, std::uint32_t streams, std::uint32_t coupledStreams) {
+    if (context == nullptr || state == nullptr) return static_cast<int>(ErrorBase);
+    if (const int result = CheckMultistreamCreate(sampleRate, channels, streams, coupledStreams)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("VsujeTF0+xk", libSceOpusDecUnknown_VsujeTF0_plus_xk_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_ZBx02KtHz2Y_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecDecode(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity) {
+    if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("ZBx02KtHz2Y", libSceOpusDecUnknown_ZBx02KtHz2Y_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecDecodeFloat(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity) {
+    if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("ark0tPj4meI", libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_ct42RpB2CaM_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecDecodeWithPriority(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
+    if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("ct42RpB2CaM", libSceOpusDecUnknown_ct42RpB2CaM_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_eJQx7Emrwb0_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriority(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
+    if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("eJQx7Emrwb0", libSceOpusDecUnknown_eJQx7Emrwb0_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_ewfq1d5iJhU_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecDecodeWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
+    if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("ewfq1d5iJhU", libSceOpusDecUnknown_ewfq1d5iJhU_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_gMazl3u8Y40_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority) {
+    if (const int result = CheckMultistreamDecode(state, data, bytes, pcm, capacity, priority)) return result;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("gMazl3u8Y40", libSceOpusDecUnknown_gMazl3u8Y40_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_jXVNwfmd1II_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecDestroy(void* state) {
+    if (state == nullptr) return static_cast<int>(ErrorBase);
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("jXVNwfmd1II", libSceOpusDecUnknown_jXVNwfmd1II_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_lFTdHt_minus_AuKU_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecCancel(void* state) {
+    if (state == nullptr) return static_cast<int>(ErrorBase);
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("lFTdHt-AuKU", libSceOpusDecUnknown_lFTdHt_minus_AuKU_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_sr25irrwGBI_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecCtl(void* state) {
+    if (state == nullptr) return static_cast<int>(ErrorBase);
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("sr25irrwGBI", libSceOpusDecUnknown_sr25irrwGBI_nid_no_patch);
 
-int APS5_VABI libSceOpusDecUnknown_ygCoF49g3F0_nid_no_patch() {
+int APS5_VABI sceOpusMultistreamDecGetAjmContext(const void* state, std::uint32_t* ajmContext) {
+    if (state == nullptr) return static_cast<int>(ErrorBase);
+    if (ajmContext == nullptr) return 0;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("ygCoF49g3F0", libSceOpusDecUnknown_ygCoF49g3F0_nid_no_patch);
 
 }

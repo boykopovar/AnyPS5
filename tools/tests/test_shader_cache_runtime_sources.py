@@ -40,9 +40,13 @@ class Fixture:
         header.write_text('struct FixtureThreadLocal {};\n', encoding='utf-8')
         slot = root / 'core/libs/prx/libc/include/HostThreadSlot.hpp'
         slot.write_text('struct FixtureThreadSlot {};\n', encoding='utf-8')
+        (header.parent / 'HostThread.hpp').write_text('struct FixtureHostThread {};\n', encoding='utf-8')
         shared = root / 'core/libs/prx/libc/include/general/AtomicSharedPtr.hpp'
         shared.parent.mkdir(parents=True)
         shared.write_text('struct FixtureAtomicSharedPtr {};\n', encoding='utf-8')
+        remove_tree = root / 'core/libs/prx/libc/include/RemoveTree.hpp'
+        remove_tree.parent.mkdir(parents=True, exist_ok=True)
+        remove_tree.write_text('struct FixtureRemoveTree {};\n', encoding='utf-8')
         self.guard = root / 'driver.cpp'
         self.guard.write_text('int fixture_driver;\n', encoding='utf-8')
         compiler = root / ('compiler.cmd' if os.name == 'nt' else 'compiler')
@@ -65,7 +69,6 @@ set(CMAKE_CXX_STANDARD_COMPUTED_DEFAULT 17)
 set(CMAKE_CXX_EXTENSIONS_COMPUTED_DEFAULT ON)
 set(CMAKE_CXX_COMPILE_FEATURES cxx_std_20)
 project(ShaderCacheSourceFixture LANGUAGES CXX)
-set(CMAKE_BUILD_TYPE Release)
 set(ANYPS5_ENABLE_SPIRV_TOOLS {mode})
 set(ANYPS5_USE_SYSTEM_DEPS ON)
 set(ANYPS5_SYSTEM_DEPS_STAMP fixture)
@@ -78,17 +81,20 @@ include("${{CMAKE_CURRENT_SOURCE_DIR}}/core/shader/recompiler/CMakeLists.txt")
 add_shader_recompiler(shader_recompiler_probe fixture_runtime GUARD_SOURCES "${{CMAKE_CURRENT_SOURCE_DIR}}/driver.cpp")
 get_target_property(runtimeSources shader_recompiler_probe SOURCES)
 list(JOIN runtimeSources "\\n" runtimeSources)
-file(WRITE "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources.txt" "${{runtimeSources}}\\n")
+file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources-$<CONFIG>.txt" CONTENT "${{runtimeSources}}\\n")
 ''', encoding='utf-8')
         self.configure()
 
-    def configure(self, flags=''):
-        result = subprocess.run([CMAKE, '-S', str(self.root), '-B', str(self.build), '-G', 'Ninja', f'-DCMAKE_CXX_FLAGS={flags}'],
+    def cmake_configure(self, build, generator, *options):
+        result = subprocess.run([CMAKE, '-S', str(self.root), '-B', str(build), '-G', generator, *options],
                                 capture_output=True, encoding='utf-8', errors='replace', timeout=120)
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
         if (self.root / 'compiler-invoked').exists():
             raise AssertionError('The generator fixture invoked a compiler: ' + (self.root / 'compiler-invoked').read_text(encoding='utf-8'))
+
+    def configure(self, flags=''):
+        self.cmake_configure(self.build, 'Ninja', '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_CXX_FLAGS={flags}')
         self.generated = self.build / 'shader_recompiler_probe_generated'
         self.listing = self.generated / 'sources.txt'
         ninja = (self.build / 'build.ninja').read_text(encoding=select_tests.Build(self.build).encoding)
@@ -162,7 +168,7 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
             with self.subTest(spirv_tools=enabled):
                 fixture = self.fixture(enabled)
                 generated = fixture.generated / 'ShaderCacheVersion.cpp'
-                selected = {Path(line) for line in (fixture.build / 'runtime-sources.txt').read_text(encoding='utf-8').splitlines()}
+                selected = {Path(line) for line in (fixture.build / 'runtime-sources-Release.txt').read_text(encoding='utf-8').splitlines()}
                 self.assertEqual(set(fixture.compiled), selected)
                 self.assertNotIn(generated, fixture.sources())
                 self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - {generated})
@@ -242,6 +248,32 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         fixture = self.fixture()
         fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
         self.assertIn('has not been reviewed', fixture.version(False))
+
+    def test_multi_config_builds_separate_versions(self):
+        fixture = self.fixture()
+        build = fixture.root / 'multi-config'
+        debug_flags = '-DCMAKE_CXX_FLAGS_DEBUG="-DSHADER_CACHE_HEADER=<vector>"'
+        fixture.cmake_configure(build, 'Ninja Multi-Config', '-DCMAKE_CONFIGURATION_TYPES=Debug;Release',
+                                f'{debug_flags} -DSHADER_CACHE_FIXTURE=1',
+                                '-DCMAKE_CXX_FLAGS_RELEASE=-DSHADER_CACHE_FIXTURE=2')
+
+        def build_version(configuration):
+            sources = (build / f'runtime-sources-{configuration}.txt').read_text(encoding='utf-8').splitlines()
+            output = next(Path(source) for source in sources if Path(source).name == 'ShaderCacheVersion.cpp')
+            result = subprocess.run([CMAKE, '--build', str(build), '--config', configuration,
+                                     '--target', output.relative_to(build).as_posix()],
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            version = re.search(r'SourceVersion = 0x([0-9a-f]+)ull', output.read_text(encoding='utf-8')).group(1)
+            return output, version
+
+        debug_output, debug_version = build_version('Debug')
+        release_output, release_version = build_version('Release')
+        self.assertNotEqual(debug_version, release_version)
+        self.assertNotEqual(debug_output, release_output)
+        fixture.cmake_configure(build, 'Ninja Multi-Config', f'{debug_flags} -DSHADER_CACHE_FIXTURE=3')
+        self.assertNotEqual(build_version('Debug')[1], debug_version)
+        self.assertEqual(build_version('Release')[1], release_version)
 
 
 def iter_test_cases(suite):

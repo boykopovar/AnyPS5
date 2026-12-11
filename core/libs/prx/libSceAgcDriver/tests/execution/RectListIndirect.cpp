@@ -13,8 +13,10 @@
 #include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -72,12 +74,9 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-std::vector<std::uint32_t> DrawRectangles() {
+std::vector<std::uint32_t> RectListCommands() {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
-    const auto slotVertex = reinterpret_cast<std::uintptr_t>(SlotVertexCode.data());
-    const auto indices = reinterpret_cast<std::uintptr_t>(Indices.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
-    const auto records = reinterpret_cast<std::uintptr_t>(Records);
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x2000},
         {0x1b6, 0}, {0x207, 0x01200000}, {0x200, 0}, {0x203, 0x800},
@@ -108,38 +107,87 @@ std::vector<std::uint32_t> DrawRectangles() {
     Append(commands, 0x79, {0x24a, 0});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
+    return commands;
+}
+
+void SetRectListTarget(std::vector<std::uint32_t>& commands, const std::array<std::byte, 1024>& memory) {
+    const auto color = reinterpret_cast<std::uintptr_t>(memory.data());
+    Append(commands, 0x69, {0x318, static_cast<std::uint32_t>(color >> 8u)});
+    Append(commands, 0x69, {0x390, static_cast<std::uint32_t>(color >> 40u)});
+}
+
+std::vector<std::uint32_t> DrawRectangles() {
+    const auto slotVertex = reinterpret_cast<std::uintptr_t>(SlotVertexCode.data());
+    const auto indices = reinterpret_cast<std::uintptr_t>(Indices.data());
+    const auto records = reinterpret_cast<std::uintptr_t>(Records);
+    auto commands = RectListCommands();
     Append(commands, 0x11, {1, static_cast<std::uint32_t>(records), static_cast<std::uint32_t>(records >> 32u)});
-    const auto target = [&](std::array<std::byte, 1024>& memory) {
-        const auto color = reinterpret_cast<std::uintptr_t>(memory.data());
-        Append(commands, 0x69, {0x318, static_cast<std::uint32_t>(color >> 8u)});
-        Append(commands, 0x69, {0x390, static_cast<std::uint32_t>(color >> 40u)});
-    };
-    target(DirectMemory);
+    SetRectListTarget(commands, DirectMemory);
     Append(commands, 0x2d, {3, 2});
-    target(IndirectMemory);
+    SetRectListTarget(commands, IndirectMemory);
     Append(commands, 0x24, {0, 0, 0, 2});
-    target(EmptyMemory);
+    SetRectListTarget(commands, EmptyMemory);
     Append(commands, 0x24, {16, 0, 0, 2});
     Append(commands, 0x76, {0xc8, static_cast<std::uint32_t>(slotVertex >> 8u)});
     Append(commands, 0x76, {0xc9, static_cast<std::uint32_t>(slotVertex >> 40u)});
-    target(DirectInstancedMemory);
+    SetRectListTarget(commands, DirectInstancedMemory);
     Append(commands, 0x2f, {2});
     Append(commands, 0x2d, {6, 2});
     Append(commands, 0x2f, {1});
-    target(IndirectInstancedMemory);
+    SetRectListTarget(commands, IndirectInstancedMemory);
     Append(commands, 0x24, {32, 0, 0, 2});
     Append(commands, 0x2a, {0});
-    target(DirectIndexedMemory);
+    SetRectListTarget(commands, DirectIndexedMemory);
     Append(commands, 0x27, {6, static_cast<std::uint32_t>(indices), static_cast<std::uint32_t>(indices >> 32u), 6, 0});
     Append(commands, 0x26, {static_cast<std::uint32_t>(indices), static_cast<std::uint32_t>(indices >> 32u)});
     Append(commands, 0x13, {6});
-    target(IndirectIndexedMemory);
+    SetRectListTarget(commands, IndirectIndexedMemory);
     Append(commands, 0x25, {48, 0, 0, 0});
     return commands;
 }
 
 std::size_t Covered(const std::array<std::byte, 1024>& memory) {
     return static_cast<std::size_t>(std::count_if(memory.begin(), memory.end(), [](std::byte value) { return value != Kept; }));
+}
+
+void RectListNanRegister() {
+    Require(AgcDriver::Graphics::DrawPipelineEnabled(), "the NaN register test requires the draw finisher");
+    Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+    Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
+    DirectMemory.fill(Kept);
+    IndirectMemory.fill(Kept);
+    constexpr std::uint32_t VsNanToInf = 1u << 8u;
+    constexpr std::uint32_t NaN = std::bit_cast<std::uint32_t>(std::numeric_limits<float>::quiet_NaN());
+    const auto submit = [&](bool overrideFirst) {
+        auto commands = RectListCommands();
+        SetRectListTarget(commands, DirectMemory);
+        Append(commands, 0x69, {0x208, overrideFirst ? VsNanToInf : 0u});
+        Append(commands, 0x76, {0x8c, NaN});
+        Append(commands, 0x2d, {3, 2});
+        SetRectListTarget(commands, IndirectMemory);
+        Append(commands, 0x69, {0x208, overrideFirst ? 0u : VsNanToInf});
+        Append(commands, 0x76, {0x8c, 0u});
+        Append(commands, 0x2d, {3, 2});
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the NaN register draw submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+    };
+    submit(false);
+    Require(Covered(DirectMemory) == 0, "the default NaN draw wrote fragments after the register changed");
+    Require(Covered(IndirectMemory) != 0, "the finite draw with the override did not draw");
+    try {
+        submit(true);
+    } catch (const std::exception& error) {
+        const std::string_view reason = error.what();
+        if (reason.find("rect-list requires finite") == std::string_view::npos) throw;
+        try {
+            AgcDriverShutdown_nid_postfix();
+        } catch (const std::exception& shutdownError) {
+            if (std::string_view(shutdownError.what()) != reason) throw;
+        }
+        return;
+    }
+    throw std::runtime_error("the NaN draw lost its override fault after the register changed");
 }
 
 std::string Slots(const std::array<std::byte, 1024>& memory) {
@@ -164,7 +212,7 @@ void Same(const std::array<std::byte, 1024>& indirect, const std::array<std::byt
     }
 }
 
-void DrawnOnTheGpu() {
+void DrawnOnTheGpu(bool indexedOnTheGpu) {
     const auto counts = AgcDriver::Graphics::IndirectDrawCounts();
     std::string cpu;
     for (std::size_t path = 1; path < counts.size(); ++path) {
@@ -172,11 +220,21 @@ void DrawnOnTheGpu() {
         if (!cpu.empty()) cpu += ", ";
         cpu += std::to_string(counts[path]) + " " + AgcDriver::Graphics::IndirectDrawPathName(static_cast<AgcDriver::Graphics::IndirectDrawPath>(path));
     }
-    Require(cpu.empty(), "indirect rect-list draws read their records on the CPU: " + cpu);
-    Require(counts[0] == 4, "the GPU drew " + std::to_string(counts[0]) + " indirect rect-list draws from their records, expected 4");
+#ifdef ANYPS5_SETTLED_RECORDS
+    const auto settled = counts[static_cast<std::size_t>(AgcDriver::Graphics::IndirectDrawPath::Settled)];
+    const auto gap = counts[static_cast<std::size_t>(AgcDriver::Graphics::IndirectDrawPath::FeatureGap)];
+    const std::uint64_t expectedSettled = indexedOnTheGpu ? 4u : 3u;
+    const std::uint64_t expectedGap = indexedOnTheGpu ? 0u : 1u;
+    Require(counts[0] == 0 && settled == expectedSettled && gap == expectedGap, "the indirect rect-list draws whose records no batch writes took the GPU-side path " + std::to_string(counts[0]) + " times and read their records on the CPU as: " + cpu + ", expected " + std::to_string(expectedSettled) + " settled reads and " + std::to_string(expectedGap) + " feature gap");
+#else
+    const std::string expectedCpu = indexedOnTheGpu ? "" : "1 " + std::string(AgcDriver::Graphics::IndirectDrawPathName(AgcDriver::Graphics::IndirectDrawPath::FeatureGap));
+    Require(cpu == expectedCpu, "indirect rect-list draws read their records on the CPU: " + cpu + (expectedCpu.empty() ? std::string() : ", expected only the indexed draw (" + expectedCpu + ")"));
+    const std::uint64_t expectedGpu = indexedOnTheGpu ? 4u : 3u;
+    Require(counts[0] == expectedGpu, "the GPU drew " + std::to_string(counts[0]) + " indirect rect-list draws from their records, expected " + std::to_string(expectedGpu));
+#endif
 }
 
-void IndirectRectListsDrawAsDirectOnes() {
+void IndirectRectListsDrawAsDirectOnes(bool indexedOnTheGpu) {
     DirectMemory.fill(Kept);
     IndirectMemory.fill(Kept);
     EmptyMemory.fill(Kept);
@@ -206,29 +264,47 @@ void IndirectRectListsDrawAsDirectOnes() {
     Same(IndirectInstancedMemory, DirectInstancedMemory, "rect-list draw of 6 vertices and 2 instances");
     Require(Slots(DirectIndexedMemory) == "0 32 32 0", "the direct indexed rect-list draw covered pixels " + Slots(DirectIndexedMemory) + " of the four rectangles, expected only the second and third");
     Same(IndirectIndexedMemory, DirectIndexedMemory, "indexed rect-list draw");
-    DrawnOnTheGpu();
+    DrawnOnTheGpu(indexedOnTheGpu);
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
 #else
         setenv("APS5_PROFILE_DRAW", "1", 1);
 #endif
+#ifndef ANYPS5_SETTLED_RECORDS
+#ifdef _WIN32
+        _putenv_s("APS5_NO_SETTLED_INDIRECT_READ", "1");
+#else
+        setenv("APS5_NO_SETTLED_INDIRECT_READ", "1", 1);
+#endif
+#endif
+        bool indexedOnTheGpu = true;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            indexedOnTheGpu = device->DrawIndirectSupport().indexedPatches;
         }
-        IndirectRectListsDrawAsDirectOnes();
+        if (argc == 2 && std::string_view(argv[1]) == "--nan-register") {
+            RectListNanRegister();
+            std::puts("rect-list NaN register and override fault retained by the draw finisher");
+            return 0;
+        }
+        IndirectRectListsDrawAsDirectOnes(indexedOnTheGpu);
         AgcDriverShutdown_nid_postfix();
-        std::puts("indirect rect-list draws were drawn on the GPU and drew what the direct draw did");
+#ifdef ANYPS5_SETTLED_RECORDS
+        std::puts("indirect rect-list draws over settled records were read on the CPU and drew what the direct draw did");
+#else
+        std::puts(indexedOnTheGpu ? "indirect rect-list draws were drawn on the GPU and drew what the direct draw did" : "indirect rect-list draws drew what the direct draw did, the indexed one from records read on the CPU");
+#endif
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
-        AgcDriverShutdown_nid_postfix();
+        try { AgcDriverShutdown_nid_postfix(); } catch (const std::exception&) {}
         return 1;
     }
 }

@@ -1,8 +1,11 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <clocale>
 #include <csignal>
@@ -17,9 +20,17 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -151,7 +162,7 @@ void SerializeTests() {
     for (const char* part : {"{\n  \"format\": \"anyps5-report\",\n  \"version\": 1,\n  \"generated\": \"2026-10-29T12:00:00Z\",\n  \"anyps5\": {\n    \"commit\": \"40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01\",\n    \"release\": \"v0.1.3\",\n    \"modified\": false\n  },\n",
                              "  \"game\": {\n    \"titleId\": \"PPSA12345\",\n    \"contentId\": null,\n    \"contentVersion\": \"01.002.000\",\n    \"name\": \"Example \\\"Game\\\"\"\n  },\n",
                              "  \"system\": {\n    \"os\": \"linux\",\n    \"osVersion\": null,\n    \"cpu\": null,\n    \"ramGiB\": null,\n    \"gpu\": null\n  },\n",
-                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
+                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
                              "  \"coverage\": {\n    \"milestones\": false,\n    \"missing\": false,\n    \"shaders\": false,\n    \"unsupported\": false,\n    \"imageFormats\": false,\n    \"descriptors\": false\n  },\n",
                              "  \"truncated\": {\n    \"functions\": 0,\n    \"unsupported\": 0,\n    \"imageFormats\": 0,\n    \"descriptors\": 0\n  },\n  \"missing\": {\n    \"functions\": []\n  },\n",
                              "  \"shaders\": {\n    \"compiled\": 0,\n    \"failed\": 0,\n    \"unsupported\": [],\n    \"imageFormats\": [],\n    \"descriptors\": []\n  },\n",
@@ -189,15 +200,28 @@ void FinishTests() {
     Require(collector.Start(), "the collector did not start");
     Require(SamePath(collector.ReportPath(), executable.path / "anyps5-report.json"), "the report is not next to the executable");
     Require(!fs::exists(collector.ReportPath()), "Start wrote a file");
-    collector.NoteQuitRequested();
+    collector.NoteQuitRequested(true);
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 3);
     const auto report = Read(collector.ReportPath());
-    Require(Contains(report, "\"exit\": \"clean\"") && Contains(report, "\"exitCode\": 3") && Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "\"recovered\": false"), "the finished report is wrong: " + report);
+    Require(Contains(report, "\"exit\": \"clean\"") && Contains(report, "\"exitCode\": 3") && Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "\"message\": \"The window was closed.\"") && Contains(report, "\"recovered\": false"), "the finished report is wrong: " + report);
     collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Other, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
     Require(Read(collector.ReportPath()) == report, "a second finish changed the report");
     std::size_t files = 0;
-    for (const auto& entry : fs::directory_iterator(executable.path)) { static_cast<void>(entry); ++files; }
-    Require(files == 1, "a temporary file was left behind");
+    for (const auto& entry : fs::directory_iterator(executable.path)) {
+        Require(entry.path().extension() != ".tmp", "a temporary file was left behind: " + entry.path().string());
+        ++files;
+    }
+    Require(files == 2 && fs::exists(executable.path / "anyps5-recipe.json"), "the finish must leave only the report and the recipe");
+}
+
+void SignalQuitTests() {
+    Directory executable, user;
+    RunReport::Collector collector(SettingsFor(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteQuitRequested(false);
+    collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 0);
+    const auto report = Read(collector.ReportPath());
+    Require(Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "without its window being closed") && !Contains(report, "The window was closed."), "a quit without a window close was reported as a closed window: " + report);
 }
 
 void ConcurrentFinishTests() {
@@ -723,10 +747,47 @@ void OsVersionFormatTest() {
     Require(RunReport::FormatOsVersion("Ubuntu", "24.04", "5.15.153.1-microsoft-standard-WSL2") == "Ubuntu 24.04 (kernel 5.15.153)", "a WSL2 kernel release was not cut to three numbers");
     Require(RunReport::FormatOsVersion("", "", "6.1") == "kernel 6.1", "a two-number release without a name was wrong");
     Require(RunReport::FormatOsVersion("Fedora Linux", "40", "") == "Fedora Linux 40", "a missing kernel release broke the name");
+    Require(RunReport::FormatOsVersion("Arch Linux", "20261011.0.609700", "6.18.50-arch1-1") == "Arch Linux (kernel 6.18.50)", "a version id the report refuses was kept: " + RunReport::FormatOsVersion("Arch Linux", "20261011.0.609700", "6.18.50-arch1-1"));
     const RunReport::HostIdentifiers none;
     auto machine = CleanMachine();
     machine.osVersion = RunReport::FormatOsVersion("Ubuntu", "24.04", "5.15.153.1-microsoft-standard-WSL2");
     Require(Contains(RunReport::Serialize(MachineReport(machine), none), "\"osVersion\": \"Ubuntu 24.04 (kernel 5.15.153)\""), "a WSL2 host lost its OS version");
+    machine.osVersion = RunReport::FormatOsVersion("Arch Linux", "20261011.0.609700", "6.18.50-arch1-1");
+    Require(Contains(RunReport::Serialize(MachineReport(machine), none), "\"osVersion\": \"Arch Linux (kernel 6.18.50)\""), "an Arch container image lost its OS version");
+}
+
+bool OsVersionRefusedByNames(const std::string& version, const RunReport::HostIdentifiers& host) {
+    const RunReport::HostIdentifiers none;
+    return RunReport::SafeText(version, none).has_value() && !RunReport::SafeText(version, RunReport::MachineNames(host, true)).has_value();
+}
+
+void OsVersionRefusedByNamesTest() {
+    RunReport::HostIdentifiers login;
+    login.words = {"ubuntu"};
+    login.users = {"ubuntu"};
+    login.osIdentity = {"ubuntu", "linux"};
+    Require(OsVersionRefusedByNames("Ubuntu 24.04 (kernel 6.18.58)", login), "a login name that is a word of the OS version was not taken as the reason the report refuses it");
+    RunReport::HostIdentifiers hostNamed;
+    hostNamed.words = {"ubuntu"};
+    hostNamed.hosts = {"ubuntu"};
+    hostNamed.osIdentity = {"ubuntu", "linux"};
+    Require(!OsVersionRefusedByNames("Ubuntu 24.04 (kernel 6.18.58)", hostNamed), "a distribution id as the host name was taken as the reason the OS version is refused");
+    RunReport::HostIdentifiers unrelated;
+    unrelated.words = {"builder"};
+    unrelated.users = {"builder"};
+    unrelated.osIdentity = {"ubuntu", "linux"};
+    Require(!OsVersionRefusedByNames("Ubuntu 24.04 (kernel 6.18.58)", unrelated), "an unrelated login name was taken as the reason the OS version is refused");
+    RunReport::HostIdentifiers both;
+    both.words = {"ubuntu"};
+    both.users = {"ubuntu"};
+    both.hosts = {"ubuntu"};
+    both.osIdentity = {"ubuntu", "linux"};
+    Require(OsVersionRefusedByNames("Ubuntu 24.04 (kernel 6.18.58)", both), "a name that is both the login and the host name was allowed to keep the OS version");
+    RunReport::HostIdentifiers address;
+    address.words = {"ubuntu"};
+    address.users = {"ubuntu"};
+    address.osIdentity = {"ubuntu", "linux"};
+    Require(!OsVersionRefusedByNames("Ubuntu 24.04 from 10.1.2.3", address), "a version the report refuses on its own was taken as refused because of this host's names");
 }
 
 void HostProbeTest() {
@@ -741,13 +802,14 @@ void HostProbeTest() {
 #endif
     const auto current = RunReport::CurrentHostIdentifiers();
     const auto versionNames = RunReport::MachineNames(current, true);
-    if (host.osVersion) Require(RunReport::SafeText(*host.osVersion, versionNames).has_value(), "the OS version would be filtered out of the report: " + *host.osVersion);
     if (host.cpu) {
         auto report = SampleReport();
         report.machine.cpu = *host.cpu;
         const auto output = RunReport::Serialize(report, current);
         Require(output.find("\"cpu\": null") == std::string::npos, "the CPU model would be filtered out of the report: " + *host.cpu);
     }
+    if (host.osVersion && OsVersionRefusedByNames(*host.osVersion, current)) throw NotRun("this host's login name is a word of its OS version, which the report drops: " + *host.osVersion);
+    if (host.osVersion) Require(RunReport::SafeText(*host.osVersion, versionNames).has_value(), "the OS version would be filtered out of the report: " + *host.osVersion);
 #endif
 }
 
@@ -1056,6 +1118,18 @@ void ObservationsTest() {
     collector.NoteShader(1);
     collector.NoteShader(2);
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x1000");
+    collector.NoteMissingFunction("libTest", "fnCallers", "", "eboot.bin+0x2000");
+    for (int index = 0; index < 8; ++index) {
+        collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "Invalid Guest" + std::to_string(index) + "+0x1000");
+    }
+    collector.NoteMissingFunction("libTest", "fnCallerValidation", "", "KnownGuest+0x112c");
+    for (int index = 0; index < 10; ++index) {
+        collector.NoteMissingFunction(
+            "libTest", "fnCallerCap", "",
+            "Guest" + std::to_string(index) + "+0x1000");
+    }
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.NoteMissingFunction("", "legacyCaller", "");
     collector.NoteUnsupportedInstruction("VOP3", "V_CVT_PK_U8_F32", 256, "core/shader/recompiler/Translator/src/Vop3.cpp:812");
@@ -1064,6 +1138,22 @@ void ObservationsTest() {
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.NoteDescriptor(4, RunReport::Status::Accepted, 0);
     collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto callerReport = Read(collector.ReportPath());
+    Require(Contains(callerReport, "KnownGuest+0x112c"),
+        "eight invalid callers consumed the caller limit before the valid caller was recorded");
+    Require(Contains(callerReport, "eboot.bin+0x1000") && Contains(callerReport, "eboot.bin+0x2000"),
+        "distinct caller offsets were not retained");
+    const auto firstCaller = callerReport.find("eboot.bin+0x1000");
+    Require(callerReport.find("eboot.bin+0x1000", firstCaller + 1) == std::string::npos,
+        "a duplicate caller was serialized more than once");
+
+    for (int index = 0; index < 8; ++index) {
+        const auto caller = "Guest" + std::to_string(index) + "+0x1000";
+        Require(Contains(callerReport, caller), "one of the first eight callers was omitted: " + caller);
+    }
+    Require(!Contains(callerReport, "Guest8+0x1000") &&
+            !Contains(callerReport, "Guest9+0x1000"),
+        "the caller list exceeded its eight-entry limit");
     const auto text = Read(collector.ReportPath());
     for (const char* part : {"\"stage\": \"presents\"", "\"loaded\":", "\"started\":", "\"firstDraw\":", "\"firstPresent\":", "\"framesPresented\": 5", "\"compiled\": 3", "\"failed\": 1", "\"cacheHits\": 1",
                              "\"library\": \"libSceNpTrophy\",\n        \"name\": \"sceNpTrophyCreateContext\",\n        \"calls\": 2", "\"library\": null,\n        \"name\": \"legacyCaller\"",
@@ -1110,6 +1200,210 @@ void CoverageOffTest() {
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     const auto text = Read(collector.ReportPath());
     Require(Contains(text, "\"milestones\": false,\n    \"missing\": false,\n    \"shaders\": false") && !Contains(text, "cacheHits"), "a section the build does not collect is marked as covered: " + text);
+}
+
+void FixedRingTest() {
+    RunReport::FixedRing<int, 3> ring;
+    Require(ring.Size() == 0 && ring.Values().empty(), "an empty ring holds values");
+    ring.Push(1);
+    ring.Push(2);
+    Require(ring.Size() == 2 && ring.Values() == std::vector<int>({1, 2}), "the ring lost values before it was full");
+    ring.Push(3);
+    ring.Push(4);
+    ring.Push(5);
+    Require(ring.Size() == 3 && ring.Values() == std::vector<int>({3, 4, 5}), "a full ring must keep the newest values, oldest first");
+    ring.Push(6);
+    Require(ring.Values() == std::vector<int>({4, 5, 6}), "the ring wrapped incorrectly");
+}
+
+void FramePercentileTest() {
+    const std::vector<double> ten{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    Require(RunReport::FramePercentile(ten, 0.5) == 6.0, "p50 of ten sorted values is the sixth");
+    Require(RunReport::FramePercentile(ten, 0.9) == 10.0, "p90 of ten sorted values is the tenth");
+    Require(RunReport::FramePercentile(ten, 0.99) == 10.0, "p99 must not index past the last value");
+    Require(RunReport::FramePercentile(std::vector<double>{4.5}, 0.99) == 4.5, "one value is every percentile");
+    Require(RunReport::FramePercentile(std::vector<double>{}, 0.5) == 0.0, "no frames give zero");
+}
+
+void FrameRingWiringTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    Require(collector.FrameTimesMilliseconds().empty(), "a run with no frame has frame times");
+    collector.NoteFramePresented();
+    Require(collector.FrameTimesMilliseconds().empty(), "the first frame has no interval yet");
+    for (int index = 0; index < 3; ++index) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        collector.NoteFramePresented();
+    }
+    const auto times = collector.FrameTimesMilliseconds();
+    Require(times.size() == 3, "three intervals were expected, got " + std::to_string(times.size()));
+    for (const double time : times) Require(time >= 15.0, "an interval is shorter than the sleep between presents");
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+}
+
+void FrameTimesReportTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteFramePresented();
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(collector.ReportPath()), "\"frameMs\": null"), "one frame gives no frame percentiles");
+    Directory second, other;
+    RunReport::Collector many(Covered(second.path, other.path, IdB));
+    Require(many.Start(), "the collector did not start");
+    for (int index = 0; index < 4; ++index) {
+        many.NoteFramePresented();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    many.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto text = Read(many.ReportPath());
+    Require(Contains(text, "\"frameMs\": {\n") && Contains(text, "\"p50\": ") && Contains(text, "\"p90\": ") && Contains(text, "\"p99\": "), "frame percentiles are missing: " + text);
+    RunReport::Report report;
+    report.observed.coverage.milestones = false;
+    report.observed.frameMs = RunReport::FrameTimes{1.0, 2.0, 3.0};
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"frameMs\": null"), "a run without milestone coverage must not show frame percentiles");
+    report.observed.coverage.milestones = true;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"p99\": 3.000"), "covered frame percentiles must be written");
+}
+
+void CompileTimeTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    collector.NoteCompileTime(5000000);
+    Require(collector.CompileMilliseconds() == 0.0, "compile time before the collector starts must be ignored");
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteCompileTime(2000000);
+    collector.NoteCompileTime(2500000);
+    collector.NoteCompileTime(-1);
+    Require(collector.CompileMilliseconds() == 4.5, "compile times must add up in milliseconds, got " + std::to_string(collector.CompileMilliseconds()));
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+}
+
+void CompileTimeReportTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteCompileTime(4500000);
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(collector.ReportPath()), "\"compileMs\": 4.500"), "the report lacks the total compile time");
+    Directory second, other;
+    RunReport::Collector off(SettingsFor(second.path, other.path, IdB));
+    Require(off.Start(), "the collector did not start");
+    off.NoteCompileTime(4500000);
+    off.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(!Contains(Read(off.ReportPath()), "compileMs"), "a build that does not collect shaders must not report compile time");
+}
+
+void SlowCompileTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteCompileTime(99000000);
+    collector.NoteCompileTime(100000000);
+    Require(RunReport::SlowCompileNanoseconds == 100000000LL, "the slow threshold is 100 ms");
+    collector.NoteCompileTime(100000001);
+    collector.NoteCompileTime(250000000);
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(collector.ReportPath()), "\"slowCompiles\": 2"), "compiles above 100 ms must be counted, exactly 100 ms is not slow");
+}
+
+void RecipeRedactionTest() {
+    RunReport::HostIdentifiers host;
+    host.users.push_back("alice");
+    host.words.push_back("alice");
+    Require(RunReport::RedactedValue("PS5", host) == "PS5", "a plain value is kept");
+    Require(RunReport::RedactedValue("/home/bob/games/x", host) == "[redacted]", "an absolute path is redacted");
+    Require(RunReport::RedactedValue("alice-rig", host) == "[redacted]", "a host user name is redacted");
+    Require(RunReport::RedactedValue("", host) == "[redacted]", "an empty value is redacted");
+}
+
+void RecipeEnvironmentTest() {
+    Require(RunReport::RecipeVariableAllowed("ANYPS5_GPU"), "an ANYPS5 variable is kept");
+    Require(!RunReport::RecipeVariableAllowed("PATH"), "a variable outside ANYPS5_ is not recorded");
+#ifdef _WIN32
+    Require(RunReport::RecipeVariableAllowed("anyps5_gpu"), "Windows ANYPS5 names are case insensitive");
+#else
+    Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "Linux ANYPS5 names are case sensitive");
+#endif
+    for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
+        Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
+    }
+    const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}};
+    const auto kept = RunReport::RecipeEnvironment(all);
+    Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}}), "the recipe keeps sorted ANYPS5 variables only");
+    const RunReport::EnvironmentVariables mixed{{"anyps5_gpu", "GPU"}, {"AnYpS5_ApI_ToKeN", "hidden"}};
+#ifdef _WIN32
+    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}}),
+            "Windows recipe keeps mixed-case settings with their original names and rejects secrets");
+#else
+    Require(RunReport::RecipeEnvironment(mixed).empty(), "Linux recipe requires exact-case prefixes");
+#endif
+    for (const auto& [name, value] : RunReport::ProcessEnvironment()) {
+        Require(RunReport::RecipeVariableAllowed(name), "the captured environment holds a name the recipe may not record: " + name);
+    }
+#ifdef _WIN32
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
+    const auto process = RunReport::ProcessEnvironment();
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_Api_ToKeN", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_UtF8_TeSt", nullptr);
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_CaSe_TeSt", "2"}) != process.end(),
+            "the Windows process recipe missed a mixed-case ANYPS5 variable");
+    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "AnYpS5_ReCiPe_Api_ToKeN"; }),
+            "the Windows process recipe included a mixed-case secret");
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
+            "the Windows process recipe lost a UTF-8 value");
+#endif
+    Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", "/home/a/pad/input.json"}, {"ANYPS5_GPU", "x"}}) == std::vector<std::string>({"input.json"}),
+            "only the input config is recorded, by file name");
+    Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", ""}}).empty(), "an empty config path names no file");
+#ifdef _WIN32
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}) == std::vector<std::string>({"input.json"}),
+            "a mixed-case Windows input config is recorded by file name");
+#else
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}).empty(),
+            "Linux input config names are case sensitive");
+#endif
+}
+
+void RecipeSerializeTest() {
+    RunReport::HostIdentifiers host;
+    host.users.push_back("alice");
+    host.words.push_back("alice");
+    RunReport::Recipe recipe;
+    recipe.generated = "2026-11-08T10:00:00Z";
+    recipe.runId = std::string(32u, 'a');
+    recipe.build.commit = std::string(40u, 'b');
+    recipe.arguments = {"/home/alice/prx/game.elf", "--aps5-report=on"};
+    recipe.environment = {{"ANYPS5_GPU", "AMD Radeon"}, {"ANYPS5_INPUT_CONFIG", "/home/alice/pad.json"}};
+    recipe.configFiles = {"pad.json"};
+    const auto text = RunReport::SerializeRecipe(recipe, host);
+    Require(Contains(text, "\"format\": \"anyps5-recipe\"") && Contains(text, "\"version\": 1"), "the recipe lacks its format header: " + text);
+    Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"--aps5-report=on\"\n  ]"), "argv is redacted per value: " + text);
+    Require(Contains(text, "\"ANYPS5_GPU\": \"AMD Radeon\"") && Contains(text, "\"ANYPS5_INPUT_CONFIG\": \"[redacted]\""), "environment values are redacted per value: " + text);
+    Require(Contains(text, "\"configFiles\": [\n    \"pad.json\"\n  ]") && Contains(text, "\"commit\": \"" + std::string(40u, 'b') + "\""), "config names or the build commit are missing: " + text);
+    Require(!Contains(text, "alice"), "a user name reached the recipe: " + text);
+    recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}};
+    Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
+}
+
+void RecipeFileTest() {
+    Directory executable, user;
+    auto settings = Covered(executable.path, user.path, IdA);
+    settings.arguments = {"/home/alice/game.elf", "--aps5-report=on"};
+    settings.environment = {{"ANYPS5_GPU", "AMD"}, {"ANYPS5_API_KEY", "hidden"}};
+    settings.configFiles = {"pad.json"};
+    RunReport::Collector collector(settings);
+    Require(collector.Start(), "the collector did not start");
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto recipePath = collector.ReportPath().parent_path() / "anyps5-recipe.json";
+    Require(fs::exists(recipePath), "the recipe was not written next to the report");
+    const auto text = Read(recipePath);
+    Require(Contains(text, "\"ANYPS5_GPU\": \"AMD\"") && Contains(text, "\"pad.json\"") && Contains(text, "[redacted]"), "the recipe lacks its captured fields: " + text);
+    Require(!Contains(text, "hidden") && !Contains(text, "ANYPS5_API_KEY"), "a secret reached the recipe file");
 }
 
 void Dump(const fs::path& directory) {
@@ -1220,6 +1514,26 @@ void ChildMissingFunctionTest() {
     }
 }
 
+void ChildUncaughtMissingFunctionTest() {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, "uncaught-missing-function");
+    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the run that left an unimplemented function uncaught did not end through abort");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
+        Require(Contains(text, part), std::string("the report of the run that ended in std::terminate lacks ") + part + ": " + text);
+    }
+}
+
+void ChildTerminateHandlerExitTest() {
+    Directory directory;
+    const int status = RunChild(CopySelf(directory), directory.path, "terminate-handler-exits");
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 3, "the run whose own terminate handler exits with 3 did not exit with 3");
+    const auto text = Report(directory);
+    for (const char* part : {"\"exit\": \"clean\"", "\"exitCode\": 3", "\"reason\": \"guest-exit\""}) {
+        Require(Contains(text, part), std::string("the report of the run whose terminate handler exits lacks ") + part + ": " + text);
+    }
+}
+
 void ChildEnabledTest() {
     Directory directory;
     const auto copy = CopySelf(directory);
@@ -1238,7 +1552,10 @@ void ChildGpuTest() {
     for (const char* part : {"\"vendor\": \"NVIDIA\"", "\"name\": \"Test GPU 4090\"", "\"driver\": \"NVIDIA 575.64.03\"", "\"vulkan\": \"1.3.280\""}) {
         Require(Contains(text, part), std::string("the GPU the device code reported is not in the report: ") + part + ": " + text);
     }
-    Require(!Contains(text, "\"cpu\": null") && !Contains(text, "\"ramGiB\": null") && !Contains(text, "\"osVersion\": null"), "the host fields of a real run are null: " + text);
+    const auto probe = RunReport::ProbeHost();
+    const bool osVersionRefused = probe.osVersion && OsVersionRefusedByNames(*probe.osVersion, RunReport::CurrentHostIdentifiers());
+    Require(!Contains(text, "\"cpu\": null") && !Contains(text, "\"ramGiB\": null") && (osVersionRefused || !Contains(text, "\"osVersion\": null")),
+        std::string("the host fields of a real run are null: ") + text + (osVersionRefused ? " (the OS version is dropped because this host's login name is a word of it)" : ""));
 }
 
 void GuestRootIsNotFixedAtLoadTest() {
@@ -1248,6 +1565,67 @@ void GuestRootIsNotFixedAtLoadTest() {
     const auto resolved = Read(output);
     Require(!resolved.empty(), "the child did not resolve a path");
     Require(SamePath(fs::path(resolved).parent_path(), directory.path / "later"), "the guest root was fixed when the library loaded, not at the first path lookup: " + resolved);
+}
+
+int ExecuteChild(const fs::path& executable, const fs::path& directory, std::vector<std::string> arguments, std::vector<std::string> environment) {
+    std::vector<char*> argumentPointers, environmentPointers;
+    for (auto& argument : arguments) argumentPointers.push_back(argument.data());
+    argumentPointers.push_back(nullptr);
+    for (auto& entry : environment) environmentPointers.push_back(entry.data());
+    environmentPointers.push_back(nullptr);
+    const std::string folder = directory.string();
+    const std::string program = executable.string();
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0, "fork failed");
+    if (child == 0) {
+        const int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, STDERR_FILENO);
+        if (chdir(folder.c_str()) == 0) execve(program.c_str(), argumentPointers.data(), environmentPointers.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return status;
+}
+
+void ChildRecipeCaptureTest() {
+    Directory directory;
+    const auto copy = CopySelf(directory);
+    const std::string nonAscii = "h\xc3\xa9llo \xe2\x98\x83";
+    const std::vector<std::string> arguments{copy.string(), "--child", "recipe", nonAscii, "", "two words", "bad\xff"};
+    std::vector<std::string> environment{"APS5_REPORT=1", "PATH=/usr/bin:/bin", "ANYPS5_GPU=Radeon \xc3\xa9", "ANYPS5_EMPTY=", "ANYPS5_NOEQUALS", "=ANYPS5_LEADING=x",
+        "ANYPS5_DUP=zfirst", "ANYPS5_DUP=asecond", "ANYPS5_PAIR=b=c", "ANYPS5_API_TOKEN=hidden", "anyps5_lower=x", "ANYPS5_INPUT_CONFIG=/tmp/pads/pad.json"};
+    constexpr int many = 300;
+    for (int index = 0; index < many; ++index) {
+        char entry[40];
+        std::snprintf(entry, sizeof(entry), "ANYPS5_MANY_%03d=v%03d", index, index);
+        environment.emplace_back(entry);
+    }
+    for (const char* name : {"USER", "USERNAME", "LOGNAME", "HOME", "USERPROFILE", "HOSTNAME", "COMPUTERNAME"}) {
+        if (const char* value = std::getenv(name)) environment.push_back(std::string(name) + "=" + value);
+    }
+    const auto host = RunReport::CurrentHostIdentifiers();
+    const auto kept = [&](const std::string& value) { return RunReport::RedactedValue(value, host); };
+    const int status = ExecuteChild(copy, directory.path, arguments, environment);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "the recipe child did not exit normally");
+    const auto text = Read(directory.path / "anyps5-recipe.json");
+    Require(Contains(text, "\"argv\": [\n    \"[redacted]\",\n    \"" + kept("--child") + "\",\n    \"" + kept("recipe") + "\",\n    \"" + kept(nonAscii) + "\",\n    \"[redacted]\",\n    \"" + kept("two words") + "\",\n    \"[redacted]\"\n  ]"),
+        "argv is not recorded in order as the process received it, with the path, the empty and the invalid UTF-8 argument redacted: " + text);
+    std::string expected = "\"environment\": {\n    \"ANYPS5_DUP\": \"" + kept("zfirst") + "\",\n    \"ANYPS5_EMPTY\": \"[redacted]\",\n    \"ANYPS5_GPU\": \"" + kept("Radeon \xc3\xa9") + "\",\n    \"ANYPS5_INPUT_CONFIG\": \"[redacted]\",\n";
+    for (int index = 0; index < many; ++index) {
+        char value[8];
+        std::snprintf(value, sizeof(value), "v%03d", index);
+        char entry[32];
+        std::snprintf(entry, sizeof(entry), "    \"ANYPS5_MANY_%03d\": \"", index);
+        expected += entry + kept(value) + "\",\n";
+    }
+    expected += "    \"ANYPS5_PAIR\": \"" + kept("b=c") + "\"\n  }";
+    Require(Contains(text, expected), "the environment is not the sorted ANYPS5 variables the process received, each with the value getenv reads: " + text);
+    for (const char* absent : {"NOEQUALS", "LEADING", "asecond", "hidden", "API_TOKEN", "anyps5_lower", "PATH", "APS5_REPORT"}) {
+        Require(!Contains(text, absent), std::string("the recipe records what it must not: ") + absent + ": " + text);
+    }
+    Require(Contains(text, "\"configFiles\": [\n    \"" + kept("pad.json") + "\"\n  ]"), "the input config file name is missing: " + text);
 }
 
 void LibraryFromSourceTest() {
@@ -1305,6 +1683,10 @@ int main(int argc, char** argv) {
                 LibcRunReportFinishExit_nid_no_patch(0);
                 return 0;
             }
+            if (mode == "recipe") {
+                LibcRunReportFinishExit_nid_no_patch(0);
+                return 0;
+            }
             if (mode == "enabled") {
                 std::ofstream("enabled.txt") << (LibcRunReportEnabled_nid_no_patch() ? "1" : "0");
                 return 0;
@@ -1312,6 +1694,19 @@ int main(int argc, char** argv) {
             if (mode == "gpu") {
                 LibcRunReportSetGpu_nid_no_patch(0x10deu, "Test GPU 4090", "NVIDIA 575.64.03", (1u << 22u) | (3u << 12u) | 280u);
                 LibcRunReportFinishExit_nid_no_patch(0);
+                return 0;
+            }
+            if (mode == "uncaught-missing-function") {
+                pthread_t thread;
+                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
+                pthread_join(thread, nullptr);
+                return 0;
+            }
+            if (mode == "terminate-handler-exits") {
+                _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
+                pthread_t thread;
+                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpHandled"); return nullptr; }, nullptr);
+                pthread_join(thread, nullptr);
                 return 0;
             }
             if (mode == "caught-missing-function") {
@@ -1328,6 +1723,7 @@ int main(int argc, char** argv) {
         Run("privacy", PrivacyTests);
         Run("serialize", SerializeTests);
         Run("finish", FinishTests);
+        Run("signal-quit", SignalQuitTests);
         Run("concurrent-finish", ConcurrentFinishTests);
         Run("fallback", FallbackTests);
         Run("atomic", AtomicTests);
@@ -1366,19 +1762,34 @@ int main(int argc, char** argv) {
         Run("machine-host-name-rules", MachineHostNameRulesTest);
         Run("os-version-format", OsVersionFormatTest);
         Run("os-identity-only-for-the-os-version", OsIdentityOnlyForTheOsVersionTest);
+        Run("os-version-refused-by-names", OsVersionRefusedByNamesTest);
         Run("os-release-identity", OsReleaseIdentityTest);
         Run("public-host-name", PublicHostNameTest);
         Run("commit-with-hex-name", CommitWithHexNameTest);
         Run("search-only-ancestor", SearchOnlyAncestorTest);
         Run("dropped-entries-are-distinct", DroppedEntriesAreDistinctTest);
+        Run("fixed-ring", FixedRingTest);
+        Run("frame-percentile", FramePercentileTest);
+        Run("frame-ring-wiring", FrameRingWiringTest);
+        Run("frame-times-report", FrameTimesReportTest);
+        Run("compile-time-total", CompileTimeTest);
+        Run("compile-time-report", CompileTimeReportTest);
+        Run("slow-compile-count", SlowCompileTest);
+        Run("recipe-redaction", RecipeRedactionTest);
+        Run("recipe-environment", RecipeEnvironmentTest);
+        Run("recipe-serialize", RecipeSerializeTest);
+        Run("recipe-file", RecipeFileTest);
 #ifndef _WIN32
         Run("child-exit", ChildExitTest);
         Run("child-flag", ChildFlagTest);
         Run("child-library-from-source", LibraryFromSourceTest);
+        Run("child-recipe-capture", ChildRecipeCaptureTest);
         Run("child-enabled", ChildEnabledTest);
         Run("child-gpu", ChildGpuTest);
         Run("child-guest-root-not-fixed-at-load", GuestRootIsNotFixedAtLoadTest);
         Run("child-missing-function", ChildMissingFunctionTest);
+        Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
+        Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #endif
         std::printf("run report tests: %d passed, %d failed, %d not run\n", passed, failed, notRun);
         if (passed + failed + notRun == 0) {

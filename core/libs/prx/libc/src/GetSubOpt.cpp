@@ -28,45 +28,165 @@
  */
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace {
+
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
+
+void RequireGuestWritable(void* destination, std::size_t bytes, const char* func) {
+    bool writable = false;
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(destination, bytes);
+        writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    if (!writable) throw std::runtime_error(func);
+}
+
+void CopyGuestOut(void* destination, const void* source, std::size_t bytes, const char* func) {
+    bool copied = false;
+    {
+        SavedErrno savedErrno;
+        copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    }
+    if (!copied) throw std::runtime_error(func);
+}
+
+std::string CopyGuestCString(const char* source, const char* func) {
+    std::string result;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::size_t offset = 0;
+    for (;;) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) throw std::runtime_error(func);
+        const auto current = base + offset;
+        const std::size_t toPageEnd = 4096 - (current % 4096);
+        const std::size_t chunk = toPageEnd < 256 ? toPageEnd : 256;
+        char buffer[256];
+        if (!GuestCopyIn_nid_no_patch(buffer, reinterpret_cast<const void*>(current), chunk)) {
+            throw std::runtime_error(func);
+        }
+        if (const auto* end = static_cast<const char*>(std::memchr(buffer, '\0', chunk))) {
+            result.append(buffer, static_cast<std::size_t>(end - buffer));
+            return result;
+        }
+        result.append(buffer, chunk);
+        offset += chunk;
+    }
+}
+
+}
 
 extern "C" {
 
-int APS5_VABI getsubopt_nid_postfix(char** optionp, char* const* tokens, char** valuep) {
-    if (valuep) *valuep = nullptr;
-    if (!optionp || !*optionp) return -1;
+char* suboptarg_nid_postfix = nullptr;
 
-    char* p = *optionp;
-    while (*p == ',' || *p == ' ' || *p == '\t') ++p;
-    if (*p == '\0') {
-        *optionp = p;
+int APS5_VABI getsubopt_nid_postfix(char** optionp, char* const* tokens, char** valuep) {
+    if (valuep) RequireGuestWritable(valuep, sizeof(*valuep), __func__);
+    if (!optionp) {
+        suboptarg_nid_postfix = nullptr;
+        if (valuep) {
+            char* nullValue = nullptr;
+            CopyGuestOut(valuep, &nullValue, sizeof(nullValue), __func__);
+        }
         return -1;
     }
 
-    char* const suboption = p;
-    while (*++p != '\0' && *p != ',' && *p != '=' && *p != ' ' && *p != '\t');
+    char* option = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&option, optionp, sizeof(option))) throw std::runtime_error(__func__);
+    if (!option) {
+        suboptarg_nid_postfix = nullptr;
+        if (valuep) {
+            char* nullValue = nullptr;
+            CopyGuestOut(valuep, &nullValue, sizeof(nullValue), __func__);
+        }
+        return -1;
+    }
 
-    if (*p != '\0') {
-        if (*p == '=') {
-            *p = '\0';
-            char* const value = ++p;
-            while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') ++p;
-            if (*p != '\0') *p++ = '\0';
-            if (valuep) *valuep = value;
+    RequireGuestWritable(optionp, sizeof(*optionp), __func__);
+    const std::string text = CopyGuestCString(option, __func__);
+
+    std::size_t pos = 0;
+    while (pos < text.size() && (text[pos] == ',' || text[pos] == ' ' || text[pos] == '\t')) ++pos;
+    if (pos == text.size()) {
+        suboptarg_nid_postfix = nullptr;
+        if (valuep) {
+            char* nullValue = nullptr;
+            CopyGuestOut(valuep, &nullValue, sizeof(nullValue), __func__);
+        }
+        char* nextOption = option + pos;
+        CopyGuestOut(optionp, &nextOption, sizeof(nextOption), __func__);
+        return -1;
+    }
+
+    const std::size_t suboptionStart = pos;
+    ++pos;
+    while (pos < text.size() && text[pos] != ',' && text[pos] != '=' && text[pos] != ' ' && text[pos] != '\t') ++pos;
+    const std::size_t suboptionEnd = pos;
+
+    bool writeSep1 = false;
+    std::size_t sep1Pos = 0;
+    bool writeSep2 = false;
+    std::size_t sep2Pos = 0;
+    bool hasValue = false;
+    std::size_t valuePos = 0;
+    if (pos < text.size()) {
+        if (text[pos] == '=') {
+            writeSep1 = true;
+            sep1Pos = pos++;
+            hasValue = true;
+            valuePos = pos;
+            while (pos < text.size() && text[pos] != ',' && text[pos] != ' ' && text[pos] != '\t') ++pos;
+            if (pos < text.size()) {
+                writeSep2 = true;
+                sep2Pos = pos++;
+            }
         } else {
-            *p++ = '\0';
+            writeSep1 = true;
+            sep1Pos = pos++;
         }
-        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        while (pos < text.size() && (text[pos] == ',' || text[pos] == ' ' || text[pos] == '\t')) ++pos;
     }
 
-    *optionp = p;
+    if (writeSep1) RequireGuestWritable(option + sep1Pos, 1, __func__);
+    if (writeSep2) RequireGuestWritable(option + sep2Pos, 1, __func__);
 
+    int match = -1;
     if (tokens) {
-        for (int index = 0; *tokens; ++tokens, ++index) {
-            if (std::strcmp(suboption, *tokens) == 0) return index;
+        const std::string_view suboption(text.data() + suboptionStart, suboptionEnd - suboptionStart);
+        for (int index = 0;; ++index) {
+            char* tokenPtr = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&tokenPtr, tokens + index, sizeof(tokenPtr))) throw std::runtime_error(__func__);
+            if (!tokenPtr) break;
+            if (CopyGuestCString(tokenPtr, __func__) == suboption) {
+                match = index;
+                break;
+            }
         }
     }
-    return -1;
+
+    const char nul = '\0';
+    if (writeSep1) CopyGuestOut(option + sep1Pos, &nul, 1, __func__);
+    if (writeSep2) CopyGuestOut(option + sep2Pos, &nul, 1, __func__);
+    if (valuep) {
+        char* outValue = hasValue ? option + valuePos : nullptr;
+        CopyGuestOut(valuep, &outValue, sizeof(outValue), __func__);
+    }
+    char* nextOption = option + pos;
+    CopyGuestOut(optionp, &nextOption, sizeof(nextOption), __func__);
+    suboptarg_nid_postfix = option + suboptionStart;
+    return match;
 }
 
 }

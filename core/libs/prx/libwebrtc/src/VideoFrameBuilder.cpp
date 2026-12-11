@@ -42,17 +42,63 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 
 namespace {
 
-WebRtcVideoFrameBuilder& Checked(WebRtcVideoFrameBuilder* builder, const char* function) {
-    if (!builder)
+constexpr std::size_t SharedTailOffset = offsetof(WebRtcVideoFrameBuilder, rotation);
+constexpr std::size_t SharedTailSize = offsetof(WebRtcVideoFrameBuilder, packetInfos) + sizeof(void*) - SharedTailOffset;
+
+static_assert(offsetof(WebRtcVideoFrame, rotation) == SharedTailOffset);
+static_assert(offsetof(WebRtcVideoFrame, packetInfos) == offsetof(WebRtcVideoFrameBuilder, packetInfos));
+static_assert(offsetof(WebRtcVideoFrame, processingTime) == SharedTailOffset + SharedTailSize);
+
+constexpr std::size_t AddRefSlot = 0;
+constexpr std::size_t ReleaseSlot = 1;
+
+const void* VirtualFunction(const void* object, std::size_t slot, const char* function) {
+    const void* const* vtable = nullptr;
+    const void* entry = nullptr;
+    if (!GuestPtr<const void* const*>(object).CopyIn(vtable) || !vtable || !GuestPtr<const void*>(vtable + slot).CopyIn(entry) || !entry)
         throw std::invalid_argument(function);
-    return *builder;
+    return entry;
+}
+
+void CallReference(void* buffer, std::size_t slot, const char* function) {
+    using Reference = void(APS5_VABI*)(const void*);
+    reinterpret_cast<Reference>(const_cast<void*>(VirtualFunction(buffer, slot, function)))(buffer);
+}
+
+template<typename TObject> void* Field(TObject* object, std::size_t offset) {
+    return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(object) + offset);
+}
+
+template<typename TValue> TValue ReadField(const void* object, std::size_t offset, const char* function) {
+    TValue value{};
+    if (!object || !GuestPtr<TValue>(Field(object, offset)).CopyIn(value))
+        throw std::invalid_argument(function);
+    return value;
+}
+
+template<typename TValue> WebRtcVideoFrameBuilder* WriteField(WebRtcVideoFrameBuilder* builder, std::size_t offset, TValue value, const char* function) {
+    if (!builder || !GuestPtr<TValue>(Field(builder, offset)).CopyOut(value))
+        throw std::invalid_argument(function);
+    return builder;
+}
+
+using BufferRelease = int(APS5_VABI*)(const void*);
+
+void ReleaseVideoFrameBuffer(void* buffer) {
+    if (!buffer)
+        return;
+    const void* release = VirtualFunction(buffer, ReleaseSlot, "VideoFrame::Builder destructor requires a buffer virtual function");
+    reinterpret_cast<BufferRelease>(const_cast<void*>(release))(buffer);
 }
 
 }
@@ -60,40 +106,98 @@ WebRtcVideoFrameBuilder& Checked(WebRtcVideoFrameBuilder* builder, const char* f
 extern "C" {
 
 void APS5_VABI _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(WebRtcVideoFrameBuilder* builder) {
-    std::memset(&Checked(builder, "VideoFrame::Builder constructor requires a builder"), 0, sizeof(WebRtcVideoFrameBuilder));
+    WebRtcVideoFrameBuilder host;
+    std::memset(static_cast<void*>(&host), 0, sizeof(host));
+    if (!builder || !GuestPtr<WebRtcVideoFrameBuilder>(builder).CopyOut(host))
+        throw std::invalid_argument("VideoFrame::Builder constructor requires a builder");
 }
 
 void APS5_VABI _ZN6webrtc10VideoFrame7BuilderD1Ev_nid_postfix(WebRtcVideoFrameBuilder* builder) {
-    const WebRtcVideoFrameBuilder& checked = Checked(builder, "VideoFrame::Builder destructor requires a builder");
-    if (checked.packetInfos || checked.videoFrameBuffer)
-        NotImplemented_nid_no_patch("VideoFrame::Builder destructor with a buffer or packet infos: releasing guest references");
+    WebRtcVideoFrameBuilder checked{};
+    if (!GuestPtr<WebRtcVideoFrameBuilder>(builder).CopyIn(checked))
+        throw std::invalid_argument("VideoFrame::Builder destructor requires a builder");
+    if (checked.packetInfos)
+        NotImplemented_nid_no_patch("VideoFrame::Builder destructor with packet infos: releasing the guest packet info vector");
+    ReleaseVideoFrameBuffer(checked.videoFrameBuffer);
 }
 
 WebRtcVideoFrameBuilder* APS5_VABI _ZN6webrtc10VideoFrame7Builder16set_timestamp_msEl_nid_postfix(WebRtcVideoFrameBuilder* builder, std::int64_t timestampMs) {
-    Checked(builder, "VideoFrame::Builder::set_timestamp_ms requires a builder").timestampUs =
-        static_cast<std::int64_t>(static_cast<std::uint64_t>(timestampMs) * 1000u);
-    return builder;
+    return WriteField(builder, offsetof(WebRtcVideoFrameBuilder, timestampUs), static_cast<std::int64_t>(static_cast<std::uint64_t>(timestampMs) * 1000u),
+                      "VideoFrame::Builder::set_timestamp_ms requires a builder");
 }
 
 WebRtcVideoFrameBuilder* APS5_VABI _ZN6webrtc10VideoFrame7Builder17set_timestamp_rtpEj_nid_postfix(WebRtcVideoFrameBuilder* builder, std::uint32_t timestampRtp) {
-    Checked(builder, "VideoFrame::Builder::set_timestamp_rtp requires a builder").timestampRtp = timestampRtp;
-    return builder;
+    return WriteField(builder, offsetof(WebRtcVideoFrameBuilder, timestampRtp), timestampRtp, "VideoFrame::Builder::set_timestamp_rtp requires a builder");
 }
 
 WebRtcVideoFrameBuilder* APS5_VABI _ZN6webrtc10VideoFrame7Builder15set_ntp_time_msEl_nid_postfix(WebRtcVideoFrameBuilder* builder, std::int64_t ntpTimeMs) {
-    Checked(builder, "VideoFrame::Builder::set_ntp_time_ms requires a builder").ntpTimeMs = ntpTimeMs;
-    return builder;
+    return WriteField(builder, offsetof(WebRtcVideoFrameBuilder, ntpTimeMs), ntpTimeMs, "VideoFrame::Builder::set_ntp_time_ms requires a builder");
 }
 
 WebRtcVideoFrameBuilder* APS5_VABI _ZN6webrtc10VideoFrame7Builder6set_idEt_nid_postfix(WebRtcVideoFrameBuilder* builder, std::uint16_t id) {
-    Checked(builder, "VideoFrame::Builder::set_id requires a builder").id = id;
-    return builder;
+    return WriteField(builder, offsetof(WebRtcVideoFrameBuilder, id), id, "VideoFrame::Builder::set_id requires a builder");
+}
+
+WebRtcVideoFrameBuilder* APS5_VABI _ZN6webrtc10VideoFrame7Builder22set_video_frame_bufferERKNS_13scoped_refptrINS_16VideoFrameBufferEEE_nid_postfix(WebRtcVideoFrameBuilder* builder, void* const* buffer) {
+    constexpr const char* message = "VideoFrame::Builder::set_video_frame_buffer requires a builder";
+    void* const current = ReadField<void*>(builder, offsetof(WebRtcVideoFrameBuilder, videoFrameBuffer), message);
+    if (!GuestWritable_nid_no_patch(Field(builder, offsetof(WebRtcVideoFrameBuilder, videoFrameBuffer)), sizeof(void*)))
+        throw std::invalid_argument(message);
+    if (!buffer)
+        throw std::invalid_argument("VideoFrame::Builder::set_video_frame_buffer requires a buffer reference");
+    void* replacement = nullptr;
+    if (!GuestPtr<void*>(buffer).CopyIn(replacement))
+        throw std::invalid_argument("VideoFrame::Builder::set_video_frame_buffer requires a readable buffer reference");
+    if (replacement)
+        CallReference(replacement, AddRefSlot, "VideoFrame::Builder::set_video_frame_buffer requires a frame buffer with a virtual AddRef");
+    if (current)
+        CallReference(current, ReleaseSlot, "VideoFrame::Builder::set_video_frame_buffer requires a frame buffer with a virtual Release");
+    return WriteField(builder, offsetof(WebRtcVideoFrameBuilder, videoFrameBuffer), replacement, message);
+}
+
+void** APS5_VABI _ZNK6webrtc10VideoFrame18video_frame_bufferEv_nid_postfix(void** result, const WebRtcVideoFrame* frame) {
+    if (!result)
+        throw std::invalid_argument("VideoFrame::video_frame_buffer requires a result");
+    if (!GuestWritable_nid_no_patch(result, sizeof(*result)))
+        throw std::invalid_argument("VideoFrame::video_frame_buffer requires a writable result");
+    void* const buffer = ReadField<void*>(frame, offsetof(WebRtcVideoFrame, videoFrameBuffer), "VideoFrame::video_frame_buffer requires a frame");
+    if (buffer)
+        CallReference(buffer, AddRefSlot, "VideoFrame::video_frame_buffer requires a frame buffer with a virtual AddRef");
+    if (!GuestPtr<void*>(result).CopyOut(buffer))
+        throw std::invalid_argument("VideoFrame::video_frame_buffer requires a writable result");
+    return result;
+}
+
+WebRtcVideoFrame* APS5_VABI _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(WebRtcVideoFrame* result, WebRtcVideoFrameBuilder* builder) {
+    if (!result)
+        throw std::invalid_argument("VideoFrame::Builder::build requires a result");
+    const WebRtcVideoFrameBuilder checked = ReadField<WebRtcVideoFrameBuilder>(builder, 0, "VideoFrame::Builder::build requires a builder");
+    void* const buffer = checked.videoFrameBuffer;
+    if (!buffer)
+        throw std::invalid_argument("VideoFrame::Builder::build requires a frame buffer");
+    VirtualFunction(buffer, AddRefSlot, "VideoFrame::Builder::build requires a frame buffer with a virtual AddRef");
+    if (checked.packetInfos) {
+        if (!GuestWritable_nid_no_patch(checked.packetInfos, sizeof(WebRtcRtpPacketInfosData)))
+            throw std::invalid_argument("VideoFrame::Builder::build requires writable packet infos");
+        static_cast<WebRtcRtpPacketInfosData*>(checked.packetInfos)->refCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    CallReference(buffer, AddRefSlot, "VideoFrame::Builder::build requires a frame buffer with a virtual AddRef");
+    result->id = checked.id;
+    result->videoFrameBuffer = buffer;
+    result->timestampRtp = checked.timestampRtp;
+    result->ntpTimeMs = checked.ntpTimeMs;
+    result->timestampUs = checked.timestampUs;
+    result->presentationTimestamp = checked.presentationTimestamp;
+    result->referenceTime = checked.referenceTime;
+    std::memcpy(reinterpret_cast<unsigned char*>(result) + SharedTailOffset,
+        reinterpret_cast<const unsigned char*>(&checked) + SharedTailOffset, SharedTailSize);
+    reinterpret_cast<unsigned char*>(result->processingTime)[0] = 0;
+    result->hasProcessingTime = false;
+    return result;
 }
 
 std::int64_t APS5_VABI _ZNK6webrtc10VideoFrame14render_time_msEv_nid_postfix(const WebRtcVideoFrame* frame) {
-    if (!frame)
-        throw std::invalid_argument("VideoFrame::render_time_ms requires a frame");
-    return frame->timestampUs / 1000;
+    return ReadField<std::int64_t>(frame, offsetof(WebRtcVideoFrame, timestampUs), "VideoFrame::render_time_ms requires a frame") / 1000;
 }
 
 }

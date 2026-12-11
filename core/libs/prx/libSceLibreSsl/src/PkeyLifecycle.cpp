@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <new>
@@ -24,12 +25,46 @@ struct Pkey {
 static_assert(sizeof(int) == 4 && sizeof(void*) == 8, "layout assumes LP64");
 
 constexpr int PkeyRsa = 6;
+constexpr int PkeyEc = 408;
 constexpr int LibraryEvp = 6;
 constexpr int FunctionUnknown = 0xfff;
 constexpr int ReasonDifferentKeyTypes = 101;
+constexpr int ReasonMissingParameters = 103;
 constexpr int ReasonExpectingAnRsaKey = 127;
+constexpr int ReasonExpectingAnEcKey = 142;
 
 const int RsaMethod = PkeyRsa;
+
+struct Asn1Method {
+    int pkeyId;
+    int pkeyBaseId;
+    std::uint64_t pkeyFlags;
+    char* pemString;
+    char* info;
+    void* publicDecode;
+    void* publicEncode;
+    void* publicCompare;
+    void* publicPrint;
+    void* privateDecode;
+    void* privateEncode;
+    void* privatePrint;
+    void* pkeySize;
+    void* pkeyBits;
+    void* parameterDecode;
+    void* parameterEncode;
+    int (APS5_VABI* parameterMissing)(const void* pkey);
+    int (APS5_VABI* parameterCopy)(void* to, const void* from);
+};
+static_assert(offsetof(Asn1Method, parameterMissing) == 120 && offsetof(Asn1Method, parameterCopy) == 128);
+
+Asn1Method ReadAsn1Method(const void* method, const char* function) {
+    Asn1Method copy{};
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(&copy, method, sizeof(copy));
+    errno = savedErrno;
+    if (!read) throw std::invalid_argument(std::string(function) + ": unreadable algorithm method");
+    return copy;
+}
 
 void FreeKey(Pkey& pkey) {
     if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an ENGINE");
@@ -99,6 +134,16 @@ LibreSslRsa* APS5_VABI EVP_PKEY_get1_RSA_nid_postfix(void* value) {
     return rsa;
 }
 
+EcKey* APS5_VABI EVP_PKEY_get1_EC_KEY_nid_postfix(void* value) {
+    if (!value) NotImplemented_nid_no_patch(__func__);
+    const auto& pkey = *static_cast<const Pkey*>(value);
+    if (pkey.type != PkeyEc) {
+        LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonExpectingAnEcKey);
+        return nullptr;
+    }
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {
     if (!to || !from) throw std::invalid_argument(std::string(__func__) + ": null key");
     const auto& target = *static_cast<const Pkey*>(to);
@@ -107,9 +152,13 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonDifferentKeyTypes);
         return 0;
     }
-    if (source.ameth && source.ameth != &RsaMethod)
-        NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters of a key with an unknown algorithm method");
-    return 0;
+    if (!source.ameth || source.ameth == &RsaMethod) return 0;
+    const Asn1Method method = ReadAsn1Method(source.ameth, __func__);
+    if (method.parameterMissing && method.parameterMissing(from)) {
+        LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMissingParameters);
+        return 0;
+    }
+    return method.parameterCopy ? method.parameterCopy(to, from) : 0;
 }
 
 }

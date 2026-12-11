@@ -1,13 +1,8 @@
-#include "Translation/IntegerInstructions.hpp"
 #include "Translation/TranslationContext.hpp"
 #include <array>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
-
-void TranslateIntegerInstruction(IrBuilder& builder, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateIntegerInstruction not implemented");
-}
 
 bool TranslationContext::integer16Shift(const RdnaInstruction& inst, IrOpcode opcode, bool arithmetic) {
     const IrU32 value = readU16AsU32(sourceAt(inst, 1u), arithmetic);
@@ -40,7 +35,30 @@ bool TranslationContext::vMulLoU16(const RdnaInstruction& inst) {
     return true;
 }
 
+IrU32 TranslationContext::readPackedU16Source(const RdnaOperand& operand) {
+    const IrU32 raw = applyBitSourceModifiers(operand, readRawU32(operand));
+    IrU32 packed = raw;
+    if (operand.opSel && !operand.opSelHi) {
+        packed = IrU32(ir.Emit(IrOpcode::BitFieldInsert, IrType::U32, {&ir.ShiftRightLogical(raw.Value(), ir.Constant(16u)), &raw.Value(), &ir.Constant(16u), &ir.Constant(16u)}));
+    } else if (!operand.opSel && !operand.opSelHi) {
+        packed = IrU32(ir.Emit(IrOpcode::SplatLowU16x2, IrType::U32, {&raw.Value()}));
+    } else if (operand.opSel && operand.opSelHi) {
+        packed = IrU32(ir.Emit(IrOpcode::BitFieldInsert, IrType::U32, {&raw.Value(), &ir.ShiftRightLogical(raw.Value(), ir.Constant(16u)), &ir.Constant(0u), &ir.Constant(16u)}));
+    }
+    const std::uint32_t negate = (operand.negate ? 0x8000u : 0u) | (operand.negateHi ? 0x80000000u : 0u);
+    return negate != 0u ? IrU32(ir.BitwiseXor(packed.Value(), ir.Constant(negate))) : packed;
+}
+
+bool TranslationContext::packedInteger16Native(const RdnaInstruction& inst, IrOpcode opcode, std::uint32_t first, std::uint32_t second) {
+    const IrU32 lhs = readPackedU16Source(sourceAt(inst, first));
+    const IrU32 rhs = readPackedU16Source(sourceAt(inst, second));
+    const IrU32 result(ir.Emit(opcode, IrType::U32, {&lhs.Value(), &rhs.Value()}));
+    writeOperand(inst.destination, &result.Value());
+    return true;
+}
+
 bool TranslationContext::vPkMulLoU16(const RdnaInstruction& inst) {
+    if (nativeInteger16) return packedInteger16Native(inst, IrOpcode::IMul16x2, 0u, 1u);
     const RdnaOperand& lhs = sourceAt(inst, 0u);
     const RdnaOperand& rhs = sourceAt(inst, 1u);
     const auto lane = [&](bool highLane) {
@@ -135,6 +153,10 @@ bool TranslationContext::vAddSubNcI32(const RdnaInstruction& inst, bool subtract
 }
 
 bool TranslationContext::packedInteger16Shift(const RdnaInstruction& inst, IrOpcode opcode, bool arithmetic) {
+    if (nativeInteger16) {
+        const IrOpcode packed = opcode == IrOpcode::ShiftLeftLogical32 ? IrOpcode::ShiftLeftLogical16x2 : arithmetic ? IrOpcode::ShiftRightArithmetic16x2 : IrOpcode::ShiftRightLogical16x2;
+        return packedInteger16Native(inst, packed, 1u, 0u);
+    }
     const auto translateLane = [&](bool highLane) {
         const IrU32 count(ir.BitwiseAnd(readU16LaneAsU32(sourceAt(inst, 0u), highLane, false).Value(), ir.Constant(15u)));
         const IrU32 value = readU16LaneAsU32(sourceAt(inst, 1u), highLane, arithmetic);
@@ -156,6 +178,7 @@ IrU32 TranslationContext::saturateInteger16(const RdnaOperand& destination, IrU3
 }
 
 bool TranslationContext::packedInteger16Binary(const RdnaInstruction& inst, IrOpcode opcode, bool sign) {
+    if (nativeInteger16 && !inst.destination.clamp) return packedInteger16Native(inst, opcode == IrOpcode::IAdd32 ? IrOpcode::IAdd16x2 : IrOpcode::ISub16x2, 0u, 1u);
     const auto translateLane = [&](bool highLane) {
         const IrU32 lhs = readU16LaneAsU32(sourceAt(inst, 0u), highLane, sign);
         const IrU32 rhs = readU16LaneAsU32(sourceAt(inst, 1u), highLane, sign);
@@ -169,6 +192,15 @@ bool TranslationContext::packedInteger16Binary(const RdnaInstruction& inst, IrOp
 }
 
 bool TranslationContext::packedInteger16Mad(const RdnaInstruction& inst, bool sign) {
+    if (nativeInteger16 && !inst.destination.clamp) {
+        const IrU32 lhs = readPackedU16Source(sourceAt(inst, 0u));
+        const IrU32 rhs = readPackedU16Source(sourceAt(inst, 1u));
+        const IrU32 addend = readPackedU16Source(sourceAt(inst, 2u));
+        const IrU32 product(ir.Emit(IrOpcode::IMul16x2, IrType::U32, {&lhs.Value(), &rhs.Value()}));
+        const IrU32 result(ir.Emit(IrOpcode::IAdd16x2, IrType::U32, {&product.Value(), &addend.Value()}));
+        writeOperand(inst.destination, &result.Value());
+        return true;
+    }
     const auto translateLane = [&](bool highLane) {
         const IrU32 lhs = readU16LaneAsU32(sourceAt(inst, 0u), highLane, sign);
         const IrU32 rhs = readU16LaneAsU32(sourceAt(inst, 1u), highLane, sign);
@@ -187,6 +219,10 @@ bool TranslationContext::packedInteger16Mad(const RdnaInstruction& inst, bool si
 }
 
 bool TranslationContext::packedInteger16MinMax(const RdnaInstruction& inst, IrOpcode opcode, bool sign) {
+    if (nativeInteger16) {
+        const IrOpcode packed = opcode == IrOpcode::SMax32 ? IrOpcode::SMax16x2 : opcode == IrOpcode::SMin32 ? IrOpcode::SMin16x2 : opcode == IrOpcode::UMax32 ? IrOpcode::UMax16x2 : IrOpcode::UMin16x2;
+        return packedInteger16Native(inst, packed, 0u, 1u);
+    }
     const auto translateLane = [&](bool highLane) {
         const IrU32 lhs = readU16LaneAsU32(sourceAt(inst, 0u), highLane, sign);
         const IrU32 rhs = readU16LaneAsU32(sourceAt(inst, 1u), highLane, sign);
@@ -425,12 +461,12 @@ bool TranslationContext::vMad64x32(const RdnaInstruction& inst, bool sign) {
     writeOperand(inst.destination, &result.Value());
     if (inst.destination2.kind != RdnaOperandKind::Null && inst.destination2.kind != RdnaOperandKind::Unknown) {
         if (!sign) {
-            writeMask(inst.destination2, carry);
+            writeCompareResult(inst.destination2, carry);
             return true;
         }
         const IrU32 signsDiffer(ir.ShiftRightLogical(ir.BitwiseXor(mulHigh.Value(), add[1].Value()), ir.Constant(31u)));
         const IrU32 carryU32(ir.Select(carry.Value(), ir.Constant(1u), ir.Constant(0u)));
-        writeMask(inst.destination2, IrU1(ir.INotEqual(signsDiffer.Value(), carryU32.Value())));
+        writeCompareResult(inst.destination2, IrU1(ir.INotEqual(signsDiffer.Value(), carryU32.Value())));
     }
     return true;
 }
@@ -872,12 +908,22 @@ bool TranslationContext::vLshlOrB32(const RdnaInstruction& inst) {
 }
 
 bool TranslationContext::integerDot(const RdnaInstruction& inst, std::uint32_t elementBits, bool sign, bool accumulator) {
-    IrU32 result = readU32(accumulator ? accumulatorOperand(inst) : sourceAt(inst, 2u));
+    const IrU32 addend = readU32(accumulator ? accumulatorOperand(inst) : sourceAt(inst, 2u));
+    IrU32 low = inst.destination.clamp ? IrU32(ir.Constant(0u)) : addend;
+    IrU32 high(ir.Constant(0u));
+    const auto accumulate = [&](const IrU32& lhs, const IrU32& rhs) {
+        const IrU32 product(ir.IMul(lhs.Value(), rhs.Value()));
+        const IrU32 sum(ir.IAdd(low.Value(), product.Value()));
+        if (inst.destination.clamp) {
+            const IrU32 carry(ir.Select(ir.ULessThan(sum.Value(), low.Value()), ir.Constant(1u), ir.Constant(0u)));
+            const IrU32 extension(sign ? ir.ShiftRightArithmetic(product.Value(), ir.Constant(31u)) : ir.Constant(0u));
+            high = IrU32(ir.IAdd(ir.IAdd(high.Value(), carry.Value()), extension.Value()));
+        }
+        low = sum;
+    };
     if (elementBits == 16u) {
         for (const bool highLane : {false, true}) {
-            const IrU32 lhs = readU16LaneAsU32(sourceAt(inst, 0u), highLane, sign);
-            const IrU32 rhs = readU16LaneAsU32(sourceAt(inst, 1u), highLane, sign);
-            result = IrU32(ir.IAdd(result.Value(), ir.IMul(lhs.Value(), rhs.Value())));
+            accumulate(readU16LaneAsU32(sourceAt(inst, 0u), highLane, sign), readU16LaneAsU32(sourceAt(inst, 1u), highLane, sign));
         }
     } else {
         const IrOpcode extractOpcode = sign ? IrOpcode::BitFieldSExtract : IrOpcode::BitFieldUExtract;
@@ -886,9 +932,10 @@ bool TranslationContext::integerDot(const RdnaInstruction& inst, std::uint32_t e
         for (std::uint32_t offset = 0u; offset < 32u; offset += elementBits) {
             const IrU32 lhs(ir.Emit(extractOpcode, IrType::U32, {&lhsSource.Value(), &ir.Constant(offset), &ir.Constant(elementBits)}));
             const IrU32 rhs(ir.Emit(extractOpcode, IrType::U32, {&rhsSource.Value(), &ir.Constant(offset), &ir.Constant(elementBits)}));
-            result = IrU32(ir.IAdd(result.Value(), ir.IMul(lhs.Value(), rhs.Value())));
+            accumulate(lhs, rhs);
         }
     }
+    const IrU32 result = inst.destination.clamp ? wideAdd(inst, low, high, addend, sign) : low;
     writeOperand(inst.destination, &result.Value());
     return true;
 }
@@ -897,7 +944,10 @@ bool TranslationContext::vCndmaskB32(const RdnaInstruction& inst) {
     RdnaOperand defaultMask{};
     defaultMask.kind = RdnaOperandKind::VccLo;
     const RdnaOperand& maskOperand = inst.sourceCount >= 3u ? sourceAt(inst, 2u) : defaultMask;
-    const IrU1 condition = readMask(maskOperand);
+    IrU1 condition = readMask(maskOperand);
+    if (smallComputeSubgroup && program.WaveSize() == 32u && maskOperand.kind == RdnaOperandKind::VccLo) {
+        condition = IrU1(ir.Emit(IrOpcode::ResolveWave32VccLane, IrType::U1, {&ir.GetVccLo(), &condition.Value()}));
+    }
     const RdnaOperand& falseOperand = sourceAt(inst, 0u);
     const RdnaOperand& trueOperand = sourceAt(inst, 1u);
     const IrU32 falseValue = readU32(falseOperand);
@@ -927,10 +977,6 @@ bool TranslationContext::vCvtPk16I32(const RdnaInstruction& inst, bool sign) {
     const IrU32 result = packU16Lanes(saturate(0u), saturate(1u));
     writeOperand(inst.destination, &result.Value());
     return true;
-}
-
-void TranslateIntegerInstruction(TranslationContext& context, const RdnaInstruction& instruction) {
-    throw std::runtime_error("TranslateIntegerInstruction not implemented");
 }
 
 }

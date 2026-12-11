@@ -41,6 +41,10 @@ inline bool IdenticalOrdinaryFunctionExport(const GuestSymbol& left, const Guest
         left.Section == right.Section && left.Value == right.Value && left.Size == right.Size;
 }
 
+inline bool OwnTlsSymbol(const GuestSymbol& symbol) {
+    return symbol.Section == 0 && symbol.Value == 0 && symbol.Name.empty() && symbol.Info == 6;
+}
+
 struct GuestImage {
     std::filesystem::path SourcePath;
     std::string OutputName;
@@ -52,6 +56,7 @@ struct GuestImage {
     std::vector<Domain::ProgramHeader> Headers;
     std::vector<GuestSymbol> Symbols;
     std::vector<std::string> Dependencies;
+    std::vector<std::pair<std::size_t, std::string>> BindingAliases;
     Domain::SysVDynamicSection Dynamic;
     std::vector<std::uint64_t> InitArray;
     std::vector<std::uint64_t> FiniArray;
@@ -60,14 +65,22 @@ struct GuestImage {
     std::uint64_t Fini = 0;
     bool HasFini = false;
     std::uint64_t Got = 0;
-    bool UsePlatformTlsResolver = true;
+    std::set<std::size_t> PlatformTlsResolverImports;
+    bool HasTlsDescriptors = false;
     bool Symbolic = false;
     bool FunctionSymbolRoots = false;
+    std::uint64_t IgnoredGlobDatAddends = 0;
     std::vector<std::size_t> NamedImports;
+};
+
+struct GuestModuleIdentity {
+    std::string Soname;
+    std::vector<std::string> ModuleNames;
 };
 
 class GuestImageReader {
 public:
+    GuestModuleIdentity ReadIdentity(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) const;
     GuestImage Read(const std::filesystem::path& path, std::vector<std::uint8_t> bytes, bool windows = false, bool functionSymbolRoots = false) const;
 };
 
@@ -85,11 +98,17 @@ struct GuestModuleInput {
     std::vector<GamePatch::PatchedRange> PatchedRanges;
 };
 
-std::vector<std::pair<std::filesystem::path, std::filesystem::path>> RemoveBackupCopies(std::vector<GuestModuleInput>& modules, bool functionSymbolRoots = false);
+struct BackupCopy {
+    std::filesystem::path Copy;
+    std::filesystem::path Kept;
+    std::string Match;
+};
+
+std::vector<BackupCopy> RemoveBackupCopies(std::vector<GuestModuleInput>& modules, bool functionSymbolRoots = false);
 
 class GuestModuleBuilder {
 public:
-    std::vector<GuestArtifact> Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, bool windows, bool macos, bool toIntel, bool toRosetta, ISyscallScanner& syscallScanner, bool lazyBinding, bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, bool functionSymbolRoots = false) const;
+    std::vector<GuestArtifact> Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, bool windows, bool macos, bool toIntel, Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, bool lazyBinding, bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, bool functionSymbolRoots = false, const std::set<std::string>& executableModuleNames = {}, bool rosettaReportHostFeatures = false) const;
 };
 
 }

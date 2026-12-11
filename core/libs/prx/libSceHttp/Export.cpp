@@ -1,14 +1,21 @@
 #include "prx/libSceHttp/include/Http.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceHttp/src/Cookies.hpp"
+#include "prx/libSceHttp/src/GuestAccess.hpp"
 #include "prx/libSceHttp/src/HttpErrors.hpp"
 #include "prx/libSceHttp/src/Options.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -17,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,9 +39,6 @@ struct RequestStatusRegistration {
 };
 static std::mutex g_statusMutex;
 static std::map<int, RequestStatusRegistration> g_statusCallbacks;
-
-static_assert(sizeof(HttpCookieStats) == 32);
-static_assert(offsetof(HttpCookieStats, peakUsedBytes) == 16);
 
 static_assert(sizeof(HttpMemoryPoolStats) == 24);
 static_assert(offsetof(HttpMemoryPoolStats, peakUsedSize) == 8);
@@ -152,8 +157,8 @@ int APS5_VABI sceHttpAuthCacheFlush(int httpCtxId) {
 
 int APS5_VABI sceHttpCookieFlush(int httpCtxId) {
     std::lock_guard lock(g_stateMutex);
-    if (g_contexts.empty()) return ERROR_BEFORE_INIT;
     if (!g_contexts.contains(httpCtxId)) return ERROR_INVALID_ID;
+    ClearHttpCookieJar(httpCtxId);
     return 0;
 }
 
@@ -163,7 +168,7 @@ int APS5_VABI sceHttpGetMemoryPoolStats(int httpCtxId, HttpMemoryPoolStats* curr
     if (g_contexts.empty()) return ERROR_BEFORE_INIT;
     const auto pool = g_contextPoolSizes.find(httpCtxId);
     if (pool == g_contextPoolSizes.end()) return ERROR_INVALID_ID;
-    *currentStat = {static_cast<std::size_t>(pool->second), 0, 0};
+    if (!HttpGuest::Store(currentStat, HttpMemoryPoolStats{static_cast<std::size_t>(pool->second), 0, 0})) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -322,9 +327,7 @@ int APS5_VABI sceHttpSetAuthInfoCallback(int id, HttpAuthInfoCallback callback, 
 }
 
 int APS5_VABI sceHttpSetCookieEnabled(int id, int enable) {
-    if (static_cast<uint32_t>(enable) > 1) return ERROR_INVALID_VALUE;
-    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
-    return SetHttpOption(id, &HttpOptions::cookieEnabled, enable != 0) ? 0 : ERROR_INVALID_ID;
+    return SetHttpCookieEnabled(id, enable) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpSetAutoRedirect(int id, int enable) {
@@ -499,9 +502,40 @@ int APS5_VABI sceHttpParseResponseHeader(const char* header, std::size_t headerL
     if (!header) return invalidResponse;
     if (!fieldStr || !fieldValue || !valueLen) return invalidValue;
 
+    const auto headerAddress = reinterpret_cast<std::uintptr_t>(header);
+    if (headerLen > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
+        headerLen > std::numeric_limits<std::uintptr_t>::max() - headerAddress) return invalidResponse;
+
+    std::array<char, 0xfff> field{};
+    const auto fieldAddress = reinterpret_cast<std::uintptr_t>(fieldStr);
     std::size_t fieldLen = 0;
-    while (fieldLen < 0xfff && fieldStr[fieldLen] != '\0') ++fieldLen;
-    const std::string_view input(header, headerLen);
+    while (fieldLen < field.size()) {
+        if (fieldLen > std::numeric_limits<std::uintptr_t>::max() - fieldAddress ||
+            !GuestCopyIn_nid_no_patch(&field[fieldLen], reinterpret_cast<const void*>(fieldAddress + fieldLen), 1)) return invalidValue;
+        if (field[fieldLen] == '\0') break;
+        ++fieldLen;
+    }
+    if (headerLen == 0) return notFound;
+    std::unique_ptr<char, decltype(&std::free)> storage(nullptr, std::free);
+    std::size_t capacity = 0;
+    std::array<char, 4096> chunk;
+    for (std::size_t offset = 0; offset < headerLen;) {
+        const auto address = headerAddress + offset;
+        const std::size_t count = std::min(headerLen - offset, chunk.size());
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(address), count)) return invalidResponse;
+        if (offset + count > capacity) {
+            capacity = std::max(offset + count, capacity + std::min(capacity, headerLen - capacity));
+            char* const previous = storage.release();
+            const int savedErrno = errno;
+            auto* const replacement = static_cast<char*>(std::realloc(previous, capacity));
+            errno = savedErrno;
+            storage.reset(replacement ? replacement : previous);
+            if (!replacement) return invalidResponse;
+        }
+        std::memcpy(storage.get() + offset, chunk.data(), count);
+        offset += count;
+    }
+    const std::string_view input(storage.get(), headerLen);
     const auto isSpace = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
     const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
     std::size_t start = 0;
@@ -509,7 +543,7 @@ int APS5_VABI sceHttpParseResponseHeader(const char* header, std::size_t headerL
     while (start < headerLen) {
         if (!isSpace(input[start]) && fieldLen < headerLen - start && input[start + fieldLen] == ':') {
             std::size_t i = 0;
-            while (i < fieldLen && lower(input[start + i]) == lower(fieldStr[i])) ++i;
+            while (i < fieldLen && lower(input[start + i]) == lower(field[i])) ++i;
             if (i == fieldLen) {
                 start += fieldLen + 1;
                 found = true;
@@ -524,9 +558,7 @@ int APS5_VABI sceHttpParseResponseHeader(const char* header, std::size_t headerL
 
     const auto continues = [&input, headerLen](std::size_t next) { return next < headerLen && (input[next] == ' ' || input[next] == '\t'); };
     const auto empty = [fieldValue, valueLen] {
-        *fieldValue = nullptr;
-        *valueLen = 0;
-        return 0;
+        return HttpGuest::Store(fieldValue, static_cast<const char*>(nullptr)) && HttpGuest::Store(valueLen, std::size_t{0}) ? 0 : invalidValue;
     };
     while (start < headerLen) {
         const std::size_t lineFeed = input[start] == '\r' && start + 1 < headerLen && input[start + 1] == '\n' ? start + 1 : start;
@@ -552,12 +584,10 @@ int APS5_VABI sceHttpParseResponseHeader(const char* header, std::size_t headerL
         end = newline > start && input[newline - 1] == '\r' ? newline - 1 : newline;
         break;
     }
-    if (end > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        throw std::out_of_range("sceHttpParseResponseHeader: value end exceeds int");
-    }
-    *fieldValue = header + start;
-    *valueLen = end - start;
-    return static_cast<int>(end);
+    if (end > static_cast<std::size_t>(std::numeric_limits<int>::max())) return invalidResponse;
+    const auto* const value = reinterpret_cast<const char*>(headerAddress + start);
+    const std::size_t length = end - start;
+    return HttpGuest::Store(fieldValue, value) && HttpGuest::Store(valueLen, length) ? static_cast<int>(end) : invalidValue;
 }
 
 int APS5_VABI sceHttpCreateRequest2(int conn_id, const char* method, const char* path, uint64_t content_length) {
@@ -594,7 +624,10 @@ int APS5_VABI sceHttpGetLastErrno(int request_id, int* errno_out) {
     if (errno_out == nullptr) {
         return ERROR_INVALID_VALUE;
     }
-    *errno_out = 0;
+    const int zeroErrno = 0;
+    if (!HttpGuest::Store(errno_out, zeroErrno)) {
+        return ERROR_INVALID_VALUE;
+    }
     return 0;
 }
 
@@ -603,8 +636,15 @@ int APS5_VABI sceHttpsGetSslError(int id, int* err_num, uint32_t* detail) {
     if (err_num == nullptr || detail == nullptr) {
         return ERROR_INVALID_VALUE;
     }
-    *err_num = 0;
-    *detail = 0;
+    const int zeroErr = 0;
+    const uint32_t zeroDetail = 0;
+    const int savedErrno = errno;
+    const bool copiedErr = GuestCopyOut_nid_no_patch(err_num, &zeroErr, sizeof(zeroErr));
+    const bool copiedDetail = GuestCopyOut_nid_no_patch(detail, &zeroDetail, sizeof(zeroDetail));
+    errno = savedErrno;
+    if (!copiedErr || !copiedDetail) {
+        return ERROR_INVALID_VALUE;
+    }
     return 0;
 }
 
@@ -646,16 +686,14 @@ int APS5_VABI sceHttpAbortWaitRequest(HttpEpollHandle eh) {
 int APS5_VABI sceHttpsGetCaList(int http_ctx_id, HttpsCaList* ca_list) {
     (void)http_ctx_id;
     if (!ca_list) return ERROR_INVALID_VALUE;
-    ca_list->certs = nullptr;
-    ca_list->certsNum = 0;
+    if (!HttpGuest::Store(ca_list, HttpsCaList{nullptr, 0})) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttpsFreeCaList(int http_ctx_id, HttpsCaList* ca_list) {
     (void)http_ctx_id;
     if (!ca_list) return ERROR_INVALID_VALUE;
-    ca_list->certs = nullptr;
-    ca_list->certsNum = 0;
+    if (!HttpGuest::Store(ca_list, HttpsCaList{nullptr, 0})) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -723,87 +761,59 @@ int APS5_VABI sceHttpGetAuthEnabled(int id, int* enable) {
     if (!enable) return ERROR_INVALID_VALUE;
     const auto options = FindHttpOptions(id);
     if (!options) return ERROR_INVALID_ID;
-    *enable = options->authEnabled ? 1 : 0;
+    if (!HttpGuest::Store(enable, options->authEnabled ? 1 : 0)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttpSetEpollId(std::int32_t id, std::int32_t epollId, void* userArg) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    (void)userArg;
+    return SetHttpEpollId(id, epollId) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpGetEpollId(std::int32_t id, std::int32_t* epollId, void** userArg) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttpGetCookie(int contextId, const char* url, char* cookie, std::size_t* requiredSize, std::size_t size) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (!epollId) return ERROR_INVALID_VALUE;
+    const auto options = FindHttpOptions(id);
+    if (!options) return ERROR_INVALID_ID;
+    if (!HttpGuest::Store(epollId, options->epollId)) return ERROR_INVALID_VALUE;
+    (void)userArg;
     return 0;
 }
 
 int APS5_VABI sceHttpGetCookieEnabled(int id, int* enable) {
-    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
-    if (!enable) return ERROR_INVALID_VALUE;
+    if (!enable) return HttpInitialised() ? ERROR_INVALID_VALUE : ERROR_BEFORE_INIT;
     const auto options = FindHttpOptions(id);
     if (!options) return ERROR_INVALID_ID;
-    *enable = options->cookieEnabled ? 1 : 0;
-    return 0;
-}
-
-int APS5_VABI sceHttpAddCookie(int contextId, const char* url, const char* cookie, std::size_t size) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!HttpGuest::Store(enable, options->cookieEnabled)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttpSetCookieSendCallback(std::int32_t id, HttpCookieSendCallback callback, void* userArg) {
-    NotImplemented_nid_no_patch(__func__);
+    (void)id;
+    (void)callback;
+    (void)userArg;
     return 0;
 }
 
 int APS5_VABI sceHttpCookieExport(int contextId, void* buffer, std::size_t size, std::size_t* requiredSize) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ExportHttpCookies(contextId, buffer, size, requiredSize);
 }
 
 int APS5_VABI sceHttpCookieImport(int contextId, const void* buffer, std::size_t size) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttpSetCookieTotalMaxSize(int contextId, std::uint32_t size) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttpSetCookieMaxSize(int contextId, std::uint32_t size) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttpSetCookieMaxNum(int contextId, std::uint32_t count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttpSetCookieMaxNumPerDomain(int contextId, std::uint32_t count) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttpGetCookieStats(int id, HttpCookieStats* stats) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ImportHttpCookies(contextId, buffer, size);
 }
 
 int APS5_VABI sceHttpSetPriorityOption(int id, int priority) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    (void)priority;
+    return FindHttpOptions(id) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpSetPolicyOption(int id, int policy) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    (void)policy;
+    return FindHttpOptions(id) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpRequestGetAllHeaders(int requestId, HttpRequestHeader* headers, std::uint32_t* headerCount, char* contentLength, std::size_t* contentLengthSize) {
@@ -817,20 +827,18 @@ int APS5_VABI sceHttpSetDefaultAcceptEncodingGZIPEnabled(int http_ctx_id, int en
     return SetHttpContextAcceptEncodingGzip(http_ctx_id, enable != 0) ? 0 : ERROR_INVALID_ID;
 }
 
-int APS5_VABI sceHttpSetProxy(int id, int, int, const char* hostname, std::uint16_t) {
+int APS5_VABI sceHttpSetProxy(int id, int httpProxyConf, int wlanProxyConf, const char* hostname, std::uint16_t port) {
     if (!HttpInitialised()) return ERROR_BEFORE_INIT;
     if (!hostname) return ERROR_INVALID_VALUE;
-    return FindHttpOptions(id) ? 0 : ERROR_INVALID_ID;
-}
-
-int APS5_VABI sceHttpSetSocketCreationCallback(std::int32_t id, HttpSocketCreationCallback callback, void* userArg) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    std::string host;
+    if (!HttpGuest::CopyText(hostname, std::numeric_limits<std::size_t>::max(), host)) return ERROR_INVALID_VALUE;
+    return SetHttpProxy(id, httpProxyConf, wlanProxyConf, std::move(host), port) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpSetHttp09Enabled(int id, int enabled) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    (void)enabled;
+    return FindHttpOptions(id) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpGetRegisteredCtxIds(int contextId, int* netPoolId, int* sslContextId) {
@@ -839,18 +847,24 @@ int APS5_VABI sceHttpGetRegisteredCtxIds(int contextId, int* netPoolId, int* ssl
     if (g_contexts.empty()) return ERROR_BEFORE_INIT;
     const auto ids = g_contextRegisteredIds.find(contextId);
     if (ids == g_contextRegisteredIds.end()) return ERROR_INVALID_ID;
-    *netPoolId = ids->second.first;
-    *sslContextId = ids->second.second;
+    if (!HttpGuest::Store(netPoolId, static_cast<int>(ids->second.first))) return ERROR_INVALID_VALUE;
+    if (!HttpGuest::Store(sslContextId, static_cast<int>(ids->second.second))) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttpGetConnectionStat(std::int32_t connectionId, HttpConnectionStat* stat) {
-    NotImplemented_nid_no_patch(__func__);
+    static_assert(sizeof(HttpConnectionStat) == 16);
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (!stat) return ERROR_INVALID_VALUE;
+    const auto options = FindHttpOptions(connectionId);
+    if (!options) return ERROR_INVALID_ID;
+    if (!HttpGuest::Store(stat, HttpConnectionStat{})) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttpAddQuery(int id, const char* query) {
-    NotImplemented_nid_no_patch(__func__);
+    (void)id;
+    (void)query;
     return 0;
 }
 

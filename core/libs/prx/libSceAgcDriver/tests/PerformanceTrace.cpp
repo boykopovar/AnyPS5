@@ -285,7 +285,8 @@ void EventsShape() {
         "{\"name\":\"queue worker 0x0 folded\",\"ph\":\"C\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"args\":{\"ms\":2.000}},\n"
         "{\"name\":\"Driver.Packet\",\"ph\":\"X\",\"ts\":10.000,\"pid\":7,\"tid\":1,\"dur\":30.000},\n"
         "{\"name\":\"Driver.Packet.draw\",\"ph\":\"X\",\"ts\":12.000,\"pid\":7,\"tid\":1,\"dur\":25.000},\n"
-        "{\"name\":\"present\",\"ph\":\"i\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"s\":\"g\",\"args\":{\"present\":5}}\n"
+        "{\"name\":\"present\",\"ph\":\"i\",\"ts\":0.000,\"pid\":7,\"tid\":1,\"s\":\"g\",\"args\":{\"present\":5}},\n"
+        "{\"name\":\"present window end\",\"ph\":\"i\",\"ts\":16000.000,\"pid\":7,\"tid\":1,\"s\":\"g\"}\n"
         "]}\n";
     Check(json == expected, "trace events changed shape");
 }
@@ -311,6 +312,18 @@ void BatchIds() {
     Check(TraceFormat::GpuSlices(ranges, first, last, origin)[0].batch == 3, "a GPU range lost its batch id");
 }
 
+void FirstBatchArgs() {
+    const auto origin = Clock::now();
+    const std::vector<TraceThread::Snapshot> threads{{"queue worker 0x0", {}, {}, false}};
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32)};
+    const std::vector<std::uint64_t> firstBatches{4, 0, 9};
+    const auto json = TraceFormat::Events(7, origin, threads, 0, presents, 5, firstBatches);
+    Check(json.find("\"args\":{\"present\":5,\"first_batch\":4}}") != std::string::npos, "a present's first batch was not written");
+    Check(json.find("\"args\":{\"present\":6}}") != std::string::npos, "a present with no known first batch got one");
+    Check(json.find("\"present\":7") == std::string::npos, "the window's last present was written");
+    Check(TraceFormat::Events(7, origin, threads, 0, presents, 5).find("first_batch") == std::string::npos, "a trace without first batches wrote one");
+}
+
 void FullBufferEvents() {
     const auto origin = Clock::now();
     const std::vector<TraceThread::Slice> slices{{"Driver.Packet", nullptr, origin + milliseconds(1), microseconds(30)}};
@@ -325,6 +338,28 @@ void FullBufferEvents() {
     snapshot.eventsLost = 0;
     snapshot.eventsFullAt.reset();
     Check(TraceFormat::Events(7, origin, std::vector<TraceThread::Snapshot>{snapshot}, 0, presents, 5).find("trace buffer full") == std::string::npos, "a thread that lost nothing got a cut-off event");
+}
+
+void SummaryAllPhaseTotals() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32)};
+    std::vector<TraceThread::Total> totals;
+    for (const auto* scope : {"A", "B", "C", "D", "E", "F", "G", "H", "I"}) totals.push_back({scope, nullptr, milliseconds(1), 1});
+    totals.push_back({"Small", nullptr, microseconds(5), 2});
+    totals.push_back({"Driver.WorkerWait", nullptr, milliseconds(3), 4});
+    const std::vector<TraceThread::Snapshot> threads{{"a", {}, totals, false}, {"b", {}, {{"Small", nullptr, microseconds(7), 3}, {"Driver.WorkerWait", nullptr, milliseconds(2), 1}}, false}};
+    const auto compact = TraceFormat::Summary(summary, threads, presents);
+    Check(compact.find("\"phase_totals\":{") == std::string::npos, "compact summary exported the gated phase totals");
+    Check(compact.find("\"Small\":{") == std::string::npos, "compact summary carried per-phase count objects");
+    summary.environment = {{"APS5_TRACE_ALL_PHASES", "1"}};
+    const auto full = TraceFormat::Summary(summary, threads, presents);
+    Check(full.find("\"phase_totals\":{") != std::string::npos, "full phase totals were not exported");
+    Check(full.find("\"Small\":{\"count\":5,\"sum_ms\":0.012,\"ms_per_present\":0.006}") != std::string::npos, "short phase totals or counts did not merge across threads");
+    Check(full.find("\"Driver.WorkerWait\":{\"count\":5,\"sum_ms\":5.000,\"ms_per_present\":2.500}") != std::string::npos, "the wait scope is missing from the phase totals");
+    const auto topBegin = full.find("\"top_phases_ms_per_frame\":{");
+    Check(topBegin != std::string::npos, "the top phases section is missing");
+    Check(full.substr(topBegin, full.find('}', topBegin) - topBegin).find("Driver.WorkerWait") == std::string::npos, "the wait scope leaked into the top phases");
 }
 
 void SummaryFields() {
@@ -353,13 +388,17 @@ void SummaryFields() {
         "\"resolution\":\"1920x1080\",\"window\":{\"spec\":\"frames 3:2\",\"first_present\":3,\"ms\":40.000},\"presents\":2,"
         "\"frame_ms\":{\"p50\":24.000,\"p90\":24.000,\"p99\":24.000,\"max\":24.000},\"gpu_busy_ms_per_present\":10.000,"
         "\"worker_busy_pct\":{\"queue worker 0x0\":35.000},"
+        "\"phase_totals_ms\":{\"Driver.Completion\":2.000,\"Driver.Packet\":12.000,\"Driver.Packet.draw\":10.000,\"Driver.Present\":6.000,\"Driver.Present.inflight_wait\":4.000},"
         "\"top_phases_ms_per_frame\":{\"Driver.Packet\":6.000,\"Driver.Packet.draw\":5.000,\"Driver.Present\":3.000,\"Driver.Present.inflight_wait\":2.000,\"Driver.Completion\":1.000},"
-        "\"owned_draw_counts\":{},\"trace_dropped\":false,\"trace\":\"aps5-trace-abc-7.json.gz\"}\n";
+        "\"owned_draw_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"aps5-trace-abc-7.json.gz\"}\n";
     Check(line == expected, "summary line changed");
     auto unboundSummary = summary;
     unboundSummary.ownedDrawUnbound = 3;
     const auto unboundLine = TraceFormat::Summary(unboundSummary, threads, presents);
-    Check(unboundLine.find("\"owned_draw_counts\":{\"OwnedDraw.unbound\":3},\"trace_dropped\":true") != std::string::npos, "unbound draw counts were not marked as incomplete");
+    Check(unboundLine.find("\"owned_draw_counts\":{\"OwnedDraw.unbound\":3},\"graphics_track\":{},\"trace_dropped\":true") != std::string::npos, "unbound draw counts were not marked as incomplete");
+    auto drained = threads;
+    drained[0].totals.push_back({"Driver.FinisherDrain", nullptr, milliseconds(4), 2});
+    Check(TraceFormat::Summary(summary, drained, presents).find("\"worker_busy_pct\":{\"queue worker 0x0\":45.000}") != std::string::npos, "the queue worker's waits for the draw finisher were not counted as busy");
     auto counted = threads;
     counted[0].totals.push_back({"OwnedDraw.arm_attempt", nullptr, {}, 5});
     counted[1].totals.push_back({"OwnedDraw.arm_attempt", nullptr, {}, 3});
@@ -367,6 +406,14 @@ void SummaryFields() {
     counted[0].totals.push_back({"OwnedDraw.arm_blocks_requested", nullptr, {}, 17});
     const auto countedLine = TraceFormat::Summary(summary, counted, presents);
     Check(countedLine.find("\"owned_draw_counts\":{\"OwnedDraw.arm_attempt\":8,\"OwnedDraw.arm_blocks_requested\":17,\"OwnedDraw.reused\":2}") != std::string::npos, "named owned counts were not summed across threads");
+    counted[0].totals.push_back({"Graphics.Barrier.draw", nullptr, {}, 4});
+    counted[1].totals.push_back({"Graphics.Barrier.draw", nullptr, {}, 3});
+    counted[1].totals.push_back({"Graphics.Copy.bytes", nullptr, {}, 65536});
+    counted[0].totals.push_back({"Graphics.RenderPass", nullptr, {}, 2});
+    counted[0].totals.push_back({"Graphics.Draw", nullptr, milliseconds(5), 1});
+    const auto graphicsLine = TraceFormat::Summary(summary, counted, presents);
+    Check(graphicsLine.find("\"graphics_track\":{\"Graphics.Barrier.draw\":7,\"Graphics.Copy.bytes\":65536,\"Graphics.RenderPass\":2}") != std::string::npos, "graphics counts were not summed across threads");
+    Check(graphicsLine.find("\"Graphics.Draw\":2.500") != std::string::npos, "a timed Graphics scope was taken out of the phases");
     const std::vector<TraceThread::Total> before{{"OwnedDraw.arm_attempt", nullptr, {}, 2}};
     const std::vector<TraceThread::Total> after{{"OwnedDraw.arm_attempt", nullptr, {}, 5}};
     const auto countDelta = TraceFormat::Since(after, before);
@@ -392,6 +439,95 @@ void SummaryFields() {
     const auto merged = TraceFormat::Summary(summary, shared, presents);
     Check(merged.find("\"trace_dropped_threads\":{\"shader prepare\":{\"events_full_after_s\":0.010,\"events_lost\":12,\"totals_full\":true}},\"trace\":") != std::string::npos, "threads with one name were not merged into one entry");
     Check(merged.find("shader prepare") == merged.rfind("shader prepare"), "threads with one name were listed twice");
+}
+
+void SummarySubmitWaits() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    summary.commit = "abc";
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32), origin + milliseconds(48), origin + milliseconds(64)};
+    Check(TraceFormat::Summary(summary, {}, presents).find("submits") == std::string::npos, "a summary without submit counts wrote submits");
+    Check(TraceFormat::Summary(summary, {}, presents).find("gpu_write_waits") == std::string::npos, "a summary without wait counts wrote gpu_write_waits");
+    AgcDriver::SubmitWaitCounts counts;
+    counts.submits = {8, 4, 2, 1, 3, 6};
+    counts.gpuWriteWaits = 2;
+    counts.gpuWriteWaitNs = 3'000'000;
+    summary.submitWaits = counts;
+    const auto line = TraceFormat::Summary(summary, {}, presents);
+    Check(line.find("\"submits\":{\"label_deadline\":8,\"batch_cap\":4,\"guest_wait\":2,\"end_of_submission\":1,\"open_work\":3,\"other\":6,\"total\":24}") != std::string::npos, "the summary line's submits by cause or their total changed");
+    Check(line.find("\"submits_per_present\":{\"label_deadline\":2.000,\"batch_cap\":1.000,\"guest_wait\":0.500,\"end_of_submission\":0.250,\"open_work\":0.750,\"other\":1.500,\"total\":6.000}") != std::string::npos, "the summary line's submits were not divided by the four presents");
+    Check(line.find("\"gpu_write_waits\":{\"count\":2,\"ms\":3.000}") != std::string::npos, "the summary line's waits for GPU writes changed");
+    Check(line.find("\"gpu_write_waits_per_present\":{\"count\":0.500,\"ms\":0.750}") != std::string::npos, "the summary line's waits for GPU writes were not divided by the four presents");
+    const auto none = TraceFormat::Summary(summary, {}, {});
+    Check(none.find("\"submits\":{\"label_deadline\":8,") != std::string::npos && none.find("\"submits_per_present\":{\"label_deadline\":0.000,\"batch_cap\":0.000,\"guest_wait\":0.000,\"end_of_submission\":0.000,\"open_work\":0.000,\"other\":0.000,\"total\":0.000}") != std::string::npos, "a summary without presents did not write zero submits per present");
+    Check(none.find("\"gpu_write_waits_per_present\":{\"count\":0.000,\"ms\":0.000}") != std::string::npos, "a summary without presents did not write zero waits per present");
+    AgcDriver::SubmitWaitCounts later = counts;
+    later.submits[0] += 5;
+    later.submits[5] += 1;
+    later.gpuWriteWaits += 1;
+    later.gpuWriteWaitNs += 250;
+    const auto since = AgcDriver::SubmitWaitCountsSince(later, counts);
+    Check(since.submits == std::array<std::uint64_t, 6>{5, 0, 0, 0, 0, 1} && since.gpuWriteWaits == 1 && since.gpuWriteWaitNs == 250, "the counts since a snapshot are not the difference");
+}
+
+void SummaryCpuTime() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    summary.commit = "abc";
+    summary.window = "frames 0:4";
+    summary.gpuBusyMs = 8;
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32), origin + milliseconds(48), origin + milliseconds(64)};
+    std::vector<TraceThread::Snapshot> threads{
+        {"queue worker 0x0", {}, {{"Driver.Packet", nullptr, milliseconds(32), 4}}, false},
+        {"shader prepare", {}, {}, false},
+        {"shader prepare", {}, {}, false},
+        {"presenter", {}, {}, false},
+        {"title", {}, {}, false},
+    };
+    const auto without = TraceFormat::Summary(summary, threads, presents);
+    Check(without.find("process_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote process_cpu_ms_per_present");
+    Check(without.find("thread_cpu_ms_per_present") == std::string::npos, "a summary without process or thread CPU time wrote thread_cpu_ms_per_present");
+    threads[0].cpu = microseconds(1000);
+    threads[1].cpu = milliseconds(3);
+    threads[2].cpu = milliseconds(5);
+    threads[3].cpu = microseconds(0);
+    summary.processCpu = milliseconds(50);
+    const auto line = TraceFormat::Summary(summary, threads, presents);
+    Check(line.find("\"gpu_busy_ms_per_present\":2.000,\"process_cpu_ms_per_present\":12.500,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.250,\"shader prepare\":2.000},\"worker_busy_pct\":{\"queue worker 0x0\":50.000}") != std::string::npos,
+          "the CPU times per present were not written after gpu_busy_ms_per_present, per thread name, with shared names summed and threads without a time left out");
+    Check(line.find("\"title\"") == std::string::npos, "a thread without a CPU time was listed");
+    auto processFailed = summary;
+    processFailed.processCpu.reset();
+    const auto threadsOnly = TraceFormat::Summary(processFailed, threads, presents);
+    Check(threadsOnly.find("\"gpu_busy_ms_per_present\":2.000,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.250,\"shader prepare\":2.000},\"worker_busy_pct\":") != std::string::npos,
+          "a summary without process CPU time dropped the thread CPU times it had");
+    Check(threadsOnly.find("process_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote process_cpu_ms_per_present");
+    auto empty = summary;
+    empty.processCpu = Clock::duration{};
+    std::vector<TraceThread::Snapshot> none{{"presenter", {}, {}, false}};
+    Check(TraceFormat::Summary(empty, none, presents).find("\"process_cpu_ms_per_present\":0.000,\"thread_cpu_ms_per_present\":{},") != std::string::npos, "a process CPU time of zero with no thread times was not written as zero and an empty object");
+    const std::vector<Clock::time_point> single{origin};
+    const auto unpresented = TraceFormat::Summary(summary, threads, single);
+    Check(unpresented.find("\"presents\":0,") != std::string::npos && unpresented.find("\"process_cpu_ms_per_present\":0.000,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.000,\"shader prepare\":0.000}") != std::string::npos,
+          "a summary with no presents did not write zero CPU time per present");
+    Check(TraceFormat::Summary(summary, threads, {}).find("\"process_cpu_ms_per_present\":0.000") != std::string::npos, "a summary with no present timestamps did not write zero CPU time per present");
+}
+
+void SummaryRetainsAllPhases() {
+    const auto origin = Clock::now();
+    AgcDriver::TraceSummary summary;
+    const std::array<const char*, 9> names{"phase0", "phase1", "phase2", "phase3", "phase4", "phase5", "phase6", "phase7", "rare"};
+    std::vector<TraceThread::Snapshot> threads{{"worker", {}, {}, false}, {"another worker", {}, {{"rare", nullptr, milliseconds(1), 1}}, false}};
+    for (std::size_t index = 0; index < names.size(); ++index) threads[0].totals.push_back({names[index], nullptr, milliseconds(10 - index), 1});
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32)};
+    const auto line = TraceFormat::Summary(summary, threads, presents);
+    const auto totals = line.substr(line.find("\"phase_totals_ms\":"), line.find("\"top_phases_ms_per_frame\":") - line.find("\"phase_totals_ms\":"));
+    Check(totals.find("\"phase0\":10.000") != std::string::npos, "raw totals were divided by the present count");
+    Check(totals.find("\"rare\":3.000") != std::string::npos, "a phase outside the top eight was lost or not summed across threads");
+    Check(line.substr(line.find("\"top_phases_ms_per_frame\":")).find("\"rare\"") == std::string::npos, "the top eight phases no longer have their original limit");
+    const auto empty = TraceFormat::Summary(summary, threads, {});
+    Check(empty.find(totals) != std::string::npos, "raw totals were lost without presents");
+    Check(TraceFormat::Summary(summary, {}, {}).find("\"phase_totals_ms\":{}") != std::string::npos, "empty totals did not produce an empty object");
 }
 
 void GpuClock() {
@@ -474,8 +610,9 @@ void IntervalSummaryFields() {
         "\"resolution\":\"1920x1080\",\"window\":{\"spec\":\"summary_every 30\",\"first_present\":120,\"ms\":40.000},\"interval_start_s\":30.500,\"interval_end_s\":60.250,\"presents\":2,"
         "\"frame_ms\":{\"p50\":24.000,\"p90\":24.000,\"p99\":24.000,\"max\":24.000},\"gpu_busy_ms_per_present\":10.000,"
         "\"worker_busy_pct\":{\"queue worker 0x0\":30.000},"
+        "\"phase_totals_ms\":{\"Driver.Packet\":12.000},"
         "\"top_phases_ms_per_frame\":{\"Driver.Packet\":6.000},"
-        "\"owned_draw_counts\":{},\"trace_dropped\":false,\"trace\":\"\"}\n";
+        "\"owned_draw_counts\":{},\"graphics_track\":{},\"trace_dropped\":false,\"trace\":\"\"}\n";
     Check(line == expected, "interval summary line changed");
 }
 
@@ -638,16 +775,10 @@ void ReplaceGzipFile() {
     const bool blockedKept = std::filesystem::is_directory(blocked);
     const bool temporaryLeft = std::filesystem::exists(blockedTemporary);
     const auto kept = ReadGzip(path);
-#ifndef _WIN32
-    // A directory at <name>.tmp makes the write itself fail, which is the case ReplaceGzip exists
-    // for: the previous file must survive, so an in-place rewrite fails this check. The failure is
-    // a std::ios_base::failure thrown inside libstdc++'s ofstream, which MinGW builds could not
-    // unwind to this catch, so the case runs on the other platforms only.
     std::filesystem::create_directory(temporary);
     bool writeFailed = false;
-    try { AgcDriver::TraceFile::ReplaceGzip(path, "{\"third\":3}\n"); } catch (const std::exception&) { writeFailed = true; }
+    try { AgcDriver::TraceFile::ReplaceGzip(path, "{\"third\":3}\n"); } catch (const std::ios_base::failure&) { writeFailed = true; }
     const auto keptAfterWrite = ReadGzip(path);
-#endif
 #ifdef __linux__
     bool fullFailed = false;
     bool fullLeft = false;
@@ -669,9 +800,7 @@ void ReplaceGzipFile() {
 #ifdef __linux__
     Check(fullFailed && !fullLeft, "a replace whose write failed left its temporary file behind");
 #endif
-#ifndef _WIN32
     Check(writeFailed && keptAfterWrite == "{\"second\":2}\n", "a failed rewrite damaged the previous benchmark file");
-#endif
 }
 
 void BenchSwitch() {
@@ -838,7 +967,12 @@ int main() {
         Utf8Strings();
         EventsShape();
         BatchIds();
+        FirstBatchArgs();
         SummaryFields();
+        SummarySubmitWaits();
+        SummaryCpuTime();
+        SummaryRetainsAllPhases();
+        SummaryAllPhaseTotals();
         GpuClock();
         IntervalDue();
         SummaryOnlyThread();

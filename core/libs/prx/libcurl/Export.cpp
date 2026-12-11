@@ -1,21 +1,35 @@
 #include "prx/libcurl/src/CurlHost.hpp"
+#include "prx/libcurl/src/CurlSockets.hpp"
 #include "prx/libcurl/include/InventoryExports.hpp"
 #include "prx/libcurl/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/FilesystemError.hpp"
 
 #include "prx/libc/include/Api.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <limits>
 #include <cstdarg>
+#include <deque>
 #include <memory>
+#include <new>
 #include <mutex>
+#include <iterator>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #ifdef _WIN32
 #define CURL_ARGS_START(last) __builtin_sysv_va_list args; __builtin_sysv_va_start(args, last)
@@ -27,9 +41,54 @@
 #define CURL_ARGS_END() va_end(args)
 #endif
 
-static char RawUpper(char value) {
-    return value >= 'a' && value <= 'z' ? static_cast<char>('A' + value - 'a') : value;
-}
+constexpr std::array<unsigned char, 256> AsciiUpperTable = [] {
+    std::array<unsigned char, 256> table{};
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        table[i] = (i >= 'a' && i <= 'z') ? static_cast<unsigned char>('A' + (i - 'a')) : static_cast<unsigned char>(i);
+    }
+    return table;
+}();
+
+class GuestText {
+public:
+    explicit GuestText(const char* source) : source(source) {}
+
+    void Ensure(const char* caller) {
+        if (position == size) Fill(caller);
+    }
+
+    std::size_t Remaining() const {
+        return size - position;
+    }
+
+    const unsigned char* Current() const {
+        return chunk + position;
+    }
+
+    void Consume(std::size_t count) {
+        position += count;
+    }
+
+private:
+    void Fill(const char* caller) {
+        constexpr std::uintptr_t pageSize = 4096;
+        consumed += size;
+        const auto address = reinterpret_cast<std::uintptr_t>(source) + consumed;
+        const std::size_t count = (std::min)(sizeof(chunk), static_cast<std::size_t>(pageSize - address % pageSize));
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const char*>(address), count);
+        errno = savedErrno;
+        if (!copied) throw std::runtime_error(caller);
+        size = count;
+        position = 0;
+    }
+
+    const char* source;
+    unsigned char chunk[256];
+    std::size_t size = 0;
+    std::size_t position = 0;
+    std::size_t consumed = 0;
+};
 
 extern "C" {
 extern curl_malloc_callback Curl_cmalloc;
@@ -41,24 +100,111 @@ extern curl_calloc_callback Curl_ccalloc;
 
 namespace {
 
+void AddFormOption(std::vector<curl_forms>& options, CURLformoption option, const char* value) {
+    if (option == CURLFORM_NAMELENGTH || option == CURLFORM_BUFFERLENGTH) {
+        const auto length = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value));
+        if (length < LONG_MIN || length > LONG_MAX) throw std::out_of_range("curl_formadd length does not fit host long");
+    }
+    options.push_back({option, value});
+}
+
+bool IsFormLengthOption(CURLformoption option) {
+    return option == CURLFORM_NAMELENGTH || option == CURLFORM_CONTENTSLENGTH || option == CURLFORM_BUFFERLENGTH;
+}
+
+bool IsFormPointerOption(CURLformoption option) {
+    switch (option) {
+    case CURLFORM_COPYNAME:
+    case CURLFORM_PTRNAME:
+    case CURLFORM_COPYCONTENTS:
+    case CURLFORM_PTRCONTENTS:
+    case CURLFORM_FILECONTENT:
+    case CURLFORM_FILE:
+    case CURLFORM_BUFFER:
+    case CURLFORM_BUFFERPTR:
+    case CURLFORM_CONTENTTYPE:
+    case CURLFORM_CONTENTHEADER:
+    case CURLFORM_FILENAME:
+    case CURLFORM_STREAM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void FreeGuestFormNodes(guest_curl_httppost* form) {
+    while (form) {
+        auto* const next = form->next;
+        FreeGuestFormNodes(form->more);
+        Curl_cfree(form);
+        form = next;
+    }
+}
+
+guest_curl_httppost* GuestFormFromHost(curl_httppost* host) {
+    if (!host) return nullptr;
+    auto* const guest = static_cast<guest_curl_httppost*>(Curl_ccalloc(1, sizeof(guest_curl_httppost)));
+    if (!guest) return nullptr;
+    guest->more = GuestFormFromHost(host->more);
+    guest->next = GuestFormFromHost(host->next);
+    if ((host->more && !guest->more) || (host->next && !guest->next)) {
+        FreeGuestFormNodes(guest->more);
+        FreeGuestFormNodes(guest->next);
+        Curl_cfree(guest);
+        return nullptr;
+    }
+    guest->name = host->name;
+    guest->namelength = host->namelength;
+    guest->contents = host->contents;
+    guest->contentslength = host->contentslength;
+    guest->buffer = host->buffer;
+    guest->bufferlength = host->bufferlength;
+    guest->contenttype = host->contenttype;
+    guest->contentheader = reinterpret_cast<guest_curl_slist*>(host->contentheader);
+    guest->flags = host->flags;
+    guest->showfilename = host->showfilename;
+    guest->userp = host->userp;
+    guest->contentlen = host->contentlen;
+    return guest;
+}
+
+void FreeHostFormNodes(curl_httppost* form) {
+    while (form) {
+        auto* const next = form->next;
+        FreeHostFormNodes(form->more);
+        Curl_cfree(form);
+        form = next;
+    }
+}
+
+struct GuestAllocators {
+    guest_curl_malloc_callback allocate = malloc_nid_postfix;
+    guest_curl_free_callback release = free_nid_postfix;
+    guest_curl_realloc_callback resize = realloc_nid_postfix;
+    guest_curl_strdup_callback duplicate = strdup_nid_postfix;
+    guest_curl_calloc_callback allocateZeroed = calloc_nid_postfix;
+};
+
+GuestAllocators activeAllocators;
+
 void* GuestCurlMalloc(size_t size) {
-    return malloc_nid_postfix(size);
+    return activeAllocators.allocate(size);
 }
 
 void GuestCurlFree(void* pointer) {
-    free_nid_postfix(pointer);
+    activeAllocators.release(pointer);
 }
 
 void* GuestCurlRealloc(void* pointer, size_t size) {
-    return realloc_nid_postfix(pointer, size);
+    return activeAllocators.resize(pointer, size);
 }
 
 char* GuestCurlStrdup(const char* text) {
-    return strdup_nid_postfix(text);
+    return activeAllocators.duplicate(text);
 }
 
 void* GuestCurlCalloc(size_t count, size_t size) {
-    return calloc_nid_postfix(count, size);
+    return activeAllocators.allocateZeroed(count, size);
 }
 
 const bool guestAllocatorInstalled = [] {
@@ -70,12 +216,14 @@ const bool guestAllocatorInstalled = [] {
     return true;
 }();
 
-std::mutex globalMutex;
+std::recursive_mutex globalMutex;
 unsigned globalInitCount = 0;
 
-CURLcode GlobalInitWithGuestAllocator(long flags) {
+CURLcode GlobalInitWithGuestAllocator(long flags, const GuestAllocators* callbacks = nullptr) {
+    if (!globalInitCount) activeAllocators = callbacks ? *callbacks : GuestAllocators{};
+    ++globalInitCount;
     const CURLcode result = ::curl_global_init_mem(flags, GuestCurlMalloc, GuestCurlFree, GuestCurlRealloc, GuestCurlStrdup, GuestCurlCalloc);
-    if (result == CURLE_OK) ++globalInitCount;
+    if (result != CURLE_OK) --globalInitCount;
     return result;
 }
 
@@ -89,12 +237,55 @@ long HostLong(int64_t value) {
     return static_cast<long>(value);
 }
 
+struct HostForm {
+    std::deque<curl_httppost> nodes;
+    std::unordered_set<const guest_curl_httppost*> visited;
+    bool cyclic = false;
+};
+
+curl_httppost* HostFormFromGuest(const guest_curl_httppost* guest, HostForm& form) {
+    if (!guest) return nullptr;
+    if (!form.visited.insert(guest).second) {
+        form.cyclic = true;
+        return nullptr;
+    }
+    guest_curl_httppost node;
+    if (!GuestCopyIn_nid_no_patch(&node, guest, sizeof(node))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    auto& host = form.nodes.emplace_back();
+    host.more = HostFormFromGuest(node.more, form);
+    host.next = HostFormFromGuest(node.next, form);
+    host.name = node.name;
+    host.namelength = HostLong(node.namelength);
+    host.contents = node.contents;
+    host.contentslength = HostLong(node.contentslength);
+    host.buffer = node.buffer;
+    host.bufferlength = HostLong(node.bufferlength);
+    host.contenttype = node.contenttype;
+    host.contentheader = reinterpret_cast<curl_slist*>(node.contentheader);
+    host.flags = HostLong(node.flags);
+    host.showfilename = node.showfilename;
+    host.userp = node.userp;
+    host.contentlen = node.contentlen;
+    return &host;
+}
+
+struct FormGetTarget {
+    guest_curl_formget_callback append;
+    void* arg;
+};
+
+size_t FormGetAppend(void* target, const char* buffer, size_t length) {
+    const auto* const guest = static_cast<FormGetTarget*>(target);
+    return guest->append(guest->arg, buffer, length);
+}
+
 struct CallbackSlot {
     void* function = nullptr;
     void* data = nullptr;
 };
 
 struct EasyContext {
+    CurlSockets::Easy sockets;
     std::array<CallbackSlot, 314> slots{};
     void* errorStream = &_Stderr_nid_postfix;
     EasyContext() {
@@ -105,6 +296,77 @@ struct EasyContext {
 
 std::mutex contextMutex;
 std::unordered_map<CURL*, std::shared_ptr<EasyContext>> easies;
+std::atomic<std::uint64_t> easyEpoch{1};
+
+struct EasyCache {
+    std::uint64_t epoch = 0;
+    CURL* handle = nullptr;
+    EasyContext* context = nullptr;
+};
+
+thread_local EasyCache easyCache;
+
+void CacheEasy(CURL* easy, EasyContext* context, std::uint64_t epoch) {
+    easyCache = {epoch, easy, context};
+}
+
+struct EasyOptionTable {
+    static constexpr std::size_t Buckets = 5;
+    static constexpr std::size_t BucketStride = 512;
+    std::array<const curl_easyoption*, Buckets * BucketStride> canonicalFlat{};
+    std::array<const curl_easyoption*, Buckets * BucketStride> anyFlat{};
+    std::unordered_map<std::int32_t, const curl_easyoption*> canonicalOverflow;
+    std::unordered_map<std::int32_t, const curl_easyoption*> anyOverflow;
+};
+
+EasyOptionTable BuildEasyOptionTable() {
+    EasyOptionTable table;
+    for (const auto* opt = ::curl_easy_option_next(nullptr); opt != nullptr; opt = ::curl_easy_option_next(opt)) {
+        const auto id = static_cast<std::int32_t>(opt->id);
+        const std::int32_t bucket = id / 10000;
+        const std::int32_t offset = id % 10000;
+        const bool inFlat = id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
+                            offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride;
+        if (inFlat) {
+            const std::size_t flatIndex = static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset);
+            if (!table.anyFlat[flatIndex]) table.anyFlat[flatIndex] = opt;
+            if ((opt->flags & CURLOT_FLAG_ALIAS) == 0 && !table.canonicalFlat[flatIndex]) table.canonicalFlat[flatIndex] = opt;
+        } else {
+            table.anyOverflow.try_emplace(id, opt);
+            if ((opt->flags & CURLOT_FLAG_ALIAS) == 0) table.canonicalOverflow.try_emplace(id, opt);
+        }
+    }
+    return table;
+}
+
+const EasyOptionTable& GetEasyOptionTable() {
+    static const EasyOptionTable table = BuildEasyOptionTable();
+    return table;
+}
+
+const curl_easyoption* LookupCanonicalEasyOption(std::int32_t id) {
+    const auto& table = GetEasyOptionTable();
+    const std::int32_t bucket = id / 10000;
+    const std::int32_t offset = id % 10000;
+    if (id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
+        offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride) {
+        return table.canonicalFlat[static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset)];
+    }
+    const auto found = table.canonicalOverflow.find(id);
+    return found == table.canonicalOverflow.end() ? nullptr : found->second;
+}
+
+bool HasEasyOption(CURLoption option) {
+    const auto id = static_cast<std::int32_t>(option);
+    const auto& table = GetEasyOptionTable();
+    const std::int32_t bucket = id / 10000;
+    const std::int32_t offset = id % 10000;
+    if (id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
+        offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride) {
+        return table.anyFlat[static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset)] != nullptr;
+    }
+    return table.anyOverflow.contains(id);
+}
 
 template<class T>
 struct GuestFunction;
@@ -156,6 +418,7 @@ int Debug(CURL* easy, curl_infotype type, char* buffer, size_t size, void* opaqu
 void BindSeek(CURL* easy, EasyContext* context);
 
 void BindEasy(CURL* easy, EasyContext* context) {
+    CurlSockets::BindEasy_nid_no_patch(easy, &context->sockets);
     BindSeek(easy, context);
     ::curl_easy_setopt(easy, CURLOPT_WRITEDATA, context);
     ::curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, Write);
@@ -175,6 +438,121 @@ std::shared_ptr<EasyContext> FindEasy(CURL* easy) {
     std::lock_guard lock(contextMutex);
     const auto found = easies.find(easy);
     return found == easies.end() ? nullptr : found->second;
+}
+
+EasyContext* FindEasyRaw(CURL* easy) {
+    const auto epoch = easyEpoch.load(std::memory_order_acquire);
+    if (easyCache.handle == easy && easyCache.epoch == epoch) return easyCache.context;
+    std::lock_guard lock(contextMutex);
+    const auto lockedEpoch = easyEpoch.load(std::memory_order_relaxed);
+    const auto found = easies.find(easy);
+    if (found == easies.end()) return nullptr;
+    auto* raw = found->second.get();
+    CacheEasy(easy, raw, lockedEpoch);
+    return raw;
+}
+
+struct MimeCallback {
+    guest_curl_read_callback read;
+    guest_curl_seek_callback seek;
+    guest_curl_free_callback free;
+    void* arg;
+};
+
+size_t MimeRead(char* buffer, size_t size, size_t count, void* opaque) {
+    auto* callback = static_cast<MimeCallback*>(opaque);
+    return callback->read(buffer, size, count, callback->arg);
+}
+
+int MimeSeek(void* opaque, curl_off_t offset, int origin) {
+    auto* callback = static_cast<MimeCallback*>(opaque);
+    return callback->seek(callback->arg, offset, origin);
+}
+
+void MimeFree(void* opaque) {
+    auto* callback = static_cast<MimeCallback*>(opaque);
+    callback->free(callback->arg);
+}
+
+using MimeCallbacks = std::vector<std::shared_ptr<MimeCallback>>;
+
+std::mutex mimeMutex;
+std::unordered_map<curl_mime*, std::vector<curl_mimepart*>> mimeParts;
+std::unordered_map<curl_mimepart*, std::shared_ptr<MimeCallback>> partCallbacks;
+std::unordered_map<curl_mimepart*, curl_mime*> partSubparts;
+std::unordered_map<curl_mime*, curl_mimepart*> mimeParents;
+std::unordered_map<CURL*, curl_mime*> easyMimePosts;
+std::unordered_map<CURL*, MimeCallbacks> easyMimeCopies;
+
+void ForgetMimeLocked(curl_mime* mime, MimeCallbacks& released);
+
+void ForgetPartContentLocked(curl_mimepart* part, MimeCallbacks& released) {
+    if (auto found = partCallbacks.find(part); found != partCallbacks.end()) {
+        released.push_back(std::move(found->second));
+        partCallbacks.erase(found);
+    }
+    if (auto found = partSubparts.find(part); found != partSubparts.end()) {
+        auto* subparts = found->second;
+        partSubparts.erase(found);
+        mimeParents.erase(subparts);
+        ForgetMimeLocked(subparts, released);
+    }
+}
+
+void ForgetMimeLocked(curl_mime* mime, MimeCallbacks& released) {
+    if (auto parent = mimeParents.find(mime); parent != mimeParents.end()) {
+        partSubparts.erase(parent->second);
+        mimeParents.erase(parent);
+    }
+    for (auto post = easyMimePosts.begin(); post != easyMimePosts.end();) {
+        post = post->second == mime ? easyMimePosts.erase(post) : std::next(post);
+    }
+    auto found = mimeParts.find(mime);
+    if (found == mimeParts.end()) return;
+    auto parts = std::move(found->second);
+    mimeParts.erase(found);
+    for (auto* part : parts) ForgetPartContentLocked(part, released);
+}
+
+void CollectMimeCallbacksLocked(curl_mime* mime, MimeCallbacks& callbacks) {
+    const auto found = mimeParts.find(mime);
+    if (found == mimeParts.end()) return;
+    for (auto* part : found->second) {
+        if (auto callback = partCallbacks.find(part); callback != partCallbacks.end()) callbacks.push_back(callback->second);
+        if (auto subparts = partSubparts.find(part); subparts != partSubparts.end()) CollectMimeCallbacksLocked(subparts->second, callbacks);
+    }
+}
+
+void ReplacePartContent(curl_mimepart* part, std::shared_ptr<MimeCallback> callback, curl_mime* subparts) {
+    MimeCallbacks released;
+    std::lock_guard lock(mimeMutex);
+    ForgetPartContentLocked(part, released);
+    if (callback) partCallbacks.emplace(part, std::move(callback));
+    if (subparts) {
+        partSubparts.emplace(part, subparts);
+        mimeParents.emplace(subparts, part);
+    }
+}
+
+void ForgetEasyMime(CURL* easy) {
+    MimeCallbacks released;
+    std::lock_guard lock(mimeMutex);
+    easyMimePosts.erase(easy);
+    if (auto copies = easyMimeCopies.find(easy); copies != easyMimeCopies.end()) {
+        released = std::move(copies->second);
+        easyMimeCopies.erase(copies);
+    }
+}
+
+void CopyEasyMime(CURL* source, CURL* copy) {
+    MimeCallbacks callbacks;
+    std::lock_guard lock(mimeMutex);
+    if (auto post = easyMimePosts.find(source); post != easyMimePosts.end()) {
+        CollectMimeCallbacksLocked(post->second, callbacks);
+    } else if (auto copies = easyMimeCopies.find(source); copies != easyMimeCopies.end()) {
+        callbacks = copies->second;
+    }
+    if (!callbacks.empty()) easyMimeCopies.insert_or_assign(copy, std::move(callbacks));
 }
 
 int Progress(void* opaque, double a, double b, double c, double d) {
@@ -309,7 +687,54 @@ long ChunkEnd(void* opaque) {
     return HostLong(reinterpret_cast<Function>(slot.function)(slot.data));
 }
 
+bool NamesFile(CURLoption option) {
+    switch (option) {
+    case CURLOPT_CAINFO:
+    case CURLOPT_CAPATH:
+    case CURLOPT_CRLFILE:
+    case CURLOPT_ISSUERCERT:
+    case CURLOPT_SSLCERT:
+    case CURLOPT_SSLKEY:
+    case CURLOPT_PINNEDPUBLICKEY:
+    case CURLOPT_PROXY_CAINFO:
+    case CURLOPT_PROXY_CAPATH:
+    case CURLOPT_PROXY_CRLFILE:
+    case CURLOPT_PROXY_ISSUERCERT:
+    case CURLOPT_PROXY_SSLCERT:
+    case CURLOPT_PROXY_SSLKEY:
+    case CURLOPT_PROXY_PINNEDPUBLICKEY:
+    case CURLOPT_COOKIEFILE:
+    case CURLOPT_COOKIEJAR:
+    case CURLOPT_NETRC_FILE:
+    case CURLOPT_HSTS:
+    case CURLOPT_ALTSVC:
+    case CURLOPT_UNIX_SOCKET_PATH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string HostFileName(CURLoption option, const char* name) {
+    const std::string_view text(name);
+    if (text.empty()) return {};
+    if (text == "-" && (option == CURLOPT_COOKIEFILE || option == CURLOPT_COOKIEJAR)) return std::string(text);
+    if ((option == CURLOPT_PINNEDPUBLICKEY || option == CURLOPT_PROXY_PINNEDPUBLICKEY) && text.starts_with("sha256//")) return std::string(text);
+    std::filesystem::path host;
+    return ResolvePathError_nid_no_patch(name, host) == 0 ? host.string() : std::string{};
+}
+
 CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext* context) {
+    switch (option) {
+    case CURLOPT_OPENSOCKETFUNCTION:
+    case CURLOPT_OPENSOCKETDATA:
+    case CURLOPT_CLOSESOCKETFUNCTION:
+    case CURLOPT_CLOSESOCKETDATA:
+    case CURLOPT_SOCKOPTFUNCTION:
+    case CURLOPT_SOCKOPTDATA:
+        return CurlSockets::SetEasy_nid_no_patch(easy, &context->sockets, option, value);
+    default: break;
+    }
     switch (option) {
     case CURLOPT_WRITEFUNCTION: {
         auto result = ::curl_easy_setopt(easy, option, Write);
@@ -333,6 +758,24 @@ CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext*
         context->slots[29].function = value;
         BindHeader(easy, context);
         return CURLE_OK;
+    case CURLOPT_MIMEPOST: {
+        auto* mime = static_cast<curl_mime*>(value);
+        bool unchanged = false;
+        if (mime) {
+            std::lock_guard lock(mimeMutex);
+            const auto found = easyMimePosts.find(easy);
+            unchanged = found != easyMimePosts.end() && found->second == mime;
+        }
+        const auto result = ::curl_easy_setopt(easy, option, mime);
+        if (!unchanged) {
+            ForgetEasyMime(easy);
+            if (result == CURLE_OK && mime) {
+                std::lock_guard lock(mimeMutex);
+                easyMimePosts.insert_or_assign(easy, mime);
+            }
+        }
+        return result;
+    }
     case CURLOPT_STDERR: {
         auto* stream = value ? static_cast<FileStream*>(value) : &_Stderr_nid_postfix;
         auto result = ::curl_easy_setopt(easy, option, GetNativeStream(stream));
@@ -609,6 +1052,7 @@ CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext*
         return result;
     }
     default:
+        if (value && NamesFile(option)) return ::curl_easy_setopt(easy, option, HostFileName(option, static_cast<const char*>(value)).c_str());
         return ::curl_easy_setopt(easy, option, value);
     }
 }
@@ -631,10 +1075,19 @@ void RebindEasy(CURL* easy, EasyContext* context) {
 }
 
 struct MultiContext {
+    CurlSockets::Multi sockets;
     void* timer = nullptr;
     void* timerData = nullptr;
+    void* push = nullptr;
+    void* pushData = nullptr;
 };
 std::unordered_map<CURLM*, std::shared_ptr<MultiContext>> multis;
+
+std::shared_ptr<MultiContext> FindMulti(CURLM* multi) {
+    std::lock_guard lock(contextMutex);
+    const auto found = multis.find(multi);
+    return found == multis.end() ? nullptr : found->second;
+}
 
 int Timer(CURLM* multi, long timeout, void* opaque) {
     auto* context = static_cast<MultiContext*>(opaque);
@@ -671,6 +1124,58 @@ std::shared_ptr<ShareContext> FindShare(CURLSH* share) {
 
 extern "C" {
 
+#ifndef _WIN32
+char* CurlGuestGetenv_nid_no_patch(const char* variable) {
+    thread_local std::string value;
+    try {
+        return CopyGuestEnvironment_nid_no_patch(variable, value) ? value.data() : nullptr;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+#endif
+
+int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_pushheaders* headers, void* opaque) {
+    auto* context = static_cast<MultiContext*>(opaque);
+    std::shared_ptr<EasyContext> source;
+    {
+        std::lock_guard lock(contextMutex);
+        const auto found = easies.find(parent);
+        if (found != easies.end()) source = found->second;
+    }
+    if (!source) return CURL_PUSH_DENY;
+    std::shared_ptr<EasyContext> copy;
+    std::uint64_t epoch = 0;
+    try {
+        copy = std::make_shared<EasyContext>(*source);
+        {
+            std::lock_guard lock(contextMutex);
+            easies.insert_or_assign(easy, copy);
+            epoch = easyEpoch.load(std::memory_order_relaxed);
+        }
+        CacheEasy(easy, copy.get(), epoch);
+        CopyEasyMime(parent, easy);
+        RebindEasy(easy, copy.get());
+    } catch (const std::exception&) {
+        ForgetEasyMime(easy);
+        std::lock_guard lock(contextMutex);
+        easies.erase(easy);
+        easyEpoch.fetch_add(1, std::memory_order_release);
+        if (easyCache.handle == easy) easyCache = {};
+        return CURL_PUSH_DENY;
+    }
+    using Function = int (APS5_VABI*)(CURL*, CURL*, size_t, struct curl_pushheaders*, void*);
+    const auto result = reinterpret_cast<Function>(context->push)(parent, easy, numHeaders, headers, context->pushData);
+    if (result != CURL_PUSH_OK) {
+        ForgetEasyMime(easy);
+        std::lock_guard lock(contextMutex);
+        easies.erase(easy);
+        easyEpoch.fetch_add(1, std::memory_order_release);
+        if (easyCache.handle == easy) easyCache = {};
+    }
+    return result;
+}
+
 char* APS5_VABI curl_pushheader_bynum_nid_postfix(struct curl_pushheaders* h, size_t num) {
     return ::curl_pushheader_bynum(h, num);
 }
@@ -680,32 +1185,104 @@ char* APS5_VABI curl_pushheader_byname_nid_postfix(struct curl_pushheaders* h, c
 }
 
 std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** httppost, struct guest_curl_httppost** last_post, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!httppost || !last_post) NotImplemented_nid_no_patch(__func__);
+    guest_curl_httppost* last = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    std::vector<curl_forms> options;
+    bool nullArray = false;
+    bool unreadableArray = false;
+    CURL_ARGS_START(last_post);
+    for (;;) {
+        const auto option = static_cast<CURLformoption>(CURL_ARG(int));
+        if (option == CURLFORM_END) break;
+        if (option == CURLFORM_ARRAY) {
+            const auto* forms = CURL_ARG(const guest_curl_forms*);
+            if (!forms) {
+                nullArray = true;
+                break;
+            }
+            for (guest_curl_forms entry{};; ++forms) {
+                if (!GuestCopyIn_nid_no_patch(&entry, forms, sizeof(entry))) {
+                    unreadableArray = true;
+                    break;
+                }
+                if (entry.option == CURLFORM_END) break;
+                AddFormOption(options, static_cast<CURLformoption>(entry.option), entry.value);
+            }
+            if (unreadableArray) break;
+            continue;
+        }
+        if (IsFormLengthOption(option) || option == CURLFORM_CONTENTLEN) {
+            AddFormOption(options, option, reinterpret_cast<const char*>(static_cast<std::uintptr_t>(CURL_ARG(std::int64_t))));
+        } else if (IsFormPointerOption(option)) {
+            AddFormOption(options, option, CURL_ARG(const char*));
+        } else {
+            AddFormOption(options, option, nullptr);
+            break;
+        }
+    }
+    CURL_ARGS_END();
+    if (unreadableArray) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    options.push_back({CURLFORM_END, nullptr});
+
+    curl_httppost* hostHead = nullptr;
+    curl_httppost* hostTail = nullptr;
+    auto result = ::curl_formadd(&hostHead, &hostTail, CURLFORM_ARRAY, options.data(), CURLFORM_END);
+    if (nullArray) {
+        ::curl_formfree(hostHead);
+        return result == CURL_FORMADD_OK ? CURL_FORMADD_NULL : result;
+    }
+    if (!hostHead) return result;
+    guest_curl_httppost** const link = last ? &last->next : httppost;
+    if (!GuestWritable_nid_no_patch(link, sizeof(*link)) || !GuestWritable_nid_no_patch(last_post, sizeof(*last_post))) {
+        ::curl_formfree(hostHead);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+    auto* const guest = GuestFormFromHost(hostHead);
+    if (!guest) {
+        ::curl_formfree(hostHead);
+        return CURL_FORMADD_MEMORY;
+    }
+    FreeHostFormNodes(hostHead);
+    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return result;
 }
 
 int APS5_VABI curl_formget_nid_postfix(struct guest_curl_httppost* form, void* arg, guest_curl_formget_callback append) {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-void APS5_VABI curl_formfree_nid_postfix(struct guest_curl_httppost* form) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!append) return CURLE_BAD_FUNCTION_ARGUMENT;
+    HostForm host;
+    auto* const first = HostFormFromGuest(form, host);
+    if (host.cyclic) return CURLE_BAD_FUNCTION_ARGUMENT;
+    FormGetTarget target{append, arg};
+    return ::curl_formget(first, &target, FormGetAppend);
 }
 
 std::int32_t APS5_VABI curl_multi_socket_action_nid_postfix(CURLM* multi_handle, int s, int ev_bitmask, int* running_handles) {
-    NotImplemented_nid_no_patch(__func__);
+    const auto context = FindMulti(multi_handle);
+    if (!context) return CURLM_BAD_HANDLE;
+    return CurlSockets::Action_nid_no_patch(multi_handle, &context->sockets, s, ev_bitmask, running_handles, false);
 }
 
 std::int32_t APS5_VABI curl_multi_socket_all_nid_postfix(CURLM* multi_handle, int* running_handles) {
     GuestArena::HostWrite write(running_handles, running_handles ? sizeof(*running_handles) : 0);
-    return ::curl_multi_socket_all(multi_handle, running_handles);
+    const auto context = FindMulti(multi_handle);
+    if (!context) return CURLM_BAD_HANDLE;
+    const auto result = ::curl_multi_socket_all(multi_handle, running_handles);
+    CurlSockets::Refresh_nid_no_patch(multi_handle, &context->sockets);
+    return result;
 }
 
 std::int32_t APS5_VABI curl_multi_socket_nid_postfix(CURLM* multi_handle, int s, int* running_handles) {
-    NotImplemented_nid_no_patch(__func__);
+    const auto context = FindMulti(multi_handle);
+    if (!context) return CURLM_BAD_HANDLE;
+    return CurlSockets::Action_nid_no_patch(multi_handle, &context->sockets, s, 0, running_handles, true);
 }
 
 std::int32_t APS5_VABI curl_multi_assign_nid_postfix(CURLM* multi_handle, int sockfd, void* sockptr) {
-    NotImplemented_nid_no_patch(__func__);
+    const auto context = FindMulti(multi_handle);
+    if (!context) return CURLM_BAD_HANDLE;
+    return CurlSockets::Assign_nid_no_patch(multi_handle, &context->sockets, sockfd, sockptr);
 }
 
 std::int32_t APS5_VABI curl_easy_recv_nid_postfix(CURL* curl, void* buffer, size_t buflen, size_t* n) {
@@ -721,6 +1298,10 @@ std::int32_t APS5_VABI curl_easy_send_nid_postfix(CURL* curl, const void* buffer
 
 void APS5_VABI curl_mime_free_nid_postfix(curl_mime* mime) {
     ::curl_mime_free(mime);
+    if (!mime) return;
+    MimeCallbacks released;
+    std::lock_guard lock(mimeMutex);
+    ForgetMimeLocked(mime, released);
 }
 
 
@@ -787,7 +1368,11 @@ std::int32_t APS5_VABI curl_easy_perform_nid_postfix(CURL* handle) {
 }
 
 std::int32_t APS5_VABI curl_multi_remove_handle_nid_postfix(CURLM* multi_handle, CURL* easy_handle) {
-    return ::curl_multi_remove_handle(multi_handle, easy_handle);
+    const auto context = FindMulti(multi_handle);
+    if (!context) return CURLM_BAD_HANDLE;
+    const auto result = ::curl_multi_remove_handle(multi_handle, easy_handle);
+    CurlSockets::Refresh_nid_no_patch(multi_handle, &context->sockets);
+    return result;
 }
 
 std::int32_t APS5_VABI curl_global_sslset_nid_postfix(std::int32_t guestId, const char* name, const guest_curl_ssl_backend*** avail) {
@@ -798,7 +1383,11 @@ std::int32_t APS5_VABI curl_global_sslset_nid_postfix(std::int32_t guestId, cons
 
 std::int32_t APS5_VABI curl_multi_perform_nid_postfix(CURLM* multi_handle, int* running_handles) {
     GuestArena::HostWrite write(running_handles, running_handles ? sizeof(*running_handles) : 0);
-    return ::curl_multi_perform(multi_handle, running_handles);
+    const auto context = FindMulti(multi_handle);
+    if (!context) return CURLM_BAD_HANDLE;
+    const auto result = ::curl_multi_perform(multi_handle, running_handles);
+    CurlSockets::Refresh_nid_no_patch(multi_handle, &context->sockets);
+    return result;
 }
 
 char* APS5_VABI curl_version_nid_postfix() {
@@ -858,20 +1447,10 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
         break;
     case CURLOPT_SSL_CTX_FUNCTION: throw std::invalid_argument("CURLOPT_SSL_CTX_FUNCTION");
     case CURLOPT_SSL_CTX_DATA: throw std::invalid_argument("CURLOPT_SSL_CTX_DATA");
-    case CURLOPT_CONV_FROM_NETWORK_FUNCTION: throw std::invalid_argument("CURLOPT_CONV_FROM_NETWORK_FUNCTION");
-    case CURLOPT_CONV_TO_NETWORK_FUNCTION: throw std::invalid_argument("CURLOPT_CONV_TO_NETWORK_FUNCTION");
-    case CURLOPT_CONV_FROM_UTF8_FUNCTION: throw std::invalid_argument("CURLOPT_CONV_FROM_UTF8_FUNCTION");
-    case CURLOPT_SOCKOPTFUNCTION:
-    case CURLOPT_OPENSOCKETFUNCTION:
-    case CURLOPT_CLOSESOCKETFUNCTION:
-    case CURLOPT_SOCKOPTDATA:
-    case CURLOPT_OPENSOCKETDATA:
-    case CURLOPT_CLOSESOCKETDATA:
-        NotImplemented_nid_no_patch(__func__);
     default: break;
     }
-    if (!::curl_easy_option_by_id(option)) return ::curl_easy_setopt(handle, option);
-    auto context = FindEasy(handle);
+    if (!HasEasyOption(option)) return ::curl_easy_setopt(handle, option);
+    auto* context = FindEasyRaw(handle);
     if (!context) throw std::invalid_argument("curl_easy_setopt: unknown easy handle");
     CURL_ARGS_START(guestOption);
     CURLcode result;
@@ -884,7 +1463,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     case 3: result = ::curl_easy_setopt(handle, option, CURL_ARG(curl_off_t)); break;
     case 1:
     case 2:
-    case 4: result = SetEasyPointer(handle, option, CURL_ARG(void*), context.get()); break;
+    case 4: result = SetEasyPointer(handle, option, CURL_ARG(void*), context); break;
     default: result = CURLE_UNKNOWN_OPTION; break;
     }
     CURL_ARGS_END();
@@ -894,10 +1473,10 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
 std::int32_t APS5_VABI curl_easy_getinfo_nid_postfix(CURL* handle, std::int32_t guestInfo, ...) {
     const auto info = static_cast<CURLINFO>(guestInfo);
     if (!handle) return CURLE_UNKNOWN_OPTION;
-    if (info == CURLINFO_ACTIVESOCKET || info == CURLINFO_LASTSOCKET) NotImplemented_nid_no_patch(__func__);
     CURL_ARGS_START(guestInfo);
     void* output = CURL_ARG(void*);
     CURL_ARGS_END();
+    if (info == CURLINFO_ACTIVESOCKET || info == CURLINFO_LASTSOCKET) return CurlSockets::Active_nid_no_patch(handle, info, output);
     if ((info & CURLINFO_TYPEMASK) == CURLINFO_LONG) {
         long value = 0;
         auto result = ::curl_easy_getinfo(handle, info, output ? &value : nullptr);
@@ -909,20 +1488,24 @@ std::int32_t APS5_VABI curl_easy_getinfo_nid_postfix(CURL* handle, std::int32_t 
 }
 
 std::int32_t APS5_VABI curl_mime_data_nid_postfix(curl_mimepart* part, const char* data, size_t datasize) {
-    return ::curl_mime_data(part, data, datasize);
+    const auto result = ::curl_mime_data(part, data, datasize);
+    if (part) ReplacePartContent(part, nullptr, nullptr);
+    return result;
 }
 
 std::int32_t APS5_VABI curl_multi_poll_nid_postfix(CURLM* multi_handle, struct guest_curl_waitfd extra_fds[], unsigned int extra_nfds, int timeout_ms, int* ret) {
-    if (extra_nfds) NotImplemented_nid_no_patch(__func__);
-    GuestArena::HostWrite write(ret, ret ? sizeof(*ret) : 0);
-    return ::curl_multi_poll(multi_handle, nullptr, 0, timeout_ms, ret);
+    if (!FindMulti(multi_handle)) return CURLM_BAD_HANDLE;
+    return CurlSockets::Wait_nid_no_patch(multi_handle, extra_fds, extra_nfds, timeout_ms, ret, true);
 }
 
 void APS5_VABI curl_easy_cleanup_nid_postfix(CURL* handle) {
     auto context = FindEasy(handle);
     ::curl_easy_cleanup(handle);
+    ForgetEasyMime(handle);
     std::lock_guard lock(contextMutex);
     easies.erase(handle);
+    easyEpoch.fetch_add(1, std::memory_order_release);
+    if (easyCache.handle == handle) easyCache = {};
 }
 
 std::int32_t APS5_VABI curl_mime_name_nid_postfix(curl_mimepart* part, const char* name) {
@@ -931,7 +1514,7 @@ std::int32_t APS5_VABI curl_mime_name_nid_postfix(curl_mimepart* part, const cha
 
 std::int32_t APS5_VABI curl_global_init_nid_postfix(long long flags) {
     std::lock_guard lock(globalMutex);
-    return GlobalInitWithGuestAllocator(HostLong(flags));
+    return GlobalInitWithGuestAllocator(globalInitCount ? 0 : HostLong(flags));
 }
 
 CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
@@ -940,14 +1523,18 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     auto* easy = ::curl_easy_duphandle(handle);
     if (!easy) return nullptr;
     std::shared_ptr<EasyContext> context;
+    std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>(*source);
         std::lock_guard lock(contextMutex);
-        easies.emplace(easy, context);
+        easies.insert_or_assign(easy, context);
+        epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
+    CacheEasy(easy, context.get(), epoch);
+    CopyEasyMime(handle, easy);
     RebindEasy(easy, context.get());
     return easy;
 }
@@ -968,7 +1555,13 @@ CURLSH* APS5_VABI curl_share_init_nid_postfix() {
 }
 
 char* APS5_VABI curl_getenv_nid_postfix(const char* variable) {
-    return ::curl_getenv(variable);
+    std::string value;
+    try {
+        if (!CopyGuestEnvironment_nid_no_patch(variable, value)) return nullptr;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+    return value.empty() ? nullptr : GuestCurlStrdup(value.c_str());
 }
 
 std::int32_t APS5_VABI curl_mime_type_nid_postfix(curl_mimepart* part, const char* mimetype) {
@@ -978,11 +1571,12 @@ std::int32_t APS5_VABI curl_mime_type_nid_postfix(curl_mimepart* part, const cha
 
 
 void APS5_VABI curl_easy_reset_nid_postfix(CURL* handle) {
-    auto context = FindEasy(handle);
+    auto* context = FindEasyRaw(handle);
     if (!context) throw std::invalid_argument("curl_easy_reset: unknown easy handle");
     ::curl_easy_reset(handle);
+    ForgetEasyMime(handle);
     *context = EasyContext{};
-    BindEasy(handle, context.get());
+    BindEasy(handle, context);
 }
 
 CURL* APS5_VABI curl_easy_init_nid_postfix() {
@@ -993,24 +1587,38 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
     auto* easy = ::curl_easy_init();
     if (!easy) return nullptr;
     std::shared_ptr<EasyContext> context;
+    std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>();
         std::lock_guard lock(contextMutex);
-        easies.emplace(easy, context);
+        easies.insert_or_assign(easy, context);
+        epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
+    CacheEasy(easy, context.get(), epoch);
     BindEasy(easy, context.get());
     return easy;
 }
 
 std::int32_t APS5_VABI curl_mime_data_cb_nid_postfix(curl_mimepart* part, std::int64_t datasize, guest_curl_read_callback readfunc, guest_curl_seek_callback seekfunc, guest_curl_free_callback freefunc, void* arg) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!part) return CURLE_BAD_FUNCTION_ARGUMENT;
+    if (!readfunc) {
+        const auto result = ::curl_mime_data_cb(part, datasize, nullptr, nullptr, nullptr, arg);
+        ReplacePartContent(part, nullptr, nullptr);
+        return result;
+    }
+    auto callback = std::make_shared<MimeCallback>(MimeCallback{readfunc, seekfunc, freefunc, arg});
+    const auto result = ::curl_mime_data_cb(part, datasize, MimeRead, seekfunc ? MimeSeek : nullptr, freefunc ? MimeFree : nullptr, callback.get());
+    ReplacePartContent(part, std::move(callback), nullptr);
+    return result;
 }
 
 std::int32_t APS5_VABI curl_multi_fdset_nid_postfix(CURLM* multi_handle, guest_fd_set* read_fd_set, guest_fd_set* write_fd_set, guest_fd_set* exc_fd_set, int* max_fd) {
-    NotImplemented_nid_no_patch(__func__);
+    const auto context = FindMulti(multi_handle);
+    if (!context) return CURLM_BAD_HANDLE;
+    return CurlSockets::Fdset_nid_no_patch(multi_handle, &context->sockets, read_fd_set, write_fd_set, exc_fd_set, max_fd);
 }
 
 std::int32_t APS5_VABI curl_multi_wakeup_nid_postfix(CURLM* multi_handle) {
@@ -1018,9 +1626,8 @@ std::int32_t APS5_VABI curl_multi_wakeup_nid_postfix(CURLM* multi_handle) {
 }
 
 std::int32_t APS5_VABI curl_multi_wait_nid_postfix(CURLM* multi_handle, struct guest_curl_waitfd extra_fds[], unsigned int extra_nfds, int timeout_ms, int* ret) {
-    if (extra_nfds) NotImplemented_nid_no_patch(__func__);
-    GuestArena::HostWrite write(ret, ret ? sizeof(*ret) : 0);
-    return ::curl_multi_wait(multi_handle, nullptr, 0, timeout_ms, ret);
+    if (!FindMulti(multi_handle)) return CURLM_BAD_HANDLE;
+    return CurlSockets::Wait_nid_no_patch(multi_handle, extra_fds, extra_nfds, timeout_ms, ret, false);
 }
 
 const struct guest_curl_easyoption* APS5_VABI curl_easy_option_next_nid_postfix(const struct guest_curl_easyoption* prev) {
@@ -1030,8 +1637,8 @@ const struct guest_curl_easyoption* APS5_VABI curl_easy_option_next_nid_postfix(
 
 void APS5_VABI curl_global_cleanup_nid_postfix() {
     std::lock_guard lock(globalMutex);
-    ::curl_global_cleanup();
     if (globalInitCount) --globalInitCount;
+    ::curl_global_cleanup();
 }
 
 std::int32_t APS5_VABI curl_share_setopt_nid_postfix(CURLSH* share_handle, std::int32_t guestOption, ...) {
@@ -1104,11 +1711,13 @@ std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::i
         if (found != multis.end()) context = found->second;
     }
     if (!context) return CURLM_BAD_HANDLE;
-    if (option == CURLMOPT_SOCKETFUNCTION || option == CURLMOPT_SOCKETDATA ||
-        option == CURLMOPT_PUSHFUNCTION || option == CURLMOPT_PUSHDATA) NotImplemented_nid_no_patch(__func__);
     switch (option) {
+    case CURLMOPT_SOCKETFUNCTION:
+    case CURLMOPT_SOCKETDATA:
     case CURLMOPT_TIMERFUNCTION:
     case CURLMOPT_TIMERDATA:
+    case CURLMOPT_PUSHFUNCTION:
+    case CURLMOPT_PUSHDATA:
     case CURLMOPT_PIPELINING:
     case CURLMOPT_MAXCONNECTS:
     case CURLMOPT_MAX_HOST_CONNECTIONS:
@@ -1125,7 +1734,10 @@ std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::i
     }
     CURL_ARGS_START(guestOption);
     CURLMcode result;
-    if (option == CURLMOPT_TIMERFUNCTION) {
+    if (option == CURLMOPT_SOCKETFUNCTION || option == CURLMOPT_SOCKETDATA) {
+        auto* value = CURL_ARG(void*);
+        result = CurlSockets::SetMulti_nid_no_patch(multi_handle, &context->sockets, option, value);
+    } else if (option == CURLMOPT_TIMERFUNCTION) {
         auto* value = CURL_ARG(void*);
         result = ::curl_multi_setopt(multi_handle, CURLMOPT_TIMERDATA, context.get());
         if (result == CURLM_OK) result = ::curl_multi_setopt(multi_handle, option, value ? Timer : nullptr);
@@ -1134,6 +1746,15 @@ std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::i
         auto* value = CURL_ARG(void*);
         result = ::curl_multi_setopt(multi_handle, option, context.get());
         if (result == CURLM_OK) context->timerData = value;
+    } else if (option == CURLMOPT_PUSHFUNCTION) {
+        auto* value = CURL_ARG(void*);
+        result = ::curl_multi_setopt(multi_handle, CURLMOPT_PUSHDATA, context.get());
+        if (result == CURLM_OK) result = ::curl_multi_setopt(multi_handle, option, value ? Push_nid_no_patch : nullptr);
+        if (result == CURLM_OK) context->push = value;
+    } else if (option == CURLMOPT_PUSHDATA) {
+        auto* value = CURL_ARG(void*);
+        result = ::curl_multi_setopt(multi_handle, option, context.get());
+        if (result == CURLM_OK) context->pushData = value;
     } else if (static_cast<int>(option) / 10000 == 0) {
         auto value = CURL_ARG(int64_t);
         CURL_ARGS_END();
@@ -1148,7 +1769,12 @@ std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::i
 }
 
 curl_mimepart* APS5_VABI curl_mime_addpart_nid_postfix(curl_mime* mime) {
-    return ::curl_mime_addpart(mime);
+    auto* part = ::curl_mime_addpart(mime);
+    if (part) {
+        std::lock_guard lock(mimeMutex);
+        mimeParts[mime].push_back(part);
+    }
+    return part;
 }
 
 const struct guest_curl_easyoption* APS5_VABI curl_easy_option_by_name_nid_postfix(const char* name) {
@@ -1163,16 +1789,28 @@ std::time_t APS5_VABI curl_getdate_nid_postfix(const char* p, const std::time_t*
 }
 
 std::int32_t APS5_VABI curl_mime_filedata_nid_postfix(curl_mimepart* part, const char* filename) {
-    return ::curl_mime_filedata(part, filename);
+    if (!part || !filename) {
+        const auto result = ::curl_mime_filedata(part, filename);
+        if (part) ReplacePartContent(part, nullptr, nullptr);
+        return result;
+    }
+    char base[1024];
+    if (!basename_r_nid_postfix(filename, base))
+        throw std::length_error("curl_mime_filedata: the base name does not fit basename's buffer, and curl passes the null result to strdup");
+    std::filesystem::path host;
+    const std::string hostName = ResolvePathError_nid_no_patch(filename, host) == 0 ? host.string() : std::string{};
+    const auto result = ::curl_mime_filedata(part, hostName.c_str());
+    ReplacePartContent(part, nullptr, nullptr);
+    const auto named = ::curl_mime_filename(part, base);
+    return named == CURLE_OK ? result : named;
 }
 
 std::int32_t APS5_VABI curl_multi_timeout_nid_postfix(CURLM* multi_handle, int64_t* milliseconds) {
     if (!milliseconds) return CURLM_BAD_FUNCTION_ARGUMENT;
     long host_ms = 0;
     const CURLMcode res = ::curl_multi_timeout(multi_handle, &host_ms);
-    if (res == CURLM_OK) {
-        *milliseconds = host_ms;
-    }
+    const std::int64_t value = host_ms;
+    if (res == CURLM_OK && !GuestCopyOut_nid_no_patch(milliseconds, &value, sizeof(value))) return CURLM_BAD_FUNCTION_ARGUMENT;
     return res;
 }
 
@@ -1185,13 +1823,19 @@ curl_mime* APS5_VABI curl_mime_init_nid_postfix(CURL* easy) {
 }
 
 const struct guest_curl_easyoption* APS5_VABI curl_easy_option_by_id_nid_postfix(std::int32_t guestId) {
-    const auto id = static_cast<CURLoption>(guestId);
-    const auto* opt = ::curl_easy_option_by_id(id);
-    return reinterpret_cast<const guest_curl_easyoption*>(opt);
+    return reinterpret_cast<const guest_curl_easyoption*>(LookupCanonicalEasyOption(guestId));
 }
 
 std::int32_t APS5_VABI curl_mime_subparts_nid_postfix(curl_mimepart* part, curl_mime* subparts) {
-    return ::curl_mime_subparts(part, subparts);
+    bool unchanged = false;
+    if (part && subparts) {
+        std::lock_guard lock(mimeMutex);
+        const auto found = partSubparts.find(part);
+        unchanged = found != partSubparts.end() && found->second == subparts;
+    }
+    const auto result = ::curl_mime_subparts(part, subparts);
+    if (part && !unchanged) ReplacePartContent(part, nullptr, result == CURLE_OK ? subparts : nullptr);
+    return result;
 }
 
 struct guest_curl_version_info_data* APS5_VABI curl_version_info_nid_postfix(std::int32_t guestAge) {
@@ -1232,7 +1876,10 @@ std::int32_t APS5_VABI curl_mime_encoder_nid_postfix(curl_mimepart* part, const 
 }
 
 std::int32_t APS5_VABI curl_global_init_mem_nid_postfix(long long flags, guest_curl_malloc_callback m, guest_curl_free_callback f, guest_curl_realloc_callback r, guest_curl_strdup_callback s, guest_curl_calloc_callback c) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!m || !f || !r || !s || !c) return CURLE_FAILED_INIT;
+    std::lock_guard lock(globalMutex);
+    const GuestAllocators callbacks{m, f, r, s, c};
+    return GlobalInitWithGuestAllocator(globalInitCount ? 0 : HostLong(flags), &callbacks);
 }
 
 std::int32_t APS5_VABI curl_mime_headers_nid_postfix(curl_mimepart* part, guest_curl_slist* headers, int take_ownership) {
@@ -1244,6 +1891,7 @@ CURLM* APS5_VABI curl_multi_init_nid_postfix() {
     if (!multi) return nullptr;
     try {
         auto context = std::make_shared<MultiContext>();
+        CurlSockets::BindMulti_nid_no_patch(multi, &context->sockets);
         std::lock_guard lock(contextMutex);
         multis.emplace(multi, std::move(context));
     } catch (const std::bad_alloc&) {
@@ -1276,73 +1924,51 @@ char* APS5_VABI curl_escape(const char* string, int length) {
 }
 
 char* APS5_VABI curl_easy_escape(void* handle, const char* string, int length) {
-    (void)handle;
     if (length < 0) return nullptr;
-    if (string == nullptr) NotImplemented_nid_no_patch(__func__);
-    const auto size = length == 0 ? std::strlen(string) : static_cast<std::size_t>(length);
-    if (size > (std::numeric_limits<std::size_t>::max() - 1) / 3) return nullptr;
-    auto* output = static_cast<char*>(malloc_nid_postfix(size * 3 + 1));
-    if (output == nullptr) return nullptr;
-    constexpr char hex[] = "0123456789ABCDEF";
-    auto* destination = output;
-    for (std::size_t index = 0; index < size; ++index) {
-        const auto byte = static_cast<unsigned char>(string[index]);
-        if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
-            (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_' || byte == '~') {
-            *destination++ = static_cast<char>(byte);
-        } else {
-            *destination++ = '%';
-            *destination++ = hex[byte >> 4];
-            *destination++ = hex[byte & 15];
-        }
-    }
-    *destination = '\0';
-    return output;
+    if (!string) throw std::runtime_error(__func__);
+    return ::host_curl_easy_escape(static_cast<CURL*>(handle), string, length);
 }
 
 void APS5_VABI curl_free(void* pointer) {
-    free_nid_postfix(pointer);
+    ::host_curl_free(pointer);
+}
+
+static int CompareGuestTextCaseInsensitive(const char* first, const char* second, std::size_t max, bool bounded, const char* caller) {
+    if (!first || !second) throw std::runtime_error(caller);
+    if (bounded && max == 0) return 1;
+    GuestText left(first);
+    GuestText right(second);
+    while (!bounded || max != 0) {
+        left.Ensure(caller);
+        right.Ensure(caller);
+        const std::size_t avail = (std::min)(left.Remaining(), right.Remaining());
+        const std::size_t step = bounded ? (std::min)(max, avail) : avail;
+        const unsigned char* leftPtr = left.Current();
+        const unsigned char* rightPtr = right.Current();
+        for (std::size_t i = 0; i < step; ++i) {
+            const unsigned char a = leftPtr[i];
+            const unsigned char b = rightPtr[i];
+            if (AsciiUpperTable[a] != AsciiUpperTable[b]) return 0;
+            if (a == 0) return 1;
+        }
+        left.Consume(step);
+        right.Consume(step);
+        if (bounded) max -= step;
+    }
+    return 1;
 }
 
 int APS5_VABI curl_strequal(const char* first, const char* second) {
-    if (!first || !second) NotImplemented_nid_no_patch(__func__);
-    while (*first && *second && RawUpper(*first) == RawUpper(*second)) {
-        ++first;
-        ++second;
-    }
-    return RawUpper(*first) == RawUpper(*second);
+    return CompareGuestTextCaseInsensitive(first, second, 0, false, __func__);
 }
 
 CurlSlist* APS5_VABI curl_slist_append(CurlSlist* list, const char* string) {
-    if (string == nullptr) NotImplemented_nid_no_patch(__func__);
-    const auto size = std::strlen(string);
-    if (size == std::numeric_limits<std::size_t>::max()) return nullptr;
-    auto* copy = static_cast<char*>(malloc_nid_postfix(size + 1));
-    if (copy == nullptr) return nullptr;
-    std::memcpy(copy, string, size + 1);
-    auto* node = static_cast<CurlSlist*>(malloc_nid_postfix(sizeof(CurlSlist)));
-    if (node == nullptr) {
-        free_nid_postfix(copy);
-        return nullptr;
-    }
-    node->data = copy;
-    node->next = nullptr;
-    if (list == nullptr) return node;
-    auto* tail = list;
-    while (tail->next != nullptr) tail = tail->next;
-    tail->next = node;
-    return list;
+    if (!string) throw std::runtime_error(__func__);
+    return reinterpret_cast<CurlSlist*>(::host_curl_slist_append(reinterpret_cast<curl_slist*>(list), string));
 }
 
 int APS5_VABI curl_strnequal(const char* first, const char* second, size_t max) {
-    if (!first || !second) NotImplemented_nid_no_patch(__func__);
-    while (*first && *second && max && RawUpper(*first) == RawUpper(*second)) {
-        --max;
-        ++first;
-        ++second;
-    }
-    if (max == 0) return 1;
-    return RawUpper(*first) == RawUpper(*second);
+    return CompareGuestTextCaseInsensitive(first, second, max, true, __func__);
 }
 
 char* APS5_VABI curl_unescape(const char* string, int length) {
@@ -1350,50 +1976,13 @@ char* APS5_VABI curl_unescape(const char* string, int length) {
 }
 
 void APS5_VABI curl_slist_free_all(CurlSlist* list) {
-    while (list != nullptr) {
-        auto* next = list->next;
-        free_nid_postfix(list->data);
-        free_nid_postfix(list);
-        list = next;
-    }
+    ::host_curl_slist_free_all(reinterpret_cast<curl_slist*>(list));
 }
 
 char* APS5_VABI curl_easy_unescape(void* handle, const char* string, int length, int* outputLength) {
-    (void)handle;
     if (length < 0) return nullptr;
-    if (string == nullptr) NotImplemented_nid_no_patch(__func__);
-    const auto size = length == 0 ? std::strlen(string) : static_cast<std::size_t>(length);
-    if (size == std::numeric_limits<std::size_t>::max()) return nullptr;
-    auto* output = static_cast<char*>(malloc_nid_postfix(size + 1));
-    if (output == nullptr) return nullptr;
-    const auto hex = [](unsigned char byte) {
-        if (byte >= '0' && byte <= '9') return byte - '0';
-        if (byte >= 'A' && byte <= 'F') return byte - 'A' + 10;
-        if (byte >= 'a' && byte <= 'f') return byte - 'a' + 10;
-        return -1;
-    };
-    std::size_t written = 0;
-    for (std::size_t index = 0; index < size; ++index) {
-        auto byte = static_cast<unsigned char>(string[index]);
-        if (byte == '%' && size - index >= 3) {
-            const int high = hex(static_cast<unsigned char>(string[index + 1]));
-            const int low = hex(static_cast<unsigned char>(string[index + 2]));
-            if (high >= 0 && low >= 0) {
-                byte = static_cast<unsigned char>((high << 4) | low);
-                index += 2;
-            }
-        }
-        output[written++] = static_cast<char>(byte);
-    }
-    output[written] = '\0';
-    if (outputLength != nullptr) {
-        if (written > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            free_nid_postfix(output);
-            return nullptr;
-        }
-        *outputLength = static_cast<int>(written);
-    }
-    return output;
+    if (!string) throw std::runtime_error(__func__);
+    return ::host_curl_easy_unescape(static_cast<CURL*>(handle), string, length, outputLength);
 }
 
 }

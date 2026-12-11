@@ -41,11 +41,22 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
+#include <climits>
+#include <cstdarg>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -62,11 +73,308 @@ std::mutex& LoggingLock() {
     return lock;
 }
 
+WebRtcLogSink ReadSink(const WebRtcLogSink* sink) {
+    WebRtcLogSink host{};
+    if (!GuestPtr<WebRtcLogSink>(sink).CopyIn(host))
+        throw std::invalid_argument("LogMessage requires readable registered sinks");
+    return host;
+}
+
 void UpdateMinLogSeverity() {
     std::int32_t minSeverity = g_debugSeverity.load();
-    for (WebRtcLogSink* entry = g_streams; entry != nullptr; entry = entry->next)
-        minSeverity = std::min(minSeverity, entry->minSeverity);
+    for (WebRtcLogSink* entry = g_streams; entry != nullptr;) {
+        const WebRtcLogSink sink = ReadSink(entry);
+        minSeverity = std::min(minSeverity, sink.minSeverity);
+        entry = sink.next;
+    }
     g_minSeverity.store(minSeverity);
+}
+
+constexpr std::size_t StringCapacityMask = 15;
+constexpr std::int64_t MinusInfinity = INT64_MIN;
+constexpr int LineRefSinkSlot = 8;
+constexpr int StringSeveritySinkSlot = 3;
+constexpr std::size_t GuestChunk = 4096;
+
+char* Data(WebRtcGuestString& string) {
+    return string.capacity > WebRtcGuestStringInlineCapacity ? string.pointer : string.buffer;
+}
+
+void InitString(WebRtcGuestString& string) {
+    string.reserved = 0;
+    string.buffer[0] = 0;
+    string.size = 0;
+    string.capacity = WebRtcGuestStringInlineCapacity;
+}
+
+void ReleaseString(WebRtcGuestString& string) {
+    if (string.capacity > WebRtcGuestStringInlineCapacity)
+        GuestStringStorage::Deallocate(string.pointer, string.capacity + 1);
+    InitString(string);
+}
+
+void MoveString(WebRtcGuestString& target, WebRtcGuestString& source) {
+    ReleaseString(target);
+    target = source;
+    InitString(source);
+}
+
+void Append(WebRtcGuestString& string, std::string_view text) {
+    const std::size_t size = string.size + text.size();
+    if (size > string.capacity) {
+        const std::size_t rounded = size | StringCapacityMask;
+        std::size_t capacity = rounded;
+        if (string.capacity > WebRtcGuestStringInlineCapacity && string.capacity / 2 > rounded / 3)
+            capacity = string.capacity + string.capacity / 2;
+        auto* data = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+        if (!GuestCopyIn_nid_no_patch(data, Data(string), string.size)) {
+            GuestStringStorage::Deallocate(data, capacity + 1);
+            throw std::invalid_argument("LogMessage requires readable string data");
+        }
+        if (string.capacity > WebRtcGuestStringInlineCapacity)
+            GuestStringStorage::Deallocate(string.pointer, string.capacity + 1);
+        string.pointer = data;
+        string.capacity = capacity;
+    }
+    const char terminator = 0;
+    if (!GuestCopyOut_nid_no_patch(Data(string) + string.size, text.data(), text.size()) || !GuestCopyOut_nid_no_patch(Data(string) + size, &terminator, 1))
+        throw std::invalid_argument("LogMessage requires writable string data");
+    string.size = size;
+}
+
+std::string_view View(const WebRtcGuestString& string) {
+    return {WebRtcGuestStringData(string), string.size};
+}
+
+std::string ReadText(const char* data, std::size_t size) {
+    std::string text;
+    std::array<char, GuestChunk> chunk{};
+    for (std::size_t offset = 0; offset < size; offset += chunk.size()) {
+        const std::size_t count = std::min(chunk.size(), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), data + offset, count))
+            throw std::invalid_argument("LogMessage requires readable string data");
+        text.append(chunk.data(), count);
+    }
+    return text;
+}
+
+std::string ReadString(const WebRtcGuestString& string) {
+    return ReadText(WebRtcGuestStringData(string), string.size);
+}
+
+template<typename TValue> std::string Decimal(TValue value) {
+    char buffer[24];
+    return std::string(buffer, std::to_chars(buffer, buffer + sizeof(buffer), value).ptr);
+}
+
+template<typename... TValues> std::string Format(const char* format, TValues... values) {
+    char buffer[64];
+    const int length = snprintf_nid_postfix(buffer, sizeof(buffer), format, values...);
+    return length <= 0 ? std::string() : std::string(buffer, std::min<std::size_t>(static_cast<std::size_t>(length), sizeof(buffer) - 1));
+}
+
+const char* FilenameFromPath(const char* file) {
+    const char* slash = std::strrchr(file, '/');
+    const char* backslash = std::strrchr(file, '\\');
+    if (!slash && !backslash)
+        return file;
+    return (slash > backslash) ? slash + 1 : backslash + 1;
+}
+
+std::int64_t LogStartTime() {
+    static const std::int64_t start = _ZN3rtc10TimeMillisEv_nid_postfix();
+    return start;
+}
+
+std::string DefaultLogLine(const WebRtcLogLineRef& line) {
+    std::string output;
+    if (line.timestampUs != MinusInfinity) {
+        const std::int64_t milliseconds = line.timestampUs / 1000;
+        output += Format("[%03ld:%03ld]", milliseconds / 1000, milliseconds % 1000);
+    }
+    if (line.hasThreadId)
+        output += "[" + Decimal(line.threadId) + "] ";
+    if (line.filename.size != 0)
+        output += "(" + ReadText(line.filename.data, line.filename.size) + ":" + Decimal(line.line) + "): ";
+    output += ReadString(line.message);
+    return output;
+}
+
+void Construct(WebRtcLogMessage* message, const char* file, int line, std::int32_t severity, std::int32_t errorContext, int error) {
+    if (!message)
+        throw std::invalid_argument("LogMessage constructor requires a message object");
+    WebRtcLogLineRef& logLine = message->logLine;
+    InitString(logLine.message);
+    logLine.filename = {nullptr, 0};
+    logLine.line = 0;
+    logLine.threadId = 0;
+    logLine.hasThreadId = false;
+    logLine.timestampUs = MinusInfinity;
+    logLine.tag = {"libjingle", 9};
+    logLine.severity = severity;
+    InitString(message->extra);
+    InitString(message->printStream);
+    if (g_logTimestamp.load()) {
+        const std::int64_t start = LogStartTime();
+        logLine.timestampUs = (_ZN3rtc10TimeMillisEv_nid_postfix() - start) * 1000;
+    }
+    if (g_logThread.load()) {
+        logLine.threadId = _ZN3rtc15CurrentThreadIdEv_nid_postfix();
+        logLine.hasThreadId = true;
+    }
+    if (file) {
+        const char* name = FilenameFromPath(file);
+        logLine.filename = {name, std::strlen(name)};
+        logLine.line = line;
+    }
+    if (errorContext != WebRtcErrorContextNone) {
+        std::string extra = Format("[0x%08X]", static_cast<unsigned>(error));
+        if (errorContext == WebRtcErrorContextErrno) {
+            const char* text = strerror_nid_postfix(error);
+            extra += " ";
+            extra += text ? text : "";
+        }
+        Append(message->extra, extra);
+    }
+}
+
+void OutputToDebug(const WebRtcLogLineRef& line) {
+    if (!g_logToStderr.load())
+        return;
+    const std::string text = DefaultLogLine(line);
+    fwrite_nid_postfix(text.data(), 1, text.size(), &_Stderr_nid_postfix);
+    fflush_nid_postfix(&_Stderr_nid_postfix);
+}
+
+template<typename TFunction> TFunction SinkSlot(const WebRtcLogSink* sink, int slot) {
+    const void* const* vtable = nullptr;
+    const void* function = nullptr;
+    if (!GuestPtr<const void* const*>(sink).CopyIn(vtable) || !vtable || !GuestPtr<const void*>(vtable + slot).CopyIn(function) || !function)
+        throw std::invalid_argument("LogSink requires a readable virtual function");
+    return reinterpret_cast<TFunction>(const_cast<void*>(function));
+}
+
+template<typename TField> TField* MessageField(WebRtcLogMessage* message, std::size_t offset) {
+    return reinterpret_cast<TField*>(reinterpret_cast<std::uintptr_t>(message) + offset);
+}
+
+void WriteMessage(WebRtcLogMessage* message, const WebRtcLogMessage& host) {
+    if (!GuestPtr<WebRtcLogMessage>(message).CopyOut(host))
+        throw std::invalid_argument("LogMessage destructor requires a writable message object");
+}
+
+#ifdef _WIN32
+struct SysvVaListTag {
+    unsigned gpOffset;
+    unsigned fpOffset;
+    char* overflowArea;
+    char* registerSaveArea;
+};
+
+constexpr unsigned GeneralRegisterBytes = 48;
+
+template<typename TValue> TValue ReadOverflow(SysvVaListTag* tag, std::size_t alignment) {
+    const auto address = (reinterpret_cast<std::uintptr_t>(tag->overflowArea) + alignment - 1) & ~(alignment - 1);
+    TValue value;
+    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+    tag->overflowArea = reinterpret_cast<char*>(address + ((sizeof(value) + 7) & ~std::size_t {7}));
+    return value;
+}
+
+template<typename TList> SysvVaListTag* Tag(TList& args) {
+    return reinterpret_cast<SysvVaListTag*>(&args[0]);
+}
+
+template<typename TList> WebRtcLogMetadata ReadMetadata(TList& args) {
+    SysvVaListTag* tag = Tag(args);
+    if (tag->gpOffset + sizeof(WebRtcLogMetadata) > GeneralRegisterBytes)
+        return ReadOverflow<WebRtcLogMetadata>(tag, 8);
+    WebRtcLogMetadata metadata;
+    std::memcpy(&metadata, tag->registerSaveArea + tag->gpOffset, sizeof(metadata));
+    tag->gpOffset += sizeof(metadata);
+    return metadata;
+}
+
+template<typename TList> WebRtcLogMetadataErr ReadMetadataErr(TList& args) {
+    return ReadOverflow<WebRtcLogMetadataErr>(Tag(args), 8);
+}
+
+template<typename TList> long double ReadLongDouble(TList& args) {
+    return ReadOverflow<long double>(Tag(args), 16);
+}
+#else
+template<typename TList> WebRtcLogMetadata ReadMetadata(TList& args) {
+    return va_arg(args, WebRtcLogMetadata);
+}
+
+template<typename TList> WebRtcLogMetadataErr ReadMetadataErr(TList& args) {
+    return va_arg(args, WebRtcLogMetadataErr);
+}
+
+template<typename TList> long double ReadLongDouble(TList& args) {
+    return va_arg(args, long double);
+}
+#endif
+
+template<typename TList> void LogArguments(const WebRtcLogArgType* format, TList& args) {
+    WebRtcLogMetadataErr meta;
+    switch (*format) {
+    case WebRtcLogArgType::LogMetadata:
+        meta = {ReadMetadata(args), WebRtcErrorContextNone, 0};
+        break;
+    case WebRtcLogArgType::LogMetadataErr:
+        meta = ReadMetadataErr(args);
+        break;
+    default:
+        return;
+    }
+    WebRtcLogMessage message;
+    Construct(&message, meta.meta.file, static_cast<int>(meta.meta.lineAndSeverity >> 3), static_cast<std::int32_t>(meta.meta.lineAndSeverity & 7), meta.errorContext, meta.error);
+    WebRtcGuestString& stream = message.printStream;
+    for (++format; *format != WebRtcLogArgType::End; ++format) {
+        switch (*format) {
+        case WebRtcLogArgType::Int:
+            Append(stream, Decimal(va_arg(args, int)));
+            break;
+        case WebRtcLogArgType::Long:
+        case WebRtcLogArgType::LongLong:
+            Append(stream, Decimal(va_arg(args, std::int64_t)));
+            break;
+        case WebRtcLogArgType::UInt:
+            Append(stream, Decimal(va_arg(args, unsigned)));
+            break;
+        case WebRtcLogArgType::ULong:
+        case WebRtcLogArgType::ULongLong:
+            Append(stream, Decimal(va_arg(args, std::uint64_t)));
+            break;
+        case WebRtcLogArgType::Double:
+            Append(stream, Format("%g", va_arg(args, double)));
+            break;
+        case WebRtcLogArgType::LongDouble:
+            Append(stream, Format("%Lg", ReadLongDouble(args)));
+            break;
+        case WebRtcLogArgType::CharP: {
+            const char* text = va_arg(args, const char*);
+            Append(stream, text ? text : "(null)");
+            break;
+        }
+        case WebRtcLogArgType::StdString:
+            Append(stream, View(*va_arg(args, const WebRtcGuestString*)));
+            break;
+        case WebRtcLogArgType::StringView: {
+            const auto* view = va_arg(args, const WebRtcStringView*);
+            Append(stream, std::string_view(view->data, view->size));
+            break;
+        }
+        case WebRtcLogArgType::VoidP:
+            Append(stream, Format("%x", static_cast<int>(reinterpret_cast<std::uintptr_t>(va_arg(args, const void*)))));
+            break;
+        default:
+            _ZN3rtc10LogMessageD1Ev_nid_postfix(&message);
+            return;
+        }
+    }
+    _ZN3rtc10LogMessageD1Ev_nid_postfix(&message);
 }
 
 }
@@ -103,12 +411,17 @@ void APS5_VABI _ZN3rtc10LogMessage14AddLogToStreamEPNS_7LogSinkENS_15LoggingSeve
     if (!stream)
         throw std::invalid_argument("LogMessage::AddLogToStream requires a sink");
     std::lock_guard lock(LoggingLock());
-    for (WebRtcLogSink* entry = g_streams; entry != nullptr; entry = entry->next) {
+    for (WebRtcLogSink* entry = g_streams; entry != nullptr; entry = ReadSink(entry).next) {
         if (entry == stream)
             throw std::invalid_argument("LogMessage::AddLogToStream sink is already registered");
     }
-    stream->minSeverity = minSeverity;
-    stream->next = g_streams;
+    WebRtcLogSink host{};
+    if (!GuestWritable_nid_no_patch(stream, sizeof(*stream)) || !GuestPtr<WebRtcLogSink>(stream).CopyIn(host))
+        throw std::invalid_argument("LogMessage::AddLogToStream requires a writable sink");
+    host.minSeverity = minSeverity;
+    host.next = g_streams;
+    if (!GuestPtr<WebRtcLogSink>(stream).CopyOut(host))
+        throw std::invalid_argument("LogMessage::AddLogToStream requires a writable sink");
     g_streams = stream;
     g_streamsEmpty.store(false);
     UpdateMinLogSeverity();
@@ -116,11 +429,19 @@ void APS5_VABI _ZN3rtc10LogMessage14AddLogToStreamEPNS_7LogSinkENS_15LoggingSeve
 
 void APS5_VABI _ZN3rtc10LogMessage17RemoveLogToStreamEPNS_7LogSinkE_nid_postfix(WebRtcLogSink* stream) {
     std::lock_guard lock(LoggingLock());
-    for (WebRtcLogSink** entry = &g_streams; *entry != nullptr; entry = &(*entry)->next) {
-        if (*entry == stream) {
-            *entry = (*entry)->next;
+    WebRtcLogSink* previous = nullptr;
+    for (WebRtcLogSink* entry = g_streams; entry != nullptr;) {
+        const WebRtcLogSink sink = ReadSink(entry);
+        if (entry == stream) {
+            if (!previous) {
+                g_streams = sink.next;
+            } else if (!GuestPtr<WebRtcLogSink*>(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(previous) + offsetof(WebRtcLogSink, next))).CopyOut(sink.next)) {
+                throw std::invalid_argument("LogMessage::RemoveLogToStream requires writable registered sinks");
+            }
             break;
         }
+        previous = entry;
+        entry = sink.next;
     }
     g_streamsEmpty.store(g_streams == nullptr);
     UpdateMinLogSeverity();
@@ -130,6 +451,92 @@ bool APS5_VABI _ZN3rtc10LogMessage6IsNoopENS_15LoggingSeverityE_nid_postfix(std:
     if (severity >= g_debugSeverity.load() || severity >= g_minSeverity.load())
         return false;
     return g_streamsEmpty.load();
+}
+
+void APS5_VABI _ZN3rtc10LogMessageC1EPKciNS_15LoggingSeverityE_nid_postfix(WebRtcLogMessage* message, const char* file, int line, std::int32_t severity) {
+    Construct(message, file, line, severity, WebRtcErrorContextNone, 0);
+}
+
+WebRtcGuestString* APS5_VABI _ZN3rtc10LogMessage6streamEv_nid_postfix(WebRtcLogMessage* message) {
+    if (!message)
+        throw std::invalid_argument("LogMessage::stream requires a message object");
+    return MessageField<WebRtcGuestString>(message, offsetof(WebRtcLogMessage, printStream));
+}
+
+void APS5_VABI _ZN3rtc10LogMessageD1Ev_nid_postfix(WebRtcLogMessage* message) {
+    if (!message)
+        throw std::invalid_argument("LogMessage destructor requires a message object");
+    WebRtcLogMessage host{};
+    if (!GuestWritable_nid_no_patch(message, sizeof(*message)) || !GuestPtr<WebRtcLogMessage>(message).CopyIn(host))
+        throw std::invalid_argument("LogMessage destructor requires a writable message object");
+    if (host.extra.size != 0) {
+        const std::string extra = ReadString(host.extra);
+        Append(host.printStream, " : ");
+        Append(host.printStream, extra);
+    }
+    Append(host.printStream, "\n");
+    WebRtcLogLineRef& logLine = host.logLine;
+    MoveString(logLine.message, host.printStream);
+    WriteMessage(message, host);
+    if (logLine.severity >= g_debugSeverity.load())
+        OutputToDebug(logLine);
+    {
+        const auto* guestLine = MessageField<const WebRtcLogLineRef>(message, offsetof(WebRtcLogMessage, logLine));
+        std::lock_guard lock(LoggingLock());
+        for (WebRtcLogSink* entry = g_streams; entry != nullptr; entry = ReadSink(entry).next) {
+            if (logLine.severity >= ReadSink(entry).minSeverity)
+                SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcLogLineRef*)>(entry, LineRefSinkSlot)(entry, guestLine);
+        }
+    }
+    ReleaseString(logLine.message);
+    ReleaseString(host.extra);
+    ReleaseString(host.printStream);
+    WriteMessage(message, host);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNS_10LogLineRefE_nid_postfix(WebRtcLogSink* sink, const WebRtcLogLineRef* line) {
+    if (!sink || !line)
+        throw std::invalid_argument("LogSink::OnLogMessage requires a sink and a log line");
+    WebRtcLogLineRef hostLine{};
+    if (!GuestPtr<WebRtcLogLineRef>(line).CopyIn(hostLine))
+        throw std::invalid_argument("LogSink::OnLogMessage requires a readable log line");
+    const std::string formatted = DefaultLogLine(hostLine);
+    WebRtcGuestString text;
+    InitString(text);
+    Append(text, formatted);
+    try {
+        SinkSlot<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*, std::int32_t)>(sink, StringSeveritySinkSlot)(sink, &text, hostLine.severity);
+    } catch (...) {
+        ReleaseString(text);
+        throw;
+    }
+    ReleaseString(text);
+}
+
+void APS5_VABI _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix(const WebRtcLogArgType* format, ...) {
+    if (!format)
+        throw std::invalid_argument("webrtc_logging_impl::Log requires an argument list");
+#ifdef _WIN32
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, format);
+    try {
+        LogArguments(format, args);
+    } catch (...) {
+        __builtin_sysv_va_end(args);
+        throw;
+    }
+    __builtin_sysv_va_end(args);
+#else
+    va_list args;
+    va_start(args, format);
+    try {
+        LogArguments(format, args);
+    } catch (...) {
+        va_end(args);
+        throw;
+    }
+    va_end(args);
+#endif
 }
 
 }

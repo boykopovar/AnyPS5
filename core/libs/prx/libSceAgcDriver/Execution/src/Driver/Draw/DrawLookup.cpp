@@ -9,6 +9,8 @@ namespace AgcDriver::DriverDetail {
 
 void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<VulkanDevice>& localDevice, const Graphics::State& graphics, const ShaderRecompiler::ShaderPixelStageInfo& pixel, const std::vector<DrawProgram>& programs, const std::vector<ShaderRecompiler::ProgramRole>& roles, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, bool useDrawEntries, bool registerKey, bool profile, std::uint64_t& drawKey, std::shared_ptr<DrawEntry>& entry, std::vector<std::shared_ptr<DispatchVariant>>& matched, std::vector<std::vector<ShaderRecompiler::MemoryRegion>>& matchedRegions, bool& drawHit, bool& verifyHit, DrawPhaseTiming& phaseTiming, std::array<double, DrawDriverPhaseCount>& phaseMs, const std::shared_ptr<DrawEntry>& dataEntry, DrawDataCandidates& dataCandidates, std::vector<StageDataHit>& stageData) {
     using Role = ShaderRecompiler::ProgramRole;
+    const bool fixedSlots = localDevice->GraphicsPipelineLibraries();
+    const bool hasFragment = std::ranges::any_of(programs, [](const DrawProgram& program) { return program.binary.stage == ShaderRecompiler::ShaderStage::Fragment; });
     if (useDrawEntries) {
         if (!registerKey) {
             drawKey = 0xcbf29ce484222325ull;
@@ -24,7 +26,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             mix(graphics.stages.mesh.has_value());
             if (graphics.stages.mesh) {
                 const auto& mesh = *graphics.stages.mesh;
-                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize}) mix(value);
+                for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize, mesh.verticesPerPrimitive}) mix(value);
             }
             mix(graphics.stages.tessellation.has_value());
             if (graphics.stages.tessellation) {
@@ -112,6 +114,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             mix(static_cast<std::uint64_t>(pixel.rasterPrimitive));
             mix(pixel.ditheredAlphaToCoverage);
             mix(pixel.ditheredAlphaSamples);
+            mix(static_cast<std::uint64_t>(pixel.singleSampleDither));
             mix(pixel.quadPixelMask);
             for (const auto mask : pixel.quadSampleMask) mix(mask);
             mix(pixel.iteratesSamples);
@@ -128,6 +131,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
         if (entry != nullptr) {
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             std::optional<DrawMiss> miss;
+            auto validationMiss = EntryOutcome::Differing;
             std::vector<std::size_t> ranks(programs.size(), 0);
             std::uint64_t stageValidations = 0, stageEqual = 0, compared = 0, imagesFlushed = 0, runsSynced = 0, dataStages = 0, dataWords = 0;
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
@@ -142,14 +146,16 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 for (std::size_t i = 0; !miss && i < programs.size(); ++i) {
                     if (roles[i] == Role::GeometryBack) continue;
                     ++stageValidations;
-                    cursor = Graphics::StagePushOffset(cursor, programs[i].binary.stage, localDevice->GraphicsPipelineLibraries());
+                    cursor = Graphics::StagePushOffset(cursor, programs[i].binary.stage, fixedSlots);
+                    if (cursor > Graphics::PushBlockBytes(fixedSlots)) { miss = DrawMiss::Layout; break; }
+                    const auto pushBudget = Graphics::StagePushBudget(Graphics::StagePushLimit(graphics.stages, cursor, graphics.depthRemap.mode != 0u), cursor, programs[i].binary.stage, fixedSlots, hasFragment);
                     const auto& variants = entry->stages[i];
                     auto outcome = EntryOutcome::Differing;
                     bool anyLayout = false;
                     for (std::size_t rank = 0; rank < variants.size(); ++rank) {
                         const auto& variant = variants[rank];
                         if (variant->registeredViews != nullptr && !CaptureRegisteredViewsCurrent(*variant->registeredViews)) continue;
-                        if (variant->pushOffset != cursor) continue;
+                        if (variant->pushOffset != cursor || variant->compiled->pushConstants.size() > pushBudget) continue;
                         if (programs[i].binary.stage == ShaderRecompiler::ShaderStage::Mesh && !std::equal(variant->meshIndexDescriptor.begin(), variant->meshIndexDescriptor.end(), programs[i].userData.begin() + ShaderRecompiler::MeshIndexBufferUserWord)) {
                             if (!anyLayout) outcome = EntryOutcome::Differing;
                             anyLayout = true;
@@ -183,7 +189,10 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                     if (matched[i] != nullptr) continue;
                     if (!anyLayout) miss = DrawMiss::Layout;
                     else if (outcome == EntryOutcome::QueuedStores) miss = DrawMiss::QueuedStores;
-                    else if (outcome != EntryOutcome::Differing) miss = DrawMiss::Gate;
+                    else if (outcome != EntryOutcome::Differing) {
+                        miss = DrawMiss::Gate;
+                        validationMiss = outcome;
+                    }
                     else miss = roles[i] == Role::Fragment ? DrawMiss::FragmentDiffering : i == 0 ? DrawMiss::FrontDiffering : DrawMiss::OtherDiffering;
                 }
             }
@@ -199,6 +208,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 counters.stageDataWords += dataWords;
                 if (registerKey) ++counters.registerKeyHits;
                 ++drawCacheHits;
+                drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
                 bool rotate = false;
                 for (std::size_t i = 0; i < programs.size(); ++i) {
                     if (matched[i] == nullptr) continue;
@@ -208,23 +218,8 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
 
                 const auto again = drawCache.find(drawKey);
                 if (again != drawCache.end() && again->second == entry) {
-                    if (rotate) {
-                        auto rotated = std::make_shared<DrawEntry>();
-                        rotated->decode = entry->decode;
-                        rotated->stages = entry->stages;
-                        rotated->shape = entry->shape;
-                        rotated->recipes.store(entry->recipes.load());
-                        for (std::size_t i = 0; i < programs.size(); ++i) {
-                            if (ranks[i] == 0) continue;
-                            auto& variants = rotated->stages[i];
-                            variants.erase(variants.begin() + static_cast<std::ptrdiff_t>(ranks[i]));
-                            variants.insert(variants.begin(), matched[i]);
-                        }
-                        rotated->touched = entry->touched;
-                        rotated->order = entry->order;
-                        again->second = std::move(rotated);
-                    }
-                    if (drawCacheHits - again->second->touched > drawCacheEntries() / 8) {
+                    if (rotate) promoteDrawEntry(again->second, ranks, matched);
+                    if (drawCacheHits - again->second->touched > DrawCacheEntries() / 8) {
                         drawOrder.splice(drawOrder.begin(), drawOrder, again->second->order);
                         again->second->touched = drawCacheHits;
                         ++counters.touches;
@@ -238,6 +233,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                 if (dataStages != 0 && verifyDrawDataHits()) drawHit = false;
             } else {
                 ++counters.misses[static_cast<std::size_t>(*miss)];
+                if (*miss == DrawMiss::Gate) ++counters.validationMisses[static_cast<std::size_t>(validationMiss)];
                 if (registerKey && entry->decode != nullptr) ++counters.decodePartial;
             }
             if (profile) {

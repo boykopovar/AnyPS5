@@ -35,11 +35,11 @@ std::uint32_t APS5_VABI WKBooleanGetTypeID() {
 }
 
 std::uint32_t APS5_VABI WKBundleBackForwardListGetTypeID() {
-    return 0;
+    return static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardList);
 }
 
 std::uint32_t APS5_VABI WKBundleBackForwardListItemGetTypeID() {
-    return 0;
+    return static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardListItem);
 }
 
 std::uint32_t APS5_VABI WKBundleDOMWindowExtensionGetTypeID() {
@@ -72,6 +72,10 @@ std::uint32_t APS5_VABI WKBundleNodeHandleGetTypeID() {
 
 std::uint32_t APS5_VABI WKBundlePageGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::BundlePage);
+}
+
+std::uint32_t APS5_VABI WKBundlePageGroupGetTypeID() {
+    return NKWebKit::TypeID(NKWebKit::ObjectType::BundlePageGroup);
 }
 
 std::uint32_t APS5_VABI WKBundlePageOverlayGetTypeID() {
@@ -186,6 +190,10 @@ std::uint32_t APS5_VABI WKKeyValueStorageManagerGetTypeID() {
     return 0;
 }
 
+std::uint32_t APS5_VABI WKMediaSessionMetadataGetTypeID() {
+    return NKWebKit::TypeID(NKWebKit::ObjectType::MediaSessionMetadata);
+}
+
 std::uint32_t APS5_VABI WKMessageListenerGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::MessageListener);
 }
@@ -266,6 +274,10 @@ std::uint32_t APS5_VABI WKPopupMenuItemGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::PopupMenuItem);
 }
 
+std::uint32_t APS5_VABI WKPreferencesGetTypeID() {
+    return NKWebKit::TypeID(NKWebKit::ObjectType::Preferences);
+}
+
 std::uint32_t APS5_VABI WKProtectionSpaceGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::ProtectionSpace);
 }
@@ -274,9 +286,13 @@ std::uint32_t APS5_VABI WKRectGetTypeID() {
     return NKWebKit::TypeID(NKWebKit::ObjectType::Rect);
 }
 
-void APS5_VABI WKRenderLayerGetTypeID() {}
+std::uint32_t APS5_VABI WKRenderLayerGetTypeID() {
+    return NKWebKit::TypeID(NKWebKit::ObjectType::RenderLayer);
+}
 
-void APS5_VABI WKRenderObjectGetTypeID() {}
+std::uint32_t APS5_VABI WKRenderObjectGetTypeID() {
+    return NKWebKit::TypeID(NKWebKit::ObjectType::RenderObject);
+}
 
 std::uint32_t APS5_VABI WKResourceCacheManagerGetTypeID() {
     return 0;

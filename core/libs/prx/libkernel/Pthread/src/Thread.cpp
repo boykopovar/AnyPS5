@@ -14,9 +14,13 @@
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
+#include "prx/libc/include/general/ThreadName.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +28,8 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <string>
@@ -49,6 +55,8 @@
 
 #ifdef __linux__
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+static std::atomic<std::thread::id> initialThreadId {std::this_thread::get_id()};
 #else
 static const auto initialThreadId = std::this_thread::get_id();
 #endif
@@ -80,7 +88,7 @@ struct ThreadArgs {
     PthreadEntry entry;
     void* arg;
     PthreadPrivate* self;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     std::uint64_t gsBase = 0;
 #endif
 #ifndef _WIN32
@@ -242,6 +250,23 @@ static std::size_t GuestMainStackBytes() {
     return (bytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE;
 }
 
+extern "C" [[noreturn]] void APS5_VABI Aps5CallOnGuestMainStack_nid_no_patch(std::uintptr_t top, void* arguments, void (APS5_VABI* entry)(void*));
+
+asm(".text\n"
+    APS5_ASM_FUNCTION("Aps5CallOnGuestMainStack_nid_no_patch") R"(
+    .cfi_startproc
+    .cfi_undefined %rip
+    mov %rdi, %rsp
+    push $0
+    push $0
+    mov %rsp, %rbp
+    mov %rsi, %rdi
+    xor %esi, %esi
+    call *%rdx
+    ud2
+    .cfi_endproc
+)" APS5_ASM_FUNCTION_END("Aps5CallOnGuestMainStack_nid_no_patch"));
+
 extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* arguments, void (APS5_VABI* entry)(void*)) {
     if (entry == nullptr) throw std::invalid_argument("EnterGuestMainStack: null entry point");
     if (guestMainStackLow.load(std::memory_order_acquire) != 0) throw std::runtime_error("EnterGuestMainStack: the guest main stack was already entered");
@@ -270,18 +295,7 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
         self->stackAddress = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(mapping) + GUEST_STACK_GUARD);
         self->stackSize = bytes - GUEST_STACK_GUARD;
     }
-    __asm__ volatile(
-        "mov %0, %%rsp\n\t"
-        "pushq $0\n\t"
-        "pushq $0\n\t"
-        "mov %%rsp, %%rbp\n\t"
-        "xor %%esi, %%esi\n\t"
-        "call *%2\n\t"
-        "ud2"
-        :
-        : "r"(top), "D"(arguments), "a"(entry)
-        : "memory");
-    __builtin_unreachable();
+    Aps5CallOnGuestMainStack_nid_no_patch(top, arguments, entry);
 }
 
 static void AllocateGuestStack(PthreadPrivate* thread, std::size_t usableBytes) {
@@ -570,6 +584,8 @@ struct CpuClockRegistry {
     std::map<int, PthreadPrivate*> threads;
     int nextThread = 100000;
     KernelCpumask processAffinity = DEFAULT_THREAD_AFFINITY;
+    std::uint64_t retiredUserNanos = 0;
+    std::uint64_t retiredSystemNanos = 0;
 };
 
 static CpuClockRegistry& CpuClocks() {
@@ -586,12 +602,94 @@ static bool GuestThreadEnded(const PthreadPrivate* thread) {
 #endif
 }
 
+static bool GuestThreadCpuTimes(const PthreadPrivate* thread, std::uint64_t* userNanos, std::uint64_t* systemNanos) {
+    *userNanos = 0;
+    *systemNanos = 0;
+#ifdef _WIN32
+    if (thread->nativeHandle == nullptr) return true;
+    FILETIME creation{}, exitTime{}, kernel{}, user{};
+    if (!GetThreadTimes(static_cast<HANDLE>(thread->nativeHandle), &creation, &exitTime, &kernel, &user)) return false;
+    const auto ticks = [](const FILETIME& time) {
+        return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    };
+    *userNanos = ticks(user) * 100ULL;
+    *systemNanos = ticks(kernel) * 100ULL;
+    return true;
+#elif defined(__APPLE__)
+    if (!thread->hostCpuClockBound) return true;
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(thread->hostMachThread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) return false;
+    *userNanos = (static_cast<std::uint64_t>(info.user_time.seconds) * 1000000ULL + static_cast<std::uint64_t>(info.user_time.microseconds)) * 1000ULL;
+    *systemNanos = (static_cast<std::uint64_t>(info.system_time.seconds) * 1000000ULL + static_cast<std::uint64_t>(info.system_time.microseconds)) * 1000ULL;
+    return true;
+#else
+    if (!thread->hostCpuClockBound || thread->hostTid == 0) return true;
+    char path[48];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", thread->hostTid);
+    FILE* file = std::fopen(path, "r");
+    if (file == nullptr) return false;
+    char stat[2048]{};
+    const bool read = std::fgets(stat, sizeof(stat), file) != nullptr;
+    std::fclose(file);
+    if (!read) return false;
+    char* field = std::strrchr(stat, ')');
+    if (field == nullptr) return false;
+    ++field;
+    const auto skipField = [&field] {
+        while (*field == ' ') ++field;
+        if (*field == '\0') return false;
+        while (*field != '\0' && *field != ' ') ++field;
+        return true;
+    };
+    for (int index = 3; index < 14; ++index) if (!skipField()) return false;
+    while (*field == ' ') ++field;
+    char* end = nullptr;
+    errno = 0;
+    const auto userTicks = std::strtoull(field, &end, 10);
+    if (end == field || errno != 0) return false;
+    field = end;
+    while (*field == ' ') ++field;
+    errno = 0;
+    const auto systemTicks = std::strtoull(field, &end, 10);
+    if (end == field || errno != 0) return false;
+    const long rate = sysconf(_SC_CLK_TCK);
+    if (rate <= 0) return false;
+    const auto toNanos = [rate](std::uint64_t value) {
+        const auto frequency = static_cast<std::uint64_t>(rate);
+        return value / frequency * 1000000000ULL + value % frequency * 1000000000ULL / frequency;
+    };
+    *userNanos = toNanos(userTicks);
+    *systemNanos = toNanos(systemTicks);
+    return true;
+#endif
+}
+
+static void RetireGuestThreadCpu(CpuClockRegistry& registry, PthreadPrivate* thread) {
+    if (thread->cpuClockRetired) return;
+    std::uint64_t userNanos = 0, systemNanos = 0;
+    if (!GuestThreadCpuTimes(thread, &userNanos, &systemNanos)) return;
+    registry.retiredUserNanos += userNanos;
+    registry.retiredSystemNanos += systemNanos;
+    thread->cpuClockRetired = true;
+}
+
 PthreadPrivate::PthreadPrivate(const PthreadAttrPrivate* attr) : _finished(false), _retval(nullptr), _detached(false), _adopted(false), _handleStorage(nullptr), _joined(false) {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
     const auto* parent = CurrentGuestState().current;
-    const KernelCpumask inherited = parent ? parent->affinity.load(std::memory_order_relaxed) : registry.processAffinity;
-    affinity.store(attr && attr->_affinityExplicit ? attr->_affinity : inherited, std::memory_order_relaxed);
+    if (attr && attr->_affinityExplicit) {
+        const KernelCpumask clipped = attr->_affinity & registry.processAffinity;
+        if (clipped == 0)
+            throw std::invalid_argument("Invalid explicit thread affinity");
+        affinity.store(clipped, std::memory_order_relaxed);
+    } else {
+        const KernelCpumask inherited = parent ? parent->affinity.load(std::memory_order_relaxed) : registry.processAffinity;
+        const KernelCpumask clamped = inherited & registry.processAffinity;
+        affinity.store(clamped != 0 ? clamped : registry.processAffinity, std::memory_order_relaxed);
+    }
+    const bool isExplicit = (attr && attr->_affinityExplicit) || (parent && parent->explicitAffinity.load(std::memory_order_relaxed));
+    explicitAffinity.store(isExplicit, std::memory_order_relaxed);
     constexpr int ExplicitSched = 0;
     const bool explicitSched = attr && attr->_inheritsched == ExplicitSched;
     if (attr) inheritSched = attr->_inheritsched;
@@ -601,6 +699,7 @@ PthreadPrivate::PthreadPrivate(const PthreadAttrPrivate* attr) : _finished(false
     priority.store(explicitSched || !parent ? attrPriority : parent->priority.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (registry.nextThread > static_cast<int>(CPU_CLOCK_ID_MASK))
         throw std::runtime_error("Guest thread CPU clock identifiers are exhausted");
+    if (attr) guardSize = attr->stackAddress ? 0 : attr->_guardsize;
     cpuClockThread = registry.nextThread++;
     registry.threads.emplace(cpuClockThread, this);
 }
@@ -616,10 +715,28 @@ std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& t
     return {};
 }
 
+#ifdef __APPLE__
+extern "C" void MarkInitialPthread_nid_no_patch() {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    initialThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+    for (const auto& [id, candidate] : registry.threads) candidate->initialThread.store(false, std::memory_order_release);
+}
+#endif
+
 PthreadPrivate::~PthreadPrivate() {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
+    RetireGuestThreadCpu(registry, this);
     registry.threads.erase(cpuClockThread);
+}
+
+void* PthreadPrivate::operator new(std::size_t bytes) {
+    return GuestHeap::GuestHeapAlign_nid_postfix(alignof(PthreadPrivate), bytes);
+}
+
+void PthreadPrivate::operator delete(void* pointer) noexcept {
+    GuestHeap::GuestHeapFree_nid_postfix(pointer);
 }
 
 static void BindHostCpuClock(PthreadPrivate* self) {
@@ -646,13 +763,39 @@ int GuestThreadCpuClockId(const PthreadPrivate* thread) {
     return static_cast<int>(CPU_CLOCK_BIT | static_cast<std::uint32_t>(thread->cpuClockThread));
 }
 
-void SetLiveGuestThreadsAffinity(KernelCpumask mask) {
+bool SetLiveGuestThreadsAffinity(KernelCpumask mask) {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
+    const KernelCpumask clipped = mask & registry.processAffinity;
+    if (clipped == 0) return false;
+    for (const auto& [id, thread] : registry.threads) {
+        if (!GuestThreadEnded(thread)) {
+            thread->affinity.store(clipped, std::memory_order_relaxed);
+            thread->explicitAffinity.store(true, std::memory_order_relaxed);
+        }
+    }
+    return true;
+}
+
+bool SetLiveGuestProcessCpuset(KernelCpumask mask) {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    for (const auto& [id, thread] : registry.threads) {
+        if (GuestThreadEnded(thread)) continue;
+        if (thread->explicitAffinity.load(std::memory_order_relaxed)) {
+            if ((thread->affinity.load(std::memory_order_relaxed) & mask) == 0) return false;
+        }
+    }
     registry.processAffinity = mask;
     for (const auto& [id, thread] : registry.threads) {
-        if (!GuestThreadEnded(thread)) thread->affinity.store(mask, std::memory_order_relaxed);
+        if (GuestThreadEnded(thread)) continue;
+        if (thread->explicitAffinity.load(std::memory_order_relaxed)) {
+            thread->affinity.store(thread->affinity.load(std::memory_order_relaxed) & mask, std::memory_order_relaxed);
+        } else {
+            thread->affinity.store(mask, std::memory_order_relaxed);
+        }
     }
+    return true;
 }
 
 KernelCpumask LiveGuestThreadsAffinity() {
@@ -665,6 +808,12 @@ KernelCpumask LiveGuestThreadsAffinity() {
     return mask;
 }
 
+KernelCpumask GuestProcessCpusetAffinity() {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    return registry.processAffinity;
+}
+
 std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread) {
     auto& registry = CpuClocks();
     std::unique_lock lock(registry.lock);
@@ -675,7 +824,7 @@ std::unique_lock<std::mutex> LockLiveGuestThread(const PthreadPrivate* thread) {
     return {};
 }
 
-static std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread) {
+std::unique_lock<std::mutex> LockRegisteredGuestThread(const PthreadPrivate* thread) {
     auto& registry = CpuClocks();
     std::unique_lock lock(registry.lock);
     for (const auto& [id, registered] : registry.threads) {
@@ -731,15 +880,31 @@ bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& pr
     return false;
 }
 
-bool SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask) {
+bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority) {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
-        thread->affinity.store(mask, std::memory_order_relaxed);
+        thread->schedPolicy.store(policy, std::memory_order_relaxed);
+        thread->priority.store(priority, std::memory_order_relaxed);
         return true;
     }
     return false;
+}
+
+int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask) {
+    constexpr int GuestEsrch = 3, GuestEdeadlk = 11;
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    for (const auto& [id, thread] : registry.threads) {
+        if (thread->tid != tid || GuestThreadEnded(thread)) continue;
+        const KernelCpumask clipped = mask & registry.processAffinity;
+        if (clipped == 0) return GuestEdeadlk;
+        thread->affinity.store(clipped, std::memory_order_relaxed);
+        thread->explicitAffinity.store(true, std::memory_order_relaxed);
+        return 0;
+    }
+    return GuestEsrch;
 }
 
 bool LiveGuestThreadExists(std::int64_t tid) {
@@ -749,6 +914,34 @@ bool LiveGuestThreadExists(std::int64_t tid) {
         if (!GuestThreadEnded(thread) && thread->tid == tid) return true;
     }
     return false;
+}
+
+extern "C" bool LiveGuestThreadName_nid_no_patch(std::int64_t tid, char* name, std::size_t capacity) {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    for (const auto& [id, thread] : registry.threads) {
+        if (GuestThreadEnded(thread) || thread->tid != tid) continue;
+        if (capacity == 0) return true;
+        std::lock_guard nameGuard(thread->nameLock);
+        const std::size_t length = std::min(thread->name.size(), capacity - 1);
+        std::memcpy(name, thread->name.data(), length);
+        name[length] = '\0';
+        return true;
+    }
+    return false;
+}
+
+std::vector<LiveGuestThreadName> LiveGuestThreadNames() {
+    scePthreadSelf();
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    std::vector<LiveGuestThreadName> threads;
+    for (const auto& [id, thread] : registry.threads) {
+        if (GuestThreadEnded(thread)) continue;
+        std::lock_guard nameLock(thread->nameLock);
+        threads.push_back({thread->tid, thread->name});
+    }
+    return threads;
 }
 
 bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
@@ -767,29 +960,16 @@ bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
     }
     if (WaitForSingleObject(thread->nativeHandle, 0) == WAIT_OBJECT_0)
         return false;
-    FILETIME creation{};
-    FILETIME exitTime{};
-    FILETIME kernel{};
-    FILETIME user{};
-    if (!GetThreadTimes(thread->nativeHandle, &creation, &exitTime, &kernel, &user))
+    if (!HostThreadCpuNanos_nid_no_patch(thread->nativeHandle, nanos))
         throw std::system_error(GetLastError(), std::system_category(), "Querying guest thread CPU time");
-    const auto toTicks = [](const FILETIME& time) {
-        return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
-    };
-    *nanos = (toTicks(user) + toTicks(kernel)) * 100ULL;
 #else
     if (!thread->hostCpuClockBound) {
         *nanos = 0;
         return true;
     }
 #ifdef __APPLE__
-    thread_basic_info_data_t info{};
-    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    if (thread_info(thread->hostMachThread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS)
+    if (!HostMachThreadCpuNanos_nid_no_patch(thread->hostMachThread, nanos))
         return false;
-    const auto microseconds = (static_cast<std::uint64_t>(info.user_time.seconds) + static_cast<std::uint64_t>(info.system_time.seconds)) * 1000000ULL +
-        static_cast<std::uint64_t>(info.user_time.microseconds) + static_cast<std::uint64_t>(info.system_time.microseconds);
-    *nanos = microseconds * 1000ULL;
 #else
     struct timespec time{};
     if (clock_gettime(thread->hostCpuClock, &time) != 0)
@@ -797,6 +977,32 @@ bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
     *nanos = static_cast<std::uint64_t>(time.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(time.tv_nsec);
 #endif
 #endif
+    return true;
+}
+
+bool GuestProcessCpuTimes_nid_no_patch(std::uint64_t* userNanos, std::uint64_t* systemNanos) {
+    if (userNanos == nullptr || systemNanos == nullptr) return false;
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    for (const auto& entry : registry.threads) {
+        auto* thread = entry.second;
+        if (!thread->cpuClockRetired && GuestThreadEnded(thread)) {
+            RetireGuestThreadCpu(registry, thread);
+            if (!thread->cpuClockRetired) return false;
+        }
+    }
+    std::uint64_t user = registry.retiredUserNanos;
+    std::uint64_t system = registry.retiredSystemNanos;
+    for (const auto& entry : registry.threads) {
+        auto* thread = entry.second;
+        if (thread->cpuClockRetired || GuestThreadEnded(thread)) continue;
+        std::uint64_t threadUser = 0, threadSystem = 0;
+        if (!GuestThreadCpuTimes(thread, &threadUser, &threadSystem)) return false;
+        user += threadUser;
+        system += threadSystem;
+    }
+    *userNanos = user;
+    *systemNanos = system;
     return true;
 }
 #ifndef _WIN32
@@ -866,6 +1072,12 @@ static void finishThread(PthreadPrivate* self, void* retval) {
     if (const auto callback = threadDtors.load())
         callback();
     ThreadLifecycle::RunKeyDtors();
+    ThreadLifecycle::ReleaseRobustUmutexes();
+    {
+        auto& registry = CpuClocks();
+        std::lock_guard lock(registry.lock);
+        RetireGuestThreadCpu(registry, self);
+    }
     {
         std::unique_lock<std::mutex> lk(self->_join_mtx);
         self->_retval = retval;
@@ -918,11 +1130,15 @@ asm(".text\n"
     push $0
     .cfi_adjust_cfa_offset 8
     mov %rsp, %rbp
+    sub $16, %rsp
+    .cfi_adjust_cfa_offset 16
+    movl $0x9fc0, (%rsp)
+    ldmxcsr (%rsp)
     mov %rdi, %rax
     mov %rsi, %rdi
     call *%rax
-    add $16, %rsp
-    .cfi_adjust_cfa_offset -16
+    add $32, %rsp
+    .cfi_adjust_cfa_offset -32
     pop %rbp
     .cfi_adjust_cfa_offset -8
     .cfi_restore %rbp
@@ -944,7 +1160,7 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
 #ifndef _WIN32
     const sigset_t signalMask = args->signalMask;
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     GuestGsSet_nid_no_patch(args->gsBase);
 #endif
     args.reset();
@@ -961,12 +1177,15 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
 #endif
 #endif
     finishThread(self, Aps5CallGuestEntry_nid_no_patch(entry, arg));
+    asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     CurrentGuestState().current = nullptr;
 }
 
 using FinalThreadReleaseTestHook = void (*)(Pthread);
 static std::atomic<PthreadPrivate*> finalThreadReleaseTestTarget{nullptr};
 static std::atomic<FinalThreadReleaseTestHook> finalThreadReleaseTestHook{nullptr};
+using JoinWindowTestHook = void (*)(Pthread);
+static std::atomic<JoinWindowTestHook> joinWindowTestHook{nullptr};
 
 static void ReleaseThread(PthreadPrivate* thread) {
     if (thread->_adopted)
@@ -1017,6 +1236,10 @@ private:
 extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, FinalThreadReleaseTestHook hook) {
     finalThreadReleaseTestHook.store(hook, std::memory_order_relaxed);
     finalThreadReleaseTestTarget.store(static_cast<PthreadPrivate*>(thread), std::memory_order_release);
+}
+
+extern "C" void APS5_Test_SetJoinWindowHook(Pthread thread, JoinWindowTestHook hook) {
+    joinWindowTestHook.store(hook, std::memory_order_relaxed);
 }
 
 static std::mutex joinedLock;
@@ -1071,6 +1294,28 @@ static void ApplyJobAffinity(PthreadPrivate& thread, void* handle) {
 }
 #endif
 
+static std::uint64_t GuestThreadMask() {
+    static const std::uint64_t mask = [] {
+        const auto requested = CpuTopology::MaskFromEnvironment("APS5_GUEST_AFFINITY_MASK");
+        if (requested != 0) return requested;
+        if (std::getenv("APS5_GUEST_AFFINITY") == nullptr) return std::uint64_t{0};
+        const auto& layout = CpuTopology::Get();
+        return layout.hybrid ? layout.efficient : std::uint64_t{0};
+    }();
+    return mask;
+}
+
+static void ApplyGuestAffinity(const PthreadPrivate& thread) {
+    const auto mask = GuestThreadMask();
+    if (mask == 0) return;
+    static std::once_flag summary;
+    std::call_once(summary, [mask] {
+        const auto& layout = CpuTopology::Get();
+        std::fprintf(stderr, "[affinity] guest threads -> 0x%llx (hybrid=%d efficient=0x%llx performant=0x%llx process=0x%llx)\n", static_cast<unsigned long long>(mask), layout.hybrid ? 1 : 0, static_cast<unsigned long long>(layout.efficient), static_cast<unsigned long long>(layout.performant), static_cast<unsigned long long>(layout.process));
+    });
+    CpuTopology::PinTraced(thread.name.empty() ? "guest thread" : thread.name.c_str(), nullptr, mask);
+}
+
 struct NativeThreadArgs {
     std::unique_ptr<ThreadArgs> guest;
     std::future<bool> start;
@@ -1087,8 +1332,11 @@ static std::wstring ThreadDescription(const std::string& name) {
 }
 
 static unsigned __stdcall StartNativeThread(void* opaque) {
+    std::uint32_t incomingMxcsr = 0;
+    asm volatile("stmxcsr %0" : "=m"(incomingMxcsr));
     std::unique_ptr<NativeThreadArgs> args(static_cast<NativeThreadArgs*>(opaque));
     auto* self = args->guest->self;
+    self->hostMxcsr = incomingMxcsr;
     try {
         ULONG_PTR low = 0;
         ULONG_PTR high = 0;
@@ -1100,6 +1348,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
             throw std::runtime_error("Guest thread stack is not fully committed");
         self->threadId = std::this_thread::get_id();
         CurrentGuestState().current = self;
+        ApplyGuestAffinity(*self);
         if (!self->name.empty()) {
             SetThreadDescription(GetCurrentThread(), ThreadDescription(self->name).c_str());
             ApplyJobAffinity(*self, nullptr);
@@ -1115,13 +1364,17 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     args.reset();
     RunThread(std::move(guest));
     CurrentGuestState().current = nullptr;
+    asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     ReleaseThread(self);
     return 0;
 }
 #else
 static void* StartNativeThread(void* opaque) {
+    std::uint32_t incomingMxcsr = 0;
+    asm volatile("stmxcsr %0" : "=m"(incomingMxcsr));
     std::unique_ptr<NativeThreadArgs> args(static_cast<NativeThreadArgs*>(opaque));
     auto* self = args->guest->self;
+    self->hostMxcsr = incomingMxcsr;
     try {
         std::uintptr_t low = 0;
         std::uintptr_t high = 0;
@@ -1133,7 +1386,9 @@ static void* StartNativeThread(void* opaque) {
 #if defined(__linux__)
         self->hostTid = static_cast<int>(gettid());
         RegisterGuestStackMapping(self);
+        if (!self->name.empty()) static_cast<void>(ThreadName::SetCurrent(self->name.c_str()));
 #endif
+        ApplyGuestAffinity(*self);
         args->initialized.set_value();
     } catch (...) {
         args->initialized.set_exception(std::current_exception());
@@ -1159,6 +1414,7 @@ static void* StartNativeThread(void* opaque) {
         RunThread(std::unique_ptr<ThreadArgs>(guest));
     }
     threadExitJump = nullptr;
+    asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     return nullptr;
 }
 #endif
@@ -1167,12 +1423,23 @@ extern "C" {
 
 int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
     if (!thread || !entry) throw std::runtime_error("scePthreadCreate: null arg");
-    if (name && std::strlen(name) >= GUEST_THREAD_NAME_CAPACITY) {
-        *thread = nullptr;
-        return SCE_KERNEL_ERROR_ENAMETOOLONG;
+    std::string nameCopy;
+    if (name) {
+        const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, nameCopy);
+        if (error != 0) {
+            *thread = nullptr;
+            if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+            if (error == 12) return SCE_KERNEL_ERROR_ENOMEM;
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
     }
     if (attr && !*attr) attr = nullptr;
-    auto p = std::make_unique<PthreadPrivate>(attr ? *attr : nullptr);
+    std::unique_ptr<PthreadPrivate> p;
+    try {
+        p = std::make_unique<PthreadPrivate>(attr ? *attr : nullptr);
+    } catch (const std::invalid_argument&) {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
     bool detached = false;
     if (attr && *attr) detached = ((*attr)->_detachstate == DETACH_DETACHED);
     p->_detached = detached;
@@ -1185,15 +1452,17 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     } else if (CurrentGuestState().current) {
         p->scope = CurrentGuestState().current->scope;
     }
-    if (name) p->name = name;
+    if (name) p->name = std::move(nameCopy);
     p->createdSuspended = attr && (*attr)->_createSuspended;
     p->suspended.store(p->createdSuspended, std::memory_order_relaxed);
     p->pendingException.store(0, std::memory_order_relaxed);
     std::promise<bool> start;
     auto args = std::make_unique<ThreadArgs>(ThreadArgs{entry, arg, p.get()});
     sigprocmask_nid_postfix(1, nullptr, &args->guestSignalMask);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     args->gsBase = GuestGsGet_nid_no_patch();
+#endif
+#ifdef _WIN32
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     if (p->stackSize < 16384 || p->stackSize > std::numeric_limits<unsigned>::max() - HOST_STACK_MARGIN - system.dwPageSize)
@@ -1296,11 +1565,13 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
     if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;
     registered.unlock();
-    reference.Reset();
-    ThreadCancel::Check();
+    if (const auto hook = joinWindowTestHook.exchange(nullptr, std::memory_order_relaxed)) hook(thread);
+    if (ThreadCancel::Requested()) {
+        reference.Reset();
+        ThreadCancel::Check();
+    }
     registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    if (!reference.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
     {
         std::unique_lock lock(thread->_join_mtx);
         if (thread->_detached) return SCE_KERNEL_ERROR_EINVAL;
@@ -1328,6 +1599,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
                 lock.unlock();
+                reference.Reset();
                 ThreadCancel::Check();
                 lock.lock();
                 thread->_joining = true;
@@ -1339,15 +1611,15 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
 #ifdef _WIN32
     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
-    if (retval) *retval = thread->_retval;
 #else
     if (const int result = pthread_join(thread->hostThread, nullptr); result != 0)
         throw std::system_error(result, std::generic_category(), "Joining guest thread");
     FreeGuestStack(thread);
-    if (retval) *retval = thread->_retval;
 #endif
+    void* const returned = thread->_retval;
+    const bool stored = !retval || GuestCopyOut_nid_no_patch(retval, &returned, sizeof(returned));
     RetainJoinedThread(thread);
-    return SCE_OK;
+    return stored ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI scePthreadJoin(Pthread thread, void** retval) {
@@ -1386,6 +1658,7 @@ void APS5_VABI scePthreadExit(void* retval) {
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
     CurrentGuestState().current = nullptr;
+    asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
     ReleaseThread(self);
     _endthreadex(0);
@@ -1401,6 +1674,9 @@ Pthread APS5_VABI scePthreadSelf() {
 #ifdef _WIN32
     if (!CurrentGuestState().current) {
         auto adopted = std::make_unique<PthreadPrivate>();
+        std::uint32_t currentMxcsr = 0x1f80;
+        asm volatile("stmxcsr %0" : "=m"(currentMxcsr));
+        adopted->hostMxcsr = currentMxcsr;
         HANDLE handle = nullptr;
         if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
             throw std::system_error(GetLastError(), std::system_category(), "Adopting guest thread");
@@ -1417,12 +1693,18 @@ Pthread APS5_VABI scePthreadSelf() {
 #else
     if (!CurrentGuestState().current) {
         adoptedThread = std::make_unique<PthreadPrivate>();
+        std::uint32_t currentMxcsr = 0x1f80;
+        asm volatile("stmxcsr %0" : "=m"(currentMxcsr));
+        adoptedThread->hostMxcsr = currentMxcsr;
         adoptedThread->_detached = true;
         adoptedThread->_adopted = true;
         adoptedThread->initialThread.store(IsInitialPthread_nid_no_patch(), std::memory_order_release);
         BindHostCpuClock(adoptedThread.get());
         adoptedThread->threadId = std::this_thread::get_id();
         adoptedThread->hostThread = pthread_self();
+#ifdef __linux__
+        adoptedThread->hostTid = static_cast<int>(gettid());
+#endif
         SetStackFromHost(adoptedThread.get());
         CurrentGuestState().current = adoptedThread.get();
     }
@@ -1456,7 +1738,7 @@ void APS5_VABI scePthreadYield() {
 }
 
 int APS5_VABI scePthreadCancel(Pthread thread) {
-    if (!thread) return SCE_KERNEL_ERROR_ESRCH;
+    if (!thread) return SCE_KERNEL_ERROR_EINVAL;
     GuestThreadReference reference;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
@@ -1513,26 +1795,34 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
     if (!thread || !mask) return SCE_KERNEL_ERROR_EINVAL;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    *mask = thread->affinity.load(std::memory_order_relaxed);
+    const KernelCpumask affinity = thread->affinity.load(std::memory_order_relaxed);
+    if (!GuestCopyOut_nid_no_patch(mask, &affinity, sizeof(affinity))) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
-    if (!thread || !name) return SCE_KERNEL_ERROR_EINVAL;
+    if (!thread) return SCE_KERNEL_ERROR_ESRCH;
+    if (!name) return SCE_KERNEL_ERROR_EFAULT;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    std::lock_guard lock(thread->nameLock);
-    const std::size_t length = std::min<std::size_t>(thread->name.size(), THREAD_NAME_CAPACITY - 1);
-    std::memcpy(name, thread->name.data(), length);
-    name[length] = '\0';
+    char copy[THREAD_NAME_CAPACITY];
+    std::size_t length = 0;
+    {
+        std::lock_guard lock(thread->nameLock);
+        length = std::min<std::size_t>(thread->name.size(), THREAD_NAME_CAPACITY - 1);
+        std::memcpy(copy, thread->name.data(), length);
+    }
+    copy[length] = '\0';
+    if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadGetprio(Pthread thread, int* prio) {
-    if (!thread || !prio) return SCE_KERNEL_ERROR_EINVAL;
-    auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    *prio = thread->priority.load(std::memory_order_relaxed);
+    if (!prio) return SCE_KERNEL_ERROR_EINVAL;
+    const auto live = LockLiveGuestThread(thread);
+    if (!live) return SCE_KERNEL_ERROR_ESRCH;
+    const int priority = thread->priority.load(std::memory_order_relaxed);
+    if (!GuestCopyOut_nid_no_patch(prio, &priority, sizeof(priority))) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
 
@@ -1542,22 +1832,40 @@ int APS5_VABI scePthreadGetthreadid(void) {
 
 int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
     if (!thread || !name) return SCE_KERNEL_ERROR_EINVAL;
+    if (!LockRegisteredGuestThread(thread)) return SCE_KERNEL_ERROR_ESRCH;
+    std::string copy;
+    if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
+        return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     std::lock_guard lock(thread->nameLock);
-    thread->name = name;
+    thread->name = std::move(copy);
 #ifdef _WIN32
     SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), ThreadDescription(thread->name).c_str());
     ApplyJobAffinity(*thread, thread->nativeHandle);
+#elif defined(__linux__)
+    if (thread == CurrentGuestState().current) static_cast<void>(ThreadName::SetCurrent(thread->name.c_str()));
+    else static_cast<void>(ThreadName::SetTask(thread->hostTid, thread->name.c_str()));
 #endif
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadSetaffinity(Pthread thread, KernelCpumask mask) {
     if (!thread || mask == 0) return SCE_KERNEL_ERROR_EINVAL;
-    auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    thread->affinity.store(mask, std::memory_order_relaxed);
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    bool found = false;
+    for (const auto& [id, registered] : registry.threads) {
+        if (registered == thread) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return SCE_KERNEL_ERROR_ESRCH;
+    const KernelCpumask clipped = mask & registry.processAffinity;
+    if (clipped == 0) return SCE_KERNEL_ERROR_EINVAL;
+    thread->affinity.store(clipped, std::memory_order_relaxed);
+    thread->explicitAffinity.store(true, std::memory_order_relaxed);
     return SCE_OK;
 }
 
@@ -1604,11 +1912,32 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
     return SCE_OK;
 }
 
+static std::mutex sceOnceMutex;
+static std::condition_variable sceOnceChanged;
+static std::unordered_set<int32_t*> sceOnceRunning;
+
+static bool ReadSceOnceState(const int32_t* once, int32_t& state) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&state, once, sizeof(state));
+    errno = savedErrno;
+    return copied;
+}
+
+static bool WriteSceOnceState(int32_t* once, int32_t state) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(once, &state, sizeof(state));
+    errno = savedErrno;
+    return copied;
+}
+
 static void APS5_VABI ResetOnce(void* once) {
-    constexpr int32_t Never = 0;
-    std::atomic_ref<int32_t> state(*static_cast<int32_t*>(once));
-    state.store(Never, std::memory_order_release);
-    state.notify_all();
+    auto* const control = static_cast<int32_t*>(once);
+    {
+        std::lock_guard lock(sceOnceMutex);
+        WriteSceOnceState(control, 0);
+        sceOnceRunning.erase(control);
+    }
+    sceOnceChanged.notify_all();
 }
 
 int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
@@ -1616,11 +1945,22 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     constexpr int32_t Never = 0;
     constexpr int32_t Done = 1;
     constexpr int32_t Running = 2;
-    std::atomic_ref<int32_t> state(*once);
-    for (int32_t expected = Never; !state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel); expected = Never) {
-        if (expected != Running) return SCE_OK;
-        state.wait(Running, std::memory_order_acquire);
+    std::unique_lock lock(sceOnceMutex);
+    sceOnceChanged.wait(lock, [&] {
+        return !sceOnceRunning.contains(once);
+    });
+    int32_t state = Never;
+    if (!ReadSceOnceState(once, state)) return SCE_KERNEL_ERROR_EFAULT;
+    if (state == Running) return SCE_KERNEL_ERROR_EFAULT;
+    if (state != Never) return SCE_OK;
+    sceOnceRunning.insert(once);
+    if (!WriteSceOnceState(once, Running)) {
+        sceOnceRunning.erase(once);
+        lock.unlock();
+        sceOnceChanged.notify_all();
+        return SCE_KERNEL_ERROR_EFAULT;
     }
+    lock.unlock();
     CleanupHandler reset{};
     void* const mark = ThreadCancel::CleanupMark();
     __pthread_cleanup_push_imp_nid_postfix(ResetOnce, once, &reset);
@@ -1633,9 +1973,12 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
         throw;
     }
     ThreadCancel::CleanupRestore(mark);
-    state.store(Done, std::memory_order_release);
-    state.notify_all();
-    return SCE_OK;
+    lock.lock();
+    const bool updated = WriteSceOnceState(once, Done);
+    sceOnceRunning.erase(once);
+    lock.unlock();
+    sceOnceChanged.notify_all();
+    return updated ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
 }

@@ -17,10 +17,11 @@ import progress
 
 LIBRARY_SERIES = ("libraries", "System library functions", "#2f81f7")
 SHADER_SERIES = (
-    ("decoded", "Decoded shader forms", "#2ea043"),
+    ("decoded", "RDNA2 reference shader forms", "#2ea043"),
+    ("gfx1013", "gfx1013 reference shader forms", "#a371f7"),
     ("legacy", "Legacy shader opcode names", "#d29922"),
 )
-SHADER_METRICS = {metric for metric, _, _ in SHADER_SERIES}
+SHADER_METRICS = {"decoded", "legacy"}
 WIDTH, LEFT, RIGHT, TITLE, PANEL, GAP, AXIS = 900, 56, 190, 34, 150, 16, 32
 MAX_DOTS = 45
 BACKGROUND, GRID, TEXT, MUTED = "#0d1117", "#30363d", "#c9d1d9", "#8b949e"
@@ -41,15 +42,17 @@ SVG_STYLE = (
 
 
 def git(*args):
-    return subprocess.run(["git", "-C", str(progress.ROOT), *args], check=True, capture_output=True).stdout
+    try:
+        return subprocess.run(["git", "-C", str(progress.ROOT), *args], check=True, capture_output=True).stdout
+    except subprocess.CalledProcessError as error:
+        reason = error.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"git {' '.join(args)} failed: {reason}") from error
 
 
 def daily_commits(ref):
-    try:
-        log = git("log", "--first-parent", "--format=%H %ct", ref)
-    except subprocess.CalledProcessError as error:
-        reason = error.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"cannot read the history of {ref}: {reason}") from error
+    if ref == "--":
+        raise ValueError(f"{ref!r} is not a Git revision")
+    log = git("log", "--first-parent", "--format=%H %ct", "--end-of-options", ref, "--")
     seen = {}
     for line in log.decode("utf-8").splitlines():
         sha, timestamp = line.split()
@@ -64,10 +67,7 @@ def measure(sha):
         progress.shader_scan.RECOMPILER.rstrip("/"),
         progress.shader_scan.AGC_DRIVER.rstrip("/"),
     ]
-    try:
-        tree = git("ls-tree", "-r", "--name-only", sha, "--", *candidate_paths).decode("utf-8").splitlines()
-    except subprocess.CalledProcessError:
-        return None
+    tree = git("ls-tree", "-r", "--name-only", sha, "--", *candidate_paths).decode("utf-8").splitlines()
     tree = set(tree)
     required_paths = candidate_paths[:2]
     if any(not any(name == path or name.startswith(path + "/") for name in tree) for path in required_paths):
@@ -78,14 +78,11 @@ def measure(sha):
     ]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        try:
-            archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
-            if hasattr(tarfile, "data_filter"):
-                archive.extractall(root, filter="data")
-            else:
-                archive.extractall(root)
-        except subprocess.CalledProcessError:
-            return None
+        archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
+        if hasattr(tarfile, "data_filter"):
+            archive.extractall(root, filter="data")
+        else:
+            archive.extractall(root)
         saved = progress.PRX, progress.OPCODES
         progress.PRX, progress.OPCODES = root / paths[0], root / paths[1]
         try:
@@ -109,11 +106,19 @@ def measure(sha):
         }
     else:
         shaders = {key: legacy[key] for key in ("done", "total", "percent")}
-    return {
+    result = {
         "libraries": {key: libraries[key] for key in ("done", "total", "percent")},
         "shaders": shaders,
         "shader_metric": "decoded" if shader_source else "legacy",
     }
+    profile = shader_source.get("profiles", {}).get("gfx1013") if shader_source else None
+    if profile:
+        result["gfx1013"] = {
+            "done": profile["instructions"]["decoded"],
+            "total": profile["instructions"]["total"],
+            "percent": progress.shader_source_percent(profile),
+        }
+    return result
 
 
 def cache_signature():
@@ -125,6 +130,8 @@ def cache_signature():
         Path(progress.tokenizer_spec.origin),
         progress.ISA,
         progress.ISA_FORMS,
+        Path(progress.isa_profiles.__file__),
+        progress.ISA_GFX1013,
     ):
         content = path.read_bytes()
         digest.update(len(content).to_bytes(8, "little"))
@@ -142,9 +149,11 @@ def load_cache(path, signature):
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=progress.unique_json_keys)
     except RecursionError as error:
         raise ValueError(f"{path}: history cache JSON is too deeply nested") from error
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
     if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 2 or not isinstance(data.get("rules"), str) or not isinstance(data.get("commits"), dict):
         raise ValueError(f"{path}: invalid history cache")
     if data["rules"] != signature:
@@ -154,11 +163,15 @@ def load_cache(path, signature):
             raise ValueError(f"{path}: invalid cached commit")
         if counts is None:
             continue
-        if not isinstance(counts, dict) or counts.keys() != {"libraries", "shaders", "shader_metric"}:
+        required = {"libraries", "shaders", "shader_metric"}
+        if not isinstance(counts, dict) or not required <= counts.keys() <= required | {"gfx1013"}:
             raise ValueError(f"{path}: invalid cached counts for {sha}")
         if not isinstance(counts["shader_metric"], str) or counts["shader_metric"] not in SHADER_METRICS:
             raise ValueError(f"{path}: invalid cached shader metric for {sha}")
-        for metric in (counts["libraries"], counts["shaders"]):
+        metrics = [counts["libraries"], counts["shaders"]]
+        if "gfx1013" in counts:
+            metrics.append(counts["gfx1013"])
+        for metric in metrics:
             if not isinstance(metric, dict) or metric.keys() != {"done", "total", "percent"}:
                 raise ValueError(f"{path}: invalid cached metric for {sha}")
             done, total, percent = (metric[key] for key in ("done", "total", "percent"))
@@ -168,17 +181,20 @@ def load_cache(path, signature):
 
 
 def save_cache(path, signature, commits):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(os.path.realpath(path))
+    if target.is_symlink():
+        raise ValueError(f"{path}: history cache is a symbolic link loop")
+    target.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=target.parent,
                                          prefix=".history-", delete=False) as output:
             temporary = Path(output.name)
             json.dump({"schema_version": 2, "rules": signature, "commits": commits}, output, sort_keys=True)
             output.write("\n")
-        if os.name != "nt" and path.exists():
-            temporary.chmod(stat.S_IMODE(path.stat().st_mode))
-        os.replace(temporary, path)
+        if os.name != "nt" and target.exists():
+            temporary.chmod(stat.S_IMODE(target.stat().st_mode))
+        os.replace(temporary, target)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -239,8 +255,14 @@ def shader_metric(point):
     return point.get("shader_metric", "decoded")
 
 
+def shader_counts(point, metric):
+    if metric == "gfx1013":
+        return point.get("gfx1013")
+    return point["shaders"] if shader_metric(point) == metric else None
+
+
 def used_shader_metrics(points):
-    return [metric for metric, _, _ in SHADER_SERIES if any(shader_metric(p) == metric for p in points)]
+    return [metric for metric, _, _ in SHADER_SERIES if any(shader_counts(p, metric) is not None for p in points)]
 
 
 def chart(points):
@@ -262,8 +284,9 @@ def chart(points):
     for index, (name, title, color, metric) in enumerate(panels):
         top = index * (TITLE + PANEL + GAP) + TITLE
         base = top + PANEL
-        shown = [(x, p) for x, p in zip(xs, points) if metric is None or shader_metric(p) == metric]
-        step, peak = scale(max(p[name][key] for _, p in shown for key in ("done", "total")))
+        counts = lambda p: p[name] if metric is None else shader_counts(p, metric)
+        shown = [(x, counts(p)) for x, p in zip(xs, points) if counts(p) is not None]
+        step, peak = scale(max(p[key] for _, p in shown for key in ("done", "total")))
         py = lambda v: base - v / peak * PANEL
         out.append(f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">{title}</text>')
         for tick in range(0, peak + 1, step):
@@ -272,25 +295,26 @@ def chart(points):
         for x, label in labels:
             if label:
                 out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{top}" y2="{base}" stroke="{GRID}" stroke-width="0.5"/>')
-        done = [(x, py(p[name]["done"])) for x, p in shown]
-        total = [(x, py(p[name]["total"])) for x, p in shown]
+        done = [(x, py(p["done"])) for x, p in shown]
+        total = [(x, py(p["total"])) for x, p in shown]
         line = lambda coords: " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
         out.append(f'<polygon points="{shown[0][0]:.1f},{base} {line(done)} {shown[-1][0]:.1f},{base}" fill="{color}" opacity="0.15"/>')
         out.append(f'<polyline points="{line(total)}" fill="none" stroke="{MUTED}" stroke-width="2" stroke-dasharray="6 4"/>')
         out.append(f'<polyline points="{line(done)}" fill="none" stroke="{color}" stroke-width="2"/>')
         if len(shown) <= MAX_DOTS:
             out += [f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{color}"/>' for x, y in done]
-        last = shown[-1][1][name]
+        last = shown[-1][1]
         declared_y, implemented_y = spread([total[-1][1], done[-1][1]])
         out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{declared_y + 4:.1f}" fill="{MUTED}">Declared {last["total"]:,}</text>'
                    f'<text x="{WIDTH - RIGHT + 8}" y="{implemented_y + 4:.1f}" fill="{TEXT}" font-weight="bold">'
                    f'<tspan fill="{color}">\u25cf</tspan> Implemented {last["done"]:,} ({last["percent"]:.0f}%)</text>')
         for (left, right), (_, p) in zip(zip(edges, edges[1:]), zip(xs, points)):
-            if metric is not None and shader_metric(p) != metric:
+            measured = counts(p)
+            if measured is None:
                 continue
             out.append(f'<rect class="hit" x="{left:.1f}" y="{top}" width="{right - left:.1f}" height="{PANEL}">'
-                       f'<title>{p["date"]} · {title}\nImplemented {p[name]["done"]:,} of {p[name]["total"]:,} declared '
-                       f'({p[name]["percent"]}%)</title></rect>')
+                       f'<title>{p["date"]} · {title}\nImplemented {measured["done"]:,} of {measured["total"]:,} declared '
+                       f'({measured["percent"]}%)</title></rect>')
     axis = height - AXIS + 18
     out += [f'<text class="x" x="{x:.1f}" y="{axis}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>'
             for x, label in labels if label]
@@ -299,61 +323,80 @@ def chart(points):
     return "\n".join(out)
 
 
-def gained(points, days):
-    last = date.fromisoformat(points[-1]["date"])
-    before = [p for p in points if (last - date.fromisoformat(p["date"])).days >= days]
-    start = before[-1] if before else points[0]
-    return points[-1]["libraries"]["done"] - start["libraries"]["done"]
+def gain_window(points, days):
+    stop = points[-1]
+    end = date.fromisoformat(stop["date"])
+    start = next((point for point in reversed(points) if (end - date.fromisoformat(point["date"])).days >= days),
+                 points[0])
+    return measured_days((start, stop)), stop["libraries"]["done"] - start["libraries"]["done"]
+
+
+def measured_days(points):
+    return (date.fromisoformat(points[-1]["date"]) - date.fromisoformat(points[0]["date"])).days
+
+
+def day_count_text(days):
+    return f"{days} {'day' if days == 1 else 'days'}"
 
 
 def weekly_badge(points):
-    value = f"{gained(points, 7):+,} functions"
-    return progress.badge("implemented in 7 days", points[-1]["libraries"], value, "#2f81f7")
+    days, gain = gain_window(points, 7)
+    value = f"{gain:+,} functions" if days else "unavailable"
+    return progress.badge(f"implemented in {day_count_text(days or 7)}", points[-1]["libraries"], value, "#2f81f7")
 
 
 def daily(points):
-    bars = [(p["date"], p["libraries"]["done"] - q["libraries"]["done"]) for q, p in zip(points, points[1:])]
+    bars = [(q["date"], p["date"], p["libraries"]["done"] - q["libraries"]["done"], measured_days((q, p)))
+            for q, p in zip(points, points[1:])]
     if not bars:
         return ""
-    step, peak = scale(max(max(change for _, change in bars), 1))
-    lowest = min(min(change for _, change in bars), 0)
-    height, top = 214, 34
-    base = top + 150 * peak / (peak - lowest)
-    py = lambda v: base - v / (peak - lowest) * 150
+    step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
+    lowest = min(min(change for _, _, change, _ in bars), 0)
+    height, top, plot_height = 214, 34, 150
+    base = top + plot_height * peak / (peak - lowest)
+    py = lambda v: base - v / (peak - lowest) * plot_height
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
+    period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
+    heading = f"System library functions implemented {period}"
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="img" '
-           'aria-label="System library functions implemented per day" '
+           f'aria-label="{heading}" '
            f'font-family="sans-serif" font-size="12" fill="{TEXT}">',
            f'<rect width="{WIDTH}" height="{height}" rx="6" fill="{BACKGROUND}"/>',
-           f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">System library functions implemented per day</text>']
+           f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">{heading}</text>']
     for tick in range(0, peak + 1, step):
         out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{py(tick):.1f}" y2="{py(tick):.1f}" stroke="{GRID}"/>'
                    f'<text x="{LEFT - 6}" y="{py(tick) + 4:.1f}" text-anchor="end" fill="{MUTED}">{tick:,}</text>')
-    for index, (day, change) in enumerate(bars):
+    for index, (start, day, change, days) in enumerate(bars):
+        span = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
-                   f'fill="{LIBRARY_SERIES[2]}"><title>{day}: {change:+,} implemented</title></rect>')
+                   f'fill="{LIBRARY_SERIES[2]}"/>')
+        out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
+                   f'<title>{span}: {change:+,} implemented</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
-    week = gained(points, 7)
-    out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{top + 16}" fill="{TEXT}" font-weight="bold">Last 7 days {week:+,}</text>'
-               f'<text x="{WIDTH - RIGHT + 8}" y="{top + 34}" fill="{MUTED}">Last day {bars[-1][1]:+,}</text>')
+    days, gain = gain_window(points, 7)
+    _, _, last_gain, last_days = bars[-1]
+    last_label = "Last day" if last_days == 1 else f"Last {last_days}-day interval"
+    out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{top + 16}" fill="{TEXT}" font-weight="bold">Last {day_count_text(days)} {gain:+,}</text>'
+               f'<text x="{WIDTH - RIGHT + 8}" y="{top + 34}" fill="{MUTED}">{last_label} {last_gain:+,}</text>')
     out.append(SVG_STYLE)
     out.append("</svg>")
     return "\n".join(out)
 
 
-def page(points):
+def page(points, ref="HEAD"):
     metrics = used_shader_metrics(points)
     labels = {metric: title for metric, title, _ in SHADER_SERIES}
+    changes = ["n/a"] + [f'{p["libraries"]["done"] - q["libraries"]["done"]:+,}' for q, p in zip(points, points[1:])]
     rows = "\n".join(
         f'<tr><td>{p["date"]}</td><td>{p["libraries"]["done"]}/{p["libraries"]["total"]}</td>'
-        f'<td>{p["libraries"]["percent"]}%</td>'
-        + "".join(f'<td>{p["shaders"]["done"]}/{p["shaders"]["total"]}</td><td>{p["shaders"]["percent"]}%</td>'
-                  if shader_metric(p) == metric else '<td>—</td><td>—</td>' for metric in metrics)
+        f'<td>{p["libraries"]["percent"]}%</td><td>{change}</td>'
+        + "".join(f'<td>{counts["done"]}/{counts["total"]}</td><td>{counts["percent"]}%</td>'
+                  if (counts := shader_counts(p, metric)) is not None else '<td>—</td><td>—</td>' for metric in metrics)
         + '</tr>'
-        for p in reversed(points))
+        for p, change in reversed(list(zip(points, changes))))
     return "\n".join([
         '<!DOCTYPE html>',
         '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
@@ -362,6 +405,7 @@ def page(points):
         'body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px;'
         'background:var(--history-background);color:var(--history-text)}svg{max-width:100%;height:auto}'
         'a{color:var(--history-link)}a:visited{color:var(--history-visited)}'
+        '.history-table{overflow-x:auto}'
         'table{border-collapse:collapse}th,td{border:1px solid var(--history-grid);padding:2px 8px}'
         'td+td,th+th{text-align:right}</style>',
         '</head><body class="history-theme">',
@@ -370,21 +414,26 @@ def page(points):
         daily(points),
         f'<p>Each panel has its own scale: the solid line is what is implemented, the dashed line what is declared. Library '
         'functions are declared in the <code>prx</code> sources. Shader history keeps the metrics separate: '
-        '"Decoded shader forms" counts the AMD RDNA 2 instruction forms decoded by the current scanner '
+        '"RDNA2 reference shader forms" counts the AMD RDNA 2 instruction forms decoded by the current scanner '
         f'(<a href="{progress.SOURCE}/tools/rdna2_isa_forms.txt">tools/rdna2_isa_forms.txt</a>); '
+        '"gfx1013 reference shader forms" counts the separate gfx1013 profile '
+        f'(<a href="{progress.SOURCE}/tools/gfx1013_isa_forms.txt">tools/gfx1013_isa_forms.txt</a>) and is absent when '
+        'that profile cannot be measured. It does not replace the RDNA2 reference. '
         '"Legacy shader opcode names" counts the archived decoder opcode table against the current AMD RDNA 1 + RDNA 2 '
         f'instruction list (<a href="{progress.SOURCE}/tools/rdna_isa.txt">tools/rdna_isa.txt</a>) and is used only when '
         'the current scanner cannot read the archived source. Their totals differ, so compare points only within the same '
-        'shader panel. One point per UTC day with commits on <code>main</code>, taken at the last commit of the day. Every point '
+        f'shader panel. One point per UTC day with commits on <code>{escape(ref)}</code>, taken at the last commit of the day. Every point '
         f'is measured with the current <a href="{progress.SOURCE}/tools/progress.py">tools/progress.py</a> and '
         f'<a href="{progress.SOURCE}/tools/shader_scan.py">tools/shader_scan.py</a> rules, '
-        'so points within each series are comparable across days. The bars are the change in implemented library functions '
-        'from one point to the next. Hover a day for the exact numbers. <a href="history.json">history.json</a> records the '
+        'so points within each series are comparable across days. The bars and the Functions implemented column show the net change '
+        'in implemented library functions from one point to the next; the first point is n/a. Hover a day for the exact numbers. <a href="history.json">history.json</a> records the '
         'shader metric for each point. <a href="progress.html">Back to the current progress</a>.</p>',
-        '<table><tr><th>Date</th><th>System library functions</th><th>%</th>'
+        '<div class="history-table" role="region" aria-label="Daily progress" tabindex="0">',
+        '<table><tr><th>Date</th><th>System library functions</th><th>%</th><th>Functions implemented</th>'
         + "".join(f'<th>{escape(labels[metric])}</th><th>%</th>' for metric in metrics) + '</tr>',
         rows,
         '</table>',
+        '</div>',
         '</body></html>',
     ]) + "\n"
 
@@ -394,6 +443,9 @@ def same_location(first, second):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--since", type=utc_day, help="first UTC day to measure, inclusive (YYYY-MM-DD)")
     parser.add_argument("--until", type=utc_day, help="last UTC day to measure, inclusive (YYYY-MM-DD)")
@@ -427,16 +479,20 @@ def main(argv=None):
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "history.json").write_text(json.dumps(points, indent=2), encoding="utf-8")
         (args.output / "history.svg").write_text(chart(points) + "\n", encoding="utf-8")
-        (args.output / "history.html").write_text(page(points), encoding="utf-8")
+        (args.output / "history.html").write_text(page(points, args.ref), encoding="utf-8")
         (args.output / "badge-week.svg").write_text(weekly_badge(points), encoding="utf-8")
         if args.csv:
             with (args.output / "history.csv").open("w", encoding="utf-8", newline="") as output:
                 writer = csv.writer(output)
+                fields = ("done", "total", "percent")
                 writer.writerow(["date", "commit"] + [f"{name}_{key}" for name in ("libraries", "shaders")
-                                                      for key in ("done", "total", "percent")])
-                writer.writerows([point["date"], point["commit"]] +
-                                 [point[name][key] for name in ("libraries", "shaders") for key in ("done", "total", "percent")]
-                                 for point in points)
+                                                      for key in fields] + ["shader_metric"] +
+                                [f"gfx1013_{key}" for key in fields])
+                for point in points:
+                    gfx1013 = point.get("gfx1013", {})
+                    writer.writerow([point["date"], point["commit"]] +
+                                    [point[name][key] for name in ("libraries", "shaders") for key in fields] +
+                                    [shader_metric(point)] + [gfx1013.get(key) for key in fields])
     except OSError as error:
         parser.error(f"{error.filename or args.output}: {error.strerror or error}")
     print(f"{len(points)} days, {points[0]['date']} .. {points[-1]['date']}")

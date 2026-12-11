@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,11 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <array>
+#include <new>
+#include <set>
+#include <tuple>
+#include "GuestAccess.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "SceTypes.hpp"
 #include "Cookies.hpp"
@@ -85,6 +91,13 @@ std::string_view Trim(std::string_view text) {
     return text;
 }
 
+bool CopyUrl(const char* url, std::string& text) {
+    const int savedErrno = errno;
+    const bool copied = CopyGuestString_nid_no_patch(url, 65536, text) == 0;
+    errno = savedErrno;
+    return copied;
+}
+
 int ParseUrl(std::string_view text, Url& url) {
     const std::size_t separator = text.find("://");
     url.secure = separator != std::string_view::npos && EqualsIgnoreCase(text.substr(0, separator), "https");
@@ -114,6 +127,10 @@ std::string DefaultPath(const std::string& path) {
 
 bool IsIpAddress(const std::string& host) {
     return host.front() == '[' || host.find_first_not_of("0123456789.") == std::string::npos;
+}
+
+bool ValidDomain(std::string_view domain) {
+    return !domain.empty() && domain.front() != '.' && domain.back() != '.' && domain.find("..") == std::string_view::npos;
 }
 
 bool DomainMatches(const std::string& host, const std::string& domain) {
@@ -260,6 +277,7 @@ void RecordUsage(CookieBox& box) {
 }
 
 int StoreCookie(CookieBox& box, const Url& url, std::string_view text, std::int64_t now) {
+    text = text.substr(0, text.find('\0'));
     const std::size_t pairEnd = std::min(text.find(';'), text.size());
     const std::string_view pair = text.substr(0, pairEnd);
     const std::size_t equals = pair.find('=');
@@ -267,10 +285,12 @@ int StoreCookie(CookieBox& box, const Url& url, std::string_view text, std::int6
     cookie.name = std::string(Trim(pair.substr(0, equals)));
     cookie.hasValue = equals != std::string_view::npos;
     if (cookie.hasValue) cookie.value = std::string(Trim(pair.substr(equals + 1)));
+    if (cookie.name.empty() && cookie.value.empty()) return ERROR_INVALID_VALUE;
     cookie.expiry = NEVER;
     if (PairSize(cookie) > box.maxSize || box.maxSize == 0) return ERROR_OUT_OF_SIZE;
     std::optional<std::int64_t> maxAge;
     std::optional<std::int64_t> expires;
+    bool hasDomain = false;
     std::string domain;
     std::optional<std::string> path;
     std::string_view attributes = text.substr(pairEnd);
@@ -287,7 +307,10 @@ int StoreCookie(CookieBox& box, const Url& url, std::string_view text, std::int6
         } else if (EqualsIgnoreCase(key, "max-age")) {
             if (const auto parsed = ParseMaxAge(value, now)) maxAge = parsed;
         } else if (EqualsIgnoreCase(key, "domain")) {
-            if (!value.empty()) domain = LowerCopy(value.front() == '.' ? value.substr(1) : value);
+            if (!value.empty()) {
+                hasDomain = true;
+                domain = LowerCopy(value.front() == '.' ? value.substr(1) : value);
+            }
         } else if (EqualsIgnoreCase(key, "path")) {
             path = !value.empty() && value.front() == '/' ? std::string(value) : DefaultPath(url.path);
         } else if (EqualsIgnoreCase(key, "secure")) {
@@ -296,8 +319,8 @@ int StoreCookie(CookieBox& box, const Url& url, std::string_view text, std::int6
     }
     if (maxAge) cookie.expiry = *maxAge;
     else if (expires) cookie.expiry = *expires;
-    if (!domain.empty() && !DomainMatches(url.host, domain)) return ERROR_REJECTED;
-    cookie.domain = domain.empty() ? url.host : domain;
+    if (hasDomain && (!ValidDomain(domain) || !DomainMatches(url.host, domain))) return ERROR_REJECTED;
+    cookie.domain = hasDomain ? domain : url.host;
     cookie.path = path ? *path : DefaultPath(url.path);
     const auto existing = std::find_if(box.cookies.begin(), box.cookies.end(), [&](const Cookie& stored) {
         return stored.name == cookie.name && stored.domain == cookie.domain && stored.path == cookie.path;
@@ -369,6 +392,11 @@ void Http2AddCookieBox(int cookieBoxId) {
     g_cookieBoxes.try_emplace(cookieBoxId);
 }
 
+bool Http2HasCookieBox(int cookieBoxId) {
+    std::lock_guard lock(g_cookiesMutex);
+    return FindBox(cookieBoxId) != nullptr;
+}
+
 void Http2ForgetCookies(int cookieBoxId) {
     std::lock_guard lock(g_cookiesMutex);
     g_cookieBoxes.erase(cookieBoxId);
@@ -380,6 +408,53 @@ void Http2FlushCookies(int cookieBoxId) {
     if (box != g_cookieBoxes.end()) box->second.cookies.clear();
 }
 
+namespace {
+
+bool ReadCookieTextLoop(const char* cookie, std::size_t length, std::string& host) {
+    constexpr std::size_t Page = 4096;
+    host.clear();
+    for (std::size_t done = 0; done < length;) {
+        const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(cookie) + done;
+        const std::size_t step = std::min(Page - (addr & (Page - 1)), length - done);
+        host.resize(done + step);
+        if (Http2Guest::CopyIn(host.data() + done, cookie + done, step)) {
+            if (const void* nul = std::memchr(host.data() + done, '\0', step)) {
+                host.resize(static_cast<const char*>(nul) - host.data());
+                return true;
+            }
+            done += step;
+            continue;
+        }
+        if (step == 1) {
+            host.clear();
+            return false;
+        }
+        for (std::size_t i = 0; i < step; ++i) {
+            char ch = '\0';
+            if (!Http2Guest::CopyIn(&ch, cookie + done + i, 1)) {
+                host.clear();
+                return false;
+            }
+            if (ch == '\0') {
+                host.resize(done + i);
+                return true;
+            }
+            host[done + i] = ch;
+        }
+        done += step;
+    }
+    return true;
+}
+
+bool ReadCookieText(const char* cookie, std::size_t length, std::string& host) {
+    const int savedErrno = errno;
+    const bool ok = ReadCookieTextLoop(cookie, length, host);
+    errno = savedErrno;
+    return ok;
+}
+
+}
+
 extern "C" {
 
 int APS5_VABI sceHttp2AddCookie(int cookieBoxId, const char* url, const char* cookie, std::size_t cookieLength) {
@@ -387,9 +462,13 @@ int APS5_VABI sceHttp2AddCookie(int cookieBoxId, const char* url, const char* co
     CookieBox* box = FindBox(cookieBoxId);
     if (!box) return ERROR_INVALID_ID;
     if (!url || !cookie || cookieLength == 0) return ERROR_INVALID_VALUE;
+    std::string urlText;
+    if (!CopyUrl(url, urlText)) return ERROR_INVALID_VALUE;
     Url parsed{};
-    if (const int result = ParseUrl(url, parsed); result != 0) return result;
-    return StoreCookie(*box, parsed, std::string_view(cookie, cookieLength), Now());
+    if (const int result = ParseUrl(urlText, parsed); result != 0) return result;
+    std::string cookieText;
+    if (!ReadCookieText(cookie, cookieLength, cookieText)) return ERROR_INVALID_VALUE;
+    return StoreCookie(*box, parsed, cookieText, Now());
 }
 
 int APS5_VABI sceHttp2GetCookie(int cookieBoxId, const char* url, char* cookie, std::size_t* required, std::size_t prepared) {
@@ -397,8 +476,10 @@ int APS5_VABI sceHttp2GetCookie(int cookieBoxId, const char* url, char* cookie, 
     CookieBox* box = FindBox(cookieBoxId);
     if (!box) return ERROR_INVALID_ID;
     if (!url) return ERROR_INVALID_VALUE;
+    std::string urlText;
+    if (!CopyUrl(url, urlText)) return ERROR_INVALID_VALUE;
     Url parsed{};
-    if (const int result = ParseUrl(url, parsed); result == ERROR_REJECTED) return ERROR_NOT_FOUND;
+    if (const int result = ParseUrl(urlText, parsed); result == ERROR_REJECTED) return ERROR_NOT_FOUND;
     else if (result != 0) return result;
     const auto matches = Matches(*box, parsed);
     if (matches.empty()) return ERROR_NOT_FOUND;
@@ -406,31 +487,38 @@ int APS5_VABI sceHttp2GetCookie(int cookieBoxId, const char* url, char* cookie, 
     std::string header;
     for (const Cookie* match : matches) AppendCookie(header, *match);
     const std::size_t size = header.size() + HEADER_SLACK;
-    if (!cookie) {
-        *required = size;
-        return 0;
-    }
+    if (!cookie) return Http2Guest::Store(required, size) ? 0 : ERROR_INVALID_VALUE;
     if (prepared < size) {
-        if (prepared != 0) cookie[0] = '\0';
+        if (prepared != 0 && !Http2Guest::Store(cookie, '\0')) return ERROR_INVALID_VALUE;
         return ERROR_OUT_OF_SIZE;
     }
+    std::size_t previousRequired = 0;
+    if (required) {
+        if (!Http2Guest::CopyIn(&previousRequired, required, sizeof(previousRequired)) ||
+            !Http2Guest::Store(required, previousRequired)) {
+            return ERROR_INVALID_VALUE;
+        }
+    }
     header.append({'\0', ' ', '\0'});
-    std::memcpy(cookie, header.data(), size);
-    if (required) *required = size;
+    if (!Http2Guest::CopyOut(cookie, header.data(), size)) return ERROR_INVALID_VALUE;
+    if (required && !Http2Guest::Store(required, size)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
 int APS5_VABI sceHttp2GetCookieStats(int cookieBoxId, Http2CookieStats* stats) {
     std::lock_guard lock(g_cookiesMutex);
     if (!stats) return ERROR_INVALID_VALUE;
+    Http2CookieStats out{};
+    if (!Http2Guest::CopyIn(&out, stats, sizeof(out))) return ERROR_INVALID_VALUE;
     CookieBox* box = FindBox(cookieBoxId);
     if (!box) return ERROR_INVALID_ID;
     RemoveExpired(*box, Now());
-    stats->currentInuseSize = InuseSize(*box);
-    stats->currentInuseNum = static_cast<std::uint32_t>(box->cookies.size());
-    stats->maxInuseSize = box->maxInuseSize;
-    stats->maxInuseNum = box->maxInuseNum;
-    stats->removedNum = box->removedNum;
+    out.currentInuseSize = InuseSize(*box);
+    out.currentInuseNum = static_cast<std::uint32_t>(box->cookies.size());
+    out.maxInuseSize = box->maxInuseSize;
+    out.maxInuseNum = box->maxInuseNum;
+    out.removedNum = box->removedNum;
+    if (!Http2Guest::CopyOut(stats, &out, sizeof(out))) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -455,6 +543,209 @@ int APS5_VABI sceHttp2SetCookieMaxSize(int cookieBoxId, std::uint32_t size) {
     CookieBox* box = FindBox(cookieBoxId);
     if (!box) return ERROR_INVALID_ID;
     box->maxSize = size;
+    return 0;
+}
+
+}
+
+namespace {
+
+constexpr int ERROR_OUT_OF_MEMORY = static_cast<int>(0x817B1022);
+constexpr std::size_t MAX_URL_LENGTH = 65536;
+constexpr std::array<std::uint8_t, 8> COOKIE_EXPORT_MAGIC{'A', 'P', 'S', '5', 'H', '2', 'C', 1};
+constexpr std::size_t COOKIE_EXPORT_HEADER_BYTES = COOKIE_EXPORT_MAGIC.size() + 4;
+constexpr std::size_t COOKIE_RECORD_MIN_BYTES = 27;
+constexpr std::size_t MAX_IMPORT_BLOB_SIZE = 64u * 1024u * 1024u;
+
+bool ReadGuestBlob(const void* source, std::size_t length, std::vector<std::uint8_t>& host) {
+    constexpr std::size_t Chunk = 64 * 1024;
+    const auto* bytes = static_cast<const std::uint8_t*>(source);
+    host.clear();
+    for (std::size_t done = 0; done < length;) {
+        const std::size_t step = std::min(Chunk, length - done);
+        host.resize(done + step);
+        if (!Http2Guest::CopyIn(host.data() + done, bytes + done, step)) return false;
+        done += step;
+    }
+    return true;
+}
+
+void AppendU32(std::vector<std::uint8_t>& output, std::uint32_t value) {
+    for (int shift = 0; shift < 32; shift += 8) output.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+void AppendU64(std::vector<std::uint8_t>& output, std::uint64_t value) {
+    for (int shift = 0; shift < 64; shift += 8) output.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+void AppendString(std::vector<std::uint8_t>& output, const std::string& text) {
+    AppendU32(output, static_cast<std::uint32_t>(text.size()));
+    output.insert(output.end(), text.begin(), text.end());
+}
+
+bool Take(std::vector<std::uint8_t>::const_iterator& cursor, std::vector<std::uint8_t>::const_iterator end, void* destination, std::size_t bytes) {
+    if (static_cast<std::size_t>(end - cursor) < bytes) return false;
+    std::memcpy(destination, &*cursor, bytes);
+    cursor += static_cast<std::ptrdiff_t>(bytes);
+    return true;
+}
+
+bool TakeU32(std::vector<std::uint8_t>::const_iterator& cursor, std::vector<std::uint8_t>::const_iterator end, std::uint32_t& value) {
+    value = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        std::uint8_t byte = 0;
+        if (!Take(cursor, end, &byte, 1)) return false;
+        value |= static_cast<std::uint32_t>(byte) << shift;
+    }
+    return true;
+}
+
+bool TakeU64(std::vector<std::uint8_t>::const_iterator& cursor, std::vector<std::uint8_t>::const_iterator end, std::uint64_t& value) {
+    value = 0;
+    for (int shift = 0; shift < 64; shift += 8) {
+        std::uint8_t byte = 0;
+        if (!Take(cursor, end, &byte, 1)) return false;
+        value |= static_cast<std::uint64_t>(byte) << shift;
+    }
+    return true;
+}
+
+bool TakeString(std::vector<std::uint8_t>::const_iterator& cursor, std::vector<std::uint8_t>::const_iterator end, std::string& text) {
+    std::uint32_t length = 0;
+    if (!TakeU32(cursor, end, length)) return false;
+    if (static_cast<std::size_t>(end - cursor) < length) return false;
+    if (length == 0) {
+        text.clear();
+        return true;
+    }
+    text.assign(reinterpret_cast<const char*>(&*cursor), length);
+    cursor += static_cast<std::ptrdiff_t>(length);
+    return true;
+}
+
+std::vector<std::uint8_t> ExportBlob(const CookieBox& box) {
+    std::vector<std::uint8_t> output(COOKIE_EXPORT_MAGIC.begin(), COOKIE_EXPORT_MAGIC.end());
+    AppendU32(output, static_cast<std::uint32_t>(box.cookies.size()));
+    for (const Cookie& cookie : box.cookies) {
+        AppendString(output, cookie.name);
+        AppendString(output, cookie.value);
+        AppendString(output, cookie.domain);
+        AppendString(output, cookie.path);
+        output.push_back(cookie.hasValue ? 1 : 0);
+        output.push_back(cookie.secure ? 1 : 0);
+        const bool hasExpiry = cookie.expiry != NEVER;
+        output.push_back(hasExpiry ? 1 : 0);
+        const std::uint64_t seconds = hasExpiry && cookie.expiry > 0 ? static_cast<std::uint64_t>(cookie.expiry) : 0;
+        AppendU64(output, seconds);
+    }
+    return output;
+}
+
+bool ImportBlob(const std::vector<std::uint8_t>& input, std::vector<Cookie>& cookies) {
+    auto cursor = input.begin();
+    const auto end = input.end();
+    if (static_cast<std::size_t>(end - cursor) < COOKIE_EXPORT_HEADER_BYTES) return false;
+    if (!std::equal(COOKIE_EXPORT_MAGIC.begin(), COOKIE_EXPORT_MAGIC.end(), cursor)) return false;
+    cursor += static_cast<std::ptrdiff_t>(COOKIE_EXPORT_MAGIC.size());
+    std::uint32_t count = 0;
+    if (!TakeU32(cursor, end, count)) return false;
+    if (count > static_cast<std::size_t>(end - cursor) / COOKIE_RECORD_MIN_BYTES) return false;
+    cookies.clear();
+    cookies.reserve(count);
+    std::set<std::tuple<std::string, std::string, std::string>> seen;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        Cookie cookie{};
+        if (!TakeString(cursor, end, cookie.name) || !TakeString(cursor, end, cookie.value) ||
+            !TakeString(cursor, end, cookie.domain) || !TakeString(cursor, end, cookie.path)) {
+            return false;
+        }
+        std::uint8_t hasValue = 0;
+        std::uint8_t secure = 0;
+        std::uint8_t hasExpiry = 0;
+        std::uint64_t seconds = 0;
+        if (!Take(cursor, end, &hasValue, 1) || !Take(cursor, end, &secure, 1) || !Take(cursor, end, &hasExpiry, 1) ||
+            hasValue > 1 || secure > 1 || hasExpiry > 1 || !TakeU64(cursor, end, seconds)) {
+            return false;
+        }
+        if (hasValue == 0 && !cookie.value.empty()) return false;
+        if (cookie.name.empty() && cookie.value.empty()) return false;
+        if (cookie.domain.empty() || cookie.domain.size() > MAX_URL_LENGTH) return false;
+        if (cookie.path.empty() || cookie.path.front() != '/') return false;
+        cookie.domain = LowerCopy(cookie.domain);
+        if (!seen.emplace(cookie.name, cookie.domain, cookie.path).second) return false;
+        cookie.hasValue = hasValue != 0;
+        cookie.secure = secure != 0;
+        if (hasExpiry == 0) {
+            cookie.expiry = NEVER;
+        } else {
+            cookie.expiry = seconds > static_cast<std::uint64_t>(NEVER) ? NEVER : static_cast<std::int64_t>(seconds);
+        }
+        cookies.push_back(std::move(cookie));
+    }
+    return cursor == end;
+}
+
+}
+
+extern "C" {
+
+int APS5_VABI sceHttp2CookieExport(int cookieBoxId, void* buffer, std::size_t size, std::size_t* requiredSize) {
+    std::vector<std::uint8_t> blob;
+    {
+        std::lock_guard lock(g_cookiesMutex);
+        CookieBox* box = FindBox(cookieBoxId);
+        if (!box) return ERROR_INVALID_ID;
+        if (!requiredSize) return ERROR_INVALID_VALUE;
+        RemoveExpired(*box, Now());
+        try {
+            blob = ExportBlob(*box);
+        } catch (const std::bad_alloc&) {
+            return ERROR_OUT_OF_MEMORY;
+        }
+    }
+    const std::size_t required = blob.size();
+    if (!Http2Guest::Store(requiredSize, required)) return ERROR_INVALID_VALUE;
+    if (!buffer) return 0;
+    if (size < required) return ERROR_OUT_OF_SIZE;
+    return Http2Guest::CopyOut(buffer, blob.data(), required) ? 0 : ERROR_INVALID_VALUE;
+}
+
+int APS5_VABI sceHttp2CookieImport(int cookieBoxId, const void* buffer, std::size_t size) {
+    {
+        std::lock_guard lock(g_cookiesMutex);
+        if (!FindBox(cookieBoxId)) return ERROR_INVALID_ID;
+    }
+    if (!buffer || size < COOKIE_EXPORT_HEADER_BYTES) return ERROR_INVALID_VALUE;
+    if (size > MAX_IMPORT_BLOB_SIZE) return ERROR_OUT_OF_SIZE;
+    std::vector<std::uint8_t> input;
+    std::vector<Cookie> cookies;
+    try {
+        if (!ReadGuestBlob(buffer, size, input)) return ERROR_INVALID_VALUE;
+        if (!ImportBlob(input, cookies)) return ERROR_INVALID_VALUE;
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUT_OF_MEMORY;
+    }
+    const std::int64_t now = Now();
+    cookies.erase(std::remove_if(cookies.begin(), cookies.end(), [&](const Cookie& cookie) { return cookie.expiry <= now; }), cookies.end());
+    std::lock_guard lock(g_cookiesMutex);
+    CookieBox* box = FindBox(cookieBoxId);
+    if (!box) return ERROR_INVALID_ID;
+    const std::uint32_t maxNum = std::max<std::uint32_t>(box->maxNum, 1);
+    const std::uint32_t maxNumPerDomain = std::max<std::uint32_t>(box->maxNumPerDomain, 1);
+    if (cookies.size() > maxNum) return ERROR_OUT_OF_SIZE;
+    std::unordered_map<std::string, std::uint32_t> perDomain;
+    try {
+        for (const Cookie& cookie : cookies) {
+            if (box->maxSize == 0 || PairSize(cookie) > box->maxSize) return ERROR_OUT_OF_SIZE;
+            if (++perDomain[cookie.domain] > maxNumPerDomain) return ERROR_OUT_OF_SIZE;
+        }
+    } catch (const std::bad_alloc&) {
+        return ERROR_OUT_OF_MEMORY;
+    }
+    box->cookies = std::move(cookies);
+    box->removedNum = 0;
+    box->maxInuseSize = InuseSize(*box);
+    box->maxInuseNum = static_cast<std::uint32_t>(box->cookies.size());
     return 0;
 }
 

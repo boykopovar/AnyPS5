@@ -6,9 +6,11 @@
 #include <cstring>
 #include <future>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <tuple>
 
 namespace AgcDriver {
 namespace {
@@ -17,8 +19,8 @@ static_assert(std::endian::native == std::endian::little, "frame captures are st
 
 constexpr std::size_t ChunkHeaderBytes = 64;
 
-void requireCapture(bool condition, const std::string& reason) {
-    if (!condition) throw std::runtime_error("frame capture: " + reason);
+void requireCapture(bool condition, std::string_view reason) {
+    if (!condition) throw std::runtime_error("frame capture: " + std::string(reason));
 }
 
 class Encoder {
@@ -199,7 +201,9 @@ std::string_view FrameCallName(FrameCallKind kind) {
     throw std::runtime_error("frame capture: unknown call kind " + std::to_string(static_cast<std::uint32_t>(kind)));
 }
 
-FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level) : directory(directory), level(level) {
+FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level, std::uint32_t callsFormat) : directory(directory), level(level) {
+    requireCapture(callsFormat == 2 || callsFormat == CallsVersionResumed, "calls format " + std::to_string(callsFormat) + " cannot be written");
+    const auto callsMagic = callsFormat == CallsVersionResumed ? CallsMagicResumed : CallsMagic;
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     requireCapture(!error && std::filesystem::is_directory(directory), "cannot create the directory " + directory.string());
@@ -207,7 +211,7 @@ FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, i
     calls.open(directory / CallsName, std::ios::binary | std::ios::trunc);
     memory.open(directory / MemoryName, std::ios::binary | std::ios::trunc);
     requireCapture(calls.is_open() && memory.is_open(), "cannot create the capture files in " + directory.string());
-    calls.write(CallsMagic.data(), static_cast<std::streamsize>(CallsMagic.size()));
+    calls.write(callsMagic.data(), static_cast<std::streamsize>(callsMagic.size()));
     memory.write(MemoryMagic.data(), static_cast<std::streamsize>(MemoryMagic.size()));
     requireCapture(calls.good() && memory.good(), "cannot write the capture files in " + directory.string());
 }
@@ -226,7 +230,7 @@ void FrameCaptureWriter::WriteCall(const FrameCall& call) {
     requireCapture(calls.good(), "cannot write " + (directory / CallsName).string());
 }
 
-void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access) {
+std::streamoff FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace) {
     FrameMemoryChunk chunk;
     chunk.kind = FrameMemoryKind::Range;
     chunk.rangeKind = kind;
@@ -235,7 +239,11 @@ void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, 
     chunk.address = address;
     chunk.bytes = bytes;
     std::lock_guard lock(mutex);
+    if (replace >= 0) memory.seekp(replace);
+    const std::streamoff offset = memory.tellp();
     writeChunk(chunk, {});
+    if (replace >= 0) memory.seekp(0, std::ios::end);
+    return offset;
 }
 
 std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -361,12 +369,23 @@ std::vector<std::byte> FrameCaptureWriter::compress(std::span<const std::byte> b
     return output;
 }
 
-FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) : directory(directory) {
+struct FrameCaptureReader::Stream {
+    std::ifstream file;
+    ZSTD_DCtx* context = nullptr;
+    std::vector<std::byte> compressed;
+
+    ~Stream() {
+        ZSTD_freeDCtx(context);
+    }
+};
+
+FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) : memoryPath(directory / FrameCaptureWriter::MemoryName) {
     const auto callsPath = directory / FrameCaptureWriter::CallsName;
     const auto callBytes = readFile(callsPath);
     if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV1)) version = 1;
+    else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicResumed)) version = FrameCaptureWriter::CallsVersionResumed;
     else requireMagic(callBytes, FrameCaptureWriter::CallsMagic, callsPath);
-    std::size_t at = (version == 1 ? FrameCaptureWriter::CallsMagicV1 : FrameCaptureWriter::CallsMagic).size();
+    std::size_t at = FrameCaptureWriter::CallsMagic.size();
     while (at < callBytes.size()) {
         if (callBytes.size() - at < 8) {
             truncated = true;
@@ -385,7 +404,6 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
         at += 8 + static_cast<std::size_t>(bytes);
     }
 
-    const auto memoryPath = directory / FrameCaptureWriter::MemoryName;
     std::ifstream memory(memoryPath, std::ios::binary);
     requireCapture(memory.is_open(), "cannot open " + memoryPath.string());
     memory.seekg(0, std::ios::end);
@@ -395,6 +413,7 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
     memory.read(magic.data(), static_cast<std::streamsize>(magic.size()));
     requireCapture(memory.good() && magic == FrameCaptureWriter::MemoryMagic, memoryPath.string() + " is not a frame capture file");
     std::uint64_t offset = magic.size();
+    std::map<std::tuple<std::uint64_t, std::uint64_t, FrameRangeKind>, std::size_t> rangeChunks;
     while (offset < size) {
         if (size - offset < ChunkHeaderBytes) {
             truncated = true;
@@ -424,8 +443,15 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
             truncated = true;
             break;
         }
-        chunks.push_back(chunk);
         offset = chunk.offset + chunk.compressedBytes;
+        if (chunk.kind == FrameMemoryKind::Range) {
+            const auto [known, first] = rangeChunks.try_emplace({chunk.address, chunk.bytes, chunk.rangeKind}, chunks.size());
+            if (!first) {
+                chunks[known->second].access |= chunk.access;
+                continue;
+            }
+        }
+        chunks.push_back(chunk);
     }
 
     const auto headerPath = directory / FrameCaptureWriter::HeaderName;
@@ -460,22 +486,47 @@ bool FrameCaptureReader::Truncated() const {
 void FrameCaptureReader::Read(const FrameMemoryChunk& chunk, std::span<std::byte> destination) const {
     requireCapture(chunk.kind != FrameMemoryKind::Range, "a range chunk has no bytes");
     requireCapture(destination.size() == chunk.bytes, "destination size does not match the chunk");
-    const auto path = directory / FrameCaptureWriter::MemoryName;
-    std::ifstream memory(path, std::ios::binary);
-    requireCapture(memory.is_open(), "cannot open " + path.string());
-    std::vector<std::byte> compressed(chunk.compressedBytes);
-    memory.seekg(static_cast<std::streamoff>(chunk.offset));
-    memory.read(reinterpret_cast<char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
-    requireCapture(memory.good(), "cannot read " + path.string());
-    const auto written = ZSTD_decompress(destination.data(), destination.size(), compressed.data(), compressed.size());
-    requireCapture(ZSTD_isError(written) == 0, std::string("zstd: ") + ZSTD_getErrorName(written));
-    requireCapture(written == chunk.bytes, "chunk at " + std::to_string(chunk.address) + " decompressed to the wrong size");
+    auto stream = takeStream();
+    const auto compressedBytes = static_cast<std::size_t>(chunk.compressedBytes);
+    if (stream->compressed.size() < compressedBytes) stream->compressed.resize(compressedBytes);
+    stream->file.clear();
+    stream->file.seekg(static_cast<std::streamoff>(chunk.offset));
+    stream->file.read(reinterpret_cast<char*>(stream->compressed.data()), static_cast<std::streamsize>(compressedBytes));
+    if (!stream->file.good()) throw std::runtime_error("frame capture: cannot read " + memoryPath.string());
+    const auto written = ZSTD_decompressDCtx(stream->context, destination.data(), destination.size(), stream->compressed.data(), compressedBytes);
+    if (ZSTD_isError(written) != 0) throw std::runtime_error(std::string("frame capture: zstd: ") + ZSTD_getErrorName(written));
+    if (written != chunk.bytes) throw std::runtime_error("frame capture: chunk at " + std::to_string(chunk.address) + " decompressed to the wrong size");
+    returnStream(std::move(stream));
 }
 
 std::vector<std::byte> FrameCaptureReader::Read(const FrameMemoryChunk& chunk) const {
     std::vector<std::byte> bytes(chunk.bytes);
     Read(chunk, bytes);
     return bytes;
+}
+
+FrameCaptureReader::~FrameCaptureReader() = default;
+
+std::unique_ptr<FrameCaptureReader::Stream> FrameCaptureReader::takeStream() const {
+    {
+        const std::lock_guard lock(streamMutex);
+        if (!streams.empty()) {
+            auto stream = std::move(streams.back());
+            streams.pop_back();
+            return stream;
+        }
+    }
+    auto stream = std::make_unique<Stream>();
+    stream->file.open(memoryPath, std::ios::binary);
+    if (!stream->file.is_open()) throw std::runtime_error("frame capture: cannot open " + memoryPath.string());
+    stream->context = ZSTD_createDCtx();
+    if (stream->context == nullptr) throw std::runtime_error("frame capture: zstd: cannot create a decompression context");
+    return stream;
+}
+
+void FrameCaptureReader::returnStream(std::unique_ptr<Stream> stream) const {
+    const std::lock_guard lock(streamMutex);
+    streams.push_back(std::move(stream));
 }
 
 }

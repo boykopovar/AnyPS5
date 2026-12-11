@@ -40,6 +40,7 @@ public:
     const Json* Find(std::string_view key) const;
     bool IsTrue() const;
     std::optional<std::uint64_t> Unsigned() const;
+    std::optional<std::int64_t> Signed() const;
     std::optional<std::int32_t> Id() const;
 };
 
@@ -98,7 +99,9 @@ TrophyPackage ParseTrophyPackage(std::string_view ucp, std::string_view language
 
 enum class StatType { UInt32, UInt64, Int32 };
 
-enum class StatAggregation { Latest, Max };
+enum class StatAggregation { Latest, Max, Count, Collection, EachLatest };
+
+enum class StatConvert { None, Default, Reverse };
 
 struct StatDefinition {
     StatType type = StatType::UInt64;
@@ -106,17 +109,23 @@ struct StatDefinition {
     std::uint64_t minimum = 0;
     std::uint64_t maximum = UINT64_MAX;
     std::uint64_t initial = 0;
+    bool enumScalar = false;
+    bool enumSet = false;
+    bool statusSet = false;
+    std::map<std::string, std::uint64_t> enumValues;
 };
 
 struct StatFilter {
     std::string path;
     std::uint64_t value = 0;
+    std::optional<std::int64_t> greaterThan;
 };
 
 struct StatRule {
     std::string input;
     std::uint64_t statId = 0;
     std::optional<StatFilter> filter;
+    StatConvert convert = StatConvert::None;
 };
 
 struct StatRules {

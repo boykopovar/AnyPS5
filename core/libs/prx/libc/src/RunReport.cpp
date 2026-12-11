@@ -1,15 +1,19 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
+#include "BacktraceInternal.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <random>
 #include <regex>
@@ -35,6 +39,10 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include <climits>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -46,6 +54,10 @@
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
 #endif
+#endif
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+extern char** environ;
 #endif
 
 #if __has_include("RunReportRevision.hpp")
@@ -69,6 +81,7 @@ namespace RunReport {
 namespace {
 
 constexpr const char* ReportName = "anyps5-report.json";
+constexpr const char* RecipeName = "anyps5-recipe.json";
 
 const char* KindName(Kind kind) {
     switch (kind) {
@@ -372,6 +385,10 @@ std::optional<std::string> SafeText(std::string_view text, const HostIdentifiers
     return owned;
 }
 
+std::string RedactedValue(std::string_view text, const HostIdentifiers& host) {
+    return SafeText(text, host).value_or("[redacted]");
+}
+
 namespace {
 
 std::string LowerAscii(std::string_view text) {
@@ -523,7 +540,7 @@ std::string FormatOsVersion(std::string_view name, std::string_view versionId, s
     }
     std::string result = CollapseSpaces(name);
     const auto version = CollapseSpaces(versionId);
-    if (!version.empty()) result += (result.empty() ? "" : " ") + version;
+    if (!version.empty() && SafeText(version, {}).has_value()) result += (result.empty() ? "" : " ") + version;
     if (!kernel.empty()) result += (result.empty() ? "kernel " : " (kernel ") + kernel + (result.empty() ? "" : ")");
     return result;
 }
@@ -581,6 +598,88 @@ std::vector<std::string> CommandLineArguments() {
     }
 #endif
     return arguments;
+}
+
+namespace {
+
+std::string UpperRecipeName(std::string_view name) {
+    std::string upper(name);
+    for (auto& character : upper) {
+        if (character >= 'a' && character <= 'z') character = static_cast<char>(character - 'a' + 'A');
+    }
+    return upper;
+}
+
+}
+
+bool RecipeVariableAllowed(std::string_view name) {
+    const auto upper = UpperRecipeName(name);
+#ifdef _WIN32
+    const std::string_view matchingName = upper;
+#else
+    const std::string_view matchingName = name;
+#endif
+    if (!matchingName.starts_with("ANYPS5_")) return false;
+    for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN"}) {
+        if (upper.find(secret) != std::string::npos) return false;
+    }
+    return true;
+}
+
+EnvironmentVariables RecipeEnvironment(const EnvironmentVariables& all) {
+    EnvironmentVariables allowed;
+    for (const auto& [name, value] : all) {
+        if (RecipeVariableAllowed(name)) allowed.emplace_back(name, value);
+    }
+    std::ranges::sort(allowed);
+    return allowed;
+}
+
+EnvironmentVariables ProcessEnvironment() {
+    std::vector<std::string> entries;
+#if defined(_WIN32)
+    if (const wchar_t* block = GetEnvironmentStringsW()) {
+        for (const wchar_t* entry = block; *entry != L'\0'; entry += std::wcslen(entry) + 1u) {
+            const int bytes = WideCharToMultiByte(CP_UTF8, 0, entry, -1, nullptr, 0, nullptr, nullptr);
+            if (bytes <= 1) continue;
+            std::string utf8(static_cast<std::size_t>(bytes - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, entry, -1, utf8.data(), bytes, nullptr, nullptr);
+            entries.push_back(std::move(utf8));
+        }
+        FreeEnvironmentStringsW(const_cast<wchar_t*>(block));
+    }
+#else
+#if defined(__APPLE__)
+    char** variables = *_NSGetEnviron();
+#else
+    char** variables = ::environ;
+#endif
+    for (char** entry = variables; entry != nullptr && *entry != nullptr; ++entry) entries.emplace_back(*entry);
+#endif
+    EnvironmentVariables all;
+    for (const auto& entry : entries) {
+        const auto equals = entry.find('=');
+        if (equals == std::string::npos || equals == 0u) continue;
+        const auto name = entry.substr(0, equals);
+        if (!RecipeVariableAllowed(name) || std::ranges::any_of(all, [&](const auto& kept) { return kept.first == name; })) continue;
+        all.emplace_back(name, entry.substr(equals + 1u));
+    }
+    return RecipeEnvironment(all);
+}
+
+std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
+    std::vector<std::string> names;
+    for (const auto& [name, value] : environment) {
+#ifdef _WIN32
+        const bool inputConfig = UpperRecipeName(name) == "ANYPS5_INPUT_CONFIG";
+#else
+        const bool inputConfig = name == "ANYPS5_INPUT_CONFIG";
+#endif
+        if (!inputConfig || value.empty()) continue;
+        const auto leaf = fs::path(value).filename().string();
+        if (!leaf.empty()) names.push_back(leaf);
+    }
+    return names;
 }
 
 fs::path ExecutableDirectory() {
@@ -711,6 +810,10 @@ bool Matches(const std::string& text, const char* pattern) {
     return std::regex_match(text, std::regex(pattern));
 }
 
+bool ValidCaller(std::string_view caller) {
+    return Matches(std::string(caller), R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})");
+}
+
 std::int64_t CountOf(const FunctionEntry& entry) { return entry.calls; }
 template <typename Entry> std::int64_t CountOf(const Entry& entry) { return entry.count; }
 
@@ -728,7 +831,16 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
     const auto optionalOk = [&](std::optional<std::string>& value, const char* pattern) {
         if (value && (!Matches(*value, pattern) || !SafeText(*value, host).has_value())) value.reset();
     };
-    for (auto& entry : o.functions) optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+    for (auto& entry : o.functions) {
+        optionalOk(entry.library, "[A-Za-z0-9_.-]{1,64}");
+        std::erase_if(entry.callers, [&](const std::string& caller) {
+            const auto plus = caller.rfind("+0x");
+            if (plus == std::string::npos || plus == 0u) return true;
+            const auto mod = caller.substr(0, plus);
+            return !Matches(caller, R"([A-Za-z0-9_.-]{1,64}\+0x[0-9a-f]{1,16})") || !SafeText(mod, host).has_value();
+        });
+        if (entry.callers.size() > 8u) entry.callers.resize(8u);
+    }
     clean(o.functions, o.truncated.functions, MaxListedFunctions,
           [&](const FunctionEntry& entry) { return Matches(entry.name, "[A-Za-z0-9_.$]{1,128}") && SafeText(entry.name, host).has_value(); },
           [](const FunctionEntry& a, const FunctionEntry& b) { return a.calls != b.calls ? a.calls > b.calls : std::tie(a.library, a.name) < std::tie(b.library, b.name); });
@@ -755,9 +867,14 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
         o.loaded = o.started = o.firstDraw = o.firstPresent = std::nullopt;
         o.framesPresented = 0;
         o.averageFps = o.fpsWindowSeconds = std::nullopt;
+        o.frameMs.reset();
+    }
+    if (o.frameMs) {
+        const auto valid = [](double value) { return value >= 0.0 && value <= 1.0e9; };
+        if (!valid(o.frameMs->p50) || !valid(o.frameMs->p90) || !valid(o.frameMs->p99)) o.frameMs.reset();
     }
     if (!o.coverage.missing) o.functions.clear(), o.truncated.functions = 0;
-    if (!o.coverage.shaders) o.shadersCompiled = o.shadersFailed = 0, o.cacheHits.reset();
+    if (!o.coverage.shaders) o.shadersCompiled = o.shadersFailed = 0, o.cacheHits.reset(), o.shaderCompileMs.reset(), o.slowCompiles.reset();
     if (!o.coverage.unsupported) o.unsupported.clear(), o.truncated.unsupported = 0;
     if (!o.coverage.imageFormats) o.imageFormats.clear(), o.truncated.imageFormats = 0;
     if (!o.coverage.descriptors) o.descriptors.clear(), o.truncated.descriptors = 0;
@@ -822,6 +939,15 @@ std::string RenderReport(const Report& report) {
     json.Int("framesPresented", o.framesPresented);
     if (o.averageFps) json.Number("averageFps", *o.averageFps); else json.Null("averageFps");
     if (o.fpsWindowSeconds) json.Number("fpsWindowSeconds", *o.fpsWindowSeconds); else json.Null("fpsWindowSeconds");
+    if (o.frameMs) {
+        json.BeginObject("frameMs");
+        json.Number("p50", o.frameMs->p50);
+        json.Number("p90", o.frameMs->p90);
+        json.Number("p99", o.frameMs->p99);
+        json.EndObject();
+    } else {
+        json.Null("frameMs");
+    }
     json.Bool("recovered", report.recovered);
     json.Bool("incomplete", report.incomplete);
     json.EndObject();
@@ -846,6 +972,11 @@ std::string RenderReport(const Report& report) {
         json.String("library", entry.library);
         json.String("name", std::string_view(entry.name));
         json.Int("calls", entry.calls);
+        if (!entry.callers.empty()) {
+            json.BeginArray("callers");
+            for (const auto& caller : entry.callers) json.String(nullptr, std::string_view(caller));
+            json.EndArray();
+        }
         json.EndObject();
     }
     json.EndArray();
@@ -854,6 +985,8 @@ std::string RenderReport(const Report& report) {
     json.Int("compiled", o.shadersCompiled);
     json.Int("failed", o.shadersFailed);
     if (o.cacheHits) json.Int("cacheHits", o.cacheHits);
+    if (o.shaderCompileMs) json.Number("compileMs", *o.shaderCompileMs);
+    if (o.slowCompiles) json.Int("slowCompiles", o.slowCompiles);
     json.BeginArray("unsupported");
     for (const auto& entry : o.unsupported) {
         json.BeginObject();
@@ -903,6 +1036,33 @@ std::string RenderReport(const Report& report) {
     return json.Take();
 }
 
+}
+
+std::string SerializeRecipe(const Recipe& recipe, const HostIdentifiers& host) {
+    JsonWriter json;
+    json.BeginObject();
+    json.String("format", std::string_view("anyps5-recipe"));
+    json.Int("version", std::int64_t{1});
+    json.String("generated", std::string_view(recipe.generated));
+    json.BeginObject("run");
+    json.String("id", std::string_view(recipe.runId));
+    json.EndObject();
+    json.BeginObject("anyps5");
+    json.String("commit", recipe.build.commit && std::regex_match(*recipe.build.commit, std::regex("[0-9a-f]{40}")) ? recipe.build.commit : std::nullopt);
+    json.EndObject();
+    json.BeginArray("argv");
+    for (const auto& argument : recipe.arguments) json.String(nullptr, std::string_view(RedactedValue(argument, host)));
+    json.EndArray();
+    json.BeginObject("environment");
+    for (const auto& [name, value] : recipe.environment) {
+        if (RecipeVariableAllowed(name)) json.String(name.c_str(), std::string_view(RedactedValue(value, host)));
+    }
+    json.EndObject();
+    json.BeginArray("configFiles");
+    for (const auto& name : recipe.configFiles) json.String(nullptr, std::string_view(RedactedValue(name, host)));
+    json.EndArray();
+    json.EndObject();
+    return json.Take();
 }
 
 std::string Serialize(const Report& original, const HostIdentifiers& host) {
@@ -989,7 +1149,7 @@ int OpenFolderNoFollow(const fs::path& folder) {
         if (current < 0) return -1;
         const bool last = index + 1u == parts.size();
         int next = ::openat(current, parts[index].c_str(), (last ? O_RDONLY : passThrough) | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (next < 0 && last && errno == EACCES) next = ::openat(current, parts[index].c_str(), passThrough | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0 && last && (errno == EACCES || errno == EPERM)) next = ::openat(current, parts[index].c_str(), passThrough | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next < 0 && index == 0 && rootLinks < 8) {
             struct stat entry {};
             char target[PATH_MAX];
@@ -1406,12 +1566,29 @@ void Collector::NoteFramePresented() {
         firstFrameNanos = now;
         NoteMilestone(3);
     }
+    std::lock_guard guard(frameMutex);
+    if (lastFrameNanos >= 0) frameTimes.Push(static_cast<double>(now - lastFrameNanos) / 1.0e6);
     lastFrameNanos = now;
+}
+
+std::vector<double> Collector::FrameTimesMilliseconds() const {
+    std::lock_guard guard(frameMutex);
+    return frameTimes.Values();
 }
 
 void Collector::NoteShader(int what) {
     if (!started_) return;
     (what == 0 ? compiled : what == 1 ? failedShaders : cacheHitCount).fetch_add(1, std::memory_order_relaxed);
+}
+
+void Collector::NoteCompileTime(long long nanoseconds) {
+    if (!started_ || nanoseconds < 0) return;
+    compileNanos.fetch_add(nanoseconds, std::memory_order_relaxed);
+    if (nanoseconds > SlowCompileNanoseconds) slowCompileCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+double Collector::CompileMilliseconds() const {
+    return static_cast<double>(compileNanos.load(std::memory_order_relaxed)) / 1.0e6;
 }
 
 void Collector::NoteUnsupportedInstruction(std::optional<std::string> encoding, std::optional<std::string> opcode, std::optional<std::int64_t> opcodeValue, std::string_view) {
@@ -1480,15 +1657,16 @@ void Collector::NoteDescriptor(int type, Status status, int usage) {
     else ++tables->dropped.descriptors;
 }
 
-void Collector::NoteQuitRequested() noexcept {
+void Collector::NoteQuitRequested(bool windowClosed) noexcept {
     try {
         std::lock_guard guard(mutex);
         quitRequested = true;
+        quitWithoutWindowClose = !windowClosed;
     } catch (...) {
     }
 }
 
-void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view) {
+void Collector::NoteMissingFunction(std::string_view library, std::string_view name, std::string_view, std::string_view caller) {
     if (!started_) return;
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (!guard.try_lock_for(settings.tableWait)) {
@@ -1501,8 +1679,15 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
     });
     if (found != list.end()) {
         ++found->calls;
+        if (!caller.empty() && ValidCaller(caller) && found->callers.size() < 8u) {
+            if (std::ranges::find(found->callers, caller) == found->callers.end()) {
+                found->callers.emplace_back(caller);
+            }
+        }
     } else if (list.size() < TrackedEntries) {
-        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1});
+        std::vector<std::string> callers;
+        if (!caller.empty() && ValidCaller(caller)) callers.emplace_back(caller);
+        list.push_back({library.empty() ? std::nullopt : std::optional<std::string>(library), std::string(name), 1, std::move(callers)});
     } else if (tables->droppedFunctionKeys.size() < 4096u) {
         if (tables->droppedFunctionKeys.insert(std::string(library) + "|" + std::string(name)).second) ++tables->dropped.functions;
     } else {
@@ -1524,9 +1709,18 @@ Observations Collector::Observe() const {
         o.fpsWindowSeconds = window;
         o.averageFps = static_cast<double>(o.framesPresented - 1) / window;
     }
+    auto intervals = FrameTimesMilliseconds();
+    if (!intervals.empty()) {
+        std::sort(intervals.begin(), intervals.end());
+        o.frameMs = FrameTimes{FramePercentile(intervals, 0.5), FramePercentile(intervals, 0.9), FramePercentile(intervals, 0.99)};
+    }
     o.shadersCompiled = compiled;
     o.shadersFailed = failedShaders;
-    if (settings.coverage.shaders) o.cacheHits = cacheHitCount.load();
+    if (settings.coverage.shaders) {
+        o.cacheHits = cacheHitCount.load();
+        o.shaderCompileMs = CompileMilliseconds();
+        o.slowCompiles = slowCompileCount.load(std::memory_order_relaxed);
+    }
     if (const auto* counters = descriptorCounters.load()) {
         for (int type = 0; type < 7; ++type) {
             for (int usage = 0; usage < 4; ++usage) {
@@ -1574,11 +1768,22 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 return;
             }
             state = 1;
-            if (stop.reason == Reason::GuestExit && quitRequested) stop.reason = Reason::QuitRequested;
+            if (stop.reason == Reason::GuestExit && quitRequested) {
+                stop.reason = Reason::QuitRequested;
+                if (quitWithoutWindowClose && !stop.message) stop.message = "The run was asked to quit without its window being closed, for example by SIGTERM from a time cap, Ctrl+C or a Quit command.";
+            }
         }
         if (exit == Exit::Clean) RefreshGame(true);
         try {
             const auto text = Serialize(Snapshot(exit, std::move(stop), exitCode), host);
+            Recipe recipe;
+            recipe.generated = FormatUtc(std::chrono::system_clock::now());
+            recipe.runId = settings.runId;
+            recipe.build = settings.build;
+            recipe.arguments = settings.arguments;
+            recipe.environment = settings.environment;
+            recipe.configFiles = settings.configFiles;
+            const auto recipeText = SerializeRecipe(recipe, host);
             std::string error;
             bool written = false;
             for (const auto& directory : candidates) {
@@ -1594,15 +1799,23 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 if (WriteAtomically(target, text, settings.runId.substr(0, 8), error)) {
                     reportPath = target;
                     written = true;
+                    std::string recipeError;
+                    if (!WriteAtomically(directory / RecipeName, recipeText, settings.runId.substr(0, 8), recipeError)) {
+                        std::fprintf(stderr, "[run-report] could not write %s: %s\n", RecipeName, recipeError.c_str());
+                    }
                     break;
                 }
             }
-            if (written) std::fprintf(stderr, "[run-report] wrote %s\n", reportPath.filename().string().c_str());
-            else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
+            if (exit != Exit::Abort) {
+                if (written) {
+                    const auto shown = reportPath.u8string();
+                    std::fprintf(stderr, "[run-report] wrote %s\n", reinterpret_cast<const char*>(shown.c_str()));
+                } else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
+            }
         } catch (const std::exception& failure) {
-            std::fprintf(stderr, "[run-report] could not write the report: %s\n", failure.what());
+            if (exit != Exit::Abort) std::fprintf(stderr, "[run-report] could not write the report: %s\n", failure.what());
         } catch (...) {
-            std::fputs("[run-report] could not write the report\n", stderr);
+            if (exit != Exit::Abort) std::fputs("[run-report] could not write the report\n", stderr);
         }
         std::lock_guard guard(mutex);
         state = 2;
@@ -1619,6 +1832,19 @@ namespace {
 
 std::atomic<bool (*)(RunReportGame*)> gameProvider{nullptr};
 RunReport::Collector* collector = nullptr;
+
+struct MissingFunctionStop {
+    std::string raw;
+    std::string library;
+    std::string name;
+    std::optional<std::string> source;
+};
+
+struct MissingFunctionStopTag {};
+
+MissingFunctionStop& lastMissing() {
+    return HostThreadLocal<MissingFunctionStop, MissingFunctionStopTag>();
+}
 
 [[maybe_unused]] void FinishAtExit() {
     if (collector != nullptr && !collector->Finished()) collector->Finish(RunReport::Exit::Clean, RunReport::Stop{RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, std::nullopt);
@@ -1652,6 +1878,10 @@ bool GameProcess() {
 }
 
 bool StartRunReport() noexcept {
+    const struct ErrnoGuard {
+        int saved = errno;
+        ~ErrnoGuard() { errno = saved; }
+    } restoreErrno{};
     try {
         const char* environment = std::getenv("APS5_REPORT");
         const auto arguments = RunReport::CommandLineArguments();
@@ -1669,6 +1899,9 @@ bool StartRunReport() noexcept {
         settings.game = ProvideGame;
         settings.requiredComponents = {"libkernel", "libSceVideoOut", "libSceAgcDriver"};
         settings.coverage = {true, true, true, true, true, true};
+        settings.arguments = arguments;
+        settings.environment = RunReport::ProcessEnvironment();
+        settings.configFiles = RunReport::ConfigFileNames(settings.environment);
         auto* created = new RunReport::Collector(std::move(settings));
         if (!created->Start()) {
             delete created;
@@ -1720,8 +1953,23 @@ extern "C" void LibcRunReportFinishExit_nid_no_patch(int exitCode) noexcept {
     collector->Finish(RunReport::Exit::Clean, RunReport::Stop{RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, exitCode);
 }
 
-extern "C" void LibcRunReportQuitRequested_nid_no_patch() noexcept {
-    if (collector != nullptr) collector->NoteQuitRequested();
+extern "C" void LibcRunReportTerminate_nid_no_patch(const char* what) noexcept {
+    if (collector == nullptr || collector->Finished()) return;
+    try {
+        RunReport::Stop stop{RunReport::Kind::Other, RunReport::Reason::RuntimeStop, std::nullopt, what != nullptr ? std::optional<std::string>(what) : std::nullopt};
+        const auto& missing = lastMissing();
+        if (what != nullptr && !missing.raw.empty() && std::string_view(what) == missing.raw + " not implemented") {
+            stop.kind = RunReport::Kind::MissingFunction;
+            stop.source = missing.source;
+            stop.message = "Called " + (missing.library.empty() ? std::string() : missing.library + " ") + missing.name + ", which is not implemented.";
+        }
+        collector->Finish(RunReport::Exit::Abort, std::move(stop), std::nullopt);
+    } catch (...) {
+    }
+}
+
+extern "C" void LibcRunReportQuitRequested_nid_no_patch(bool windowClosed) noexcept {
+    if (collector != nullptr) collector->NoteQuitRequested(windowClosed);
 }
 
 extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept {
@@ -1751,6 +1999,10 @@ extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept {
 
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept {
     if (collector != nullptr) collector->NoteShader(what);
+}
+
+extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept {
+    if (collector != nullptr) collector->NoteCompileTime(nanoseconds);
 }
 
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept {
@@ -1787,12 +2039,36 @@ extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<un
     if (collector != nullptr) collector->SetFormatCounters(counters, count);
 }
 
+namespace {
+
+std::string CaptureCallerSite() {
+    const auto frames = LibcBacktrace::CaptureFrames(-1, __builtin_return_address(0));
+    constexpr std::string_view guestSuffix = ".guest.prx";
+    for (const auto& frame : frames) {
+        if (frame.module.size() <= guestSuffix.size() ||
+            frame.module.compare(frame.module.size() - guestSuffix.size(), guestSuffix.size(), guestSuffix) != 0) continue;
+        const auto module = frame.module.substr(0, frame.module.size() - guestSuffix.size());
+        if (module.empty()) return {};
+        char buffer[128];
+        std::snprintf(buffer, sizeof(buffer), "%s+0x%x", module.c_str(), static_cast<unsigned int>(frame.offset));
+        return buffer;
+    }
+    return {};
+}
+
+}
 extern "C" void LibcRunReportMissingFunction_nid_no_patch(const char* name, const char* file, int line) noexcept {
     try {
         if (collector == nullptr || name == nullptr) return;
         const std::string_view path = file != nullptr ? file : "";
         const auto source = RunReport::SourceOf(path, line);
-        collector->NoteMissingFunction(source ? LibraryOf(*source) : std::string(), ExportName(name), source.value_or(""));
+        auto& missing = lastMissing();
+        missing.raw = name;
+        missing.library = source ? LibraryOf(*source) : std::string();
+        missing.name = std::string(ExportName(name));
+        missing.source = source;
+        const auto caller = CaptureCallerSite();
+        collector->NoteMissingFunction(missing.library, missing.name, source.value_or(""), caller);
     } catch (...) {
     }
 }

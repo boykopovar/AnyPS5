@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -21,9 +22,18 @@
 #include <tuple>
 #include <vector>
 
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
 namespace {
 
 using AgcDriver::Graphics::Require;
+using AgcDriver::Graphics::RasterDepthClamp;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Width = 64;
@@ -55,10 +65,86 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t st
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u), count, 0x01016facu};
 }
 
-void Draw(AgcDriver::VulkanDevice& device, float frontBias, float backBias) {
+struct StateTrace {
+    PFN_vkCmdSetViewport viewport = nullptr;
+    PFN_vkCmdSetScissor scissor = nullptr;
+    std::uint32_t viewports = 0;
+    std::uint32_t scissors = 0;
+    AgcDriver::Graphics::DeviceFunctions functions;
+};
+
+StateTrace Trace;
+bool Counting = false;
+
+VKAPI_ATTR void VKAPI_CALL SetViewport(VkCommandBuffer commands, std::uint32_t first, std::uint32_t count, const VkViewport* viewports) {
+    if (Counting) ++Trace.viewports;
+    Trace.viewport(commands, first, count, viewports);
+}
+
+VKAPI_ATTR void VKAPI_CALL SetScissor(VkCommandBuffer commands, std::uint32_t first, std::uint32_t count, const VkRect2D* scissors) {
+    if (Counting) ++Trace.scissors;
+    Trace.scissor(commands, first, count, scissors);
+}
+
+AgcDriver::Graphics::Context TracedContext(const AgcDriver::VulkanDevice& device) {
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    Trace.viewport = reinterpret_cast<PFN_vkCmdSetViewport>(context.deviceProc(context.device, "vkCmdSetViewport"));
+    Trace.scissor = reinterpret_cast<PFN_vkCmdSetScissor>(context.deviceProc(context.device, "vkCmdSetScissor"));
+    Trace.functions = context.functions != nullptr ? *context.functions : AgcDriver::Graphics::DeviceFunctions{};
+    Trace.functions.cmdSetViewport = SetViewport;
+    Trace.functions.cmdSetScissor = SetScissor;
+    Trace.viewports = 0;
+    Trace.scissors = 0;
+    context.functions = &Trace.functions;
+    return context;
+}
+
+struct DepthCase {
+    float z = SurfaceDepth;
+    float viewportFar = 1.0f;
+    VkCompareOp compare = VK_COMPARE_OP_LESS;
+    bool clampBias = false;
+};
+
+void CheckClampSelection() {
+    AgcDriver::Graphics::Context context{};
+    context.depthClamp = true;
+    context.depthClipEnable = true;
+    AgcDriver::Graphics::State state{};
+    state.depthBias = true;
+    state.viewport = {0, 0, 8, 8, 1.0f, 0.0f};
+    state.extraViewports.push_back({0, 0, 8, 8, 0.25f, 0.75f});
+    state.viewportScissors.assign(2, {{0, 0}, {8, 8}});
+    AgcDriver::Registers registers;
+    registers[0x003] = 0;
+    registers[0x0b4] = 0;
+    registers[0x0b5] = std::bit_cast<std::uint32_t>(1.0f);
+    registers[0x0b6] = std::bit_cast<std::uint32_t>(0.25f);
+    registers[0x0b7] = std::bit_cast<std::uint32_t>(0.75f);
+    ShaderRecompiler::ShaderPixelStageInfo pixel{};
+    const auto check = [&](bool expected, const char* message) {
+        AgcDriver::Graphics::ApplyNativeRasterDepthClamp(context, registers, state, pixel);
+        Require((state.depthClamp == RasterDepthClamp::WithClip) == expected, message);
+    };
+    check(true, "each viewport has its own matching interval including reversed depth");
+    registers[0x0b7] = std::bit_cast<std::uint32_t>(0.5f);
+    check(false, "a different guest clamp in a live viewport needs a separate path");
+    state.viewportScissors[1].extent.width = 0;
+    check(true, "an empty scissor cannot contribute depth");
+    registers[0x003] = 1u << 16u;
+    check(false, "the guest explicitly disables viewport clamping");
+    registers[0x003] = 0;
+    pixel.depthExportEnable = true;
+    check(false, "fragment depth exports keep their existing handling");
+    pixel.depthExportEnable = false;
+    context.depthClipEnable = false;
+    check(false, "the host must support independent primitive clipping");
+}
+
+void Draw(AgcDriver::VulkanDevice& device, float frontBias, float backBias, DepthCase depth = {}) {
     Pixels.fill(Kept);
     for (std::size_t index = 0; index < Corners.size(); ++index) {
-        Vertices[index] = {Corners[index][0] * 2.0f / Width - 1.0f, 1.0f - Corners[index][1] * 2.0f / Height, SurfaceDepth, 1.0f};
+        Vertices[index] = {Corners[index][0] * 2.0f / Width - 1.0f, 1.0f - Corners[index][1] * 2.0f / Height, depth.z, 1.0f};
     }
     const auto target = device.Target();
 
@@ -105,14 +191,15 @@ void Draw(AgcDriver::VulkanDevice& device, float frontBias, float backBias) {
     state.depth = AgcDriver::Graphics::DepthTarget{reinterpret_cast<std::uintptr_t>(DepthMemory.data()), 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, SurfaceDepth, 0};
     state.depthTest = true;
     state.depthWrite = false;
-    state.depthCompare = VK_COMPARE_OP_LESS;
+    state.depthCompare = depth.compare;
+    state.depthClamp = depth.clampBias ? RasterDepthClamp::WithClip : RasterDepthClamp::Disabled;
     state.depthBias = true;
     state.depthBiasConstant = frontBias;
     state.depthBiasPerFace = frontBias != backBias;
     state.backDepthBiasConstant = backBias;
     state.renderExtent = {Width, Height};
     state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
+    state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, depth.viewportFar};
     state.negativeOneToOne = false;
     state.scissor = {{0, 0}, {Width, Height}};
     state.cullMode = VK_CULL_MODE_NONE;
@@ -121,8 +208,13 @@ void Draw(AgcDriver::VulkanDevice& device, float frontBias, float backBias) {
     state.blends = {state.blend};
     state.blendConstants = {};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Vertices.size()), 0, 1, 0, false};
-    device.Draw(state, draw, shaders);
+    const auto context = TracedContext(device);
+    Counting = true;
+    AgcDriver::Graphics::Draw(context, state, draw, shaders);
     device.WaitIdle();
+    Counting = false;
+    const std::uint32_t expected = state.depthBiasPerFace ? 2u : 1u;
+    Require(Trace.viewports == expected && Trace.scissors == expected, "the synchronous draw set the viewport " + std::to_string(Trace.viewports) + " times and the scissor " + std::to_string(Trace.scissors) + " times, expected " + std::to_string(expected) + " since only recorded draws skip commands");
 }
 
 void Check(bool frontDrawn, bool backDrawn, std::string_view what) {
@@ -168,7 +260,7 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-void DepthDrawRecipe(AgcDriver::VulkanDevice& device) {
+void DepthDrawRecipe(AgcDriver::VulkanDevice& device, bool perFace) {
     constexpr std::uint32_t TargetWidth = 128;
     constexpr std::uint32_t TargetHeight = 128;
     const AgcDriver::Graphics::ColorTargetLayout colorLayout(TargetWidth, TargetHeight, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4);
@@ -234,8 +326,8 @@ void DepthDrawRecipe(AgcDriver::VulkanDevice& device) {
     state.depthCompare = VK_COMPARE_OP_LESS;
     state.depthBias = true;
     state.depthBiasConstant = -Bias;
-    state.depthBiasPerFace = false;
-    state.backDepthBiasConstant = -Bias;
+    state.depthBiasPerFace = perFace;
+    state.backDepthBiasConstant = perFace ? Bias : -Bias;
     state.renderExtent = {TargetWidth, TargetHeight};
     state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     state.viewport = {0, static_cast<float>(TargetHeight), static_cast<float>(TargetWidth), -static_cast<float>(TargetHeight), 0, 1};
@@ -249,8 +341,15 @@ void DepthDrawRecipe(AgcDriver::VulkanDevice& device) {
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Corners.size()), 0, 1, 0, false};
 
     std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
-    device.Draw(state, draw, shaders, {}, &recipe);
+    const auto context = TracedContext(device);
+    Counting = true;
+    AgcDriver::Graphics::Draw(context, state, draw, shaders, {}, &recipe);
     device.WaitIdle();
+    Counting = false;
+    const bool suppressing = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
+    const std::uint32_t expected = perFace && !suppressing ? 2u : 1u;
+    Require(Trace.viewports == expected && Trace.scissors == expected, std::string("the recorded draw set the viewport ") + std::to_string(Trace.viewports) + " times and the scissor " + std::to_string(Trace.scissors) + " times, expected " + std::to_string(expected) + (perFace ? " for a draw of both faces " : " for a draw of one pass ") + (suppressing ? "with" : "without") + " state suppression");
+    if (perFace) return;
     Require(recipe != nullptr, "a direct draw with depth target must produce a recipe");
     Require(recipe->hasDepth, "the recipe must record depth target presence");
     Require(recipe->targetViews.size() == 2, "the recipe must record color and depth views");
@@ -284,7 +383,21 @@ int main() {
         Check(true, true, "both faces pulled closer");
         Draw(*device, -Bias, 0.0f);
         Check(true, false, "only front faces biased");
-        DepthDrawRecipe(*device);
+        CheckClampSelection();
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        if (context.depthClamp && context.depthClipEnable) {
+            const float farBias = 134217728.0f;
+            Draw(*device, farBias, farBias, {1.0f, SurfaceDepth, VK_COMPARE_OP_EQUAL, false});
+            Check(false, false, "bias exceeds the viewport with clamping disabled");
+            Draw(*device, farBias, farBias, {1.0f, SurfaceDepth, VK_COMPARE_OP_EQUAL, true});
+            Check(true, true, "bias clamps to the viewport before the depth comparison");
+            Draw(*device, farBias, farBias, {2.0f, SurfaceDepth, VK_COMPARE_OP_EQUAL, true});
+            Check(false, false, "triangles beyond the far clip plane remain clipped");
+            Draw(*device, farBias, farBias, {-1.0f, SurfaceDepth, VK_COMPARE_OP_EQUAL, true});
+            Check(false, false, "triangles beyond the near clip plane remain clipped");
+        }
+        if (std::getenv("APS5_DRAW_TRANSITIONS") == nullptr) DepthDrawRecipe(*device, false);
+        DepthDrawRecipe(*device, true);
         std::puts("per-face depth bias tests passed");
         return 0;
     } catch (const std::exception& error) {

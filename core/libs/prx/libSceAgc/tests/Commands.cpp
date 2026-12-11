@@ -25,6 +25,7 @@
 #include "prx/libSceAgc/DcbDraw/include/IndexBuffer.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawNonIndexed.hpp"
+#include "prx/libSceAgc/DcbDraw/include/Stats.hpp"
 #include "prx/libSceAgc/Cb/include/Registers.hpp"
 #include "prx/libSceAgc/Acb/include/Control.hpp"
 #include "prx/libSceAgc/Acb/include/Sync.hpp"
@@ -34,13 +35,20 @@
 #include "prx/libSceAgc/DcbFlow/include/Memory.hpp"
 #include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <array>
+#include <tuple>
 #include <cstdio>
 #include <stdexcept>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <map>
 
 namespace {
 
@@ -59,6 +67,20 @@ void expectFailure(TAction action) {
         return;
     }
     throw std::runtime_error("expected an exception");
+}
+
+class StubOutput final : public AgcDriver::IVideoOutput {
+public:
+    std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return nullptr; }
+    void Fail(std::exception_ptr) noexcept override {}
+};
+
+void registerOutputs(const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
+    for (const std::uint32_t handle : {1u, 7u, 0xfedcba98u}) AgcDriverRegisterVideoOutput_nid_postfix(handle, output);
+}
+
+void unregisterOutputs(const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
+    for (const std::uint32_t handle : {1u, 7u, 0xfedcba98u}) AgcDriverUnregisterVideoOutput_nid_postfix(handle, output);
 }
 
 struct Storage {
@@ -84,6 +106,42 @@ bool APS5_VABI growReserved(CommandBuffer* buffer, std::uint32_t count, void* us
     buffer->cursor_up = buffer->bottom;
     buffer->cursor_down = buffer->top;
     return true;
+}
+
+struct ConcurrentGrowth {
+    std::array<std::uint32_t, 64> words{};
+    std::atomic<int> inside{0};
+    std::atomic<int> most{0};
+    std::atomic<int> calls{0};
+    std::atomic<bool> entered{false};
+};
+
+bool APS5_VABI growConcurrent(CommandBuffer* buffer, std::uint32_t, void* userData) {
+    auto& growth = *static_cast<ConcurrentGrowth*>(userData);
+    const int now = ++growth.inside;
+    int seen = growth.most.load();
+    while (now > seen && !growth.most.compare_exchange_weak(seen, now)) {}
+    if (++growth.calls == 1) {
+        growth.entered = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    buffer->bottom = growth.words.data();
+    buffer->top = growth.words.data() + growth.words.size();
+    buffer->cursor_up = buffer->bottom;
+    buffer->cursor_down = buffer->top;
+    --growth.inside;
+    return true;
+}
+
+void testReserveGrowthLock() {
+    ConcurrentGrowth growth;
+    CommandBuffer buffer{nullptr, nullptr, nullptr, nullptr, growConcurrent, &growth, 0};
+    std::thread reserving([&] { Agc::Command::Reserve(&buffer, 4, __func__); });
+    while (!growth.entered) std::this_thread::yield();
+    Agc::Command::Allocate(&buffer, 4, __func__);
+    reserving.join();
+    check(growth.most == 1, "a command buffer grew in two threads at once");
+    check(growth.calls == 1, "a command buffer grown by Reserve was grown again by a waiting Allocate");
 }
 
 void testPackets() {
@@ -183,11 +241,52 @@ void testIndexedIndirectDraws() {
     check(multi == storage.words.data() + expectedSingle.size() && std::equal(expectedMulti.begin(), expectedMulti.end(), multi), "indexed indirect multi draw packet mismatch");
     check(storage.buffer.cursor_up == storage.words.data() + expectedSingle.size() + expectedMulti.size(), "incorrect indexed indirect cursor advance");
     check(sceAgcDcbDrawIndexIndirectMultiGetSize() == expectedMulti.size() * sizeof(std::uint32_t), "indexed indirect multi draw size differs from its packets");
+    Storage console;
+    const auto* unaligned = sceAgcDcbDrawIndexIndirect(&console.buffer, 0x22222222u, 0x3333333344444444ull);
+    const std::array<std::uint32_t, 5> expectedUnaligned{0xc0032500u, 0x22222222u, 0x280, 0x94, 0};
+    check(unaligned == console.words.data() && std::equal(expectedUnaligned.begin(), expectedUnaligned.end(), unaligned), "indexed indirect draw did not encode an unaligned offset and high modifier bits as the console does");
     const auto before = storage.words;
-    expectFailure([&] { sceAgcDcbDrawIndexIndirect(&storage.buffer, 2, 0); });
-    expectFailure([&] { sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0, 1, 8, &count, 16, 0); });
-    expectFailure([&] { sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0, 0, 8, &count, 20, 0); });
+    expectFailure([&] { sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0, 1, 8, nullptr, 20, 0); });
     check(storage.words == before, "invalid indexed indirect draw modified packet memory");
+}
+
+void testMeasuredMultiDraws() {
+    struct Case {
+        std::uint32_t offset;
+        std::uint32_t selector;
+        std::uint32_t count;
+        std::uintptr_t address;
+        std::uint32_t stride;
+    };
+    const std::array<Case, 3> cases{{{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u}, {1, 2, 3, 4, 5}, {0x22222222u, 0x44444444u, 0, 0, 0}}};
+    for (const auto& item : cases) {
+        const auto* address = reinterpret_cast<const volatile void*>(item.address);
+        Storage indexed;
+        const auto* indexedPacket = sceAgcDcbDrawIndexIndirectMulti(&indexed.buffer, item.offset, item.selector, item.count, address, item.stride, 0);
+        const std::array<std::uint32_t, 16> expectedIndexed{0xc0017904u, 0x342u, 0xc6000005u, 0xc0083800u, item.offset, 0x280u, 0x280u, 0x280u, item.count, static_cast<std::uint32_t>(item.address), 0u, item.stride, 0u, 0xc0017904u, 0x342u, 0xc6000000u};
+        check(indexedPacket == indexed.words.data() && std::equal(expectedIndexed.begin(), expectedIndexed.end(), indexedPacket), "indexed indirect multi draw differs from the console's packet");
+        Storage plain;
+        const auto* plainPacket = sceAgcDcbDrawIndirectMulti(&plain.buffer, item.offset, item.selector, item.count, address, item.stride, 0);
+        const std::array<std::uint32_t, 16> expectedPlain{0xc0017904u, 0x342u, 0xc6000008u, 0xc0082c00u, item.offset, 0x280u, 0x280u, 0x280u, item.count, static_cast<std::uint32_t>(item.address), 0u, item.stride, 2u, 0xc0017904u, 0x342u, 0xc6000000u};
+        check(plainPacket == plain.words.data() && std::equal(expectedPlain.begin(), expectedPlain.end(), plainPacket), "indirect multi draw differs from the console's packet");
+    }
+    Storage refused;
+    const auto before = refused.words;
+    expectFailure([&] { sceAgcDcbDrawIndirectMulti(&refused.buffer, 0, 1, 8, nullptr, 16, 0); });
+    check(refused.words == before && refused.buffer.cursor_up == refused.words.data(), "refused indirect multi draw modified the buffer");
+}
+
+void testOddCountSelectors() {
+    alignas(4) std::uint32_t count = 0;
+    for (const std::uint32_t selector : {0x22222222u, 2u, 0x80000000u, 1u, 3u, 5u, 7u, 0x11111111u, 0x22222223u, 0x80000001u}) {
+        const std::uint32_t control = (selector & 1u) != 0 ? 0x40000280u : 0x280u;
+        Storage indexed;
+        const auto* indexedPacket = sceAgcDcbDrawIndexIndirectMulti(&indexed.buffer, 0x100, selector, 7, &count, 0x10, 0);
+        check(indexedPacket == indexed.words.data() && indexedPacket[7] == control, "indexed indirect multi draw did not set the count-indirect bit exactly for an odd count selector");
+        Storage plain;
+        const auto* plainPacket = sceAgcDcbDrawIndirectMulti(&plain.buffer, 0x100, selector, 7, &count, 0x10, 0);
+        check(plainPacket == plain.words.data() && plainPacket[7] == control, "indirect multi draw did not set the count-indirect bit exactly for an odd count selector");
+    }
 }
 
 void testTagHeaders() {
@@ -225,6 +324,34 @@ void testTagHeaders() {
     }
 }
 
+void testWaitConsoleArguments() {
+    const auto pointer = [](std::uintptr_t address) { return reinterpret_cast<const volatile void*>(address); };
+    {
+        Storage storage;
+        const auto* wait = sceAgcAcbWaitRegMem(&storage.buffer, 1, 2, 3, pointer(4), 5, 0, 0);
+        const std::array<std::uint32_t, 16> expected{0xc0027900u, 0x342u, 0xc8020000u, 4u, 0xc0079300u, 0x06000012u, 0u, 0u, 5u, 0u, 0u, 0u, 0u, 0xc0017900u, 0x342u, 0xc8000000u};
+        check(wait == storage.words.data() && std::equal(expected.begin(), expected.end(), wait), "ACB wait does not match the console's packet");
+        check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "ACB wait cursor advance mismatch");
+    }
+    {
+        Storage storage;
+        const auto* wait = sceAgcDcbWaitRegMem(&storage.buffer, 1, 2, 3, 4, pointer(5), 0, 1, 0xffff0);
+        const std::array<std::uint32_t, 16> expected{0xc0027904u, 0x342u, 0xc8020000u, 5u, 0xc0079300u, 0x152u, 0u, 0u, 0u, 0u, 1u, 0u, 0xffffu, 0xc0017904u, 0x342u, 0xc8000000u};
+        check(wait == storage.words.data() && std::equal(expected.begin(), expected.end(), wait), "DCB wait does not match the console's packet");
+        check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "DCB wait cursor advance mismatch");
+    }
+    const auto rejects = [](const auto& build, const char* message) {
+        Storage storage;
+        storage.words.fill(0xdeadbeefu);
+        const auto before = storage.words;
+        check(build(storage.buffer) == nullptr && storage.words == before && storage.buffer.cursor_up == storage.words.data(), message);
+    };
+    rejects([&](CommandBuffer& buffer) { return sceAgcAcbWaitRegMem(&buffer, 0x11, 0x22, 0x33, pointer(0x44444444u), 0x55555555u, 0, 0); }, "ACB wait with size 0x11 wrote a packet");
+    rejects([&](CommandBuffer& buffer) { return sceAgcAcbWaitRegMem(&buffer, 0x22, 0x44, 0, nullptr, 0, 0, 0); }, "ACB wait with size 0x22 wrote a packet");
+    rejects([&](CommandBuffer& buffer) { return sceAgcDcbWaitRegMem(&buffer, 0x11, 0x22, 0x33, 0x44, pointer(0x55555555u), 0, 0, 0); }, "DCB wait with size 0x11 wrote a packet");
+    rejects([&](CommandBuffer& buffer) { return sceAgcDcbWaitRegMem(&buffer, 0x22, 0x44, 0, 0, nullptr, 0, 0, 0); }, "DCB wait with size 0x22 wrote a packet");
+}
+
 void testJumpTargetPatch() {
     const auto target = [](std::uintptr_t address) { return reinterpret_cast<const volatile std::uint32_t*>(address); };
     Storage storage;
@@ -241,6 +368,14 @@ void testJumpTargetPatch() {
     expectFailure([&] { sceAgcJumpPatchSetTarget(packet, target(0x3000u), 1); });
     packet[0] = before[0];
     check(storage.words == before, "a refused jump target patch modified the packet");
+    const auto unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    expectFailure([&] { sceAgcJumpPatchSetTarget(unmapped, target(0x3000u), 1); });
+    expectFailure([&] { sceAgcJumpPatchSetTarget_0300(unmapped, 0, target(0x3000u), 1); });
+    static const std::uint32_t readOnly[4] = {0xc0023f00u, 0, 0, 0};
+    auto* readOnlyPacket = const_cast<std::uint32_t*>(readOnly);
+    expectFailure([&] { sceAgcJumpPatchSetTarget(readOnlyPacket, target(0x3000u), 1); });
+    expectFailure([&] { sceAgcJumpPatchSetTarget_0300(readOnlyPacket, 1, target(0x3000u), 1); });
+    check(readOnly[1] == 0 && readOnly[2] == 0 && readOnly[3] == 0, "a jump target patch of a read-only packet changed it");
 }
 
 void testMarkers() {
@@ -251,14 +386,16 @@ void testMarkers() {
     check(acbPush == acb.words.data() && acbPush[0] == Agc::Command::Header(0x10, 3, 0x0bu << 2u), "ACB push marker header mismatch");
     check(std::strcmp(reinterpret_cast<const char*>(acbPush + 1), "frame") == 0, "ACB push marker text mismatch");
     const auto* acbPop = sceAgcAcbPopMarker(&acb.buffer);
-    check(acbPop == acb.words.data() + 3 && acbPop[0] == Agc::Command::Header(0x10, 2, 0x0cu << 2u) && acbPop[1] == 0, "ACB pop marker mismatch");
-    sceAgcDcbPopMarker(&dcb.buffer);
+    check(acbPop == acb.words.data() + 3 && acbPop[0] == Agc::Command::Header(0x79, 3, 0) && acbPop[1] == 0x342u && acbPop[2] == 0xc2000000u, "ACB pop marker mismatch");
+    const auto* dcbPop = sceAgcDcbPopMarker(&dcb.buffer);
+    check(dcbPop == dcb.words.data() + 3 && dcbPop[0] == Agc::Command::Header(0x79, 3, 4) && dcbPop[1] == 0x342u && dcbPop[2] == 0xc2000000u, "DCB pop marker mismatch");
     const auto* acbSet = sceAgcAcbSetMarker(&acb.buffer, nullptr, 0);
     const auto* dcbSet = sceAgcDcbSetMarker(&dcb.buffer, nullptr, 0);
-    check(acbSet == acb.words.data() + 5 && dcbSet == dcb.words.data() + 5, "set marker did not return its push packet");
+    check(acbSet == acb.words.data() + 6 && dcbSet == dcb.words.data() + 6, "set marker did not return its push packet");
     check(acbSet[0] == Agc::Command::Header(0x10, 2, 0x0bu << 2u) && acbSet[1] == 0 && acbSet[2] == Agc::Command::Header(0x10, 2, 0x0cu << 2u), "ACB set marker is not a push and pop pair");
-    check(dcbPush == dcb.words.data() && dcb.words == acb.words, "ACB and DCB markers differ");
-    check(acb.buffer.cursor_up == acb.words.data() + 9, "incorrect ACB marker cursor advance");
+    check(dcbPush == dcb.words.data() && std::equal(acb.words.begin(), acb.words.begin() + 3, dcb.words.begin()), "ACB and DCB push markers differ");
+    check(std::equal(acbSet, acbSet + 4, dcbSet), "ACB and DCB set markers differ");
+    check(acb.buffer.cursor_up == acb.words.data() + 10 && dcb.buffer.cursor_up == dcb.words.data() + 10, "incorrect marker cursor advance");
     expectFailure([] { sceAgcAcbPushMarker(nullptr, "frame", 0); });
     expectFailure([] { sceAgcAcbPopMarker(nullptr); });
     expectFailure([] { sceAgcAcbSetMarker(nullptr, "frame", 0); });
@@ -308,6 +445,20 @@ void testEndOfPipeAddressPatch() {
     event[0] = Agc::Command::Header(0x47u, 5);
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(event.data(), label(0x1000u)); });
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(nullptr, label(0x1000u)); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), label(0x1000u)); });
+    static const std::uint32_t readOnlyRelease[8] = {0xc0064900u, 0, 1u << 29u, 0, 0, 0, 0, 0};
+    static const std::uint32_t readOnlyEvent[6] = {0xc0044700u, 0, 0, 1u << 29u, 0, 0};
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyRelease), label(0x1000u)); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyEvent), label(0x1000u)); });
+    check(readOnlyRelease[3] == 0 && readOnlyRelease[4] == 0 && readOnlyEvent[2] == 0 && readOnlyEvent[3] == (1u << 29u), "an address patch of a read-only packet changed it");
+    std::array<std::uint32_t, 6> foreign{Agc::Command::Header(0x37u, 6), 0, 0, 1u << 29u, 0, 0};
+    const auto foreignBefore = foreign;
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(foreign.data(), label(0x1000u)); });
+    check(foreign == foreignBefore, "a six-dword non-EVENT_WRITE_EOP packet was patched");
+    std::array<std::uint32_t, 8> nop{Agc::Command::Header(0x10u, 8), 0, 0, 0, 0, 0, 0, 0};
+    const auto nopBefore = nop;
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1000u)); });
+    check(nop == nopBefore, "a NOP packet was patched");
 }
 
 void testWorkloads() {
@@ -406,6 +557,8 @@ void testWorkloadStreams() {
     check(sceAgcAcbSetWorkloadsActive(&registered.buffer, 1, nullptr, 2) == nullptr, "ACB null workload ids accepted");
     check(sceAgcAcbSetWorkloadsActive(&registered.buffer, 0, ids, 2) == nullptr, "ACB stream id 0 accepted");
     check(sceAgcAcbSetWorkloadsActive(&registered.buffer, 32, ids, 2) == nullptr, "ACB stream id 32 accepted");
+    const auto* cursor = registered.buffer.cursor_up;
+    check(sceAgcAcbSetWorkloadsActive(&registered.buffer, 1, reinterpret_cast<const std::uint32_t*>(std::uintptr_t{0x10}), 2) == nullptr && registered.buffer.cursor_up == cursor, "ACB unmapped workload ids accepted");
     check(sceAgcAcbSetWorkloadComplete(&registered.buffer, 1, 64) == nullptr, "ACB workload complete id 64 accepted");
     check(sceAgcAcbSetWorkloadsActive(nullptr, 1, ids, 2) == nullptr, "ACB null command buffer accepted for active");
     check(sceAgcDcbSetWorkloadStreamInactive(nullptr, 1) == nullptr && sceAgcAcbSetWorkloadsActive(nullptr, 1, ids, 2) == nullptr &&
@@ -424,6 +577,12 @@ void testDrawPackets() {
     sceAgcDcbDrawIndirect(&flagged.buffer, 0, 0x100);
     sceAgcDcbDrawIndirect(&flagged.buffer, 0, 0x100000100ull);
     check(flagged.words[4] == 0x22u && flagged.words[9] == 2, "DRAW_INDIRECT initiator flags mismatch");
+    Storage console;
+    sceAgcDcbDrawIndirect(&console.buffer, 1, 2);
+    sceAgcDcbDrawIndirect(&console.buffer, 0x22222222u, 0x3333333344444444ull);
+    sceAgcDcbDrawIndexAuto(&console.buffer, 0x22222222u, 0x3333333344444444ull);
+    const std::array<std::uint32_t, 13> consoleExpected{0xc0032400u, 1, 0x280, 0x280, 2, 0xc0032400u, 0x22222222u, 0x280, 0x94, 2, 0xc0012d00u, 0x22222222u, 2};
+    check(std::equal(consoleExpected.begin(), consoleExpected.end(), console.words.begin()) && console.buffer.cursor_up == console.words.data() + consoleExpected.size(), "draws did not encode unaligned offsets and high modifier bits as the console does");
     Storage offset;
     sceAgcDcbDrawIndexOffset(&offset.buffer, 16, 0, 0);
     sceAgcDcbDrawIndexOffset(&offset.buffer, 16, 9, 0);
@@ -435,20 +594,20 @@ void testDrawPackets() {
     Storage size;
     sceAgcDcbSetIndexSize(&size.buffer, 1, 2);
     sceAgcDcbSetIndexSize_0600(&size.buffer, 2, 3, 1);
-    const std::array<std::uint32_t, 6> sizeExpected{0xc0017a00u, 0x20000243u, 0x481u, 0xc0017a00u, 0x20000243u, 0x44c2u};
+    sceAgcDcbSetIndexSize(&size.buffer, 0x11, 0x22);
+    sceAgcDcbSetIndexSize(&size.buffer, 0x22, 0x44);
+    const std::array<std::uint32_t, 12> sizeExpected{0xc0017a00u, 0x20000243u, 0x481u, 0xc0017a00u, 0x20000243u, 0x44c2u, 0xc0017a00u, 0x20000243u, 0x481u, 0xc0017a00u, 0x20000243u, 0x402u};
     check(std::equal(sizeExpected.begin(), sizeExpected.end(), size.words.begin()), "index size packet mismatch");
+    Storage sizeThree;
+    sceAgcDcbSetIndexSize(&sizeThree.buffer, 3, 0);
+    sceAgcDcbSetIndexSize(&sizeThree.buffer, 7, 0);
+    sceAgcDcbSetIndexSize(&sizeThree.buffer, 0x13, 0);
+    const std::array<std::uint32_t, 9> sizeThreeExpected{0xc0017a00u, 0x20000243u, 0x403u, 0xc0017a00u, 0x20000243u, 0x403u, 0xc0017a00u, 0x20000243u, 0x403u};
+    check(std::equal(sizeThreeExpected.begin(), sizeThreeExpected.end(), sizeThree.words.begin()), "an index size with its low two bits set was not written as the console writes it");
     Storage rejected;
     rejected.words.fill(0xa5a5a5a5u);
     const auto rejectedWords = rejected.words;
     const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcDcbDrawIndirect(&rejected.buffer, 2, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbDrawIndirect(&rejected.buffer, 0, 0x200000000ull); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbSetIndexSize(&rejected.buffer, 3, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbSetIndexSize(&rejected.buffer, 0, 4); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
     expectFailure([&] { sceAgcDcbSetIndexSize_0600(&rejected.buffer, 0, 0, 2); });
     check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
     check(sceAgcDcbDrawIndirectGetSize() == 20 && sceAgcDcbDrawIndexOffsetGetSize() == 20 && sceAgcDcbSetNumInstancesGetSize() == 8 && sceAgcDcbSetIndexSizeGetSize() == 12, "draw packet sizes");
@@ -462,15 +621,12 @@ void testIndexBuffer() {
     check(bound[1] == static_cast<std::uint32_t>(address) && bound[2] == static_cast<std::uint32_t>(address >> 32u), "index buffer address mismatch");
     const auto* unbound = sceAgcDcbSetIndexBuffer(&storage.buffer, 0);
     check(unbound == bound + 3 && unbound[0] == bound[0] && unbound[1] == 0 && unbound[2] == 0, "index buffer was not unbound");
-    const auto before = storage.words;
-    try {
-        sceAgcDcbSetIndexBuffer(&storage.buffer, 0x1001);
-    } catch (const std::runtime_error& error) {
-        check(std::string(error.what()).find("0x1001") != std::string::npos, "misaligned index buffer error omits the address");
-        check(storage.words == before, "misaligned index buffer modified packet memory");
-        return;
-    }
-    throw std::runtime_error("misaligned index buffer was accepted");
+    const auto* odd = sceAgcDcbSetIndexBuffer(&storage.buffer, 0x11111111u);
+    check(odd == unbound + 3 && odd[0] == bound[0] && odd[1] == 0x11111110u && odd[2] == 0, "odd index buffer address differs from the console's");
+    const auto* one = sceAgcDcbSetIndexBuffer(&storage.buffer, 1);
+    check(one == odd + 3 && one[0] == bound[0] && one[1] == 0 && one[2] == 0, "index buffer address 1 differs from the console's");
+    const auto* wide = sceAgcDcbSetIndexBuffer(&storage.buffer, 0x1111111122222222u);
+    check(wide == one + 3 && wide[0] == bound[0] && wide[1] == 0x22222222u && wide[2] == 0x11111111u, "64-bit index buffer address differs from the console's");
 }
 
 void testIndexIndirectArgs() {
@@ -481,10 +637,12 @@ void testIndexIndirectArgs() {
     check(sceAgcDcbSetIndexIndirectArgsGetSize() == expected.size() * sizeof(std::uint32_t), "index indirect args size differs from its packet");
     const auto* cleared = sceAgcDcbSetIndexIndirectArgs(&storage.buffer, 0, 0);
     check(cleared == packet + expected.size() && cleared[0] == expected[0] && cleared[1] == 0 && cleared[2] == 0 && cleared[3] == 0, "null index attribute base was not written as 0");
-    const auto before = storage.words;
-    expectFailure([&] { sceAgcDcbSetIndexIndirectArgs(&storage.buffer, 0x1111111122222228u, 0); });
-    expectFailure([&] { sceAgcDcbSetIndexIndirectArgs(&storage.buffer, 0x1111111122222220u, 0x10000u); });
-    check(storage.words == before && storage.buffer.cursor_up == cleared + expected.size(), "rejected index indirect args modified the buffer");
+    const auto* odd = sceAgcDcbSetIndexIndirectArgs(&storage.buffer, 0x11111111u, 0x22222222u);
+    check(odd == cleared + expected.size() && odd[0] == expected[0] && odd[1] == 0x11111110u && odd[2] == 0 && odd[3] == 0x2222u, "index indirect args differ from the console's for an odd address");
+    const auto* one = sceAgcDcbSetIndexIndirectArgs(&storage.buffer, 1, 2);
+    check(one == odd + expected.size() && one[0] == expected[0] && one[1] == 0 && one[2] == 0 && one[3] == 2, "index indirect args differ from the console's for address 1");
+    const auto* wide = sceAgcDcbSetIndexIndirectArgs(&storage.buffer, 0x1111111122222222u, 0x44444444u);
+    check(wide == one + expected.size() && wide[0] == expected[0] && wide[1] == 0x22222220u && wide[2] == 0x11111111u && wide[3] == 0x4444u, "index indirect args differ from the console's for a 64-bit address");
 }
 
 void testIndirectBase() {
@@ -495,9 +653,20 @@ void testIndirectBase() {
     check(bound[1] == 1 && bound[2] == static_cast<std::uint32_t>(address) && bound[3] == static_cast<std::uint32_t>(address >> 32u), "indirect base address mismatch");
     const auto* cleared = sceAgcDcbSetBaseIndirectArgs(&storage.buffer, 1, nullptr);
     check(cleared == bound + 4 && (cleared[0] & 2u) != 0 && cleared[1] == 1 && cleared[2] == 0 && cleared[3] == 0, "indirect base was not cleared");
+    const auto* masked = sceAgcDcbSetBaseIndirectArgs(&storage.buffer, 0, reinterpret_cast<const volatile void*>(address + 6));
+    check(masked == cleared + 4 && masked[0] == 0xc0021100u && masked[2] == static_cast<std::uint32_t>(address) && masked[3] == static_cast<std::uint32_t>(address >> 32u), "indirect base kept address bits 1 and 2");
+    const std::array<std::uint32_t, 4> expectedWide{0xe2223322u, 1u, 0x22222220u, 0u};
+    const auto* wide = sceAgcDcbSetBaseIndirectArgs(&storage.buffer, 0x11111111u, reinterpret_cast<const volatile void*>(std::uintptr_t{0x22222222u}));
+    check(wide == masked + 4 && std::equal(expectedWide.begin(), expectedWide.end(), wide), "indirect base differs from the console's packet for a wide shader type");
+    const std::array<std::uint32_t, 4> expectedCompute{0xc0021102u, 1u, 0u, 0u};
+    const auto* compute = sceAgcDcbSetBaseIndirectArgs(&storage.buffer, 1, reinterpret_cast<const volatile void*>(std::uintptr_t{2}));
+    check(compute == wide + 4 && std::equal(expectedCompute.begin(), expectedCompute.end(), compute), "indirect base differs from the console's packet for a compute base");
+    const std::array<std::uint32_t, 4> expectedHigh{0xc4465544u, 1u, 0x44444440u, 0x33333333u};
+    const auto* high = sceAgcDcbSetBaseIndirectArgs(&storage.buffer, 0x22222222u, reinterpret_cast<const volatile void*>(std::uintptr_t{0x3333333344444444ull}));
+    check(high == compute + 4 && std::equal(expectedHigh.begin(), expectedHigh.end(), high), "indirect base differs from the console's packet for a 64-bit address");
     const auto before = storage.words;
-    expectFailure([&] { sceAgcDcbSetBaseIndirectArgs(&storage.buffer, 0, reinterpret_cast<const volatile void*>(address + 4)); });
-    check(storage.words == before, "misaligned indirect base modified packet memory");
+    expectFailure([&] { sceAgcDcbSetBaseIndirectArgs(&storage.buffer, 0, reinterpret_cast<const volatile void*>(address + 1)); });
+    check(storage.words == before, "odd indirect base modified packet memory");
 }
 
 void testContextState() {
@@ -565,6 +734,27 @@ void testContextState() {
     check(invalid.buffer.cursor_up == growth.destination.words.data(), "failed reservation advanced cursor");
 }
 
+void testCondExecConsoleArguments() {
+    struct Case {
+        std::uintptr_t address;
+        std::uint32_t count;
+        std::array<std::uint32_t, 5> words;
+    };
+    const std::array<Case, 3> cases{{
+        {0x11111111u, 0x22222222u, {0xc0032200u, 0x11111110u, 0u, 0u, 0x2222u}},
+        {1u, 2u, {0xc0032200u, 0u, 0u, 0u, 2u}},
+        {0x1111111122222222ull, 0x44444444u, {0xc0032200u, 0x22222220u, 0x11111111u, 0u, 0x444u}},
+    }};
+    for (const auto write : {sceAgcDcbCondExec, sceAgcAcbCondExec}) {
+        for (const auto& item : cases) {
+            Storage storage;
+            const auto* packet = write(&storage.buffer, reinterpret_cast<const volatile std::uint32_t*>(item.address), item.count);
+            check(packet == storage.words.data() && std::equal(item.words.begin(), item.words.end(), packet), "COND_EXEC packet does not match the console's");
+            check(storage.buffer.cursor_up == storage.words.data() + item.words.size(), "COND_EXEC cursor mismatch");
+        }
+    }
+}
+
 void testFlowPackets() {
     const auto* target = reinterpret_cast<const std::uint32_t*>(0x123456789ab0ull);
     Storage chained;
@@ -576,19 +766,30 @@ void testFlowPackets() {
     check(called.words[3] == 0x0f2fffffu, "unchained INDIRECT_BUFFER control word mismatch");
     Storage compute;
     sceAgcAcbJump(&compute.buffer, 1, target, 0x10);
-    check(compute.words[0] == 0xc0023f00u && compute.words[3] == 0x1f300010u, "compute jumps did not chain");
-    Storage rejected;
-    rejected.words.fill(0xa5a5a5a5u);
-    const auto rejectedWords = rejected.words;
-    const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcDcbJump(&rejected.buffer, 2, 0, target, 1); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbJump(&rejected.buffer, 0, 4, target, 1); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbJump(&rejected.buffer, 0, 0, target, 0x100000u); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcAcbJump(&rejected.buffer, 0, reinterpret_cast<const std::uint32_t*>(0x1002ull), 1); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
+    check(compute.words[0] == 0xc0023f00u && compute.words[3] == 0x1f900010u, "compute jumps did not chain");
+    struct ConsoleJump {
+        bool compute;
+        std::uint8_t mode;
+        std::uint8_t cachePolicy;
+        std::uintptr_t target;
+        std::uint32_t size;
+        std::array<std::uint32_t, 3> words;
+    };
+    const std::array<ConsoleJump, 6> consoleJumps{{
+        {true, 1, 0x11, 0x22222222u, 0x33333333u, {0x22222220u, 0u, 0x1f933333u}},
+        {true, 1, 1, 2u, 3u, {0u, 0u, 0x1f900003u}},
+        {true, 1, 0x22, 0x3333333344444444ull, 0u, {0x44444444u, 0x33333333u, 0x2f900000u}},
+        {false, 0x11, 0x22, 0x33333333u, 0x44444444u, {0x33333330u, 0u, 0x2f344444u}},
+        {false, 1, 2, 3u, 4u, {0u, 0u, 0x2f300004u}},
+        {false, 0x22, 0x44, 0u, 0u, {0u, 0u, 0x0f200000u}},
+    }};
+    for (const auto& item : consoleJumps) {
+        Storage storage;
+        const auto* jumpTarget = reinterpret_cast<const std::uint32_t*>(item.target);
+        const auto* packet = item.compute ? sceAgcAcbJump(&storage.buffer, item.cachePolicy, jumpTarget, item.size) : sceAgcDcbJump(&storage.buffer, item.mode, item.cachePolicy, jumpTarget, item.size);
+        check(packet == storage.words.data() && packet[0] == 0xc0023f00u && std::equal(item.words.begin(), item.words.end(), packet + 1), "jump packet does not match the console's");
+        check(storage.buffer.cursor_up == storage.words.data() + 4, "jump cursor mismatch");
+    }
     check(sceAgcDcbJumpGetSize() == 16 && sceAgcAcbJumpGetSize() == 16, "jump packet sizes");
     Storage stall;
     sceAgcDcbStallCommandBufferParser(&stall.buffer);
@@ -638,6 +839,24 @@ void testFlip() {
     expectFailure([&] { sceAgcAcbSetFlip(&fullFlip.buffer, 1, 0, 1, 0); });
     check(fullFlip.buffer.cursor_up == fullFlip.words.data(), "failed compute flip advanced cursor");
     check(sceAgcSuspendPoint() == 0, "empty suspend failed");
+}
+
+void testUnregisteredFlipHandle() {
+    struct Arguments { std::uint32_t handle; std::int32_t index; std::uint32_t mode; std::int64_t argument; };
+    const std::array<Arguments, 3> cases{{{0x11111111u, 0x22222222, 0x33333333u, 0x44444444}, {1, 2, 3, 4}, {0x22222222u, 0x44444444, 0, 0}}};
+    for (const auto& arguments : cases) {
+        const auto refused = [&](auto write) {
+            Storage storage;
+            storage.words.fill(0xdeadbeefu);
+            const bool isNull = write(storage.buffer) == nullptr;
+            const bool untouched = std::all_of(storage.words.begin(), storage.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; });
+            return isNull && untouched && storage.buffer.cursor_up == storage.words.data();
+        };
+        check(refused([&](CommandBuffer& buffer) { return sceAgcDcbSetFlip(&buffer, arguments.handle, arguments.index, arguments.mode, arguments.argument); }), "graphics flip accepted an unregistered video output");
+        check(refused([&](CommandBuffer& buffer) { return sceAgcAcbSetFlip(&buffer, arguments.handle, arguments.index, arguments.mode, arguments.argument); }), "compute flip accepted an unregistered video output");
+        check(refused([&](CommandBuffer& buffer) { return sceAgcDcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "graphics rendering wait accepted an unregistered video output");
+        check(refused([&](CommandBuffer& buffer) { return sceAgcAcbWaitUntilSafeForRendering(&buffer, arguments.handle, static_cast<std::uint32_t>(arguments.index)); }), "compute rendering wait accepted an unregistered video output");
+    }
 }
 
 void testRegisters() {
@@ -772,29 +991,29 @@ void testMemory() {
     check(storage.words == beforeMask, "invalid mask patch modified packet memory");
 
     Storage acquireStorage;
-    auto* acquire = sceAgcDcbAcquireMem(&acquireStorage.buffer, 0, 0x1234u, 0x567u, nullptr, 0x1000, 0);
+    auto* acquire = sceAgcDcbAcquireMem(&acquireStorage.buffer, 0, 0x1200u, 0x567u, nullptr, 0x1000, 0);
     check(acquire[0] == Agc::Command::Header(0x58u, 8), "acquire mem header mismatch");
-    check(acquire[1] == 0x1234u, "acquire mem engine bit was set");
+    check(acquire[1] == 0x1200u, "acquire mem engine bit was set");
     check(sceAgcAcquireMemSetEngine(acquire, 1) == 0, "sceAgcAcquireMemSetEngine failed");
-    check(acquire[1] == 0x80001234u, "acquire mem engine bit was not set to 1");
+    check(acquire[1] == 0x80001200u, "acquire mem engine bit was not set to 1");
     check(sceAgcAcquireMemSetEngine(acquire, 0) == 0, "sceAgcAcquireMemSetEngine failed");
-    check(acquire[1] == 0x1234u, "acquire mem engine bit was not cleared to 0");
+    check(acquire[1] == 0x1200u, "acquire mem engine bit was not cleared to 0");
     check(sceAgcAcquireMemSetEngine(acquire, 1) == 0, "sceAgcAcquireMemSetEngine failed");
-    check(acquire[1] == 0x80001234u, "acquire mem engine bit was not set to 1");
+    check(acquire[1] == 0x80001200u, "acquire mem engine bit was not set to 1");
     check(sceAgcAcquireMemSetEngine(acquire, 2) == 0, "sceAgcAcquireMemSetEngine failed with engine 2");
-    check(acquire[1] == 0x1234u, "engine 2 did not clear the engine bit");
+    check(acquire[1] == 0x1200u, "engine 2 did not clear the engine bit");
     check(sceAgcAcquireMemSetEngine(acquire, 3) == 0, "sceAgcAcquireMemSetEngine failed with engine 3");
-    check(acquire[1] == 0x80001234u, "engine 3 did not set the engine bit");
+    check(acquire[1] == 0x80001200u, "engine 3 did not set the engine bit");
     check(sceAgcAcquireMemSetEngine(acquire, 4) == 0, "sceAgcAcquireMemSetEngine failed with engine 4");
-    check(acquire[1] == 0x1234u, "engine 4 did not clear the engine bit");
+    check(acquire[1] == 0x1200u, "engine 4 did not clear the engine bit");
     check(sceAgcAcquireMemSetEngine(acquire, static_cast<std::uint8_t>(0xffffffffu)) == 0, "sceAgcAcquireMemSetEngine failed with 0xffffffff");
-    check(acquire[1] == 0x80001234u, "0xffffffff did not set the engine bit");
+    check(acquire[1] == 0x80001200u, "0xffffffff did not set the engine bit");
     check(sceAgcAcquireMemSetEngine(acquire, 0) == 0, "sceAgcAcquireMemSetEngine failed");
-    check(acquire[1] == 0x1234u, "acquire mem engine bit was not cleared to 0");
+    check(acquire[1] == 0x1200u, "acquire mem engine bit was not cleared to 0");
     check(sceAgcAcquireMemSetEngine(acquire, 0xffu) == 0, "sceAgcAcquireMemSetEngine failed with 0xff");
-    check(acquire[1] == 0x80001234u, "0xff did not set the engine bit");
+    check(acquire[1] == 0x80001200u, "0xff did not set the engine bit");
     check(sceAgcAcquireMemSetEngine(acquire, 0) == 0, "sceAgcAcquireMemSetEngine failed");
-    check(acquire[1] == 0x1234u, "acquire mem engine bit was not cleared to 0");
+    check(acquire[1] == 0x1200u, "acquire mem engine bit was not cleared to 0");
     const auto beforeAcquire = acquireStorage.words;
     expectFailure([&] { sceAgcAcquireMemSetEngine(nullptr, 0); });
     auto* misalignedAcquire = reinterpret_cast<std::uint32_t*>(reinterpret_cast<unsigned char*>(acquire) + 1);
@@ -811,9 +1030,36 @@ void testMemory() {
     check(customLengthAcquire[1] == 0x80004321u, "custom length acquire mem engine bit was not set");
 
     auto* acbAcquire = sceAgcAcbAcquireMem(&acquireStorage.buffer, 0x567u, nullptr, 0x1000, 0);
-    check(acbAcquire[1] == 0x80000000u, "ACB acquire mem engine bit was not default 1");
+    check(acbAcquire[1] == 0u, "ACB acquire mem did not select engine 0");
     check(sceAgcAcquireMemSetEngine(acbAcquire, 0) == 0, "sceAgcAcquireMemSetEngine failed on ACB acquire");
     check(acbAcquire[1] == 0u, "ACB acquire mem engine bit was not cleared to 0");
+}
+
+void testUnmappedPatchPackets() {
+    auto* unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    const auto* address = reinterpret_cast<const volatile void*>(std::uintptr_t{0x123456789ab8u});
+    static const std::array<std::uint32_t, 14> readOnlyWait{0xc0027904u, 0x342u, 0xc8010000u, 0, 0xc0053c00u, 0x13u, 0, 0, 0, 0xffffffffu, 2, 0xc0017904u, 0x342u, 0xc8000000u};
+    auto writableWait = readOnlyWait;
+    check(sceAgcWaitRegMemPatchAddress(writableWait.data(), address) == 0 && writableWait[3] == 0x56789ab8u, "read-only wait fixture is not a valid wait packet");
+    expectFailure([&] { sceAgcWaitRegMemPatchAddress(unmapped, address); });
+    expectFailure([&] { sceAgcWaitRegMemPatchAddress(const_cast<std::uint32_t*>(readOnlyWait.data()), address); });
+    check(readOnlyWait[3] == 0 && readOnlyWait[6] == 0, "a wait address patch of a read-only packet changed it");
+    static const std::array<std::uint32_t, 8> readOnlyAcquire{0xc0065800u, 0x1200u};
+    auto writableAcquire = readOnlyAcquire;
+    check(sceAgcAcquireMemSetEngine(writableAcquire.data(), 1) == 0 && writableAcquire[1] == 0x80001200u, "read-only acquire fixture is not an ACQUIRE_MEM packet");
+    expectFailure([&] { sceAgcAcquireMemSetEngine(unmapped, 1); });
+    expectFailure([&] { sceAgcAcquireMemSetEngine(const_cast<std::uint32_t*>(readOnlyAcquire.data()), 1); });
+    check(readOnlyAcquire[1] == 0x1200u, "an engine patch of a read-only packet changed it");
+}
+
+void testUnmappedWorkloadIds() {
+    Storage dcb;
+    const std::uint32_t record[8] = {};
+    check(sceAgcDriverRegisterWorkloadStream(1, record) == 0, "workload stream registration failed");
+    const auto* unmapped = reinterpret_cast<const std::uint32_t*>(std::uintptr_t{0x10});
+    check(sceAgcDcbSetWorkloadsActive(&dcb.buffer, 1, unmapped, 2) == nullptr, "unreadable workload ids accepted");
+    check(dcb.buffer.cursor_up == dcb.words.data(), "unreadable workload ids advanced the cursor");
+    check(sceAgcDriverUnregisterWorkloadStream(1) == 0, "workload stream unregistration failed");
 }
 
 void testEndOfPipePatches() {
@@ -860,6 +1106,16 @@ void testEndOfPipePatches() {
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(packet.data(), 1); });
     packet[0] = before[0];
     check(packet == before, "a data or GCR control patch of another packet changed it");
+    const auto unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchData(unmapped, 0); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(unmapped, 0); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchType(unmapped, 0); });
+    static const std::uint32_t readOnly[8] = {0xc0064900u, 0, 2u << 29u, 0, 0, 0, 0, 0};
+    auto* readOnlyPacket = const_cast<std::uint32_t*>(readOnly);
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchData(readOnlyPacket, 1); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(readOnlyPacket, 0x0a5u); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchType(readOnlyPacket, 0x28); });
+    check(readOnly[1] == 0 && readOnly[5] == 0 && readOnly[6] == 0, "a patch of a read-only packet changed it");
 }
 
 struct AtomicGdsAllocation {
@@ -969,18 +1225,13 @@ void testCopyDataAndComputeEvents() {
     sceAgcAcbCopyData(&compute.buffer, 2, 0, 0x4000, 5, 0, 7, 0, 0);
     const std::array<std::uint32_t, 6> computeExpected{0xc0044000u, 0x205u, 7, 0, 0x4000u, 0};
     check(std::equal(computeExpected.begin(), computeExpected.end(), compute.words.begin()), "compute COPY_DATA packet mismatch");
-    Storage rejected;
-    rejected.words.fill(0xa5a5a5a5u);
-    const auto rejectedWords = rejected.words;
-    const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcDcbCopyData(&rejected.buffer, 4, 4, 0x1000, 0xa, 0, 1, 0, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbCopyData(&rejected.buffer, 4, 0, 0x1000, 0xa, 4, 1, 0, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcAcbCopyData(&rejected.buffer, 2, 0, 0x4000, 5, 0, 1, 2, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcAcbCopyData(&rejected.buffer, 2, 0, 0x4000, 5, 0, 1, 0, 2); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
+    const std::array<std::uint32_t, 6> maskedExpected{0xc0044000u, 0x205u, 1, 0, 0x4000u, 0};
+    Storage maskedItemSize;
+    const auto* maskedItemSizePacket = sceAgcAcbCopyData(&maskedItemSize.buffer, 2, 0, 0x4000, 5, 0, 1, 2, 0);
+    check(maskedItemSizePacket == maskedItemSize.words.data() && std::equal(maskedExpected.begin(), maskedExpected.end(), maskedItemSize.words.begin()) && maskedItemSize.buffer.cursor_up == maskedItemSize.words.data() + maskedExpected.size(), "an ACB item size of 2 did not keep one bit");
+    Storage maskedWriteConfirm;
+    const auto* maskedWriteConfirmPacket = sceAgcAcbCopyData(&maskedWriteConfirm.buffer, 2, 0, 0x4000, 5, 0, 1, 0, 2);
+    check(maskedWriteConfirmPacket == maskedWriteConfirm.words.data() && std::equal(maskedExpected.begin(), maskedExpected.end(), maskedWriteConfirm.words.begin()) && maskedWriteConfirm.buffer.cursor_up == maskedWriteConfirm.words.data() + maskedExpected.size(), "an ACB write confirm of 2 did not keep one bit");
     check(sceAgcDcbCopyDataGetSize() == 24 && sceAgcAcbCopyDataGetSize() == 24, "COPY_DATA packet sizes");
     Storage events;
     sceAgcAcbEventWrite(&events.buffer, 7, nullptr);
@@ -1006,11 +1257,101 @@ void testDebugRaiseException() {
     check(result == 0, "debug exception did not return 0");
 }
 
+template <typename TRead>
+int readDefaultRange(TRead read, void* destination, std::uint32_t first, std::uint32_t last, std::uint32_t instance) {
+    if constexpr (requires { read(destination, first, last, instance); }) {
+        return read(destination, first, last, instance);
+    } else {
+        return read(destination, first);
+    }
+}
+
+std::map<std::uint32_t, std::uint32_t> expectedContextRegisters(std::uint32_t version) {
+    std::map<std::uint32_t, std::uint32_t> values;
+    for (const auto* root : {sceAgcGetRegisterDefaults2(version), sceAgcGetRegisterDefaults2Internal(version)}) {
+        ShaderRegister** blocks = nullptr;
+        std::uint32_t count = 0;
+        std::memcpy(&blocks, root, sizeof(blocks));
+        std::memcpy(&count, static_cast<const unsigned char*>(root) + 0x20, sizeof(count));
+        if (count != 0) check(blocks != nullptr && *blocks != nullptr, "context defaults have no source block");
+        for (std::uint32_t index = 0; index < count; ++index) values[(*blocks)[index].offset] = (*blocks)[index].value;
+    }
+    return values;
+}
+
+void testDefaultRangesBeforeInit() {
+    for (const auto first : {0u, 4u, 8u}) {
+        check(readDefaultRange(sceAgcGetDefaultCxStateFlat, nullptr, first, first == 8 ? 4u : first, 0xffffffffu) == 0, "empty context range inspected the ignored pointer or instance");
+    }
+    for (const auto instance : {0u, 1u}) {
+        std::array<std::uint32_t, 32> words;
+        words.fill(0xdeadbeefu);
+        check(readDefaultRange(sceAgcGetDefaultCxStateFlat, words.data(), 0, words.size(), instance) == 0, "uninitialized context range failed");
+        check(std::all_of(words.begin(), words.end(), [](auto word) { return word == 0xdeadbeefu; }), "uninitialized context range wrote output");
+    }
+}
+
+void testInitializedDefaultRanges() {
+    for (const auto instance : {0u, 1u}) {
+        const auto values = expectedContextRegisters(instance == 0 ? 8u : 13u);
+        check(!values.empty() && values.rbegin()->first < 1024, "context fixture exceeds the register range");
+        std::array<std::uint32_t, 1025> words;
+        words.fill(0xdeadbeefu);
+        check(readDefaultRange(sceAgcGetDefaultCxStateFlat, words.data(), 0, 1024, instance) == 0, "initialized context range failed");
+        for (std::uint32_t index = 0; index < 1024; ++index) {
+            const auto found = values.find(index);
+            const auto expected = index > values.rbegin()->first + 1 ? 0xdeadbeefu : found == values.end() ? 0u : found->second;
+            check(words[index] == expected, "context range mixed versions, register banks, holes or untouched tail");
+        }
+        check(words.back() == 0xdeadbeefu, "context range wrote past its output");
+        const auto before = words;
+        check(readDefaultRange(sceAgcGetDefaultCxStateFlat, words.data(), 9, 9, instance) == 0 && words == before, "empty initialized context range changed output");
+        check(readDefaultRange(sceAgcGetDefaultCxStateFlat, nullptr, 0, 1, instance) == static_cast<int>(0x80890001u), "null populated context destination was accepted");
+        std::array<std::uint32_t, 4> tail{0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu};
+        check(readDefaultRange(sceAgcGetDefaultCxStateFlat, tail.data(), 0xfffffffeu, 0xffffffffu, instance) == 0, "high context range failed");
+        check(tail == std::array<std::uint32_t, 4>{0, 0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu}, "context reader filled beyond its terminal zero");
+    }
+    check(sceAgcInit(8) == 0 && sceAgcInit(13) == 0, "existing context default instances were not reused");
+    check(sceAgcInit(7) == static_cast<int>(0x8a6c0004u), "a third context default version was accepted");
+    expectFailure([] { readDefaultRange(sceAgcGetDefaultCxStateFlat, nullptr, 0, 1, 2); });
+}
+
+void testZeroDefaults() {
+    testDefaultRangesBeforeInit();
+    check(sceAgcInit(0) == 0, "version-zero initialization failed");
+    std::array<std::uint32_t, 1025> first;
+    first.fill(0xdeadbeefu);
+    check(readDefaultRange(sceAgcGetDefaultCxStateFlat, first.data(), 0, 1024, 0) == 0, "version-zero context read failed");
+    const auto values = expectedContextRegisters(0);
+    check(!values.empty() && values.rbegin()->first < 1024, "version-zero fixture has no bounded defaults");
+    for (std::uint32_t index = 0; index < first.size(); ++index) {
+        const auto found = values.find(index);
+        const auto expected = index > values.rbegin()->first + 1 ? 0xdeadbeefu : found == values.end() ? 0u : found->second;
+        check(first[index] == expected, "version-zero defaults were not constructed");
+    }
+    check(sceAgcInit(13) == 0, "second version initialization failed");
+    auto retained = first;
+    check(readDefaultRange(sceAgcGetDefaultCxStateFlat, retained.data(), 0, 1024, 0) == 0 && retained == first, "initializing a second version replaced version zero");
+    std::uint32_t second = 0xdeadbeefu;
+    check(readDefaultRange(sceAgcGetDefaultCxStateFlat, &second, 0x206, 0x207, 1) == 0 && second == expectedContextRegisters(13).at(0x206), "second version did not occupy the other slot");
+    check(sceAgcInit(8) == static_cast<int>(0x8a6c0004u), "version zero did not consume a context slot");
+    check(sceAgcInit(0) == 0 && sceAgcInit(13) == 0, "occupied context versions could not be reused");
+    retained.fill(0xdeadbeefu);
+    check(readDefaultRange(sceAgcGetDefaultCxStateFlat, retained.data(), 0, 1024, 0) == 0 && retained == first, "reusing version zero changed its defaults");
+}
+
 void testDefaults() {
+    testDefaultRangesBeforeInit();
     std::uint32_t state = 0x12345678;
     check(sceAgcInit_0090(&state, 8) == 0 && state == 0x12345678, "AGC initialization failed or modified caller state");
     check(sceAgcInit_0090(&state, 13) == 0 && state == 0x12345678, "AGC version 13 initialization changed caller state");
-    expectFailure([] { sceAgcInit_0090(nullptr, 8); });
+    for (const std::uint32_t version : {0u, 1u, 8u, 13u, 14u, 0xffffc278u, 0xffffffffu}) {
+        const auto expected = sceAgcInit(version);
+        for (const std::uintptr_t ignored : {std::uintptr_t{0}, std::uintptr_t{1}, std::uintptr_t{2}, std::uintptr_t{3}, std::uintptr_t{0x10001}, ~std::uintptr_t{0}, reinterpret_cast<std::uintptr_t>(&state)}) {
+            check(sceAgcInit_0090(reinterpret_cast<std::uint32_t*>(ignored), version) == expected, "legacy AGC initialization inspected the ignored argument");
+            check(state == 0x12345678, "legacy AGC initialization modified its ignored argument");
+        }
+    }
     check(sceAgcInit_0090(&state, 14) == 0 && state == 0x12345678, "out-of-range AGC initialization version changed caller state");
     check(sceAgcInit(8) == 0, "AGC version initialization failed");
     check(sceAgcInit(13) == 0, "AGC version 13 initialization failed");
@@ -1026,21 +1367,7 @@ void testDefaults() {
     auto* internalDefaults = sceAgcGetRegisterDefaultsInternal();
     check(internalDefaults != nullptr && internalDefaults == Agc::Command::GetRegisterDefaults(0, true, __func__) && internalDefaults == sceAgcGetRegisterDefaults2Internal(0), "internal register defaults are not the baseline internal table");
     check(internalDefaults != sceAgcGetRegisterDefaults(), "internal register defaults returned the public table");
-    constexpr int kInvalidArgument = static_cast<int>(0x80890001u);
-    std::array<std::uint32_t, 512> flatCxBuffer{};
-    check(sceAgcGetDefaultCxStateFlat(nullptr, sizeof(flatCxBuffer)) == kInvalidArgument, "null destination was accepted");
-    check(sceAgcGetDefaultCxStateFlat(flatCxBuffer.data(), 0) == 0, "zero size copy failed");
-    check(sceAgcGetDefaultCxStateFlat(flatCxBuffer.data(), sizeof(flatCxBuffer)) == 0, "flat CX state default retrieval failed");
-    check(flatCxBuffer[0x001] == 0x11000100u, "flat CX state register 0x001 mismatch");
-    check(flatCxBuffer[0x007] == 0x0000ffffu, "flat CX state register 0x007 mismatch");
-    check(flatCxBuffer[0x12d] == 0x3f800000u, "flat CX state register 0x12d mismatch");
-    check(flatCxBuffer[0x1e0] == 0x20010001u, "flat CX state register 0x1e0 mismatch");
-    std::array<std::uint32_t, 513> overBuffer{};
-    overBuffer[512] = 0x12345678u;
-    check(sceAgcGetDefaultCxStateFlat(overBuffer.data(), sizeof(overBuffer)) == 0, "oversized copy failed");
-    check(overBuffer[512] == 0x12345678u, "oversized copy overflowed buffer");
-    check(Agc::Command::GetDefaultCxStateFlat(nullptr, sizeof(flatCxBuffer)) == kInvalidArgument, "null command destination was accepted");
-    check(Agc::Command::GetDefaultCxStateFlat(flatCxBuffer.data(), sizeof(flatCxBuffer)) == 0, "command flat CX state retrieval failed");
+    testInitializedDefaultRanges();
     expectFailure([] { Agc::Command::GetRegisterDefaults(14, false, __func__); });
     expectFailure([] { Agc::Command::GetRegisterDefaults(0xffffffffu, true, __func__); });
 }
@@ -1119,16 +1446,26 @@ void testDispatchPackets() {
     sceAgcCbDispatch(&direct.buffer, 7, 3, 1, 0x8000u);
     const std::array<std::uint32_t, 5> directExpected{0xc0031500u, 7, 3, 1, 0x8041u};
     check(std::equal(directExpected.begin(), directExpected.end(), direct.words.begin()), "DISPATCH_DIRECT packet mismatch");
-    Storage rejected;
-    rejected.words.fill(0xa5a5a5a5u);
-    const auto rejectedWords = rejected.words;
-    const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcCbDispatch(&rejected.buffer, 1, 1, 1, 0x100u); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcAcbDispatchIndirect(&rejected.buffer, reinterpret_cast<const volatile void*>(0x1002ull), 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcAcbDispatchIndirect(&rejected.buffer, nullptr, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
+    const std::array<std::array<std::uint32_t, 2>, 10> modifiers{{
+        {4u, 0x41u}, {0x100u, 0x41u}, {0x44444444u, 0x41u},
+        {0xffffffffu, 0xa079u}, {8u, 0x49u}, {16u, 0x51u},
+        {32u, 0x61u}, {0x2000u, 0x2041u}, {0x8001u, 0x8041u},
+        {0x40u, 0x41u}
+    }};
+    for (const auto& item : modifiers) {
+        Storage masked;
+        masked.words.fill(0xdeadbeefu);
+        auto* packet = sceAgcCbDispatch(&masked.buffer, 1u, 2u, 3u, item[0]);
+        const std::array<std::uint32_t, 5> expected{0xc0031500u, 1u, 2u, 3u, item[1]};
+        check(packet == masked.words.data() && std::equal(expected.begin(), expected.end(), packet), "direct dispatch did not mask the modifier");
+        check(masked.buffer.cursor_up == packet + 5 && masked.words[5] == 0xdeadbeefu, "masked dispatch cursor or sentinel differs");
+    }
+    Storage maskedIndirect;
+    const auto* maskedPacket = sceAgcAcbDispatchIndirect(&maskedIndirect.buffer, reinterpret_cast<const volatile void*>(0x1002ull), 0xffffffffu);
+    check(maskedPacket[1] == 0x1002u && maskedPacket[2] == 0u && maskedPacket[3] == 0xa079u, "compute DISPATCH_INDIRECT did not mask its modifier");
+    const auto* maskedGraphics = sceAgcDcbDispatchIndirect(&maskedIndirect.buffer, 0x6u, 0xffffffffu);
+    check(maskedGraphics[1] == 0x6u && maskedGraphics[2] == 0xa079u, "graphics DISPATCH_INDIRECT did not mask its modifier");
+    expectFailure([&] { sceAgcAcbDispatchIndirect(nullptr, nullptr, 0); });
     check(sceAgcDcbDispatchIndirectGetSize() == 12 && sceAgcAcbDispatchIndirectGetSize() == 16 && sceAgcCbDispatchGetSize() == 20, "dispatch packet sizes");
 }
 
@@ -1191,43 +1528,76 @@ void testAcquireMem() {
         sceAgcDcbAcquireMem(&measured.buffer, 0, 0, gcrControl, base, 0x1000, 0xa0);
         check(measured.words[7] == gcrWord, "acquire cache control word does not set bit 15 with bit 14");
     }
-    Storage whole;
-    sceAgcDcbAcquireMem(&whole.buffer, 0, 0, 0, base, 0xffffffffffffffffull, 0);
-    check(whole.words[0] == 0xc0065800u && whole.words[2] == 0 && whole.words[4] == 0 && whole.words[6] == 0, "an unbounded acquire did not cover the whole address space");
-    Storage large;
-    sceAgcDcbAcquireMem(&large.buffer, 0, 0, 0, base, (1ull << 40u) + 1u, 0);
-    check(large.words[2] == 0 && large.words[4] == 0, "an acquire over 1 TiB did not cover the whole address space");
-    Storage exact;
-    sceAgcDcbAcquireMem(&exact.buffer, 0, 0, 0, base, 1ull << 40u, 0);
-    check(exact.words[2] == 0 && exact.words[4] == 0, "an acquire of exactly 1 TiB did not cover the whole address space");
-    Storage encodable;
-    sceAgcDcbAcquireMem(&encodable.buffer, 0, 0, 0, nullptr, (1ull << 40u) - 0x100u, 0);
-    check(encodable.words[2] == 0xffffffffu && encodable.words[4] == 0, "an acquire just below 1 TiB was not encoded as its exact size");
-    Storage roundedUp;
-    sceAgcDcbAcquireMem(&roundedUp.buffer, 0, 0, 0, reinterpret_cast<const volatile void*>(0x1ull), (1ull << 40u) - 0xffu, 0);
-    check(roundedUp.words[2] == 0 && roundedUp.words[4] == 0, "an acquire rounded up to 1 TiB did not cover the whole address space");
+    const auto* measuredBase = reinterpret_cast<const volatile void*>(0x100000ull);
+    const std::array<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t>, 13> sizes{{{0, 0, 0}, {1, 1, 0}, {0xff, 1, 0}, {0x100, 1, 0}, {0x101, 2, 0}, {0x1000, 0x10, 0}, {0xffffffffull, 0x1000000u, 0}, {0x100000000ull, 0x1000000u, 0}, {1ull << 40u, 0, 1}, {(1ull << 48u) - 0x100u, 0xffffffffu, 0xff}, {(1ull << 48u) - 0xffu, 0xffffefffu, 0xff}, {(1ull << 48u) - 1u, 0xffffefffu, 0xff}, {0xffffffffffffffffull, 0xffffefffu, 0xff}}};
+    for (const auto& [sizeBytes, low, high] : sizes) {
+        Storage measured;
+        sceAgcDcbAcquireMem(&measured.buffer, 0, 0, 0x4380u, measuredBase, sizeBytes, 0xa0);
+        const std::array<std::uint32_t, 8> expectedSize{0xc0065800u, 0, low, high, 0x1000u, 0, 10, 0xc380u};
+        check(std::equal(expectedSize.begin(), expectedSize.end(), measured.words.begin()), "acquire size is not the measured block count");
+    }
+    Storage offset;
+    sceAgcDcbAcquireMem(&offset.buffer, 0, 0, 0x4380u, reinterpret_cast<const volatile void*>(0x100010ull), 0x1000, 0xa0);
+    check(offset.words[2] == 0x11u && offset.words[4] == 0x1000u, "an unaligned acquire base did not round its range outward");
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 9> operations{{{1, 0}, {2, 0}, {4, 0}, {8, 0}, {0x10, 0}, {0x100, 0x100}, {0x1000, 0x1000}, {0x10000, 0}, {0x100000, 0}}};
+    for (const auto& [cbDbOp, word] : operations) {
+        Storage measured;
+        sceAgcDcbAcquireMem(&measured.buffer, 0, cbDbOp, 0x4380u, measuredBase, 0x1000, 0xa0);
+        check(measured.words[1] == word && measured.words[2] == 0x10u && measured.words[4] == 0x1000u, "acquire CB/DB operation is not the measured word");
+    }
+    for (const std::uint32_t cbDbOp : {0x7fffffffu, 0x4000u, 0x4000000u}) {
+        Storage depth;
+        sceAgcDcbAcquireMem(&depth.buffer, 1, cbDbOp, 0x4380u, measuredBase, 0x1000, 0xa0);
+        const std::array<std::uint32_t, 8> expectedWhole{0xc0065800u, 0x80000000u | (cbDbOp & 0x06007fc0u), 0xfffffffeu, 0xffu, 1, 0, 10, 0xc380u};
+        check(std::equal(expectedWhole.begin(), expectedWhole.end(), depth.words.begin()), "a DB operation did not cover the whole range");
+    }
+    Storage high;
+    sceAgcDcbAcquireMem(&high.buffer, 3, 0x2000200u, 0xfff84000u, reinterpret_cast<const volatile void*>(0xabcdef0123456700ull), 0x100, 0);
+    const std::array<std::uint32_t, 8> expectedHigh{0xc0065800u, 0x82000200u, 1, 0, 0x01234567u, 0xabcdefu, 0, 0xc000u};
+    check(std::equal(expectedHigh.begin(), expectedHigh.end(), high.words.begin()), "acquire did not keep the engine low bit, the CB fields, 19 control bits and the base high bits");
     Storage asynchronous;
     sceAgcAcbAcquireMem(&asynchronous.buffer, 0x55u, base, 0x100, 80);
-    const std::array<std::uint32_t, 8> compute{0xc0065800u, 0x80000000u, 2, 0, 0x12345678u, 0, 5, 0x55u};
-    check(std::equal(compute.begin(), compute.end(), asynchronous.words.begin()), "the asynchronous compute acquire did not select engine 1 with no CB/DB operation");
-    Storage rejected;
-    rejected.words.fill(0xa5a5a5a5u);
-    const auto rejectedWords = rejected.words;
-    const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcDcbAcquireMem(&rejected.buffer, 2, 0, 0, base, 0x100, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbAcquireMem(&rejected.buffer, 0, 0, 0x80000u, base, 0x100, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
+    const std::array<std::uint32_t, 8> compute{0xc0065800u, 0, 2, 0, 0x12345678u, 0, 5, 0x55u};
+    check(std::equal(compute.begin(), compute.end(), asynchronous.words.begin()), "the asynchronous compute acquire did not select engine 0 with no CB/DB operation");
     Storage saturatedAsync;
     sceAgcAcbAcquireMem(&saturatedAsync.buffer, 0, base, 0x100, 0xffffffffu);
     check(saturatedAsync.words[6] == 0xffffu, "the asynchronous compute acquire did not saturate the poll word at 0xffff");
     check(sceAgcDcbAcquireMemGetSize() == 32 && sceAgcAcbAcquireMemGetSize() == 32, "acquire packet size");
 }
 
+template <typename TWrite>
+std::size_t writtenBytes(TWrite write) {
+    Storage storage;
+    const auto* start = storage.buffer.cursor_up;
+    write(storage.buffer);
+    return static_cast<std::size_t>(storage.buffer.cursor_up - start) * sizeof(std::uint32_t);
+}
+
+void testPacketSizes() {
+    alignas(64) std::uint32_t memory[16]{};
+    const std::array<std::uint32_t, 3> values{1, 2, 3};
+    check(writtenBytes([](CommandBuffer& buffer) { sceAgcDcbDrawIndexAuto(&buffer, 17, 0); }) == sceAgcDcbDrawIndexAutoGetSize(), "auto index draw size differs from its packet");
+    check(writtenBytes([](CommandBuffer& buffer) { sceAgcDcbDrawIndexIndirect(&buffer, 0x40, 0); }) == sceAgcDcbDrawIndexIndirectGetSize(), "indexed indirect draw size differs from its packet");
+    check(writtenBytes([](CommandBuffer& buffer) { sceAgcDcbDrawIndirectMulti(&buffer, 0x40, 0, 5, nullptr, 16, 0); }) == sceAgcDcbDrawIndirectMultiGetSize(), "indirect multi draw size differs from its packets");
+    check(writtenBytes([&](CommandBuffer& buffer) { sceAgcDcbSetIndexBuffer(&buffer, reinterpret_cast<std::uintptr_t>(memory)); }) == sceAgcDcbSetIndexBufferGetSize(), "index buffer size differs from its packet");
+    check(writtenBytes([&](CommandBuffer& buffer) { sceAgcDcbGetLodStats(&buffer, 0, memory, sizeof(memory), 0, 0, 0, 0); }) == sceAgcDcbGetLodStatsGetSize(), "LOD statistics size differs from its packet");
+    check(writtenBytes([&](CommandBuffer& buffer) { sceAgcDcbCondExec(&buffer, memory, 4); }) == sceAgcDcbCondExecGetSize(), "graphics conditional execution size differs from its packet");
+    check(writtenBytes([&](CommandBuffer& buffer) { sceAgcAcbCondExec(&buffer, memory, 4); }) == sceAgcAcbCondExecGetSize(), "compute conditional execution size differs from its packet");
+    check(writtenBytes([](CommandBuffer& buffer) { sceAgcAcbRewind(&buffer, 0); }) == sceAgcAcbRewindGetSize(), "compute rewind size differs from its packet");
+    check(writtenBytes([&](CommandBuffer& buffer) { sceAgcCbSetShRegisterRangeDirect(&buffer, 0x90, values.data(), values.size()); }) == sceAgcCbSetShRegisterRangeDirectGetSize(values.size()), "shader register range size differs from its packet");
+    check(writtenBytes([&](CommandBuffer& buffer) { sceAgcCbSetUcRegisterRangeDirect(&buffer, 0x90, values.data(), values.size()); }) == sceAgcCbSetUcRegisterRangeDirectGetSize(values.size()), "user config register range size differs from its packet");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "defaults-zero") == 0) {
+            testZeroDefaults();
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC version-zero context initialization passed");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "defaults") == 0) {
             testDefaults();
             testDefaultsTypes();
@@ -1235,27 +1605,38 @@ int main(int argc, char** argv) {
             std::puts("AGC initialization tests passed");
             return 0;
         }
+        const auto output = std::make_shared<StubOutput>();
+        registerOutputs(output);
         testPackets();
+        testReserveGrowthLock();
         testEventWrite();
         testAcquireMem();
         testNop();
         testDispatchPackets();
         testClearState();
         testIndexedIndirectDraws();
+    testMeasuredMultiDraws();
+    testOddCountSelectors();
         testTagHeaders();
+        testWaitConsoleArguments();
         testMarkers();
         testJumpTargetPatch();
         testMarkerSpans();
         testWorkloads();
         testEndOfPipeAddressPatch();
         testWorkloadStreams();
+        testUnmappedPatchPackets();
+        testUnmappedWorkloadIds();
         testIndexBuffer();
         testDrawPackets();
         testIndexIndirectArgs();
         testIndirectBase();
         testContextState();
         testFlowPackets();
+        testCondExecConsoleArguments();
         testFlip();
+        unregisterOutputs(output);
+        testUnregisteredFlipHandle();
         testRegisters();
         testIndirectRegisterPatches();
         testRegisterRange();
@@ -1265,6 +1646,7 @@ int main(int argc, char** argv) {
         testAtomicGds();
         testDebugRaiseException();
         testCopyDataAndComputeEvents();
+        testPacketSizes();
         testDefaults();
         testDefaultsTypes();
         LibcRunShutdown_nid_postfix();

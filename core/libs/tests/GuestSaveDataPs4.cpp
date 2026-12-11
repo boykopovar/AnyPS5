@@ -2,6 +2,8 @@
 #include "prx/libSceSaveData.native/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +29,7 @@ constexpr int SaveDataErrorNotFound = -2137063416;
 constexpr int SaveDataErrorNotMounted = -2137063420;
 constexpr int SaveDataErrorBusy = -2137063421;
 constexpr int SaveDataErrorInvalidLoginUser = -2137063407;
+constexpr int SaveDataErrorMountFull = -2137063412;
 constexpr std::uint32_t MountReadWrite = 2;
 constexpr std::uint32_t MountCreate = 4;
 constexpr std::uint32_t MountCreate2 = 32;
@@ -57,6 +60,12 @@ void TestTransferringMountPs4() {
     Check(result.mount_point.data[0] == '\0', "TransferringMount reports no mount point");
     Check(sceSaveDataTransferringMount(nullptr, nullptr) == SaveDataErrorNotFound, "TransferringMount handles null arguments");
     Check(sceSaveDataTransferringMountPs4(nullptr, nullptr) == SaveDataErrorNotFound, "TransferringMountPs4 handles null arguments");
+    errno = 71;
+    Check(sceSaveDataTransferringMount(&mount, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter, "TransferringMount handles unmapped result pointer");
+    Check(errno == 71, "TransferringMount preserves errno");
+    errno = 71;
+    Check(sceSaveDataTransferringMountPs4(&mount, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter, "TransferringMountPs4 handles unmapped result pointer");
+    Check(errno == 71, "TransferringMountPs4 preserves errno");
 }
 
 void TestDirNameSearchPs4() {
@@ -82,6 +91,10 @@ void TestDirNameSearchPs4() {
 
     Check(sceSaveDataDirNameSearchPs4(nullptr, &result) == SaveDataErrorParameter, "null cond returns PARAMETER in sceSaveDataDirNameSearchPs4");
     Check(sceSaveDataDirNameSearchPs4(&cond, nullptr) == SaveDataErrorParameter, "null result returns PARAMETER in sceSaveDataDirNameSearchPs4");
+    errno = 71;
+    Check(sceSaveDataDirNameSearchPs4(reinterpret_cast<const SaveDataDirNameSearchCond*>(0x10), &result) == SaveDataErrorParameter, "unmapped cond returns PARAMETER in sceSaveDataDirNameSearchPs4");
+    Check(sceSaveDataDirNameSearchPs4(&cond, reinterpret_cast<SaveDataDirNameSearchResult*>(0x10)) == SaveDataErrorParameter, "unmapped result returns PARAMETER in sceSaveDataDirNameSearchPs4");
+    Check(errno == 71, "sceSaveDataDirNameSearchPs4 preserves errno");
 }
 
 void TestMount2() {
@@ -158,8 +171,10 @@ void TestSaveDataMemoryV1() {
     Check(sceSaveDataSetupSaveDataMemory(7, 0x1000, nullptr) == SaveDataErrorNotInitialized, "v1 SetupSaveDataMemory before v1 Initialize");
     Check(sceSaveDataGetSaveDataMemory(7, nullptr, 0, 0) == SaveDataErrorNotInitialized, "v1 GetSaveDataMemory before v1 Initialize");
     Check(sceSaveDataSetSaveDataMemory(7, nullptr, 0, 0) == SaveDataErrorNotInitialized, "v1 SetSaveDataMemory before v1 Initialize");
+    Check(sceSaveDataGetSaveDataMemory2(reinterpret_cast<SaveDataMemoryGet2*>(0x10)) == SaveDataErrorNotInitialized, "unmapped get_param before Initialize returns NOT_INITIALIZED");
     Check(sceSaveDataInitialize(nullptr) == 0, "v1 Initialize");
     Check(sceSaveDataSetupSaveDataMemory(7, 0x1000, nullptr) == 0, "v1 SetupSaveDataMemory");
+    Check(sceSaveDataGetSaveDataMemory2(reinterpret_cast<SaveDataMemoryGet2*>(0x10)) == SaveDataErrorParameter, "unmapped get_param returns PARAMETER");
     char written[16] = "settings-v1";
     Check(sceSaveDataSetSaveDataMemory(7, written, sizeof(written), 0x100) == 0, "v1 SetSaveDataMemory at an offset");
     char read[16] = {};
@@ -214,6 +229,47 @@ void TestMountPs4() {
     Check(result.mount_point.data[0] != '\0', "mount writes mount point");
     Check(sceSaveDataUmount(&result.mount_point) == 0, "umount mounted point succeeds");
     Check(sceSaveDataUmount(&result.mount_point) == SaveDataErrorNotMounted, "umount unmounted point is NOT_MOUNTED");
+
+    for (const char* invalid : {"", ".", "..", "a/b", "a\\b", "c:d"}) {
+        SceSaveDataDirName badDir{};
+        std::strcpy(badDir.data, invalid);
+        SaveDataMountPs4 badMount{};
+        badMount.dir_name = &badDir;
+        badMount.mount_mode = MountReadWrite;
+        Check(sceSaveDataMount(&badMount, &result) == SaveDataErrorParameter, std::string("sceSaveDataMount rejects ") + invalid);
+    }
+    std::array<SceSaveDataDirName, 17> ps4Names{};
+    std::array<SaveDataMountResult, 16> ps4Mounted{};
+    for (std::size_t i = 0; i < 16; ++i) {
+        std::snprintf(ps4Names[i].data, sizeof(ps4Names[i].data), "ps4-cap-%zu", i);
+        std::filesystem::create_directories(std::filesystem::path("_sd") / ps4Names[i].data);
+        SaveDataMountPs4 capMount{};
+        capMount.dir_name = &ps4Names[i];
+        capMount.mount_mode = MountReadWrite;
+        Check(sceSaveDataMount(&capMount, &ps4Mounted[i]) == 0, "sceSaveDataMount slot " + std::to_string(i));
+    }
+    std::strcpy(ps4Names.back().data, "ps4-cap-overflow");
+    std::filesystem::create_directories(std::filesystem::path("_sd") / ps4Names.back().data);
+    SaveDataMountPs4 overflowMount{};
+    overflowMount.dir_name = &ps4Names.back();
+    overflowMount.mount_mode = MountReadWrite;
+    SaveDataMountResult overflowResult{};
+    Check(sceSaveDataMount(&overflowMount, &overflowResult) == SaveDataErrorMountFull, "sceSaveDataMount beyond 16 slots is MOUNT_FULL");
+    Check(sceSaveDataUmount(&ps4Mounted[4].mount_point) == 0, "sceSaveDataUmount slot 4 succeeds");
+    SceSaveDataDirName reclaimedPs4{};
+    std::strcpy(reclaimedPs4.data, "ps4-cap-reclaimed");
+    std::filesystem::create_directories(std::filesystem::path("_sd") / reclaimedPs4.data);
+    SaveDataMountPs4 reclaimedMount{};
+    reclaimedMount.dir_name = &reclaimedPs4;
+    reclaimedMount.mount_mode = MountReadWrite;
+    SaveDataMountResult reclaimedResult{};
+    Check(sceSaveDataMount(&reclaimedMount, &reclaimedResult) == 0, "sceSaveDataMount after slot release succeeds");
+    Check(sceSaveDataMount(&overflowMount, &overflowResult) == SaveDataErrorMountFull, "sceSaveDataMount beyond capacity after refill is MOUNT_FULL");
+    Check(sceSaveDataUmount(&reclaimedResult.mount_point) == 0, "sceSaveDataUmount reclaimed slot succeeds");
+    for (std::size_t i = 0; i < ps4Mounted.size(); ++i) {
+        if (i == 4) continue;
+        Check(sceSaveDataUmount(&ps4Mounted[i].mount_point) == 0, "sceSaveDataUmount remaining slots succeed");
+    }
 }
 
 }

@@ -65,7 +65,7 @@ void shrink(std::atomic<std::size_t>& current, std::size_t bytes) {
 class ArenaHeap {
 public:
     static ArenaHeap& Get() {
-        static ArenaHeap heap;
+        static ArenaHeap& heap = *new ArenaHeap;
         return heap;
     }
 
@@ -362,6 +362,15 @@ void GuestHeapFree_nid_postfix(void* pointer) {
     free(mutation, pointer, range.bytes);
 }
 
+void GuestHeapFillAndFree_nid_no_patch(void* pointer, int fill) {
+    if (pointer == nullptr) return;
+    GuestAllocations::Mutation mutation;
+    const auto range = mutation.Find(pointer);
+    mutation.RequireUnpinned(pointer, range.bytes);
+    std::memset(pointer, fill, range.bytes);
+    free(mutation, pointer, range.bytes);
+}
+
 void* GuestHeapReallocate_nid_postfix(void* pointer, std::size_t bytes) {
     if (pointer == nullptr) return GuestHeapAllocate_nid_postfix(bytes);
     GuestAllocations::Mutation mutation;
@@ -397,8 +406,7 @@ void* GuestHeapRealign_nid_postfix(void* pointer, std::size_t bytes, std::size_t
 
 std::size_t GuestHeapUsableSize_nid_postfix(const void* pointer) {
     if (pointer == nullptr) return 0;
-    GuestAllocations::Mutation mutation;
-    return mutation.Find(pointer).bytes;
+    return GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(pointer);
 }
 
 void* GuestHeapAlign_nid_postfix(std::size_t alignment, std::size_t bytes) {
@@ -413,7 +421,7 @@ void* GuestHeapAlignForGpu_nid_postfix(std::size_t alignment, std::size_t bytes)
 
 int GuestHeapStatsFast_nid_postfix(void* stats) {
     auto* managed = static_cast<MallocManagedSize*>(stats);
-    if (managed == nullptr) throw std::invalid_argument("malloc_stats_fast with a null block is not measured on the console");
+    if (managed == nullptr) throw std::invalid_argument("malloc_stats and malloc_stats_fast with a null block are not measured on the console");
     if (managed->size != sizeof(MallocManagedSize) || managed->version != 1) return 1;
     auto& value = usage();
     managed->maxSystemSize = value.maxSystem.load(std::memory_order_relaxed);
