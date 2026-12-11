@@ -85,7 +85,7 @@ FileStream* FilebufStream_nid_no_patch(void* self) {
     constexpr std::size_t FileOffset = 0xa8;
     FileStream* stream = nullptr;
     if (!CopyInAtOffset(self, FileOffset, stream))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     return stream;
 }
 
@@ -116,12 +116,12 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(void*
 
     const GuestLocale::StreambufVtable* vtable = nullptr;
     if (!CopyInAtOffset(self, offsetof(GuestLocale::Streambuf, vtable), vtable) || !vtable)
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 
     int (APS5_VABI *overflow)(GuestLocale::Streambuf*, int) = nullptr;
     if (!CopyInAtOffset(vtable, offsetof(GuestLocale::StreambufVtable, overflow), overflow) ||
         !IsExecutableAddress(reinterpret_cast<const void*>(overflow)))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 
     if (overflow(reinterpret_cast<GuestLocale::Streambuf*>(self), -1) == -1)
         return 0;

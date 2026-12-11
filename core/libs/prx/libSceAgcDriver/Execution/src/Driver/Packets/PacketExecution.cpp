@@ -721,7 +721,9 @@ void Driver::execute(Submission& submission) {
         PerformanceTimer finisherWait("Driver.FinisherDrain");
         DrawFinisher::Get().Drain();
     }
-    PerformanceContext endContext(submission.queue == 0 ? frameTiming() : FrameTiming::Async());
+    auto* const endTimingFrame = submission.queue == 0 ? frameTiming() : FrameTiming::Async();
+    const auto endTimingOwner = submission.queue == 0 ? pendingFrameTiming : nullptr;
+    PerformanceContext endContext(endTimingFrame);
     PerformanceTimer endTiming("Driver.EndSubmission");
     static const bool submitAtEnd = std::getenv("APS5_SUBMIT_AT_END") != nullptr;
     if (pipelined && orderedCompletion && deferredLabels().labels.empty()) {

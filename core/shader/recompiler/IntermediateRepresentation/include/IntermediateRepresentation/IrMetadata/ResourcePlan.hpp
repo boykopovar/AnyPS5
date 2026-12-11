@@ -162,6 +162,7 @@ struct ImageTableSnapshot {
     std::vector<ImageTableColumnSnapshot> nested;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::uint64_t shader = 0;
+    bool layoutOnly = false;
 
     bool operator==(const ImageTableSnapshot& other) const = default;
 };

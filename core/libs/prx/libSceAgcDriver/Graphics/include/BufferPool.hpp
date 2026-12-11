@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ImageMemory.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include <cstdint>
@@ -73,6 +74,7 @@ public:
     VkDeviceMemory TakeImageMemory(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType = std::nullopt, std::uint32_t* allocatedType = nullptr, bool newImage = false);
     void PutImageMemory(VkDeviceMemory memory, VkDeviceSize bytes, std::uint32_t memoryType) noexcept;
     std::size_t RetainedImages();
+    VkDeviceSize ReleaseRetainedImages(VkDeviceSize bytes);
     std::optional<BufferAllocation> Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, const char* category = nullptr, bool hostPlaced = false);
     void Put(const BufferAllocation& allocation) noexcept;
     VkDeviceSize ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
@@ -129,7 +131,7 @@ private:
     VkDeviceSize collectImageQuarantine() noexcept;
     bool releaseHeldImageRanges() noexcept;
     VkDeviceSize freeImageBlocks(ImageBlock* freed) noexcept;
-    VkDeviceSize trimImageBlocks();
+    VkDeviceSize trimImageBlocks(std::optional<std::uint32_t> heap = std::nullopt, bool* kept = nullptr);
     struct SlabBlock {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         std::byte* mapping = nullptr;
@@ -183,7 +185,7 @@ private:
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
     VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
     bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const;
-    VkDeviceSize trim();
+    VkDeviceSize trim(std::optional<std::uint32_t> heap, bool* kept = nullptr);
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
@@ -236,6 +238,7 @@ private:
     AgcDriver::Mutex imageMutex;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<ImageBlock>> imageBlocks;
     std::array<ImageBlock*, VK_MAX_MEMORY_TYPES> imageAvailable{};
+    std::array<std::atomic<std::chrono::steady_clock::rep>, VK_MAX_MEMORY_TYPES> recoveryPausedUntil{};
     std::atomic<VkDeviceSize> retainedImageSlabBytes{0};
     std::deque<QuarantinedRange> imageQuarantine;
     VkDeviceSize quarantinedImageBytes = 0;

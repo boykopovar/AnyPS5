@@ -336,6 +336,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         if (mesh.primitivesPerGroup == 0u || mesh.verticesPerGroup != mesh.InputVertexCount(mesh.primitivesPerGroup) || mesh.verticesPerGroup > totalThreads || mesh.primitivesPerGroup > totalThreads || totalThreads % options.waveSize != 0u || totalThreads / options.waveSize > 15u || mesh.esgsItemSize == 0u || mesh.esgsItemSize * mesh.verticesPerGroup > 0xffffu) {
             throw std::runtime_error("mesh shader translation configuration is not supported (wave " + std::to_string(options.waveSize) + ", primitives per group " + std::to_string(mesh.primitivesPerGroup) + ", vertices per group " + std::to_string(mesh.verticesPerGroup) + ", threads " + std::to_string(totalThreads) + ", ESGS item size " + std::to_string(mesh.esgsItemSize) + ")");
         }
+        constexpr std::uint32_t kLineStripPrimitiveType = 3u;
         constexpr std::uint32_t kTriFanPrimitiveType = 5u;
         constexpr std::uint32_t kTriStripPrimitiveType = 6u;
         const bool fan = mesh.inputPrimitive == kTriFanPrimitiveType;
@@ -374,7 +375,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         IrValue& waveInfo = entryIr.BitwiseOr(entryIr.ShiftLeftLogical(wave, u32(24u)), u32((totalThreads / options.waveSize) << 28u));
         entryIr.SetScalarReg(static_cast<ScalarReg>(3), entryIr.BitwiseOr(waveInfo, entryIr.BitwiseOr(entryIr.ShiftLeftLogical(primitiveCount, u32(8u)), vertexCount)));
         const bool strip = mesh.inputPrimitive == kTriStripPrimitiveType;
-        const bool restartable = strip || fan;
+        const bool restartable = mesh.inputPrimitive == kLineStripPrimitiveType || strip || fan;
         IrValue& stripPosition = entryIr.IAdd(entryIr.IAdd(firstPrimitive, local), firstIndex);
         IrValue& restartTable = entryIr.INotEqual(entryIr.BitwiseAnd(indexWord, u32(MeshIndexRestartTable)), u32(0u));
         const auto restartStart = [&](IrValue& position) -> IrValue& {
@@ -383,7 +384,7 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         const auto atLeastFirstIndex = [&](IrValue& position) -> IrValue& {
             return entryIr.Emit(IrOpcode::UMax32, IrOpcodeType(IrOpcode::UMax32), {&position, &firstIndex});
         };
-        IrValue& stripStart = restartable ? restartStart(entryIr.IAdd(stripPosition, u32(2u))) : u32(0u);
+        IrValue& stripStart = restartable ? restartStart(entryIr.IAdd(stripPosition, u32(size - 1u))) : u32(0u);
         IrValue& parity = strip ? entryIr.BitwiseAnd(entryIr.ISub(stripPosition, atLeastFirstIndex(stripStart)), u32(1u)) : u32(0u);
         IrValue& groupPosition = entryIr.IAdd(firstPrimitive, firstIndex);
         IrValue& fanCenter = fan ? atLeastFirstIndex(restartStart(groupPosition)) : u32(0u);
