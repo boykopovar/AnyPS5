@@ -920,6 +920,9 @@ std::uint32_t ExportVector(SpirvValueEmitContext& ctx, std::uint32_t data, const
 
 std::uint32_t EmitRtzColorExport(SpirvValueEmitContext& ctx, const IrValue& inst, const ExportInfo& exp, bool uintOutput) {
     auto& state = ctx.state;
+    if (exp.compr && state.inputInfo.pixel != nullptr && exp.index < std::size(state.inputInfo.pixel->targetExportPacking) && state.inputInfo.pixel->targetExportPacking[exp.index] == ColorExportPacking::Sint) {
+        FailEmit("a compressed export into a signed integer color target is unsupported");
+    }
     const auto* data = inst.Argument(0)->Resolve();
     if (!exp.compr || exp.en != 15u || MrtOutputMode(state, exp) != 4u || data->Opcode() != IrOpcode::CompositeConstructU32x4 || data->UseCount() != 1u) {
         return ExportVector(ctx, ctx.Arg(inst, 0), exp, uintOutput);

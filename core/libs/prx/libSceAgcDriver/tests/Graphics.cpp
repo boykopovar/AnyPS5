@@ -13634,6 +13634,14 @@ void sintTargetTests() {
     for (std::uint32_t i = 0; i < 4; ++i) pair.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
     const auto both = AgcDriver::Graphics::DecodeState(pair);
     Require(both.colors.size() == 2 && !both.blends.at(0).blendEnable && both.blends.at(1).blendEnable && both.blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "blending into a SINT target constrained the blend constants of the float target beside it");
+    auto compressedQueue = makeState();
+    compressedQueue.context[0x31c] = (compressedQueue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    compressedQueue.context[0x1c5] = 1u;
+    compressedQueue.context[0x1b3] = compressedQueue.context[0x1b4] = 0;
+    const auto compressedState = AgcDriver::Graphics::DecodeState(compressedQueue);
+    constexpr std::array<std::uint32_t, 3> compressedCode{0xf8001c0fu, 0x00000504u, 0xbf810000u};
+    const auto compressedRequest = packedExportRequest(compressedQueue, compressedState, compressedCode);
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequest)); }, "signed integer");
 }
 
 void unorm10_11_11TargetTests() {

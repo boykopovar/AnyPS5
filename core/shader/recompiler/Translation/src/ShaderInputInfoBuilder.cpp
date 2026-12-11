@@ -141,6 +141,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         place(PixelInput::PositionFixedPoint, (pixel.inputAddr & PixelInputBit(PixelInput::PositionFixedPoint)) != 0u);
         for (std::uint32_t i = 0; i < 8; ++i) {
             pixelStorage.targetOutputMode[i] = pixel.targetOutputMode[i];
+            pixelStorage.targetExportPacking[i] = pixel.targetExportPacking[i];
         }
         pixelStorage.psPosX = pixel.posX;
         pixelStorage.psPosY = pixel.posY;
