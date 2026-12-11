@@ -372,7 +372,8 @@ class CommandLineTests(unittest.TestCase):
             for name, text in files.items():
                 path = root / "core" / "libs" / "prx" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8", newline=newline)
+                with path.open("w", encoding="utf-8", newline=newline) as stream:
+                    stream.write(text)
             output = io.StringIO()
             with mock.patch.object(guest_pointer_audit, "ROOT", root), mock.patch.object(guest_pointer_audit, "PRX", root / "core" / "libs" / "prx"), contextlib.redirect_stdout(output):
                 code = guest_pointer_audit.main(argv)
