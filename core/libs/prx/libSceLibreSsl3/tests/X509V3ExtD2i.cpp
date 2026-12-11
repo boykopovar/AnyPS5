@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1205,6 +1206,139 @@ void TestGeneralNames() {
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
 
+struct SctValue {
+    std::int32_t version;
+    unsigned char* sct;
+    std::size_t sctLength;
+    unsigned char* logId;
+    std::size_t logIdLength;
+    std::uint64_t timestamp;
+    unsigned char* extensions;
+    std::size_t extensionsLength;
+    unsigned char hashAlgorithm;
+    unsigned char signatureAlgorithm;
+    unsigned char* signature;
+    std::size_t signatureLength;
+    std::int32_t entryType;
+    std::int32_t source;
+    std::int32_t validationStatus;
+};
+
+void FreeSctList(void* value) {
+    auto* scts = static_cast<LibreSslStack*>(value);
+    for (int index = 0; index < sk_num_nid_postfix(scts); ++index) {
+        auto* sct = static_cast<SctValue*>(sk_value_nid_postfix(scts, index));
+        free_nid_postfix(sct->logId);
+        free_nid_postfix(sct->extensions);
+        free_nid_postfix(sct->signature);
+        free_nid_postfix(sct->sct);
+        free_nid_postfix(sct);
+    }
+    sk_free_nid_postfix(scts);
+}
+
+void RequireCtQueue(std::initializer_list<int> reasons) {
+    for (const int reason : reasons) Require(ERR_get_error_nid_postfix() == (0x33fff000u | static_cast<std::uint64_t>(reason)));
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
+Bytes U16Prefixed(const Bytes& content) {
+    Bytes prefixed{static_cast<unsigned char>(content.size() >> 8), static_cast<unsigned char>(content.size())};
+    prefixed.insert(prefixed.end(), content.begin(), content.end());
+    return prefixed;
+}
+
+Bytes SctV1(const Bytes& tail) {
+    Bytes sct{0x00};
+    sct.insert(sct.end(), 32, 0x11);
+    const Bytes timestamp = FromHex("0000017f00000001");
+    sct.insert(sct.end(), timestamp.begin(), timestamp.end());
+    sct.insert(sct.end(), tail.begin(), tail.end());
+    return sct;
+}
+
+Bytes SctListValue(std::initializer_list<Bytes> scts) {
+    Bytes list;
+    for (const Bytes& sct : scts) {
+        const Bytes prefixed = U16Prefixed(sct);
+        list.insert(list.end(), prefixed.begin(), prefixed.end());
+    }
+    return Element(0x04, U16Prefixed(list));
+}
+
+void TestSctLists() {
+    const Bytes valid = SctV1(FromHex("0001ee04030002abcd"));
+    const Bytes other = FromHex("01aa");
+    for (const auto& [nid, source, entryType] : {std::tuple{1018, 2, 1}, std::tuple{1021, 3, 0}}) {
+        auto* scts = static_cast<LibreSslStack*>(DecodeValue(nid, SctListValue({valid, other})));
+        Require(scts != nullptr);
+        RequireQueue({});
+        Require(sk_num_nid_postfix(scts) == 2);
+        const auto* first = static_cast<const SctValue*>(sk_value_nid_postfix(scts, 0));
+        Require(first->version == 0 && first->sct == nullptr && first->logIdLength == 32 && first->logId[31] == 0x11);
+        Require(first->timestamp == 0x0000017f00000001ull);
+        Require(first->extensionsLength == 1 && first->extensions[0] == 0xee);
+        Require(first->hashAlgorithm == 4 && first->signatureAlgorithm == 3);
+        Require(first->signatureLength == 2 && first->signature[0] == 0xab && first->signature[1] == 0xcd);
+        Require(first->entryType == entryType && first->source == source && first->validationStatus == 0);
+        const auto* second = static_cast<const SctValue*>(sk_value_nid_postfix(scts, 1));
+        Require(second->version == 1 && second->sctLength == 2 && second->sct[0] == 0x01 && second->sct[1] == 0xaa);
+        Require(second->logId == nullptr && second->signature == nullptr);
+        Require(second->entryType == entryType && second->source == source);
+        FreeSctList(scts);
+        Require(allocations.empty());
+        auto* empty = static_cast<LibreSslStack*>(DecodeValue(nid, FromHex("04020000")));
+        Require(empty != nullptr && sk_num_nid_postfix(empty) == 0);
+        RequireQueue({});
+        FreeSctList(empty);
+        Require(allocations.empty());
+        auto* noExtensions = static_cast<LibreSslStack*>(DecodeValue(nid, SctListValue({SctV1(FromHex("000004010001ff"))})));
+        Require(noExtensions != nullptr);
+        Require(static_cast<const SctValue*>(sk_value_nid_postfix(noExtensions, 0))->extensions == nullptr);
+        FreeSctList(noExtensions);
+        Require(allocations.empty());
+        Require(DecodeValue(nid, FromHex("0500")) == nullptr);
+        Require(allocations.empty());
+        RequireQueue({168, 58});
+        for (const auto& [bytes, reason] : std::initializer_list<std::pair<Bytes, int>>{
+                 {FromHex("0400"), 105},
+                 {FromHex("040100"), 105},
+                 {FromHex("04020001"), 105},
+                 {FromHex("0403000000"), 105},
+                 {FromHex("040300010000"), 105},
+                 {SctListValue({{}}), 104},
+                 {SctListValue({{0x00}}), 104},
+                 {SctListValue({SctV1(FromHex("00"))}), 104},
+                 {SctListValue({SctV1(FromHex("0000020300020102"))}), 107},
+                 {SctListValue({SctV1(FromHex("0000040200020102"))}), 107},
+                 {SctListValue({SctV1(FromHex("00000403000"
+                                              "0"))}), 107},
+                 {SctListValue({SctV1(FromHex("000004030002010200"))}), 107},
+                 {SctListValue({SctV1(FromHex("0000040300030102"))}), 107},
+             }) {
+            Require(DecodeValue(nid, bytes) == nullptr);
+            Require(allocations.empty());
+            RequireCtQueue({reason});
+        }
+    }
+    Fixture fixture(1018, {});
+    SetValue(fixture, SctListValue({valid, other}));
+    for (int step = 0;; ++step) {
+        Require(step < 64);
+        allocationsUntilFailure = step;
+        void* value = X509V3_EXT_d2i_nid_postfix(&fixture.extension);
+        allocationsUntilFailure = -1;
+        if (value) {
+            RequireQueue({});
+            FreeSctList(value);
+            Require(allocations.empty());
+            break;
+        }
+        Require(allocations.empty());
+        DrainErrors();
+    }
+}
+
 void TestUnsupported() {
     Fixture certificatePolicies(89, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&certificatePolicies.extension); });
@@ -1230,12 +1364,6 @@ void TestMethodTable() {
         Fixture malformed(nid, {0xff});
         Require(X509V3_EXT_d2i_nid_postfix(&malformed.extension) == nullptr);
         RequireQueue({});
-    }
-    for (const int nid : {1018, 1021}) {
-        Fixture list(nid, {0x04, 0x02, 0x00, 0x00});
-        RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&list.extension); });
-        Fixture empty(nid, {});
-        RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&empty.extension); });
     }
     RequireQueue({});
     void* const present = reinterpret_cast<void*>(std::uintptr_t{1});
@@ -1410,6 +1538,7 @@ int main() {
     TestStructuredRoundTrips();
     TestNidResolution();
     TestGeneralNames();
+    TestSctLists();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();
