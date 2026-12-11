@@ -1,10 +1,13 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 struct Object {
@@ -89,5 +92,28 @@ int main() {
     Require(!throws(&negative, &empty) && OBJ_cmp_nid_postfix(&negative, &empty) == -1 && OBJ_cmp_nid_postfix(&empty, &negative) == 1, "unequal negative lengths return the length difference");
     Require(!throws(&negative, &two) && OBJ_cmp_nid_postfix(&negative, &two) == -3 && OBJ_cmp_nid_postfix(&two, &negative) == 3, "a negative length subtracts from a positive one before any data is read");
     Require(overflows(&minimum, &one), "a length difference that overflows int is rejected");
+    auto throwsKeepingErrno = [](const void* left, const void* right) {
+        errno = 71;
+        try {
+            static_cast<void>(OBJ_cmp_nid_postfix(left, right));
+        } catch (const std::invalid_argument&) {
+            return errno == 71;
+        } catch (const std::exception&) {
+            return false;
+        }
+        return false;
+    };
+    const auto* unmapped = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    Require(throwsKeepingErrno(unmapped, &a) && throwsKeepingErrno(&a, unmapped), "unreadable objects are rejected");
+    const Object unmappedData{nullptr, nullptr, 0, 3, static_cast<const unsigned char*>(unmapped), 0};
+    Require(throwsKeepingErrno(&unmappedData, &a) && throwsKeepingErrno(&a, &unmappedData), "unreadable encoded data is rejected");
+    std::vector<unsigned char> longData(5000, 0x5a);
+    std::vector<unsigned char> sameData = longData;
+    const Object longLeft{nullptr, nullptr, 0, static_cast<int>(longData.size()), longData.data(), 0};
+    const Object longRight{nullptr, nullptr, 0, static_cast<int>(sameData.size()), sameData.data(), 0};
+    Require(OBJ_cmp_nid_postfix(&longLeft, &longRight) == 0, "encodings longer than one chunk compare equal");
+    sameData.back() = 0x00;
+    Require(OBJ_cmp_nid_postfix(&longLeft, &longRight) == 0x5a && OBJ_cmp_nid_postfix(&longRight, &longLeft) == -0x5a,
+        "a difference in the last chunk is found");
     return 0;
 }
