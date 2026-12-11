@@ -1092,7 +1092,9 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
     Require(cut.bindlessHeap || Holds(cut.samplerTable, opaqueBlack), "image table border: the EXEC-clear opaque-black S# was not included in the snapshot");
     Require(!Faulted(cut), "image table border: an opaque-black S# selected with EXEC clear faulted:\n" + cut.log);
     Require(std::all_of(cut.words.begin(), cut.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), "image table border: the EXEC-clear shader wrote output");
+    const std::string heapRefusal = "sampler table entry with a border needs dynamic texture numeric-class pairing";
     for (const std::uint32_t border : {0u, 2u}) {
+        bool tableHeap = false;
         auto sampler = opaqueBlack;
         sampler[3] = border << 30u;
         const auto name = "image table border numeric class " + std::to_string(border);
@@ -1129,13 +1131,16 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Keys[0] = 1;
             Keys[1] = 0;
             const auto activeSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            if (border == 0u) {
+            tableHeap = activeSampler.bindlessHeap;
+            if (activeSampler.bindlessHeap) {
+                requireFault(activeSampler, heapRefusal, pair);
+            } else if (border == 0u) {
                 Require(!Faulted(activeSampler) && Group(activeSampler, 0) == Group(direct, 0), pair + " selected float sampler returned different texels");
             } else {
                 requireFault(activeSampler, "opaque white border", pair);
             }
         }
-        if (border == 0u) {
+        if (!tableHeap && border == 0u) {
             SetRecord(1, sampler, Image(UintTexels.data(), Format32UInt));
             const auto integerSampler = RunDirectCode(device, TableCode, PointClamp, floatImage);
             Require(!Faulted(integerSampler), name + " selected integer sampler faulted: " + integerSampler.log);
@@ -1158,7 +1163,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             RequireRed(floatBorder, 0, Lanes, [](std::uint32_t) { return 0u; }, name + " out-of-range float texels");
             RequireRed(integerBorder, 0, Lanes, [](std::uint32_t) { return 0u; }, name + " out-of-range integer texels");
             Require(Group(borderTexels, 0) == Group(integerBorder, 0) && Group(borderTexels, 1) == Group(floatBorder, 0), name + " table and direct transparent-black border texels differ");
-        } else {
+        } else if (!tableHeap) {
             SetRecord(1, sampler, Image(UintTexels.data(), Format11_11_10UInt));
             requireFault(RunDirectCode(device, TableCode, PointClamp, floatImage), "opaque white border", name + " packed integer image");
         }
@@ -1175,10 +1180,13 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[0] = 0;
         Keys[1] = 1;
         const auto inactive = RunDirectCode(device, TableCode, PointClamp, floatImage);
-        Require(Holds(inactive.samplerTable, sampler) && !Faulted(inactive), "inactive half-border or mirrored-border sampler faulted");
+        Require((inactive.bindlessHeap || Holds(inactive.samplerTable, sampler)) && !Faulted(inactive), "inactive half-border or mirrored-border sampler faulted");
         Keys[0] = 1;
         Keys[1] = 0;
-        requireFault(RunDirectCode(device, TableCode, PointClamp, floatImage), "guest border coordinate handling", "unsupported border coordinate mode " + std::to_string(clamp));
+        const auto active = RunDirectCode(device, TableCode, PointClamp, floatImage);
+        const auto what = "unsupported border coordinate mode " + std::to_string(clamp);
+        if (!active.bindlessHeap) requireFault(active, "guest border coordinate handling", what);
+        else if (clamp == 4u) requireFault(active, heapRefusal, what);
     }
 }
 

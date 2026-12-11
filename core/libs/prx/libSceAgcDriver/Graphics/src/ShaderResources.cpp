@@ -7108,7 +7108,6 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                     }
                 }
                 Require(!border || resource.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, "a sampler table entry with an opaque white border needs texture-format-aware border conversion, which is not implemented");
-                Require(!resource.nonSeamlessCube || context.nonSeamlessCubeMap, "a sampler table entry that disables seamless cube filtering needs VK_EXT_non_seamless_cube_map because dynamic texture/sampler pairing is not implemented");
                 Require(!SingleLevelSamplerWords(elementWords, true, false).has_value(), "a sampler table entry with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
             } catch (const std::runtime_error& error) {
                 rejected = error.what();
