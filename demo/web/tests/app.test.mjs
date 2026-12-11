@@ -856,10 +856,11 @@ for (const mode of ["zip", "disk"]) {
       const current = await selected(get, workers, "first.zip");
       get("save").value = mode;
       get("save").listeners.get("change")();
-      assert.equal(get("status").hidden, true);
+      assert.equal(get("status").dataset.inspectionComplete, "");
 
       const converting = get("convert").onclick();
       assert.equal(get("status").hidden, false);
+      assert.equal(get("status").dataset.inspectionComplete, undefined);
       assert.equal(get("phase").textContent, translate("en", "phasePreparingConversion"));
       assert.equal(get("progress").value, undefined);
       assert.deepEqual(current.messages.map(message => message.type), ["inspect"]);

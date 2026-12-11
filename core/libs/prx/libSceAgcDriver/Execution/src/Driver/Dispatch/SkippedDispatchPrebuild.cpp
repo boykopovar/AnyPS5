@@ -278,7 +278,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
     std::vector<std::uint32_t> userData;
     userData.reserve(userCount);
     for (std::uint32_t i = 0; i < userCount; ++i) userData.push_back(readUserData(queue.shader, 0x240 + i));
-    auto gate = dispatchKey(address, initiator, {}, userData, queue.shader, false);
+    auto gate = dispatchKey(address, initiator, {}, userData, queue.shader, false, false);
     gate = mixDispatchKey(gate, localDevice->Serial());
     std::shared_ptr<const ShaderSnapshot> shader;
     GuestMemory::RefuseWaits refuse;
@@ -333,7 +333,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         };
         if (const auto rsrc1 = queue.shader.find(0x212); rsrc1 != queue.shader.end()) {
             const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
-            if (SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule) != nullptr) {
+            if (SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule, {}) != nullptr) {
                 state.calls.Add();
                 EndAttempt(gate, true);
                 return;
