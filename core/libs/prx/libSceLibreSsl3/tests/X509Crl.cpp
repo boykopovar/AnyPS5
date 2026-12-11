@@ -1491,6 +1491,12 @@ void TestGet0ByCertCanonicalIssuer() {
     Require(LookupWithIssuer(crl, &bare) == 0);
     bare.canonEnclen = crl->crl->issuer->canonEnclen;
     RequireFault([&] { LookupWithIssuer(crl, &bare); }, "X509_CRL_get0_by_cert_nid_postfix");
+    NameBuffer hugeBuffer{std::size_t{0x80000000}, nullptr, 0};
+    bare.bytes = &hugeBuffer;
+    Require(LookupWithIssuer(crl, &bare) == 0);
+    LibreSslX509Name hugeEmpty = *empty->crl->issuer;
+    hugeEmpty.bytes = &hugeBuffer;
+    Require(LookupWithIssuer(emptyCrl, &hugeEmpty) == 0);
     bare.bytes = nullptr;
     RequireFault([&] { LookupWithIssuer(crl, &bare); }, "X509_CRL_get0_by_cert_nid_postfix");
     LibreSslX509Name negative = *crl->crl->issuer;

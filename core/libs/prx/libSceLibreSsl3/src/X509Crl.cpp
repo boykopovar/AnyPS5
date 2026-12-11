@@ -1715,8 +1715,8 @@ bool RefreshCanonicalName(const LibreSslX509Name* name) {
     if (!name) throw std::invalid_argument("X509_CRL_get0_by_cert: null name");
     if (name->canonEnc && !name->modified) return true;
     if (!name->bytes) GuestFault_nid_no_patch("X509_CRL_get0_by_cert_nid_postfix");
-    if (!name->modified) return true;
-    return ReencodeName(const_cast<LibreSslX509Name*>(name));
+    if (name->modified && !ReencodeName(const_cast<LibreSslX509Name*>(name))) return false;
+    return static_cast<int>(static_cast<const NameBuffer*>(name->bytes)->length) >= 0;
 }
 
 bool SameName(const LibreSslX509Name* first, const LibreSslX509Name* second) {
