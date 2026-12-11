@@ -380,7 +380,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
         dumpIr("fold");
 
-        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize);
+        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize, HostSubgroupSize(request));
         if (readLaneStats.rewrittenReads != 0u) {
             constantFolder.Fold(program);
             deadCodeEliminator.RemoveIdentities(program);
@@ -575,7 +575,9 @@ struct ResourceProgram {
         clearRegisterState(program->Blocks());
         clearRegisterState(program->Resources().blockStorage);
         if (reclaim) program->ReclaimUnusedValues();
-        plan = std::make_shared<const IrResourcePlan>(ResourceMaterializer{}.ExtractPlan(*program));
+        auto extracted = ResourceMaterializer{}.ExtractPlan(*program);
+        if (std::getenv("APS5_VERIFY_SRT_COMPACT") == nullptr) ResourceMaterializer::DropIrStorage(extracted);
+        plan = std::make_shared<const IrResourcePlan>(std::move(extracted));
     }
 
     std::unique_ptr<IrProgram> program;
@@ -650,7 +652,7 @@ std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
         total += bytes(value.OperandUses());
     }
     total += bytes(plan.blockStorage) + bytes(plan.memoryInfo) + bytes(plan.descriptorSources) + bytes(plan.controlFlow) + bytes(plan.materializationSources) + bytes(plan.srtReads) + bytes(plan.guardedSrtSlots) + bytes(plan.cleanFlatSlots) + bytes(plan.pureFlatSlots);
-    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.phiBlockIds) + bytes(plan.compact.phiBlocks) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
     return total;
 }
 
@@ -941,6 +943,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
+    targetOptions.splitWaveGroups = request.target.splitWaveGroups;
     targetOptions.robustBufferAccess2 = request.target.robustBufferAccess2;
     targetOptions.exactRobustLoads = request.target.exactRobustLoads;
     targetOptions.float32FlushToZero = HardwareFloat32Flush(request);
@@ -995,6 +998,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.bindlessFragmentSubgroups = request.target.bindlessFragmentSubgroups;
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
+    targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -1042,6 +1046,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.hostSubgroupSize = emitted.anySubgroupSize ? 0u : HostSubgroupSize(request);
     result.fullSubgroups = emitted.fullSubgroups;
     result.windowSelects = emitted.windowSelects;
+    result.groupMultiplier = emitted.groupMultiplier;
     result.functionLdsBuffer = emitted.functionLdsBuffer;
     result.meshWindowBuffer = emitted.meshWindowBuffer;
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
@@ -1703,6 +1708,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .hostSubgroupSize = artifact.hostSubgroupSize,
         .fullSubgroups = artifact.fullSubgroups,
         .windowSelects = artifact.windowSelects,
+        .groupMultiplier = artifact.groupMultiplier,
         .functionLdsBuffer = artifact.functionLdsBuffer,
         .meshWindowBuffer = artifact.meshWindowBuffer,
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
@@ -2092,7 +2098,8 @@ RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& 
 RecompileResult recompileOnce(const RecompileRequest& request) {
     static_cast<void>(RequestInputInfo(request));
     RequestMemoryView memory(request.context.memory);
-    const auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    runtime.bindlessImages = BindlessLowering(request);
     ResourceSnapshot snapshot;
     constexpr ResourceMaterializer materializer;
     if (!request.useCache) {
@@ -2217,7 +2224,7 @@ std::uint64_t vectorBytes(const ElementFlags& values) {
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
-    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites);
+    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites);
 }
 
 std::uint64_t resultBytes(const RecompileResult& result) {
@@ -2741,6 +2748,10 @@ std::shared_ptr<const RecompileResult> materializeMemoized(SourceEntry& source, 
 
 // The capture already resolved the source entry (stage input validation included) and materialized
 // the request over exactly the words the driver captured, so neither is repeated here.
+void requireCaptureLowering(const RecompileRequest& request, const ResourceCapture& capture) {
+    if (capture.snapshot.tables.layoutOnly && !BindlessLowering(request)) throw std::runtime_error("ShaderRecompiler: resource capture keeps only the layout of a bindless image table, but the request does not lower images to the bindless heap");
+}
+
 std::shared_ptr<const RecompileResult> RecompileImpl(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     if (!request.useCache || capture.source == nullptr) {
         auto program = PrepareResourceProgram(request);
@@ -2842,10 +2853,11 @@ namespace {
 
 // The capture's materialization; with pure flat slots in the plan the walk's read addresses are
 // traced into the capture (ResourceCapture::readTrace).
-void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime) {
+void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, bool bindlessImages) {
     const auto& plan = *capture.plan;
     SrtRuntime traced = runtime;
     traced.userDataUse = &capture.userDataUse;
+    traced.bindlessImages = bindlessImages;
     if (std::none_of(plan.pureFlatSlots.begin(), plan.pureFlatSlots.end(), [](std::uint8_t pure) { return pure != 0u; })) {
         ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
         return;
@@ -2881,7 +2893,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
         capture->plan = makeResourcePlan(request);
     }
     if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-    materializeCapture(*capture, runtime);
+    materializeCapture(*capture, runtime, BindlessLowering(request));
     return capture;
 }
 
@@ -2969,13 +2981,14 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, BindlessLowering(request));
         return capture;
     });
 }
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
     result->cacheHit = true;
@@ -2984,6 +2997,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(con
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMemoized(const ResourceCapture& capture, bool* contended) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
     return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr, true, contended);
 }
@@ -3024,6 +3038,7 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
 std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle) {
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
     result->cacheHit = true;
@@ -3044,7 +3059,7 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
         capture->plan = acquirePlan(request, handle.source, true, &handle);
         trimResourcePlansOverBudget();
         if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, BindlessLowering(request));
         return capture;
     });
 }
@@ -3055,6 +3070,7 @@ RecompileResult Recompile(const RecompileRequest& request) {
 
 std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     if (memoHit != nullptr) *memoHit = false;
+    requireCaptureLowering(request, capture);
     return recompileReporting(request, [&] {
         return withNanSpeculationFallback(
             request, [&] { return RecompileImpl(request, capture, memoHit); },
