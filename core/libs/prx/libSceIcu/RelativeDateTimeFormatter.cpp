@@ -1,26 +1,165 @@
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
+#include "prx/libSceIcu/RelativeDateTimeFormatterBackend.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
-bool Failure(const std::int32_t* status, const char* caller) {
-    Icu::RequireStatus(status);
-    const int savedErrno = errno;
-    std::int32_t value = 0;
-    const bool ok = GuestCopyIn_nid_no_patch(&value, status, sizeof(value));
-    errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
-    return value > 0;
+constexpr std::int32_t BufferOverflowError = 15;
+constexpr std::int32_t StringNotTerminatedWarning = -124;
+constexpr std::int32_t StackBufferCapacity = 256;
+constexpr std::size_t MaxLocaleBytes = 256;
+
+struct FormatterSlot {
+    void* handle;
+    std::mutex mutex;
+    explicit FormatterSlot(void* fmt) : handle(fmt) {}
+    ~FormatterSlot() {
+        if (handle) Icu::RelativeDateTimeFormatterBackend::Close(handle);
+    }
+};
+
+std::mutex g_formattersMutex;
+std::uintptr_t g_nextFormatterToken = 0x10000;
+std::unordered_map<const void*, std::shared_ptr<FormatterSlot>> g_openFormatters;
+
+std::shared_ptr<FormatterSlot> AcquireFormatter(const void* token) {
+    if (!token) return nullptr;
+    std::lock_guard lock(g_formattersMutex);
+    const auto it = g_openFormatters.find(token);
+    return it == g_openFormatters.end() ? nullptr : it->second;
 }
 
-void WriteStatus(std::int32_t* status, std::int32_t value, const char* caller) {
+std::shared_ptr<FormatterSlot> UnregisterFormatter(const void* token) {
+    if (!token) return nullptr;
+    std::lock_guard lock(g_formattersMutex);
+    const auto it = g_openFormatters.find(token);
+    if (it == g_openFormatters.end()) return nullptr;
+    auto slot = std::move(it->second);
+    g_openFormatters.erase(it);
+    return slot;
+}
+
+bool CopyIn(void* destination, const void* source, std::size_t bytes) {
     const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(status, &value, sizeof(value));
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    return ok;
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
+    Icu::RequireStatus(status);
+    std::int32_t value = 0;
+    if (!CopyIn(&value, status, sizeof(value))) NotImplemented_nid_no_patch(caller);
+    return value;
+}
+
+void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgoing, const char* caller) {
+    if (outgoing == incoming) return;
+    if (!CopyOut(status, &outgoing, sizeof(outgoing))) NotImplemented_nid_no_patch(caller);
+}
+
+bool ReadGuestLocale(const char* locale, char (&out)[MaxLocaleBytes], const char* caller) {
+    if (!locale) {
+        const char* defaultLocale = Icu::DefaultLocaleName();
+        const std::size_t defaultLen = std::strlen(defaultLocale);
+        if (defaultLen >= MaxLocaleBytes) return false;
+        std::memcpy(out, defaultLocale, defaultLen + 1);
+        return true;
+    }
+    constexpr std::size_t PageBytes = 0x1000;
+    const auto base = reinterpret_cast<std::uintptr_t>(locale);
+    std::size_t offset = 0;
+    while (offset < MaxLocaleBytes) {
+        if (offset > ~std::uintptr_t{0} - base) NotImplemented_nid_no_patch(caller);
+        const std::uintptr_t address = base + offset;
+        const std::size_t toPageEnd = PageBytes - (address % PageBytes);
+        const std::size_t count = std::min(toPageEnd, MaxLocaleBytes - offset);
+        if (!CopyIn(out + offset, reinterpret_cast<const char*>(address), count)) NotImplemented_nid_no_patch(caller);
+        if (std::memchr(out + offset, 0, count) != nullptr) return true;
+        offset += count;
+    }
+    return false;
+}
+
+void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
+                         std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
+    if (!destination || capacity <= 0) return;
+    if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
+    std::int32_t toCopy = 0;
+    if (outgoingStatus == BufferOverflowError || outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
+        toCopy = capacity;
+    } else if (length >= 0) {
+        toCopy = length + 1;
+    }
+    if (toCopy > 0 && !CopyOut(destination, hostBuffer, static_cast<std::size_t>(toCopy) * sizeof(char16_t))) {
+        NotImplemented_nid_no_patch(caller);
+    }
+}
+
+URelativeDateTimeFormatter* PublishFormatter(std::shared_ptr<FormatterSlot> slot, std::int32_t* status,
+                                             std::int32_t incoming, std::int32_t outgoing, const char* caller) {
+    const void* token = nullptr;
+    if (slot) {
+        std::lock_guard lock(g_formattersMutex);
+        token = reinterpret_cast<const void*>(g_nextFormatterToken);
+        g_nextFormatterToken += 16;
+        g_openFormatters.emplace(token, slot);
+    }
+    try {
+        WriteStatus(status, incoming, outgoing, caller);
+    } catch (...) {
+        if (token) {
+            std::lock_guard lock(g_formattersMutex);
+            g_openFormatters.erase(token);
+        }
+        throw;
+    }
+    return const_cast<URelativeDateTimeFormatter*>(reinterpret_cast<const URelativeDateTimeFormatter*>(token));
+}
+
+template<typename Fn>
+std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std::int32_t incoming,
+                               std::int32_t& outgoing, const char* caller, Fn&& fn) {
+    if (capacity == 0) {
+        outgoing = incoming;
+        return fn(nullptr, 0, &outgoing);
+    }
+    char16_t stackBuffer[StackBufferCapacity]{};
+    const std::int32_t probeCapacity = std::min(capacity, StackBufferCapacity);
+    std::int32_t probeStatus = incoming;
+    const std::int32_t len = fn(stackBuffer, probeCapacity, &probeStatus);
+    const bool needRetry = capacity > StackBufferCapacity &&
+        (probeStatus == BufferOverflowError || probeStatus == StringNotTerminatedWarning || len >= StackBufferCapacity);
+    if (!needRetry) {
+        outgoing = probeStatus;
+        CopyFormattedOutput(destination, capacity, stackBuffer, len, outgoing, caller);
+        return len;
+    }
+    const std::size_t hostCapacity = static_cast<std::size_t>(
+        std::min<std::int64_t>(capacity, static_cast<std::int64_t>(len) + 1));
+    std::vector<char16_t> hostBuffer(hostCapacity);
+    outgoing = incoming;
+    const std::int32_t fullLen = fn(hostBuffer.data(), static_cast<std::int32_t>(hostCapacity), &outgoing);
+    CopyFormattedOutput(destination, capacity, hostBuffer.data(), fullLen, outgoing, caller);
+    return fullLen;
 }
 
 }
@@ -28,33 +167,80 @@ void WriteStatus(std::int32_t* status, std::int32_t value, const char* caller) {
 extern "C" {
 
 void APS5_VABI ureldatefmt_close_nid_postfix(URelativeDateTimeFormatter* reldatefmt) {
-    if (!reldatefmt) {
-        return;
-    }
-    NotImplemented_nid_no_patch(__func__);
+    if (!reldatefmt) return;
+    auto slot = UnregisterFormatter(reldatefmt);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
+    std::lock_guard slotLock(slot->mutex);
 }
 
-std::int32_t APS5_VABI ureldatefmt_format_nid_postfix(const URelativeDateTimeFormatter*, double, std::int32_t, char16_t* result, std::int32_t resultCapacity, std::int32_t* status) {
-    if (Failure(status, __func__)) return 0;
-    if (result == nullptr ? resultCapacity != 0 : resultCapacity < 0) {
-        WriteStatus(status, Icu::IllegalArgument, __func__);
+std::int32_t APS5_VABI ureldatefmt_format_nid_postfix(const URelativeDateTimeFormatter* formatter, double offset,
+                                                      std::int32_t unit, char16_t* result,
+                                                      std::int32_t resultCapacity, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return 0;
+    if ((result == nullptr) ? resultCapacity != 0 : resultCapacity < 0) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    NotImplemented_nid_no_patch(__func__);
+    const auto slot = AcquireFormatter(formatter);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
+
+    std::int32_t outgoing = incoming;
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultCapacity, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    return Icu::RelativeDateTimeFormatterBackend::Format(
+                                        slot->handle, offset, unit, buf, cap, st);
+                                });
+    }
+    WriteStatus(status, incoming, outgoing, __func__);
+    return len;
 }
 
-std::int32_t APS5_VABI ureldatefmt_formatNumeric_nid_postfix(const URelativeDateTimeFormatter*, double, std::int32_t, char16_t* result, std::int32_t resultCapacity, std::int32_t* status) {
-    if (Failure(status, __func__)) return 0;
-    if (result == nullptr ? resultCapacity != 0 : resultCapacity < 0) {
-        WriteStatus(status, Icu::IllegalArgument, __func__);
+std::int32_t APS5_VABI ureldatefmt_formatNumeric_nid_postfix(const URelativeDateTimeFormatter* formatter,
+                                                             double offset, std::int32_t unit, char16_t* result,
+                                                             std::int32_t resultCapacity, std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return 0;
+    if ((result == nullptr) ? resultCapacity != 0 : resultCapacity < 0) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    NotImplemented_nid_no_patch(__func__);
+    const auto slot = AcquireFormatter(formatter);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
+
+    std::int32_t outgoing = incoming;
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultCapacity, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    return Icu::RelativeDateTimeFormatterBackend::FormatNumeric(
+                                        slot->handle, offset, unit, buf, cap, st);
+                                });
+    }
+    WriteStatus(status, incoming, outgoing, __func__);
+    return len;
 }
 
-URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char*, UNumberFormat*, std::int32_t, std::int32_t, std::int32_t* status) {
-    if (Failure(status, __func__)) return nullptr;
-    NotImplemented_nid_no_patch(__func__);
+URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char* locale, UNumberFormat* formatter,
+                                                                   std::int32_t width, std::int32_t context,
+                                                                   std::int32_t* status) {
+    const auto incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return nullptr;
+    if (formatter != nullptr) NotImplemented_nid_no_patch(__func__);
+
+    char hostLocale[MaxLocaleBytes]{};
+    if (!ReadGuestLocale(locale, hostLocale, __func__)) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return nullptr;
+    }
+    std::int32_t outgoing = incoming;
+    void* rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale, nullptr, width, context, &outgoing);
+    auto slot = rawOpened ? std::make_shared<FormatterSlot>(rawOpened) : nullptr;
+    return PublishFormatter(slot, status, incoming, outgoing, __func__);
 }
 
 }

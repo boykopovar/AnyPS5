@@ -19,6 +19,8 @@
 
 namespace AgcDriver::Graphics {
 
+std::uint64_t GuestAliasSerial();
+
 void ShutdownGuestBufferWorkers();
 
 struct GuestMemorySnapshot {
@@ -38,7 +40,7 @@ struct HostImport {
     std::shared_ptr<const GuestAllocations::Range> range {};
     std::vector<std::shared_ptr<const GuestAllocations::Range>> ranges {};
     // Identity for the life of this import (see HostImportSerial); 0 until first asked for.
-    std::uint64_t serial = 0;
+    mutable std::uint64_t serial = 0;
     bool unwatched = false;
     bool settleOnDemand = false;
     bool dmaBuf = false;
@@ -207,8 +209,6 @@ struct RegisteredPiece {
     bool writable;
     bool gpu;
 };
-// Whether a readable registered allocation contains [address, address + bytes) right now (one
-// registry lease): a storage image whose memory was freed or re-registered has nothing to store to.
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces = nullptr);
 std::uint64_t RegisteredReadableEnd(std::uint64_t address);
 
@@ -438,7 +438,7 @@ public:
     void AllowPassStaging() { passStaging = true; }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
-    bool HoldsMirror(const std::shared_ptr<ImageMirror>& mirror) const;
+    std::vector<const ImageMirror*> HeldMirrors() const;
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
@@ -510,7 +510,7 @@ public:
     // never calls it (a synchronous draw) stores the staging bytes from the CPU in WriteBack.
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
-    void NotePassShadows(const Recorder& recorder);
+    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
     struct PassStagingCounts {
         std::uint64_t joined = 0;
         std::uint64_t deferred = 0;
@@ -532,7 +532,7 @@ public:
         return false;
     }
     void MarkStagedWrites() const;
-    void NoteCarriedShadows(const Recorder& recorder) const;
+    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) const;
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
@@ -540,6 +540,8 @@ public:
     bool SpaceOnly() const;
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
+    bool RebaseSpace();
+    void AbandonSpace();
     bool SpaceHeld() const;
     void HoldSpaceThrough(std::uint64_t recorder, std::uint64_t serial);
     bool ReleaseCompletedSpace(std::uint64_t recorder, std::uint64_t completedThrough);
@@ -588,6 +590,7 @@ private:
         std::shared_ptr<Buffer> buffer;
         // Guest bytes as uploaded; write-back only stores bytes the GPU changed.
         std::vector<std::byte> uploaded {};
+        std::uint64_t uploadedBegin = 0;
         // Registered allocation that is imported: its bytes are read from live guest memory, not a snapshot.
         bool hostBacked = false;
         // Set when the region is served by an imported allocation; nothing is copied or written back.
@@ -619,6 +622,7 @@ private:
         VkBuffer copySource = VK_NULL_HANDLE;
         std::uint64_t copySourceBase = 0;
         VkDeviceAddress copySourceAddress = 0;
+        std::optional<std::uint64_t> carriedAliasGeneration;
         bool copiedBack = false;
         std::shared_ptr<Buffer> shadowCopy;
         std::weak_ptr<Buffer> releasedShadowCopy;
@@ -718,6 +722,23 @@ private:
     std::uint64_t spaceHeldBy = 0;
     std::unique_ptr<RetainedAddressSpace> retention;
     void ensureRetention();
+    bool takeSpace(std::shared_ptr<const AddressSpace> current);
+    struct SpaceOwner {
+        std::uint64_t begin;
+        std::uint64_t end;
+        std::uint64_t bufferEnd;
+        std::uint64_t directSerial;
+        std::weak_ptr<ImageMirror> mirror;
+        std::weak_ptr<Buffer> buffer;
+        bool writable;
+        bool runCut;
+        bool sparse;
+        bool hostBacked;
+    };
+    std::vector<SpaceOwner> spaceOwners;
+    bool spaceOwnersNoted = false;
+    bool spaceOwnersUsable = false;
+    void noteSpaceOwners();
     mutable std::uint64_t tableSerial = 0;
     mutable std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> tableRanges;
     // Import registry epoch when `direct` pointers were taken at acquire time; they are reused while

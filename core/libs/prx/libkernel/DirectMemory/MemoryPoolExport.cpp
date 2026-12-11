@@ -142,43 +142,47 @@ int APS5_VABI sceKernelMemoryPoolBatch(const KernelMemoryPoolBatchEntry* entries
  }
  int done = 0;
  int ret = 0;
- for (; done < num_entries; ++done) {
-  KernelMemoryPoolBatchEntry e;
-  {
-   const int savedErrno = errno;
-   const bool read = GuestCopyIn_nid_no_patch(&e, entries + done, sizeof(e));
-   errno = savedErrno;
-   if (!read) {
-    ret = SCE_KERNEL_ERROR_EFAULT;
-    break;
+ const auto copyDone = [&] {
+  return num_entries_out == nullptr || GuestCopyOut_nid_no_patch(num_entries_out, &done, sizeof(done));
+ };
+ try {
+  for (; done < num_entries; ++done) {
+   KernelMemoryPoolBatchEntry e;
+   {
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(&e, entries + done, sizeof(e));
+    errno = savedErrno;
+    if (!read) {
+     ret = SCE_KERNEL_ERROR_EFAULT;
+     break;
+    }
    }
+   switch (e.op) {
+    case 1:
+     ret = PoolCommit(e.commit.addr, e.commit.len, e.commit.type, e.commit.prot);
+     break;
+    case 2:
+     ret = PoolDecommit(e.decommit.addr, e.decommit.len);
+     break;
+    case 3:
+     RequireProtectTarget(e.protect.addr, static_cast<size_t>(e.protect.len), e.protect.prot & DefinedProtection);
+     ret = Guarded([&] { return DoMprotect(e.protect.addr, static_cast<size_t>(e.protect.len), e.protect.prot & DefinedProtection); });
+     break;
+    case 4:
+     RequireProtectTarget(e.type_protect.addr, static_cast<size_t>(e.type_protect.len), e.type_protect.prot);
+     ret = Guarded([&] { return DoMtypeprotect(e.type_protect.addr, static_cast<size_t>(e.type_protect.len), e.type_protect.type, e.type_protect.prot); });
+     break;
+    default:
+     ret = SCE_KERNEL_ERROR_EINVAL;
+     break;
+   }
+   if (ret != 0) break;
   }
-  switch (e.op) {
-   case 1:
-    ret = PoolCommit(e.commit.addr, e.commit.len, e.commit.type, e.commit.prot);
-    break;
-   case 2:
-    ret = PoolDecommit(e.decommit.addr, e.decommit.len);
-    break;
-   case 3:
-    RequireProtectTarget(e.protect.addr, static_cast<size_t>(e.protect.len), e.protect.prot & DefinedProtection);
-    ret = Guarded([&] { return DoMprotect(e.protect.addr, static_cast<size_t>(e.protect.len), e.protect.prot & DefinedProtection); });
-    break;
-   case 4:
-    RequireProtectTarget(e.type_protect.addr, static_cast<size_t>(e.type_protect.len), e.type_protect.prot);
-    ret = Guarded([&] { return DoMtypeprotect(e.type_protect.addr, static_cast<size_t>(e.type_protect.len), e.type_protect.type, e.type_protect.prot); });
-    break;
-   default:
-    ret = SCE_KERNEL_ERROR_EINVAL;
-    break;
-  }
-  if (ret != 0) break;
+ } catch (...) {
+  copyDone();
+  throw;
  }
- if (num_entries_out != nullptr) {
-  const bool copied = GuestCopyOut_nid_no_patch(num_entries_out, &done, sizeof(done));
-  if (!copied) return SCE_KERNEL_ERROR_EFAULT;
- }
- return ret;
+ return copyDone() ? ret : SCE_KERNEL_ERROR_EFAULT;
 }
 
 int APS5_VABI sceKernelMemoryPoolCommit(void* addr, size_t len, int type, int prot, int flags) {
