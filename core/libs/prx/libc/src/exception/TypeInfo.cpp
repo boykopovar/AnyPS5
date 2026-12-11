@@ -1,3 +1,4 @@
+#include "TypeInfoVtable.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <cstring>
@@ -69,21 +70,14 @@ ClassTypeInfo::__sub_kind APS5_VABI FindPublicTypeInfo(const ClassTypeInfo* self
     return static_cast<ClassTypeInfo::__sub_kind>(notContained);
 }
 
+constexpr TypeInfoVtable MakeTypeInfoVtable(const void* type,
+                                 decltype(TypeInfoVtable::isPointer) isPointer = IsPointerTypeInfo,
+                                 decltype(TypeInfoVtable::isFunction) isFunction = IsPointerTypeInfo) {
+    return {0, type, DestroyTypeInfo, DeleteTypeInfo, isPointer, isFunction, CatchTypeInfo,
+            UpcastTypeInfo, UpcastTypeInfoResult, DynamicCastTypeInfo, FindPublicTypeInfo};
 }
 
-struct TypeInfoVtable {
-    std::ptrdiff_t offset;
-    const std::type_info* type;
-    decltype(&DestroyTypeInfo) destroy = DestroyTypeInfo;
-    decltype(&DeleteTypeInfo) deleteObject = DeleteTypeInfo;
-    decltype(&IsPointerTypeInfo) isPointer = IsPointerTypeInfo;
-    decltype(&IsPointerTypeInfo) isFunction = IsPointerTypeInfo;
-    decltype(&CatchTypeInfo) catchType = CatchTypeInfo;
-    decltype(&UpcastTypeInfo) upcast = UpcastTypeInfo;
-    decltype(&UpcastTypeInfoResult) upcastResult = UpcastTypeInfoResult;
-    decltype(&DynamicCastTypeInfo) dynamicCast = DynamicCastTypeInfo;
-    decltype(&FindPublicTypeInfo) findPublic = FindPublicTypeInfo;
-};
+}
 
 static_assert(offsetof(TypeInfoVtable, destroy) == 2 * sizeof(void*));
 static_assert(sizeof(TypeInfoVtable) == 11 * sizeof(void*));
@@ -112,57 +106,29 @@ extern LibcException::SiTypeRecord _ZTIN10__cxxabiv120__si_class_type_infoE_nid_
 extern LibcException::SiTypeRecord _ZTIN10__cxxabiv121__vmi_class_type_infoE_nid_postfix;
 extern LibcException::SiTypeRecord _ZTIN10__cxxabiv123__fundamental_type_infoE_nid_postfix;
 extern LibcException::SiTypeRecord _ZTIN10__cxxabiv129__pointer_to_member_type_infoE_nid_postfix;
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv117__class_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv120__si_class_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv121__vmi_class_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv119__pointer_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv119__pointer_type_infoE_nid_postfix),
-    LibcException::DestroyTypeInfo,
-    LibcException::DeleteTypeInfo,
-    LibcException::IsPointerTypeInfoTrue
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__function_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv120__function_type_infoE_nid_postfix),
-    LibcException::DestroyTypeInfo,
-    LibcException::DeleteTypeInfo,
-    LibcException::IsPointerTypeInfo,
-    LibcException::IsFunctionTypeInfoTrue
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv123__fundamental_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv116__shim_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv116__shim_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv116__enum_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv116__enum_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__array_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv117__array_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__pbase_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv117__pbase_type_infoE_nid_postfix)
-};
-LibcException::TypeInfoVtable _ZTVN10__cxxabiv129__pointer_to_member_type_infoE_nid_postfix {
-    0,
-    AsTypeInfo(_ZTIN10__cxxabiv129__pointer_to_member_type_infoE_nid_postfix)
-};
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv117__class_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv120__si_class_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv121__vmi_class_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv119__pointer_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv119__pointer_type_infoE_nid_postfix, LibcException::IsPointerTypeInfoTrue);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__function_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv120__function_type_infoE_nid_postfix, LibcException::IsPointerTypeInfo,
+                                       LibcException::IsFunctionTypeInfoTrue);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv123__fundamental_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv116__shim_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv116__shim_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv116__enum_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv116__enum_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__array_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv117__array_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__pbase_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv117__pbase_type_infoE_nid_postfix);
+constinit LibcException::TypeInfoVtable _ZTVN10__cxxabiv129__pointer_to_member_type_infoE_nid_postfix =
+    LibcException::MakeTypeInfoVtable(&_ZTIN10__cxxabiv129__pointer_to_member_type_infoE_nid_postfix);
 }
 
 namespace {
@@ -292,4 +258,30 @@ LibcException::PointerTypeRecord _ZTIPKDs_nid_postfix {PointerVtable(), "PKDs", 
 LibcException::PointerTypeRecord _ZTIPKDi_nid_postfix {PointerVtable(), "PKDi", 1, AsTypeInfo(_ZTIDi_nid_postfix)};
 LibcException::PointerTypeRecord _ZTIPKDu_nid_postfix {PointerVtable(), "PKDu", 1, AsTypeInfo(_ZTIDu_nid_postfix)};
 LibcException::PointerTypeRecord _ZTIPKDh_nid_postfix {PointerVtable(), "PKDh", 1, AsTypeInfo(_ZTIDh_nid_postfix)};
+}
+
+namespace {
+
+constexpr std::int64_t PublicVirtualBase =
+    (-3 * static_cast<std::int64_t>(sizeof(void*)) * 256) | 3;
+
+}
+
+extern "C" {
+
+extern constinit const FundamentalTypeRecord _ZTINSt3__18ios_baseE_nid_postfix {
+    static_cast<const void*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy), "NSt3__18ios_baseE",
+};
+
+extern const LibcException::TypeRecord _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix {
+    SingleVtable(), "NSt3__19basic_iosIcNS_11char_traitsIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__18ios_baseE_nid_postfix),
+};
+
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_istreamIcNS_11char_traitsIcEEEE", 0, 1,
+    {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
+};
+
 }
