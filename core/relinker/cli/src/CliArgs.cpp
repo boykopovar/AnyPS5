@@ -312,7 +312,7 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error(Usage());
 
 
-    if (!sceModulePathSpecified && !args.skipSceModule && !args.inputPath.empty() && !args.verifyOutput) args.sceModulePath = Io::Utf8Path(std::filesystem::absolute(Io::NativePath(args.inputPath)).parent_path());
+    if (!sceModulePathSpecified && !args.skipSceModule && !args.inputPath.empty() && !args.verifyOutput) args.sceModulePath = Io::Utf8Path(Io::AbsolutePath(Io::NativePath(args.inputPath)).parent_path());
 
     return args;
 }
