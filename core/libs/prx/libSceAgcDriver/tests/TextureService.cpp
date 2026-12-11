@@ -1293,6 +1293,18 @@ void pendingProducerTests(const Device& device) {
     Require(service.Find(control) == initialControl, "an unrelated heap entry was refreshed with the producer");
 
     fixture.resolver->producer = fixture.resolver->Surface(0u);
+    ++fixture.resolver->producerSerial;
+    service.Serve(served, recorder);
+    const auto announced = service.Find(key);
+    Require(announced && announced->fault != 0u, "a pending producer that came with a producer serial change left the stale heap entry visible");
+    Require(service.Find(control) == initialControl, "an unrelated heap entry changed when the producer with a new serial was examined");
+    fixture.resolver->producer.reset();
+    ++fixture.resolver->producerSerial;
+    service.Revalidate(recorder);
+    const auto announcedRecovered = service.Find(key);
+    Require(announcedRecovered && announcedRecovered->fault == 0u && announcedRecovered->slot != 0u, "present did not refresh the key refused for a producer that came with a serial change");
+
+    fixture.resolver->producer = fixture.resolver->Surface(0u);
     fixture.resolver->refuseWhilePending = true;
     service.Serve({}, recorder);
     Require(service.Find(key).value().fault != 0u, "an unenumerated per-use refresh did not refuse the producer's image");
