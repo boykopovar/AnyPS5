@@ -30,7 +30,9 @@ if(BUILD_TESTING)
     set(agcCaptureTraceQueueShutdownPath "${agcCaptureTraceDirectory}/queue-shutdown/trace.log")
     set(agcCaptureTraceQueueCumulativePath "${agcCaptureTraceDirectory}/queue-cumulative/trace.log")
     add_test(NAME agc_capture_trace_path_default COMMAND agc_capture_trace_tests path-default)
-    add_test(NAME agc_capture_trace_path_empty COMMAND agc_capture_trace_tests path-empty)
+    add_test(NAME agc_capture_trace_path_empty COMMAND "${Python3_EXECUTABLE}" -c
+            "import os, subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], env=dict(os.environ, APS5_CAPTURE_TRACE_PATH='')))"
+            $<TARGET_FILE:agc_capture_trace_tests> path-empty)
     set_tests_properties(agc_capture_trace_path_empty PROPERTIES ENVIRONMENT "APS5_CAPTURE_TRACE_PATH=")
     add_test(NAME agc_capture_trace_path_explicit COMMAND agc_capture_trace_tests path-explicit)
     set_tests_properties(agc_capture_trace_path_explicit PROPERTIES ENVIRONMENT "APS5_CAPTURE_TRACE_PATH=${agcCaptureTraceExplicitPath}")
