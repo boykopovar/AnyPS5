@@ -744,7 +744,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT WIN32)
         add_test_executable(libressl3_import_binding_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ImportBinding.cpp)
         add_dependencies(libressl3_import_binding_tests libs)
         target_link_libraries(libressl3_import_binding_tests PRIVATE ${CMAKE_DL_LIBS})
