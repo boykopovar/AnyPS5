@@ -1358,10 +1358,10 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
     auto& counts = specializedWordsCounts();
     std::vector<std::byte> key;
     if (specializedCacheEnabled()) {
-        key = specializedCacheKey(artifact, classes, constants, target);
         SharedSpirv loaded;
         bool pending = false;
         try {
+            key = specializedCacheKey(artifact, classes, constants, target);
             std::vector<std::uint32_t> words;
             if (ShaderDiskCache::LoadSpecialized(key, words, &pending, module.words)) loaded = InternSpirv(std::move(words));
         } catch (const std::bad_alloc&) {
