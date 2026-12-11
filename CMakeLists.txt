@@ -500,8 +500,15 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_fast_analysis.py)
         add_test(NAME progress_open_pr_page COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_open_pr_page.py)
-        add_test(NAME progress_prs COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_prs.py)
+        foreach(shard RANGE 0 2)
+            if(shard EQUAL 0)
+                set(progress_prs_test_name progress_prs)
+            else()
+                set(progress_prs_test_name progress_prs_shard_${shard})
+            endif()
+            add_test(NAME ${progress_prs_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_prs.py --shard ${shard}/3)
+        endforeach()
         add_test(NAME shader_scan COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_scan.py)
         add_test(NAME isa_profiles COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_isa_profiles.py)
