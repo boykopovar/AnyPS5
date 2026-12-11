@@ -2979,13 +2979,12 @@ int main(int argc, char** argv) {
     {
         auto* stream = fopen_nid_postfix(argv[1], "wb");
         Require(stream != nullptr);
-        errno = 35;
         clearerr_nid_postfix(stream);
+        errno = 35;
         char buffer[16]{};
         const auto result = fwrite_nid_postfix(buffer, 2, std::numeric_limits<std::size_t>::max(), stream);
-        Require(result == 0);
+        Require(result == 0 && errno == 35);
         Require(ferror_nid_postfix(stream) == 0);
-        Require(errno == 35);
         Require(fflush_nid_postfix(stream) == 0);
         Require(fclose_nid_postfix(stream) == 0);
         Require(std::filesystem::file_size(argv[1]) == 0);
@@ -2994,14 +2993,13 @@ int main(int argc, char** argv) {
     {
         auto* stream = fopen_nid_postfix(argv[1], "wb");
         Require(stream != nullptr);
-        errno = 35;
         clearerr_nid_postfix(stream);
+        errno = 35;
         char buffer[16]{};
         const auto result =
             fwrite_nid_postfix(buffer, std::numeric_limits<std::size_t>::max() / 2 + 1, 2, stream);
-        Require(result == 0);
+        Require(result == 0 && errno == 35);
         Require(ferror_nid_postfix(stream) == 0);
-        Require(errno == 35);
         Require(fclose_nid_postfix(stream) == 0);
         Require(std::filesystem::file_size(argv[1]) == 0);
         Require(std::remove(argv[1]) == 0);
@@ -3009,14 +3007,13 @@ int main(int argc, char** argv) {
     {
         auto* stream = fopen_nid_postfix(argv[1], "wb");
         Require(stream != nullptr);
-        errno = 35;
         clearerr_nid_postfix(stream);
+        errno = 35;
         char buffer[16]{};
         const auto result = fwrite_nid_postfix(
             buffer, std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max(), stream);
-        Require(result == 0);
+        Require(result == 0 && errno == 35);
         Require(ferror_nid_postfix(stream) == 0);
-        Require(errno == 35);
         Require(fclose_nid_postfix(stream) == 0);
         Require(std::filesystem::file_size(argv[1]) == 0);
         Require(std::remove(argv[1]) == 0);
