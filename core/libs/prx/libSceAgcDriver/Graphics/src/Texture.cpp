@@ -6916,6 +6916,11 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
     for (const auto& [address, bytes] : occasional) static_cast<void>(FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device));
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    TrapOrPublishResidentBufferShadowsBeforeLabel(device, LabelTrapsEnabled(), TrapPage());
+#else
+    TrapOrPublishResidentBufferShadowsBeforeLabel(device, false, 4096);
+#endif
 }
 
 std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {

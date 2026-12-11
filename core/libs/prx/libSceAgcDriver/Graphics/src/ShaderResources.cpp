@@ -2542,6 +2542,7 @@ ShaderResources::ShaderResources(const Context& context, std::span<const Compile
     const bool addressTables = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && std::ranges::any_of(shader.program->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; }); });
     if (deviceStaging && !addressTables) {
         guestMemory.AllowDeviceStaging();
+    guestMemory.AllowResidentStaging();
         guestMemory.AllowPassStaging();
     }
     prepareAddressBindings(shaders, snapshots);
@@ -2565,6 +2566,7 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
     // Every use of a compute build is a recorded dispatch that calls MarkGpuWrites, which staged
     // buffers need (a synchronous draw's use would not).
     guestMemory.AllowDeviceStaging();
+    guestMemory.AllowResidentStaging();
     static const std::uint64_t addressStagingMinThreads = [] {
         const char* value = std::getenv("APS5_BDA_STAGING_MIN_THREADS");
         return value != nullptr ? std::strtoull(value, nullptr, 10) : 512ull;
@@ -5522,6 +5524,8 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         }
         return true;
     };
+    struct StagedRangesTag {};
+    auto& stagedRanges = ThreadScratch<std::vector<std::pair<std::uint64_t, std::uint64_t>>, StagedRangesTag>();
     if (EpochRevalidate()) {
         if ((!directRegions.empty() || !guestMemory.Writes().empty()) && !(pendingSerialSeen != 0 && pendingSerialSeen == StorageTexture::PendingSerial())) {
             struct RegionsTag {};
@@ -5530,8 +5534,8 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
             for (const auto& region : directRegions) regions.push_back({region.begin, region.end, nullptr, nullptr, false});
             for (const auto& [begin, end] : guestMemory.Writes()) regions.push_back({begin, end, nullptr, nullptr, false});
             StorageTexture::ScanPending(regions);
-            // A region over a unit shadow's fresh results (a retile bumped the serial) is
-            // published by the flush, as one over a pending image is stored.
+            guestMemory.StagedRanges(stagedRanges);
+            const SkipResidentBufferShadowPublishScope skipPublish(stagedRanges);
             for (const auto& region : regions) {
                 if (region.overlaps || AnyShadowedOverlaps(region.begin, static_cast<std::size_t>(region.end - region.begin))) StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(region.end - region.begin), nullptr, "imported buffer region");
             }
@@ -5543,8 +5547,12 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
             importsProof = HostImportsIdentity(context);
         }
     } else {
-        for (const auto& region : directRegions) StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(region.end - region.begin), nullptr, "imported buffer region");
-        for (const auto& [begin, end] : guestMemory.Writes()) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
+        {
+            guestMemory.StagedRanges(stagedRanges);
+            const SkipResidentBufferShadowPublishScope skipPublish(stagedRanges);
+            for (const auto& region : directRegions) StorageTexture::FlushPending(region.begin, static_cast<std::size_t>(region.end - region.begin), nullptr, "imported buffer region");
+            for (const auto& [begin, end] : guestMemory.Writes()) StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "written buffer range");
+        }
         if (!serialLoop()) return finish(fast, false, ProofFailure::Imports);
     }
     // (3) Buffers staged in device memory (GuestBufferMemory::AllowDeviceStaging) are copied in
@@ -8781,7 +8789,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
-    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies()) {
+    if (inRun != nullptr && recorder.RunOpen() && guestMemory.HasPendingCopyBacks()) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
     } else {
@@ -8789,8 +8797,6 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
         guestMemory.RecordCopyBacks(recorder);
     }
     if (bda) bda->RecordStorePageGather(recorder);
-    // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
-    // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     recorder.NotePendingWrites(guestMemory.Writes());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
     if (usesBda && !bdaReadOnly) {
@@ -8798,6 +8804,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
         recorder.NotePendingReach(reachable);
     }
     guestMemory.MarkDirectWrites();
+    guestMemory.NoteResidentShadows(recorder);
     guestMemory.NoteCarriedShadows(recorder, reachable);
     guestMemory.NotePassShadows(recorder, reachable);
     if (!BuildProfiled()) return;

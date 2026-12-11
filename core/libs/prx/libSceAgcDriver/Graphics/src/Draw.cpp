@@ -1980,6 +1980,7 @@ const HostImport* InPlaceIndexBehindWriter(const Context& context, std::uint64_t
     };
     auto* recorder = context.recorder;
     if (!enabled || recorder == nullptr || (indexSize != 2 && indexSize != 4) || bytes < indexSize) return leave(IndexBehindWriter::Off, nullptr);
+    if (!ResidentBufferShadowsClear(address, bytes)) PublishResidentBufferShadows(address, bytes, PublishScope::Whole, PublishReason::Upload, false);
     if (!recorder->PendingWriteOverlaps(address, bytes)) return leave(IndexBehindWriter::NoWriter, nullptr);
     if (context.limits.maxDrawIndexedIndexValue != std::numeric_limits<std::uint32_t>::max()) return leave(IndexBehindWriter::IndexLimit, nullptr);
     if (meshStage) return leave(IndexBehindWriter::MeshStage, nullptr);
