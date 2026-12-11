@@ -200,8 +200,12 @@ int main() {
     Write(openV2(update, Out | Trunc | V2Nocreate), "created");
     Require(Contents(update) == "created");
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
+#ifdef __APPLE__
+    auto* full = funopen(nullptr, nullptr, [](void*, const char*, int) { errno = ENOSPC; return -1; }, nullptr, nullptr);
+#else
     auto* full = std::fopen("/dev/full", "wb");
+#endif
     Require(full != nullptr);
     auto* fullStream = new FileStream(full, true);
     Require(std::fwrite("buffered", 1, 8, full) == 8);
