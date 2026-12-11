@@ -2178,6 +2178,87 @@ int gpuTimingCompletionTests(const Device& device, bool incomplete) {
     return 0;
 }
 
+int gpuTimingPeriodInvalidTests(const Device& device) {
+    bool refused = false;
+    try {
+        Recorder recorder(device.GetContext());
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused, "a recorder was created under a malformed APS5_PROFILE_GPU_EVERY");
+    std::cout << "malformed GPU timing period refused at recorder creation\n";
+    return 0;
+}
+
+int gpuTimingSampledTests(const Device& device) {
+    const auto& context = device.GetContext();
+    if (!device.Timestamps()) {
+        std::cout << "skipped, queue timestamp queries unavailable\n";
+        return 77;
+    }
+    Require(Recorder::GpuTimingEnabled(), "sampled GPU timing test requires APS5_PROFILE_GPU or APS5_PROFILE_GPU_EVERY");
+    const auto period = Recorder::ClassTimingPeriod();
+    Require(period == 1 || period == 3, "the class timing period is not one the test registrations set");
+    std::unique_lock gpu(GpuMutex());
+    int completed = 0;
+    Recorder recorder(context);
+    recorder.Activate();
+    constexpr std::uint32_t Ranges = 1200;
+    constexpr std::uint32_t PoolRanges = 512;
+    constexpr std::uint32_t Headroom = 64;
+    Require(Recorder::ClassTimingSampled(), "the first present is not a sampled one");
+    auto filled = Recorder::NoTiming;
+    do {
+        filled = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+        Require(filled != Recorder::NoTiming, "a sampled batch dropped a class range inside its first query pool");
+        recorder.EndGpuTiming(filled);
+    } while (filled + 2 < PoolRanges - Headroom);
+    const auto drawRange = recorder.BeginGpuTiming(Recorder::CommandClass::Draw);
+    Require(drawRange == filled + 1 && recorder.TimingPoolsCreated() == 1, "a draw range with more than the headroom free took a second query pool");
+    const auto inPassRange = recorder.BeginInPassGpuTiming(Recorder::DrawTimingKey(1));
+    Require(inPassRange == drawRange + 1, "a range inside a render pass was not allocated from the pool the batch holds");
+    Require(recorder.TimingPoolsCreated() == 1, "a range inside a render pass took a new query pool, which records a pool reset inside the pass");
+    recorder.EndGpuTiming(inPassRange);
+    recorder.EndGpuTiming(drawRange);
+    const auto afterPass = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+    Require(afterPass == inPassRange + 1 && recorder.TimingPoolsCreated() == 2, "the first range outside the render pass did not take the next query pool");
+    recorder.EndGpuTiming(afterPass);
+    recorder.Submit();
+    recorder.Sync();
+    Require(recorder.Idle(), "the batch with a range inside a render pass did not complete");
+    std::uint64_t sampledPresents = 0;
+    std::uint64_t poolsAfterFirst = 0;
+    for (int round = 0; round < 6; ++round) {
+        const bool sampled = Recorder::Presents() % period == 0;
+        Require(Recorder::ClassTimingSampled() == sampled, "the present's sampling does not follow the period");
+        const auto range = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+        Require((range != Recorder::NoTiming) == sampled, sampled ? "a batch opened in a sampled present got no class range" : "a batch opened in an unsampled present got a class range");
+        recorder.EndGpuTiming(range);
+        for (std::uint32_t more = 1; sampled && more < Ranges; ++more) {
+            const auto next = recorder.BeginGpuTiming(Recorder::CommandClass::Copy);
+            Require(next == range + more, "a sampled batch dropped a class range past one query pool");
+            recorder.EndGpuTiming(next);
+        }
+        recorder.OnComplete([&] { ++completed; });
+        const auto serial = recorder.Submissions() + 1;
+        recorder.Submit();
+        recorder.Sync();
+        Require(completed == round + 1 && recorder.Idle(), "sampled GPU timing prevented batch completion");
+        std::size_t missing = 0;
+        const auto batches = recorder.CompletedBatches(serial - 1, serial, missing);
+        Require(missing == 0 && batches.size() == 1 && batches.front().serial == serial, "sampled GPU timing batch completion record is missing");
+        Require(batches.front().gpuStartNs > 0 && batches.front().gpuEndNs >= batches.front().gpuStartNs, "a batch lost its whole-batch stamps");
+        if (sampled && ++sampledPresents == 1) poolsAfterFirst = recorder.TimingPoolsCreated();
+        const auto timedBefore = Recorder::TimedPresents();
+        Recorder::CountPresent();
+        Require(Recorder::TimedPresents() - timedBefore == (sampled ? 1u : 0u), sampled ? "the present of a class-timed frame was not counted with the sampled presents" : "the present of an untimed frame was counted with the sampled presents");
+    }
+    Require(sampledPresents == 6 / period, "the presents with class ranges are not one in the period");
+    Require(poolsAfterFirst == 3 && recorder.TimingPoolsCreated() == poolsAfterFirst, "a finished batch's query pools were not reused by the next batches");
+    std::cout << "sampled GPU timing checked, period=" << period << '\n';
+    return 0;
+}
+
 void batchStampTests(Recorder& recorder) {
     Require(recorder.Idle(), "batch stamps: the recorder is busy");
     double previousEnd = 0;
@@ -2482,6 +2563,70 @@ void storedBytesTests(Recorder& recorder) {
     Require(!served(ring + 0x300, std::span(out).first(4)), "a label-table store is served after its batch was submitted, when a guest that saw the batch's labels may have written over it");
     recorder.Sync();
     Require(!served(ring + 0x100, out) && !Recorder::WideLabelIn(ring, 0x400), "stored bytes outlived their batch");
+}
+
+void ownLabelBytesTests(Recorder& recorder) {
+    constexpr std::size_t bytes = 65536;
+    auto* memory = static_cast<std::uint8_t*>(AllocateWatched(bytes, 65536));
+    if (memory == nullptr) {
+        std::cout << "no write watching: own label bytes are not tested\n";
+        return;
+    }
+    GuestAllocations::Mutation().Add(memory, bytes, true, true, false);
+    struct Cleanup {
+        std::uint8_t* memory;
+        ~Cleanup() {
+            GuestAllocations::Mutation().Remove(memory);
+            ReleaseWatched(memory, bytes);
+        }
+    } cleanup{memory};
+    static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uint64_t>(memory), bytes));
+    using Lookup = Recorder::OwnLabelLookup;
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const auto tag = AgcDriver::GuestMemory::GpuLockThreadTag();
+    const std::array<std::byte, 4> one{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+    const std::array<std::byte, 4> two{std::byte{2}, std::byte{0}, std::byte{0}, std::byte{0}};
+    std::array<std::byte, 128> wide{};
+    std::array<std::byte, 4> out{};
+    std::array<std::byte, 8> pair{};
+    const auto close = [] { Recorder::CloseLabelGroup(AgcDriver::GuestMemory::TrackerGeneration()); };
+    recorder.Sync();
+    Require(Recorder::LookupOwnLabelBytes(base, out, tag) == Lookup::NotLabels, "own label bytes are served from an empty table");
+    recorder.NoteLabel(base, one, 300, tag);
+    close();
+    Require(Recorder::LookupOwnLabelBytes(base, out, tag) == Lookup::Served && out == one, "a label of the reading queue's open batch is not served");
+    Require(Recorder::LookupOwnLabelBytes(base, out, tag + 1) == Lookup::NotLabels, "a label of another queue is served as the reading queue's own");
+    Require(Recorder::LookupOwnLabelBytes(base, pair, tag) == Lookup::NotLabels, "a range reaching past the label is served");
+    Require(Recorder::LookupOwnLabelBytes(base + 2, out, tag) == Lookup::NotLabels, "an unaligned word is served");
+    recorder.NotePendingWrite(base, 4);
+    Require(Recorder::LookupOwnLabelBytes(base, out, tag) == Lookup::Refused, "a label a later pending write overwrites is served");
+    recorder.Sync();
+    recorder.NotePendingWrite(base + 0x40, 4);
+    recorder.NoteLabel(base + 0x40, one, 301, tag);
+    close();
+    Require(Recorder::LookupOwnLabelBytes(base + 0x40, out, tag) == Lookup::Refused, "a label over an earlier pending non-label write is served");
+    recorder.NoteLabel(base + 0x80, one, 302, tag);
+    close();
+    recorder.NoteLabel(base + 0x80, two, 303, tag);
+    close();
+    Require(Recorder::LookupOwnLabelBytes(base + 0x80, out, tag) == Lookup::Served && out == two, "the newest of two labels of the same queue is not served");
+    recorder.NoteLabel(base + 0xc0, one, 304, tag);
+    close();
+    std::memset(memory + 0xc0, 7, 4);
+    Require(Recorder::LookupOwnLabelBytes(base + 0xc0, out, tag) == Lookup::Refused, "a label is served after a CPU write over its dword");
+    Recorder::NoteQueuedLabel(base + 0x100, one, 305, tag);
+    Require(Recorder::LookupOwnLabelBytes(base + 0x100, out, tag) == Lookup::Refused, "a queued, unrecorded label is served");
+    Recorder::ForgetQueuedLabels();
+    recorder.NoteLabel(base + 0x200, wide, 306, tag);
+    close();
+    Require(Recorder::LookupOwnLabelBytes(base + 0x200, out, tag) == Lookup::NotLabels, "a store wider than the label table is served as a label");
+    recorder.NoteLabel(base + 0x300, one, 307, tag);
+    Require(Recorder::LookupOwnLabelBytes(base + 0x300, out, tag) == Lookup::Refused, "a label of an open record group is served");
+    close();
+    recorder.Submit();
+    Require(Recorder::LookupOwnLabelBytes(base + 0x300, out, tag) == Lookup::Refused, "a label is served after its batch was submitted, when the guest may have seen it and written over it");
+    recorder.Sync();
+    Require(Recorder::LookupOwnLabelBytes(base + 0x300, out, tag) == Lookup::NotLabels, "a label outlived its batch");
 }
 
 // (6) GuestMemory::UnchangedSinceCollected: false outside the watched arena, and around a
@@ -9433,6 +9578,23 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         GpuMutex().lock();
         Require(fresh, "a read while a trapped image waited for its store did not see the stored results");
 
+        rewrite(0x81);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(PageInaccessible(memory + offset), "a label did not trap the small tiled image before its store failed");
+        StorageTexture::SetStoreFailureForTest(true);
+        bool storeThrew = false;
+        try {
+            static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None));
+        } catch (const std::runtime_error&) {
+            storeThrew = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(storeThrew, "the injected store failure did not reach the flush");
+        Require(PageInaccessible(memory + offset), "a store of a trapped image that threw gave back its pages");
+        Require(StorageTexture::FindPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes)) != nullptr, "a store of a trapped image that threw did not leave it pending");
+        Require(readUnlocked([&] { return holds(0x81); }), "a read of a trapped image whose store threw did not see its results");
+        Require(!PageInaccessible(memory + offset), "the store a read made after a failed store did not release the trap");
+
 #ifdef _WIN32
         const std::uint64_t page = 4096;
 #else
@@ -9473,6 +9635,24 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         StorageTexture::StoreReadbackBeforeLabel("readback before label");
         Require(PageInaccessible(pageBytes), "a label did not trap the image a neighbouring CPU store left pending");
         Require(readUnlocked([&] { return holdsIn(linearA, static_cast<std::size_t>(layoutA.guestBytes), 0x63); }), "a read of the re-trapped image did not see its pending results");
+        rewriteImage(imageA, 8u, 0x65);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(PageInaccessible(pageBytes), "a label did not trap a lone pending linear image before its store failed");
+        rewriteImage(imageB, 8u, 0x66);
+        StorageTexture::SetStoreFailureForTest(true);
+        bool sharedStoreThrew = false;
+        try {
+            static_cast<void>(StorageTexture::FlushPending(linearA.baseAddress, static_cast<std::size_t>(linearB.baseAddress + layoutB.guestBytes - linearA.baseAddress), nullptr, "idle", PublishScope::None));
+        } catch (const std::runtime_error&) {
+            sharedStoreThrew = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(sharedStoreThrew, "the injected store failure did not reach the flush of two images on a shared page");
+        Require(StorageTexture::FindPending(linearB.baseAddress, static_cast<std::size_t>(layoutB.guestBytes)) == nullptr, "a flush whose first store threw did not store the image next to it");
+        Require(StorageTexture::FindPending(linearA.baseAddress, static_cast<std::size_t>(layoutA.guestBytes)) != nullptr, "a store of a trapped image that threw next to a CPU store did not leave it pending");
+        Require(PageInaccessible(pageBytes), "a CPU store next to a trapped image whose store threw left that image pending without its trap");
+        Require(readUnlocked([&] { return holdsIn(linearA, static_cast<std::size_t>(layoutA.guestBytes), 0x65) && holdsIn(linearB, static_cast<std::size_t>(layoutB.guestBytes), 0x66); }), "a read of a trapped image whose store threw next to a CPU store did not see both images' results");
+        Require(!PageInaccessible(pageBytes), "the store a read made after a failed store next to a CPU store did not release the trap");
 
         auto outer = resource;
         outer.baseAddress = address;
@@ -16132,6 +16312,27 @@ void passCloseReasonTests(const Device& device) {
     before = passCloses();
     recorder.Commands();
     expectClosedBy(before, PassBreak::Command, "the close of a pass by a command");
+    Require(!cover.Draw(recorder), "a draw after a command continued a pass");
+    before = passCloses();
+    bool overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, {}, {}, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "a dispatch joined a run while none was open");
+    expectClosedBy(before, PassBreak::Dispatch, "the close of a pass by a dispatch");
+    Require(!cover.Draw(recorder), "a draw after a dispatch continued a pass");
+    constexpr std::uint64_t KeyAddress = 0x7e0000000000ull;
+    auto keys = std::make_shared<Buffer>(context, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    recorder.Keep(keys);
+    recorder.QueueKeyStore(keys->Handle(), 0, 256, nullptr, KeyAddress, KeyAddress + 256);
+    Require(recorder.RenderPassOpen(), "queueing a DCC key store closed the open pass");
+    before = passCloses();
+    recorder.FlushKeyStores();
+    expectClosedBy(before, PassBreak::Metadata, "the close of a pass by a DCC key store run");
+    for (const auto kind : {PassBreak::Copy, PassBreak::Fill, PassBreak::WriteBack, PassBreak::Upload, PassBreak::Draw}) {
+        Require(!cover.Draw(recorder), std::string("a draw after a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command continued a pass");
+        before = passCloses();
+        recorder.Commands(kind);
+        expectClosedBy(before, kind, std::string("the close of a pass by a ") + PassBreakNames[static_cast<std::size_t>(kind)] + " command");
+    }
     recorder.Submit();
     recorder.Sync();
     recorder.CountSamples();
@@ -21271,7 +21472,7 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     static_cast<void>(recorder.Commands());
     recorder.DeferDispatchBarrier(1, std::span<const void* const>(&firstOwner, 1), accesses);
     bool overlapped = true;
-    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped));
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&secondOwner, 1), accesses, nullptr, overlapped, PassBreak::Dispatch));
     Require(!overlapped, "a dispatch rewriting the template's data joined a run whose earlier dispatch still reads it");
     recorder.Submit();
     recorder.Sync();
@@ -21364,6 +21565,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {
             importWatchTests(device);
             return 0;
@@ -21662,6 +21865,7 @@ int main(int argc, char** argv) {
             lateLabelTests(recorder);
             largeLabelTests(recorder);
             storedBytesTests(recorder);
+            ownLabelBytesTests(recorder);
             unlandedOwnLabelTests(recorder);
             unlandedOwnStoreWaitTests(recorder);
             std::cout << "Completion label storage and ordering tests passed\n";
@@ -22072,6 +22276,7 @@ int main(int argc, char** argv) {
         lateLabelTests(recorder);
         largeLabelTests(recorder);
         storedBytesTests(recorder);
+        ownLabelBytesTests(recorder);
         unlandedOwnLabelTests(recorder);
         unlandedOwnStoreWaitTests(recorder);
         unchangedSinceTests();

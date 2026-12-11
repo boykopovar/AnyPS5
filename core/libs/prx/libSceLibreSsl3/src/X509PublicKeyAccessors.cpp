@@ -153,3 +153,9 @@ extern "C" void* APS5_VABI X509_get0_pubkey_nid_postfix(const LibreSsl3Certifica
     }
     return key.pkey;
 }
+
+extern "C" LibreSsl3EvpPkey* APS5_VABI X509_get_pubkey_nid_disambig1_nid_postfix(const LibreSsl3Certificate* certificate) {
+    auto* key = static_cast<LibreSsl3EvpPkey*>(X509_get0_pubkey_nid_postfix(certificate));
+    if (key) EVP_PKEY_up_ref_nid_postfix(key);
+    return key;
+}

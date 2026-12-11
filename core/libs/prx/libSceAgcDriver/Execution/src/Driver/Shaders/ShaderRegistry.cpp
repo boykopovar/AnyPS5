@@ -227,8 +227,15 @@ std::optional<std::vector<std::weak_ptr<const ShaderSnapshot>>> CommittedGraphic
     return found->stages;
 }
 
-bool CommittedLink(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType) {
-    if (primitiveType == 7 || primitiveType == 17) return false;
+bool RectListFrontStage(const ShaderSnapshot& snapshot) {
+    if (snapshot.type == 3 || snapshot.type == 4 || snapshot.type == 5 || snapshot.type == 6 || snapshot.type == 7) return false;
+    if (snapshot.registeredState == nullptr) return true;
+    const auto stages = snapshot.registeredState->context.find(0x2d5u);
+    return stages == snapshot.registeredState->context.end() || (stages->second & 0x24u) == 0u;
+}
+
+bool CommittedLink(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, bool allowRectangle) {
+    if ((primitiveType == 7 || primitiveType == 17) && allowRectangle) return false;
     std::unique_lock lock(front.prepared->mutex);
     AwaitRegisteredPreparation(*front.prepared, lock);
     const auto& fragments = front.prepared->fragments;
@@ -965,7 +972,7 @@ ShaderRecompiler::RectListShaders DrawRectangle(const ShaderSnapshot& front, con
     };
     if (prepared()) return PreparedRectangle(front, vertexId, fragmentId);
     APS5_LOG_ERR("Rect-list draw of shader 0x%llx has no rectangle for fragment shader 0x%llx; preparing it at draw", static_cast<unsigned long long>(front.codeAddress), static_cast<unsigned long long>(fragment->codeAddress));
-    ResolvePreparedGraphics(front, fragment, 17, target);
+    ResolvePreparedGraphics(front, fragment, 17, target, false, true);
     return PreparedRectangle(front, vertexId, fragmentId);
 }
 
@@ -1412,7 +1419,7 @@ std::uint64_t HashWords(std::uint64_t hash, std::span<const std::uint32_t> words
 
 }
 
-std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount) {
+std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead) {
     if (!SplitTableCallsEnabled() || request.shader.stage != ShaderRecompiler::ShaderStage::Compute) return nullptr;
     const auto code = request.shader.code;
     if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
@@ -1447,6 +1454,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
 #ifdef __APPLE__
     if (call.constantPointer && DriverDetail::RetargetPs5DriverMemory(*call.constantPointer) != *call.constantPointer) return nullptr;
 #endif
+    if (beforeRead) beforeRead();
     PerformanceTimer reading("Shader.SplitTableCallRead");
     std::vector<ShaderRecompiler::TableCallee> callees;
     try {
@@ -3035,10 +3043,14 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     BuildRegisteredAbiKey(state, *localDevice, key);
     const auto primitiveType = state.userConfig.find(0x242u);
     const auto resolveStages = [&](const std::vector<std::weak_ptr<const ShaderSnapshot>>& stages) {
-        for (const auto& stage : stages) {
-            const auto snapshot = stage.lock();
-            require(snapshot != nullptr, "prepared graphics ABI lost a registered stage");
-            if (snapshot->type != 1) ResolvePreparedGraphics(*snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true);
+        const auto stagesEn = state.context.find(0x2d5u);
+        const bool vertexPath = (stagesEn == state.context.end() || (stagesEn->second & 0x24u) == 0u) && !VertexWorkgroupRequired(state, *registry);
+        if (vertexPath) {
+            for (const auto& stage : stages) {
+                const auto snapshot = stage.lock();
+                require(snapshot != nullptr, "prepared graphics ABI lost a registered stage");
+                if (snapshot->type != 1) ResolvePreparedGraphics(*snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true, true);
+            }
         }
         transaction.Commit();
     };
@@ -3075,9 +3087,11 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
         const auto duplicate = std::ranges::any_of(entries, [&](const auto& existing) { return existing.codeOffset == stage.entry.codeOffset && existing.handle->artifact == stage.entry.handle->artifact; });
         if (!duplicate) transaction.Edit(*stage.snapshot).entries.push_back(std::move(stage.entry));
     }
-    for (const auto& stage : prepared) {
-        if (stage.snapshot->type == 1) continue;
-        ResolvePreparedGraphics(*stage.snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true);
+    if (decoded.state.stages.path == Graphics::ShaderPath::Vertex) {
+        for (const auto& stage : prepared) {
+            if (stage.snapshot->type == 1) continue;
+            ResolvePreparedGraphics(*stage.snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true, true);
+        }
     }
     PreparedShaderState::GraphicsAbi abi{key, registry, {}};
     for (const auto& stage : prepared) abi.stages.push_back(stage.snapshot);
@@ -3367,7 +3381,7 @@ void Driver::SettleShaderPreparations(std::span<const Shader* const> stages) {
     for (const auto& snapshot : snapshots) static_cast<void>(FailedRegistration(*snapshot));
 }
 
-void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared) {
+void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared, std::optional<bool> allowRectangle) {
     ShaderPreparationTransaction transaction;
     require(fragment.get() != &front, "rectangle stages refer to the same shader");
     if (deferUnprepared) {
@@ -3377,7 +3391,8 @@ void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<
             return;
         }
     }
-    if (!transaction.Tracks(front) && CommittedLink(front, fragment, primitiveType)) {
+    const bool rectangleFront = allowRectangle.value_or(RectListFrontStage(front));
+    if (!transaction.Tracks(front) && CommittedLink(front, fragment, primitiveType, rectangleFront)) {
         transaction.Commit();
         return;
     }
@@ -3385,7 +3400,7 @@ void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<
     {
         const auto& current = transaction.Read(front);
         const bool newFragment = fragment && !std::ranges::any_of(current.fragments, [&](const auto& entry) { return entry.lock() == fragment; });
-        const bool newRequest = !current.rectangleRequested && (primitiveType == 7 || primitiveType == 17);
+        const bool newRequest = !current.rectangleRequested && (primitiveType == 7 || primitiveType == 17) && rectangleFront;
         const bool expiredFragment = std::ranges::any_of(current.fragments, [](const auto& entry) { return entry.expired(); });
         if (newFragment || newRequest || expiredFragment) {
             auto& prepared = transaction.Edit(front);
