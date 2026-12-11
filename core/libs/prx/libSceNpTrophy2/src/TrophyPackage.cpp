@@ -354,7 +354,37 @@ std::optional<std::string> propertyPath(std::string_view input) {
     return std::string(path);
 }
 
-void readStat(const Json& definition, std::size_t index, StatRules& rules) {
+using EnumValues = std::map<std::string, std::uint64_t>;
+
+std::map<std::uint64_t, EnumValues> readEnums(const UcpFiles& files) {
+    std::map<std::uint64_t, EnumValues> enums;
+    const auto found = files.find("enum_definition.json");
+    if (found == files.end()) return enums;
+    Json root;
+    try {
+        root = ParseJson(found->second);
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error(std::string("enum_definition.json is not JSON: ") + error.what());
+    }
+    const auto* array = root.Find("enumArray");
+    if (array == nullptr || array->kind != Json::Kind::Array) return enums;
+    for (const auto& definition : array->items) {
+        const auto* id = definition.Find("enumId");
+        const auto* values = definition.Find("enumValueArray");
+        const auto enumId = id != nullptr ? id->Unsigned() : std::nullopt;
+        if (!enumId || values == nullptr || values->kind != Json::Kind::Array) continue;
+        auto& names = enums[*enumId];
+        for (const auto& value : values->items) {
+            const auto* valueId = value.Find("id");
+            const auto* name = value.Find("name");
+            const auto id = valueId != nullptr ? valueId->Unsigned() : std::nullopt;
+            if (id && name != nullptr && name->kind == Json::Kind::String) names.emplace(name->text, *id);
+        }
+    }
+    return enums;
+}
+
+void readStat(const Json& definition, std::size_t index, StatRules& rules, const std::map<std::uint64_t, EnumValues>& enums) {
     const auto* id = definition.Find("statId");
     const auto statId = id != nullptr ? id->Unsigned() : std::nullopt;
     if (!statId) {
@@ -367,10 +397,16 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules) {
     StatDefinition stat;
     if (named(aggregation, "latest")) {
         stat.aggregation = StatAggregation::Latest;
+    } else if (named(aggregation, "collection")) {
+        stat.aggregation = StatAggregation::Collection;
+    } else if (named(aggregation, "eachLatest")) {
+        stat.aggregation = StatAggregation::EachLatest;
     } else if (named(aggregation, "max")) {
         stat.aggregation = StatAggregation::Max;
+    } else if (named(aggregation, "count")) {
+        stat.aggregation = StatAggregation::Count;
     } else {
-        rules.skipped.push_back(name + " has aggregation " + (aggregation != nullptr ? describe(*aggregation) : std::string("none")) + "; only \"latest\" and \"max\" are supported");
+        rules.skipped.push_back(name + " has aggregation " + (aggregation != nullptr ? describe(*aggregation) : std::string("none")) + "; only \"latest\", \"max\" and \"count\" are supported");
         return;
     }
     const auto* type = definition.Find("dataType");
@@ -383,8 +419,31 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules) {
     } else if (named(type, "int32")) {
         stat.type = StatType::Int32;
         stat.maximum = INT32_MAX;
+    } else if (named(type, "enum") || named(type, "enumSet") || named(type, "enumStatusSet")) {
+        stat.type = StatType::UInt64;
+        stat.maximum = UINT64_MAX;
+        stat.enumScalar = named(type, "enum");
+        stat.enumSet = named(type, "enumSet");
+        stat.statusSet = named(type, "enumStatusSet");
+        const auto* enumDefinition = definition.Find("enumDefinition");
+        const auto* enumId = enumDefinition != nullptr && enumDefinition->kind == Json::Kind::Object ? enumDefinition->Find("enumId") : nullptr;
+        const auto id = enumId != nullptr ? enumId->Unsigned() : std::nullopt;
+        const auto found = id ? enums.find(*id) : enums.end();
+        if (!id || found == enums.end()) {
+            rules.skipped.push_back(name + " has no enumDefinition that names a known enumId");
+            return;
+        }
+        stat.enumValues = found->second;
     } else {
-        rules.skipped.push_back(name + " has dataType " + (type != nullptr ? describe(*type) : std::string("none")) + "; only \"uint32\", \"uint64\" and \"int32\" are supported");
+        rules.skipped.push_back(name + " has dataType " + (type != nullptr ? describe(*type) : std::string("none")) + "; only \"uint32\", \"uint64\", \"int32\", \"enum\", \"enumSet\" and \"enumStatusSet\" are supported");
+        return;
+    }
+    if ((stat.aggregation == StatAggregation::Collection || stat.aggregation == StatAggregation::EachLatest) && !stat.enumSet && !stat.statusSet) {
+        rules.skipped.push_back(name + " has aggregation \"" + (stat.aggregation == StatAggregation::Collection ? "collection" : "eachLatest") + "\" for a non-enum data type");
+        return;
+    }
+    if (stat.enumScalar && (stat.aggregation == StatAggregation::Max || stat.aggregation == StatAggregation::Count)) {
+        rules.skipped.push_back(name + " has aggregation \"" + (stat.aggregation == StatAggregation::Max ? "max" : "count") + "\" for a scalar enum data type");
         return;
     }
     if (const auto* minimum = definition.Find("minValue")) {
@@ -404,7 +463,7 @@ void readStat(const Json& definition, std::size_t index, StatRules& rules) {
         stat.maximum = *value;
     }
     stat.initial = stat.minimum;
-    if (const auto* initial = definition.Find("initialValue"); initial != nullptr && stat.aggregation == StatAggregation::Max) {
+    if (const auto* initial = definition.Find("initialValue"); initial != nullptr && stat.aggregation != StatAggregation::Latest) {
         const auto value = initial->Unsigned();
         if (!value || *value < stat.minimum || *value > stat.maximum) {
             rules.skipped.push_back(name + " has initialValue " + describe(*initial) + ", which is not from its minValue to its maxValue");
@@ -465,7 +524,16 @@ void readRule(const Json& rule, std::size_t index, const StatLabels& labels, Sta
         }
         filter = StatFilter{*filterPath, filterValue.value_or(0), filterBound};
     }
+    StatConvert convert = StatConvert::None;
     for (const auto& member : action->members) {
+        if (member.first == "convert") {
+            if (member.second.kind != Json::Kind::String || (member.second.text != "default" && member.second.text != "reverse")) {
+                rules.skipped.push_back(where + " for " + event->text + " has convert " + describe(member.second) + "; only \"default\" and \"reverse\" are supported");
+                return;
+            }
+            convert = member.second.text == "default" ? StatConvert::Default : StatConvert::Reverse;
+            continue;
+        }
         if (member.first != "input" && member.first != "output") {
             rules.skipped.push_back(where + " for " + event->text + " has unsupported action member " + quotedMember(member.first) + "; only direct property copies are supported");
             return;
@@ -490,6 +558,10 @@ void readRule(const Json& rule, std::size_t index, const StatLabels& labels, Sta
         rules.skipped.push_back(where + " for " + event->text + " writes stat " + std::to_string(*statId) + ", which has no supported definition");
         return;
     }
+    if (convert == StatConvert::Reverse && !rules.stats.at(*statId).enumSet && !rules.stats.at(*statId).statusSet) {
+        rules.skipped.push_back(where + " for " + event->text + " has convert \"reverse\" for a stat that is not an enum set");
+        return;
+    }
     for (const std::string_view key : {"statName", "sourceId"}) {
         const auto* label = output->Find(key);
         if (label == nullptr) continue;
@@ -502,11 +574,15 @@ void readRule(const Json& rule, std::size_t index, const StatLabels& labels, Sta
     }
     const auto* input = action->Find("input");
     const auto path = input != nullptr && input->kind == Json::Kind::String ? propertyPath(input->text) : std::nullopt;
+    if (!input && rules.stats.at(*statId).aggregation == StatAggregation::Count) {
+        rules.events[event->text].push_back({{}, *statId, std::move(filter)});
+        return;
+    }
     if (!path) {
         rules.skipped.push_back(where + " for " + event->text + " reads " + (input != nullptr ? describe(*input) : std::string("no input")) + "; only \"$.name\" property paths are supported");
         return;
     }
-    rules.events[event->text].push_back({*path, *statId, std::move(filter)});
+    rules.events[event->text].push_back({*path, *statId, std::move(filter), convert});
 }
 
 }
@@ -657,8 +733,9 @@ StatRules ParseStatRules(std::string_view ucp) {
     const auto& extractionRules = member(extraction, "statsExtractionRuleArray", Json::Kind::Array, "stats_extraction.json");
     StatRules rules;
     StatLabels labels;
+    const auto enums = readEnums(files);
     for (std::size_t index = 0; index < stats.items.size(); ++index) {
-        readStat(stats.items[index], index, rules);
+        readStat(stats.items[index], index, rules, enums);
         const auto* id = stats.items[index].Find("statId");
         if (const auto statId = id != nullptr ? id->Unsigned() : std::nullopt; statId && rules.stats.contains(*statId)) labels.try_emplace(*statId, &stats.items[index]);
     }

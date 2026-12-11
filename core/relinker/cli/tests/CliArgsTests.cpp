@@ -196,6 +196,8 @@ void executableModules() {
     require(parse({"input.elf", "output.elf"}).executableModules.empty(), "--executable-module has a default");
     const std::string missing = "--executable-module requires a module name";
     expectThrows({"--executable-module"}, missing);
+    expectThrows({"--executable-module", "--windows", "input.elf", "output.exe"}, missing);
+    expectThrows({"--executable-module", "--dry-run", "--windows", "input.elf", "output.exe"}, missing);
     for (const auto* name : {"", "libs/GbxGame", "libs\\GbxGame", "C:GbxGame", "$ORIGIN", "Gbx\nGame", "Gbx\rGame"})
         expectThrows({"--executable-module", name, "input.elf", "output.elf"}, missing);
     expectThrows({"--skip-sce-module", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --skip-sce-module");

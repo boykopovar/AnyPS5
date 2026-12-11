@@ -703,17 +703,18 @@ void UnsupportedStores(AgcDriver::VulkanDevice& device) {
     FillTexture(1u, Format{11u, 2u, 1u});
     FillInput(false);
     const auto initial = Texels;
+    std::vector<std::vector<std::uint32_t>> programs;
     for (const auto opcode : {0x52u, 0x53u, 0x5au, 0x5bu}) {
         const auto dmask = (opcode & 1u) != 0u ? 15u : 3u;
         const auto direct = Run(device, Code(opcode, dmask, false), 0u, 1u, false);
         Require(direct.faults == 0u && direct.tables == 0u, "BY2/BY4 store opcode " + std::to_string(opcode) + " rejected a direct identity-swizzled 2D image");
-        const auto table = Run(device, Code(opcode, dmask, true), 0u);
+        const auto table = Run(device, programs.emplace_back(Code(opcode, dmask, true)), 0u);
         Require(table.log.find("image table:") != std::string::npos, "BY2/BY4 store opcode " + std::to_string(opcode) + " through an image table was not poisoned:\n" + table.log);
         Require(Texels == initial, "BY2/BY4 store through an image table modified an image");
     }
     SetEntry(0u, Descriptor(0u, Format{5u, 1u, 1u}));
     for (const auto opcode : {0x76u, 0x77u, 0x79u, 0x7au}) {
-        const auto poisoned = Run(device, Code(opcode, 1u, true), 0u);
+        const auto poisoned = Run(device, programs.emplace_back(Code(opcode, 1u, true)), 0u);
         Require(poisoned.faults != 0u && poisoned.log.find("image table:") != std::string::npos, "PCK store opcode " + std::to_string(opcode) + " through an image table was not poisoned");
         Require(Texels == initial, "PCK store opcode " + std::to_string(opcode) + " through an image table modified an image");
     }

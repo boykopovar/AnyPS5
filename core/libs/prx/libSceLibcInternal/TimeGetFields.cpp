@@ -956,13 +956,13 @@ void InitWideTimeGetFacet(GuestLocale::Facet* self, std::size_t refs, const char
 }
 
 void ConstructWideTimeGetFacet(GuestLocale::Facet* self, const char* localeName, std::size_t refs, const char* caller) {
-    RequireArgument(self != nullptr, caller);
+    if (self == nullptr) GuestFault_nid_no_patch(caller);
     ScopedClassicLocinfo locinfo(localeName);
     InitWideTimeGetFacet(self, refs, caller);
 }
 
 void ConstructWideTimeGetFromLocinfo(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs, const char* caller) {
-    RequireArgument(self != nullptr && info != nullptr, caller);
+    if (self == nullptr || info == nullptr) GuestFault_nid_no_patch(caller);
     InitWideTimeGetFacet(self, refs, caller);
 }
 
@@ -1016,7 +1016,7 @@ std::size_t APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIw
 }
 
 void APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED2Ev_nid_postfix(GuestLocale::Facet* self) {
-    RequireArgument(self != nullptr, __func__);
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev_nid_postfix(GuestLocale::Facet* self) {
@@ -1024,11 +1024,11 @@ void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED0Ev
 }
 
 void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED2Ev_nid_postfix(GuestLocale::Facet* self) {
-    RequireArgument(self != nullptr, __func__);
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    RequireArgument(self != nullptr, __func__);
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     ScopedClassicLocinfo locinfo("C");
     InitTimePutCharFacet(self, refs);
 }
@@ -1039,7 +1039,7 @@ void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ER
 }
 
 void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    RequireArgument(self != nullptr, __func__);
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     ScopedClassicLocinfo locinfo("C");
     InitTimePutCharFacet(self, refs);
 }
@@ -1054,12 +1054,12 @@ void APS5_VABI _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev
 }
 
 void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    RequireArgument(self != nullptr, __func__);
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     Store(self, GuestLocale::Facet{&g_timePutWideVtable.facet, static_cast<std::uint32_t>(refs), 0}, __func__, "facet");
 }
 
 void APS5_VABI _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    RequireArgument(self != nullptr, __func__);
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     Store(self, GuestLocale::Facet{&g_timePutWideVtable.facet, static_cast<std::uint32_t>(refs), 0}, __func__, "facet");
 }
 

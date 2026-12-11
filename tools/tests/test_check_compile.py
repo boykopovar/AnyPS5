@@ -415,6 +415,30 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("src/foo.cpp:1:1: error: no", result.stderr)
 
+    def test_a_symlinked_source_matches_direct_compiler_invocation(self):
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not compiler:
+            self.skipTest("requires GCC or Clang")
+        source = self.source("src/unit.c", '#include "local.h"\nint value = LOCAL;\n')
+        self.source("overlay/local.h", "#define LOCAL 1\n")
+        alias = self.root / "overlay" / "unit.c"
+        try:
+            alias.symlink_to(source)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"symbolic links are unavailable: {error}")
+        for operand in (str(alias), os.path.relpath(alias, self.build)):
+            with self.subTest(operand=operand):
+                self.manifest([{"directory": str(self.build), "file": str(alias),
+                                "arguments": [compiler, "-c", operand, "-o", "unit.o"]}])
+                direct = subprocess.run([compiler, "-fsyntax-only", operand], cwd=self.build,
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace")
+                result = self.tool("overlay/unit.c")
+                self.assertEqual(result.returncode, direct.returncode, result.stdout + result.stderr + direct.stderr)
+                if direct.returncode == 0:
+                    self.assertIn("1 translation units compile", result.stdout)
+                else:
+                    self.assertIn(direct.stderr, result.stderr)
+
     def test_symbolic_link_loops_are_reported_without_a_traceback(self):
         loop = self.root / "loop.cpp"
         other = self.root / "other.cpp"
@@ -941,6 +965,57 @@ class CheckCompileOutputTests(CheckCompileFixture):
         result = self.tool("--build", name, "unit.c")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("1 translation units compile", result.stdout)
+
+    def test_cmake_ninja_fallback_ignores_custom_commands(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        ninja, compiler = Path(ninja).as_posix(), Path(compiler).as_posix()
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(CustomRuleFilter C)
+add_library(unit STATIC unit.c)
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/unit.c" "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/unit.c"
+)
+add_custom_target(custom ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/custom.out")
+""")
+        cases = (
+            ("Ninja", [], 1),
+            ("Ninja Multi-Config", ["-DCMAKE_CONFIGURATION_TYPES=Debug;Release"], 2),
+        )
+        for generator, options, expected in cases:
+            with self.subTest(generator=generator):
+                unit = self.source("unit.c", "int x;\n")
+                build = self.build / generator
+                custom_output = build / "custom.out"
+                subprocess.run([cmake, "-S", str(self.root), "-B", str(build), "-G", generator,
+                                f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                                "-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF", *options], check=True, capture_output=True)
+                self.assertFalse((build / "compile_commands.json").exists())
+                self.assertFalse(custom_output.exists())
+
+                planned = self.tool("--build", str(build), "--dry-run", "unit.c")
+                self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+                result, = json.loads(planned.stdout)["translation_units"]
+                self.assertEqual(Path(result["source"]), unit)
+                self.assertEqual(len(result["commands"]), expected)
+                for command in result["commands"]:
+                    self.assertIn("-fsyntax-only", command["arguments"])
+                    self.assertFalse(any("custom.out" in argument for argument in command["arguments"]))
+
+                valid = self.tool("--build", str(build), "unit.c")
+                self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+                self.assertFalse(custom_output.exists())
+
+                self.source("unit.c", "#error cmake_custom_rule_regression\n")
+                invalid = self.tool("--build", str(build), "unit.c")
+                self.assertEqual(invalid.returncode, 1, invalid.stdout + invalid.stderr)
+                self.assertIn("cmake_custom_rule_regression", invalid.stderr)
+                self.assertFalse(custom_output.exists())
 
     def test_windows_ninja_output_is_decoded_in_its_declared_build_file_encoding(self):
         cases = (("Build file encoding: UTF-8\n", 0, "utf-8"), ("Build file encoding: ANSI\n", 0, "mbcs"),

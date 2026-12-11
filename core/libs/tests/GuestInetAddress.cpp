@@ -169,6 +169,22 @@ int main() {
         }
         Require(false, what);
     };
+    auto faults = [](auto&& call, const char* exportName, const char* what) {
+        errno = 71;
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            Require(message.starts_with(exportName) && message.find("faults on") != std::string::npos && errno == 71, what);
+            return;
+        }
+        Require(false, what);
+    };
+    std::uint32_t nullOut = 0x5a5a5a5a;
+    faults([&] { inet_aton_nid_postfix(nullptr, &nullOut); }, "inet_aton_nid_postfix", "inet_aton null text faults");
+    Require(nullOut == 0x5a5a5a5a, "inet_aton null text preserves out");
+    faults([&] { inet_addr_nid_postfix(nullptr); }, "inet_aton_nid_postfix", "inet_addr null text faults in inet_aton");
+
     const auto* badText = reinterpret_cast<const char*>(std::uintptr_t{0x10});
     std::uint32_t out = 0x5a5a5a5a;
     rejectsRuntime([&] { inet_aton_nid_postfix(badText, &out); }, "inet_aton unreadable text");

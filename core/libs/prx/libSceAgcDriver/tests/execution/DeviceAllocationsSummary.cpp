@@ -393,6 +393,19 @@ void StagedRun(const std::array<std::uint32_t*, 4>& staged) {
     }
 }
 
+AllocationCounts ShadowsOnceOneReleased(const AgcDriver::Allocations& before) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto settled = [](const AllocationCounts& counts) {
+        return counts.frees != 0 && counts.allocatedBytes == counts.allocations * BufferBytes && counts.freedBytes == counts.frees * BufferBytes;
+    };
+    auto shadows = Delta(before, AllocationPool::StagingShadow);
+    while (!settled(shadows) && shadows.allocations != 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        shadows = Delta(before, AllocationPool::StagingShadow);
+    }
+    return shadows;
+}
+
 std::array<std::uint32_t*, 4> NewBlocks() {
     std::array<std::uint32_t*, 4> blocks{};
     for (auto& block : blocks) block = NewBlock();
@@ -413,7 +426,7 @@ int Staging() {
     Check(PerformanceTrace::Recording(), "the first present did not open the window");
     const auto before = PerformanceTrace::AllocationTotals();
     StagedRun(staged);
-    const auto shadows = Delta(before, AllocationPool::StagingShadow);
+    const auto shadows = ShadowsOnceOneReleased(before);
     Check(shadows.allocations >= StoreCodes.size(), "a run that staged the written buffers of four builds made fewer than four staging shadows: " + Describe(shadows));
     Check(shadows.allocatedBytes == shadows.allocations * BufferBytes && shadows.freedBytes == shadows.frees * BufferBytes, "staging shadows of the 256-byte written buffers were not counted at their size: " + Describe(shadows));
     Check(shadows.frees != 0, "no staging shadow of the run was released inside the window: " + Describe(shadows));

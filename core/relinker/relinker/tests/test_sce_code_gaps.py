@@ -127,6 +127,9 @@ def main():
         for target, flags in TARGETS:
             run(relinker, work, "sce-gap-slot-" + target, executable(SLOT), flags)
             run_module(relinker, work, "sce-module-gap-slot-" + target, module(False), flags)
+            intel_flags = [*flags, "--to-rosetta"] if target == "macos" else [*flags, "--to-intel"]
+            run(relinker, work, "sce-gap-slot-" + target + "-to-intel", executable(SLOT), intel_flags)
+            run_module(relinker, work, "sce-module-gap-slot-" + target + "-to-intel", module(False), intel_flags)
             run(relinker, work, "sce-nested-function-syscall-" + target, nested_executable(), flags,
                 ["Forbidden syscall instruction at code offset 0x1c2"])
             run(relinker, work, "sce-gap-syscall-after-jump-table-" + target, jump_table_executable(), flags,
@@ -172,7 +175,11 @@ def main():
             ["Forbidden syscall instruction at code offset 0x220"])
         run(relinker, work, "sce-function-slot", executable(function=SLOT), [],
             ["Cannot decode instruction", "offset 0x200"])
+        run(relinker, work, "sce-function-slot-to-intel", executable(function=SLOT), ["--to-intel"],
+            ["Cannot decode instruction", "offset 0x200"])
         run(relinker, work, "sysv-gap-slot", executable(SLOT, sce_block=False), [],
+            ["Cannot decode instruction", "offset 0x210"])
+        run(relinker, work, "sysv-gap-slot-to-intel", executable(SLOT, sce_block=False), ["--to-intel"],
             ["Cannot decode instruction", "offset 0x210"])
         run(relinker, work, "sce-gap-instruction-into-function", executable(function=SYSCALL, before_function=b"\x90" * 15 + b"\xb8"), [],
             ["Forbidden syscall instruction at code offset 0x200"])

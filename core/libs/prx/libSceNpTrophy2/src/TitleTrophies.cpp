@@ -161,8 +161,52 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
         const auto& definition = rules.stats.at(rule.statId);
         const auto property = std::find_if(event.properties.begin(), event.properties.end(), [&rule](const NpTrophy2EventProperty& candidate) { return candidate.path == rule.input; });
         const auto where = event.name + " $." + rule.input + " for stat " + std::to_string(rule.statId);
-        if (property == event.properties.end()) {
+        if (definition.enumScalar || definition.enumSet || definition.statusSet) {
+            if (property == event.properties.end()) continue;
+            const auto scalarText = property->raw.empty() ? property->text : property->raw;
+            const auto values = property->items.empty() ? std::vector<std::string>{scalarText} : property->items;
+            std::uint64_t mask = 0;
+            std::uint64_t first = 0;
+            bool firstSet = false;
+            bool failed = false;
+            for (const auto& value : values) {
+                std::optional<std::uint64_t> id;
+                const auto named = definition.enumValues.find(value);
+                if (named != definition.enumValues.end()) id = named->second;
+                else {
+                    std::uint64_t number = 0;
+                    const auto [stop, error] = std::from_chars(value.data(), value.data() + value.size(), number);
+                    if (error == std::errc{} && stop == value.data() + value.size()) id = number;
+                }
+                if (!id || *id >= 64) {
+                    changes.problems.push_back({where, value + " is not an enum value of this statistic"});
+                    failed = true;
+                    break;
+                }
+                if (!firstSet) { first = *id; firstSet = true; }
+                mask |= std::uint64_t{1} << *id;
+            }
+            if (failed) continue;
+            if (definition.enumScalar) {
+                stats.Set(userId, serviceLabel, rule.statId, first);
+                changes.updates.push_back({rule.statId, first, rule.input});
+                continue;
+            }
+            const auto current = stats.Value(userId, serviceLabel, rule.statId).value_or(definition.initial);
+            std::uint64_t next = mask;
+            if (definition.aggregation == StatAggregation::Collection) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
+            else if (definition.aggregation == StatAggregation::EachLatest) next = rule.convert == StatConvert::Reverse ? current & ~mask : current | mask;
+            stats.Set(userId, serviceLabel, rule.statId, next);
+            changes.updates.push_back({rule.statId, next, rule.input});
+            continue;
+        }
+        if (definition.aggregation == StatAggregation::Count && (rule.input.empty() || (property != event.properties.end() && property->scalar))) {
+            const auto value = stats.Increment(userId, serviceLabel, rule.statId, definition.initial, definition.maximum);
+            changes.updates.push_back({rule.statId, value, rule.input});
+        } else if (property == event.properties.end()) {
             changes.problems.push_back({where, "the event has no such property"});
+        } else if (definition.aggregation == StatAggregation::Count) {
+            changes.problems.push_back({where, property->text + " is not a scalar property"});
         } else if (!property->value) {
             changes.problems.push_back({where, property->text + " is not an unsigned integer"});
         } else if (*property->value < definition.minimum || *property->value > definition.maximum) {

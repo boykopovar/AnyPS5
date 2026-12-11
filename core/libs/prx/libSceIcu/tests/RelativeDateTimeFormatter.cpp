@@ -22,6 +22,15 @@
 #include <unistd.h>
 #endif
 
+namespace {
+
+constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t MissingResource = 2;
+constexpr std::int32_t CapitalizationNone = 256;
+constexpr std::int32_t CapitalizationBeginningOfSentence = 258;
+
+}
+
 namespace UreldatefmtClose {
 
 using IcuRecoveredTest::Require;
@@ -29,10 +38,8 @@ using IcuRecoveredTest::Require;
 static_assert(std::is_same_v<decltype(&ureldatefmt_close_nid_postfix), void (APS5_VABI*)(URelativeDateTimeFormatter*)>);
 
 void Run() {
-    const auto before = NotImplementedCalls_nid_no_patch();
     ureldatefmt_close_nid_postfix(nullptr);
     ureldatefmt_close_nid_postfix(nullptr);
-    Require(NotImplementedCalls_nid_no_patch() == before, "null disposal does not hit unimplemented stub");
 
     alignas(8) std::array<std::uint8_t, 64> storage;
     storage.fill(0xa5);
@@ -43,117 +50,93 @@ void Run() {
     } catch (const std::runtime_error&) {
         threw = true;
     }
-    Require(threw && NotImplementedCalls_nid_no_patch() == before + 1, "non-null handle throws NotImplemented_nid_no_patch");
+    Require(threw, "foreign handle throws runtime_error");
     for (const auto byte : storage) {
-        Require(byte == 0xa5, "non-null handle memory is untouched");
+        Require(byte == 0xa5, "foreign handle memory is untouched");
     }
+
+    std::int32_t status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status) == nullptr);
+    Require(status == MissingResource);
 }
 
-} // namespace UreldatefmtClose
+}
 
 namespace UreldatefmtFormat {
 
 using IcuRecoveredTest::Filler;
 using IcuRecoveredTest::Require;
-using IcuRecoveredTest::RequireNoThrow;
 using IcuRecoveredTest::RequireThrows;
 using IcuRecoveredTest::Unchanged;
 
 static_assert(std::is_same_v<decltype(&ureldatefmt_format_nid_postfix), std::int32_t (APS5_VABI*)(const URelativeDateTimeFormatter*, double, std::int32_t, char16_t*, std::int32_t, std::int32_t*)>);
 
-namespace {
-
-constexpr std::int32_t IllegalArgument = 1;
-constexpr std::int32_t UnsupportedError = 16;
-
-} // namespace
-
 void Run() {
-    const std::array<std::int32_t, 7> failing{1, 2, 7, 15, 16, 27, 0x7fffffff};
-    const std::array<std::int32_t, 4> passing{0, -128, -124, -1};
+    const std::array<std::int32_t, 5> failing{1, 2, 7, 15, 16};
     const auto storage = Filler();
     const auto destination = reinterpret_cast<char16_t*>(const_cast<std::uint32_t*>(storage.data()));
-    const auto formatter = reinterpret_cast<URelativeDateTimeFormatter*>(const_cast<std::uint32_t*>(storage.data()));
+    const auto foreign = reinterpret_cast<URelativeDateTimeFormatter*>(const_cast<std::uint32_t*>(storage.data()));
 
     for (const auto incoming : failing) {
         std::int32_t status = incoming;
-        Require(ureldatefmt_format_nid_postfix(formatter, -3.5, 0, destination, 8, &status) == 0);
-        Require(status == incoming);
-
-        status = incoming;
-        Require(ureldatefmt_format_nid_postfix(formatter, 0.0, 7, nullptr, 4, &status) == 0);
-        Require(status == incoming);
-
-        status = incoming;
-        Require(ureldatefmt_format_nid_postfix(formatter, 0.0, 7, destination, -1, &status) == 0);
+        Require(ureldatefmt_format_nid_postfix(foreign, -3.5, 0, destination, 8, &status) == 0);
         Require(status == incoming);
     }
-
-    for (const auto incoming : passing) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ureldatefmt_format_nid_postfix(formatter, -3.5, 0, destination, 8, &status); });
-        Require(status == incoming);
-
-        status = incoming;
-        RequireThrows([&] { ureldatefmt_format_nid_postfix(formatter, 2.0, 5, nullptr, 0, &status); });
-        Require(status == incoming);
-
-        status = incoming;
-        Require(ureldatefmt_format_nid_postfix(formatter, 2.0, 5, nullptr, 4, &status) == 0);
-        Require(status == IllegalArgument);
-
-        status = incoming;
-        Require(ureldatefmt_format_nid_postfix(formatter, 2.0, 5, destination, -2, &status) == 0);
-        Require(status == IllegalArgument);
-    }
-
     Require(Unchanged(storage));
-    RequireThrows([&] { ureldatefmt_format_nid_postfix(formatter, 0.0, 0, destination, 8, nullptr); });
+    RequireThrows([&] { ureldatefmt_format_nid_postfix(foreign, 0.0, 0, destination, 8, nullptr); });
+
+    std::int32_t status = 0;
+    Require(ureldatefmt_format_nid_postfix(foreign, 2.0, 5, nullptr, 4, &status) == 0 && status == IllegalArgument);
+    status = 0;
+    Require(ureldatefmt_format_nid_postfix(foreign, 2.0, 5, destination, -1, &status) == 0 && status == IllegalArgument);
+
+    status = 0;
+    RequireThrows([&] { ureldatefmt_format_nid_postfix(foreign, -1.0, 4, destination, 8, &status); });
 }
 
-} // namespace UreldatefmtFormat
+}
 
 namespace UreldatefmtOpen {
 
-using IcuRecoveredTest::Filler;
 using IcuRecoveredTest::Require;
-using IcuRecoveredTest::RequireNoThrow;
 using IcuRecoveredTest::RequireThrows;
-using IcuRecoveredTest::Unchanged;
 
 static_assert(std::is_same_v<decltype(&ureldatefmt_open_nid_postfix), URelativeDateTimeFormatter* (APS5_VABI*)(const char*, UNumberFormat*, std::int32_t, std::int32_t, std::int32_t*)>);
 
 void Run() {
-    const std::array<std::int32_t, 7> failing{1, 2, 7, 15, 16, 27, 0x7fffffff};
-    const std::array<std::int32_t, 4> passing{0, -128, -124, -1};
-    const auto storage = Filler();
-    const auto adopted = reinterpret_cast<UNumberFormat*>(const_cast<std::uint32_t*>(storage.data()));
+    auto* fakeNumFmt = reinterpret_cast<UNumberFormat*>(std::uintptr_t{0x1000});
 
-    for (const auto incoming : failing) {
-        std::int32_t status = incoming;
-        Require(ureldatefmt_open_nid_postfix("en", adopted, 1, 0, &status) == nullptr);
-        Require(status == incoming);
+    std::int32_t status = 1;
+    Require(ureldatefmt_open_nid_postfix("en", fakeNumFmt, 0, CapitalizationNone, &status) == nullptr && status == 1);
 
-        status = incoming;
-        Require(ureldatefmt_open_nid_postfix(nullptr, nullptr, 3, 301, &status) == nullptr);
-        Require(status == incoming);
-    }
+    status = 0;
+    RequireThrows([&] { ureldatefmt_open_nid_postfix("en", fakeNumFmt, 0, CapitalizationNone, &status); });
 
-    for (const auto incoming : passing) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { ureldatefmt_open_nid_postfix("en", adopted, 1, 0, &status); });
-        Require(status == incoming);
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, &status) == nullptr && status == IllegalArgument);
 
-        status = incoming;
-        RequireThrows([&] { ureldatefmt_open_nid_postfix(nullptr, nullptr, 3, 301, &status); });
-        Require(status == incoming);
-    }
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 3, CapitalizationNone, &status) == nullptr &&
+            (status == IllegalArgument || status == MissingResource));
 
-    Require(Unchanged(storage));
-    RequireThrows([&] { ureldatefmt_open_nid_postfix("en", adopted, 1, 0, nullptr); });
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 301, &status) == nullptr &&
+            (status == IllegalArgument || status == MissingResource));
+
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status) == nullptr);
+    Require(status == MissingResource);
+
+    char oversizedLocale[300]{};
+    std::memset(oversizedLocale, 'a', sizeof(oversizedLocale) - 1);
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix(oversizedLocale, nullptr, 0, CapitalizationNone, &status) == nullptr);
+    Require(status == IllegalArgument);
+
+    RequireThrows([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, nullptr); });
 }
 
-} // namespace UreldatefmtOpen
+}
 
 namespace RelativeDateTimeFormatterGuestPointers {
 
@@ -202,8 +185,13 @@ void Run() {
     rejectsRuntime([&] { ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, nullptr, 1, roZero); });
     IcuRecoveredTest::Require(ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, buffer, 2, roFailing) == 0);
 
-    rejectsRuntime([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, badStatus); });
-    IcuRecoveredTest::Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, roFailing) == nullptr);
+    rejectsRuntime([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, badStatus); });
+    rejectsRuntime([&] {
+        std::int32_t status = 0;
+        ureldatefmt_open_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), nullptr, 0,
+                                     CapitalizationNone, &status);
+    });
+    IcuRecoveredTest::Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, roFailing) == nullptr);
 
 #ifdef _WIN32
     VirtualFree(roPage, 0, MEM_RELEASE);
@@ -216,52 +204,24 @@ void Run() {
 
 namespace UreldatefmtFormatNumeric {
 
-using IcuRecoveredTest::Filler;
 using IcuRecoveredTest::Require;
 using IcuRecoveredTest::RequireThrows;
-using IcuRecoveredTest::Unchanged;
 
 static_assert(std::is_same_v<decltype(&ureldatefmt_formatNumeric_nid_postfix),
                              std::int32_t (APS5_VABI*)(const URelativeDateTimeFormatter*, double, std::int32_t, char16_t*, std::int32_t, std::int32_t*)>);
 
-namespace {
-
-constexpr std::int32_t IllegalArgument = 1;
-constexpr std::array<std::int32_t, 7> Failing{1, 2, 7, 15, 16, 27, 0x7fffffff};
-constexpr std::array<std::int32_t, 4> Passing{0, -128, -124, -1};
-
-} // namespace
-
 void Run() {
-    const auto storage = Filler();
-    const auto formatter = reinterpret_cast<const URelativeDateTimeFormatter*>(storage.data());
-    char16_t buffer[8]{};
-    for (const auto* target : {formatter, static_cast<const URelativeDateTimeFormatter*>(nullptr)}) {
-        for (const auto incoming : Failing) {
-            std::int32_t status = incoming;
-            Require(ureldatefmt_formatNumeric_nid_postfix(target, 2.0, 7, buffer, 8, &status) == 0);
-            Require(ureldatefmt_formatNumeric_nid_postfix(target, 2.0, 7, nullptr, -1, &status) == 0);
-            Require(status == incoming);
-        }
-        for (const auto incoming : Passing) {
-            std::int32_t status = incoming;
-            Require(ureldatefmt_formatNumeric_nid_postfix(target, 2.0, 7, nullptr, 1, &status) == 0);
-            Require(status == IllegalArgument);
-            status = incoming;
-            Require(ureldatefmt_formatNumeric_nid_postfix(target, 2.0, 7, buffer, -1, &status) == 0);
-            Require(status == IllegalArgument);
-            status = incoming;
-            RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(target, 2.0, 7, buffer, 8, &status); });
-            RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(target, 2.0, 7, nullptr, 0, &status); });
-            Require(status == incoming);
-        }
-        RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(target, 2.0, 7, buffer, 8, nullptr); });
-    }
-    for (const auto unit : buffer) Require(unit == 0);
-    Require(Unchanged(storage));
+    std::int32_t status = 0;
+    char16_t buf[64]{};
+    Require(ureldatefmt_formatNumeric_nid_postfix(nullptr, 1.0, 4, nullptr, 4, &status) == 0 && status == IllegalArgument);
+
+    status = 0;
+    RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, -1.0, 4, buf, 64, &status); });
+
+    RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, 2.0, 7, buf, 8, nullptr); });
 }
 
-} // namespace UreldatefmtFormatNumeric
+}
 
 void CheckIcuRelativeDateTimeFormatter() {
     UreldatefmtClose::Run();

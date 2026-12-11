@@ -40,6 +40,11 @@ static int liveAllocations = 0;
 static int hostBudget = -1;
 static bool hostFailed = false;
 static int liveHostAllocations = 0;
+#ifdef _WIN32
+static constexpr bool hostAllocationsTracked = false;
+#else
+static constexpr bool hostAllocationsTracked = true;
+#endif
 
 void* operator new(std::size_t size) {
     if (hostBudget == 0) {
@@ -231,6 +236,7 @@ static void TestGroups() {
 }
 
 static void TestGroupsHostAllocationFailure() {
+    if (!hostAllocationsTracked) return;
     struct Case {
         const char* list;
         std::vector<std::uint16_t> groups;
@@ -306,7 +312,7 @@ static bool TestAddedGroupNames() {
             }
         }
         Require(liveAllocations == guest);
-        Require(liveHostAllocations == host);
+        Require(!hostAllocationsTracked || liveHostAllocations == host);
         OBJ_cleanup_nid_postfix();
         ERR_clear_error_nid_postfix();
         if (!correct) std::fprintf(stderr, "registered group name %s is incorrectly accepted\n", name);

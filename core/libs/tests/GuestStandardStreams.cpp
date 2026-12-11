@@ -195,7 +195,7 @@ static void CheckUnlockedQueries() {
     Require(fileno_unlocked_nid_postfix(nullptr) == -1);
     bool halted = false;
     std::size_t length = 0;
-    try { fgetln_nid_postfix(&stream, &length); } catch (const std::runtime_error&) { halted = true; }
+    try { fgetln_nid_postfix(&stream, &length); } catch (const std::runtime_error& error) { halted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
     Require(halted);
 }
 
@@ -875,6 +875,8 @@ static int CheckUpdateStandardOutput() {
     Require(PrintStandard("%s", "C") == -1 && *__error_nid_postfix() == 77);
     Require(printf_s_nid_postfix("%s", "D") == -1 && *__error_nid_postfix() == 77);
     Require(wprintf_nid_postfix(u"E") == -1 && *__error_nid_postfix() == 77);
+    Require(printf_nid_postfix("%p", nullptr) == -1 && *__error_nid_postfix() == 77);
+    Require(PrintStandard("%f", 1.0) == -1 && *__error_nid_postfix() == 77);
     Require(ferror_nid_postfix(stream) != 0 && fclose_nid_postfix(stream) == 0);
     Require(CheckFileBytes(filename, "0123456789A\nBCDE", "a+b", true));
     Require(std::filesystem::remove(filename));

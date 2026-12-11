@@ -179,6 +179,7 @@ public:
     Tracker(IrProgram& program, bool bindlessHandles) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles) {
         m_info.buffers.clear();
         m_info.images.clear();
+        m_pairedStoresOnly.clear();
         m_info.samplers.clear();
         m_info.sampledPairs.clear();
         m_info.usesDma = false;
@@ -1768,6 +1769,7 @@ private:
     }
 
     static constexpr std::uint32_t phiSearchDepth = 8u;
+    static constexpr std::uint32_t descriptorDwordDepth = 16u;
     static constexpr std::uint32_t firstLaneMultipleDepth = 32u;
 
     static bool SplittableImageRead(const IrValue& inst) {
@@ -1957,7 +1959,7 @@ private:
         }
         if (value->IsPhi()) {
             IrValue* incoming = PhiIncoming(*value, predecessor);
-            return incoming == nullptr ? nullptr : Rematerialize(incoming, position, emit, phiSearchDepth);
+            return incoming == nullptr ? nullptr : Rematerialize(incoming, position, emit, descriptorDwordDepth);
         }
         std::vector<IrValue*> arguments;
         for (std::size_t index = 0; index < value->ArgumentCount(); index++) {
@@ -2061,7 +2063,7 @@ private:
         for (const IrBlock* arm : arms) {
             for (std::uint32_t slot = 0; slot < handleCount; slot++) {
                 for (std::size_t dword = 0; split[slot] && dword < handles[slot]->ArgumentCount(); dword++) {
-                    if (SubstituteEdge(handles[slot]->Argument(dword), arm, inst, false, phiSearchDepth) == nullptr) {
+                    if (SubstituteEdge(handles[slot]->Argument(dword), arm, inst, false, descriptorDwordDepth) == nullptr) {
                         return false;
                     }
                 }
@@ -2077,7 +2079,7 @@ private:
             conditions.push_back(&EdgeSelector(*block, edges));
         }
         ReplaceWithArmCopies(inst, handles, split, handleCount, conditions, false, [&](std::uint32_t arm, std::uint32_t slot, std::size_t dword) {
-            return SubstituteEdge(handles[slot]->Argument(dword), arms[arm], inst, true, phiSearchDepth);
+            return SubstituteEdge(handles[slot]->Argument(dword), arms[arm], inst, true, descriptorDwordDepth);
         });
         return true;
     }
@@ -2266,7 +2268,7 @@ private:
                 return &m_builder.Constant(DescriptorWeb::foldedArm);
             }
             for (IrValue* value : tuple) {
-                if (Rematerialize(value, position, false, phiSearchDepth) == nullptr) {
+                if (Rematerialize(value, position, false, descriptorDwordDepth) == nullptr) {
                     if (StrictDescriptorWebs()) {
                         return GiveUp(web, "a descriptor dword is not rebuilt from user data, the SRT and uniform operations before the read (" + RebuildBlocker(value, phiSearchDepth) + ")");
                     }
@@ -2472,7 +2474,7 @@ private:
             conditions.push_back(EmitBefore(inst, IrOpcode::IEqual32, IrType::Bool, compare));
         }
         ReplaceWithArmCopies(inst, handles, split, handleCount, conditions, true, [&](std::uint32_t arm, std::uint32_t slot, std::size_t dword) {
-            return Rematerialize(web.arms[arm][offsets[slot] + dword], inst, true, phiSearchDepth);
+            return Rematerialize(web.arms[arm][offsets[slot] + dword], inst, true, descriptorDwordDepth);
         });
     }
 
@@ -3007,7 +3009,9 @@ private:
         for (std::uint32_t i = 0; i < m_info.images.size(); i++) {
             auto& image = m_info.images[i];
             if (SameImageKey(image, key)) {
-                Merge(image, memory, op, pc);
+                bool pairedStoresOnly = m_pairedStoresOnly[i];
+                Merge(image, memory, op, pc, pairedStoresOnly);
+                m_pairedStoresOnly[i] = pairedStoresOnly;
                 return i;
             }
         }
@@ -3019,22 +3023,27 @@ private:
         image.volumeArraySampleCompatible = true;
         image.firstUsePc = pc;
         image.optionalDescriptor = memory.descriptorWebArm;
-        Merge(image, memory, op, pc);
+        bool pairedStoresOnly = false;
+        Merge(image, memory, op, pc, pairedStoresOnly);
         m_info.images.push_back(image);
+        m_pairedStoresOnly.push_back(pairedStoresOnly);
         return static_cast<std::uint32_t>(m_info.images.size() - 1);
     }
 
-    static void Merge(ImageResource& image, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc) {
+    static void Merge(ImageResource& image, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc, bool& pairedStoresOnly) {
         image.optionalDescriptor = image.optionalDescriptor && memory.descriptorWebArm;
         const auto access = ImageOpcodeInfoOf(op).access;
         if (memory.imagePacked && op != IrOpcode::ImageRead && op != IrOpcode::ImageWrite) image.tableOperation = TableOperation::Unsupported;
         const bool atomic = access == ImageAccess::Atomic;
         const bool write = access == ImageAccess::Write || atomic;
         const bool atomic64 = IsImageAtomic64Opcode(op);
-        if ((image.read || image.written) && image.atomic64 != atomic64) {
+        const bool pairedStore = op == IrOpcode::ImageWrite && memory.dmask == 3u && memory.dataBits == 32u && !memory.imagePacked && memory.imageByElements == 0u;
+        const bool first = !image.read && !image.written;
+        if (!first && image.atomic64 != atomic64 && !(image.atomic64 ? pairedStore : pairedStoresOnly)) {
             throw std::runtime_error("an image accessed by 64-bit atomics is also accessed in another way");
         }
-        image.atomic64 = atomic64;
+        pairedStoresOnly = (first || pairedStoresOnly) && pairedStore;
+        image.atomic64 = image.atomic64 || atomic64;
         image.firstUsePc = std::min(image.firstUsePc, pc);
         image.read = image.read || !write || atomic;
         image.written = image.written || write;
@@ -3284,6 +3293,7 @@ private:
 
     IrProgram& m_program;
     ShaderInfo m_info;
+    std::vector<bool> m_pairedStoresOnly;
     IrBuilder m_builder;
     bool m_bindlessHandles = false;
     std::map<IrValue*, std::vector<IrValue*>> m_directSamplerWords;

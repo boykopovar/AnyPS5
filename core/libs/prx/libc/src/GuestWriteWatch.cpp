@@ -798,6 +798,29 @@ public:
         return true;
     }
 
+    int TrapProtection(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
+        *runEnd = limit;
+        if (!_trapping.load(std::memory_order_acquire)) return -1;
+        const auto page = pageStart(address);
+        const std::lock_guard lock(_lock);
+        if (!closed(page)) {
+            for (const auto& trap : _traps) {
+                for (auto at = std::max(trap.first, page); at < trap.last && at < *runEnd; at += PageBytes) {
+                    if (trap.open[(at - trap.first) / PageBytes] == 0) {
+                        *runEnd = at;
+                        break;
+                    }
+                }
+            }
+            return -1;
+        }
+        const bool known = protectionIs(page, page + PageBytes, PROT_READ | PROT_WRITE);
+        auto end = page + PageBytes;
+        while (end < limit && closed(end) && protectionIs(end, end + PageBytes, PROT_READ | PROT_WRITE) == known) end += PageBytes;
+        *runEnd = std::min(end, limit);
+        return known ? PROT_READ | PROT_WRITE : -1;
+    }
+
 private:
     static constexpr std::size_t ResolveSlots = 32;
     static constexpr unsigned UntrappedRetries = 16;
@@ -2562,6 +2585,8 @@ int GuestWriteWatchProtect_nid_postfix(void* pointer, std::size_t bytes, int pro
 int GuestWriteWatchProtection_nid_postfix(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* runEnd) {
 #if defined(__APPLE__)
     return Watch::Get().Protection(address, limit, runEnd);
+#elif defined(APS5_LINUX_READ_TRAPS)
+    return ReadTraps::Get().TrapProtection(address, limit, runEnd);
 #else
     static_cast<void>(address);
     *runEnd = limit;

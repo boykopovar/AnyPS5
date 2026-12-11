@@ -99,7 +99,9 @@ TrophyPackage ParseTrophyPackage(std::string_view ucp, std::string_view language
 
 enum class StatType { UInt32, UInt64, Int32 };
 
-enum class StatAggregation { Latest, Max };
+enum class StatAggregation { Latest, Max, Count, Collection, EachLatest };
+
+enum class StatConvert { None, Default, Reverse };
 
 struct StatDefinition {
     StatType type = StatType::UInt64;
@@ -107,6 +109,10 @@ struct StatDefinition {
     std::uint64_t minimum = 0;
     std::uint64_t maximum = UINT64_MAX;
     std::uint64_t initial = 0;
+    bool enumScalar = false;
+    bool enumSet = false;
+    bool statusSet = false;
+    std::map<std::string, std::uint64_t> enumValues;
 };
 
 struct StatFilter {
@@ -119,6 +125,7 @@ struct StatRule {
     std::string input;
     std::uint64_t statId = 0;
     std::optional<StatFilter> filter;
+    StatConvert convert = StatConvert::None;
 };
 
 struct StatRules {

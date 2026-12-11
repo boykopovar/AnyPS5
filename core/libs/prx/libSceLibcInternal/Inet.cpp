@@ -84,7 +84,7 @@ std::string CopyGuestText(const char* text, const char* caller) {
 extern "C" {
 
 int APS5_VABI inet_aton_nid_postfix(const char* text, std::uint32_t* address) {
-    if (text == nullptr) throw std::invalid_argument("inet_aton: null text");
+    if (text == nullptr) GuestFault_nid_no_patch(__func__);
     const std::string copied = CopyGuestText(text, __func__);
     const char* cursor = copied.c_str();
     std::uint64_t value = 0;

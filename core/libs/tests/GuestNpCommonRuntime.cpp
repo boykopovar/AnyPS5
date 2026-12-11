@@ -1841,6 +1841,18 @@ void TestJid() {
         "a refused jid is cleared");
     Require(sceNpUtilParseJid(&jid, nullptr, buffer, sizeof(buffer), &length) == NpUtilInvalid, "parsing needs text");
     Require(sceNpUtilParseJid(&jid, "a@b", nullptr, 0, nullptr) == NpUtilInvalid, "parsing needs a buffer or a length");
+    errno = 71;
+    Require(sceNpUtilParseJid(&jid, reinterpret_cast<const char*>(0x10), buffer, sizeof(buffer), &length) == NpUtilInvalid && errno == 71,
+        "unreadable jid text is refused and errno is kept");
+    Require(sceNpUtilParseJid(reinterpret_cast<NpJid*>(0x10), "a@b", buffer, sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", reinterpret_cast<char*>(0x10), sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", buffer, sizeof(buffer), reinterpret_cast<std::size_t*>(0x10)) == NpUtilInvalid && errno == 71,
+        "an unwritable jid, buffer or length is refused");
+    alignas(4096) static char pages[8192];
+    std::memcpy(pages + 4090, "user@dom/res", 13);
+    Require(sceNpUtilParseJid(&jid, pages + 4090, buffer, sizeof(buffer), &length) == 0 && Equals(jid.user, "user") && Equals(jid.domain, "dom")
+            && Equals(jid.resource, "res") && length == 13,
+        "jid text across a page boundary is read whole");
 
     NpIdFull npId{};
     std::memset(&npId, 0xCC, sizeof(npId));
@@ -2076,6 +2088,15 @@ void TestUtilGuestPointers() {
         "a source larger than one chunk is encoded whole");
     Require(sceNpUtilHttpUrlEncode(nullptr, 0, page.End() - 2, SIZE_MAX, &length) == NpUtilInvalid,
         "an oversized source length is refused without allocating it");
+    std::uint32_t encodeSize = 71;
+    errno = 71;
+    Require(sceNpJwsHs256GetEncodeSize(4, &encodeSize) == 0 && encodeSize == 0x66 && errno == 71, "a writable encode size is stored and keeps errno");
+    Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(0x10)) == NpUtilInvalid && errno == 71,
+        "an unmapped encode size is refused and keeps errno");
+    GuardedPage readOnly;
+    readOnly.ReadOnly();
+    Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(readOnly.End() - sizeof(std::uint32_t))) == NpUtilInvalid && errno == 71,
+        "a read-only encode size is refused and keeps errno");
 }
 
 void TestGuestHexPointers() {

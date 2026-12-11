@@ -497,6 +497,8 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
     voice.peakMeterCursor = (voice.peakMeterCursor + 1) % blocks;
     voice.peakMeterCount = std::min<std::uint32_t>(voice.peakMeterCount + 1, blocks);
     float height = 0.0f;
+    const bool customMastering = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING;
+    if (customMastering) voice.masteringChannelPeaks.resize(voice.channels);
     for (std::uint32_t channel = 0; channel < voice.channels; channel++) {
         float channelPeak = 0.0f;
         if (voice.peakMeterMode == 1) {
@@ -507,6 +509,7 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
             for (std::uint32_t block = 0; block < voice.peakMeterCount; block++) channelPeak += voice.peakMeterHistory[channel][block];
             channelPeak = std::sqrt(channelPeak / static_cast<float>(voice.peakMeterCount * grain));
         }
+        if (customMastering) voice.masteringChannelPeaks[channel] = channelPeak;
         height = std::max(height, channelPeak);
     }
     voice.peakHeight = height;
@@ -544,7 +547,7 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
         Ngs2ProcessLegacyUserFx(voice, grain, systemRate);
         Ngs2ProcessUserFx(voice, grain, systemRate);
         Ngs2ApplyVoiceGain(voice, grain);
-        Ngs2UpdatePeakMeter(voice, grain);
+        if (voice.rack->rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING) Ngs2UpdatePeakMeter(voice, grain);
     }
     if (voice.samples.size() != static_cast<std::size_t>(grain) * voice.channels) voice.samples.assign(static_cast<std::size_t>(grain) * voice.channels, 0.0f);
     voice.rendered = true;
@@ -742,6 +745,7 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             voice.decodePendingAtGrain = Ngs2DecodePending(voice);
             voice.rendered = false;
             Ngs2PublishSamplerState(voice);
+            if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) voice.publishedMasteringChannelPeaks = voice.masteringChannelPeaks;
             voices.push_back(&voice);
         }
     }

@@ -43,9 +43,16 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/submodule-gitdirs.tar" ]; then tar -xf "$RUNNER_TEMP/submodule-gitdirs.tar"; fi
           git submodule update --init --recursive --depth 1 --jobs 8
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
-        run: tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
-      - if: steps.submodule-cache.outputs.cache-hit != 'true'
+      - id: submodule-snapshot
+        if: steps.submodule-cache.outputs.cache-hit != 'true'
+        run: |
+          if tar -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$RUNNER_TEMP/submodule-gitdirs.tar" || true
+            echo "::warning::Submodule cache snapshot was not saved"
+          fi
+      - if: steps.submodule-snapshot.outputs.ready == 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:

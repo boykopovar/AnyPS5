@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ShaderRecompiler
 {
@@ -224,7 +225,12 @@ void DefineInputs(SpirvEmitterState& state) {
     }
     if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
-        if (std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
+        if (state.splitWaves > 1u) {
+            std::erase_if(state.inputs, [](const SpirvInputBinding& input) {
+                return input.kind == StageInputKind::GlobalInvocationId;
+            });
+        }
+        if (state.splitWaves > 1u || std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
             return input.kind == StageInputKind::GlobalInvocationId;
         })) {
             addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");

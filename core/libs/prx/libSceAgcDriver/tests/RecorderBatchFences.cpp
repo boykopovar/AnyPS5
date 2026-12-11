@@ -6,12 +6,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -39,9 +41,11 @@ void Expect(Mode mode, bool condition, const std::string& what) {
 
 struct Entry {
     VkFence fence = VK_NULL_HANDLE;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
     std::uint64_t signal = 0;
     bool held = false;
     bool done = false;
+    bool handled = false;
 };
 
 struct MockDevice {
@@ -67,6 +71,12 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    bool lateHandlers = false;
+    std::map<VkQueryPool, VkCommandBuffer> poolWriters;
+    std::set<VkQueryPool> occlusionPools;
+    std::uint64_t poolsCreated = 0;
+    std::uint64_t poolsDestroyed = 0;
+    std::uint64_t poolsFreedEarly = 0;
 };
 
 MockDevice mock;
@@ -76,10 +86,21 @@ bool Owner() {
     return std::this_thread::get_id() == mock.owner;
 }
 
+void RunHandlers(Entry& entry) {
+    entry.handled = true;
+    if (entry.fence != VK_NULL_HANDLE) mock.signaled.at(entry.fence) = true;
+}
+
 void Finish(Entry& entry) {
     entry.done = true;
-    if (entry.fence != VK_NULL_HANDLE) mock.signaled.at(entry.fence) = true;
     if (entry.signal != 0) mock.timelineValue = std::max(mock.timelineValue, entry.signal);
+    if (!mock.lateHandlers) RunHandlers(entry);
+}
+
+bool WriterUnhandled(VkQueryPool pool) {
+    const auto writer = mock.poolWriters.find(pool);
+    if (writer == mock.poolWriters.end()) return false;
+    return std::any_of(mock.queue.begin(), mock.queue.end(), [&](const Entry& entry) { return entry.commands == writer->second && !entry.handled; });
 }
 
 void CompleteUntil(const std::function<bool(const Entry&)>& reached) {
@@ -142,6 +163,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitForFences(VkDevice, std::uint32_t, const 
     if (mock.waitResult != VK_SUCCESS) return mock.waitResult;
     const auto fence = fences[0];
     if (!mock.signaled.at(fence)) CompleteUntil([&](const Entry& entry) { return entry.fence == fence; });
+    for (auto& entry : mock.queue) {
+        if (!entry.done) break;
+        if (entry.handled) continue;
+        RunHandlers(entry);
+        if (entry.fence == fence) break;
+    }
     return mock.signaled.at(fence) ? VK_SUCCESS : VK_TIMEOUT;
 }
 
@@ -178,6 +205,10 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphor
 
 VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, std::uint64_t) {
     if (!Owner()) {
+        {
+            std::lock_guard lock(mockLock);
+            if (mock.timelineValue >= info->pValues[0]) return VK_SUCCESS;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return VK_TIMEOUT;
     }
@@ -202,6 +233,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
     if (mock.submitResult != VK_SUCCESS) return mock.submitResult;
     Entry entry;
     entry.fence = fence;
+    entry.commands = submissions[0].pCommandBuffers[0];
     entry.held = submissions[0].waitSemaphoreCount != 0;
     if (submissions[0].signalSemaphoreCount != 0) {
         const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfoKHR*>(submissions[0].pNext);
@@ -220,9 +252,44 @@ VKAPI_ATTR VkResult VKAPI_CALL mockDeviceWaitIdle(VkDevice) {
 
 VKAPI_ATTR void VKAPI_CALL mockCmdUpdateBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
-VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer, VkQueryPool, std::uint32_t, VkQueryControlFlags) {}
+VKAPI_ATTR void VKAPI_CALL mockCmdBeginQuery(VkCommandBuffer commands, VkQueryPool pool, std::uint32_t, VkQueryControlFlags) {
+    std::lock_guard lock(mockLock);
+    mock.poolWriters[pool] = commands;
+}
+
 VKAPI_ATTR void VKAPI_CALL mockCmdEndQuery(VkCommandBuffer, VkQueryPool, std::uint32_t) {}
-VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t) {}
+
+VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool pool, std::uint32_t, std::uint32_t) {
+    std::lock_guard lock(mockLock);
+    if (WriterUnhandled(pool)) ++mock.poolsFreedEarly;
+}
+
+VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t) {
+    std::lock_guard lock(mockLock);
+    mock.poolWriters[pool] = commands;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mockCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo* info, const VkAllocationCallbacks*, VkQueryPool* pool) {
+    std::lock_guard lock(mockLock);
+    *pool = reinterpret_cast<VkQueryPool>(mock.next++);
+    if (info->queryType == VK_QUERY_TYPE_OCCLUSION) mock.occlusionPools.insert(*pool);
+    ++mock.poolsCreated;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL mockDestroyQueryPool(VkDevice, VkQueryPool pool, const VkAllocationCallbacks*) {
+    std::lock_guard lock(mockLock);
+    if (WriterUnhandled(pool)) ++mock.poolsFreedEarly;
+    ++mock.poolsDestroyed;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mockGetQueryPoolResults(VkDevice, VkQueryPool pool, std::uint32_t, std::uint32_t, std::size_t dataSize, void* data, VkDeviceSize, VkQueryResultFlags) {
+    std::lock_guard lock(mockLock);
+    if (mock.occlusionPools.count(pool) == 0) return VK_NOT_READY;
+    std::memset(data, 0, dataSize);
+    return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL mockCmdCopyQueryPoolResults(VkCommandBuffer, VkQueryPool, std::uint32_t, std::uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*) {}
@@ -250,6 +317,10 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkCmdBeginQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBeginQuery)},
         {"vkCmdEndQuery", reinterpret_cast<PFN_vkVoidFunction>(mockCmdEndQuery)},
         {"vkCmdResetQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockCmdResetQueryPool)},
+        {"vkCmdWriteTimestamp", reinterpret_cast<PFN_vkVoidFunction>(mockCmdWriteTimestamp)},
+        {"vkCreateQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockCreateQueryPool)},
+        {"vkDestroyQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockDestroyQueryPool)},
+        {"vkGetQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(mockGetQueryPoolResults)},
         {"vkCmdCopyQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(mockCmdCopyQueryPoolResults)},
         {"vkCmdBindPipeline", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBindPipeline)},
         {"vkCmdPushConstants", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPushConstants)},
@@ -259,11 +330,12 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
     return it == table.end() ? nullptr : it->second;
 }
 
-Context mockContext() {
+Context mockContext(VkDriverId driver) {
     Context context{};
     context.device = reinterpret_cast<VkDevice>(mock.next++);
     context.queue = reinterpret_cast<VkQueue>(mock.next++);
     context.deviceProc = mockProc;
+    context.queryBatchesNeedFence = QueryBatchesNeedFence(driver);
     return context;
 }
 
@@ -300,8 +372,8 @@ void Begin(Mode mode) {
     SetBatchFences(mode == Mode::Fenced);
 }
 
-std::unique_ptr<Recorder> Make(Mode mode) {
-    auto recorder = std::make_unique<Recorder>(mockContext(), mode != Mode::NoTimeline);
+std::unique_ptr<Recorder> Make(Mode mode, VkDriverId driver = VK_DRIVER_ID_MOLTENVK) {
+    auto recorder = std::make_unique<Recorder>(mockContext(driver), mode != Mode::NoTimeline);
     SetBatchFences(false);
     Expect(mode, recorder->HasTimeline() == (mode != Mode::NoTimeline), "the recorder's timeline does not match its configuration");
     return recorder;
@@ -530,7 +602,7 @@ void TimelineCreationFails() {
     mock.createSemaphoreResult = VK_ERROR_OUT_OF_HOST_MEMORY;
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     {
-        Recorder recorder(mockContext(), true);
+        Recorder recorder(mockContext(VK_DRIVER_ID_MOLTENVK), true);
         Expect(mode, !recorder.HasTimeline(), "a recorder whose timeline failed to create still reports one");
         for (int index = 0; index < 3; ++index) Batch(recorder, index);
         Expect(mode, mock.fenceCreates != 0 && mock.submitsWithFence == mock.submits, "batches without a timeline were submitted without a fence");
@@ -597,6 +669,27 @@ std::vector<std::string> Walk(Mode mode) {
     return trace;
 }
 
+void BusyCheckFollowsTheWatcher() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        Batch(*recorder, 1);
+        mock.counterReads = 0;
+        Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "two unfinished batches did not count as running without a timeline read");
+        Complete(1);
+        Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "a finished first batch hid the unfinished last one");
+        Complete(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (recorder->SubmittedWorkRunning() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Expect(mode, !recorder->SubmittedWorkRunning() && mock.counterReads == 0, "the finished last batch was not seen through the progress watcher without a timeline read");
+        Expect(mode, recorder->Reap() && recorder->Idle(), "the finished batches were not retired");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void WalksAgree() {
     const auto reference = Walk(Mode::NoTimeline);
     for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {
@@ -605,6 +698,117 @@ void WalksAgree() {
         while (step < trace.size() && step < reference.size() && trace[step] == reference[step]) ++step;
         Expect(mode, step == reference.size() && trace.size() == reference.size(), "the walk of random submissions and completions diverged from the fence-only recorder at step " + std::to_string(step) + (step < trace.size() ? ": " + trace[step] + " against " + (step < reference.size() ? reference[step] : std::string("nothing")) : std::string()));
     }
+}
+
+void SampleQueryPoolsOutliveLateHandlers() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.lateHandlers = true;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        recorder->CountSamples();
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        Expect(mode, !Settled(*recorder, 0), "a batch with an occlusion query retired when the timeline reached it, before the completion handlers that finish its queries ran");
+        Batch(*recorder, 1);
+        CompleteAll();
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && Settled(*recorder, 0) && Settled(*recorder, 1), "the sync did not retire the batches with an occlusion query");
+    }
+    Expect(mode, mock.occlusionPools.size() != 0, "the batches with an occlusion query made no occlusion pool");
+    Expect(mode, mock.poolsFreedEarly == 0, Count(mock.poolsFreedEarly) + " query pools were reset or destroyed before the completion handlers of the batch that wrote them ran");
+    Expect(mode, mock.poolsDestroyed == mock.poolsCreated, "an occlusion pool outlived the recorder");
+    ExpectNoLeaks(mode);
+}
+
+void SampleQueryBatchesNeedNoFenceOffMoltenVk() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode, VK_DRIVER_ID_MESA_RADV);
+        recorder->CountSamples();
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        Expect(mode, Settled(*recorder, 0), "the timeline alone did not retire a batch with an occlusion query on a driver other than MoltenVK");
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), "the sync left a batch with an occlusion query in flight on a driver other than MoltenVK");
+    }
+    Expect(mode, mock.occlusionPools.size() != 0, "the batches with an occlusion query made no occlusion pool");
+    Expect(mode, mock.fenceCreates == 0 && mock.submitsWithFence == 0, "a batch with an occlusion query made " + Count(mock.fenceCreates) + " fences and was submitted " + Count(mock.submitsWithFence) + " times with one on a driver other than MoltenVK");
+    Expect(mode, mock.fenceStatusCalls == 0 && mock.fenceWaits == 0, "a batch with an occlusion query polled or waited on a fence on a driver other than MoltenVK");
+    ExpectNoLeaks(mode);
+}
+
+void TimestampPoolsOutliveLateHandlers() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.lateHandlers = true;
+    Recorder::RequestBatchStamps();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        Expect(mode, !Settled(*recorder, 0), "a batch with timestamps retired when the timeline reached it, before the completion handlers that finish its queries ran");
+        Batch(*recorder, 1);
+        CompleteAll();
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && Settled(*recorder, 0) && Settled(*recorder, 1), "the sync did not retire the batches with timestamps");
+    }
+    Expect(mode, mock.poolsCreated != 0, "the batches with timestamps made no query pool");
+    Expect(mode, mock.poolsFreedEarly == 0, Count(mock.poolsFreedEarly) + " timestamp pools were reset or destroyed before the completion handlers of the batch that wrote them ran");
+    Expect(mode, mock.poolsDestroyed == mock.poolsCreated, "a timestamp pool outlived the recorder");
+    ExpectNoLeaks(mode);
+}
+
+void FailedFenceWaitAfterTimeline() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.lateHandlers = true;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        mock.waitResult = VK_ERROR_DEVICE_LOST;
+        bool failed = false;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            failed = std::string_view(error.what()).find("vkWaitForFences recorder") != std::string_view::npos;
+        }
+        Expect(mode, failed, "a failed fence wait after the timeline reached a batch with timestamps was not reported as vkWaitForFences");
+        mock.waitResult = VK_SUCCESS;
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), "a sync after a failed fence wait left batches in flight");
+    }
+    ExpectNoLeaks(mode);
+}
+
+void QueryBatchesNeedNoFenceOffMoltenVk() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    Recorder::RequestBatchStamps();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode, VK_DRIVER_ID_MESA_RADV);
+        Batch(*recorder, 0);
+        CompleteAll();
+        recorder->Reap();
+        Expect(mode, Settled(*recorder, 0), "the timeline alone did not retire a batch with timestamps on a driver other than MoltenVK");
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), "the sync left a batch with timestamps in flight on a driver other than MoltenVK");
+    }
+    Expect(mode, mock.poolsCreated != 0, "the batches with timestamps made no query pool");
+    Expect(mode, mock.fenceCreates == 0 && mock.submitsWithFence == 0, "a batch with timestamps made " + Count(mock.fenceCreates) + " fences and was submitted " + Count(mock.submitsWithFence) + " times with one on a driver other than MoltenVK");
+    Expect(mode, mock.fenceStatusCalls == 0 && mock.fenceWaits == 0, "a batch with timestamps polled or waited on a fence on a driver other than MoltenVK");
+    ExpectNoLeaks(mode);
 }
 
 }
@@ -624,7 +828,13 @@ int main() {
             FailedPoll(mode);
         }
         TimelineCreationFails();
+        BusyCheckFollowsTheWatcher();
         WalksAgree();
+        SampleQueryPoolsOutliveLateHandlers();
+        SampleQueryBatchesNeedNoFenceOffMoltenVk();
+        TimestampPoolsOutliveLateHandlers();
+        FailedFenceWaitAfterTimeline();
+        QueryBatchesNeedNoFenceOffMoltenVk();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -124,6 +124,7 @@ int main() {
 
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 8) == -1);
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 20) == -1);
+    for (const std::uint32_t length : {0u, 8u, 20u}) Require(AES_wrap_key_nid_postfix(nullptr, nullptr, nullptr, nullptr, length) == -1);
 
     bool threw = false;
     try {

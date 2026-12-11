@@ -1442,7 +1442,9 @@ static void CheckConnectTimeoutExpiry() {
     if (threw || result != static_cast<int>(0x80410123)) report("the expired connect did not return EAGAIN");
     Require(!threw && result == static_cast<int>(0x80410123));
     Require(Failed(sceNetConnect(pending, address.data(), address.size()), 48));
-    Require(Throws([&] { sceNetConnect(pending, address.data(), address.size()); }));
+    for (int retry = 0; retry < 3; ++retry) {
+        Require(Failed(sceNetConnect(pending, address.data(), address.size()), 48));
+    }
     int value = -1;
     std::uint32_t length = sizeof(value);
     Require(sceNetGetsockopt(pending, 0xffff, 0x1200, &value, &length) == 0 && value == 0);
@@ -3816,6 +3818,10 @@ static void CheckPeerSocketTypes() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--connect-timeout-expiry") == 0) {
+        CheckConnectTimeoutExpiry();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--inet-pton-source-faults") == 0) {
         CheckInetPtonSourceFaults();
         CheckInetPtonWhitespace();
@@ -4135,7 +4141,6 @@ int main(int argc, char** argv) {
     CheckReceiveTimeout(udp_receiver, udp_sender, address);
     CheckStreamReceiveTimeout();
     CheckConnectTimeout();
-    CheckConnectTimeoutExpiry();
     CheckMicrosecondTimeouts(udp_receiver);
     CheckMessages(udp_receiver, udp_sender, address);
     CheckOverlappingReceiveVectors(udp_receiver, udp_sender, address);

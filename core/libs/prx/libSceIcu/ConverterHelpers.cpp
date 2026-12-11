@@ -23,12 +23,12 @@ std::unordered_set<UConverter*> CheckedOutDefaultConverters;
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
@@ -36,7 +36,7 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
     const GuestArena::HostWrite guard(destination, bytes);
     const bool ok = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
     errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 class GuestNameReader {
@@ -209,7 +209,7 @@ void APS5_VABI u_flushDefaultConverter_nid_postfix() {
 UConverter* APS5_VABI u_getDefaultConverter_nid_postfix(std::int32_t* errorCode) {
     if (!errorCode) APS5_INVALID_ARG_EX;
     std::int32_t incoming = 0;
-    CopyIn(&incoming, errorCode, sizeof(incoming), __func__);
+    if (!GuestCopyIn_nid_no_patch(&incoming, errorCode, sizeof(incoming))) NotImplemented_nid_no_patch(__func__);
     const std::int32_t entered = incoming < U_ERROR_WARNING_START ? 0 : incoming;
     auto status = static_cast<UErrorCode>(entered);
 

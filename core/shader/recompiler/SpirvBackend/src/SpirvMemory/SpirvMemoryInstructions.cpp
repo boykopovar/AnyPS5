@@ -2169,9 +2169,27 @@ std::uint32_t EmitSharedAtomicRsub64(SpirvValueEmitContext& ctx, const IrValue& 
     return SharedAtomic64Op(ctx, inst, spv::OpISub, true);
 }
 
+namespace {
+
+std::uint32_t SplitU64Above(SpirvEmitterState& state, std::uint32_t value, std::uint32_t limit, bool orEqual) {
+    const auto u64 = TypeScalarU64(state);
+    const auto u32 = TypeU32(state);
+    const auto shift = ScalarU64Constant(state, 32u);
+    const auto valueLow = Unary(state, spv::OpUConvert, u32, value);
+    const auto valueHigh = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, value, shift));
+    const auto limitLow = Unary(state, spv::OpUConvert, u32, limit);
+    const auto limitHigh = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, limit, shift));
+    const auto highAbove = Binary(state, spv::OpUGreaterThan, TypeBool(state), valueHigh, limitHigh);
+    const auto highEqual = Binary(state, spv::OpIEqual, TypeBool(state), valueHigh, limitHigh);
+    const auto lowAbove = Binary(state, orEqual ? spv::OpUGreaterThanEqual : spv::OpUGreaterThan, TypeBool(state), valueLow, limitLow);
+    return Binary(state, spv::OpLogicalOr, TypeBool(state), highAbove, Binary(state, spv::OpLogicalAnd, TypeBool(state), highEqual, lowAbove));
+}
+
+}
+
 std::uint32_t EmitSharedAtomicInc64(SpirvValueEmitContext& ctx, const IrValue& inst) {
     return SharedAtomic64Binary(ctx, inst, [](SpirvEmitterState& state, std::uint32_t old, std::uint32_t limit) {
-        const auto wrap = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), old, limit);
+        const auto wrap = SplitU64Above(state, old, limit, true);
         return Select(state, TypeScalarU64(state), wrap, ScalarU64Constant(state, 0u), Binary(state, spv::OpIAdd, TypeScalarU64(state), old, ScalarU64Constant(state, 1u)));
     });
 }
@@ -2179,7 +2197,7 @@ std::uint32_t EmitSharedAtomicInc64(SpirvValueEmitContext& ctx, const IrValue& i
 std::uint32_t EmitSharedAtomicDec64(SpirvValueEmitContext& ctx, const IrValue& inst) {
     return SharedAtomic64Binary(ctx, inst, [](SpirvEmitterState& state, std::uint32_t old, std::uint32_t limit) {
         const auto zero = Binary(state, spv::OpIEqual, TypeBool(state), old, ScalarU64Constant(state, 0u));
-        const auto wrap = Binary(state, spv::OpLogicalOr, TypeBool(state), zero, Binary(state, spv::OpUGreaterThan, TypeBool(state), old, limit));
+        const auto wrap = Binary(state, spv::OpLogicalOr, TypeBool(state), zero, SplitU64Above(state, old, limit, false));
         return Select(state, TypeScalarU64(state), wrap, limit, Binary(state, spv::OpISub, TypeScalarU64(state), old, ScalarU64Constant(state, 1u)));
     });
 }

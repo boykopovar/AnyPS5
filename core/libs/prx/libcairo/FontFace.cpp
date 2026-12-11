@@ -257,10 +257,10 @@ CairoFontFace* CairoFtFontFaceForPattern(FcPattern* duplicate) {
 extern "C" {
 
 CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_ft_face(FreeType::GuestFaceRec* face, int loadFlags) {
-    if (!face) NotImplemented_nid_no_patch(__func__);
+    if (!face) GuestFault_nid_no_patch(__func__);
     std::int64_t faceIndex{};
     const bool readable = GuestCopyIn_nid_no_patch(&faceIndex, &face->face_index, sizeof(faceIndex));
-    if (!readable) NotImplemented_nid_no_patch(__func__);
+    if (!readable) GuestFault_nid_no_patch(__func__);
     CairoFtFontFaceKey key;
     key.fromFace = true;
     key.face = face;
@@ -313,7 +313,7 @@ void APS5_VABI cairo_font_face_destroy(CairoFontFace* fontFace) {
 }
 
 void* APS5_VABI cairo_font_face_get_user_data(CairoFontFace* fontFace, const CairoUserDataKey* key) {
-    if (!fontFace) NotImplemented_nid_no_patch(__func__);
+    if (!fontFace) GuestFault_nid_no_patch(__func__);
     for (const auto& slot : State(fontFace)->userData)
         if (slot.key == key) return slot.data;
     return nullptr;
@@ -321,7 +321,7 @@ void* APS5_VABI cairo_font_face_get_user_data(CairoFontFace* fontFace, const Cai
 
 int APS5_VABI cairo_font_face_set_user_data(CairoFontFace* fontFace, const CairoUserDataKey* key,
                                             void* data, CairoDestroyFunc destroy) {
-    if (!fontFace) NotImplemented_nid_no_patch(__func__);
+    if (!fontFace) GuestFault_nid_no_patch(__func__);
     auto* state = State(fontFace);
     if (state->immortal) return state->status;
     if (state->finalizing) NotImplemented_nid_no_patch(__func__);
