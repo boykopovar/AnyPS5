@@ -6,6 +6,19 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 constexpr std::int32_t InvalidHandle = static_cast<std::int32_t>(0x8a720003);
@@ -34,6 +47,50 @@ struct Probe {
         }
         return true;
     }
+};
+
+struct ReadOnlyPage {
+    ReadOnlyPage(const void* initial, std::size_t size) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size_ = info.dwPageSize != 0 ? info.dwPageSize : 4096u;
+        page_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(page_ != nullptr, "read-only page allocation");
+        std::memcpy(page_, initial, size);
+        DWORD previous = 0;
+        Require(VirtualProtect(page_, size_, PAGE_READONLY, &previous) != 0, "read-only page protection");
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        size_ = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 4096u;
+        page_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page_ != MAP_FAILED, "read-only page mapping");
+        std::memcpy(page_, initial, size);
+        Require(mprotect(page_, size_, PROT_READ) == 0, "read-only page protection");
+#endif
+    }
+    ~ReadOnlyPage() {
+        if (!page_) return;
+#ifdef _WIN32
+        VirtualFree(page_, 0, MEM_RELEASE);
+#else
+        munmap(page_, size_);
+#endif
+    }
+    ReadOnlyPage(const ReadOnlyPage&) = delete;
+    ReadOnlyPage& operator=(const ReadOnlyPage&) = delete;
+    template<typename T> T* As() const { return static_cast<T*>(page_); }
+    bool SentinelFrom(std::size_t offset, std::size_t end) const {
+        const auto* bytes = static_cast<const unsigned char*>(page_);
+        for (std::size_t index = offset; index < end; ++index) {
+            if (bytes[index] != Sentinel) return false;
+        }
+        return true;
+    }
+
+private:
+    void* page_ = nullptr;
+    std::size_t size_ = 0;
 };
 
 }
@@ -105,5 +162,29 @@ int main() {
     Require(sceHmd2GazeGetResultForFoveatedRendering(reinterpret_cast<const Hmd2::GazeResultParameter*>(gazeParam.bytes),
                                                      reinterpret_cast<Hmd2::FoveatedRenderingResult*>(0x10)) == ParameterNull,
             "foveated gaze get result with an unreadable result");
+
+    const Hmd2::GazeResultParameter mappedParam{sizeof(Hmd2::GazeResultParameter), 0x0e010000, {}};
+
+    unsigned char gazeImage[0x38];
+    std::memset(gazeImage, Sentinel, sizeof(gazeImage));
+    std::memcpy(gazeImage, &gazeResultSize, sizeof(gazeResultSize));
+    ReadOnlyPage unwritableGaze(gazeImage, sizeof(gazeImage));
+    Require(sceHmd2GazeGetResult(&mappedParam, reinterpret_cast<Hmd2::GazeResult*>(unwritableGaze.As<unsigned char>())) == ParameterNull,
+            "gaze get result with an unwritable result");
+    keptSize = 0;
+    std::memcpy(&keptSize, unwritableGaze.As<unsigned char>(), sizeof(keptSize));
+    Require(keptSize == gazeResultSize && unwritableGaze.SentinelFrom(sizeof(keptSize), sizeof(gazeImage)),
+            "gaze get result wrote nothing into an unwritable result");
+
+    unsigned char foveatedImage[0x18];
+    std::memset(foveatedImage, Sentinel, sizeof(foveatedImage));
+    std::memcpy(foveatedImage, &foveatedResultSize, sizeof(foveatedResultSize));
+    ReadOnlyPage unwritableFoveated(foveatedImage, sizeof(foveatedImage));
+    Require(sceHmd2GazeGetResultForFoveatedRendering(&mappedParam, reinterpret_cast<Hmd2::FoveatedRenderingResult*>(unwritableFoveated.As<unsigned char>())) == ParameterNull,
+            "foveated gaze get result with an unwritable result");
+    keptSize = 0;
+    std::memcpy(&keptSize, unwritableFoveated.As<unsigned char>(), sizeof(keptSize));
+    Require(keptSize == foveatedResultSize && unwritableFoveated.SentinelFrom(sizeof(keptSize), sizeof(foveatedImage)),
+            "foveated gaze get result wrote nothing into an unwritable result");
     return 0;
 }

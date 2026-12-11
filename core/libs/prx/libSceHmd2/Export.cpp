@@ -197,29 +197,27 @@ static std::int32_t Hmd2GazeHandle(const Hmd2::GazeResultParameter* param, const
     return 0;
 }
 
-static void Hmd2StoreInvalidGaze(std::byte* result, std::size_t offset) {
+static bool Hmd2StoreInvalidGaze(std::byte* result, std::size_t offset, std::size_t span) {
+    std::array<std::byte, 0x38 - 4> image{};
     const std::int32_t invalidIndex = -1;
     const float invalidPair[2] = {-0.0f, 0.0f};
     const float invalidScalar = -1.0f;
-    std::memcpy(result + 4, &invalidIndex, sizeof(invalidIndex));
-    std::memcpy(result + offset, invalidPair, sizeof(invalidPair));
-    std::memcpy(result + offset + sizeof(invalidPair), &invalidScalar, sizeof(invalidScalar));
+    std::memcpy(image.data(), &invalidIndex, sizeof(invalidIndex));
+    std::memcpy(image.data() + offset - 4, invalidPair, sizeof(invalidPair));
+    std::memcpy(image.data() + offset + 4, &invalidScalar, sizeof(invalidScalar));
+    return CopyGuestOut(result + 4, image.data(), span);
 }
 
 int APS5_VABI sceHmd2GazeGetResult(const Hmd2::GazeResultParameter* param, Hmd2::GazeResult* result) {
     const std::int32_t status = Hmd2GazeHandle(param, result, 0x38, __func__);
     if (status != Hmd2::InvalidHandle) return status;
-    auto* bytes = reinterpret_cast<std::byte*>(result);
-    std::memset(bytes + 4, 0, 0x38 - 4);
-    Hmd2StoreInvalidGaze(bytes, 0x14);
-    return status;
+    return Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 0x14, 0x38 - 4) ? status : Hmd2::ParameterNull;
 }
 
 int APS5_VABI sceHmd2GazeGetResultForFoveatedRendering(const Hmd2::GazeResultParameter* param, Hmd2::FoveatedRenderingResult* result) {
     const std::int32_t status = Hmd2GazeHandle(param, result, 0x18, __func__);
     if (status != Hmd2::InvalidHandle) return status;
-    Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 8);
-    return status;
+    return Hmd2StoreInvalidGaze(reinterpret_cast<std::byte*>(result), 8, 0x18 - 8) ? status : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2GetDeviceInformation(Hmd2::DeviceInformation* info) {
