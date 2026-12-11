@@ -52,6 +52,22 @@ alignas(256) constexpr std::array<std::uint32_t, 15> Code{
     0xbf810000u,
 };
 
+constexpr std::uint32_t MubufOperands(std::uint32_t data, std::uint32_t resource) {
+    return (0x80u << 24u) | (resource << 16u) | (data << 8u) | 1u;
+}
+
+alignas(256) constexpr std::array<std::uint32_t, 12> DirectCode{
+    Vop2(0x1au, 1u, 0x82u, 0u),
+    0xe0301000u, MubufOperands(2u, 0u),
+    0xe0301000u, MubufOperands(3u, 1u),
+    0xbf8c3f70u,
+    Vop2(0x25u, 2u, 0x103u, 2u),
+    0xe0701000u, MubufOperands(2u, 2u),
+    0xbf810000u,
+    0xbf810000u,
+    0xbf810000u,
+};
+
 std::uint32_t* Tables = nullptr;
 std::uint32_t* Data = nullptr;
 
@@ -74,6 +90,7 @@ void check(bool condition, const std::string& what) {
 std::uint32_t* InputA() { return Data; }
 std::uint32_t* InputB() { return Data + 0x400; }
 std::uint32_t* Output() { return Data + 0x800; }
+std::uint32_t* InputC() { return Data + 0xc00; }
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -102,12 +119,7 @@ std::vector<std::uint32_t> Dispatch(const std::uint32_t* table) {
     };
 }
 
-void Round(const std::uint32_t* table, const std::uint32_t* input, const std::string& what) {
-    for (std::uint32_t lane = 0; lane < Lanes; ++lane) Output()[lane] = Unwritten;
-    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output()), BufferBytes);
-    auto words = Dispatch(table);
-    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-    check(sceAgcDriverSubmitAcb(ComputeQueue, &packet) == 0, what + ": submission failed");
+void Await(const std::string& what) {
     AgcDriverWaitIdle_nid_postfix();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     for (;;) {
@@ -118,6 +130,36 @@ void Round(const std::uint32_t* table, const std::uint32_t* input, const std::st
         check(std::chrono::steady_clock::now() < deadline, what + ": timed out waiting for the output");
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+}
+
+void DirectRound(const std::uint32_t* first, const std::uint32_t* second, const std::string& what) {
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) Output()[lane] = Unwritten;
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output()), BufferBytes);
+    const auto codeAddress = reinterpret_cast<std::uintptr_t>(DirectCode.data());
+    std::vector<std::uint32_t> words{
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(codeAddress >> 8u), static_cast<std::uint32_t>(codeAddress >> 40u),
+        0xc0037600u, 0x207u, Lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 12u << 1u,
+        0xc00c7600u, 0x240u,
+    };
+    for (const auto& descriptor : {BufferDescriptor(first, BufferBytes), BufferDescriptor(second, BufferBytes), BufferDescriptor(Output(), BufferBytes)}) words.insert(words.end(), descriptor.begin(), descriptor.end());
+    words.insert(words.end(), {0xc0031500u, 1u, 1u, 1u, 0x8041u});
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitAcb(ComputeQueue, &packet) == 0, what + ": submission failed");
+    Await(what);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const auto expected = first[lane] + second[lane];
+        check(Output()[lane] == expected, what + ": lane " + std::to_string(lane) + " is " + std::to_string(Output()[lane]) + ", expected " + std::to_string(expected));
+    }
+}
+
+void Round(const std::uint32_t* table, const std::uint32_t* input, const std::string& what) {
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) Output()[lane] = Unwritten;
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output()), BufferBytes);
+    auto words = Dispatch(table);
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitAcb(ComputeQueue, &packet) == 0, what + ": submission failed");
+    Await(what);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto expected = input[lane] + Constant;
         check(Output()[lane] == expected, what + ": lane " + std::to_string(lane) + " is " + std::to_string(Output()[lane]) + ", expected " + std::to_string(expected));
@@ -140,12 +182,17 @@ int main() {
         shader.shader_size = sizeof(Code);
         shader.code = Code.data();
         AgcDriverRegisterShader_nid_postfix(&shader);
+        Shader direct = shader;
+        direct.shader_size = sizeof(DirectCode);
+        direct.code = DirectCode.data();
+        AgcDriverRegisterShader_nid_postfix(&direct);
 
         Tables = NewBlock();
         Data = NewBlock();
         for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
             InputA()[lane] = 0xa000u + lane;
             InputB()[lane] = 0xb000u + lane;
+            InputC()[lane] = 0xc000u + lane;
         }
         AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Data), BlockBytes);
 
@@ -162,6 +209,14 @@ int main() {
 
         Round(WriteTable(3, InputA(), BufferBytes * 2u), InputA(), "the table moved with its input buffer resized");
         check(AgcDriver::DriverDetail::DispatchRelocationsMade() == rebound, "a resized input buffer was served by a relocated entry");
+
+        DirectRound(InputA(), InputA(), "both user-data inputs on one buffer");
+        const auto shared = AgcDriver::DriverDetail::DispatchRelocationsMade();
+        DirectRound(InputB(), InputB(), "both user-data inputs moved to one other buffer");
+        const auto together = AgcDriver::DriverDetail::DispatchRelocationsMade();
+        check(together == shared + 1, "two user-data inputs moved together were not served by a relocated entry");
+        DirectRound(InputA(), InputC(), "one user-data input kept and the other moved");
+        check(AgcDriver::DriverDetail::DispatchRelocationsMade() == together, "inputs that shared a buffer in every earlier dispatch were relocated onto two buffers");
 
         std::printf("dispatch relocation: %llu dispatches served by relocated entries\n", static_cast<unsigned long long>(AgcDriver::DriverDetail::DispatchRelocationsMade() - first));
         LibcRunShutdown_nid_postfix();

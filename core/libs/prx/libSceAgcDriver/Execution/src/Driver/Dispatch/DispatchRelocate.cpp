@@ -315,6 +315,14 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
                 moves.push_back({index, from, to, true});
             }
         }
+        if (fits) {
+            for (const auto& move : userDescriptors) {
+                for (std::uint32_t start = 0; fits && start + DescriptorWords <= userData.size(); ++start) {
+                    if (std::equal(move.from.begin(), move.from.end(), was.begin() + start) && !std::equal(move.to.begin(), move.to.end(), userData.begin() + start)) fits = false;
+                }
+            }
+            if (!fits) ++counters.descriptorSplit;
+        }
         if (!fits || moves.empty()) continue;
         if (counters.donors == MaxDonorTries) break;
         ++counters.donors;
@@ -336,6 +344,7 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
     total.refused += counters.refused;
     total.contentChanged += counters.contentChanged;
     total.descriptorChanged += counters.descriptorChanged;
+    total.descriptorSplit += counters.descriptorSplit;
     total.unreadable += counters.unreadable;
     total.movedDescriptors += counters.movedDescriptors;
     total.recipesDropped += counters.recipesDropped;
@@ -362,7 +371,7 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
 
 void Driver::reportDispatchRelocation() {
     auto& counters = dispatchRelocationCounters;
-    AgcDriver::ProfilePrint_nid_no_patch("[dispatch-relocate] (10 s) %llu misses with known donors: %llu relocated (%llu buffer descriptors moved), %llu with no fitting donor; donor tries %llu, refused user words %llu, content changed %llu, descriptor refused %llu, unreadable %llu; %llu recipes dropped; %llu donors learned, %zu programs held (%llu dropped at the limit)\n", static_cast<unsigned long long>(counters.lookups), static_cast<unsigned long long>(counters.relocated), static_cast<unsigned long long>(counters.movedDescriptors), static_cast<unsigned long long>(counters.noDonor), static_cast<unsigned long long>(counters.donors), static_cast<unsigned long long>(counters.refused), static_cast<unsigned long long>(counters.contentChanged), static_cast<unsigned long long>(counters.descriptorChanged), static_cast<unsigned long long>(counters.unreadable), static_cast<unsigned long long>(counters.recipesDropped), static_cast<unsigned long long>(counters.learned), dispatchDonors.size(), static_cast<unsigned long long>(counters.evicted));
+    AgcDriver::ProfilePrint_nid_no_patch("[dispatch-relocate] (10 s) %llu misses with known donors: %llu relocated (%llu buffer descriptors moved), %llu with no fitting donor; donor tries %llu, refused user words %llu, content changed %llu, descriptor refused %llu, split descriptors %llu, unreadable %llu; %llu recipes dropped; %llu donors learned, %zu programs held (%llu dropped at the limit)\n", static_cast<unsigned long long>(counters.lookups), static_cast<unsigned long long>(counters.relocated), static_cast<unsigned long long>(counters.movedDescriptors), static_cast<unsigned long long>(counters.noDonor), static_cast<unsigned long long>(counters.donors), static_cast<unsigned long long>(counters.refused), static_cast<unsigned long long>(counters.contentChanged), static_cast<unsigned long long>(counters.descriptorChanged), static_cast<unsigned long long>(counters.descriptorSplit), static_cast<unsigned long long>(counters.unreadable), static_cast<unsigned long long>(counters.recipesDropped), static_cast<unsigned long long>(counters.learned), dispatchDonors.size(), static_cast<unsigned long long>(counters.evicted));
     counters = {};
 }
 
