@@ -110,7 +110,7 @@ constexpr Method Methods[] = {
     {291, Decoder::Unsupported},
     {366, Decoder::OcspNonce},
     {367, Decoder::Unsupported},
-    {368, Decoder::Unsupported},
+    {368, Decoder::ExtendedKeyUsage},
     {370, Decoder::GeneralizedTime},
     {371, Decoder::Unsupported},
     {398, Decoder::Unsupported},
