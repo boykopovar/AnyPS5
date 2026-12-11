@@ -2,6 +2,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -55,7 +56,14 @@ Bignum CopyIn(const Bignum* source) {
 
 Bignum OutputIn(Bignum* target) {
     const Bignum value = CopyIn(target);
-    if (!GuestWritable_nid_no_patch(target, sizeof(value))) NotImplementedAt_nid_no_patch("BN_div", __FILE__, __LINE__);
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(target, sizeof(value));
+        writable = write.Open() && GuestWritable_nid_no_patch(target, sizeof(value));
+    }
+    errno = savedErrno;
+    if (!writable) NotImplementedAt_nid_no_patch("BN_div", __FILE__, __LINE__);
     return value;
 }
 

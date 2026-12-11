@@ -59,12 +59,15 @@ struct ModulePaths {
 
 ModulePaths ResolveModulePaths(const char* path) {
     ModulePaths paths{ResolvePath_nid_no_patch(path)};
-    paths.resolved = RelinkedModulePath_nid_no_patch(paths.source);
+    paths.resolved = ResolvePreferredModulePath_nid_no_patch(path);
+    if (paths.resolved == paths.source) paths.resolved = RelinkedModulePath_nid_no_patch(paths.source);
     std::error_code error;
     if (std::filesystem::is_regular_file(paths.resolved, error) || std::string_view(path).find_first_of("/\\") != std::string_view::npos) return paths;
     try {
-        ModulePaths app{ResolvePath_nid_no_patch(("/app0/" + std::string(path)).c_str())};
-        app.resolved = RelinkedModulePath_nid_no_patch(app.source);
+        const auto appGuest = "/app0/" + std::string(path);
+        ModulePaths app{ResolvePath_nid_no_patch(appGuest.c_str())};
+        app.resolved = ResolvePreferredModulePath_nid_no_patch(appGuest.c_str());
+        if (app.resolved == app.source) app.resolved = RelinkedModulePath_nid_no_patch(app.source);
         return std::filesystem::is_regular_file(app.resolved, error) ? app : paths;
     } catch (const std::filesystem::filesystem_error&) {
         return paths;
@@ -534,6 +537,7 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         if (path) InitializeLinuxGuestModule(module->native);
 #endif
 #ifdef __APPLE__
+        if (path && noDelete) static_cast<void>(::dlopen(resolved.c_str(), RTLD_NOLOAD | RTLD_NOW | RTLD_GLOBAL));
         FindImage(*module, path == nullptr);
 #endif
 #endif
@@ -636,6 +640,14 @@ int APS5_VABI dlclose_nid_postfix(void* handle) {
     // Unload outside the registry lock: module destructors may call loader APIs.
     module.reset();
     return 0;
+}
+bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native) {
+    if (handle <= 0) return false;
+    std::lock_guard lock(modulesMutex);
+    if (const auto found = modules.find(static_cast<std::uintptr_t>(handle)); found != modules.end()) return found->second->native == native;
+    if (std::any_of(modules.begin(), modules.end(), [&](const auto& entry) { return entry.second->native == native; })) return false;
+    const auto found = imageIds.find(native);
+    return found != imageIds.end() && found->second == static_cast<std::uintptr_t>(handle);
 }
 std::int32_t ModuleIdForImage_nid_no_patch(const void* native) {
     std::lock_guard lock(modulesMutex);
