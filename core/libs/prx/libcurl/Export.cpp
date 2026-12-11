@@ -1185,9 +1185,6 @@ char* APS5_VABI curl_pushheader_byname_nid_postfix(struct curl_pushheaders* h, c
 }
 
 std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** httppost, struct guest_curl_httppost** last_post, ...) {
-    if (!httppost || !last_post) NotImplemented_nid_no_patch(__func__);
-    guest_curl_httppost* last = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     std::vector<curl_forms> options;
     bool nullArray = false;
     bool unreadableArray = false;
@@ -1222,7 +1219,7 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         }
     }
     CURL_ARGS_END();
-    if (unreadableArray) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (unreadableArray) GuestFault_nid_no_patch(__func__);
     options.push_back({CURLFORM_END, nullptr});
 
     curl_httppost* hostHead = nullptr;
@@ -1233,10 +1230,15 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return result == CURL_FORMADD_OK ? CURL_FORMADD_NULL : result;
     }
     if (!hostHead) return result;
+    guest_curl_httppost* last = nullptr;
+    if (!last_post || !GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) {
+        ::curl_formfree(hostHead);
+        GuestFault_nid_no_patch(__func__);
+    }
     guest_curl_httppost** const link = last ? &last->next : httppost;
     if (!GuestWritable_nid_no_patch(link, sizeof(*link)) || !GuestWritable_nid_no_patch(last_post, sizeof(*last_post))) {
         ::curl_formfree(hostHead);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        GuestFault_nid_no_patch(__func__);
     }
     auto* const guest = GuestFormFromHost(hostHead);
     if (!guest) {
@@ -1245,7 +1247,7 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
     }
     FreeHostFormNodes(hostHead);
     if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        GuestFault_nid_no_patch(__func__);
     return result;
 }
 
