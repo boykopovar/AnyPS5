@@ -366,13 +366,14 @@ class LinkageTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
-    def run_main(self, argv, files):
+    def run_main(self, argv, files, newline=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name, text in files.items():
                 path = root / "core" / "libs" / "prx" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
+                with path.open("w", encoding="utf-8", newline=newline) as stream:
+                    stream.write(text)
             output = io.StringIO()
             with mock.patch.object(guest_pointer_audit, "ROOT", root), mock.patch.object(guest_pointer_audit, "PRX", root / "core" / "libs" / "prx"), contextlib.redirect_stdout(output):
                 code = guest_pointer_audit.main(argv)
@@ -406,6 +407,14 @@ class CommandLineTests(unittest.TestCase):
         code, output = self.run_main(["--json", "--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { *out = 1; return 0; }\n"})
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output)[0]["function"], "sceExampleGet")
+
+    def test_crlf_line_spliced_definition_is_audited(self):
+        files = {"libSceExample/Export.cpp":
+                 "int APS5_\\\r\nVABI sceExampleCrlf(int* out) {\r\n  *out = 1;\r\n  return 0;\r\n}\r\n"}
+        code, output = self.run_main(["--json", "libSceExample"], files, newline="")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output), [{"library": "libSceExample", "file": "core/libs/prx/libSceExample/Export.cpp",
+                                              "function": "sceExampleCrlf", "parameter": "out", "line": 3, "kinds": ["dereference"]}])
 
     def test_unknown_library_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
@@ -505,6 +514,9 @@ class SpliceTests(unittest.TestCase):
     def test_splice_lines_normalises_crlf(self):
         self.assertEqual(guest_pointer_audit.splice_lines("one\r\ntwo"), "one\ntwo")
 
+    def test_splice_lines_keeps_a_trailing_backslash_line(self):
+        self.assertEqual(guest_pointer_audit.splice_lines("a \\"), "a \n")
+
 
 
 class SourceCodeTests(unittest.TestCase):
@@ -516,6 +528,19 @@ class SourceCodeTests(unittest.TestCase):
 
     def test_source_code_replaces_string_literals(self):
         self.assertEqual(guest_pointer_audit.source_code('x = "ab";\n'), "x = LITERAL;\n")
+
+    def test_source_code_blanks_a_single_line_block_comment(self):
+        text = "a /* c */ b"
+        blanked = guest_pointer_audit.source_code(text)
+        self.assertEqual(blanked, "a" + " " * (len(text) - 2) + "b")
+        self.assertNotIn("c", blanked)
+
+    def test_source_code_blanks_a_line_comment_that_ends_the_file(self):
+        text = "a = 1; // hi"
+        blanked = guest_pointer_audit.source_code(text)
+        self.assertTrue(blanked.startswith("a = 1;"))
+        self.assertNotIn("hi", blanked)
+        self.assertEqual(len(blanked), len(text))
 
 
 
@@ -539,6 +564,9 @@ class QuietTests(unittest.TestCase):
         self.assertNotIn("p->x", blanked)
         self.assertIn("n", blanked)
         self.assertEqual(guest_pointer_audit.quiet("GuestCopyIn_nid_no_patch(a, b)", safe=False), "GuestCopyIn_nid_no_patch(a, b)")
+
+    def test_quiet_leaves_a_body_without_operands_untouched(self):
+        self.assertEqual(guest_pointer_audit.quiet("p->x; q[0];"), "p->x; q[0];")
 
 
 class CheckedDereferenceTests(unittest.TestCase):
