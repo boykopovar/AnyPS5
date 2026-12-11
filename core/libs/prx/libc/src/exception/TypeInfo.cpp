@@ -140,6 +140,8 @@ constinit const ClassTypeRecord SharedCountType {
 };
 }
 
+static_assert(sizeof(LibcException::ClassTypeRecord) == 2 * sizeof(void*));
+
 extern "C" {
 constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
     &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
