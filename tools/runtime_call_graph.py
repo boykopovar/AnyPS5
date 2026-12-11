@@ -36,7 +36,7 @@ def _image(value, location, needs_address):
 def load_graph(path):
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError(f"cannot read graph {path}: {error}") from error
     if not isinstance(value, dict):
         raise ValueError(f"{path}: expected a graph object")

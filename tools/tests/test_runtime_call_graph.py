@@ -133,6 +133,16 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual(result["total_calls"], 15)
         self.assertEqual([item["import"]["name"] for item in result["edges"]], ["sceAudioOutInit"])
 
+    def test_cli_rejects_excessively_nested_json_without_a_traceback(self):
+        self.path.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+        run = subprocess.run([sys.executable, runtime_call_graph.__file__, str(self.path)],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertEqual(run.stdout, "")
+        self.assertIn("cannot read graph", run.stderr)
+        self.assertIn(self.path.name, run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+
     def test_cli_writes_markdown_and_json_and_rejects_missing_files(self):
         self.write(document())
         tool = Path(runtime_call_graph.__file__)
