@@ -126,6 +126,49 @@ int main() try {
                     "the oversized record discarded the decoded prefix");
         }
     }
+    {
+        const auto bounded = root / "bounded-inputs";
+        const auto bookkeeping = root / "bookkeeping-inputs";
+        auto wide = request;
+        wide.imageViews.resize(4096);
+        for (std::size_t index = 0; index < wide.imageViews.size(); ++index) wide.imageViews[index].effective[0] = static_cast<std::uint32_t>(index);
+        const auto writeStore = [&](const std::filesystem::path& path, const auto& records) {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            const auto write = [&](const std::vector<std::byte>& bytes) {
+                out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            };
+            write(EncodePipelineInputsHeader());
+            records(write);
+            out.close();
+            Require(static_cast<bool>(out), "could not write the memory bound fixture");
+        };
+        writeStore(bounded, [&](const auto& write) {
+            for (std::uint64_t version = 0; version < 8u; ++version) {
+                auto entry = wide;
+                entry.sourceVersion = version;
+                entry.id = PipelineRequestInputId(entry);
+                write(EncodePipelineInputRequest(entry));
+            }
+        });
+        writeStore(bookkeeping, [&](const auto& write) {
+            const auto encoded = EncodePipelineInputCompute(compute);
+            for (unsigned copy = 0; copy < 9000u; ++copy) write(encoded);
+        });
+        SetPipelineInputsReadLimitForTest(std::size_t{1} << 20u);
+        const auto held = ReadPipelineInputs(bounded);
+        unsigned visited = 0;
+        const auto streamedWide = ReadPipelineInputs(bounded, [&](const PipelineInputRequest&) { ++visited; });
+        const auto counted = ReadPipelineInputs(bookkeeping, [](const PipelineInputRequest&) {});
+        SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+        const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
+        Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
+                held.requests.front().imageViews.size() == wide.imageViews.size(),
+                "the reader retained image views past its memory limit instead of reporting the limit");
+        Require(visited == 8u && !streamedWide.recordErrors && streamedWide.requests.empty(),
+                "streaming requests counted their bodies against the memory limit");
+        Require(counted.recordErrors && counted.skipped.contains(reason) && counted.records == 9000u && counted.compute.size() == 1u,
+                "the reader's per-record bookkeeping grew past its memory limit");
+    }
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
