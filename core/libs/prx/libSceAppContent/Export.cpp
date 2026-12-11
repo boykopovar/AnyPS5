@@ -89,9 +89,25 @@ bool IsTemporaryMountPoint(const AppContentMountPoint& mountPoint) {
     return std::strncmp(mountPoint.data, TEMPORARY_MOUNT_POINT, sizeof(mountPoint.data)) == 0;
 }
 
-std::atomic<std::uint64_t> download0ExpandedMiB{0};
+std::atomic<std::uint64_t> download0QuotaMiB{0};
+std::once_flag download0QuotaOnce;
 std::atomic<std::uint64_t> download1QuotaBytes{0};
 std::atomic<std::uint64_t> download2QuotaBytes{0};
+
+std::atomic<std::uint64_t>& Download0QuotaMiB() {
+    std::call_once(download0QuotaOnce, [] {
+        download0QuotaMiB.store(GetAppDownloadDataSizeMiB_nid_postfix());
+    });
+    return download0QuotaMiB;
+}
+
+int UpdateDownloadQuota(const char* mountPoint, std::atomic<std::uint64_t>& quota, std::uint64_t requested, bool expand) {
+    const auto directory = ResolvePath_nid_no_patch(mountPoint);
+    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
+    std::uint64_t current = quota.load();
+    while ((expand ? requested > current : requested < current) && !quota.compare_exchange_weak(current, requested)) {}
+    return 0;
+}
 
 bool IsDownloadMountPoint(const AppContentMountPoint& mountPoint) {
     for (const char* prefix : {"/download0", "/download1", "/download2"}) {
@@ -324,7 +340,7 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
     const int savedErrno = errno;
     std::uint64_t quotaKb = 0;
     if (std::strncmp(mount->data, DOWNLOAD_MOUNT_POINT, sizeof(mount->data)) == 0) {
-        const std::uint64_t quotaMiB = std::max(GetAppDownloadDataSizeMiB_nid_postfix(), download0ExpandedMiB.load());
+        const std::uint64_t quotaMiB = Download0QuotaMiB().load();
         if (quotaMiB > std::numeric_limits<std::uint64_t>::max() / 1024u) throw std::overflow_error("AppContent download quota exceeds KiB range");
         quotaKb = quotaMiB * 1024u;
     } else if (std::strncmp(mount->data, "/download1", sizeof(mount->data)) == 0) {
@@ -517,61 +533,37 @@ int APS5_VABI sceAppContentAppParamGetString(uint32_t paramId, char* value, size
 int APS5_VABI sceAppContentDownload0Expand(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (size == 0) NotImplemented_nid_no_patch(__func__);
-    const auto directory = ResolvePath_nid_no_patch(DOWNLOAD_MOUNT_POINT);
-    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t current = download0ExpandedMiB.load();
-    while (size > current && !download0ExpandedMiB.compare_exchange_weak(current, size)) {}
-    return 0;
+    return UpdateDownloadQuota(DOWNLOAD_MOUNT_POINT, Download0QuotaMiB(), size, true);
 }
 
 int APS5_VABI sceAppContentDownload0Shrink(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (size == 0) NotImplemented_nid_no_patch(__func__);
-    const auto directory = ResolvePath_nid_no_patch(DOWNLOAD_MOUNT_POINT);
-    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t current = download0ExpandedMiB.load();
-    while (size < current && !download0ExpandedMiB.compare_exchange_weak(current, size)) {}
-    return 0;
+    return UpdateDownloadQuota(DOWNLOAD_MOUNT_POINT, Download0QuotaMiB(), size, false);
 }
 
 int APS5_VABI sceAppContentDownload1Expand(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    const auto directory = ResolvePath_nid_no_patch("/download1");
-    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t current = download1QuotaBytes.load();
-    while (size > current && !download1QuotaBytes.compare_exchange_weak(current, size)) {}
-    return 0;
+    return UpdateDownloadQuota("/download1", download1QuotaBytes, size, true);
 }
 
 int APS5_VABI sceAppContentDownload1Shrink(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    const auto directory = ResolvePath_nid_no_patch("/download1");
-    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t current = download1QuotaBytes.load();
-    while (size < current && !download1QuotaBytes.compare_exchange_weak(current, size)) {}
-    return 0;
+    return UpdateDownloadQuota("/download1", download1QuotaBytes, size, false);
 }
 
 int APS5_VABI sceAppContentDownload2Expand(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    const auto directory = ResolvePath_nid_no_patch("/download2");
-    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t current = download2QuotaBytes.load();
-    while (size > current && !download2QuotaBytes.compare_exchange_weak(current, size)) {}
-    return 0;
+    return UpdateDownloadQuota("/download2", download2QuotaBytes, size, true);
 }
 
 int APS5_VABI sceAppContentDownload2Shrink(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    const auto directory = ResolvePath_nid_no_patch("/download2");
-    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t current = download2QuotaBytes.load();
-    while (size < current && !download2QuotaBytes.compare_exchange_weak(current, size)) {}
-    return 0;
+    return UpdateDownloadQuota("/download2", download2QuotaBytes, size, false);
 }
 
 APS5_EXPORT("SWVxsi-ZBlw", sceAppContentUnknown_SWVxsi_ZBlw);

@@ -104,6 +104,17 @@ int main(int argc, char** argv) {
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 1019, "per-file KiB rounding is incorrect");
             std::filesystem::resize_file(backing / "nested" / "1025", 1024 * 1024);
             Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 0, "over-quota usage did not clamp to zero");
+        } else if (quotaMiB == 2) {
+            Require(std::filesystem::space(backing).available > 4 * 1024 * 1024, "test needs 4 MiB of host space");
+            Require(available == 2048, "empty two-MiB quota is incorrect");
+            Require(sceAppContentDownload0Shrink(3) == 0, "no-op metadata shrink failed");
+            Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 2048, "no-op shrink changed metadata quota");
+            Require(sceAppContentDownload0Shrink(1) == 0, "shrink below metadata quota failed");
+            Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 1024, "shrink did not lower metadata quota");
+            Require(sceAppContentDownload0Expand(3) == 0, "expand after metadata shrink failed");
+            Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 3072, "expand after metadata shrink is incorrect");
+            Require(sceAppContentDownload0Shrink(2) == 0, "shrink after expand failed");
+            Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0 && available == 2048, "shrink after expand is incorrect");
         } else {
             Require(available > 0, "largest representable quota returned no space");
         }
