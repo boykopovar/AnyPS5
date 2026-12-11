@@ -16,7 +16,7 @@ if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ComputePipelineCaptureRun.cmake"
             --bindless $<TARGET_FILE:agc_driver_image_table_tests> $<TARGET_FILE:agc_compute_pipeline_replay_tests>)
     set_tests_properties(agc_compute_pipeline_bindless_capture PROPERTIES TIMEOUT 100
-            SKIP_REGULAR_EXPRESSION "skipped, (no usable Vulkan device|the device lacks the descriptor indexing features for the bindless descriptor heap|this build leaves the test out with ANYPS5_AGC_EXECUTION_TESTS)"
+            SKIP_REGULAR_EXPRESSION "compute pipeline bindless capture: fixture skipped"
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     if(WIN32)
         set_tests_properties(agc_compute_pipeline_bindless_capture PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
