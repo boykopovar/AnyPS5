@@ -107,7 +107,7 @@ int main() {
             if (done) FT_Outline_Done_nid_postfix(handle, &kept);
             else FT_Outline_New_nid_postfix(handle, 3, 1, &kept);
         } catch (const std::runtime_error& error) {
-            refused = std::string(error.what()) == std::string(name) + " not implemented";
+            refused = std::string(error.what()).starts_with(std::string(name) + " called with an input the console module faults on");
         }
         Require(refused && errno == 71);
         Require(kept.n_points == 2 && kept.n_contours == 1 && kept.flags == 3);

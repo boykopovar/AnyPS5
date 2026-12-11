@@ -13,6 +13,49 @@ struct WpePasteboardString {
 
 static_assert(sizeof(WpePasteboardString) == 16);
 
+struct WpePasteboardStringVector {
+    WpePasteboardString* strings;
+    std::uint64_t length;
+};
+
+static_assert(sizeof(WpePasteboardStringVector) == 16);
+
+struct WpePasteboardStringPair {
+    WpePasteboardString type;
+    WpePasteboardString string;
+};
+
+static_assert(sizeof(WpePasteboardStringPair) == 32);
+
+struct WpePasteboardStringMap {
+    WpePasteboardStringPair* pairs;
+    std::uint64_t length;
+};
+
+static_assert(sizeof(WpePasteboardStringMap) == 16);
+
+struct WpePasteboard;
+
+struct WpePasteboardInterface {
+    void* (APS5_VABI* initialize)(WpePasteboard*);
+    void (APS5_VABI* getTypes)(void*, WpePasteboardStringVector*);
+    void (APS5_VABI* getString)(void*, const char*, WpePasteboardString*);
+    void (APS5_VABI* write)(void*, WpePasteboardStringMap*);
+    void (APS5_VABI* reserved0)();
+    void (APS5_VABI* reserved1)();
+    void (APS5_VABI* reserved2)();
+    void (APS5_VABI* reserved3)();
+};
+
+static_assert(sizeof(WpePasteboardInterface) == 64);
+
+struct WpePasteboard {
+    WpePasteboardInterface* interface;
+    void* interfaceData;
+};
+
+static_assert(sizeof(WpePasteboard) == 16);
+
 } // namespace NKWebKit
 
 extern "C" {
@@ -52,11 +95,11 @@ int APS5_VABI libSceNKWebKitRequirementsUnknown_z5L7zirdMWM_nid_no_patch();
 
 int APS5_VABI wpe_loader_get_loaded_implementation_library_name();
 int APS5_VABI wpe_loader_init();
-int APS5_VABI wpe_pasteboard_get_singleton();
-int APS5_VABI wpe_pasteboard_get_string();
-int APS5_VABI wpe_pasteboard_get_types();
+NKWebKit::WpePasteboard* APS5_VABI wpe_pasteboard_get_singleton();
+void APS5_VABI wpe_pasteboard_get_string(NKWebKit::WpePasteboard* pasteboard, const char* type, NKWebKit::WpePasteboardString* outString);
+void APS5_VABI wpe_pasteboard_get_types(NKWebKit::WpePasteboard* pasteboard, NKWebKit::WpePasteboardStringVector* outTypes);
 void APS5_VABI wpe_pasteboard_string_free(NKWebKit::WpePasteboardString* string);
 void APS5_VABI wpe_pasteboard_string_initialize(NKWebKit::WpePasteboardString* string, const char* contents, std::uint64_t length);
-int APS5_VABI wpe_pasteboard_string_vector_free();
-int APS5_VABI wpe_pasteboard_write();
+void APS5_VABI wpe_pasteboard_string_vector_free(NKWebKit::WpePasteboardStringVector* vector);
+void APS5_VABI wpe_pasteboard_write(NKWebKit::WpePasteboard* pasteboard, NKWebKit::WpePasteboardStringMap* map);
 }

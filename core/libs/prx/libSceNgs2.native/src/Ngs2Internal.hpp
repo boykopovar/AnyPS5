@@ -9,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -87,6 +88,11 @@ struct Ngs2FilterHistory {
     float x2 = 0.0f;
     float y1 = 0.0f;
     float y2 = 0.0f;
+};
+
+struct Ngs2MasteringGain {
+    float fbw = 1.0f;
+    float lfe = 1.0f;
 };
 
 struct Ngs2MasteringLfe {
@@ -210,9 +216,9 @@ struct Ngs2VoiceCustomDelayTap {
 };
 
 struct Ngs2VoiceCustomDelay {
-    std::uint32_t type = 0;
-    std::uint32_t maxTaps = 0;
-    float maxLengthMs = 0.0f;
+    std::uint32_t type = 1;
+    std::uint32_t maxTaps = 8;
+    float maxLengthMs = 20000.0f;
     float dryLevel = 1.0f;
     bool configured = false;
     std::array<Ngs2VoiceCustomDelayTap, 8> taps{};
@@ -285,8 +291,8 @@ struct Ngs2Voice {
     std::vector<std::vector<float>> matrices;
     std::vector<Ngs2Filter> filters;
     std::uint32_t outputId = 0;
-    float fbwLevel = 1.0f;
-    float lfeLevel = 1.0f;
+    std::optional<Ngs2MasteringGain> masteringGain;
+    std::optional<Ngs2MasteringGain> renderedMasteringGain;
     Ngs2MasteringLfe masteringLfe;
     std::vector<Ngs2UserFx2> userFx;
     std::vector<Ngs2VoiceCustomUserFx> customUserFx;
@@ -308,6 +314,8 @@ struct Ngs2Voice {
     std::uint32_t peakMeterCount = 0;
     std::uint32_t peakMeterCursor = 0;
     float peakHeight = 0.0f;
+    std::vector<float> masteringChannelPeaks;
+    std::vector<float> publishedMasteringChannelPeaks;
     bool rendering = false;
     bool rendered = false;
     bool hasSamples = false;
@@ -355,6 +363,7 @@ struct Ngs2Rack {
     std::vector<std::vector<std::uint8_t>> userFxParam;
     std::vector<std::uint32_t> customModuleIds;
     std::vector<Ngs2CustomModuleInfo> customModules;
+    std::uint32_t masteringMeterStateOffset = 0;
     std::vector<std::uint32_t> customPortBuffers;
     std::thread::id lockOwner{};
     std::uint32_t lockDepth = 0;
@@ -398,6 +407,7 @@ struct Ngs2System {
 std::string Ngs2Hex(std::uint32_t value);
 std::size_t Ngs2PcmSampleBytes(std::uint32_t waveformType);
 void Ngs2ReadPcmFrame(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frame, float* output);
+void Ngs2SetPeakMeter(Ngs2Voice& voice, std::uint32_t detectType);
 void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain);
 std::recursive_mutex& Ngs2Mutex();
 
@@ -460,6 +470,7 @@ void Ngs2PublishBlockCount(Ngs2Voice& voice);
 void Ngs2PublishBlockQueue(Ngs2Voice& voice);
 bool Ngs2DecodePending(const Ngs2Voice& voice);
 void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack);
+std::uint32_t Ngs2PendingChannels(const Ngs2Voice& voice);
 void Ngs2RestartAtrac9(Ngs2Voice& voice);
 std::size_t Ngs2VagBlockBytes(std::uint32_t channels, const Ngs2WaveformBlock& block);
 void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, const Ngs2WaveformBlock& block);

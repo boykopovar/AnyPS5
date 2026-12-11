@@ -397,7 +397,8 @@ int AddTimerKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16
     }
     const std::uint64_t now = KernelEqueuePrivate::MonotonicNs();
     KernelEqueueEvent event{};
-    event.deadlineNs = *periodNs <= std::numeric_limits<std::uint64_t>::max() - now ? now + *periodNs : std::numeric_limits<std::uint64_t>::max();
+    const bool periodOverflows = *periodNs == std::numeric_limits<std::uint64_t>::max();
+    event.deadlineNs = periodOverflows && (flags & EV_ONESHOT) != 0 ? now : *periodNs <= std::numeric_limits<std::uint64_t>::max() - now ? now + *periodNs : std::numeric_limits<std::uint64_t>::max();
     event.intervalNs = (flags & EV_ONESHOT) != 0 ? 0 : *periodNs;
     event.event = change;
     event.event.flags = static_cast<std::uint16_t>(flags | EV_CLEAR);
@@ -480,7 +481,7 @@ void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
     }
     event.event.data = change.data;
     if ((change.flags & EV_CLEAR) != 0) {
-        event.triggered = false;
+        event.triggered = event.forcedOneshot;
     }
 }
 
@@ -499,9 +500,10 @@ int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
     }
     bool oneShot = false;
     bool overflow = false;
-    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, periodNs](KernelEqueueEvent& event) {
+    const bool oneShotChange = (change.flags & EV_ONESHOT) != 0;
+    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, oneShotChange, periodNs](KernelEqueueEvent& event) {
         if (event.intervalNs == 0) {
-            oneShot = true;
+            oneShot = !oneShotChange;
             return;
         }
         if (!event.enabled) {
@@ -576,6 +578,7 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefau
         if ((change.flags & EV_FORCEONESHOT) != 0) {
             event.event.flags = static_cast<std::uint16_t>(event.event.flags | EV_ONESHOT);
             event.triggered = true;
+            event.forcedOneshot = true;
         }
         if (event.enabled && event.filter.pollFunc == PollEdge) {
             static_cast<EdgeWatch::Watch*>(event.filter.data)->armed = true;
