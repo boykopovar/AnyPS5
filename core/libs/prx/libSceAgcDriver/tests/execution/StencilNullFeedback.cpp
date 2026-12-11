@@ -360,10 +360,9 @@ int main() {
         };
         Draw(*device, alternating, exported, replace(), 6u, 2u, false, largeDepth, {}, followingVertices, VertexCode, {}, {}, true);
         Check(all, "a vertex buffer right after the stencil plane of a 512x256 depth target is replayed as a plain read");
-        // The draw puts a one-sample color target beside the four-sample depth target, which also needs truncated coverage reduction.
-        const auto& deviceContext = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-        const auto limits = deviceContext.limits;
-        if ((limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & deviceContext.truncatedCoverageSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u) {
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        const auto limits = context.limits;
+        if ((limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & context.truncatedCoverageSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u) {
             const auto ps4Depth = [&](AgcDriver::Graphics::State& state) {
                 largeDepth(state);
                 state.samples = 4u;

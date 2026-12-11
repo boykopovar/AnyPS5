@@ -201,8 +201,16 @@ std::uint32_t LoadSamplerDescriptor(SpirvEmitterState& state, std::uint32_t samp
     }
     if (samplerResource.table != NoTable) {
         if (state.tableSamplerVariable == 0 || !state.tableAccess.active) ExitDescriptorBindingFailure(state, DescriptorBindingKind::SamplerTable, sampler, "sampler table array was not emitted");
-        const auto variant = image != nullptr && image->depthCompare ? 2u : 0u;
-        const auto element = Binary(state, spv::OpIAdd, TypeU32(state), state.tableAccess.samplerElement, ConstantU32(state, variant + (point ? 1u : 0u)));
+        const bool integerImage = image != nullptr && (image->numericClass == IrTextureNumericClass::Uint || image->numericClass == IrTextureNumericClass::Sint);
+        std::uint32_t offsetId = 0;
+        if (integerImage && state.tableAccess.samplerHasIntegerBorder != 0u) {
+            offsetId = state.module.AllocateId();
+            state.module.AddFunction(spv::OpSelect, TypeU32(state), offsetId, state.tableAccess.samplerHasIntegerBorder, ConstantU32(state, 4u), ConstantU32(state, 1u));
+        } else {
+            const std::uint32_t offset = integerImage ? 1u : ((image != nullptr && image->depthCompare ? 2u : 0u) + (point ? 1u : 0u));
+            offsetId = ConstantU32(state, offset);
+        }
+        const auto element = Binary(state, spv::OpIAdd, TypeU32(state), state.tableAccess.samplerElement, offsetId);
         const auto pointer = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, pointerType, pointer, state.tableSamplerVariable, element);
         DecorateTableNonUniform(state, pointer);
