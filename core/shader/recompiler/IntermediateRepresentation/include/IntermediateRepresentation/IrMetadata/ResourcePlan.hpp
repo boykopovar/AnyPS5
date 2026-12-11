@@ -182,6 +182,7 @@ struct StoreTable {
     std::vector<std::uint32_t> keyList;
     bool address = false;
     bool bounded = false;
+    bool liveBound = false;
     bool direct = false;
     bool scalar = false;
 

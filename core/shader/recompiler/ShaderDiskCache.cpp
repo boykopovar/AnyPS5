@@ -1430,6 +1430,7 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
         out.Values(std::span<const std::uint32_t>(table.keyList));
         out.Value(table.address);
         out.Value(table.bounded);
+        out.Value(table.liveBound);
         out.Value(table.direct);
         out.Value(table.scalar);
     });
@@ -1607,7 +1608,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
     reader.Value(plan.srtGuardOffset);
     reader.Values(plan.cleanFlatSlots);
     reader.Values(plan.pureFlatSlots);
-    reader.List(plan.storeTables, 43, [](Reader& in, StoreTable& table) {
+    reader.List(plan.storeTables, 44, [](Reader& in, StoreTable& table) {
         in.Value(table.source);
         in.Value(table.boundSource);
         in.Value(table.offset);
@@ -1621,6 +1622,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         in.Values(table.keyList);
         in.Value(table.address);
         in.Value(table.bounded);
+        in.Value(table.liveBound);
         in.Value(table.direct);
         in.Value(table.scalar);
     });

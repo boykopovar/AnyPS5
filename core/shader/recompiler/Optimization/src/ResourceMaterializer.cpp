@@ -2319,7 +2319,7 @@ void materializeStoreTables(const IrResourcePlan& plan, const SrtRuntime& runtim
             records = entry.size > table.offset && table.stride != 0u ? (entry.size - table.offset + table.stride - 1u) / table.stride : 0u;
         }
         if (table.bounded) {
-            if (!snapshotSource(plan, table.boundSource)) return fail(StoreTableFallback::LiveBound, table);
+            if (table.liveBound) return fail(StoreTableFallback::LiveBound, table);
             DescriptorValue limit;
             if (table.boundSource >= plan.descriptorSources.size() || !evaluate(table.boundSource, limit) || limit.dwordCount == 0u) return fail(StoreTableFallback::Unevaluated, table);
             keys = std::min<std::uint64_t>(keys, limit.dwords[0]);
@@ -4030,6 +4030,7 @@ IrResourcePlan ResourceMaterializer::ExtractPlan(const IrProgram& program) const
     plan.srtReads = source.srtReads;
     plan.cleanFlatSlots = source.cleanFlatSlots;
     plan.storeTables = source.storeTables;
+    for (auto& table : plan.storeTables) table.liveBound = table.bounded && !snapshotSource(source, table.boundSource);
     plan.storesBounded = source.storesBounded;
     plan.storeMiss = source.storeMiss;
     plan.storeMissPc = source.storeMissPc;

@@ -7034,8 +7034,13 @@ void verifyStoreTables() {
     std::copy(liveCountV.begin(), liveCountV.end(), root.begin() + 4);
     for (std::uint32_t key = 0; key < 3u; ++key) std::copy(outputV.begin(), outputV.end(), root.begin() + 12 + key * 4);
     const std::vector<std::uint32_t> liveBoundCode{0x7e060500u, 0xf4080200u, 0xfa000010u, 0xf4200184u, 0xfa000000u, 0xbf8cc07fu, 0xbf0a0603u, 0xbf840005u, 0x9885b003u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020000u, 0xbf810000u};
-    const auto& liveBound = onlyTable(*GetResourcePlan(request(liveBoundCode)), "store table live bound");
+    const auto liveBoundPlan = GetResourcePlan(request(liveBoundCode));
+    const auto& liveBound = onlyTable(*liveBoundPlan, "store table live bound");
     require(liveBound.bounded, "store table live bound: the guarded key took no run-time bound");
+    std::vector<std::byte> liveBoundBytes;
+    IrResourcePlan cachedLiveBoundPlan;
+    require(ShaderDiskCache::EncodePlan(*liveBoundPlan, liveBoundBytes) && ShaderDiskCache::DecodePlan(liveBoundBytes, cachedLiveBoundPlan), "store table live bound: the plan did not round-trip through the cache");
+    require(onlyTable(cachedLiveBoundPlan, "store table cached live bound").liveBound, "store table cached live bound: a cached plan forgot that its bound is read at run time");
     const auto liveBoundCompiled = CompileTable(request(liveBoundCode));
     require(liveBoundCompiled.result->storeTables.fallback == StoreTableFallback::LiveBound && liveBoundCompiled.result->storeTables.tables.empty(), "store table live bound: a bound the shader reads at run time narrowed the reach");
 
