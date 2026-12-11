@@ -1620,6 +1620,13 @@ bool TestSampledBudgetPressure(Context context, bool zeroReread) {
         Require(hostBudget == budget, "a zero heap report after reclaiming left host admission on the earlier heap report");
     } else {
         Require(sampledBudgetProbe.queriesAfterReclaim != 0 && budget == 2 * GiB + 64 * MiB, "sampled admission did not use the fresh heap report after reclaiming");
+        Require(HostBackedAdmissionBudgetForTest(context) < budget, "host-backed admission did not take the host admission limit of its own budget source");
+        auto moved = context;
+        const auto other = moved.memory.memoryHeapCount < VK_MAX_MEMORY_HEAPS ? moved.memory.memoryHeapCount : (*heap + 1u) % VK_MAX_MEMORY_HEAPS;
+        moved.memory.memoryHeapCount = std::max(moved.memory.memoryHeapCount, other + 1u);
+        moved.memory.memoryHeaps[other] = {2 * moved.memory.memoryHeaps[*heap].size, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        Require(LargestDeviceLocalHeap(moved.BudgetMemory()) == other, "the fixture did not move the largest device-local heap");
+        Require(HostBackedAdmissionBudgetForTest(moved) == budget, "host-backed admission kept the host admission limit after the largest device-local heap changed");
     }
     Require(findBuffer(BusyBufferBytes) == busyMemory, "sampled pressure reclaimed a buffer with pending GPU use");
     Require(findBuffer(SpareBufferBytes, true) != VK_NULL_HANDLE, "sampled pressure reclaimed the oversized oldest buffer");

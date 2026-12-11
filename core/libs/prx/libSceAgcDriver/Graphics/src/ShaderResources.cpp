@@ -1064,6 +1064,11 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     return budget;
 }
 
+bool hostAdmissionApplies(const Context& context, const TextureCache& cache, std::uint64_t budget) {
+    return budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 && context.memoryProperties2 != nullptr &&
+        context.device == cache.budgetDevice && context.physical == cache.budgetPhysical && largestDeviceLocalHeap(context.BudgetMemory()) == cache.budgetHeap;
+}
+
 // A snapshot over memory outside the write watch is compared with guest memory again only when this
 // key changed: a write-watch mark in the range, a driver store, a mapping change or a recorded GPU
 // write (as StorageTexture::compareUntracked). Taken before the snapshot is read or compared, so a
@@ -1598,8 +1603,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return record;
     };
     auto admissionBudget = budget;
-    if (budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 && context.memoryProperties2 != nullptr &&
-        context.device == cache.budgetDevice && context.physical == cache.budgetPhysical && largestDeviceLocalHeap(context.BudgetMemory()) == cache.budgetHeap &&
+    if (hostAdmissionApplies(context, cache, budget) &&
         (!entry.bytes.empty() || (entry.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
         admissionBudget = cache.hostAdmissionBudget;
     }
@@ -2319,6 +2323,13 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
     return sampledBudget(context, cache);
+}
+
+std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context) {
+    auto& cache = Textures();
+    std::lock_guard lock(cache.mutex);
+    const auto budget = sampledBudget(context, cache);
+    return hostAdmissionApplies(context, cache, budget) ? cache.hostAdmissionBudget : budget;
 }
 
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType) {
