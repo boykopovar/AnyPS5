@@ -64,6 +64,8 @@ struct ColorTarget {
     bool dccPipeAligned = false;
     std::uint64_t cmaskAddress = 0;
     std::size_t cmaskBytes = 0;
+    std::uint32_t cmaskSlice = 0;
+    std::size_t cmaskSliceBytes = 0;
     bool cmaskFastClear = false;
     bool fmaskCompression = false;
     std::uint32_t eqaaFragments = 0;
@@ -133,11 +135,16 @@ struct DepthTarget {
     std::uint32_t lastSlice = 0;
     bool iterate256 = false;
     bool htilePipeAligned = false;
+    std::uint8_t gcnDepthTileIndex : 3 = 0;
+    std::uint8_t gcnDepthTileSplit : 3 = 0;
+    std::uint8_t gcnStencilTileIndex : 3 = 0;
+    std::uint8_t gcnStencilTileSplit : 3 = 0;
     std::uint32_t htileVrsEncoding = 0;
     bool htileDepthOnly = false;
     bool gcn = false;
     bool depthPartiallyResident = false;
     bool stencilPartiallyResident = false;
+    std::uint32_t gcnSliceTiles = 0;
 
     bool operator==(const DepthTarget& other) const {
         return address == other.address && stencilAddress == other.stencilAddress && extent.width == other.extent.width &&
@@ -146,9 +153,11 @@ struct DepthTarget {
             htileAddress == other.htileAddress && htileStencil == other.htileStencil && samples == other.samples && depthSwizzle == other.depthSwizzle &&
             pipeBankXor == other.pipeBankXor && firstSlice == other.firstSlice && lastSlice == other.lastSlice && iterate256 == other.iterate256 &&
             htilePipeAligned == other.htilePipeAligned && htileVrsEncoding == other.htileVrsEncoding && htileDepthOnly == other.htileDepthOnly &&
-            gcn == other.gcn && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident;
+            gcn == other.gcn && gcnSliceTiles == other.gcnSliceTiles && gcnDepthTileIndex == other.gcnDepthTileIndex && gcnStencilTileIndex == other.gcnStencilTileIndex && gcnDepthTileSplit == other.gcnDepthTileSplit && gcnStencilTileSplit == other.gcnStencilTileSplit && depthPartiallyResident == other.depthPartiallyResident && stencilPartiallyResident == other.stencilPartiallyResident;
     }
 };
+
+enum class RasterDepthClamp : std::uint8_t { Disabled = 0, WithoutClip = 1, WithClip = 2 };
 
 struct State {
     ShaderStages stages;
@@ -193,7 +202,7 @@ struct State {
     std::vector<VkViewport> extraViewports;
     std::vector<VkRect2D> viewportScissors;
     bool negativeOneToOne;
-    bool depthClamp = false;
+    RasterDepthClamp depthClamp = RasterDepthClamp::Disabled;
     float depthScale = 1;
     float depthOffset = 0;
     float depthClampMin = 0;
@@ -248,12 +257,16 @@ VkLogicOp LogicOpFromRop(std::uint8_t rop);
 ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup = false);
 void ApplyPointSize(const State& state, ShaderRecompiler::ShaderVertexStageInfo& vertex);
 State DecodeState(const QueueState& queue, bool vertexWorkgroup = false);
+void ApplyNativeRasterDepthClamp(const Context& context, const Registers& registers, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 void ApplyDepthRemap(const Context& context, State& state);
 void ApplyViewportIndex(const Context& context, State& state);
 inline std::uint32_t ViewportCount(const State& state) { return 1u + static_cast<std::uint32_t>(state.extraViewports.size()); }
 void ApplyDepthBoundsEmulation(const Context& context, State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 void ApplyReadOnlyDepthBoundsComparison(State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, bool enabled);
 void NormalizeUnusedViewportDepth(State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
+inline constexpr std::uint32_t GraphicsBorderColorBase = 0x20;
+inline constexpr std::uint32_t ComputeBorderColorBase = 0x380;
+std::optional<std::uint64_t> BorderColorTableBase(const Registers& registers, std::uint32_t low);
 std::uint32_t StageWaveSize(const ShaderStages& stages, ShaderRecompiler::ShaderStage stage);
 std::optional<ShaderRecompiler::MeshConfiguration> StageMeshConfiguration(const ShaderStages& stages, ShaderRecompiler::ShaderStage stage);
 std::uint32_t StagePushLimit(const ShaderStages& stages, std::uint32_t pushOffset, bool depthRemap);
@@ -274,10 +287,12 @@ std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& 
 std::uint32_t PackedWriteMask(std::uint8_t componentMapping, std::uint32_t exportedMask);
 std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std::uint8_t componentMapping, std::uint32_t exportedMask);
 std::uint32_t PackedBlendControl(std::uint32_t blendControl);
+std::uint32_t PackedBlendControl(ShaderRecompiler::ColorExportPacking packing, std::uint32_t blendControl);
 GuestTextureResource TargetMergeSurface(const ColorTarget& color);
 ColorTarget StagedMergeTarget(const ColorTarget& staged);
 bool DepthStencilWrites(const State& state);
 bool DepthStencilTests(const State& state);
+std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities);
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);
 bool PartialSampleMask(const State& state);
@@ -296,6 +311,7 @@ ReversedBlend TranslateReversedBlend(std::uint32_t blendControl, std::uint8_t co
 std::size_t CmaskBytes(std::uint32_t width, std::uint32_t height);
 std::uint32_t ColorWriteMask(const Registers& context);
 GuestTextureResource SurfaceForTarget(const ColorTarget& color);
+std::uint32_t ColorSliceXor(const ColorTarget& color, std::uint32_t slice);
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color);
 
 struct ColorMetadataPass {
@@ -384,8 +400,8 @@ struct DrawKeyRange {
     std::uint32_t count;
 };
 inline constexpr std::array<DrawKeyRange, 53> DrawKeyRegisters{{
-    {RegisterBank::Context, 0x000, 1}, {RegisterBank::Context, 0x002, 2}, {RegisterBank::Context, 0x005, 1}, {RegisterBank::Context, 0x007, 7}, {RegisterBank::Context, 0x010, 6}, {RegisterBank::Context, 0x01a, 5},
-    {RegisterBank::Context, 0x080, 4}, {RegisterBank::Context, 0x08c, 4}, {RegisterBank::Context, 0x090, 2}, {RegisterBank::Context, 0x094, 0x20}, {RegisterBank::Context, 0x0b4, 2}, {RegisterBank::Context, 0x105, 4}, {RegisterBank::Context, 0x10b, 3}, {RegisterBank::Context, 0x10f, 0x60},
+    {RegisterBank::Context, 0x000, 1}, {RegisterBank::Context, 0x002, 2}, {RegisterBank::Context, 0x005, 1}, {RegisterBank::Context, 0x007, 7}, {RegisterBank::Context, 0x010, 8}, {RegisterBank::Context, 0x01a, 5},
+    {RegisterBank::Context, 0x080, 4}, {RegisterBank::Context, 0x08c, 4}, {RegisterBank::Context, 0x090, 2}, {RegisterBank::Context, 0x094, 0x20}, {RegisterBank::Context, 0x0b4, 0x20}, {RegisterBank::Context, 0x105, 4}, {RegisterBank::Context, 0x10b, 3}, {RegisterBank::Context, 0x10f, 0x60},
     // SPI_PS_INPUT_CNTL_0..31, SPI_PS_INPUT_ENA/ADDR, SPI_PS_IN_CONTROL .. SPI_BARYC_CNTL, SPI_SHADER_POS/Z/COL_FORMAT,
     // CB_BLEND0..7_CONTROL, GE_MAX_OUTPUT_PER_SUBGROUP.
     {RegisterBank::Context, 0x191, 32}, {RegisterBank::Context, 0x1b3, 2}, {RegisterBank::Context, 0x1b6, 3}, {RegisterBank::Context, 0x1c3, 3}, {RegisterBank::Context, 0x1e0, 8}, {RegisterBank::Context, 0x1ff, 1},

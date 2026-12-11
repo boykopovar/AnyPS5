@@ -5,6 +5,7 @@
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
@@ -409,6 +410,15 @@ int ChangeStatus(int fd, Kind kind, int mask, int value, const char* function) {
     return 0;
 }
 
+int RecordStatusThenFail(int fd, int value, int error) {
+    {
+        std::lock_guard lock(g_mutex);
+        auto& status = *Materialize(fd).status;
+        status = (status & ~SettableStatusFlags) | (value & SettableStatusFlags);
+    }
+    return Fail(error);
+}
+
 int CurrentStatus(int fd) {
     std::lock_guard lock(g_mutex);
     return *Materialize(fd).status;
@@ -539,18 +549,20 @@ int Fcntl(int fd, int command, std::intptr_t argument) {
             return 0;
         case GetStatusFlags: {
             if (!Classify(fd, "fcntl")) return Fail(GuestEbadf);
-            const int access = CreatedByPipe(fd) ? ReadWrite : AccessMode(fd, "fcntl");
+            const int access = CreatedByPipe(fd) || IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) ? ReadWrite : AccessMode(fd, "fcntl");
             return access | CurrentStatus(fd);
         }
         case SetStatusFlags: {
             const auto kind = Classify(fd, "fcntl");
             if (!kind) return Fail(GuestEbadf);
+            if (IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd)) return RecordStatusThenFail(fd, static_cast<int>(argument), GuestEnotty);
             return ChangeStatus(fd, *kind, SettableStatusFlags, static_cast<int>(argument), "fcntl");
         }
         case GetOwner:
         case SetOwner: {
             const auto kind = Classify(fd, "fcntl");
             if (!kind) return Fail(GuestEbadf);
+            if (*kind == Kind::RandomDevice || *kind == Kind::File || *kind == Kind::Directory || *kind == Kind::ArchivedFile) return Fail(GuestEnotty);
             if (*kind != Kind::Pipe) Unsupported("fcntl", command == GetOwner ? "F_GETOWN" : "F_SETOWN", *kind, fd);
             std::lock_guard lock(g_mutex);
             auto& owner = Materialize(fd).owner;
@@ -606,6 +618,7 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         SetCloseOnExec(fd, command == CloseOnExecRequest);
         return 0;
     }
+    if (IsKsemDescriptor(fd)) return Fail(GuestEnotty);
     if (IsKqueueDescriptor_nid_no_patch(fd)) return Fail(GuestEnotty);
     if (command == NonblockingRequest || command == AsynchronousRequest) {
         int enable = 0;
@@ -623,14 +636,30 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         if (!GuestCopyOut_nid_no_patch(argument, &available, sizeof(available))) return Fail(GuestEfault);
         return 0;
     }
-    if (command == DeviceTypeRequest && *kind == Kind::Device && !IsKsemDescriptor(fd)) {
+    if (command == DeviceTypeRequest && *kind == Kind::Device) {
         const int type = 0;
         if (!GuestCopyOut_nid_no_patch(argument, &type, sizeof(type))) return Fail(GuestEfault);
         return 0;
     }
     if (((command >> 8) & 0xff) == TerminalGroup) return Fail(GuestEnotty);
-    if (*kind == Kind::Pipe && fd > 2 && command != SetOwnerRequest && command != GetOwnerRequest) return Fail(GuestEnotty);
+    if (*kind == Kind::Pipe && fd > 2 && (command == SetOwnerRequest || command == GetOwnerRequest)) {
+        int value = 0;
+        {
+            std::lock_guard lock(g_mutex);
+            auto& owner = Materialize(fd).owner;
+            if (!owner) owner = std::make_shared<int>(0);
+            if (command == SetOwnerRequest) {
+                std::memcpy(owner.get(), input.data(), sizeof(int));
+                return 0;
+            }
+            value = *owner;
+        }
+        if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
+        return 0;
+    }
+    if (*kind == Kind::Pipe && fd > 2) return Fail(GuestEnotty);
     if (*kind == Kind::RandomDevice && command != DeviceTypeRequest && command != DeviceNameRequest) return Fail(GuestEnotty);
+    if ((*kind == Kind::File || *kind == Kind::Directory || *kind == Kind::ArchivedFile) && (command == SetOwnerRequest || command == GetOwnerRequest)) return Fail(GuestEnotty);
     char hex[11];
     std::snprintf(hex, sizeof(hex), "0x%08X", command);
     Unsupported("ioctl", std::string("request ") + hex, *kind, fd);
@@ -686,7 +715,7 @@ void SyncWrites(int fd) {
         const auto found = g_entries.find(fd);
         if (found == g_entries.end() || !found->second.status || (*found->second.status & Synchronous) == 0) return;
     }
-    if (Classify(fd, "write") != Kind::File) return;
+    if (Classify(fd, "write") != Kind::File || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return;
     if (const int result = sceKernelFsync(fd); result != 0)
         throw std::runtime_error("write: syncing an O_FSYNC file failed, fd=" + std::to_string(fd) + ", error=" + std::to_string(result & 0xffff));
     std::lock_guard lock(g_mutex);
