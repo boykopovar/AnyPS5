@@ -265,6 +265,12 @@ int main() try {
         const auto streamedWide = ReadPipelineInputs(bounded, [&](const PipelineInputRequest&) { ++visited; });
         const auto counted = ReadPipelineInputs(bookkeeping, [](const PipelineInputRequest&) {});
         const auto metadata = ReadPipelineInputs(bounded, {}, {}, PipelineInputReadMode::Metadata);
+        const auto graphicsBound = root / "graphics-bound-inputs";
+        writeStore(graphicsBound, [&](const auto& write) { write(EncodePipelineInputGraphics(graphics)); });
+        SetPipelineInputsReadLimitForTest(256u);
+        const auto keptGraphics = ReadPipelineInputs(graphicsBound);
+        unsigned visitedGraphics = 0;
+        const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
         RequireCodec(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
@@ -277,6 +283,10 @@ int main() try {
         RequireCodec(metadata.recordErrors && metadata.skipped.contains(reason) && !metadata.requests.empty() && metadata.requests.size() < 8u &&
                      metadata.requests.front().request.empty() && metadata.requests.front().recordOffset != 0,
                      "a metadata read retained requests past its memory limit instead of reporting the limit");
+        RequireCodec(keptGraphics.recordErrors && keptGraphics.graphics.empty() && keptGraphics.records == 1u,
+                     "the reader kept a graphics recipe past its memory limit");
+        RequireCodec(visitedGraphics == 1u && !streamedGraphics.recordErrors && streamedGraphics.graphics.empty(),
+                     "streaming graphics records counted their recipes against the memory limit");
     }
     return 0;
 } catch (const std::exception& error) {

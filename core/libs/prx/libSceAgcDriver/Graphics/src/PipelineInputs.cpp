@@ -466,6 +466,14 @@ std::size_t heldRequestBytes(const PipelineInputRequest& request) {
     return bytes;
 }
 
+std::size_t heldGraphicsBytes(const PipelineInputGraphics& graphics) {
+    auto bytes = sizeof(graphics) + graphics.recipe.size() + graphics.stages.size() * sizeof(PipelineInputStage);
+    for (const auto& stage : graphics.stages) {
+        bytes += stage.parameters.size() * sizeof(std::uint32_t) + stage.specialization.size() * sizeof(PipelineInputSpecialization::value_type);
+    }
+    return bytes;
+}
+
 std::vector<std::byte> compressRequest(std::string_view text) {
     if (text.size() > MaxDecodedRequestBytes) throw std::length_error("the decoded pipeline input request exceeds 64 MiB");
     std::vector<std::byte> out(sizeof(std::uint64_t) + ZSTD_compressBound(text.size()));
@@ -789,6 +797,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 if (visitGraphics) return visitGraphics(graphics);
+                if (!hold(heldGraphicsBytes(graphics))) return badRecord(holdLimitReason);
                 contents.graphics.push_back(std::move(graphics));
             }
         });
