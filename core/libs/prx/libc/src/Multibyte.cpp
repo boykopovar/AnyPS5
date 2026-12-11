@@ -215,7 +215,7 @@ std::size_t APS5_VABI c32rtomb_nid_postfix(char* destination, std::uint32_t valu
 }
 
 std::size_t APS5_VABI c16rtomb_nid_postfix(char* destination, std::uint16_t unit, void* state) {
-    if (!state) throw std::invalid_argument("c16rtomb: null conversion state");
+    if (!state) GuestFault_nid_no_patch(__func__);
     char scratch[8];
     if (!destination) {
         destination = scratch;
@@ -239,7 +239,7 @@ std::size_t APS5_VABI c16rtomb_nid_postfix(char* destination, std::uint16_t unit
 }
 
 std::size_t APS5_VABI mbrtoc32_nid_postfix(std::uint32_t* destination, const char* source, std::size_t count, void* state) {
-    if (!state) throw std::invalid_argument("mbrtoc32: null conversion state");
+    if (!state) GuestFault_nid_no_patch(__func__);
     if (!source) {
         destination = nullptr;
         source = "";
@@ -264,7 +264,7 @@ std::size_t APS5_VABI mbrtoc32_nid_postfix(std::uint32_t* destination, const cha
 }
 
 std::size_t APS5_VABI mbrtoc16_nid_postfix(std::uint16_t* destination, const char* source, std::size_t count, void* state) {
-    if (!state) throw std::invalid_argument("mbrtoc16: null conversion state");
+    if (!state) GuestFault_nid_no_patch(__func__);
     if (!source) {
         destination = nullptr;
         source = "";

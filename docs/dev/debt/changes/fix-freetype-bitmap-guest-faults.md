@@ -1,0 +1,5 @@
+# libSceFreeType
+
+## add Functional
+
+- [Read-only bitmaps in FT_Bitmap_Embolden](../../../core/libs/prx/libSceFreeType/src/Bitmap.cpp) (libSceFreeType) - a bitmap record that bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftbitmap.c) emboldens is checked for writing before the native call, so a read-only record faults before anything is written. FreeType faults only when it stores the record: after emboldening the pixels in place when the pitch is already wide enough ([L176](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftbitmap.c#L176), [L435](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftbitmap.c#L435)), and after allocating a new buffer otherwise ([L268](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftbitmap.c#L268)). Faulting on the library and bitmap records FreeType dereferences is not measured on a console.
