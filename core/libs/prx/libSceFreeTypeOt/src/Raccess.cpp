@@ -74,6 +74,14 @@ void Write(T* destination, const T& value, const char* function) {
     CopyOut(destination, &value, sizeof(value), function);
 }
 
+template <class T>
+void WriteOrFault(T* destination, const T& value, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = destination && GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
 std::string ReadText(const char* source, const char* function) {
     if (!source) NotImplemented_nid_no_patch(function);
     const std::size_t limit = MaxBaseNameLength + 1;
@@ -318,7 +326,7 @@ int APS5_VABI FT_Raccess_Get_DataOffsets_nid_postfix(GuestRaccessLibrary* librar
         if (typeTag != tag) continue;
         if (!count) NotImplemented_nid_no_patch(function);
         const std::int64_t refs = subCount + 1;
-        *count = refs;
+        WriteOrFault(count, refs, function);
         error = FT_Stream_Seek_nid_postfix(stream, static_cast<std::uint64_t>(Add(refList, mapOffset, function)));
         if (error) return error;
         if (!memory) NotImplemented_nid_no_patch(function);
@@ -354,8 +362,14 @@ int APS5_VABI FT_Raccess_Get_DataOffsets_nid_postfix(GuestRaccessLibrary* librar
             for (std::int64_t index = 0; index < refs; ++index) {
                 result[index] = Add(rdataPos, static_cast<std::int64_t>(ref[index].offset), function);
             }
-            if (!offsets) NotImplemented_nid_no_patch(function);
-            *offsets = result;
+            try {
+                if (!offsets) NotImplemented_nid_no_patch(function);
+                WriteOrFault(offsets, result, function);
+            } catch (...) {
+                OtMemFree(memory, result);
+                OtMemFree(memory, ref);
+                throw;
+            }
         }
         OtMemFree(memory, ref);
         return error;
