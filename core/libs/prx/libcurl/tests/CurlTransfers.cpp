@@ -27,6 +27,7 @@
 #include <source_location>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -588,6 +589,47 @@ static void TestMimeFileGuestPath() {
     Require(remove_nid_postfix(guestPath.c_str()) == 0);
 }
 
+#ifndef _WIN32
+static CURLcode PerformThroughEnvironmentProxy() {
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy);
+    std::string output;
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, "http://127.0.0.1:1/") == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &output) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_CONNECTTIMEOUT_MS, 5000L) == CURLE_OK);
+    const CURLcode result = static_cast<CURLcode>(curl_easy_perform_nid_postfix(easy));
+    curl_easy_cleanup_nid_postfix(easy);
+    return result;
+}
+
+static void TestInternalLookupsReadGuestEnvironment() {
+    constexpr const char* names[] = {"http_proxy", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"};
+    std::vector<std::pair<std::string, std::string>> savedHost;
+    for (const char* name : names) {
+        if (const char* value = std::getenv(name)) savedHost.emplace_back(name, value);
+        Require(::unsetenv(name) == 0);
+        Require(unsetenv_nid_postfix(name) == 0);
+    }
+    constexpr char malformedProxy[] = "http://[";
+
+    Require(::setenv("http_proxy", malformedProxy, 1) == 0);
+    Require(PerformThroughEnvironmentProxy() == CURLE_COULDNT_CONNECT);
+    Require(::unsetenv("http_proxy") == 0);
+
+    Require(setenv_nid_postfix("http_proxy", malformedProxy, 1) == 0);
+    Require(PerformThroughEnvironmentProxy() == CURLE_COULDNT_RESOLVE_PROXY);
+    Require(::setenv("no_proxy", "127.0.0.1", 1) == 0);
+    Require(PerformThroughEnvironmentProxy() == CURLE_COULDNT_RESOLVE_PROXY);
+    Require(::unsetenv("no_proxy") == 0);
+    Require(setenv_nid_postfix("no_proxy", "127.0.0.1", 1) == 0);
+    Require(PerformThroughEnvironmentProxy() == CURLE_COULDNT_CONNECT);
+
+    for (const char* name : names) Require(unsetenv_nid_postfix(name) == 0);
+    for (const auto& [name, value] : savedHost) Require(::setenv(name.c_str(), value.c_str(), 1) == 0);
+}
+#endif
+
 int main() {
 #ifdef _WIN32
     WSADATA data;
@@ -606,6 +648,9 @@ int main() {
     auto url = FileUrl(path);
     TestHstsThroughDuplicates(url);
     TestGuestFileOptions();
+#ifndef _WIN32
+    TestInternalLookupsReadGuestEnvironment();
+#endif
     auto* easy = curl_easy_init_nid_postfix();
     Require(easy);
     std::string output;

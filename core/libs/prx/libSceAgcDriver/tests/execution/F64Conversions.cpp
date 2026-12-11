@@ -41,6 +41,10 @@ alignas(256) constexpr std::array<std::uint32_t, 46> IntegerModifierCode{
     0x80010e03u, 0xe0781020u, 0x80011203u, 0xe0781030u, 0x80011603u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 7> ScalarInv2PiCode{
+    0x34060086u, 0xbe8a04f8u, 0x7e14020au, 0x7e16020bu, 0xe0741000u, 0x80010a03u, 0xbf810000u,
+};
+
 constexpr std::uint32_t Rows[32][4] = {
     {0x7f800001u, 0x00000001u, 0x00000000u, 0x00000000u},
     {0x8e317041u, 0x00000000u, 0x00000000u, 0x7ff00000u},
@@ -181,6 +185,13 @@ void CheckIntegerModifiers() {
     }
 }
 
+void CheckScalarInv2Pi() {
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        Expect(tid, Output[tid * Results], 0x6dc9c882u, "s_mov_b64 inv2pi lo");
+        Expect(tid, Output[tid * Results + 1u], 0x3fc45f30u, "s_mov_b64 inv2pi hi");
+    }
+}
+
 }
 
 int main() {
@@ -193,6 +204,8 @@ int main() {
         }
         Run(*device, Code, {0xf0u, true, true, false});
         Check();
+        Run(*device, ScalarInv2PiCode, {0xf0u, true, true, false});
+        CheckScalarInv2Pi();
         for (const bool ieee : {false, true}) {
             Run(*device, IntegerModifierCode, {0xc0u, true, ieee, false});
             CheckIntegerModifiers();
