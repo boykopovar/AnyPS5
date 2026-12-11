@@ -356,6 +356,9 @@ void ArchivedDirectoryStream() {
     Check(fclose_nid_postfix(stream) == 0);
     stream = fopen_nid_postfix("/APP0/data/", "rb");
     Check(stream != nullptr);
+    Check(freopen_nid_postfix("/app0/eboot.bin", "r", stream) == stream);
+    errno = 0;
+    Check(fgetc_nid_postfix(stream) == 'd' && ferror_nid_postfix(stream) == 0);
     Check(fclose_nid_postfix(stream) == 0);
 }
 

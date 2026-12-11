@@ -427,6 +427,7 @@ public:
         lowSurrogate = 0;
         pushedBack = 0;
         directory = false;
+        archivedDirectory = false;
         seekableCache = -1;
         if (!handle) {
             StoreHandleAtomic_nid_no_patch(nullptr);
