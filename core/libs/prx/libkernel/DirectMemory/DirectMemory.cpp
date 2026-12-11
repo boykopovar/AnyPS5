@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -632,6 +633,9 @@ struct DirectMemoryState {
     std::map<std::uintptr_t, DirectMapping> directMappings;
     std::map<std::uint64_t, std::uint64_t> releaseClaims;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mapHolds;
+#ifdef _WIN32
+    std::condition_variable mapHoldEnded;
+#endif
     std::mutex protectionLock;
     std::map<std::uintptr_t, ProtectedRange> protections;
     std::mutex reservationLock;
@@ -793,7 +797,10 @@ bool MapHeldLocked(std::uint64_t first, std::uint64_t last) {
 class DirectMapHold {
 public:
     DirectMapHold(std::uint64_t first, std::uint64_t last) : first(first), last(last) {
-        std::lock_guard lock(g_directLock);
+        std::unique_lock lock(g_directLock);
+#ifdef _WIN32
+        MemoryState().mapHoldEnded.wait(lock, [&] { return !MapHeldLocked(first, last); });
+#endif
         if (FirstUnallocatedPage(first, last - first) || ReleasingLocked(first, last)) return;
         g_mapHolds.emplace_back(first, last);
         held = true;
@@ -805,6 +812,9 @@ public:
             std::lock_guard lock(g_directLock);
             g_mapHolds.erase(std::find(g_mapHolds.begin(), g_mapHolds.end(), std::pair{first, last}));
         }
+#ifdef _WIN32
+        MemoryState().mapHoldEnded.notify_all();
+#endif
         DirectMemoryWakeReleaseClaims();
     }
 
