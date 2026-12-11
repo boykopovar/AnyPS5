@@ -15701,6 +15701,7 @@ void discardedSampleTests(const Device& device) {
 
 void deferPastPassTests(const Device& device) {
     auto context = device.GetContext();
+    std::unique_lock gpu(GpuMutex());
     Recorder recorder(context);
     CoverPass cover(context);
     constexpr std::uint64_t Base = 0x7d0000000000ull;
