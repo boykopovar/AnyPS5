@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -574,8 +575,15 @@ void DrawPipeline::enqueue(Item item) {
         wake.notify_one();
     }
     static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (!profile && !stats) return;
-    reportIfDue(std::chrono::steady_clock::now());
+    if (!profile && !stats && !Graphics::EpochProofCountsProfiled()) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto previous = lastReport;
+    if (profile || stats) {
+        reportIfDue(now);
+    } else if (now - previous >= std::chrono::seconds(10)) {
+        lastReport = now;
+    }
+    if (lastReport != previous) Graphics::ReportEpochProofCounts();
 }
 
 void DrawPipeline::reportIfDue(std::chrono::steady_clock::time_point now) {
@@ -664,7 +672,7 @@ void DrawPipeline::run() {
         bool shutdown = false;
         try {
             if (commit != nullptr) (*commit)();
-            if (!isDraw) GuestMemory::BreakProofs();
+            if (!isDraw) GuestMemory::BreakProofs(GuestMemory::ProofBreakSite::Packet);
         } catch (const std::exception&) {
             failed = true;
             fatal = std::current_exception();

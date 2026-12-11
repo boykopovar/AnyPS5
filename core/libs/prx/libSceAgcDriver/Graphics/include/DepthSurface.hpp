@@ -34,6 +34,8 @@ bool DepthPlanesStale();
 std::uint64_t NextRecordOrder();
 std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std::uint64_t recorded, const std::function<std::uint64_t()>& stamp);
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes);
+bool DepthPlanesStaleOver(std::uint64_t address, std::size_t bytes);
+std::uint64_t StalePlanesSerial();
 struct DepthPlaneStoreStatistics {
     std::uint64_t stores = 0;
     std::uint64_t units = 0;
