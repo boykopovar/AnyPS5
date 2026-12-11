@@ -1,18 +1,52 @@
 #include "State.hpp"
+#include <bit>
+#include <optional>
+#include <string_view>
 
 using namespace Slim;
 
 namespace {
 
-const std::map<EGLint, EGLint> configAttributes{
-    {0x3020, 32}, {0x3021, 8}, {0x3022, 8}, {0x3023, 8}, {0x3024, 8},
-    {0x3025, 16}, {0x3026, 8}, {0x3027, 0x3051}, {0x3028, 1},
-    {0x3029, 0}, {0x302a, 2048}, {0x302b, 4194304}, {0x302c, 2048},
-    {0x302d, 0}, {0x302e, 0}, {0x302f, 0}, {0x3031, 0}, {0x3032, 0},
-    {0x3033, 1}, {0x3034, 0x3038}, {0x3035, 0}, {0x3036, 0}, {0x3037, 0},
-    {0x3039, 0}, {0x303a, 0}, {0x303b, 0}, {0x303c, 0},
-    {0x303d, 0}, {0x303e, 0}, {0x303f, 0x308e}, {0x3040, 4}, {0x3042, 0}
-};
+constexpr EGLint ConfigCriteriaBase = 0x3020;
+constexpr std::size_t ConfigCriteriaSlots = 0x3042 - ConfigCriteriaBase + 1;
+
+constexpr std::optional<EGLint> ConfigAttribute(EGLint attribute) {
+    switch (attribute) {
+    case 0x3020: return 32;
+    case 0x3021: return 8;
+    case 0x3022: return 8;
+    case 0x3023: return 8;
+    case 0x3024: return 8;
+    case 0x3025: return 16;
+    case 0x3026: return 8;
+    case 0x3027: return 0x3051;
+    case 0x3028: return 1;
+    case 0x3029: return 0;
+    case 0x302a: return 2048;
+    case 0x302b: return 4194304;
+    case 0x302c: return 2048;
+    case 0x302d: return 0;
+    case 0x302e: return 0;
+    case 0x302f: return 0;
+    case 0x3031: return 0;
+    case 0x3032: return 0;
+    case 0x3033: return 1;
+    case 0x3034: return 0x3038;
+    case 0x3035: return 0;
+    case 0x3036: return 0;
+    case 0x3037: return 0;
+    case 0x3039: return 0;
+    case 0x303a: return 0;
+    case 0x303b: return 0;
+    case 0x303c: return 0;
+    case 0x303d: return 0;
+    case 0x303e: return 0;
+    case 0x303f: return 0x308e;
+    case 0x3040: return 4;
+    case 0x3042: return 0;
+    default: return std::nullopt;
+    }
+}
 
 std::shared_ptr<Surface> SurfaceFor(EGLSurface handle) {
     auto it = surfaces.find(handle);
@@ -25,6 +59,29 @@ std::shared_ptr<Context> ContextFor(EGLContext handle) {
     if (it == contexts.end() || it->second->deleted) { EglError_nid_no_patch(0x3006); return {}; }
     return it->second;
 }
+
+class Attributes {
+public:
+    explicit Attributes(const EGLint* list) : address(reinterpret_cast<std::uintptr_t>(list)) {}
+
+    bool Next(EGLint& word) {
+        if (position == available) {
+            const std::size_t room = (4096 - address % 4096) / sizeof(EGLint);
+            available = std::clamp<std::size_t>(room, 1, words.size());
+            if (!GuestCopyIn_nid_no_patch(words.data(), reinterpret_cast<const void*>(address), available * sizeof(EGLint))) return false;
+            address += available * sizeof(EGLint);
+            position = 0;
+        }
+        word = words[position++];
+        return true;
+    }
+
+private:
+    std::uintptr_t address;
+    std::array<EGLint, 64> words{};
+    std::size_t position = 0;
+    std::size_t available = 0;
+};
 
 void Collect() {
     std::erase_if(contexts, [](const auto& item) { return item.second->deleted && item.second.use_count() == 1; });
@@ -49,9 +106,11 @@ EGLint APS5_VABI eglGetError_nid_postfix() {
 EGLBoolean APS5_VABI eglInitialize_nid_postfix(EGLDisplay display, EGLint* major, EGLint* minor) {
     std::lock_guard lock(mutex);
     if (display != &displayToken) return EglError_nid_no_patch(0x3008);
+    const EGLint majorValue = 1;
+    const EGLint minorValue = 4;
+    if (major && !GuestCopyOut_nid_no_patch(major, &majorValue, sizeof(majorValue))) return EglError_nid_no_patch(0x300c);
+    if (minor && !GuestCopyOut_nid_no_patch(minor, &minorValue, sizeof(minorValue))) return EglError_nid_no_patch(0x300c);
     initialized = true;
-    if (major) *major = 1;
-    if (minor) *minor = 4;
     return 1;
 }
 
@@ -88,10 +147,12 @@ EGLBoolean APS5_VABI eglGetConfigs_nid_postfix(EGLDisplay display, EGLConfig* co
 EGLBoolean APS5_VABI eglGetConfigAttrib_nid_postfix(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint* value) {
     std::lock_guard lock(mutex);
     if (!Display_nid_no_patch(display) || !Config_nid_no_patch(config)) return 0;
-    auto it = configAttributes.find(attribute);
-    if (it == configAttributes.end()) return EglError_nid_no_patch(0x3004);
+    const auto found = ConfigAttribute(attribute);
+    if (!found) return EglError_nid_no_patch(0x3004);
     if (!value) return EglError_nid_no_patch(0x300c);
-    *value = it->second;
+    const EGLint result = *found;
+    const bool copied = GuestCopyOut_nid_no_patch(value, &result, sizeof(result));
+    if (!copied) return EglError_nid_no_patch(0x300c);
     return 1;
 }
 
@@ -99,30 +160,58 @@ EGLBoolean APS5_VABI eglChooseConfig_nid_postfix(EGLDisplay display, const EGLin
     std::lock_guard lock(mutex);
     if (!Display_nid_no_patch(display)) return 0;
     if (!count || (configs && size < 0)) return EglError_nid_no_patch(0x300c);
-    std::map<EGLint, EGLint> criteria{{0x3033, 4}, {0x3040, 1}, {0x303f, 0x308e}, {0x3034, 0x3038}, {0x3029, 0}};
+    std::array<EGLint, ConfigCriteriaSlots> criteria{};
+    std::uint64_t present = 0;
+    const auto setCriterion = [&](EGLint key, EGLint value) {
+        const auto slot = static_cast<unsigned>(key - ConfigCriteriaBase);
+        criteria[slot] = value;
+        present |= std::uint64_t{1} << slot;
+    };
+    setCriterion(0x3033, 4);
+    setCriterion(0x3040, 1);
+    setCriterion(0x303f, 0x308e);
+    setCriterion(0x3034, 0x3038);
+    setCriterion(0x3029, 0);
     if (attributes) {
-        for (auto p = attributes; *p != 0x3038; p += 2) {
-            if (!configAttributes.contains(p[0]) && p[0] != 0x3041) return EglError_nid_no_patch(0x3004);
-            if (p[1] < 0 && p[1] != -1 && p[0] != 0x3029 && p[0] != 0x3041) return EglError_nid_no_patch(0x3004);
-            if (p[0] == 0x3027 && p[1] != -1 && p[1] != 0x3038 && p[1] != 0x3050 && p[1] != 0x3051) return EglError_nid_no_patch(0x3004);
-            if (p[0] == 0x3034 && p[1] != -1 && p[1] != 0x3038 && p[1] != 0x3052) return EglError_nid_no_patch(0x3004);
-            if (p[0] == 0x303f && p[1] != -1 && p[1] != 0x308e && p[1] != 0x308f) return EglError_nid_no_patch(0x3004);
-            if ((p[0] == 0x3039 || p[0] == 0x303a || p[0] == 0x302d) && p[1] != -1 && p[1] > 1) return EglError_nid_no_patch(0x3004);
-            criteria[p[0]] = p[1];
+        Attributes list(attributes);
+        for (EGLint key = 0, value = 0;;) {
+            if (!list.Next(key)) return EglError_nid_no_patch(0x300c);
+            if (key == 0x3038) break;
+            if (!ConfigAttribute(key) && key != 0x3041) return EglError_nid_no_patch(0x3004);
+            if (!list.Next(value)) return EglError_nid_no_patch(0x300c);
+            if (value < 0 && value != -1 && key != 0x3029 && key != 0x3041) return EglError_nid_no_patch(0x3004);
+            if (key == 0x3027 && value != -1 && value != 0x3038 && value != 0x3050 && value != 0x3051) return EglError_nid_no_patch(0x3004);
+            if (key == 0x3034 && value != -1 && value != 0x3038 && value != 0x3052) return EglError_nid_no_patch(0x3004);
+            if (key == 0x303f && value != -1 && value != 0x308e && value != 0x308f) return EglError_nid_no_patch(0x3004);
+            if ((key == 0x3039 || key == 0x303a || key == 0x302d) && value != -1 && value > 1) return EglError_nid_no_patch(0x3004);
+            setCriterion(key, value);
         }
     }
     bool match = true;
-    if (criteria.contains(0x3028) && criteria[0x3028] != -1) match = criteria[0x3028] == 1;
-    else for (auto [key, value] : criteria) {
-        if ((value == -1 && key != 0x3029 && key != 0x3041) || key == 0x302a || key == 0x302b || key == 0x302c || key == 0x302e || key == 0x302f) continue;
-        if (key == 0x3041) { if (value != 0x3038) match = false; continue; }
-        EGLint actual = configAttributes.at(key);
-        if (key == 0x3033 || key == 0x3040 || key == 0x3042) match &= (actual & value) == value;
-        else if ((key >= 0x3020 && key <= 0x3026) || key == 0x3031 || key == 0x3032 || key == 0x303d || key == 0x303e) match &= actual >= value;
-        else if (key != 0x3035 && key != 0x3036 && key != 0x3037) match &= actual == value;
+    constexpr unsigned configIdSlot = 0x3028 - ConfigCriteriaBase;
+    if ((present & (std::uint64_t{1} << configIdSlot)) != 0 && criteria[configIdSlot] != -1) {
+        match = criteria[configIdSlot] == 1;
+    } else {
+        for (std::uint64_t bits = present; bits != 0; bits &= bits - 1) {
+            const unsigned slot = static_cast<unsigned>(std::countr_zero(bits));
+            const EGLint key = ConfigCriteriaBase + static_cast<EGLint>(slot);
+            const EGLint value = criteria[slot];
+            if ((value == -1 && key != 0x3029 && key != 0x3041) || key == 0x302a || key == 0x302b || key == 0x302c || key == 0x302e || key == 0x302f) continue;
+            if (key == 0x3041) { if (value != 0x3038) match = false; continue; }
+            const EGLint actual = *ConfigAttribute(key);
+            if (key == 0x3033 || key == 0x3040 || key == 0x3042) match &= (actual & value) == value;
+            else if ((key >= 0x3020 && key <= 0x3026) || key == 0x3031 || key == 0x3032 || key == 0x303d || key == 0x303e) match &= actual >= value;
+            else if (key != 0x3035 && key != 0x3036 && key != 0x3037) match &= actual == value;
+        }
     }
-    *count = match && (!configs || size > 0) ? 1 : 0;
-    if (configs && *count) configs[0] = &configToken;
+    const EGLint countValue = match && (!configs || size > 0) ? 1 : 0;
+    const bool countCopied = GuestCopyOut_nid_no_patch(count, &countValue, sizeof(countValue));
+    if (!countCopied) return EglError_nid_no_patch(0x300c);
+    if (configs && countValue) {
+        const EGLConfig config = &configToken;
+        const bool configsCopied = GuestCopyOut_nid_no_patch(configs, &config, sizeof(config));
+        if (!configsCopied) return EglError_nid_no_patch(0x300c);
+    }
     return 1;
 }
 
@@ -130,9 +219,14 @@ EGLContext APS5_VABI eglCreateContext_nid_postfix(EGLDisplay display, EGLConfig 
     std::lock_guard lock(mutex);
     if (!Display_nid_no_patch(display) || !Config_nid_no_patch(config)) return nullptr;
     EGLint version = 1;
-    if (attributes) for (auto p = attributes; *p != 0x3038; p += 2) {
-        if (*p != 0x3098) { EglError_nid_no_patch(0x3004); return nullptr; }
-        version = p[1];
+    if (attributes) {
+        Attributes list(attributes);
+        for (EGLint key = 0;;) {
+            if (!list.Next(key)) { EglError_nid_no_patch(0x300c); return nullptr; }
+            if (key == 0x3038) break;
+            if (key != 0x3098) { EglError_nid_no_patch(0x3004); return nullptr; }
+            if (!list.Next(version)) { EglError_nid_no_patch(0x300c); return nullptr; }
+        }
     }
     if (version != 2) { EglError_nid_no_patch(0x3005); return nullptr; }
     std::shared_ptr<Context> other;
@@ -151,17 +245,24 @@ EGLSurface APS5_VABI eglCreatePbufferSurface_nid_postfix(EGLDisplay display, EGL
     if (!Display_nid_no_patch(display) || !Config_nid_no_patch(config)) return nullptr;
     EGLint width = 0, height = 0, largest = 0, textureFormat = 0x305c, textureTarget = 0x305c, mipmap = 0;
     EGLint colorspace = 0x3089, alphaFormat = 0x308b;
-    if (attributes) for (auto p = attributes; *p != 0x3038; p += 2) {
-        switch (*p) {
-        case 0x3057: width = p[1]; break;
-        case 0x3056: height = p[1]; break;
-        case 0x3058: largest = p[1]; break;
-        case 0x3080: textureFormat = p[1]; break;
-        case 0x3081: textureTarget = p[1]; break;
-        case 0x3082: mipmap = p[1]; break;
-        case 0x3087: colorspace = p[1]; break;
-        case 0x3088: alphaFormat = p[1]; break;
-        default: EglError_nid_no_patch(0x3004); return nullptr;
+    if (attributes) {
+        Attributes list(attributes);
+        for (EGLint key = 0;;) {
+            if (!list.Next(key)) { EglError_nid_no_patch(0x300c); return nullptr; }
+            if (key == 0x3038) break;
+            EGLint* target = nullptr;
+            switch (key) {
+            case 0x3057: target = &width; break;
+            case 0x3056: target = &height; break;
+            case 0x3058: target = &largest; break;
+            case 0x3080: target = &textureFormat; break;
+            case 0x3081: target = &textureTarget; break;
+            case 0x3082: target = &mipmap; break;
+            case 0x3087: target = &colorspace; break;
+            case 0x3088: target = &alphaFormat; break;
+            default: EglError_nid_no_patch(0x3004); return nullptr;
+            }
+            if (!list.Next(*target)) { EglError_nid_no_patch(0x300c); return nullptr; }
         }
     }
     if (width < 0 || height < 0) { EglError_nid_no_patch(0x300c); return nullptr; }
@@ -267,13 +368,16 @@ EGLBoolean APS5_VABI eglQueryContext_nid_postfix(EGLDisplay display, EGLContext 
     auto context = ContextFor(handle);
     if (!context) return 0;
     if (!value) return EglError_nid_no_patch(0x300c);
+    EGLint result;
     switch (attribute) {
-    case 0x3028: *value = 1; break;
-    case 0x3097: *value = 0x30a0; break;
-    case 0x3098: *value = 2; break;
-    case 0x3086: *value = context->bound ? 0x3084 : 0x3038; break;
+    case 0x3028: result = 1; break;
+    case 0x3097: result = 0x30a0; break;
+    case 0x3098: result = 2; break;
+    case 0x3086: result = context->bound ? 0x3084 : 0x3038; break;
     default: return EglError_nid_no_patch(0x3004);
     }
+    const bool copied = GuestCopyOut_nid_no_patch(value, &result, sizeof(result));
+    if (!copied) return EglError_nid_no_patch(0x300c);
     return 1;
 }
 
@@ -373,6 +477,8 @@ const char* APS5_VABI eglQueryString_nid_postfix(EGLDisplay display, EGLint name
 
 __eglMustCastToProperFunctionPointerType APS5_VABI eglGetProcAddress_nid_postfix(const char* name) {
     if (!name) return nullptr;
+    std::string procName;
+    if (CopyGuestString_nid_no_patch(name, 64, procName) != 0) return nullptr;
     static const std::pair<const char*, __eglMustCastToProperFunctionPointerType> functions[]{
         {"eglBindAPI", reinterpret_cast<__eglMustCastToProperFunctionPointerType>(&eglBindAPI_nid_postfix)},
         {"eglBindTexImage", reinterpret_cast<__eglMustCastToProperFunctionPointerType>(&eglBindTexImage_nid_postfix)},
@@ -548,7 +654,14 @@ __eglMustCastToProperFunctionPointerType APS5_VABI eglGetProcAddress_nid_postfix
         {"glVertexAttribPointer", reinterpret_cast<__eglMustCastToProperFunctionPointerType>(&glVertexAttribPointer_nid_postfix)},
         {"glViewport", reinterpret_cast<__eglMustCastToProperFunctionPointerType>(&glViewport_nid_postfix)},
     };
-    for (auto& entry : functions) if (std::strcmp(entry.first, name) == 0) return entry.second;
+    const auto it = std::lower_bound(
+        std::begin(functions),
+        std::end(functions),
+        std::string_view(procName),
+        [](const auto& entry, std::string_view target) {
+            return std::string_view(entry.first) < target;
+        });
+    if (it != std::end(functions) && std::string_view(it->first) == procName) return it->second;
     return nullptr;
 }
 

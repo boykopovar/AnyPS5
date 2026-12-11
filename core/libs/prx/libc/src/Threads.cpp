@@ -1,9 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
-#ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -11,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <list>
 #include <map>
@@ -39,6 +39,42 @@ namespace {
 
 constexpr std::int64_t nanosPerSecond = 1000000000;
 constexpr std::int64_t longestSleepSeconds = 86400;
+
+Xtime LoadXtime(const Xtime* target, const char* function) {
+    Xtime value{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, target, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": invalid argument");
+    return value;
+}
+
+void StoreXtime(Xtime* destination, const Xtime& value, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": invalid argument");
+}
+
+bool JoinCodeWritable(int* code) {
+    if (code == nullptr) return true;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite writeGuard(code, sizeof(*code));
+        writable = writeGuard.Open() && GuestWritable_nid_no_patch(code, sizeof(*code));
+    }
+    errno = savedErrno;
+    return writable;
+}
+
+void StoreJoinCode(int* code, void* result) {
+    if (code == nullptr) return;
+    const int value = static_cast<int>(reinterpret_cast<std::intptr_t>(result));
+    const int savedErrno = errno;
+    GuestCopyOut_nid_no_patch(code, &value, sizeof(value));
+    errno = savedErrno;
+}
 
 timespec XtimeDeadline(const Xtime& time, const char* function) {
     constexpr auto largest = std::numeric_limits<std::int64_t>::max();
@@ -168,12 +204,17 @@ struct DinkumwareCondition {
     DinkumwareNativeCondition native;
 };
 
+char destroyedMutexMarker;
+
 DinkumwareMutex* ResolveMutex(void** handle, const char* function) {
     if (!handle)
         throw std::invalid_argument(std::string(function) + ": null mutex handle pointer");
-    auto* mutex = static_cast<DinkumwareMutex*>(*handle);
+    void* const current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+    auto* mutex = static_cast<DinkumwareMutex*>(current);
     if (!mutex)
         throw std::invalid_argument(std::string(function) + ": null mutex handle");
+    if (current == &destroyedMutexMarker)
+        throw std::invalid_argument(std::string(function) + ": destroyed mutex");
     if (mutex->tag != mutexTag)
         throw std::invalid_argument(std::string(function) + ": not a mutex created by _Mtx_init");
     return mutex;
@@ -201,12 +242,18 @@ extern "C" {
 int APS5_VABI _Mtx_init_nid_postfix(void** handle, int type) {
     if (!handle)
         throw std::invalid_argument("_Mtx_init: null handle pointer");
-    *handle = nullptr;
+    void* stored = nullptr;
+    if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored)))
+        throw std::invalid_argument("_Mtx_init: unwritable handle pointer");
     auto* mutex = new (std::nothrow) DinkumwareMutex();
     if (!mutex)
         return threadNomem;
     mutex->type = type;
-    *handle = mutex;
+    stored = mutex;
+    if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored))) {
+        delete mutex;
+        throw std::invalid_argument("_Mtx_init: unwritable handle pointer");
+    }
     return threadSuccess;
 }
 
@@ -220,15 +267,25 @@ int APS5_VABI _Mtx_init_with_default_name_override_nid_postfix(void** handle, in
 
 void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
     if (!handle)
-        throw std::invalid_argument("_Mtx_destroy: null mutex handle pointer");
-    if (!*handle)
+        GuestFault_nid_no_patch(__func__);
+    void* slot = nullptr;
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&slot, handle, sizeof(slot));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
+    if (!slot || slot == &destroyedMutexMarker)
         return;
     auto* mutex = ResolveMutex(handle, "_Mtx_destroy");
     if (mutex->count != 0)
         throw std::logic_error("_Mtx_destroy: mutex destroyed while locked");
+    void* const destroyed = &destroyedMutexMarker;
+    const bool marked = GuestCopyOut_nid_no_patch(handle, &destroyed, sizeof(destroyed));
+    errno = savedErrno;
+    if (!marked)
+        GuestFault_nid_no_patch(__func__);
     mutex->tag = 0;
     delete mutex;
-    *handle = nullptr;
 }
 
 int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
@@ -253,6 +310,25 @@ int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
+    void* current = handle ? __atomic_load_n(handle, __ATOMIC_ACQUIRE) : nullptr;
+    if (current == &destroyedMutexMarker)
+        return threadError;
+    if (handle && !current) {
+        const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
+        if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
+            auto* created = new (std::nothrow) DinkumwareMutex();
+            if (!created)
+                return threadNomem;
+            void* expected = nullptr;
+            if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                delete created;
+            current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+            if (current == &destroyedMutexMarker)
+                return threadError;
+        }
+    }
+    if (current && static_cast<const DinkumwareMutex*>(current)->tag != mutexTag)
+        return threadError;
     auto* mutex = ResolveMutex(handle, "_Mtx_trylock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {
@@ -271,14 +347,22 @@ int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
-    if (!target)
-        APS5_INVALID_ARG_EX;
-    const auto deadline = XtimePoint(*target, "_Mtx_timedlock");
+    if (!handle || !target)
+        GuestFault_nid_no_patch(__func__);
+    Xtime wanted{};
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&wanted, target, sizeof(wanted));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
+    const auto deadline = XtimePoint(wanted, "_Mtx_timedlock");
     auto* mutex = ResolveMutex(handle, "_Mtx_timedlock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {
-        if ((mutex->type & mutexRecursive) == 0)
-            return threadBusy;
+        if ((mutex->type & mutexRecursive) == 0) {
+            PreciseSleepUntil(deadline);
+            return threadTimedout;
+        }
         if (mutex->count == std::numeric_limits<int>::max())
             throw std::overflow_error("_Mtx_timedlock: recursive lock count overflow");
         ++mutex->count;
@@ -309,11 +393,17 @@ int APS5_VABI _Mtx_unlock_nid_postfix(void** handle) {
 int APS5_VABI _Cnd_init_nid_postfix(void** handle) {
     if (!handle)
         throw std::invalid_argument("_Cnd_init: null handle pointer");
-    *handle = nullptr;
+    void* stored = nullptr;
+    if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored)))
+        throw std::invalid_argument("_Cnd_init: unwritable handle pointer");
     auto* condition = new (std::nothrow) DinkumwareCondition();
     if (!condition)
         return threadNomem;
-    *handle = condition;
+    stored = condition;
+    if (!GuestCopyOut_nid_no_patch(handle, &stored, sizeof(stored))) {
+        delete condition;
+        throw std::invalid_argument("_Cnd_init: unwritable handle pointer");
+    }
     return threadSuccess;
 }
 
@@ -321,15 +411,32 @@ int APS5_VABI _Cnd_init_with_default_name_override_nid_postfix(void** handle, co
     return _Cnd_init_nid_postfix(handle);
 }
 
+int APS5_VABI _Cnd_init_with_name_nid_postfix(void** handle, const char* name) {
+    constexpr std::size_t objectNameLimit = 32;
+    if (name != nullptr) {
+        std::string copied;
+        if (const int error = CopyGuestString_nid_no_patch(name, objectNameLimit, copied)) {
+            errno = error;
+            return threadError;
+        }
+    }
+    return _Cnd_init_nid_postfix(handle);
+}
+
 void APS5_VABI _Cnd_destroy_nid_postfix(void** handle) {
     if (!handle)
         throw std::invalid_argument("_Cnd_destroy: null condition handle pointer");
-    if (!*handle)
+    void* current = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&current, handle, sizeof(current)))
+        throw std::invalid_argument("_Cnd_destroy: unreadable condition handle pointer");
+    if (!current)
         return;
-    auto* condition = ResolveCondition(handle, "_Cnd_destroy");
+    auto* condition = ResolveCondition(&current, "_Cnd_destroy");
+    void* const cleared = nullptr;
+    if (!GuestCopyOut_nid_no_patch(handle, &cleared, sizeof(cleared)))
+        throw std::invalid_argument("_Cnd_destroy: unwritable condition handle pointer");
     condition->tag = 0;
     delete condition;
-    *handle = nullptr;
 }
 
 int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) {
@@ -359,7 +466,7 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
 int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHandle, const Xtime* target) {
     if (!target)
         APS5_INVALID_ARG_EX;
-    const auto deadlineTime = XtimePoint(*target, "_Cnd_timedwait");
+    const auto deadlineTime = XtimePoint(LoadXtime(target, __func__), "_Cnd_timedwait");
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_timedwait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_timedwait");
     if (!IsOwnedByCaller(mutex))
@@ -406,10 +513,18 @@ unsigned APS5_VABI _ZNSt6thread20hardware_concurrencyEv_nid_postfix() {
     return count;
 }
 
+unsigned APS5_VABI _ZNSt3__16thread20hardware_concurrencyEv_nid_postfix() {
+    return _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
+}
+
+unsigned APS5_VABI _ZNSt8__sce_v226_Thrd_hardware_concurrencyEv_nid_postfix() {
+    return _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
+}
+
 int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*) {
     if (!target)
         APS5_INVALID_ARG_EX;
-    const auto deadline = XtimeDeadline(*target, "_Thrd_sleep");
+    const auto deadline = XtimeDeadline(LoadXtime(target, __func__), "_Thrd_sleep");
     for (;;) {
         timespec now{};
         if (clock_gettime(CLOCK_REALTIME, &now) != 0)
@@ -438,6 +553,26 @@ int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*) {
 int APS5_VABI _Thrd_yield_nid_postfix() {
     std::this_thread::yield();
     return threadSuccess;
+}
+
+void APS5_VABI _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE_nid_postfix(const std::int64_t* nanoseconds) {
+    std::int64_t remaining{};
+    if (!GuestCopyIn_nid_no_patch(&remaining, nanoseconds, sizeof(remaining))) throw std::invalid_argument("this_thread::sleep_for: unreadable duration");
+    constexpr std::int64_t maxChunk = longestSleepSeconds * nanosPerSecond;
+    while (remaining > 0) {
+        const auto chunk = std::min(remaining, maxChunk);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(chunk);
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+#ifdef _WIN32
+            PreciseSleepHundredNanos(static_cast<unsigned long long>(std::chrono::ceil<PreciseHundredNanos>(deadline - now).count()));
+#else
+            std::this_thread::sleep_for(deadline - now);
+#endif
+        }
+        remaining -= chunk;
+    }
 }
 
 int APS5_VABI _Cnd_signal_nid_postfix(void** handle) {
@@ -538,16 +673,41 @@ void APS5_VABI _ZNSt4_PadC2Ev_nid_postfix(GuestPad* pad) {
     const int locked = _Mtx_lock_nid_postfix(&pad->mutex);
     if (locked != threadSuccess) {
         _Mtx_destroy_nid_postfix(&pad->mutex);
+        pad->mutex = nullptr;
         _Cnd_destroy_nid_postfix(&pad->condition);
 
         RequireThrd(locked, "_Pad::_Pad: _Mtx_lock");
     }
 }
 
+void APS5_VABI PadConstructWithName_nid_no_patch(GuestPad* pad, const char* name) {
+    if (!pad) APS5_INVALID_ARG_EX;
+    RequireThrd(_Cnd_init_nid_postfix(&pad->condition), "_Pad::_Pad: _Cnd_init");
+    const int created = _Mtx_init_with_name_nid_postfix(&pad->mutex, 1, name);
+    if (created != threadSuccess) {
+        _Cnd_destroy_nid_postfix(&pad->condition);
+
+        RequireThrd(created, "_Pad::_Pad: _Mtx_init");
+    }
+    pad->started = false;
+    const int locked = _Mtx_lock_nid_postfix(&pad->mutex);
+    if (locked != threadSuccess) {
+        _Mtx_destroy_nid_postfix(&pad->mutex);
+        _Cnd_destroy_nid_postfix(&pad->condition);
+
+        RequireThrd(locked, "_Pad::_Pad: _Mtx_lock");
+    }
+}
+
+void APS5_VABI _ZNSt4_PadC2EPKc_nid_postfix(GuestPad* pad, const char* name) {
+    PadConstructWithName_nid_no_patch(pad, name);
+}
+
 void APS5_VABI _ZNSt4_PadD2Ev_nid_postfix(GuestPad* pad) {
     if (!pad) APS5_INVALID_ARG_EX;
     RequireThrd(_Mtx_unlock_nid_postfix(&pad->mutex), "_Pad::~_Pad: _Mtx_unlock");
     _Mtx_destroy_nid_postfix(&pad->mutex);
+    pad->mutex = nullptr;
     _Cnd_destroy_nid_postfix(&pad->condition);
 
 }
@@ -560,29 +720,46 @@ void APS5_VABI _ZNSt4_Pad8_ReleaseEv_nid_postfix(GuestPad* pad) {
     RequireThrd(_Mtx_unlock_nid_postfix(&pad->mutex), "_Pad::_Release: _Mtx_unlock");
 }
 
-static void LaunchPad_nid_no_patch(GuestPad* pad, void** attrSlot, void** thread) {
+static void LaunchPad_nid_no_patch(GuestPad* pad, const char* name, void** attrSlot, void** thread) {
     if (!pad || !thread) APS5_INVALID_ARG_EX;
     const auto create = registeredPthreadCreate.load(std::memory_order_acquire);
     if (!create) throw std::runtime_error("_Pad::_Launch: pthread_create is not registered");
-    const int created = create(thread, attrSlot, PadEntry_nid_no_patch, pad, nullptr);
+    const int created = create(thread, attrSlot, PadEntry_nid_no_patch, pad, name);
     if (created != 0) ThrowCppError_nid_no_patch(6);
     while (!pad->started) RequireThrd(_Cnd_wait_nid_postfix(&pad->condition, &pad->mutex), "_Pad::_Launch: _Cnd_wait");
 }
 
 void APS5_VABI _ZNSt4_Pad7_LaunchEPP7pthread_nid_postfix(GuestPad* pad, void** thread) {
-    LaunchPad_nid_no_patch(pad, nullptr, thread);
+    LaunchPad_nid_no_patch(pad, nullptr, nullptr, thread);
+}
+
+void APS5_VABI PadLaunchWithName_nid_no_patch(GuestPad* pad, const char* name, void** thread) {
+    LaunchPad_nid_no_patch(pad, name, nullptr, thread);
+}
+
+void APS5_VABI _ZNSt4_Pad7_LaunchEPKcPP7pthread_nid_postfix(GuestPad* pad, const char* name, void** thread) {
+    PadLaunchWithName_nid_no_patch(pad, name, thread);
 }
 
 void APS5_VABI _ZNSt4_Pad7_LaunchEPP12pthread_attrPP7pthread_nid_postfix(GuestPad* pad, void** attrSlot, void** thread) {
-    LaunchPad_nid_no_patch(pad, attrSlot, thread);
+    LaunchPad_nid_no_patch(pad, nullptr, attrSlot, thread);
+}
+
+void APS5_VABI PadLaunchWithNameAttr_nid_no_patch(GuestPad* pad, const char* name, void** attrSlot, void** thread) {
+    LaunchPad_nid_no_patch(pad, name, attrSlot, thread);
+}
+
+void APS5_VABI _ZNSt4_Pad7_LaunchEPKcPP12pthread_attrPP7pthread_nid_postfix(GuestPad* pad, const char* name, void** attrSlot, void** thread) {
+    PadLaunchWithNameAttr_nid_no_patch(pad, name, attrSlot, thread);
 }
 
 int APS5_VABI _Thrd_join_nid_postfix(void* thread, int* code) {
     const auto join = registeredPthreadJoin.load(std::memory_order_acquire);
     if (!join) throw std::runtime_error("_Thrd_join: pthread_join is not registered");
+    if (!JoinCodeWritable(code)) return threadError;
     void* result = nullptr;
     if (join(thread, &result) != 0) return threadError;
-    if (code) *code = static_cast<int>(reinterpret_cast<std::intptr_t>(result));
+    StoreJoinCode(code, result);
     return threadSuccess;
 }
 
@@ -590,6 +767,57 @@ int APS5_VABI _Thrd_detach_nid_postfix(void* thread) {
     const auto detach = registeredPthreadDetach.load(std::memory_order_acquire);
     if (!detach) throw std::runtime_error("_Thrd_detach: pthread_detach is not registered");
     return detach(thread) == 0 ? threadSuccess : threadError;
+}
+
+static Pthread CheckedLibcxxThread(Pthread* thread, const char* function) {
+    Pthread value = nullptr;
+    if (reinterpret_cast<std::uintptr_t>(thread) % alignof(Pthread) != 0)
+        throw std::invalid_argument(std::string(function) + ": invalid thread address");
+    const int savedErrno = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite writeGuard(thread, sizeof(Pthread));
+        ok = writeGuard.Open() &&
+             GuestWritable_nid_no_patch(thread, sizeof(Pthread)) &&
+             GuestCopyIn_nid_no_patch(&value, thread, sizeof(value));
+    }
+    errno = savedErrno;
+    if (!ok)
+        throw std::invalid_argument(std::string(function) + ": invalid thread address");
+    return value;
+}
+
+static void ClearLibcxxThread(Pthread* thread, const char* function) {
+    const Pthread cleared = nullptr;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(thread, &cleared, sizeof(cleared));
+    errno = savedErrno;
+    if (!copied)
+        throw std::invalid_argument(std::string(function) + ": invalid thread address");
+}
+
+void APS5_VABI _ZNSt3__16thread4joinEv_nid_postfix(Pthread* thread) {
+    const auto value = CheckedLibcxxThread(thread, __func__);
+    if (!value) throw std::system_error(EINVAL, std::generic_category(), "thread::join failed");
+    const auto join = registeredPthreadJoin.load(std::memory_order_acquire);
+    if (!join) throw std::runtime_error("thread::join: pthread_join is not registered");
+    const int error = join(value, nullptr);
+    if (error != 0) throw std::system_error(error, std::generic_category(), "thread::join failed");
+    ClearLibcxxThread(thread, __func__);
+}
+
+void APS5_VABI _ZNSt3__16thread6detachEv_nid_postfix(Pthread* thread) {
+    const auto value = CheckedLibcxxThread(thread, __func__);
+    if (!value) throw std::system_error(EINVAL, std::generic_category(), "thread::detach failed");
+    const auto detach = registeredPthreadDetach.load(std::memory_order_acquire);
+    if (!detach) throw std::runtime_error("thread::detach: pthread_detach is not registered");
+    const int error = detach(value);
+    if (error != 0) throw std::system_error(error, std::generic_category(), "thread::detach failed");
+    ClearLibcxxThread(thread, __func__);
+}
+
+void APS5_VABI _ZNSt3__16threadD1Ev_nid_postfix(Pthread* thread) {
+    if (CheckedLibcxxThread(thread, __func__)) std::terminate();
 }
 
 [[noreturn]] void APS5_VABI _ZSt16_Throw_Cpp_errori_nid_postfix(int code) {
@@ -653,7 +881,9 @@ void* APS5_VABI StartGateEntry_nid_no_patch(void* argument) {
 
 int APS5_VABI _Thrd_start_with_name_attr_nid_postfix(void** thread, void* (APS5_VABI* entry)(void*), void* argument, const char* name, void* attribute) {
     if (!thread || !entry) APS5_INVALID_ARG_EX;
-    return StartThread(thread, attribute, entry, argument, name && *name ? name : nullptr);
+    char first = '\0';
+    if (name && !GuestCopyIn_nid_no_patch(&first, name, sizeof(first))) return threadError;
+    return StartThread(thread, attribute, entry, argument, first != '\0' ? name : nullptr);
 }
 
 int APS5_VABI _Thrd_start_with_name_nid_postfix(void** thread, void* (APS5_VABI* entry)(void*), void* argument, const char* name) {
@@ -778,7 +1008,9 @@ static const char* SyncObjectName(const char* name) {
 
 int APS5_VABI _ZNSt8__sce_v219_Mtx_init_with_nameEPP13pthread_mutexiPKc_nid_postfix(void** mutex, int type, const char* name) {
     const auto& sync = PthreadSync(__func__);
-    *mutex = nullptr;
+    void* const cleared = nullptr;
+    if (!GuestCopyOut_nid_no_patch(mutex, &cleared, sizeof(cleared)))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable mutex pointer");
     void* attr = nullptr;
     const int created = sync.mutexattrInit(&attr);
     if (created != 0) return CreateResult(created);
@@ -941,11 +1173,12 @@ void APS5_VABI _ZNSt8__sce_v232_Cnd_do_broadcast_at_thread_exitEv_nid_postfix() 
 int APS5_VABI _ZNSt8__sce_v228_Timespec64_diff_to_usecondsEPK8timespec_nid_postfix(const Xtime* target) {
     if (!target)
         APS5_INVALID_ARG_EX;
+    const auto wanted = LoadXtime(target, __func__);
     const auto ticks = static_cast<std::uint64_t>(_Xtime_get_ticks_nid_postfix());
     const std::uint64_t nowSeconds = ticks / 1000000;
     const std::int64_t nowNanos = static_cast<std::int64_t>(ticks % 1000000) * 1000;
-    std::uint64_t seconds = static_cast<std::uint64_t>(target->sec) + static_cast<std::uint64_t>(target->nsec / nanosPerSecond);
-    std::int64_t nanos = target->nsec % nanosPerSecond;
+    std::uint64_t seconds = static_cast<std::uint64_t>(wanted.sec) + static_cast<std::uint64_t>(wanted.nsec / nanosPerSecond);
+    std::int64_t nanos = wanted.nsec % nanosPerSecond;
     if (nanos < 0) {
         nanos += nanosPerSecond;
         --seconds;
@@ -967,8 +1200,10 @@ void APS5_VABI _ZNSt8__sce_v219_Timespec64_get_sysEP8timespec_nid_postfix(Xtime*
     if (!now)
         APS5_INVALID_ARG_EX;
     const auto ticks = static_cast<std::uint64_t>(_Xtime_get_ticks_nid_postfix());
-    now->sec = static_cast<std::int64_t>(ticks / 1000000);
-    now->nsec = static_cast<std::int64_t>(ticks % 1000000) * 1000;
+    Xtime value{};
+    value.sec = static_cast<std::int64_t>(ticks / 1000000);
+    value.nsec = static_cast<std::int64_t>(ticks % 1000000) * 1000;
+    StoreXtime(now, value, __func__);
 }
 
 Xtime APS5_VABI _ZNSt8__sce_v222_Timespec64_diff_to_tsEPK8timespec_nid_postfix(const Xtime* target) {
@@ -978,8 +1213,9 @@ Xtime APS5_VABI _ZNSt8__sce_v222_Timespec64_diff_to_tsEPK8timespec_nid_postfix(c
     const auto ticks = static_cast<std::uint64_t>(_Xtime_get_ticks_nid_postfix());
     const std::uint64_t nowSeconds = ticks / 1000000;
     const auto nowNanos = static_cast<std::int64_t>(ticks % 1000000) * 1000;
-    std::uint64_t seconds = static_cast<std::uint64_t>(target->sec);
-    std::uint64_t nanos = static_cast<std::uint64_t>(target->nsec);
+    const auto wanted = LoadXtime(target, __func__);
+    std::uint64_t seconds = static_cast<std::uint64_t>(wanted.sec);
+    std::uint64_t nanos = static_cast<std::uint64_t>(wanted.nsec);
     if (static_cast<std::int64_t>(nanos) < 0) {
         const std::uint64_t lowest = 0 - billion;
         const std::uint64_t whole = nanos < lowest ? (lowest - nanos - 1) / billion + 1 : 0;
@@ -1098,9 +1334,10 @@ int APS5_VABI _ZNSt8__sce_v212_Thrd_detachEP7pthread_nid_postfix(void* thread) {
 }
 
 int APS5_VABI _ZNSt8__sce_v210_Thrd_joinEP7pthreadPi_nid_postfix(void* thread, int* code) {
+    if (!JoinCodeWritable(code)) return threadError;
     void* result = nullptr;
     if (PthreadSync(__func__).join(thread, &result) != 0) return threadError;
-    if (code) *code = static_cast<int>(reinterpret_cast<std::intptr_t>(result));
+    StoreJoinCode(code, result);
     return threadSuccess;
 }
 

@@ -2,6 +2,7 @@
 #define CORE_SHADER_RECOMPILIER_INTERMEDIATEREPRESENTATION_INCLUDE_INTERMEDIATEREPRESENTATION_IRMETADATA_RESOURCES_HPP
 
 #include "IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
+#include "ImageOverwrite.hpp"
 #include "IntermediateRepresentation/IrMetadata/ShaderStage.hpp"
 #include "IntermediateRepresentation/IrOpcode.hpp"
 #include "RdnaDecoder/RdnaInstruction.hpp"
@@ -26,6 +27,8 @@ struct BufferResource {
     std::uint32_t formattedReadMask = 0;
     bool scalar = false;
     std::uint8_t typedAlignment = 1;
+    bool dynamicAccess = false;
+    std::uint32_t staticReadExtent = 0;
 
     bool operator==(const BufferResource& other) const = default;
 };
@@ -87,6 +90,7 @@ struct ImageResource {
     bool written = false;
     bool atomic = false;
     bool atomic64 = false;
+    bool narrowAtomicCompatible = false;
     bool depthCompare = false;
     bool cube = false;
     bool r128 = false;
@@ -112,6 +116,7 @@ struct ImageResource {
     bool foldTexelOffsetsOnly = false;
     bool convertedSamples = false;
     bool remappedDepth1D = false;
+    bool gathered = false;
     bool layerRowsCompatible = true;
     bool layerRows = false;
     std::uint32_t maxArrayLayers = 0u;
@@ -119,14 +124,32 @@ struct ImageResource {
     bool volumeGather = false;
     std::uint32_t byElements = 0;
     std::uint32_t byComponents = 0;
+    std::uint32_t byTexelBytes = 0;
     IrBufferFormat packedFormat = IrBufferFormat::Invalid;
     std::uint32_t emulatedCompare = 0;
     std::uint32_t table = NoTable;
     TableOperation tableOperation = TableOperation::Supported;
+    bool nestedTable = false;
     bool targetMerge = false;
+    ImageOverwrite overwrite;
 
     bool operator==(const ImageResource& other) const = default;
 };
+
+[[nodiscard]] inline std::uint32_t NarrowImageAtomicBits(const ImageResource& image) {
+    if (!image.atomic || image.atomic64 || image.resourceClass != ImageResourceClass::Storage) return 0u;
+    switch (image.conversionFormat) {
+        case IrBufferFormat::Format8UInt:
+        case IrBufferFormat::Format8SInt: return 8u;
+        case IrBufferFormat::Format16UInt:
+        case IrBufferFormat::Format16SInt: return 16u;
+        default: return 0u;
+    }
+}
+
+[[nodiscard]] inline bool NarrowImageAtomicSigned(const ImageResource& image) {
+    return NarrowImageAtomicBits(image) != 0u && (image.conversionFormat == IrBufferFormat::Format8SInt || image.conversionFormat == IrBufferFormat::Format16SInt);
+}
 
 enum SamplerUse : std::uint16_t {
     SamplerUseExplicitLod = 1u << 0u,
@@ -138,6 +161,7 @@ enum SamplerUse : std::uint16_t {
     SamplerUseQueryLod = 1u << 6u,
     SamplerUseAdjust = 1u << 7u,
     SamplerUseNonZeroLod = 1u << 8u,
+    SamplerUseGatherLod = 1u << 9u,
 };
 
 inline bool ImageSampleExplicitLod(std::uint32_t flags, IrShaderStage stage) {
@@ -154,6 +178,7 @@ struct SamplerResource {
     bool depthCompare = false;
     std::uint16_t uses = 0;
     bool foldTexelOffsetsOnly = false;
+    bool nestedTable = false;
     std::uint32_t table = NoTable;
 
     bool operator==(const SamplerResource& other) const = default;

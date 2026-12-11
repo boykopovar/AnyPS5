@@ -46,12 +46,6 @@ bool takenOnlyAsNan(const IrValue* condition, const IrValue* arm) {
 
 const IrValue* tinyGuardedProduct(const IrValue* condition, const IrValue* arm) {
     const IrValue* product = arm->Resolve();
-    if (product->Opcode() == IrOpcode::SelectF32 && product->ArgumentCount() == 3u) {
-        const IrValue* boundary = maskedOperand(product->Argument(0)->Resolve(), IrOpcode::IEqual32, 0x20800000u);
-        if (boundary == nullptr || maskedOperand(boundary, IrOpcode::BitwiseAnd32, 0x7fffffffu) == nullptr) return nullptr;
-        if (maskedOperand(bitsOf(product->Argument(1)), IrOpcode::BitwiseOr32, 0x00800000u) == nullptr) return nullptr;
-        product = product->Argument(2)->Resolve();
-    }
     if (product->Opcode() != IrOpcode::FPMul32 || product->ArgumentCount() != 2u) return nullptr;
     const IrValue* offset = rightOperand(condition->Resolve(), IrOpcode::ULessThan32, 0x207fffffu);
     const IrValue* magnitude = offset != nullptr ? rightOperand(offset, IrOpcode::ISub32, 1u) : nullptr;
@@ -151,9 +145,11 @@ private:
                 return true;
             case IrOpcode::BitCastU32F32:
             case IrOpcode::BitCastF32U32:
+            case IrOpcode::FPFract32:
             case IrOpcode::FPAbs32:
             case IrOpcode::FPNeg32:
             case IrOpcode::FPSaturate32:
+            case IrOpcode::NanPropagateF32:
                 return Contains(value.Argument(0));
             case IrOpcode::BitwiseXor32:
                 if (const IrValue* operand = maskedOperand(&value, IrOpcode::BitwiseXor32, 0x80000000u)) return Contains(operand);

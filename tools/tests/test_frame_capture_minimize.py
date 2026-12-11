@@ -12,6 +12,39 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import frame_capture_minimize
 
+FRAME_CAPTURE_MINIMIZE_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def frame_capture_minimize_test_shard(shard, shard_count=FRAME_CAPTURE_MINIMIZE_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(FRAME_CAPTURE_MINIMIZE_TEST_SHARDS)
+                   for test in iter_test_cases(frame_capture_minimize_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(frame_capture_minimize_test_shard(shard)))) > 0
+                            for shard in range(FRAME_CAPTURE_MINIMIZE_TEST_SHARDS)))
+
 
 class PredicateMinimizer(frame_capture_minimize.Minimizer):
     def __init__(self, required_calls, required_chunks):
@@ -58,6 +91,14 @@ else:
         self.assertEqual(chunks, [4])
         self.assertEqual(removed_calls, {0, 3})
         self.assertEqual(removed_chunks, {1, 5})
+
+    def test_two_rejected_singletons_finish_with_two_trials(self):
+        minimizer = PredicateMinimizer({0, 1}, set())
+        with patch.object(minimizer, "predicate", side_effect=[False, False, frame_capture_minimize.TrialLimitReached]) as trial:
+            remaining, _, _, complete = minimizer.minimize([0, 1], set(), set(), True)
+        self.assertEqual([args[0][0] for args in trial.call_args_list], [{0}, {1}])
+        self.assertEqual(remaining, [0, 1])
+        self.assertTrue(complete)
 
     def test_requires_repeated_confirmation_and_positive_trial_limit(self):
         for arguments in (("--confirm-runs", "1"), ("--max-trials", "0"), ("--replay-timeout", "0")):
@@ -178,6 +219,16 @@ if command == 'inspect':
             self.assertIn("invalid --match-regex", stderr.getvalue())
             self.assertFalse(output.exists())
 
+    def test_overly_nested_match_regex_fails_before_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            arguments, _, _, output = self.empty_cli(Path(directory))
+            arguments[arguments.index("failure")] = "(" * 4000 + "failure" + ")" * 4000
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(frame_capture_minimize.main(arguments), 2)
+            self.assertIn("invalid --match-regex", stderr.getvalue())
+            self.assertFalse(output.exists())
+
     def test_inspection_rejects_invalid_json(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -189,6 +240,17 @@ if command == 'inspect':
             self.assertEqual(result, 2)
             self.assertIn("invalid inspection JSON", stderr.getvalue())
             self.assertFalse(output.exists())
+
+    def test_inspection_rejects_duplicate_metadata_fields(self):
+        for field, inspection in (
+            ("calls", '{"calls": [], "calls": [], "chunks": []}'),
+            ("kind", '{"calls": [{"index": 0, "kind": "end", "kind": "submit", "memory_group": null}], "chunks": []}'),
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                arguments, _, _, _ = self.empty_cli(Path(directory), filter_source=f"print({inspection!r})\n")
+                minimizer = frame_capture_minimize.Minimizer(frame_capture_minimize.parse_args(arguments), re.compile("failure"))
+                with self.assertRaisesRegex(RuntimeError, f"duplicate JSON field: '{field}'"):
+                    minimizer.inspect()
 
     def test_inspection_requires_json_object(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -208,16 +270,33 @@ if command == 'inspect':
                 frame_capture_minimize.Minimizer.validate_entries(entries, "calls")
 
     def test_inspection_entries_accept_nonnegative_integer_indexes(self):
-        self.assertIsNone(frame_capture_minimize.Minimizer.validate_entries([{"index": 0, "kind": "submit"}], "calls"))
+        calls = [{"index": 0, "kind": "submit", "memory_group": None}]
+        self.assertIsNone(frame_capture_minimize.Minimizer.validate_entries(calls, "calls"))
 
     def test_inspection_entries_reject_duplicate_indexes(self):
+        calls = [{"index": 0, "kind": "submit", "memory_group": None},
+                 {"index": 0, "kind": "flip", "memory_group": None}]
         with self.assertRaisesRegex(RuntimeError, "duplicate index 0"):
-            frame_capture_minimize.Minimizer.validate_entries([{"index": 0, "kind": "submit"}, {"index": 0, "kind": "flip"}], "calls")
+            frame_capture_minimize.Minimizer.validate_entries(calls, "calls")
 
     def test_inspection_memory_entries_require_valid_groups(self):
         for entry in ({"index": 0, "kind": "memory"}, {"index": 0, "kind": "memory", "memory_group": -1}, {"index": 0, "kind": "memory", "memory_group": True}):
             with self.subTest(entry=entry), self.assertRaisesRegex(RuntimeError, "invalid memory group"):
                 frame_capture_minimize.Minimizer.validate_entries([entry], "calls")
+
+    def test_inspection_rejects_invalid_non_memory_groups_before_replay(self):
+        for fields in ({}, {"memory_group": 3}):
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory() as directory:
+                calls = [{"index": 0, "kind": "frame-start", **fields}]
+                inspection = json.dumps({"calls": calls, "chunks": []})
+                args, _, _, output = self.empty_cli(Path(directory), filter_source=f"print({inspection!r})\n")
+                stderr = io.StringIO()
+                with patch.object(frame_capture_minimize.Minimizer, "replay_once", return_value=(True, "matched")) as replay:
+                    with contextlib.redirect_stderr(stderr):
+                        self.assertEqual(frame_capture_minimize.main(args), 2)
+                replay.assert_not_called()
+                self.assertIn("capture inspection calls[0] has an invalid memory group", stderr.getvalue())
+                self.assertFalse(output.exists())
 
     def test_inspection_chunks_require_valid_groups(self):
         for entry in ({"index": 0, "kind": "delta"}, {"index": 0, "kind": "range", "group": -1}, {"index": 0, "kind": "snapshot", "group": True}):
@@ -341,6 +420,90 @@ if command == 'inspect':
             self.assertIn("filter failed", stderr.getvalue())
             self.assertFalse(output.exists())
 
+    def test_partial_final_filter_failure_leaves_no_output_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = "import json, pathlib, sys\nif sys.argv[1] == 'inspect': print('{\"calls\": [], \"chunks\": []}')\nelse:\n p = pathlib.Path(sys.argv[-1]); p.mkdir(); (p/'partial').write_bytes(b'incomplete')\n print('final apply failed after writing', file=sys.stderr); raise SystemExit(4)\n"
+            arguments, capture_filter, _, output = self.empty_cli(root, filter_source=script)
+            source = root / "capture" / "source.bin"
+            source.write_bytes(b"keep source capture")
+            unrelated = root / "unrelated.asset"
+            unrelated.write_bytes(b"keep unrelated")
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                result = frame_capture_minimize.main(arguments)
+            self.assertEqual(result, 2)
+            self.assertIn("final apply failed after writing", stderr.getvalue())
+            self.assertFalse(output.exists())
+            self.assertEqual(list(root.glob("aps5-frame-output-*")), [])
+            self.assertEqual(source.read_bytes(), b"keep source capture")
+            self.assertEqual(unrelated.read_bytes(), b"keep unrelated")
+            capture_filter.write_text(script.replace("print('final apply failed after writing', file=sys.stderr); raise SystemExit(4)", "(p/'complete').write_bytes(b'complete')"), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(frame_capture_minimize.main(arguments), 0)
+            self.assertEqual((output / "complete").read_bytes(), b"complete")
+            self.assertEqual(list(root.glob("aps5-frame-output-*")), [])
+
+    def test_final_filter_cannot_claim_a_foreign_output(self):
+        for kind in ("empty-directory", "directory", "file"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / "result"
+                foreign = ("foreign.write_bytes(b'owned elsewhere')" if kind == "file" else
+                           "foreign.mkdir(exist_ok=True)" + ("; (foreign/'keep.txt').write_bytes(b'owned elsewhere')" if kind == "directory" else ""))
+                script = ("import json, pathlib, sys\nif sys.argv[1] == 'inspect': print('{\"calls\": [], \"chunks\": []}')\nelse:\n"
+                          " p = pathlib.Path(sys.argv[-1]); p.mkdir(); (p/'filtered').write_bytes(b'new capture')\n"
+                          + " foreign = pathlib.Path(" + repr(str(output)) + "); " + foreign + "\n")
+                arguments, _, _, _ = self.empty_cli(root, filter_source=script, output=output)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(frame_capture_minimize.main(arguments), 2)
+                if kind == "file":
+                    self.assertEqual(output.read_bytes(), b"owned elsewhere")
+                elif kind == "directory":
+                    self.assertEqual({path.name for path in output.iterdir()}, {"keep.txt"})
+                    self.assertEqual((output / "keep.txt").read_bytes(), b"owned elsewhere")
+                else:
+                    self.assertEqual(list(output.iterdir()), [])
+                self.assertEqual(list(root.glob("aps5-frame-output-*")), [])
+
+    def test_failed_final_capture_publication_removes_owned_output(self):
+        real_replace = Path.replace
+        for after_rename in (False, True):
+            with self.subTest(after_rename=after_rename), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                script = "import json, pathlib, sys\nif sys.argv[1] == 'inspect': print('{\"calls\": [], \"chunks\": []}')\nelse:\n p = pathlib.Path(sys.argv[-1]); p.mkdir(); (p/'complete').write_bytes(b'complete')\n"
+                arguments, _, _, output = self.empty_cli(root, filter_source=script)
+
+                def replace(source, target):
+                    if Path(target) == output / "complete":
+                        if after_rename:
+                            real_replace(source, target)
+                        raise OSError("capture publication blocked")
+                    return real_replace(source, target)
+
+                stderr = io.StringIO()
+                with patch.object(Path, "replace", replace), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(frame_capture_minimize.main(arguments), 2)
+                self.assertIn("capture publication blocked", stderr.getvalue())
+                self.assertFalse(output.exists())
+                self.assertEqual(list(root.glob("aps5-frame-output-*")), [])
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(frame_capture_minimize.main(arguments), 0)
+                self.assertEqual((output / "complete").read_bytes(), b"complete")
+
+    def test_successful_filter_must_materialize_a_capture_directory(self):
+        for body in ("pass", "pathlib.Path(sys.argv[-1]).write_bytes(b'not a capture directory')"):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                script = ("import json, pathlib, sys\nif sys.argv[1] == 'inspect': print('{\"calls\": [], \"chunks\": []}')\nelse: " + body + "\n")
+                arguments, _, _, output = self.empty_cli(root, filter_source=script)
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(frame_capture_minimize.main(arguments), 2)
+                self.assertIn("did not create a capture directory", stderr.getvalue())
+                self.assertFalse(output.exists())
+                self.assertEqual(list(root.glob("aps5-frame-output-*")), [])
+
     def test_cli_creates_missing_output_parent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -421,5 +584,53 @@ if command == 'inspect':
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 frame_capture_minimize.parse_args(arguments)
 
+    def test_native_filter_command_is_the_path_alone(self):
+        self.assertEqual(frame_capture_minimize.Minimizer.command(Path("filter")), [str(Path("filter"))])
+
+    def test_minimize_without_units_is_complete_and_unchanged(self):
+        minimizer = PredicateMinimizer([], [])
+        result = minimizer.minimize([], set(), set(), True)
+        self.assertEqual(result, ([], set(), set(), True))
+        self.assertEqual(minimizer.trials, 0)
+
+    def test_minimize_reports_incomplete_when_trial_budget_runs_out(self):
+        args = SimpleNamespace(max_trials=0, filter="filter", replay="replay", capture="capture", output="output")
+        minimizer = frame_capture_minimize.Minimizer(args, re.compile("failure"))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            current, removed_calls, removed_chunks, complete = minimizer.minimize([0, 1, 2], set(), set(), True)
+        self.assertEqual((current, removed_calls, removed_chunks, complete), ([0, 1, 2], set(), set(), False))
+        self.assertIn("maximum trial count reached", stderr.getvalue())
+
+    def test_reducible_chunks_excludes_ranges_and_keeps_deltas_of_retained_groups(self):
+        description = {
+            "calls": [
+                {"index": 0, "memory_group": 1},
+                {"index": 1, "memory_group": 2},
+                {"index": 2, "memory_group": None},
+            ],
+            "chunks": [
+                {"index": 0, "kind": "range", "group": 1},
+                {"index": 1, "kind": "delta", "group": 1},
+                {"index": 2, "kind": "delta", "group": 2},
+                {"index": 3, "kind": "reference", "group": 2},
+            ],
+        }
+        units, removed_groups = frame_capture_minimize.Minimizer.reducible_chunks(description, {1})
+        self.assertEqual(units, [1, 3])
+        self.assertEqual(removed_groups, {2})
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_frame_capture_minimize.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = frame_capture_minimize_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

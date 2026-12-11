@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceJson2/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -118,7 +119,7 @@ struct Globals {
     void* context = nullptr;
     std::int32_t floatFormat = 2;
     bool floatFormatEnabled = false;
-    bool paddedStringGrowth = false;
+    std::atomic<bool> paddedStringGrowth{false};
     bool initialized = false;
     bool terminating = false;
     AllocParamRtti rtti{};
@@ -134,12 +135,19 @@ struct Globals {
     std::recursive_mutex callbackMutex;
     bool callbackActive = false;
     std::uint32_t allocationDepth = 0;
-    bool allocationFailed = false;
+    std::atomic<bool> allocationFailed{false};
+    std::atomic<std::uint32_t> packedFloatConfig{2u};
+    std::atomic<bool> hasRecoveryMutex{false};
+    std::atomic<std::uintptr_t> defaultHeaderOwners[8]{};
 };
 
 Globals& State() {
     static Globals globals;
     return globals;
+}
+
+constexpr std::uint32_t PackFloatConfig(std::int32_t format, bool enabled) {
+    return (static_cast<std::uint32_t>(format) & 0xffffu) | (enabled ? 0x10000u : 0u);
 }
 
 thread_local std::uint32_t allocatorCallbackDepth = 0;
@@ -184,15 +192,13 @@ public:
     AllocationOperation(const AllocationOperation&) = delete;
     AllocationOperation& operator=(const AllocationOperation&) = delete;
     static bool Failed() {
-        auto& state = State();
-        std::lock_guard lock(state.mutex);
-        return state.allocationFailed;
+        return State().allocationFailed.load(std::memory_order_acquire);
     }
     bool Finish() {
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        const bool failed = state.allocationFailed;
-        if (--state.allocationDepth == 0) state.allocationFailed = false;
+        const bool failed = state.allocationFailed.load(std::memory_order_relaxed);
+        if (--state.allocationDepth == 0) state.allocationFailed.store(false, std::memory_order_release);
         active = false;
         return failed;
     }
@@ -231,7 +237,7 @@ void* Allocate(const AllocationContext& context, std::size_t size) {
         }
         auto& state = State();
         std::lock_guard lock(state.mutex);
-        if (state.allocationDepth) state.allocationFailed = true;
+        if (state.allocationDepth) state.allocationFailed.store(true, std::memory_order_release);
     }
     return memory;
 }
@@ -305,6 +311,31 @@ RttiAllocator rttiAllocator;
 
 char emptyCharacters[1]{};
 
+template <typename Value>
+Value LoadGuest(const void* source, const char* function) {
+    Value value {};
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return value;
+}
+
+template <typename Value>
+void StoreGuest(void* destination, const Value& value, const char* function) {
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+template <typename Value>
+void RequireGuestWritable(void* destination, const char* function) {
+    if (!destination || !GuestWritable_nid_no_patch(destination, sizeof(Value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+bool GuestRangesOverlap(const void* left, std::size_t leftBytes, const void* right, std::size_t rightBytes) {
+    if (!left || !right || !leftBytes || !rightBytes) return false;
+    const auto leftStart = reinterpret_cast<std::uintptr_t>(left);
+    const auto rightStart = reinterpret_cast<std::uintptr_t>(right);
+    if (leftStart <= rightStart) return rightStart - leftStart < leftBytes;
+    return leftStart - rightStart < rightBytes;
+}
+
 AllocationContext ActiveAllocation() {
     auto& state = State();
     std::lock_guard lock(state.mutex);
@@ -336,7 +367,7 @@ std::size_t FindText(const String& string, const char* needle, std::size_t posit
     const std::size_t length = string.text->length;
     if (!count) return position <= length ? position : missing;
     if (position >= length || count > length - position) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) GuestFault_nid_no_patch(__func__);
     const char* begin = string.text->characters;
     const char* cursor = begin + position;
     while (cursor < begin + length) {
@@ -354,7 +385,7 @@ std::size_t ReverseFindText(const String& string, const char* needle, std::size_
     const std::size_t length = string.text->length;
     if (!count) return std::min(position, length);
     if (count > length) return missing;
-    if (!needle) { NotImplemented_nid_no_patch(__func__); return missing; }
+    if (!needle) GuestFault_nid_no_patch(__func__);
     std::size_t index = std::min(position, length - count);
     for (;;) {
         const char* candidate = string.text->characters + index;
@@ -373,8 +404,7 @@ std::uint32_t CompiledSdk() {
     std::uint32_t sdk = std::numeric_limits<std::uint32_t>::max();
     if (lookupFailed.load(std::memory_order_relaxed)) return sdk;
     try {
-        const auto* process = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-        if (process) std::memcpy(&sdk, process + 0x10, sizeof(sdk));
+        sdk = ApplicationCompiledSdkVersion();
     } catch (const std::runtime_error&) {
         lookupFailed.store(true, std::memory_order_relaxed);
     }
@@ -391,12 +421,7 @@ bool Grow(Text& text, std::size_t requested) {
         throw std::length_error("sce::Json::String: capacity exceeds 32 bits");
     if (requested <= text.capacity) return true;
     std::uint32_t capacity = static_cast<std::uint32_t>(requested);
-    bool padded;
-    {
-        auto& state = State();
-        std::lock_guard lock(state.mutex);
-        padded = state.paddedStringGrowth;
-    }
+    const bool padded = State().paddedStringGrowth.load(std::memory_order_acquire);
     if (padded) {
         capacity |= 0x10;
         if (capacity / 3 < text.capacity / 2) {
@@ -452,6 +477,42 @@ void AppendText(String& string, std::string_view bytes) {
     string.text->characters[string.text->length] = 0;
 }
 
+constexpr char HexDigits[17] = "0123456789abcdef";
+
+constexpr auto MakeAppendSafeTable() {
+    std::array<unsigned char, 256> table{};
+    for (unsigned i = 0x20; i < 256; ++i) {
+        if (i != '"' && i != '\\') table[i] = 1;
+    }
+    return table;
+}
+
+constexpr auto MakeCallbackSafeTable() {
+    std::array<unsigned char, 256> table{};
+    for (unsigned i = 0x20; i < 256; ++i) {
+        if (i != 0x7f && i != '"' && i != '/' && i != '\\') table[i] = 1;
+    }
+    return table;
+}
+
+constexpr auto AppendSafeChar = MakeAppendSafeTable();
+constexpr auto CallbackSafeChar = MakeCallbackSafeTable();
+
+std::size_t AppendToSpareCapacityWhileSafe(String& string, const char* data, std::size_t maxLen, const std::array<unsigned char, 256>& safeLut) {
+    auto* text = string.text;
+    if (!text || text->capacity <= text->length + 1) return 0;
+    const std::size_t available = static_cast<std::size_t>(text->capacity - text->length - 1);
+    const std::size_t limit = std::min(available, maxLen);
+    std::size_t run = 0;
+    while (run < limit && safeLut[static_cast<unsigned char>(data[run])]) ++run;
+    if (run > 0) {
+        std::memmove(text->characters + text->length, data, run);
+        text->length += static_cast<std::uint32_t>(run);
+        text->characters[text->length] = 0;
+    }
+    return run;
+}
+
 void Construct(String& string, std::string_view bytes) {
     string.text = static_cast<Text*>(Allocate(sizeof(Text)));
     if (!string.text) return;
@@ -470,7 +531,7 @@ struct GuestOutOfMemory {};
 
 void Construct(Value& value);
 void Destroy(Value& value);
-void CopyInto(Value& destination, const Value& source);
+void CopyInto(Value& destination, const Value& source, const Value* sourceKey = nullptr);
 
 struct ArrayLink {
     ArrayLink* previous;
@@ -566,8 +627,9 @@ ArrayLink* NewArrayHead() {
     return head;
 }
 
-void Construct(Array& array) {
+void Construct(Array& array, Array* guestTarget = nullptr, const char* function = nullptr) {
     array.items = static_cast<ArrayStorage*>(Allocate(ModernValues() ? 32 : 24));
+    if (guestTarget) StoreGuest(guestTarget, array, function);
     if (!array.items) return;
     array.items->count = 0;
     array.items->head = NewArrayHead();
@@ -575,7 +637,7 @@ void Construct(Array& array) {
 }
 void Destroy(String& string);
 void BindChildren(Value& value);
-void AssignNode(Value& destination, const Value& source);
+void AssignNode(Value& destination, const Value& source, const Value* sourceKey = nullptr);
 void TransferPayload(Value& destination, Value& source);
 
 void PoisonText(Text& text) {
@@ -980,11 +1042,11 @@ void EraseLegacyHandler(const Value& value) {
     if (state.legacyHandlers) state.legacyHandlers->Erase(state.legacyHandlers->Find(&value));
 }
 
-void CopyLegacyHandler(Value& destination, const Value& source) {
+void CopyLegacyHandler(Value& destination, const Value& source, const Value* sourceKey = nullptr) {
     auto& state = State();
     KernelMutexLock lock(state.recoveryMutex);
     if (!state.legacyHandlers) return;
-    const auto* sourceNode = state.legacyHandlers->Find(&source);
+    const auto* sourceNode = state.legacyHandlers->Find(sourceKey ? sourceKey : &source);
     if (!sourceNode->nil) {
         const auto record = sourceNode->record;
         RegisterLegacyHandler(destination, record.callback, record.context);
@@ -1003,8 +1065,15 @@ void ReleaseLegacyHandlers() {
     state.legacyHandlers = nullptr;
 }
 
-void Construct(Object& object, bool releaseMissingHeader = false) {
+void Construct(Object& object, bool releaseMissingHeader = false, Object* guestTarget = nullptr, const char* function = nullptr) {
     object.items = static_cast<ObjectStorage*>(Allocate(ModernValues() ? 32 : 24));
+    if (guestTarget) {
+        try { StoreGuest(guestTarget, object, function); }
+        catch (...) {
+            if (object.items) { Release(object.items); object.items = nullptr; }
+            throw;
+        }
+    }
     if (!object.items) { if (releaseMissingHeader) Release(nullptr); return; }
     object.items->count = 0;
     object.items->head = NewObjectHead();
@@ -1014,6 +1083,7 @@ void Construct(Object& object, bool releaseMissingHeader = false) {
         object.items->count = std::numeric_limits<std::size_t>::max();
         Release(object.items);
         object.items = nullptr;
+        if (guestTarget) StoreGuest(guestTarget, object, function);
     }
 }
 
@@ -1048,7 +1118,7 @@ void CopyObjectStorage(ObjectStorage& destination, const ObjectStorage& source) 
 }
 
 void Destroy(Value& v);
-void CopyInto(Value& destination, const Value& source);
+void CopyInto(Value& destination, const Value& source, const Value* sourceKey);
 
 void SetDefaultHeaderRetired(ValueType type, const void* owner, bool retired);
 
@@ -1061,27 +1131,31 @@ void Destroy(String& s) {
     s.text = nullptr;
     SetDefaultHeaderRetired(TypeString, &s, false);
 }
-void Destroy(Array& a) {
+void Destroy(Array& a, Array* guestTarget = nullptr, const char* function = nullptr) {
     if (!a.items) return;
+    const void* owner = guestTarget ? static_cast<const void*>(guestTarget) : static_cast<const void*>(&a);
     a.items->ReleaseContents();
     if (a.items->head) Release(a.items->head);
-    SetDefaultHeaderRetired(TypeArray, &a, true);
+    SetDefaultHeaderRetired(TypeArray, owner, true);
     a.items->head = reinterpret_cast<ArrayLink*>(std::uintptr_t{0xffffffff});
     a.items->count = std::numeric_limits<std::size_t>::max();
     Release(a.items);
     a.items = nullptr;
-    SetDefaultHeaderRetired(TypeArray, &a, false);
+    if (guestTarget) StoreGuest(guestTarget, a, function);
+    SetDefaultHeaderRetired(TypeArray, owner, false);
 }
-void Destroy(Object& object) {
+void Destroy(Object& object, Object* guestTarget = nullptr, const char* function = nullptr) {
     if (!object.items) return;
+    const void* owner = guestTarget ? static_cast<const void*>(guestTarget) : static_cast<const void*>(&object);
     object.items->clear();
     if (object.items->head) Release(object.items->head);
-    SetDefaultHeaderRetired(TypeObject, &object, true);
+    SetDefaultHeaderRetired(TypeObject, owner, true);
     object.items->head = reinterpret_cast<ObjectLink*>(std::uintptr_t{0xffffffff});
     object.items->count = std::numeric_limits<std::size_t>::max();
     Release(object.items);
     object.items = nullptr;
-    SetDefaultHeaderRetired(TypeObject, &object, false);
+    if (guestTarget) StoreGuest(guestTarget, object, function);
+    SetDefaultHeaderRetired(TypeObject, owner, false);
 }
 
 const Node& RootOf(const Node& n) {
@@ -1169,11 +1243,7 @@ void ReleaseValueAuxiliary(Value& v) {
 
 void Destroy(Value& v) {
     Clear(v);
-    {
-        auto& state = State();
-        std::lock_guard lock(state.mutex);
-        if (!state.recoveryMutex) return;
-    }
+    if (!State().hasRecoveryMutex.load(std::memory_order_acquire)) return;
     ReleaseValueAuxiliary(v);
     if (!ModernValues()) EraseLegacyHandler(v);
 }
@@ -1284,20 +1354,32 @@ void CopyArray(Array& destination, const Array& source) {
     CopyArrayStorage(*destination.items, *source.items);
 }
 
-void CopyObject(Object& destination, const Object& source) {
-    if (!source.items) { destination = {}; return; }
+void CopyObject(Object& destination, const Object& source, Object* guestTarget = nullptr, const char* function = nullptr) {
+    if (!source.items) {
+        destination = {};
+        if (guestTarget) StoreGuest(guestTarget, destination, function);
+        return;
+    }
     destination.items = static_cast<ObjectStorage*>(Allocate(ModernValues() ? 32 : 24));
-    if (!destination.items) { destination = {}; return; }
+    if (!destination.items) {
+        destination = {};
+        if (guestTarget) StoreGuest(guestTarget, destination, function);
+        return;
+    }
     destination.items->count = 0;
     destination.items->head = NewObjectHead();
     destination.items->SetOwner(nullptr);
+    if (guestTarget) {
+        try { StoreGuest(guestTarget, destination, function); }
+        catch (...) { Destroy(destination); throw; }
+    }
     CopyObjectStorage(*destination.items, *source.items);
 }
 
 void AssignReal(Node& n, double value);
 
 void SetType(Node& n, ValueType type);
-void AssignArray(Array& destination, const Array& source);
+void AssignArray(Array& destination, const Array& source, Array* guestTarget = nullptr, const char* function = nullptr);
 void AssignObject(Object& destination, const Object& source);
 
 bool HasPayloadStorage(const Node& value) {
@@ -1346,7 +1428,7 @@ void AssignPayload(Node& destination, const Node& source) {
     if (source.type == TypeReal) { AssignReal(destination, source.real); return; }
     if (source.type == TypeString) {
         const auto* string = source.string;
-        if (!string) NotImplemented_nid_no_patch(__func__);
+        if (!string) return;
         if (!string->text) return;
         SetType(destination, TypeString);
         if (destination.string && destination.string->text != string->text) AssignText(*destination.string, View(*string), true);
@@ -1354,7 +1436,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeArray) {
         const auto* array = source.array;
-        if (!array) NotImplemented_nid_no_patch(__func__);
+        if (!array) return;
         if (!array->items) return;
         SetType(destination, TypeArray);
         if (destination.array) AssignArray(*destination.array, *array);
@@ -1362,7 +1444,7 @@ void AssignPayload(Node& destination, const Node& source) {
     }
     if (source.type == TypeObject) {
         const auto* object = source.object;
-        if (!object) NotImplemented_nid_no_patch(__func__);
+        if (!object) return;
         if (!object->items) return;
         SetType(destination, TypeObject);
         if (destination.object) AssignObject(*destination.object, *object);
@@ -1371,19 +1453,19 @@ void AssignPayload(Node& destination, const Node& source) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-void AssignNode(Node& destination, const Node& source) {
+void AssignNode(Node& destination, const Node& source, const Node* sourceKey) {
     for (auto* parent = source.parent; parent; parent = parent->parent) {
         if (parent != &destination || !HasPayloadStorage(source)) continue;
         Node temporary{};
         try {
-            AssignNode(temporary, source);
+            AssignNode(temporary, source, sourceKey);
             AssignNode(destination, temporary);
         } catch (...) { Destroy(temporary); throw; }
         Destroy(temporary);
         return;
     }
     AssignPayload(destination, source);
-    if (!ModernValues()) CopyLegacyHandler(destination, source);
+    if (!ModernValues()) CopyLegacyHandler(destination, source, sourceKey);
 }
 
 void RecoverSpecial(const Node& source, const Handlers& handlers, int function, double number, Value& result, bool* error) {
@@ -1398,9 +1480,9 @@ void RecoverSpecial(const Node& source, const Handlers& handlers, int function, 
     Destroy(returned);
 }
 
-void CopyInto(Value& destination, const Value& source) {
+void CopyInto(Value& destination, const Value& source, const Value* sourceKey) {
     Construct(destination);
-    AssignNode(destination, source);
+    AssignNode(destination, source, sourceKey);
 }
 
 void SetType(Node& n, ValueType type) {
@@ -1435,6 +1517,7 @@ DefaultStorage& SharedDefaults() {
 
 void SetDefaultHeaderRetired(ValueType type, const void* owner, bool retired) {
     auto& state = State();
+    if (state.defaultHeaderOwners[type].load(std::memory_order_acquire) != reinterpret_cast<std::uintptr_t>(owner)) return;
     std::lock_guard lock(state.mutex);
     auto& defaults = SharedDefaults();
     if (!defaults.ready[type] || defaults.values[type].payload != reinterpret_cast<std::uintptr_t>(owner)) return;
@@ -1452,17 +1535,20 @@ const Value& Defaults(ValueType type) {
         Construct(defaults.values[type]);
         SetType(defaults.values[type], type);
         defaults.ready[type] = true;
+        state.defaultHeaderOwners[type].store(defaults.values[type].payload, std::memory_order_release);
     }
     return defaults.values[type];
 }
 
 void ResetDefaults(bool releaseMissing = false) {
     auto& defaults = SharedDefaults();
+    auto& state = State();
     for (unsigned type = 0; type < 8; ++type) {
         if (defaults.ready[type]) {
             if (releaseMissing && type == TypeString) defaults.values[type].string = _ZN3sce4Json5Value12s_nullstringE;
             if (releaseMissing && type == TypeArray) defaults.values[type].array = _ZN3sce4Json5Value11s_nullarrayE;
             if (releaseMissing && type == TypeObject) defaults.values[type].object = _ZN3sce4Json5Value12s_nullobjectE;
+            state.defaultHeaderOwners[type].store(defaults.values[type].payload, std::memory_order_release);
             const bool missing = type >= TypeString && !defaults.values[type].payload;
             Destroy(defaults.values[type]);
             if (releaseMissing && missing) Release(nullptr);
@@ -1472,6 +1558,7 @@ void ResetDefaults(bool releaseMissing = false) {
         if (releaseMissing && type == TypeObject) _ZN3sce4Json5Value12s_nullobjectE = nullptr;
         defaults.values[type] = {};
         defaults.ready[type] = false;
+        state.defaultHeaderOwners[type].store(0, std::memory_order_release);
     }
 }
 
@@ -1512,6 +1599,7 @@ void ReleaseKernelResources() {
     if (ModernValues()) {
         auto* recoveryMutex = state.recoveryMutex;
         state.recoveryMutex = nullptr;
+        state.hasRecoveryMutex.store(false, std::memory_order_release);
         if (recoveryMutex) {
             scePthreadMutexDestroy(recoveryMutex);
             state.recoveryMutexRetired = true;
@@ -1519,6 +1607,7 @@ void ReleaseKernelResources() {
         Release(recoveryMutex);
     }
     state.recoveryMutex = nullptr;
+    state.hasRecoveryMutex.store(false, std::memory_order_release);
     state.recoveryMutexRetired = false;
     if (state.internalMutex) {
         scePthreadMutexDestroy(state.internalMutex);
@@ -1536,7 +1625,8 @@ void ReleaseKernelResources() {
     }
     state.floatFormat = 2;
     state.floatFormatEnabled = false;
-    state.paddedStringGrowth = false;
+    state.packedFloatConfig.store(PackFloatConfig(2, false), std::memory_order_release);
+    state.paddedStringGrowth.store(false, std::memory_order_release);
     state.initialized = false;
 }
 
@@ -1554,6 +1644,7 @@ void CreateDefault(ValueType type) {
     value.payload = reinterpret_cast<std::uintptr_t>(handle);
     value.type = type;
     defaults.ready[type] = true;
+    State().defaultHeaderOwners[type].store(value.payload, std::memory_order_release);
     if (handle) {
         *handle = {};
         if constexpr (std::is_same_v<T, String>) Construct(*handle, std::string_view{});
@@ -1577,6 +1668,7 @@ int InitializeResources(void* self, const void* parameter, std::int32_t format, 
     state.allocation = allocation;
     state.floatFormat = format;
     state.floatFormatEnabled = modern;
+    state.packedFloatConfig.store(PackFloatConfig(format, modern), std::memory_order_release);
     CreateDefault<String>(TypeString);
     CreateDefault<Array>(TypeArray);
     CreateDefault<Object>(TypeObject);
@@ -1585,15 +1677,69 @@ int InitializeResources(void* self, const void* parameter, std::int32_t format, 
     state.internalMutex = CreateKernelMutex();
     const bool admitted = _ZN3sce4Json5Value12s_nullstringE && _ZN3sce4Json5Value11s_nullarrayE &&
         _ZN3sce4Json5Value12s_nullobjectE && state.fallback && state.internalMutex;
-    if (admitted) state.recoveryMutex = ModernValues() ? CreateKernelMutex() : state.internalMutex;
+    if (admitted) {
+        state.recoveryMutex = ModernValues() ? CreateKernelMutex() : state.internalMutex;
+        state.hasRecoveryMutex.store(state.recoveryMutex != nullptr, std::memory_order_release);
+    }
     if (!admitted || !state.recoveryMutex) { ReleaseInitialization(); return JsonErrorOutOfMemory; }
-    state.paddedStringGrowth = CompiledSdk() > 0x044fffff;
+    state.paddedStringGrowth.store(CompiledSdk() > 0x044fffff, std::memory_order_release);
     state.initialized = true;
     *static_cast<std::uint8_t*>(self) = 1;
     return 0;
 }
 
+void RequireGuestValueReadableWritable(Value* destination, const char* function) {
+    static_cast<void>(LoadGuest<Value>(destination, function));
+    if (!GuestWritable_nid_no_patch(destination, sizeof(Value)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+bool GuestValueRangesOverlap(const void* left, std::size_t leftBytes, const void* right, std::size_t rightBytes) {
+    if (!left || !right || !leftBytes || !rightBytes) return false;
+    const auto leftStart = reinterpret_cast<std::uintptr_t>(left);
+    const auto rightStart = reinterpret_cast<std::uintptr_t>(right);
+    if (leftStart <= rightStart) return rightStart - leftStart < leftBytes;
+    return leftStart - rightStart < rightBytes;
+}
+
+void ValidateGuestValueText(const Text* textPointer, const char* function) {
+    if (!textPointer) return;
+    const auto text = LoadGuest<Text>(textPointer, function);
+    if (!text.characters || text.length == std::numeric_limits<std::size_t>::max())
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    char chunk[4096];
+    const std::size_t total = text.length + 1;
+    for (std::size_t offset = 0; offset < total;) {
+        const std::size_t step = std::min(sizeof(chunk), total - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, text.characters + offset, step))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        offset += step;
+    }
+}
+
+String LoadGuestValueString(const String* source, const char* function) {
+    const auto value = LoadGuest<String>(source, function);
+    ValidateGuestValueText(value.text, function);
+    return value;
+}
+
+String ValidateGuestValueOutputString(String* destination, const char* function) {
+    const auto value = LoadGuestValueString(destination, function);
+    if (!GuestWritable_nid_no_patch(destination, sizeof(String)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (value.text) {
+        const auto text = LoadGuest<Text>(value.text, function);
+        if (!GuestWritable_nid_no_patch(value.text, sizeof(Text)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        if (text.characters != emptyCharacters && text.capacity > 0 &&
+            !GuestWritable_nid_no_patch(text.characters, text.capacity))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    return value;
+}
+
 const Node& Typed(const Value* self, ValueType requested, bool* usedDefault = nullptr) {
+    static_cast<void>(LoadGuest<Value>(self, __func__));
     const auto fallback = [&]() -> const Node& {
         if (usedDefault) *usedDefault = true;
         if (usedDefault && requested >= TypeString) return SharedDefaults().values[requested];
@@ -1661,13 +1807,15 @@ const Value& MissingElement(const Value* self, int error, const String* key, con
 }
 
 const Value* LookupKey(const Value* self, const String* key) {
-    if (!key) { NotImplemented_nid_no_patch(__func__); return nullptr; }
+    static_cast<void>(LoadGuest<Value>(self, __func__));
+    if (!key) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    const auto loadedKey = LoadGuestValueString(key, __func__);
     auto moduleFallback = [] {
         auto& state = State();
         std::lock_guard lock(state.mutex);
         return state.fallback;
     };
-    if (!key->text) return moduleFallback();
+    if (!loadedKey.text) return moduleFallback();
     struct IteratorState {
         ObjectIteratorState* state = static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState)));
         IteratorState() { if (state) state->position = nullptr; }
@@ -1675,9 +1823,9 @@ const Value* LookupKey(const Value* self, const String* key) {
     };
     if (self->type == TypeObject) {
         IteratorState found;
-        if (!self->object) { NotImplemented_nid_no_patch(__func__); return nullptr; }
+        if (!self->object) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         auto* items = self->object->items;
-        if (found.state) found.state->position = items ? items->Find(Characters(*key)) : nullptr;
+        if (found.state) found.state->position = items ? items->Find(Characters(loadedKey)) : nullptr;
         if (items && !items->head) { Release(found.state); found.state = nullptr; }
         bool present;
         {
@@ -1750,9 +1898,8 @@ struct FloatSettings {
 };
 
 FloatSettings FloatConfiguration() {
-    auto& state = State();
-    std::lock_guard lock(state.mutex);
-    return {state.floatFormat, state.floatFormatEnabled};
+    const std::uint32_t packed = State().packedFloatConfig.load(std::memory_order_acquire);
+    return {static_cast<std::int32_t>(static_cast<std::int16_t>(packed & 0xffffu)), (packed & 0x10000u) != 0};
 }
 
 void AssignReal(Node& n, double value) {
@@ -1800,7 +1947,16 @@ void AssignReal(Node& n, double value) {
 
 void AppendEscaped(std::string& out, std::string_view text) {
     out += '"';
-    for (const unsigned char c : text) {
+    const char* data = text.data();
+    const std::size_t size = text.size();
+    for (std::size_t i = 0; i < size;) {
+        const std::size_t start = i;
+        while (i < size && AppendSafeChar[static_cast<unsigned char>(data[i])]) ++i;
+        if (i > start) {
+            out.append(data + start, i - start);
+            if (i >= size) break;
+        }
+        const unsigned char c = static_cast<unsigned char>(data[i++]);
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -1809,65 +1965,91 @@ void AppendEscaped(std::string& out, std::string_view text) {
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buffer[8];
-                    std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
-                    out += buffer;
-                } else out += static_cast<char>(c);
+            default: {
+                const char escaped[6]{'\\', 'u', '0', '0', HexDigits[(c >> 4) & 0x0f], HexDigits[c & 0x0f]};
+                out.append(escaped, sizeof(escaped));
+                break;
+            }
         }
     }
     out += '"';
 }
 
-std::string RealText(double value) {
-    if (!std::isfinite(value)) throw std::runtime_error("sce::Json: cannot serialize a non-finite number");
-    char buffer[32];
-    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, 17);
-    if (result.ec != std::errc{}) throw std::runtime_error("sce::Json: real number formatting failed");
-    return std::string(buffer, result.ptr);
-}
-
-void AppendReal(std::string& out, double value) {
+std::string_view FormatRealView(double value, char (&buffer)[32]) {
     if (!std::isfinite(value)) {
         const auto settings = FloatConfiguration();
         if (settings.enabled) {
-            if (settings.format == 0) AppendEscaped(out, SpecialFloatText(value));
-            else out += settings.format == 1 ? "null" : SpecialFloatText(value);
-            return;
+            if (settings.format == 0) {
+                if (std::isnan(value)) return "\"nan\"";
+                return value < 0 ? "\"-inf\"" : "\"inf\"";
+            }
+            if (settings.format == 1) return "null";
+            return SpecialFloatText(value);
         }
+        throw std::runtime_error("sce::Json: cannot serialize a non-finite number");
     }
-    out += RealText(value);
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, 17);
+    if (result.ec != std::errc{}) throw std::runtime_error("sce::Json: real number formatting failed");
+    return std::string_view(buffer, static_cast<std::size_t>(result.ptr - buffer));
+}
+
+bool TryFormatScalar(const Node& n, char (&buffer)[32], std::string_view& out) {
+    switch (n.type) {
+        case TypeNull: out = "null"; return true;
+        case TypeBoolean: out = n.boolean ? "true" : "false"; return true;
+        case TypeInteger: {
+            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), n.integer);
+            out = std::string_view(buffer, static_cast<std::size_t>(result.ptr - buffer));
+            return true;
+        }
+        case TypeUInteger: {
+            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), n.uinteger);
+            out = std::string_view(buffer, static_cast<std::size_t>(result.ptr - buffer));
+            return true;
+        }
+        case TypeReal:
+            if (!std::isfinite(n.real) && FloatConfiguration().enabled) return false;
+            out = FormatRealView(n.real, buffer);
+            return true;
+        default:
+            return false;
+    }
+}
+
+void AppendReal(std::string& out, double value) {
+    char buffer[32];
+    out.append(FormatRealView(value, buffer));
 }
 
 int Serialize(std::string& out, const Node& n) {
-    switch (n.type) {
-        case TypeNull: out += "null"; return 0;
-        case TypeBoolean: out += n.boolean ? "true" : "false"; return 0;
-        case TypeInteger: out += std::to_string(n.integer); return 0;
-        case TypeUInteger: out += std::to_string(n.uinteger); return 0;
-        case TypeReal: {
-            if (!std::isfinite(n.real) && FloatConfiguration().enabled) {
-                CallbackScope scope;
-                const auto handlers = HandlersOf(n);
-                if (scope.entered && handlers.specialFloat) {
-                    Value replacement{};
-                    int result = 0;
-                    try {
-                        bool error = false;
-                        RecoverSpecial(n, handlers, 0, n.real, replacement, &error);
-                        result = error ? JsonErrorSpecialFloat : Serialize(out, replacement);
-                    } catch (...) {
-                        Destroy(replacement);
-                        throw;
-                    }
-                    Destroy(replacement);
-                    return result;
-                }
+    if (n.type == TypeReal && !std::isfinite(n.real) && FloatConfiguration().enabled) {
+        CallbackScope scope;
+        const auto handlers = HandlersOf(n);
+        if (scope.entered && handlers.specialFloat) {
+            Value replacement{};
+            int result = 0;
+            try {
+                bool error = false;
+                RecoverSpecial(n, handlers, 0, n.real, replacement, &error);
+                result = error ? JsonErrorSpecialFloat : Serialize(out, replacement);
+            } catch (...) {
+                Destroy(replacement);
+                throw;
             }
-            AppendReal(out, n.real);
-            return 0;
+            Destroy(replacement);
+            return result;
         }
+        AppendReal(out, n.real);
+        return 0;
+    }
+    if (n.type >= TypeNull && n.type <= TypeReal) {
+        char buffer[32];
+        std::string_view scalar;
+        if (!TryFormatScalar(n, buffer, scalar)) scalar = FormatRealView(n.real, buffer);
+        out.append(scalar);
+        return 0;
+    }
+    switch (n.type) {
         case TypeString: AppendEscaped(out, View(*n.string)); return 0;
         case TypeArray: {
             out += '[';
@@ -1895,6 +2077,8 @@ int Serialize(std::string& out, const Node& n) {
             out += '}';
             return 0;
         }
+        default:
+            break;
     }
     throw std::runtime_error("sce::Json: invalid value type");
 }
@@ -1905,6 +2089,31 @@ int CompareText(const char* left, const char* right) {
         ++right;
     }
     return static_cast<unsigned char>(*left) - static_cast<unsigned char>(*right);
+}
+
+bool GuestTextLength(const char* text, std::size_t& length) {
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, count)) return false;
+        if (const void* end = std::memchr(chunk, 0, count)) {
+            length = offset + static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            return true;
+        }
+        offset += count;
+    }
+}
+
+bool GuestBufferReadable(const void* address, std::size_t size) {
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto current = reinterpret_cast<std::uintptr_t>(address) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - current % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, static_cast<const char*>(address) + offset, step)) return false;
+        offset += step;
+    }
+    return true;
 }
 
 struct ScopedString {
@@ -1933,7 +2142,7 @@ struct TemporaryTreeEntry {
     ~TemporaryTreeEntry() { Destroy(pair.value); Destroy(pair.key); }
 };
 
-void AssignArray(Array& destination, const Array& source) {
+void AssignArray(Array& destination, const Array& source, Array* guestTarget, const char* function) {
     if (!destination.items || !source.items) return;
     if (!ModernValues()) {
         CopyArrayStorage(*destination.items, *source.items);
@@ -1960,6 +2169,7 @@ void AssignArray(Array& destination, const Array& source) {
     } catch (...) { Destroy(pending); throw; }
     auto previous = destination;
     destination = pending;
+    if (guestTarget) StoreGuest(guestTarget, destination, function);
     Destroy(previous);
 }
 
@@ -1968,7 +2178,7 @@ struct ScopedPair {
     ~ScopedPair() { Destroy(pair.value); Destroy(pair.key); }
 };
 
-void AssignObject(Object& destination, const Object& source) {
+void AssignObjectWithTarget(Object& destination, const Object& source, Object* guestTarget, const char* function) {
     if (!destination.items || !source.items) return;
     if (!ModernValues()) {
         CopyObjectStorage(*destination.items, *source.items);
@@ -2006,8 +2216,63 @@ void AssignObject(Object& destination, const Object& source) {
     } catch (...) { Destroy(pending); throw; }
     auto previous = destination;
     destination = pending;
+    if (guestTarget) {
+        try { StoreGuest(guestTarget, destination, function); }
+        catch (...) { destination = previous; Destroy(pending); throw; }
+    }
     Destroy(previous);
 }
+
+void AssignObject(Object& destination, const Object& source) {
+    AssignObjectWithTarget(destination, source, nullptr, nullptr);
+}
+
+template <typename TValue>
+void RequireGuestObjectWritable(void* destination, const char* function) {
+    if (!destination || !GuestWritable_nid_no_patch(destination, sizeof(TValue))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+bool GuestObjectRangesOverlap(const void* left, std::size_t leftBytes, const void* right, std::size_t rightBytes) {
+    if (!left || !right || !leftBytes || !rightBytes) return false;
+    const auto leftStart = reinterpret_cast<std::uintptr_t>(left);
+    const auto rightStart = reinterpret_cast<std::uintptr_t>(right);
+    if (leftStart <= rightStart) return rightStart - leftStart < leftBytes;
+    return leftStart - rightStart < rightBytes;
+}
+
+void ValidateGuestKeyText(const Text* textPointer, const char* function) {
+    if (!textPointer) return;
+    const auto text = LoadGuest<Text>(textPointer, function);
+    if (!text.characters || text.length == std::numeric_limits<std::size_t>::max())
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    char chunk[4096];
+    const std::size_t total = text.length + 1;
+    for (std::size_t offset = 0; offset < total;) {
+        const std::size_t step = std::min(sizeof(chunk), total - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, text.characters + offset, step))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        offset += step;
+    }
+}
+
+String LoadGuestKeyString(const String* source, const char* function) {
+    const auto value = LoadGuest<String>(source, function);
+    ValidateGuestKeyText(value.text, function);
+    return value;
+}
+
+struct ScopedObjectIteratorState {
+    ObjectIteratorState* state = nullptr;
+    explicit ScopedObjectIteratorState(ObjectIteratorState* value) : state(value) {}
+    ~ScopedObjectIteratorState() { Release(state); }
+    ScopedObjectIteratorState(const ScopedObjectIteratorState&) = delete;
+    ScopedObjectIteratorState& operator=(const ScopedObjectIteratorState&) = delete;
+    void Reset() {
+        Release(state);
+        state = nullptr;
+    }
+    void ReleaseOwnership() { state = nullptr; }
+};
 
 Value* ObjectAccess(Object& object, const String& input) {
     if (!object.items || !input.text) return const_cast<Value*>(&Defaults(TypeNull));
@@ -2029,11 +2294,12 @@ Value* ObjectAccess(Object& object, const String& input) {
     return &node->pair.value;
 }
 
-void AppendArray(Array* self, const Value* value) {
+void AppendArray(Array* self, const Value* value, const Value* sourceKey = nullptr) {
     if (!self->items || !self->items->head) return;
+    const Value* key = sourceKey ? sourceKey : value;
     AllocationOperation operation;
     if (!ModernValues()) {
-        try { CopyInto(self->items->emplace_back(), *value); }
+        try { CopyInto(self->items->emplace_back(), *value, key); }
         catch (const GuestOutOfMemory&) {}
         if (operation.Finish()) self->items->PopBack();
         return;
@@ -2041,7 +2307,7 @@ void AppendArray(Array* self, const Value* value) {
     Value copy{};
     copy.parent = self->items->Owner();
     try {
-        AssignNode(copy, *value);
+        AssignNode(copy, *value, key);
         auto& inserted = self->items->emplace_back();
         inserted.parent = self->items->Owner();
         TransferPayload(inserted, copy);
@@ -2054,10 +2320,10 @@ void AppendArray(Array* self, const Value* value) {
     if (operation.Finish()) self->items->PopBack();
 }
 
-ArrayLink* InsertArrayLink(ArrayStorage& items, ArrayLink* position, const Value& value) {
+ArrayLink* InsertArrayLink(ArrayStorage& items, ArrayLink* position, const Value& value, const Value* sourceKey = nullptr) {
     auto* link = static_cast<ArrayLink*>(Allocate(sizeof(ArrayLink)));
     if (!link) return items.head;
-    try { CopyInto(link->value, value); }
+    try { CopyInto(link->value, value, sourceKey); }
     catch (...) { Release(link); throw; }
     link->previous = position->previous;
     link->next = position;
@@ -2067,15 +2333,16 @@ ArrayLink* InsertArrayLink(ArrayStorage& items, ArrayLink* position, const Value
     return link;
 }
 
-void PrependArray(Array* self, const Value* value) {
+void PrependArray(Array* self, const Value* value, const Value* sourceKey = nullptr) {
     if (!self->items) return;
+    const Value* key = sourceKey ? sourceKey : value;
     AllocationOperation operation;
     if (!ModernValues()) {
-        if (self->items->head) InsertArrayLink(*self->items, self->items->head->next, *value);
+        if (self->items->head) InsertArrayLink(*self->items, self->items->head->next, *value, key);
     } else {
         ScopedValue copy;
         copy.value.parent = self->items->Owner();
-        AssignNode(copy.value, *value);
+        AssignNode(copy.value, *value, key);
         Value empty{};
         if (self->items->head) InsertArrayLink(*self->items, self->items->head->next, empty);
         if (self->items->count) TransferPayload(self->items->head->next->value, copy.value);
@@ -2162,9 +2429,9 @@ public:
         }
         if (value.type == TypeReal && !FloatConfiguration().enabled) { AppendLegacyReal(buffer, value.real); return Emit(); }
         if (value.type >= TypeNull && value.type <= TypeReal) {
-            std::string scalar;
-            const int status = Serialize(scalar, value);
-            if (status < 0) return status;
+            char buf[32];
+            std::string_view scalar;
+            if (!TryFormatScalar(value, buf, scalar)) scalar = FormatRealView(value.real, buf);
             AppendText(buffer, scalar);
             return Emit();
         }
@@ -2208,7 +2475,7 @@ private:
     void Character(char character) { if (character) AppendText(buffer, std::string_view(&character, 1)); }
     int Emit() {
         if (collect) {
-            if (destination) { AppendText(*destination, Characters(buffer)); ClearText(buffer); }
+            if (destination) { AppendText(*destination, View(buffer)); ClearText(buffer); }
             return callback(*destination, context);
         }
         const int result = callback(buffer, context);
@@ -2217,8 +2484,21 @@ private:
     }
     void Escape(const String& string) {
         Character('"');
-        for (const unsigned char character : View(string)) {
-            switch (character) {
+        const auto view = View(string);
+        const char* data = view.data();
+        const std::size_t size = view.size();
+        for (std::size_t i = 0; i < size;) {
+            const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (CallbackSafeChar[c]) {
+                if (const std::size_t copied = AppendToSpareCapacityWhileSafe(buffer, data + i, size - i, CallbackSafeChar)) {
+                    i += copied;
+                    continue;
+                }
+                Character(static_cast<char>(c));
+                ++i;
+                continue;
+            }
+            switch (c) {
                 case '\b': AppendText(buffer, "\\b"); break;
                 case '\t': AppendText(buffer, "\\t"); break;
                 case '\n': AppendText(buffer, "\\n"); break;
@@ -2227,13 +2507,13 @@ private:
                 case '"': AppendText(buffer, "\\\""); break;
                 case '/': AppendText(buffer, "\\/"); break;
                 case '\\': AppendText(buffer, "\\\\"); break;
-                default:
-                    if (character < 0x20 || character == 0x7f) {
-                        char escaped[7];
-                        std::snprintf(escaped, sizeof(escaped), "\\u%04x", character);
-                        AppendText(buffer, escaped);
-                    } else Character(static_cast<char>(character));
+                default: {
+                    const char escaped[6]{'\\', 'u', '0', '0', HexDigits[(c >> 4) & 0x0f], HexDigits[c & 0x0f]};
+                    AppendText(buffer, std::string_view(escaped, sizeof(escaped)));
+                    break;
+                }
             }
+            ++i;
         }
         Character('"');
     }
@@ -2267,12 +2547,19 @@ private:
 int APS5_VABI SerializationSucceeded(String&, void*) { return 0; }
 
 int SerializeCallbackValue(Value* value, String* destination, SerializationCallback callback, void* context, bool collect) {
+    static_cast<void>(LoadGuest<Value>(value, __func__));
+    if (!callback || (collect && !destination)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (collect) {
+        const auto loadedDestination = ValidateGuestValueOutputString(destination, __func__);
+        if (GuestValueRangesOverlap(value, sizeof(Value), destination, sizeof(String)) ||
+            (loadedDestination.text && GuestValueRangesOverlap(value, sizeof(Value), loadedDestination.text, sizeof(Text))))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     {
         auto& state = State();
         std::lock_guard lock(state.mutex);
         if (!state.allocation) return JsonErrorNotInitialized;
     }
-    if (!callback || (collect && !destination)) { NotImplemented_nid_no_patch(__func__); return 0; }
     ScopedString buffer(std::string_view{});
     CallbackSerializer serializer(buffer.string, destination, callback, context, collect);
     return serializer.SerializeValue(*value);
@@ -2320,7 +2607,7 @@ double ParseDecimal(std::string_view text) {
 
 class Parser {
 public:
-    Parser(const char* text, std::size_t size) : text(text), end(text + size) {}
+    Parser(const char* text, std::size_t size) : text(text), remaining(size) {}
     Parser(ParserReadCallback read, void* context) : read(read), context(context) {}
 
     bool Parse(Node& out) { return value(out); }
@@ -2331,24 +2618,43 @@ private:
     static constexpr std::size_t MaxNestingDepth = 512;
 
     const char* text = nullptr;
-    const char* end = nullptr;
+    std::size_t remaining = 0;
+    char buffer[4096]{};
+    std::size_t buffered = 0;
+    std::size_t cursor = 0;
     ParserReadCallback read = nullptr;
     void* context = nullptr;
     std::size_t depth = 0;
     int current = -2;
     int readError = 0;
 
+    static bool IsSpace(int ch) {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+    }
+    bool refill() {
+        if (remaining == 0) return false;
+        const std::size_t count = std::min(sizeof(buffer), remaining);
+        if (!GuestCopyIn_nid_no_patch(buffer, text, count)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        text += count;
+        remaining -= count;
+        buffered = count;
+        cursor = 0;
+        return true;
+    }
     int peek() {
         if (current != -2) return current;
         if (read != nullptr) {
             char character = 0;
             readError = read(character, context);
             current = readError < 0 ? -1 : static_cast<unsigned char>(character);
-        } else if (text == end) {
+        } else if (cursor < buffered) {
+            current = static_cast<unsigned char>(buffer[cursor++]);
+        } else if (!refill()) {
             readError = JsonErrorParse;
             current = -1;
         } else {
-            current = static_cast<unsigned char>(*text++);
+            current = static_cast<unsigned char>(buffer[0]);
+            cursor = 1;
         }
         return current;
     }
@@ -2357,7 +2663,19 @@ private:
         if (character >= 0) current = -2;
         return character;
     }
-    void skip() { while (peek() == ' ' || peek() == '\t' || peek() == '\n' || peek() == '\r') take(); }
+    void skip() {
+        if (read == nullptr) {
+            if (current != -2) {
+                if (!IsSpace(current)) return;
+                current = -2;
+            }
+            for (;;) {
+                while (cursor < buffered && IsSpace(static_cast<unsigned char>(buffer[cursor]))) ++cursor;
+                if (cursor < buffered || !refill()) return;
+            }
+        }
+        while (IsSpace(peek())) take();
+    }
     bool literal(const char* word) {
         for (; *word != '\0'; ++word) {
             if (peek() != static_cast<unsigned char>(*word)) return false;
@@ -2394,7 +2712,21 @@ private:
         if (AllocationOperation::Failed()) return false;
         if (peek() < 0 || peek() != '"') return false;
         take();
-        while (peek() >= 0 && peek() != '"') {
+        for (;;) {
+            if constexpr (std::is_same_v<Output, ParsedText>) {
+                if (read == nullptr && current == -2) {
+                    if (cursor == buffered) refill();
+                    if (cursor < buffered) {
+                        if (const std::size_t copied = AppendToSpareCapacityWhileSafe(
+                                out.string, buffer + cursor, buffered - cursor, AppendSafeChar)) {
+                            cursor += copied;
+                            continue;
+                        }
+                    }
+                }
+            }
+            const int p = peek();
+            if (p < 0 || p == '"') break;
             const int c = take();
             if (static_cast<unsigned char>(c) < 0x20) return false;
             if (c != '\\') { out += c; continue; }
@@ -2429,7 +2761,15 @@ private:
     void Admit(Node& out, const Value* parent) { PrepareValueAdmission(out, parent); }
     bool number(Node& out, const Value* parent) {
         ScopedString token{std::string_view{}};
-        auto append = [&](char character) { AppendText(token.string, {&character, 1}); };
+        auto append = [&](char character) {
+            auto* textData = token.string.text;
+            if (textData && textData->capacity > textData->length + 1) {
+                textData->characters[textData->length++] = character;
+                textData->characters[textData->length] = 0;
+            } else {
+                AppendText(token.string, {&character, 1});
+            }
+        };
         if (peek() >= 0 && peek() == '-') append(static_cast<char>(take()));
         if (peek() < 0 || peek() < '0' || peek() > '9') return false;
         while (peek() >= '0' && peek() <= '9') append(static_cast<char>(take()));
@@ -2455,13 +2795,21 @@ private:
             return true;
         }
         if (integral) {
-            errno = 0;
+            const char* begin = text.data();
+            const char* end = begin + text.size();
             if (text[0] == '-') {
-                const long long value = std::strtoll(Characters(token.string), nullptr, 10);
-                if (errno == 0) { SetType(out, TypeInteger); out.integer = value; Admit(out, parent); return true; }
+                std::int64_t value = 0;
+                const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+                if (ec == std::errc{} && ptr == end) {
+                    SetType(out, TypeInteger);
+                    out.integer = value;
+                    Admit(out, parent);
+                    return true;
+                }
             } else {
-                const unsigned long long value = std::strtoull(Characters(token.string), nullptr, 10);
-                if (errno == 0) {
+                std::uint64_t value = 0;
+                const auto [ptr, ec] = std::from_chars(begin, end, value, 10);
+                if (ec == std::errc{} && ptr == end) {
                     SetType(out, TypeUInteger);
                     out.uinteger = value;
                     Admit(out, parent);
@@ -2549,6 +2897,41 @@ private:
     }
 };
 
+void ValidateGuestParserTarget(Value* out, const char* function) {
+    static_cast<void>(LoadGuest<Value>(out, function));
+    if (!GuestWritable_nid_no_patch(out, sizeof(Value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+bool GuestParserRangesOverlap(const void* left, std::size_t leftBytes, const void* right, std::size_t rightBytes) {
+    if (!left || !right || !leftBytes || !rightBytes) return false;
+    const auto leftStart = reinterpret_cast<std::uintptr_t>(left);
+    const auto rightStart = reinterpret_cast<std::uintptr_t>(right);
+    if (leftStart <= rightStart) return rightStart - leftStart < leftBytes;
+    return leftStart - rightStart < rightBytes;
+}
+
+void ValidateGuestParserBytes(const char* text, std::size_t size, const char* function) {
+    if (reinterpret_cast<std::uintptr_t>(text) > std::numeric_limits<std::uintptr_t>::max() - size)
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    char chunk[4096];
+    for (std::size_t offset = 0; offset < size;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t step = std::min(sizeof(chunk) - address % sizeof(chunk), size - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, step)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        offset += step;
+    }
+}
+
+void CopyGuestParserPath(const Value* out, const char* path, std::string& copy, const char* function) {
+    std::size_t length = 0;
+    if (!path || !GuestTextLength(path, length)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (length == std::numeric_limits<std::size_t>::max() ||
+        GuestParserRangesOverlap(out, sizeof(Value), path, length + 1))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    copy.resize(length);
+    if (length && !GuestCopyIn_nid_no_patch(copy.data(), path, length)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
 int ParseValue(Value* out, Parser& parser) {
     AllocationOperation operation;
     bool parsedOk = false;
@@ -2613,7 +2996,7 @@ int APS5_VABI _ZN3sce4Json19InternalInitializer20initialize_staticlibEPKNS0_13In
     auto& state = State();
     std::lock_guard callbackLock(state.callbackMutex);
     std::lock_guard lock(state.mutex);
-    state.paddedStringGrowth = option == 1;
+    state.paddedStringGrowth.store(option == 1, std::memory_order_release);
     return _ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE(self, parameter);
 }
 
@@ -2693,7 +3076,11 @@ Object* _ZN3sce4Json5Value12s_nullobjectE = nullptr;
 std::size_t _ZN3sce4Json6String4nposE = static_cast<std::size_t>(-1);
 
 void APS5_VABI _ZN3sce4Json6StringC1Ev(String* self) { Construct(*self, std::string_view{}); }
-void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) { Construct(*self, text ? text : ""); }
+void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) {
+    std::size_t length = 0;
+    if (text && !GuestTextLength(text, length)) text = nullptr;
+    Construct(*self, text ? std::string_view{text, length} : std::string_view{""});
+}
 void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) { Construct(*self, *other); }
 void APS5_VABI _ZN3sce4Json6StringD1Ev(String* self) { Destroy(*self); }
 String* APS5_VABI _ZN3sce4Json6StringaSERKS1_(String* self, const String* other) {
@@ -2705,7 +3092,10 @@ bool APS5_VABI _ZNK3sce4Json6String5emptyEv(const String* self) { return View(*s
 std::size_t APS5_VABI _ZNK3sce4Json6String6lengthEv(const String* self) { return View(*self).size(); }
 std::size_t APS5_VABI _ZNK3sce4Json6String4sizeEv(const String* self) { return View(*self).size(); }
 std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) { return self->text ? self->text->capacity : 0; }
-bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) { return text != nullptr && CompareText(Characters(*self), text) == 0; }
+bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
+    std::size_t length = 0;
+    return text != nullptr && GuestTextLength(text, length) && CompareText(Characters(*self), text) == 0;
+}
 bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* other) { return other != nullptr && CompareText(Characters(*self), Characters(*other)) == 0; }
 void APS5_VABI _ZN3sce4Json6String5clearEv(String* self) { ClearText(*self); }
 void APS5_VABI _ZN3sce4Json6String6resizeEm(String* self, std::size_t count) {
@@ -2726,11 +3116,15 @@ String* APS5_VABI _ZN3sce4Json6String6appendERKS1_(String* self, const String* o
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKc(String* self, const char* text) {
     if (!text) throw std::invalid_argument("sce::Json::String::append: null text");
-    AppendText(*self, text);
+    std::size_t length = 0;
+    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::append: unreadable text");
+    AppendText(*self, std::string_view{text, length});
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKcm(String* self, const char* text, std::size_t length) {
     if (!text && length) throw std::invalid_argument("sce::Json::String::append: null text");
+    if (length && !GuestBufferReadable(text, length))
+        throw std::invalid_argument("sce::Json::String::append: unreadable text");
     AppendText(*self, {text ? text : "", length});
     return self;
 }
@@ -2741,23 +3135,41 @@ String* APS5_VABI _ZN3sce4Json6StringpLEh(String* self, unsigned char ch) {
     return self;
 }
 String* APS5_VABI _ZNK3sce4Json6String6substrEmm(String* result, const String* self, std::size_t position, std::size_t length) {
-    if (position > View(*self).size()) throw std::out_of_range("sce::Json::String::substr: position past the end");
-    Construct(*result, View(*self).substr(position, length));
+    const auto source = View(*self);
+    if (position > source.size()) throw std::out_of_range("sce::Json::String::substr: position past the end");
+    Construct(*result, std::string_view{});
+    AssignText(*result, source.substr(position, length), true);
     return result;
 }
 char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) {
     return !self->text ? 0 : index < self->text->length ? self->text->characters[index] : emptyCharacters[0];
 }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) { return FindText(*self, needle, position, needle ? std::strlen(needle) : 0); }
-std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) { return FindText(*self, needle, position, count); }
+std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) {
+    std::size_t count = 0;
+    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    return FindText(*self, needle, position, count);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
+    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    return FindText(*self, needle, position, count);
+}
 std::size_t APS5_VABI _ZNK3sce4Json6String4findERKS1_m(const String* self, const String* needle, std::size_t position) { return FindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) { return ReverseFindText(*self, needle, position, needle ? std::strlen(needle) : 0); }
-std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) { return ReverseFindText(*self, needle, position, count); }
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcm(const String* self, const char* needle, std::size_t position) {
+    std::size_t count = 0;
+    if (needle && !GuestTextLength(needle, count)) return static_cast<std::size_t>(-1);
+    return ReverseFindText(*self, needle, position, count);
+}
+std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEPKcmm(const String* self, const char* needle, std::size_t position, std::size_t count) {
+    if (needle && count && !GuestBufferReadable(needle, count)) return static_cast<std::size_t>(-1);
+    return ReverseFindText(*self, needle, position, count);
+}
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindERKS1_m(const String* self, const String* needle, std::size_t position) { return ReverseFindText(*self, Characters(*needle), position, std::strlen(Characters(*needle))); }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEcm(const String* self, char character, std::size_t position) { return FindText(*self, &character, position, 1); }
 std::size_t APS5_VABI _ZNK3sce4Json6String5rfindEcm(const String* self, char character, std::size_t position) { return ReverseFindText(*self, &character, position, 1); }
 int APS5_VABI _ZNK3sce4Json6String7compareEPKc(const String* self, const char* text) {
     if (!text) throw std::invalid_argument("sce::Json::String::compare: null text");
+    std::size_t length = 0;
+    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::compare: unreadable text");
     return CompareText(Characters(*self), text);
 }
 int APS5_VABI _ZNK3sce4Json6String7compareERKS1_(const String* self, const String* other) {
@@ -2765,129 +3177,260 @@ int APS5_VABI _ZNK3sce4Json6String7compareERKS1_(const String* self, const Strin
     return CompareText(Characters(*self), Characters(*other));
 }
 
-void APS5_VABI _ZN3sce4Json5ArrayC1Ev(Array* self) { Construct(*self); }
-void APS5_VABI _ZN3sce4Json5ArrayC1ERKS1_(Array* self, const Array* other) { CopyArray(*self, *other); }
-void APS5_VABI _ZN3sce4Json5ArrayD1Ev(Array* self) { Destroy(*self); }
-Array* APS5_VABI _ZN3sce4Json5ArrayaSERKS1_(Array* self, const Array* other) { AssignArray(*self, *other); return self; }
-void APS5_VABI _ZN3sce4Json5Array10push_frontERKNS0_5ValueE(Array* self, const Value* value) { PrependArray(self, value); }
+void APS5_VABI _ZN3sce4Json5ArrayC1Ev(Array* self) {
+    StoreGuest(self, Array{}, __func__);
+    Array local{};
+    Construct(local, self, __func__);
+    StoreGuest(self, local, __func__);
+}
+void APS5_VABI _ZN3sce4Json5ArrayC1ERKS1_(Array* self, const Array* other) {
+    const auto source = LoadGuest<Array>(other, __func__);
+    RequireGuestWritable<Array>(self, __func__);
+    const bool aliased = GuestRangesOverlap(self, sizeof(Array), other, sizeof(Array));
+    StoreGuest(self, Array{}, __func__);
+    if (aliased) return;
+    if (!source.items) return;
+    Array local{};
+    Construct(local, self, __func__);
+    StoreGuest(self, local, __func__);
+    if (!local.items) return;
+    CopyArrayStorage(*local.items, *source.items);
+}
+void APS5_VABI _ZN3sce4Json5ArrayD1Ev(Array* self) {
+    auto local = LoadGuest<Array>(self, __func__);
+    StoreGuest(self, local, __func__);
+    Destroy(local, self, __func__);
+}
+Array* APS5_VABI _ZN3sce4Json5ArrayaSERKS1_(Array* self, const Array* other) {
+    auto destination = LoadGuest<Array>(self, __func__);
+    const auto source = LoadGuest<Array>(other, __func__);
+    StoreGuest(self, destination, __func__);
+    AssignArray(destination, source, self, __func__);
+    return self;
+}
+void APS5_VABI _ZN3sce4Json5Array10push_frontERKNS0_5ValueE(Array* self, const Value* value) {
+    auto array = LoadGuest<Array>(self, __func__);
+    if (!array.items) return;
+    const auto item = LoadGuest<Value>(value, __func__);
+    PrependArray(&array, &item, value);
+}
+
+struct ScopedArrayIteratorState {
+    ArrayIteratorState* state = nullptr;
+
+    explicit ScopedArrayIteratorState(ArrayIteratorState* allocated = nullptr) : state(allocated) {}
+    ScopedArrayIteratorState(const ScopedArrayIteratorState&) = delete;
+    ScopedArrayIteratorState& operator=(const ScopedArrayIteratorState&) = delete;
+    ~ScopedArrayIteratorState() {
+        if (state) Release(state);
+    }
+
+    void Reset() {
+        if (!state) return;
+        Release(state);
+        state = nullptr;
+    }
+
+    void Publish(ArrayIterator* destination, const char* function) {
+        const ArrayIterator out{state};
+        StoreGuest(destination, out, function);
+        state = nullptr;
+    }
+};
 
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array6insertERKNS1_8iteratorERKNS0_5ValueE(ArrayIterator* result, Array* self, const ArrayIterator* position, const Value* value) {
-    result->state = static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)));
-    if (result->state) result->state->position = nullptr;
-    if (!self->items) return result;
-    if (!position || !position->state || !position->state->position || !self->items->head) {
-        Release(result->state); result->state = nullptr;
-        NotImplemented_nid_no_patch(__func__);
+    const auto array = LoadGuest<Array>(self, __func__);
+    RequireGuestWritable<ArrayIterator>(result, __func__);
+    if (!array.items) {
+        ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        if (out.state) out.state->position = nullptr;
+        out.Publish(result, __func__);
+        return result;
     }
+    ArrayIterator pos{};
+    const bool hasPos = position && GuestCopyIn_nid_no_patch(&pos, position, sizeof(pos));
+    ArrayIteratorState posState{};
+    const bool hasPosState = hasPos && pos.state && GuestCopyIn_nid_no_patch(&posState, pos.state, sizeof(posState));
+    if (!hasPosState || !posState.position || !array.items->head) NotImplemented_nid_no_patch(__func__);
+    Value item{};
+    if (!GuestCopyIn_nid_no_patch(&item, value, sizeof(item))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+    if (out.state) out.state->position = nullptr;
     ArrayLink* inserted;
-    if (!ModernValues()) inserted = InsertArrayLink(*self->items, position->state->position, *value);
+    if (!ModernValues()) inserted = InsertArrayLink(*array.items, posState.position, item, value);
     else {
         ScopedValue copy;
-        copy.value.parent = self->items->Owner();
-        AssignNode(copy.value, *value);
+        copy.value.parent = array.items->Owner();
+        AssignNode(copy.value, item, value);
         AllocationOperation operation;
         Value empty{};
-        inserted = InsertArrayLink(*self->items, position->state->position, empty);
+        inserted = InsertArrayLink(*array.items, posState.position, empty);
         if (!operation.Finish()) TransferPayload(inserted->value, copy.value);
     }
-    if (inserted) { if (result->state) result->state->position = inserted; }
-    else { Release(result->state); result->state = nullptr; }
+    if (inserted) { if (out.state) out.state->position = inserted; }
+    else out.Reset();
+    out.Publish(result, __func__);
     return result;
 }
 
-void APS5_VABI _ZN3sce4Json5Array9push_backERKNS0_5ValueE(Array* self, const Value* value) { AppendArray(self, value); }
+void APS5_VABI _ZN3sce4Json5Array9push_backERKNS0_5ValueE(Array* self, const Value* value) {
+    auto array = LoadGuest<Array>(self, __func__);
+    if (!array.items || !array.items->head) return;
+    const auto item = LoadGuest<Value>(value, __func__);
+    AppendArray(&array, &item, value);
+}
 
 ArrayIterator* APS5_VABI _ZNK3sce4Json5Array5beginEv(ArrayIterator* result, const Array* self) {
-    result->state = static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)));
-    if (result->state) result->state->position = self->items && self->items->head ? self->items->head->next : nullptr;
-    if (self->items && (!self->items->head || !self->items->head->next)) {
-        Release(result->state);
-        result->state = nullptr;
+    const auto array = LoadGuest<Array>(self, __func__);
+    RequireGuestWritable<ArrayIterator>(result, __func__);
+    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) {
+        const ScopedArrayIteratorState discarded{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        StoreGuest(result, ArrayIterator{}, __func__);
+        return result;
     }
+    ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+    if (out.state) out.state->position = array.items && array.items->head ? array.items->head->next : nullptr;
+    if (array.items && (!array.items->head || !array.items->head->next)) out.Reset();
+    out.Publish(result, __func__);
     return result;
 }
 ArrayIterator* APS5_VABI _ZNK3sce4Json5Array3endEv(ArrayIterator* result, const Array* self) {
-    result->state = static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)));
-    if (result->state) result->state->position = self->items ? self->items->head : nullptr;
-    if (self->items && !self->items->head) {
-        Release(result->state);
-        result->state = nullptr;
+    const auto array = LoadGuest<Array>(self, __func__);
+    RequireGuestWritable<ArrayIterator>(result, __func__);
+    if (GuestRangesOverlap(result, sizeof(ArrayIterator), self, sizeof(Array))) {
+        const ScopedArrayIteratorState discarded{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        StoreGuest(result, ArrayIterator{}, __func__);
+        return result;
     }
+    ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+    if (out.state) out.state->position = array.items ? array.items->head : nullptr;
+    if (array.items && !array.items->head) out.Reset();
+    out.Publish(result, __func__);
     return result;
 }
-bool APS5_VABI _ZNK3sce4Json5Array5emptyEv(const Array* self) { return !self->items || self->items->empty(); }
-std::size_t APS5_VABI _ZNK3sce4Json5Array4sizeEv(const Array* self) { return self->items ? self->items->size() : 0; }
+bool APS5_VABI _ZNK3sce4Json5Array5emptyEv(const Array* self) {
+    const auto array = LoadGuest<Array>(self, __func__);
+    return !array.items || array.items->empty();
+}
+std::size_t APS5_VABI _ZNK3sce4Json5Array4sizeEv(const Array* self) {
+    const auto array = LoadGuest<Array>(self, __func__);
+    return array.items ? array.items->size() : 0;
+}
 void APS5_VABI _ZN3sce4Json5Array5clearEv(Array* self) {
-    if (!self->items) return;
-    self->items->clear();
+    const auto array = LoadGuest<Array>(self, __func__);
+    if (!array.items) return;
+    array.items->clear();
 }
 const Value* APS5_VABI _ZNK3sce4Json5Array5frontEv(const Array* self) {
-    if (!self->items) return &Defaults(TypeNull);
-    if (!self->items->head) NotImplemented_nid_no_patch(__func__);
-    return &self->items->front();
+    const auto array = LoadGuest<Array>(self, __func__);
+    if (!array.items) return &Defaults(TypeNull);
+    if (!array.items->head) NotImplemented_nid_no_patch(__func__);
+    return &array.items->front();
 }
 const Value* APS5_VABI _ZNK3sce4Json5Array4backEv(const Array* self) {
-    if (!self->items) return &Defaults(TypeNull);
-    if (!self->items->head) return reinterpret_cast<const Value*>(16);
-    return &self->items->back();
+    const auto array = LoadGuest<Array>(self, __func__);
+    if (!array.items) return &Defaults(TypeNull);
+    if (!array.items->head) return reinterpret_cast<const Value*>(16);
+    return &array.items->back();
 }
-void APS5_VABI _ZN3sce4Json5Array8pop_backEv(Array* self) { if (self->items) self->items->PopBack(); }
+void APS5_VABI _ZN3sce4Json5Array8pop_backEv(Array* self) {
+    const auto array = LoadGuest<Array>(self, __func__);
+    if (array.items) array.items->PopBack();
+}
 
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array5eraseERKNS1_8iteratorE(ArrayIterator* result, Array* self, const ArrayIterator* position) {
-    result->state = static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)));
-    if (result->state) result->state->position = nullptr;
-    if (!self->items) return result;
-    if (!position || !position->state || !position->state->position || position->state->position == self->items->head) {
-        Release(result->state);
-        result->state = nullptr;
-        NotImplemented_nid_no_patch(__func__);
+    const auto array = LoadGuest<Array>(self, __func__);
+    RequireGuestWritable<ArrayIterator>(result, __func__);
+    if (!array.items) {
+        ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+        if (out.state) out.state->position = nullptr;
+        out.Publish(result, __func__);
+        return result;
     }
-    auto* link = position->state->position;
+    ArrayIterator pos{};
+    const bool hasPos = position && GuestCopyIn_nid_no_patch(&pos, position, sizeof(pos));
+    ArrayIteratorState posState{};
+    const bool hasPosState = hasPos && pos.state && GuestCopyIn_nid_no_patch(&posState, pos.state, sizeof(posState));
+    if (!hasPosState || !posState.position || posState.position == array.items->head) NotImplemented_nid_no_patch(__func__);
+    ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+    if (out.state) out.state->position = nullptr;
+    auto* link = posState.position;
     auto* next = link->next;
     next->previous = link->previous;
     link->previous->next = next;
     Destroy(link->value);
     Release(link);
-    --self->items->count;
+    --array.items->count;
     if (next) {
-        if (result->state) result->state->position = next;
-    } else {
-        Release(result->state);
-        result->state = nullptr;
-    }
+        if (out.state) out.state->position = next;
+    } else out.Reset();
+    out.Publish(result, __func__);
     return result;
 }
 
 void APS5_VABI _ZN3sce4Json5Array9pop_frontEv(Array* self) {
-    if (!self->items || !self->items->head) NotImplemented_nid_no_patch(__func__);
-    if (self->items->empty()) return;
-    auto* link = self->items->head->next;
-    self->items->head->next = link->next;
-    link->next->previous = self->items->head;
+    const auto array = LoadGuest<Array>(self, __func__);
+    if (!array.items || !array.items->head) NotImplemented_nid_no_patch(__func__);
+    if (array.items->empty()) return;
+    auto* link = array.items->head->next;
+    array.items->head->next = link->next;
+    link->next->previous = array.items->head;
     Destroy(link->value);
     Release(link);
-    --self->items->count;
+    --array.items->count;
 }
-void APS5_VABI _ZN3sce4Json5Array8iteratorD1Ev(ArrayIterator* self) { Release(self->state); self->state = nullptr; }
+void APS5_VABI _ZN3sce4Json5Array8iteratorD1Ev(ArrayIterator* self) {
+    const auto local = LoadGuest<ArrayIterator>(self, __func__);
+    StoreGuest(self, local, __func__);
+    Release(local.state);
+    StoreGuest(self, ArrayIterator{}, __func__);
+}
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array8iteratorppEv(ArrayIterator* self) {
-    if (self->state && self->state->position) self->state->position = self->state->position->next;
+    const auto local = LoadGuest<ArrayIterator>(self, __func__);
+    if (local.state) {
+        auto state = LoadGuest<ArrayIteratorState>(local.state, __func__);
+        if (state.position) {
+            state.position = state.position->next;
+            StoreGuest(local.state, state, __func__);
+        }
+    }
     return self;
 }
 Value* APS5_VABI _ZNK3sce4Json5Array8iteratordeEv(const ArrayIterator* self) {
-    if (!self->state) return const_cast<Value*>(&Defaults(TypeNull));
-    return reinterpret_cast<Value*>(reinterpret_cast<std::uintptr_t>(self->state->position) + 16);
+    const auto local = LoadGuest<ArrayIterator>(self, __func__);
+    if (!local.state) return const_cast<Value*>(&Defaults(TypeNull));
+    const auto state = LoadGuest<ArrayIteratorState>(local.state, __func__);
+    return reinterpret_cast<Value*>(reinterpret_cast<std::uintptr_t>(state.position) + 16);
 }
 Value* APS5_VABI _ZNK3sce4Json5Array8iteratorptEv(const ArrayIterator* self) { return _ZNK3sce4Json5Array8iteratordeEv(self); }
 bool APS5_VABI _ZNK3sce4Json5Array8iteratorneERKS2_(const ArrayIterator* self, const ArrayIterator* other) {
-    return self->state && other->state && self->state->position != other->state->position;
+    const auto left = LoadGuest<ArrayIterator>(self, __func__);
+    const auto right = LoadGuest<ArrayIterator>(other, __func__);
+    if (!left.state || !right.state) return false;
+    const auto leftState = LoadGuest<ArrayIteratorState>(left.state, __func__);
+    const auto rightState = LoadGuest<ArrayIteratorState>(right.state, __func__);
+    return leftState.position != rightState.position;
 }
 void APS5_VABI _ZN3sce4Json5Array8iteratorC1ERKS2_(ArrayIterator* self, const ArrayIterator* other) {
-    self->state = other->state ? static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState))) : nullptr;
-    if (self->state) *self->state = *other->state;
+    const auto source = LoadGuest<ArrayIterator>(other, __func__);
+    ArrayIteratorState sourceState{};
+    if (source.state) sourceState = LoadGuest<ArrayIteratorState>(source.state, __func__);
+    RequireGuestWritable<ArrayIterator>(self, __func__);
+    if (GuestRangesOverlap(self, sizeof(ArrayIterator), other, sizeof(ArrayIterator)) ||
+        (source.state && GuestRangesOverlap(self, sizeof(ArrayIterator), source.state, sizeof(ArrayIteratorState)))) {
+        StoreGuest(self, ArrayIterator{}, __func__);
+        return;
+    }
+    ScopedArrayIteratorState out{source.state ? static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState))) : nullptr};
+    if (out.state) *out.state = sourceState;
+    out.Publish(self, __func__);
 }
 void APS5_VABI _ZN3sce4Json5Array8iterator7advanceEm(ArrayIterator* self, std::size_t count) {
-    if (!self->state || !self->state->position || !count) return;
-    auto* start = self->state->position;
+    const auto local = LoadGuest<ArrayIterator>(self, __func__);
+    if (!local.state || !count) return;
+    auto state = LoadGuest<ArrayIteratorState>(local.state, __func__);
+    if (!state.position) return;
+    auto* start = state.position;
     auto* node = start;
     std::size_t traversed = 0;
     do {
@@ -2895,39 +3438,90 @@ void APS5_VABI _ZN3sce4Json5Array8iterator7advanceEm(ArrayIterator* self, std::s
         ++traversed;
     } while (node && node != start && traversed < count);
     if (node == start) count %= traversed;
-    else { self->state->position = node; return; }
+    else { state.position = node; StoreGuest(local.state, state, __func__); return; }
     while (count--) node = node->next;
-    self->state->position = node;
+    state.position = node;
+    StoreGuest(local.state, state, __func__);
 }
 
-void APS5_VABI _ZN3sce4Json6ObjectC1Ev(Object* self) { Construct(*self); }
-void APS5_VABI _ZN3sce4Json6ObjectC1ERKS1_(Object* self, const Object* other) { CopyObject(*self, *other); }
-void APS5_VABI _ZN3sce4Json6ObjectD1Ev(Object* self) { Destroy(*self); }
+void APS5_VABI _ZN3sce4Json6ObjectC1Ev(Object* self) {
+    RequireGuestObjectWritable<Object>(self, __func__);
+    Object object{};
+    Construct(object, false, self, __func__);
+}
+void APS5_VABI _ZN3sce4Json6ObjectC1ERKS1_(Object* self, const Object* other) {
+    const auto source = LoadGuest<Object>(other, __func__);
+    if (GuestObjectRangesOverlap(self, sizeof(Object), other, sizeof(Object))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<Object>(self, __func__);
+    Object copy{};
+    CopyObject(copy, source, self, __func__);
+}
+void APS5_VABI _ZN3sce4Json6ObjectD1Ev(Object* self) {
+    auto object = LoadGuest<Object>(self, __func__);
+    if (!object.items) return;
+    RequireGuestObjectWritable<Object>(self, __func__);
+    Destroy(object, self, __func__);
+}
 Object* APS5_VABI _ZN3sce4Json6ObjectaSERKS1_(Object* self, const Object* other) {
-    AssignObject(*self, *other);
+    auto destination = LoadGuest<Object>(self, __func__);
+    const auto source = LoadGuest<Object>(other, __func__);
+    if (self != other && GuestObjectRangesOverlap(self, sizeof(Object), other, sizeof(Object))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<Object>(self, __func__);
+    AssignObjectWithTarget(destination, source, self, __func__);
     return self;
 }
-void APS5_VABI _ZN3sce4Json6Object5clearEv(Object* self) { if (self->items) self->items->clear(); }
-Value* APS5_VABI _ZN3sce4Json6ObjectixERKNS0_6StringE(Object* self, const String* key) { return ObjectAccess(*self, *key); }
+void APS5_VABI _ZN3sce4Json6Object5clearEv(Object* self) {
+    const auto object = LoadGuest<Object>(self, __func__);
+    if (object.items) object.items->clear();
+}
+Value* APS5_VABI _ZN3sce4Json6ObjectixERKNS0_6StringE(Object* self, const String* key) {
+    auto object = LoadGuest<Object>(self, __func__);
+    const auto loadedKey = LoadGuestKeyString(key, __func__);
+    return ObjectAccess(object, loadedKey);
+}
 ObjectIterator* APS5_VABI _ZNK3sce4Json6Object5beginEv(ObjectIterator* result, const Object* self) {
-    result->state = static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState)));
-    if (result->state) result->state->position = self->items && self->items->head ? self->items->head->left : nullptr;
-    if (self->items && (!self->items->head || !self->items->head->left)) { Release(result->state); result->state = nullptr; }
+    const auto object = LoadGuest<Object>(self, __func__);
+    if (GuestObjectRangesOverlap(result, sizeof(ObjectIterator), self, sizeof(Object))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<ObjectIterator>(result, __func__);
+    ScopedObjectIteratorState state(static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState))));
+    if (state.state) state.state->position = object.items && object.items->head ? object.items->head->left : nullptr;
+    if (object.items && (!object.items->head || !object.items->head->left)) state.Reset();
+    StoreGuest(result, ObjectIterator{state.state}, __func__);
+    state.ReleaseOwnership();
     return result;
 }
 ObjectIterator* APS5_VABI _ZNK3sce4Json6Object3endEv(ObjectIterator* result, const Object* self) {
-    result->state = static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState)));
-    if (result->state) result->state->position = self->items ? self->items->head : nullptr;
-    if (self->items && !self->items->head) { Release(result->state); result->state = nullptr; }
+    const auto object = LoadGuest<Object>(self, __func__);
+    if (GuestObjectRangesOverlap(result, sizeof(ObjectIterator), self, sizeof(Object))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<ObjectIterator>(result, __func__);
+    ScopedObjectIteratorState state(static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState))));
+    if (state.state) state.state->position = object.items ? object.items->head : nullptr;
+    if (object.items && !object.items->head) state.Reset();
+    StoreGuest(result, ObjectIterator{state.state}, __func__);
+    state.ReleaseOwnership();
     return result;
 }
-void APS5_VABI _ZN3sce4Json6Object8iteratorD1Ev(ObjectIterator* self) { Release(self->state); self->state = nullptr; }
+void APS5_VABI _ZN3sce4Json6Object8iteratorD1Ev(ObjectIterator* self) {
+    const auto iterator = LoadGuest<ObjectIterator>(self, __func__);
+    RequireGuestObjectWritable<ObjectIterator>(self, __func__);
+    Release(iterator.state);
+    StoreGuest(self, ObjectIterator{}, __func__);
+}
 ObjectIterator* APS5_VABI _ZN3sce4Json6Object8iteratorppEv(ObjectIterator* self) {
-    if (self->state) self->state->position = NextObjectLink(self->state->position);
+    const auto iterator = LoadGuest<ObjectIterator>(self, __func__);
+    if (iterator.state) {
+        auto state = LoadGuest<ObjectIteratorState>(iterator.state, __func__);
+        state.position = NextObjectLink(state.position);
+        StoreGuest(iterator.state, state, __func__);
+    }
     return self;
 }
 Pair* APS5_VABI _ZNK3sce4Json6Object8iteratordeEv(const ObjectIterator* self) {
-    if (self->state) return reinterpret_cast<Pair*>(reinterpret_cast<std::uintptr_t>(self->state->position) + 48);
+    const auto iterator = LoadGuest<ObjectIterator>(self, __func__);
+    if (iterator.state) {
+        const auto state = LoadGuest<ObjectIteratorState>(iterator.state, __func__);
+        return reinterpret_cast<Pair*>(reinterpret_cast<std::uintptr_t>(state.position) + 48);
+    }
     const auto* object = Defaults(TypeObject).object;
     if (!object || !object->items) NotImplemented_nid_no_patch(__func__);
     ObjectIterator fallback{};
@@ -2939,72 +3533,177 @@ Pair* APS5_VABI _ZNK3sce4Json6Object8iteratordeEv(const ObjectIterator* self) {
 }
 Pair* APS5_VABI _ZNK3sce4Json6Object8iteratorptEv(const ObjectIterator* self) { return _ZNK3sce4Json6Object8iteratordeEv(self); }
 ObjectIterator* APS5_VABI _ZNK3sce4Json6Object4findERKNS0_6StringE(ObjectIterator* result, const Object* self, const String* key) {
-    result->state = static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState)));
-    if (result->state) result->state->position = self->items && key->text ? self->items->Find(Characters(*key)) : nullptr;
-    if (self->items && key->text && !self->items->head) { Release(result->state); result->state = nullptr; }
+    const auto object = LoadGuest<Object>(self, __func__);
+    const auto loadedKey = LoadGuestKeyString(key, __func__);
+    if (GuestObjectRangesOverlap(result, sizeof(ObjectIterator), self, sizeof(Object)) ||
+        GuestObjectRangesOverlap(result, sizeof(ObjectIterator), key, sizeof(String)) ||
+        (loadedKey.text && GuestObjectRangesOverlap(result, sizeof(ObjectIterator), loadedKey.text, sizeof(Text))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<ObjectIterator>(result, __func__);
+    ScopedObjectIteratorState state(static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState))));
+    if (state.state) state.state->position = object.items && loadedKey.text ? object.items->Find(Characters(loadedKey)) : nullptr;
+    if (object.items && loadedKey.text && !object.items->head) state.Reset();
+    StoreGuest(result, ObjectIterator{state.state}, __func__);
+    state.ReleaseOwnership();
     return result;
 }
 bool APS5_VABI _ZNK3sce4Json6Object8iteratoreqERKS2_(const ObjectIterator* self, const ObjectIterator* other) {
-    return self->state && other->state && self->state->position == other->state->position;
+    const auto left = LoadGuest<ObjectIterator>(self, __func__);
+    const auto right = LoadGuest<ObjectIterator>(other, __func__);
+    if (!left.state || !right.state) return false;
+    return LoadGuest<ObjectIteratorState>(left.state, __func__).position == LoadGuest<ObjectIteratorState>(right.state, __func__).position;
 }
 bool APS5_VABI _ZNK3sce4Json6Object8iteratorneERKS2_(const ObjectIterator* self, const ObjectIterator* other) {
-    return self->state && other->state && self->state->position != other->state->position;
+    const auto left = LoadGuest<ObjectIterator>(self, __func__);
+    const auto right = LoadGuest<ObjectIterator>(other, __func__);
+    if (!left.state || !right.state) return false;
+    return LoadGuest<ObjectIteratorState>(left.state, __func__).position != LoadGuest<ObjectIteratorState>(right.state, __func__).position;
 }
 void APS5_VABI _ZN3sce4Json6Object8iteratorC1ERKS2_(ObjectIterator* self, const ObjectIterator* other) {
-    self->state = other->state ? static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState))) : nullptr;
-    if (self->state) *self->state = *other->state;
+    const auto source = LoadGuest<ObjectIterator>(other, __func__);
+    ObjectIteratorState sourceState{};
+    if (source.state) sourceState = LoadGuest<ObjectIteratorState>(source.state, __func__);
+    if (GuestObjectRangesOverlap(self, sizeof(ObjectIterator), other, sizeof(ObjectIterator)) ||
+        (source.state && GuestObjectRangesOverlap(self, sizeof(ObjectIterator), source.state, sizeof(ObjectIteratorState))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<ObjectIterator>(self, __func__);
+    ScopedObjectIteratorState state(source.state ? static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState))) : nullptr);
+    if (state.state) *state.state = sourceState;
+    StoreGuest(self, ObjectIterator{state.state}, __func__);
+    state.ReleaseOwnership();
 }
 void APS5_VABI _ZN3sce4Json6Object8iterator7advanceEm(ObjectIterator* self, std::size_t count) {
-    if (self->state) while (count--) self->state->position = NextObjectLink(self->state->position);
+    const auto iterator = LoadGuest<ObjectIterator>(self, __func__);
+    if (iterator.state) {
+        auto state = LoadGuest<ObjectIteratorState>(iterator.state, __func__);
+        if (!count) return;
+        while (count--) state.position = NextObjectLink(state.position);
+        StoreGuest(iterator.state, state, __func__);
+    }
 }
-bool APS5_VABI _ZNK3sce4Json6Object5emptyEv(const Object* self) { return !self->items || self->items->empty(); }
-std::size_t APS5_VABI _ZNK3sce4Json6Object4sizeEv(const Object* self) { return self->items ? self->items->size() : 0; }
+bool APS5_VABI _ZNK3sce4Json6Object5emptyEv(const Object* self) {
+    const auto object = LoadGuest<Object>(self, __func__);
+    return !object.items || object.items->empty();
+}
+std::size_t APS5_VABI _ZNK3sce4Json6Object4sizeEv(const Object* self) {
+    const auto object = LoadGuest<Object>(self, __func__);
+    return object.items ? object.items->size() : 0;
+}
 void APS5_VABI _ZN3sce4Json6Object5eraseERKNS0_6StringE(Object* self, const String* key) {
-    if (!self->items || !key->text) return;
-    self->items->Erase(self->items->Find(Characters(*key)));
+    const auto object = LoadGuest<Object>(self, __func__);
+    const auto loadedKey = LoadGuestKeyString(key, __func__);
+    if (!object.items || !loadedKey.text) return;
+    object.items->Erase(object.items->Find(Characters(loadedKey)));
 }
 
-void APS5_VABI _ZN3sce4Json5ValueC1Ev(Value* self) { Construct(*self); }
-void APS5_VABI _ZN3sce4Json5ValueC1Eb(Value* self, bool value) { Construct(*self); self->type = TypeBoolean; self->boolean = value; }
-void APS5_VABI _ZN3sce4Json5ValueC1El(Value* self, std::int64_t value) { Construct(*self); self->type = TypeInteger; self->integer = value; }
-void APS5_VABI _ZN3sce4Json5ValueC1Em(Value* self, std::uint64_t value) { Construct(*self); self->type = TypeUInteger; self->uinteger = value; }
-void APS5_VABI _ZN3sce4Json5ValueC1Ed(Value* self, double value) { Construct(*self); AssignReal(*self, value); }
-void APS5_VABI _ZN3sce4Json5ValueC1EPKc(Value* self, const char* text) {
+void APS5_VABI _ZN3sce4Json5ValueC1Ev(Value* self) {
+    RequireGuestValueReadableWritable(self, __func__);
     Construct(*self);
-    ScopedString temporary{std::string_view{text ? text : ""}};
+}
+void APS5_VABI _ZN3sce4Json5ValueC1Eb(Value* self, bool value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    Construct(*self);
+    self->type = TypeBoolean;
+    self->boolean = value;
+}
+void APS5_VABI _ZN3sce4Json5ValueC1El(Value* self, std::int64_t value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    Construct(*self);
+    self->type = TypeInteger;
+    self->integer = value;
+}
+void APS5_VABI _ZN3sce4Json5ValueC1Em(Value* self, std::uint64_t value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    Construct(*self);
+    self->type = TypeUInteger;
+    self->uinteger = value;
+}
+void APS5_VABI _ZN3sce4Json5ValueC1Ed(Value* self, double value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    Construct(*self);
+    AssignReal(*self, value);
+}
+void APS5_VABI _ZN3sce4Json5ValueC1EPKc(Value* self, const char* text) {
+    RequireGuestValueReadableWritable(self, __func__);
+    std::size_t length = 0;
+    if (text && !GuestTextLength(text, length)) text = nullptr;
+    if (text && GuestValueRangesOverlap(self, sizeof(Value), text, length + 1))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    Construct(*self);
+    ScopedString temporary{text ? std::string_view{text, length} : std::string_view{""}};
     if (!temporary.string.text) return;
     SetType(*self, TypeString);
     if (self->type == TypeString) AssignText(*self->string, View(temporary.string), true);
 }
 void APS5_VABI _ZN3sce4Json5ValueC1ERKNS0_6StringE(Value* self, const String* text) {
+    const auto loaded = LoadGuestValueString(text, __func__);
+    if (GuestValueRangesOverlap(self, sizeof(Value), text, sizeof(String)) ||
+        (loaded.text && GuestValueRangesOverlap(self, sizeof(Value), loaded.text, sizeof(Text))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestValueReadableWritable(self, __func__);
     Construct(*self);
-    if (!text->text) return;
+    if (!loaded.text) return;
     SetType(*self, TypeString);
-    if (self->type == TypeString) AssignText(*self->string, View(*text), true);
+    if (self->type == TypeString) AssignText(*self->string, View(loaded), true);
 }
 void APS5_VABI _ZN3sce4Json5ValueC1ERKNS0_5ArrayE(Value* self, const Array* array) {
+    const auto loaded = LoadGuest<Array>(array, __func__);
+    if (GuestValueRangesOverlap(self, sizeof(Value), array, sizeof(Array)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestValueReadableWritable(self, __func__);
     Construct(*self);
-    if (!array->items) return;
+    if (!loaded.items) return;
     SetType(*self, TypeArray);
-    if (self->array) AssignArray(*self->array, *array);
+    if (self->array) AssignArray(*self->array, loaded);
 }
 void APS5_VABI _ZN3sce4Json5ValueC1ERKNS0_6ObjectE(Value* self, const Object* object) {
+    const auto loaded = LoadGuest<Object>(object, __func__);
+    if (GuestValueRangesOverlap(self, sizeof(Value), object, sizeof(Object)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestValueReadableWritable(self, __func__);
     Construct(*self);
-    if (!object->items) return;
+    if (!loaded.items) return;
     SetType(*self, TypeObject);
-    if (self->object) AssignObject(*self->object, *object);
+    if (self->object) AssignObject(*self->object, loaded);
 }
-void APS5_VABI _ZN3sce4Json5ValueC1ERKS1_(Value* self, const Value* other) { CopyInto(*self, *other); }
-void APS5_VABI _ZN3sce4Json5ValueD1Ev(Value* self) { Destroy(*self); }
+void APS5_VABI _ZN3sce4Json5ValueC1ERKS1_(Value* self, const Value* other) {
+    static_cast<void>(LoadGuest<Value>(other, __func__));
+    if (GuestValueRangesOverlap(self, sizeof(Value), other, sizeof(Value)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestValueReadableWritable(self, __func__);
+    CopyInto(*self, *other);
+}
+void APS5_VABI _ZN3sce4Json5ValueD1Ev(Value* self) {
+    RequireGuestValueReadableWritable(self, __func__);
+    Destroy(*self);
+}
 Value* APS5_VABI _ZN3sce4Json5ValueaSERKS1_(Value* self, const Value* other) {
+    RequireGuestValueReadableWritable(self, __func__);
+    static_cast<void>(LoadGuest<Value>(other, __func__));
+    if (self != other && GuestValueRangesOverlap(self, sizeof(Value), other, sizeof(Value)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     AssignNode(NodeOf(*self), NodeOf(*other));
     return self;
 }
+bool DegenerateCollectionSource(const Value& value) {
+    switch (value.type) {
+    case TypeString: return value.string == nullptr;
+    case TypeArray: return value.array == nullptr;
+    case TypeObject: return value.object == nullptr;
+    default: return false;
+    }
+}
+
 void APS5_VABI _ZN3sce4Json5Value4swapERS1_(Value* self, Value* other) {
+    RequireGuestValueReadableWritable(self, __func__);
+    RequireGuestValueReadableWritable(other, __func__);
+    if (self != other && GuestValueRangesOverlap(self, sizeof(Value), other, sizeof(Value)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     for (auto* parent = other->parent; parent; parent = parent->parent)
-        if (parent == self) NotImplemented_nid_no_patch(__func__);
+        if (parent == self) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     for (auto* parent = self->parent; parent; parent = parent->parent)
-        if (parent == other) NotImplemented_nid_no_patch(__func__);
+        if (parent == other) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (DegenerateCollectionSource(*self) || DegenerateCollectionSource(*other)) return;
     Node temporary{};
     try {
         AssignNode(temporary, NodeOf(*self));
@@ -3017,65 +3716,99 @@ void APS5_VABI _ZN3sce4Json5Value4swapERS1_(Value* self, Value* other) {
     Destroy(temporary);
 }
 
-void APS5_VABI _ZN3sce4Json5Value3setENS0_9ValueTypeE(Value* self, ValueType type) { SetType(NodeOf(*self), type); }
-void APS5_VABI _ZN3sce4Json5Value3setEb(Value* self, bool value) { SetType(NodeOf(*self), TypeBoolean); self->boolean = value; }
-void APS5_VABI _ZN3sce4Json5Value3setEl(Value* self, std::int64_t value) { SetType(NodeOf(*self), TypeInteger); self->integer = value; }
-void APS5_VABI _ZN3sce4Json5Value3setEm(Value* self, std::uint64_t value) { SetType(NodeOf(*self), TypeUInteger); self->uinteger = value; }
-void APS5_VABI _ZN3sce4Json5Value3setEd(Value* self, double value) { AssignReal(NodeOf(*self), value); }
+void APS5_VABI _ZN3sce4Json5Value3setENS0_9ValueTypeE(Value* self, ValueType type) {
+    RequireGuestValueReadableWritable(self, __func__);
+    SetType(NodeOf(*self), type);
+}
+void APS5_VABI _ZN3sce4Json5Value3setEb(Value* self, bool value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    SetType(NodeOf(*self), TypeBoolean);
+    self->boolean = value;
+}
+void APS5_VABI _ZN3sce4Json5Value3setEl(Value* self, std::int64_t value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    SetType(NodeOf(*self), TypeInteger);
+    self->integer = value;
+}
+void APS5_VABI _ZN3sce4Json5Value3setEm(Value* self, std::uint64_t value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    SetType(NodeOf(*self), TypeUInteger);
+    self->uinteger = value;
+}
+void APS5_VABI _ZN3sce4Json5Value3setEd(Value* self, double value) {
+    RequireGuestValueReadableWritable(self, __func__);
+    AssignReal(NodeOf(*self), value);
+}
 void APS5_VABI _ZN3sce4Json5Value3setEPKc(Value* self, const char* text) {
+    RequireGuestValueReadableWritable(self, __func__);
     if (text == nullptr) throw std::invalid_argument("sce::Json::Value::set: null text");
-    ScopedString temporary{std::string_view{text}};
+    std::size_t length = 0;
+    if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::Value::set: unreadable text");
+    if (GuestValueRangesOverlap(self, sizeof(Value), text, length + 1))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    ScopedString temporary{std::string_view{text, length}};
     if (!temporary.string.text) return;
     SetType(NodeOf(*self), TypeString);
     if (self->type == TypeString) AssignText(*self->string, View(temporary.string), true);
 }
 void APS5_VABI _ZN3sce4Json5Value3setERKNS0_6StringE(Value* self, const String* text) {
-    if (!text->text) return;
+    const auto loaded = LoadGuestValueString(text, __func__);
+    RequireGuestValueReadableWritable(self, __func__);
+    if (GuestValueRangesOverlap(self, sizeof(Value), text, sizeof(String)) ||
+        (loaded.text && GuestValueRangesOverlap(self, sizeof(Value), loaded.text, sizeof(Text))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!loaded.text) return;
     Value source{};
     source.type = TypeString;
     source.string = const_cast<String*>(text);
     AssignPayload(*self, source);
 }
 void APS5_VABI _ZN3sce4Json5Value3setERKNS0_5ArrayE(Value* self, const Array* array) {
-    if (!array->items) return;
+    const auto loaded = LoadGuest<Array>(array, __func__);
+    RequireGuestValueReadableWritable(self, __func__);
+    if (GuestValueRangesOverlap(self, sizeof(Value), array, sizeof(Array)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!loaded.items) return;
     Value source{};
     source.type = TypeArray;
     source.array = const_cast<Array*>(array);
     AssignPayload(*self, source);
 }
 void APS5_VABI _ZN3sce4Json5Value3setERKNS0_6ObjectE(Value* self, const Object* object) {
-    if (!object->items) return;
+    const auto loaded = LoadGuest<Object>(object, __func__);
+    RequireGuestValueReadableWritable(self, __func__);
+    if (GuestValueRangesOverlap(self, sizeof(Value), object, sizeof(Object)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!loaded.items) return;
     Value source{};
     source.type = TypeObject;
     source.object = const_cast<Object*>(object);
     AssignPayload(*self, source);
 }
 void APS5_VABI _ZN3sce4Json5Value3setERKS1_(Value* self, const Value* other) {
+    RequireGuestValueReadableWritable(self, __func__);
+    static_cast<void>(LoadGuest<Value>(other, __func__));
+    if (self != other && GuestValueRangesOverlap(self, sizeof(Value), other, sizeof(Value)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     AssignNode(NodeOf(*self), NodeOf(*other));
 }
 
-ValueType APS5_VABI _ZNK3sce4Json5Value7getTypeEv(const Value* self) { return NodeOf(*self).type; }
+ValueType APS5_VABI _ZNK3sce4Json5Value7getTypeEv(const Value* self) { return LoadGuest<Value>(self, __func__).type; }
 const bool* APS5_VABI _ZNK3sce4Json5Value10getBooleanEv(const Value* self) {
     bool usedDefault = false;
     const auto& value = Typed(self, TypeBoolean, &usedDefault);
     return usedDefault ? &_ZN3sce4Json5Value10s_nullboolE : &value.boolean;
 }
 const std::int64_t* APS5_VABI _ZNK3sce4Json5Value10getIntegerEv(const Value* self) {
-    Node& n = const_cast<Node&>(NodeOf(*self));
-    if (n.type == TypeUInteger) {
-        n.integer = std::bit_cast<std::int64_t>(n.uinteger);
-        return &n.integer;
-    }
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    if (loaded.type == TypeUInteger) return &self->integer;
     bool usedDefault = false;
     const auto& value = Typed(self, TypeInteger, &usedDefault);
     return usedDefault ? &_ZN3sce4Json5Value13s_nullintegerE : &value.integer;
 }
 const std::uint64_t* APS5_VABI _ZNK3sce4Json5Value11getUIntegerEv(const Value* self) {
-    Node& n = const_cast<Node&>(NodeOf(*self));
-    if (n.type == TypeInteger) {
-        n.uinteger = static_cast<std::uint64_t>(n.integer);
-        return &n.uinteger;
-    }
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    if (loaded.type == TypeInteger) return &self->uinteger;
     bool usedDefault = false;
     const auto& value = Typed(self, TypeUInteger, &usedDefault);
     return usedDefault ? &_ZN3sce4Json5Value14s_nulluintegerE : &value.uinteger;
@@ -3089,63 +3822,72 @@ const String* APS5_VABI _ZNK3sce4Json5Value9getStringEv(const Value* self) { boo
 const Array* APS5_VABI _ZNK3sce4Json5Value8getArrayEv(const Value* self) { bool fallback = false; const auto& value = Typed(self, TypeArray, &fallback); return fallback ? _ZN3sce4Json5Value11s_nullarrayE : value.array; }
 const Object* APS5_VABI _ZNK3sce4Json5Value9getObjectEv(const Value* self) { bool fallback = false; const auto& value = Typed(self, TypeObject, &fallback); return fallback ? _ZN3sce4Json5Value12s_nullobjectE : value.object; }
 std::size_t APS5_VABI _ZNK3sce4Json5Value5countEv(const Value* self) {
-    const Node& n = NodeOf(*self);
-    if (n.type == TypeArray) return n.array->items->size();
-    if (n.type == TypeObject) return n.object->items->size();
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    if (loaded.type == TypeArray) return loaded.array && loaded.array->items ? loaded.array->items->size() : 0;
+    if (loaded.type == TypeObject) return loaded.object && loaded.object->items ? loaded.object->items->size() : 0;
     return 0;
 }
 const Value* APS5_VABI _ZNK3sce4Json5ValueixERKNS0_6StringE(const Value* self, const String* key) { return LookupKey(self, key); }
 const Value* APS5_VABI _ZNK3sce4Json5ValueixEPKc(const Value* self, const char* key) {
-    ScopedString text(key ? key : "");
+    static_cast<void>(LoadGuest<Value>(self, __func__));
+    std::size_t length = 0;
+    if (key && !GuestTextLength(key, length)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    ScopedString text(key ? std::string_view{key, length} : std::string_view{});
     return LookupKey(self, &text.string);
 }
 const Value* APS5_VABI _ZNK3sce4Json5ValueixEm(const Value* self, std::size_t index) {
-    if (self->type == TypeArray && index < self->array->items->size()) {
-        auto it = self->array->items->begin();
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    if (loaded.type == TypeArray && loaded.array && loaded.array->items && index < loaded.array->items->size()) {
+        auto it = loaded.array->items->begin();
         std::advance(it, static_cast<std::ptrdiff_t>(index));
         return &*it;
     }
-    if (self->type == TypeObject && index < self->object->items->size()) {
-        auto it = self->object->items->begin();
+    if (loaded.type == TypeObject && loaded.object && loaded.object->items && index < loaded.object->items->size()) {
+        auto it = loaded.object->items->begin();
         std::advance(it, static_cast<std::ptrdiff_t>(index));
         return &it->value;
     }
-    const auto error = self->type == TypeArray || self->type == TypeObject ? 0x80848116 : 0x80848118;
+    const auto error = loaded.type == TypeArray || loaded.type == TypeObject ? 0x80848116 : 0x80848118;
     return &MissingElement(self, static_cast<int>(error), nullptr, &index);
 }
 void APS5_VABI _ZN3sce4Json5ValueC1ENS0_9ValueTypeE(Value* self, ValueType type) {
+    RequireGuestValueReadableWritable(self, __func__);
     Construct(*self);
     SetType(*self, type);
 }
 const Value* APS5_VABI _ZNK3sce4Json5Value8getValueEm(const Value* self, std::size_t index) { return _ZNK3sce4Json5ValueixEm(self, index); }
 const Value* APS5_VABI _ZNK3sce4Json5Value8getValueERKNS0_6StringE(const Value* self, const String* key) { return LookupKey(self, key); }
 Value* APS5_VABI _ZN3sce4Json5Value10referValueEm(Value* self, std::size_t index) {
-    if (self->type == TypeArray && index < self->array->items->size()) {
-        auto it = self->array->items->begin();
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    if (loaded.type == TypeArray && loaded.array && loaded.array->items && index < loaded.array->items->size()) {
+        auto it = loaded.array->items->begin();
         std::advance(it, static_cast<std::ptrdiff_t>(index));
         return &*it;
     }
-    if (self->type == TypeObject && index < self->object->items->size()) {
-        auto it = self->object->items->begin();
+    if (loaded.type == TypeObject && loaded.object && loaded.object->items && index < loaded.object->items->size()) {
+        auto it = loaded.object->items->begin();
         std::advance(it, static_cast<std::ptrdiff_t>(index));
         return &it->value;
     }
     return nullptr;
 }
 Value* APS5_VABI _ZN3sce4Json5Value10referValueERKNS0_6StringE(Value* self, const String* key) {
-    Node& n = NodeOf(*self);
-    if (key == nullptr || n.type != TypeObject) return nullptr;
-    if (!n.object->items) return nullptr;
-    auto* node = n.object->items->Find(Characters(*key));
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    if (key == nullptr || loaded.type != TypeObject) return nullptr;
+    const auto loadedKey = LoadGuestValueString(key, __func__);
+    if (!loaded.object || !loaded.object->items || !loadedKey.text) return nullptr;
+    auto* node = loaded.object->items->Find(Characters(loadedKey));
     return node && !node->nil ? &node->pair.value : nullptr;
 }
 Array* APS5_VABI _ZN3sce4Json5Value10referArrayEv(Value* self) {
+    RequireGuestValueReadableWritable(self, __func__);
     Node& n = NodeOf(*self);
     if (n.type == TypeNull) SetType(n, TypeArray);
     if (n.type != TypeArray) throw std::runtime_error("sce::Json::Value::referArray: value is not an array");
     return n.array;
 }
 Object* APS5_VABI _ZN3sce4Json5Value11referObjectEv(Value* self) {
+    RequireGuestValueReadableWritable(self, __func__);
     Node& n = NodeOf(*self);
     if (n.type == TypeNull) SetType(n, TypeObject);
     if (n.type != TypeObject) throw std::runtime_error("sce::Json::Value::referObject: value is not an object");
@@ -3158,42 +3900,56 @@ int APS5_VABI _ZN3sce4Json5Value9serializeERNS0_6StringEPFiS3_PvES4_(Value* self
     return SerializeCallbackValue(self, output, callback, context, true);
 }
 int APS5_VABI _ZN3sce4Json5Value9serializeERNS0_6StringE(Value* self, String* out) {
-    {
-        auto& state = State();
-        std::lock_guard lock(state.mutex);
-        if (!state.allocation) return JsonErrorNotInitialized;
-    }
     return SerializeCallbackValue(self, out, SerializationSucceeded, nullptr, true);
 }
 void APS5_VABI _ZNK3sce4Json5Value8toStringERNS0_6StringE(const Value* self, String* out) {
-    std::string text;
-    if (self->type == TypeString) AppendText(*out, Characters(*self->string));
-    else {
-        if (self->type == TypeArray) text = "array";
-        else if (self->type == TypeObject) text = "object";
-        else if (self->type == TypeReal) {
-            if (!FloatConfiguration().enabled) { AppendLegacyReal(*out, self->real); return; }
-            AppendReal(text, self->real);
-        }
-        else Serialize(text, *self);
-        AppendText(*out, text);
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    const auto loadedOut = ValidateGuestValueOutputString(out, __func__);
+    if (GuestValueRangesOverlap(self, sizeof(Value), out, sizeof(String)) ||
+        (loadedOut.text && GuestValueRangesOverlap(self, sizeof(Value), loadedOut.text, sizeof(Text))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (loaded.type == TypeString) {
+        const auto loadedStr = LoadGuestValueString(loaded.string, __func__);
+        AppendText(*out, Characters(loadedStr));
+        return;
     }
+    if (loaded.type == TypeArray) { AppendText(*out, "array"); return; }
+    if (loaded.type == TypeObject) { AppendText(*out, "object"); return; }
+    char buffer[32];
+    if (loaded.type == TypeReal) {
+        if (!FloatConfiguration().enabled) { AppendLegacyReal(*out, loaded.real); return; }
+        AppendText(*out, FormatRealView(loaded.real, buffer));
+        return;
+    }
+    std::string_view view;
+    if (TryFormatScalar(loaded, buffer, view)) {
+        AppendText(*out, view);
+        return;
+    }
+    throw std::runtime_error("sce::Json: invalid value type");
 }
 
 int APS5_VABI _ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5_(Value* out, ParserReadCallback read, void* context) {
     if (read == nullptr) throw std::invalid_argument("sce::Json::Parser::parse: null read callback");
+    ValidateGuestParserTarget(out, __func__);
     Parser parser(read, context);
     return ParseValue(out, parser);
 }
 
 int APS5_VABI _ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(Value* out, const char* text, std::size_t size) {
+    ValidateGuestParserTarget(out, __func__);
     if (size == 0) return JsonErrorParse;
     if (text == nullptr) throw std::invalid_argument("sce::Json::Parser::parse: null text");
+    ValidateGuestParserBytes(text, size, __func__);
+    if (GuestParserRangesOverlap(out, sizeof(Value), text, size)) NotImplemented_nid_no_patch(__func__);
     Parser parser(text, size);
     return ParseValue(out, parser);
 }
 
 int APS5_VABI _ZN3sce4Json6Parser5parseERNS0_5ValueEPKc(Value* out, const char* path) {
+    ValidateGuestParserTarget(out, __func__);
+    std::string guestPath;
+    CopyGuestParserPath(out, path, guestPath, __func__);
     AllocationContext allocation;
     {
         auto& state = State();
@@ -3204,30 +3960,29 @@ int APS5_VABI _ZN3sce4Json6Parser5parseERNS0_5ValueEPKc(Value* out, const char* 
     if (!allocation.fileBufferSize) return static_cast<int>(0x80848105);
     FileReader reader{allocation};
     reader.buffer = Allocate(allocation, allocation.fileBufferSize);
-    if (reader.buffer) reader.descriptor = sceKernelOpen(path, 0, 0555);
+    if (reader.buffer) reader.descriptor = sceKernelOpen(guestPath.c_str(), 0, 0555);
     Parser parser(FileReader::Read, &reader);
     return ParseValue(out, parser);
 }
 
 void APS5_VABI _ZN3sce4Json17InitParameterRttiC1EPNS0_14AllocParamRttiEPvm(InitParameterRtti* self, void* allocParam, void* userData, std::size_t fileBufferSize) {
-    *self = {};
+    StoreGuest(self, InitParameterRtti{}, __func__);
     if (!allocParam) return;
     auto& state = State();
     std::lock_guard lock(state.mutex);
     if (state.allocation) return;
-    const auto& callbacks = *static_cast<const AllocParamRtti*>(allocParam);
+    const auto callbacks = LoadGuest<AllocParamRtti>(allocParam, __func__);
     if (!callbacks.allocate || !callbacks.free) return;
     state.rtti = callbacks;
-    self->allocParam = &rttiAllocator;
-    self->userData = userData;
-    self->fileBufferSize = fileBufferSize;
+    StoreGuest(self, InitParameterRtti{&rttiAllocator, userData, fileBufferSize}, __func__);
 }
 
 static_assert(sizeof(InitParameter2) == 0x28 && offsetof(InitParameter2, specialFloatFormatType) == 0x18);
 
 void APS5_VABI _ZN3sce4Json14InitParameter2C1Ev(InitParameter2* self) {
-    *self = {};
-    self->specialFloatFormatType = 2;
+    InitParameter2 parameter {};
+    parameter.specialFloatFormatType = 2;
+    StoreGuest(self, parameter, __func__);
 }
 
 void APS5_VABI _ZN3sce4Json14InitParameter2C2Ev(InitParameter2* self) {
@@ -3236,8 +3991,10 @@ void APS5_VABI _ZN3sce4Json14InitParameter2C2Ev(InitParameter2* self) {
 }
 
 void APS5_VABI _ZN3sce4Json14InitParameter212setAllocatorEPNS0_12MemAllocatorEPv(InitParameter2* self, void* allocator, void* userData) {
-    self->allocator = allocator;
-    self->userData = userData;
+    auto parameter = LoadGuest<InitParameter2>(self, __func__);
+    parameter.allocator = allocator;
+    parameter.userData = userData;
+    StoreGuest(self, parameter, __func__);
 }
 
 void APS5_VABI _ZN3sce4Json18InitParameterRtti216setAllocatorRttiEPNS0_14AllocParamRttiEPv(InitParameter2* self, void* allocParam, void* userData) {
@@ -3245,19 +4002,25 @@ void APS5_VABI _ZN3sce4Json18InitParameterRtti216setAllocatorRttiEPNS0_14AllocPa
     auto& state = State();
     std::lock_guard lock(state.mutex);
     if (state.allocation) return;
-    const auto& callbacks = *static_cast<const AllocParamRtti*>(allocParam);
+    const auto callbacks = LoadGuest<AllocParamRtti>(allocParam, __func__);
     if (!callbacks.allocate || !callbacks.free) return;
+    auto parameter = LoadGuest<InitParameter2>(self, __func__);
     state.rtti = callbacks;
-    self->allocator = &rttiAllocator;
-    self->userData = userData;
+    parameter.allocator = &rttiAllocator;
+    parameter.userData = userData;
+    StoreGuest(self, parameter, __func__);
 }
 
 void APS5_VABI _ZN3sce4Json14InitParameter217setFileBufferSizeEm(InitParameter2* self, std::size_t size) {
-    self->fileBufferSize = size;
+    auto parameter = LoadGuest<InitParameter2>(self, __func__);
+    parameter.fileBufferSize = size;
+    StoreGuest(self, parameter, __func__);
 }
 
 void APS5_VABI _ZN3sce4Json14InitParameter225setSpecialFloatFormatTypeENS0_22SpecialFloatFormatTypeE(InitParameter2* self, std::int32_t type) {
-    self->specialFloatFormatType = type;
+    auto parameter = LoadGuest<InitParameter2>(self, __func__);
+    parameter.specialFloatFormatType = type;
+    StoreGuest(self, parameter, __func__);
 }
 
 int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E(void* self, const InitParameter2* parameter) {
@@ -3273,6 +4036,7 @@ int APS5_VABI _ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E(void
 
 void APS5_VABI _ZN3sce4Json5Value5clearEv(Value* self) {
     if (self == nullptr) return;
+    RequireGuestValueReadableWritable(self, __func__);
     Clear(NodeOf(*self));
 }
 
@@ -3284,6 +4048,7 @@ void APS5_VABI _ZN3sce4Json12MemAllocator11notifyErrorEimPv(void* self, int erro
 }
 
 int APS5_VABI _ZN3sce4Json5Value21setNullAccessCallBackEPFRKS1_NS0_9ValueTypeEPS2_PvES6_(Value* self, NullAccessCallback callback, void* context) {
+    RequireGuestValueReadableWritable(self, __func__);
     if (self->parent) return static_cast<int>(0x80848104);
     {
         auto& state = State();
@@ -3299,34 +4064,38 @@ int APS5_VABI _ZN3sce4Json5Value21setNullAccessCallBackEPFRKS1_NS0_9ValueTypeEPS
 }
 
 int APS5_VABI _ZN3sce4Json5Value30setElementAccessFailureHandlerEPFviPKNS0_6StringEPKmPKS1_S8_PvES9_(Value* self, ElementAccessFailureHandler handler, void* context) {
+    RequireGuestValueReadableWritable(self, __func__);
     return SetHandler(*self, &Auxiliary::elementAccessFailure, handler, context);
 }
 
 int APS5_VABI _ZN3sce4Json5Value22setSpecialFloatHandlerEPFKS1_NS0_12FunctionTypeEdPS2_PvPbES5_(Value* self, SpecialFloatHandler handler, void* context) {
+    RequireGuestValueReadableWritable(self, __func__);
     return SetHandler(*self, &Auxiliary::specialFloat, handler, context, true);
 }
 
 int APS5_VABI _ZN3sce4Json5Value22setTypeMismatchHandlerEPFRKS1_NS0_9ValueTypeEPS2_S5_PvES6_(Value* self, TypeMismatchHandler handler, void* context) {
+    RequireGuestValueReadableWritable(self, __func__);
     return SetHandler(*self, &Auxiliary::typeMismatch, handler, context);
 }
 
 bool APS5_VABI _ZNK3sce4Json5ValuecvbEv(const Value* self) {
+    const auto loaded = LoadGuest<Value>(self, __func__);
     const Node& n = NodeOf(*self);
-    if (n.type != TypeBoolean) {
+    if (loaded.type != TypeBoolean) {
         CallbackScope scope;
         const auto handlers = HandlersOf(n);
         if (scope.entered && handlers.typeMismatch) {
-            const Value& replacement = handlers.typeMismatch(TypeBoolean, self, self->parent, handlers.typeMismatchContext);
+            const Value& replacement = handlers.typeMismatch(TypeBoolean, self, loaded.parent, handlers.typeMismatchContext);
             return Typed(&replacement, TypeBoolean).boolean;
         }
     }
-    switch (n.type) {
+    switch (loaded.type) {
         case TypeNull: return false;
-        case TypeBoolean: return n.boolean;
-        case TypeInteger: return n.integer != 0;
-        case TypeUInteger: return n.uinteger != 0;
-        case TypeReal: return n.real != 0.0;
-        case TypeString: return !View(*n.string).empty();
+        case TypeBoolean: return loaded.boolean;
+        case TypeInteger: return loaded.integer != 0;
+        case TypeUInteger: return loaded.uinteger != 0;
+        case TypeReal: return loaded.real != 0.0;
+        case TypeString: return !View(*loaded.string).empty();
         case TypeArray:
         case TypeObject: return true;
         default: throw std::runtime_error("sce::Json::Value: invalid value type");
@@ -3334,52 +4103,85 @@ bool APS5_VABI _ZNK3sce4Json5ValuecvbEv(const Value* self) {
 }
 
 void APS5_VABI _ZN3sce4Json6Object4PairC1ERKNS0_6StringERKNS0_5ValueE(Pair* self, const String* key, const Value* value) {
-    Construct(self->key, *key);
-    CopyInto(self->value, *value);
+    const auto loadedKey = LoadGuestKeyString(key, __func__);
+    const auto loadedValue = LoadGuest<Value>(value, __func__);
+    if (GuestObjectRangesOverlap(self, sizeof(Pair), key, sizeof(String)) ||
+        GuestObjectRangesOverlap(self, sizeof(Pair), value, sizeof(Value)) ||
+        (loadedKey.text && GuestObjectRangesOverlap(self, sizeof(Pair), loadedKey.text, sizeof(Text))) ||
+        (loadedValue.type >= TypeString && loadedValue.type <= TypeObject && loadedValue.payload != 0 &&
+            GuestObjectRangesOverlap(self, sizeof(Pair), reinterpret_cast<const void*>(loadedValue.payload), sizeof(void*))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<Pair>(self, __func__);
+    String builtKey{};
+    Construct(builtKey, loadedKey);
+    try { StoreGuest(&self->key, builtKey, __func__); }
+    catch (...) { Destroy(builtKey); throw; }
+    try { CopyInto(self->value, loadedValue); }
+    catch (...) { Destroy(self->key); throw; }
+    if (!ModernValues()) CopyLegacyHandler(self->value, *value);
 }
 
 void APS5_VABI _ZN3sce4Json6Object4PairD1Ev(Pair* self) {
+    static_cast<void>(LoadGuest<Pair>(self, __func__));
+    RequireGuestObjectWritable<Pair>(self, __func__);
     Destroy(self->value);
     Destroy(self->key);
 }
 
 ObjectIterator* APS5_VABI _ZN3sce4Json6Object6insertERKNS1_4PairE(ObjectIterator* result, Object* self, const Pair* pair) {
-    result->state = static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState)));
-    if (result->state) result->state->position = nullptr;
-    if (!self->items) return result;
+    auto object = LoadGuest<Object>(self, __func__);
+    const auto loadedPair = LoadGuest<Pair>(pair, __func__);
+    ValidateGuestKeyText(loadedPair.key.text, __func__);
+    if (GuestObjectRangesOverlap(result, sizeof(ObjectIterator), self, sizeof(Object)) ||
+        GuestObjectRangesOverlap(result, sizeof(ObjectIterator), pair, sizeof(Pair)) ||
+        (loadedPair.key.text && GuestObjectRangesOverlap(result, sizeof(ObjectIterator), loadedPair.key.text, sizeof(Text))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    RequireGuestObjectWritable<ObjectIterator>(result, __func__);
+    ScopedObjectIteratorState state(static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState))));
+    if (state.state) state.state->position = nullptr;
+    if (!object.items) {
+        StoreGuest(result, ObjectIterator{state.state}, __func__);
+        state.ReleaseOwnership();
+        return result;
+    }
     if (!ModernValues()) {
         ObjectLink* node;
+        bool inserted = false;
         {
-            InlineText key; key.Assign(Characters(pair->key));
-            TemporaryTreeEntry entry(key.text, *pair);
-            bool inserted;
-            node = self->items->Insert(entry.key.text, entry.pair, inserted);
+            InlineText key; key.Assign(Characters(loadedPair.key));
+            TemporaryTreeEntry entry(key.text, loadedPair);
+            CopyLegacyHandler(entry.pair.value, pair->value);
+            node = object.items->Insert(entry.key.text, entry.pair, inserted);
         }
-        if (!node) { Release(result->state); result->state = nullptr; }
-        else if (result->state) result->state->position = node;
+        if (!node) state.Reset();
+        else if (state.state) state.state->position = node;
+        StoreGuest(result, ObjectIterator{state.state}, __func__);
+        state.ReleaseOwnership();
         return result;
     }
     ScopedValue value;
-    value.value.parent = self->items->Owner();
-    AssignNode(value.value, pair->value);
+    value.value.parent = object.items->Owner();
+    AssignNode(value.value, loadedPair.value);
     AllocationOperation operation;
     ObjectLink* node;
     bool inserted;
     {
-        InlineText key; key.Assign(Characters(pair->key));
-        ScopedString copiedKey(pair->key);
+        InlineText key; key.Assign(Characters(loadedPair.key));
+        ScopedString copiedKey(loadedPair.key);
         Pair source{}; source.key = copiedKey.string;
         TemporaryTreeEntry entry(key.text, source);
-        node = self->items->Insert(entry.key.text, entry.pair, inserted);
+        node = object.items->Insert(entry.key.text, entry.pair, inserted);
     }
     const bool failed = operation.Finish();
     if (inserted && !failed) {
         TransferPayload(node->pair.value, value.value);
-        node->pair.value.parent = self->items->Owner();
+        node->pair.value.parent = object.items->Owner();
         BindChildren(node->pair.value);
     }
-    if (!node) { Release(result->state); result->state = nullptr; }
-    else if (result->state) result->state->position = node;
+    if (!node) state.Reset();
+    else if (state.state) state.state->position = node;
+    StoreGuest(result, ObjectIterator{state.state}, __func__);
+    state.ReleaseOwnership();
     return result;
 }
 
@@ -3388,16 +4190,26 @@ ArrayIterator* APS5_VABI _ZN3sce4Json5Array8iteratorppEi(ArrayIterator* self, in
 }
 
 ArrayIterator* APS5_VABI _ZN3sce4Json5Array8iteratoraSERKS2_(ArrayIterator* self, const ArrayIterator* other) {
-    if (self->state) {
-        if (other->state && other->state->position) *self->state = *other->state;
-        else { Release(self->state); self->state = nullptr; }
+    const auto destination = LoadGuest<ArrayIterator>(self, __func__);
+    const auto source = LoadGuest<ArrayIterator>(other, __func__);
+    if (destination.state) {
+        ArrayIteratorState sourceState{};
+        if (source.state) sourceState = LoadGuest<ArrayIteratorState>(source.state, __func__);
+        if (source.state && sourceState.position) StoreGuest(destination.state, sourceState, __func__);
+        else {
+            StoreGuest(self, destination, __func__);
+            Release(destination.state);
+            StoreGuest(self, ArrayIterator{}, __func__);
+        }
     }
     return self;
 }
 
 void APS5_VABI _ZN3sce4Json5Array8iteratorC1Ev(ArrayIterator* self) {
-    self->state = static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)));
-    if (self->state) self->state->position = nullptr;
+    RequireGuestWritable<ArrayIterator>(self, __func__);
+    ScopedArrayIteratorState out{static_cast<ArrayIteratorState*>(Allocate(sizeof(ArrayIteratorState)))};
+    if (out.state) out.state->position = nullptr;
+    out.Publish(self, __func__);
 }
 
 ObjectIterator* APS5_VABI _ZN3sce4Json6Object8iteratorppEi(ObjectIterator* self, int) {
@@ -3405,26 +4217,42 @@ ObjectIterator* APS5_VABI _ZN3sce4Json6Object8iteratorppEi(ObjectIterator* self,
 }
 
 ObjectIterator* APS5_VABI _ZN3sce4Json6Object8iteratoraSERKS2_(ObjectIterator* self, const ObjectIterator* other) {
-    if (self->state) {
-        if (other->state && other->state->position) *self->state = *other->state;
-        else { Release(self->state); self->state = nullptr; }
+    const auto destination = LoadGuest<ObjectIterator>(self, __func__);
+    const auto source = LoadGuest<ObjectIterator>(other, __func__);
+    ObjectIteratorState sourceState{};
+    if (source.state) sourceState = LoadGuest<ObjectIteratorState>(source.state, __func__);
+    if ((self != other && GuestObjectRangesOverlap(self, sizeof(ObjectIterator), other, sizeof(ObjectIterator))) ||
+        (source.state && GuestObjectRangesOverlap(self, sizeof(ObjectIterator), source.state, sizeof(ObjectIteratorState))))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (destination.state) {
+        if (source.state && sourceState.position) {
+            RequireGuestObjectWritable<ObjectIteratorState>(destination.state, __func__);
+            StoreGuest(destination.state, sourceState, __func__);
+        } else {
+            RequireGuestObjectWritable<ObjectIterator>(self, __func__);
+            Release(destination.state);
+            StoreGuest(self, ObjectIterator{}, __func__);
+        }
     }
     return self;
 }
 
 void APS5_VABI _ZN3sce4Json6Object8iteratorC1Ev(ObjectIterator* self) {
-    self->state = static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState)));
-    if (self->state) self->state->position = nullptr;
+    RequireGuestObjectWritable<ObjectIterator>(self, __func__);
+    ScopedObjectIteratorState state(static_cast<ObjectIteratorState*>(Allocate(sizeof(ObjectIteratorState))));
+    if (state.state) state.state->position = nullptr;
+    StoreGuest(self, ObjectIterator{state.state}, __func__);
+    state.ReleaseOwnership();
 }
 
 void APS5_VABI _ZN3sce4Json6Object4PairC1Ev(Pair* self) {
-    Construct(self->key, std::string_view{});
-    try {
-        Construct(self->value);
-    } catch (...) {
-        Destroy(self->key);
-        throw;
-    }
+    RequireGuestObjectWritable<Pair>(self, __func__);
+    String builtKey{};
+    Construct(builtKey, std::string_view{});
+    try { StoreGuest(&self->key, builtKey, __func__); }
+    catch (...) { Destroy(builtKey); throw; }
+    try { Construct(self->value); }
+    catch (...) { Destroy(self->key); throw; }
 }
 
 void APS5_VABI _ZN3sce4Json11InitializerC2Ev(void* self) { _ZN3sce4Json11InitializerC1Ev(self); }
@@ -3462,13 +4290,28 @@ void APS5_VABI _ZN3sce4Json6StringC2ERKS1_(String* self, const String* other) { 
 void APS5_VABI _ZN3sce4Json6StringC2Ev(String* self) { _ZN3sce4Json6StringC1Ev(self); }
 void APS5_VABI _ZN3sce4Json6StringD2Ev(String* self) { _ZN3sce4Json6StringD1Ev(self); }
 
-String* APS5_VABI _ZN3sce4Json5Value11referStringEv(Value* self) { return self->type == TypeString ? self->string : nullptr; }
-bool* APS5_VABI _ZN3sce4Json5Value12referBooleanEv(Value* self) { return self->type == TypeBoolean ? &self->boolean : nullptr; }
-std::int64_t* APS5_VABI _ZN3sce4Json5Value12referIntegerEv(Value* self) { return self->type == TypeInteger || self->type == TypeUInteger ? &self->integer : nullptr; }
-std::uint64_t* APS5_VABI _ZN3sce4Json5Value13referUIntegerEv(Value* self) { return self->type == TypeInteger || self->type == TypeUInteger ? &self->uinteger : nullptr; }
-double* APS5_VABI _ZN3sce4Json5Value9referRealEv(Value* self) { return self->type == TypeReal ? &self->real : nullptr; }
-void* APS5_VABI _ZNK3sce4Json14InitParameter211getUserDataEv(const InitParameter2* self) { return self->userData; }
-void* APS5_VABI _ZNK3sce4Json14InitParameter212getAllocatorEv(const InitParameter2* self) { return self->allocator; }
-std::size_t APS5_VABI _ZNK3sce4Json14InitParameter217getFileBufferSizeEv(const InitParameter2* self) { return self->fileBufferSize; }
-std::int32_t APS5_VABI _ZNK3sce4Json14InitParameter225getSpecialFloatFormatTypeEv(const InitParameter2* self) { return self->specialFloatFormatType; }
+String* APS5_VABI _ZN3sce4Json5Value11referStringEv(Value* self) {
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    return loaded.type == TypeString ? loaded.string : nullptr;
+}
+bool* APS5_VABI _ZN3sce4Json5Value12referBooleanEv(Value* self) {
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    return loaded.type == TypeBoolean ? &self->boolean : nullptr;
+}
+std::int64_t* APS5_VABI _ZN3sce4Json5Value12referIntegerEv(Value* self) {
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    return loaded.type == TypeInteger || loaded.type == TypeUInteger ? &self->integer : nullptr;
+}
+std::uint64_t* APS5_VABI _ZN3sce4Json5Value13referUIntegerEv(Value* self) {
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    return loaded.type == TypeInteger || loaded.type == TypeUInteger ? &self->uinteger : nullptr;
+}
+double* APS5_VABI _ZN3sce4Json5Value9referRealEv(Value* self) {
+    const auto loaded = LoadGuest<Value>(self, __func__);
+    return loaded.type == TypeReal ? &self->real : nullptr;
+}
+void* APS5_VABI _ZNK3sce4Json14InitParameter211getUserDataEv(const InitParameter2* self) { return LoadGuest<InitParameter2>(self, __func__).userData; }
+void* APS5_VABI _ZNK3sce4Json14InitParameter212getAllocatorEv(const InitParameter2* self) { return LoadGuest<InitParameter2>(self, __func__).allocator; }
+std::size_t APS5_VABI _ZNK3sce4Json14InitParameter217getFileBufferSizeEv(const InitParameter2* self) { return LoadGuest<InitParameter2>(self, __func__).fileBufferSize; }
+std::int32_t APS5_VABI _ZNK3sce4Json14InitParameter225getSpecialFloatFormatTypeEv(const InitParameter2* self) { return LoadGuest<InitParameter2>(self, __func__).specialFloatFormatType; }
 }

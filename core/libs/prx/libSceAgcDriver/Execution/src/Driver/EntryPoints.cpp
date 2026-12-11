@@ -2,12 +2,20 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <exception>
 #include <mutex>
+#include <stdexcept>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
 namespace AgcDriver {
@@ -94,6 +102,12 @@ extern "C" void AgcDriverWaitIdle_nid_postfix() try {
     LibcAwaitExit_nid_postfix();
 }
 
+extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds) try {
+    AgcDriver::DriverDetail::Driver::Get().WaitSubmissionPacedFor(std::chrono::milliseconds(milliseconds));
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords) {
     const Packet packet{commands, dwords, 0, {}};
     AgcDriver::Submit(&packet, 0);
@@ -169,6 +183,22 @@ extern "C" std::size_t AgcDriverAwaitedWaits_nid_postfix(AgcDriver::AwaitedWait*
     return count;
 }
 
+extern "C" void AgcDriverTrackRewindTails_nid_postfix() {
+    AgcDriver::DriverDetail::Driver::Get().TrackRewindTails();
+}
+
+extern "C" bool AgcDriverRewindTailsUnread_nid_postfix() {
+    return AgcDriver::DriverDetail::Driver::Get().RewindTailsUnread();
+}
+
+extern "C" void AgcDriverResetReplayQueueState_nid_no_patch() {
+    AgcDriver::DriverDetail::Driver::Get().ResetReplayQueueState();
+}
+
+extern "C" void AgcDriverCheckFailure_nid_postfix() {
+    AgcDriver::DriverDetail::Driver::Get().CheckFailure();
+}
+
 extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix() {
     AgcDriver::DriverDetail::Driver::Get().WaitForPipelineJournal();
 }
@@ -216,6 +246,25 @@ extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().DispatchesRejectedAhead();
 }
 
+extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters) {
+    const auto packets = AgcDriver::PacketCounters::Sum();
+    const auto [batches, nanoseconds] = AgcDriver::Graphics::Recorder::StampedBatches();
+    *counters = {packets.draws, packets.dispatches, batches, nanoseconds, AgcDriver::Graphics::Recorder::BatchStampsEnabled()};
+}
+
+extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTotals* totals) {
+    *totals = {};
+    totals->enabled = AgcDriver::PerformanceCounters::DriverEnabled();
+    if (!totals->enabled) return;
+    totals->drawPacketNanoseconds = AgcDriver::PerformanceCounters::DrawPacketNanoseconds();
+    totals->dispatchPacketNanoseconds = AgcDriver::PerformanceCounters::DispatchPacketNanoseconds();
+    totals->phases = AgcDriver::Graphics::DrawPhaseTotals(totals->phaseNames, totals->phaseMicroseconds, totals->draws);
+}
+
+extern "C" void AgcDriverRequestBatchStamps_nid_postfix() {
+    AgcDriver::Graphics::Recorder::RequestBatchStamps();
+}
+
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {
     AgcDriver::DriverDetail::Driver::Get().SetAheadAdoptHook(hook);
 }
@@ -226,6 +275,10 @@ extern "C" void AgcDriverRegisterVideoOutput_nid_postfix(std::uint32_t handle, c
 
 extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
     AgcDriver::UnregisterVideoOutput(handle, output);
+}
+
+extern "C" bool AgcDriverVideoOutputRegistered_nid_postfix(std::uint32_t handle) {
+    return AgcDriver::DriverDetail::Driver::Get().VideoOutputRegistered(handle);
 }
 
 extern "C" void AgcDriverAttachWindow_nid_postfix(const AgcDriver::PresentationWindow& window) {
@@ -271,4 +324,74 @@ extern "C" void AgcDriverResolveGraphicsStagesAbi_nid_postfix(std::span<const Sh
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes) {
     if (AgcDriver::Graphics::Recorder::SnapshotWriteOverlaps(address, bytes))
         AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
+}
+
+namespace {
+
+std::atomic<void (*)()> transactionHookForTest{nullptr};
+
+template<class Work>
+void captureFailure(std::exception_ptr* failure, Work&& work) noexcept {
+    try {
+        work();
+        *failure = nullptr;
+    } catch (...) {
+        *failure = std::current_exception();
+    }
+}
+
+}
+
+extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure) {
+    captureFailure(failure, [&] {
+        AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, bytes));
+        AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
+    });
+}
+
+extern "C" void AgcDriverGpuOwnedRanges_nid_no_patch(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { ranges = AgcDriver::Graphics::GpuOwnedRanges(address, bytes); });
+}
+
+extern "C" void AgcDriverResidentOwnersOver_nid_no_patch(std::uint64_t address, std::size_t bytes, bool gpuOnly, std::size_t* owners, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { *owners = AgcDriver::Graphics::ResidentOwnersOver(address, bytes, gpuOnly); });
+}
+
+extern "C" void AgcDriverGuestMemoryChangedSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed, std::uint64_t* generation, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { *generation = AgcDriver::GuestMemory::ChangedSince(address, bytes, since, changed); });
+}
+
+extern "C" void AgcDriverSetGuestMemoryTransactionHookForTest_nid_no_patch(void (*hook)()) {
+    transactionHookForTest.store(hook, std::memory_order_release);
+}
+
+extern "C" void AgcDriverGuestMemoryTransaction_nid_no_patch(void (*body)(void* context), void* context, std::exception_ptr* failure) {
+    captureFailure(failure, [&] {
+        if (AgcDriver::GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("a guest memory transaction was entered with the GPU lock held; it waits for flushes that need that lock");
+        auto& driver = AgcDriver::DriverDetail::Driver::Get();
+        driver.WaitIdle();
+        const auto idle = driver.SerialProgress().second;
+        if (const auto hook = transactionHookForTest.load(std::memory_order_acquire)) hook();
+        {
+            const AgcDriver::Graphics::FlushExclusion exclusion;
+            driver.WaitDeviceIdle();
+            body(context);
+        }
+        if (driver.SerialProgress().first != idle) throw std::runtime_error("a submission was accepted during a guest memory transaction; the caller must stop submitting first");
+    });
+}
+
+extern "C" void AgcDriverRetireGpuOwners_nid_no_patch(std::uint64_t address, std::size_t bytes, AgcDriver::RetiredOwners* retired, std::exception_ptr* failure) {
+    captureFailure(failure, [&] {
+        const auto owners = AgcDriver::Graphics::RetireGpuOwnersOver(address, bytes);
+        retired->color += owners.color;
+        retired->depthOwners += owners.depthOwners;
+        retired->depthSurfaces += owners.depthSurfaces;
+        retired->depthPlanes += owners.depthPlanes;
+    });
+}
+
+extern "C" void AgcDriverOmitGpuOwnersForTest_nid_no_patch(bool omit) {
+    AgcDriver::Graphics::OmitGpuOwnersForTest(omit);
 }

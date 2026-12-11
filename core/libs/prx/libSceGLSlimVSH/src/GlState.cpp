@@ -26,17 +26,20 @@ Attribute* Attrib(GLuint index) {
     return &c.attributes[index];
 }
 
-bool AttribQuery(GLuint index, GLenum name, std::vector<double>& result) {
+bool AttribQuery(GLuint index, GLenum name, QueryValues& result) {
     auto* a = Attrib(index);
     if (!a) return false;
     switch (name) {
-    case 0x8626: result.assign(a->value.begin(), a->value.end()); break;
-    case 0x8622: result = {double(a->enabled)}; break;
-    case 0x8623: result = {double(a->size)}; break;
-    case 0x8624: result = {double(a->stride)}; break;
-    case 0x8625: result = {double(a->type)}; break;
-    case 0x886a: result = {double(a->normalized)}; break;
-    case 0x889f: result = {double(a->buffer ? a->buffer->name : 0)}; break;
+    case 0x8626:
+        for (std::size_t i = 0; i < a->value.size(); ++i) result.data[i] = a->value[i];
+        result.count = a->value.size();
+        break;
+    case 0x8622: result.data[0] = double(a->enabled); result.count = 1; break;
+    case 0x8623: result.data[0] = double(a->size); result.count = 1; break;
+    case 0x8624: result.data[0] = double(a->stride); result.count = 1; break;
+    case 0x8625: result.data[0] = double(a->type); result.count = 1; break;
+    case 0x886a: result.data[0] = double(a->normalized); result.count = 1; break;
+    case 0x889f: result.data[0] = double(a->buffer ? a->buffer->name : 0); result.count = 1; break;
     default: Error_nid_no_patch(0x0500); return false;
     }
     return true;
@@ -57,44 +60,59 @@ GLenum APS5_VABI glGetError_nid_postfix() {
 void APS5_VABI glGetIntegerv_nid_postfix(GLenum name, GLint* values) {
     std::lock_guard lock(mutex);
     if (values == nullptr) return;
-    std::vector<double> data;
+    QueryValues data;
     if (!Query_nid_no_patch(name, data)) return;
-    for (std::size_t i = 0; i < data.size(); ++i) {
-        if (name == 0x0b93 || name == 0x0b98 || name == 0x8ca4 || name == 0x8ca5) values[i] = static_cast<GLint>(static_cast<GLuint>(data[i]));
-        else if (name == 0x0b70 || name == 0x0b73 || name == 0x0c22 || name == 0x8005) values[i] = Integer(std::floor((data[i] * 4294967295.0 - 1.0) / 2.0 + 0.5));
-        else values[i] = Integer(data[i]);
+    std::array<GLint, 16> local{};
+    for (std::size_t i = 0; i < data.count; ++i) {
+        if (name == 0x0b93 || name == 0x0b98 || name == 0x8ca4 || name == 0x8ca5) local[i] = static_cast<GLint>(static_cast<GLuint>(data.data[i]));
+        else if (name == 0x0b70 || name == 0x0b73 || name == 0x0c22 || name == 0x8005) local[i] = Integer(std::floor((data.data[i] * 4294967295.0 - 1.0) / 2.0 + 0.5));
+        else local[i] = Integer(data.data[i]);
     }
+    const bool copied = GuestCopyOut_nid_no_patch(values, local.data(), data.count * sizeof(GLint));
+    if (!copied) Error_nid_no_patch(0x0501);
 }
 
 void APS5_VABI glGetFloatv_nid_postfix(GLenum name, GLfloat* values) {
     std::lock_guard lock(mutex);
-    std::vector<double> data;
-    if (Query_nid_no_patch(name, data)) std::copy(data.begin(), data.end(), values);
+    if (values == nullptr) return;
+    QueryValues data;
+    if (!Query_nid_no_patch(name, data)) return;
+    std::array<GLfloat, 16> local{};
+    for (std::size_t i = 0; i < data.count; ++i) local[i] = static_cast<GLfloat>(data.data[i]);
+    const bool copied = GuestCopyOut_nid_no_patch(values, local.data(), data.count * sizeof(GLfloat));
+    if (!copied) Error_nid_no_patch(0x0501);
 }
 
 void APS5_VABI glGetBooleanv_nid_postfix(GLenum name, GLboolean* values) {
     std::lock_guard lock(mutex);
     if (values == nullptr) return;
-    std::vector<double> data;
-    if (Query_nid_no_patch(name, data)) for (std::size_t i = 0; i < data.size(); ++i) values[i] = data[i] != 0;
+    QueryValues data;
+    if (!Query_nid_no_patch(name, data)) return;
+    std::array<GLboolean, 16> local{};
+    for (std::size_t i = 0; i < data.count; ++i) local[i] = data.data[i] != 0;
+    const bool copied = GuestCopyOut_nid_no_patch(values, local.data(), data.count * sizeof(GLboolean));
+    if (!copied) Error_nid_no_patch(0x0501);
 }
 
 void APS5_VABI glEnable_nid_postfix(GLenum cap) {
     std::lock_guard lock(mutex);
-    if (!Capability_nid_no_patch(cap)) { Error_nid_no_patch(0x0500); return; }
-    Current_nid_no_patch().enabled.insert(cap);
+    const int bit = CapabilityBit_nid_no_patch(cap);
+    if (bit < 0) { Error_nid_no_patch(0x0500); return; }
+    Current_nid_no_patch().enabledMask |= static_cast<std::uint16_t>(1u << bit);
 }
 
 void APS5_VABI glDisable_nid_postfix(GLenum cap) {
     std::lock_guard lock(mutex);
-    if (!Capability_nid_no_patch(cap)) { Error_nid_no_patch(0x0500); return; }
-    Current_nid_no_patch().enabled.erase(cap);
+    const int bit = CapabilityBit_nid_no_patch(cap);
+    if (bit < 0) { Error_nid_no_patch(0x0500); return; }
+    Current_nid_no_patch().enabledMask &= static_cast<std::uint16_t>(~(1u << bit));
 }
 
 GLboolean APS5_VABI glIsEnabled_nid_postfix(GLenum cap) {
     std::lock_guard lock(mutex);
-    if (!Capability_nid_no_patch(cap)) { Error_nid_no_patch(0x0500); return 0; }
-    return Current_nid_no_patch().enabled.contains(cap);
+    const int bit = CapabilityBit_nid_no_patch(cap);
+    if (bit < 0) { Error_nid_no_patch(0x0500); return 0; }
+    return (Current_nid_no_patch().enabledMask & (1u << bit)) != 0;
 }
 
 void APS5_VABI glBlendEquationSeparate_nid_postfix(GLenum rgb, GLenum alpha) {
@@ -109,8 +127,6 @@ void APS5_VABI glBlendEquation_nid_postfix(GLenum mode) { glBlendEquationSeparat
 void APS5_VABI glBlendFuncSeparate_nid_postfix(GLenum srcRgb, GLenum dstRgb, GLenum srcAlpha, GLenum dstAlpha) {
     std::lock_guard lock(mutex);
     if (!Factor(srcRgb) || !Factor(dstRgb) || !Factor(srcAlpha) || !Factor(dstAlpha) || dstRgb == 0x0308 || dstAlpha == 0x0308) { Error_nid_no_patch(0x0500); return; }
-    if (((srcRgb == 0x8001 || srcRgb == 0x8002) && (dstRgb == 0x8003 || dstRgb == 0x8004)) ||
-        ((dstRgb == 0x8001 || dstRgb == 0x8002) && (srcRgb == 0x8003 || srcRgb == 0x8004))) { Error_nid_no_patch(0x0502); return; }
     auto& s = Current_nid_no_patch().state;
     s[0x80c9] = {double(srcRgb)}; s[0x80c8] = {double(dstRgb)};
     s[0x80cb] = {double(srcAlpha)}; s[0x80ca] = {double(dstAlpha)};
@@ -189,20 +205,31 @@ void APS5_VABI glGetVertexAttribPointerv_nid_postfix(GLuint index, GLenum name, 
     if (!a) return;
     if (!pointer) { Error_nid_no_patch(0x0500); return; }
     if (name != 0x8645) { Error_nid_no_patch(0x0500); return; }
-    *pointer = const_cast<void*>(a->pointer);
+    void* value = const_cast<void*>(a->pointer);
+    const bool copied = GuestCopyOut_nid_no_patch(pointer, &value, sizeof(value));
+    if (!copied) Error_nid_no_patch(0x0501);
 }
 
 void APS5_VABI glGetVertexAttribfv_nid_postfix(GLuint index, GLenum name, GLfloat* values) {
     std::lock_guard lock(mutex);
     if (!values) return;
-    std::vector<double> data;
-    if (AttribQuery(index, name, data)) std::copy(data.begin(), data.end(), values);
+    QueryValues data;
+    if (!AttribQuery(index, name, data)) return;
+    std::array<GLfloat, 16> local{};
+    for (std::size_t i = 0; i < data.count; ++i) local[i] = static_cast<GLfloat>(data.data[i]);
+    const bool copied = GuestCopyOut_nid_no_patch(values, local.data(), data.count * sizeof(GLfloat));
+    if (!copied) Error_nid_no_patch(0x0501);
 }
 
 void APS5_VABI glGetVertexAttribiv_nid_postfix(GLuint index, GLenum name, GLint* values) {
     std::lock_guard lock(mutex);
-    std::vector<double> data;
-    if (AttribQuery(index, name, data)) for (std::size_t i = 0; i < data.size(); ++i) values[i] = Integer(data[i]);
+    if (!values) return;
+    QueryValues data;
+    if (!AttribQuery(index, name, data)) return;
+    std::array<GLint, 16> local{};
+    for (std::size_t i = 0; i < data.count; ++i) local[i] = Integer(data.data[i]);
+    const bool copied = GuestCopyOut_nid_no_patch(values, local.data(), data.count * sizeof(GLint));
+    if (!copied) Error_nid_no_patch(0x0501);
 }
 
 void APS5_VABI glFinish_nid_postfix() { std::lock_guard lock(mutex); Current_nid_no_patch(); }
@@ -298,7 +325,10 @@ void APS5_VABI glVertexAttrib1f_nid_postfix(GLuint index, GLfloat x) {
 }
 
 void APS5_VABI glVertexAttrib1fv_nid_postfix(GLuint index, const GLfloat* values) {
-    glVertexAttrib1f_nid_postfix(index, values[0]);
+    GLfloat local;
+    const bool copied = GuestCopyIn_nid_no_patch(&local, values, sizeof(local));
+    if (!copied) { std::lock_guard lock(mutex); Error_nid_no_patch(0x0501); return; }
+    glVertexAttrib1f_nid_postfix(index, local);
 }
 
 void APS5_VABI glVertexAttrib2f_nid_postfix(GLuint index, GLfloat x, GLfloat y) {
@@ -307,7 +337,10 @@ void APS5_VABI glVertexAttrib2f_nid_postfix(GLuint index, GLfloat x, GLfloat y) 
 }
 
 void APS5_VABI glVertexAttrib2fv_nid_postfix(GLuint index, const GLfloat* values) {
-    glVertexAttrib2f_nid_postfix(index, values[0], values[1]);
+    GLfloat local[2];
+    const bool copied = GuestCopyIn_nid_no_patch(local, values, sizeof(local));
+    if (!copied) { std::lock_guard lock(mutex); Error_nid_no_patch(0x0501); return; }
+    glVertexAttrib2f_nid_postfix(index, local[0], local[1]);
 }
 
 void APS5_VABI glVertexAttrib3f_nid_postfix(GLuint index, GLfloat x, GLfloat y, GLfloat z) {
@@ -316,7 +349,10 @@ void APS5_VABI glVertexAttrib3f_nid_postfix(GLuint index, GLfloat x, GLfloat y, 
 }
 
 void APS5_VABI glVertexAttrib3fv_nid_postfix(GLuint index, const GLfloat* values) {
-    glVertexAttrib3f_nid_postfix(index, values[0], values[1], values[2]);
+    GLfloat local[3];
+    const bool copied = GuestCopyIn_nid_no_patch(local, values, sizeof(local));
+    if (!copied) { std::lock_guard lock(mutex); Error_nid_no_patch(0x0501); return; }
+    glVertexAttrib3f_nid_postfix(index, local[0], local[1], local[2]);
 }
 
 void APS5_VABI glVertexAttrib4f_nid_postfix(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
@@ -325,7 +361,10 @@ void APS5_VABI glVertexAttrib4f_nid_postfix(GLuint index, GLfloat x, GLfloat y, 
 }
 
 void APS5_VABI glVertexAttrib4fv_nid_postfix(GLuint index, const GLfloat* values) {
-    glVertexAttrib4f_nid_postfix(index, values[0], values[1], values[2], values[3]);
+    GLfloat local[4];
+    const bool copied = GuestCopyIn_nid_no_patch(local, values, sizeof(local));
+    if (!copied) { std::lock_guard lock(mutex); Error_nid_no_patch(0x0501); return; }
+    glVertexAttrib4f_nid_postfix(index, local[0], local[1], local[2], local[3]);
 }
 
 }

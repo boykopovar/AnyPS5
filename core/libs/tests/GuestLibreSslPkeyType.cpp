@@ -53,6 +53,7 @@ static void TestGet1EcKey() {
 
 int main() {
     TestGet1EcKey();
+    RequireThrows([] { EVP_PKEY_id_nid_postfix(nullptr); });
     Require(EVP_PKEY_type_nid_postfix(6) == 6);
     Require(EVP_PKEY_type_nid_postfix(19) == 6);
     Require(EVP_PKEY_type_nid_postfix(408) == 408);
