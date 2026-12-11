@@ -5,9 +5,7 @@ import math
 import re
 import sys
 import zlib
-from bisect import bisect_left
 from itertools import chain, islice
-from operator import itemgetter
 from pathlib import Path
 
 import trace_digest
@@ -36,7 +34,14 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
         if threads and name not in threads:
             continue
         if slices and slices[-1][0] >= end_us:
-            slices = islice(slices, bisect_left(slices, end_us, key=itemgetter(0)))
+            lower, upper = 0, len(slices)
+            while lower < upper:
+                middle = (lower + upper) // 2
+                if slices[middle][0] < end_us:
+                    lower = middle + 1
+                else:
+                    upper = middle
+            slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
             begin = max(ts, start_us)
             end = min(ts + dur, end_us)
