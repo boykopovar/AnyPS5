@@ -7,6 +7,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 
 LibreSslX509Name* LibreSsl3DecodeX509Name_nid_no_patch(std::span<const unsigned char>& input);
+bool LibreSsl3ReencodeX509Name_nid_no_patch(LibreSslX509Name* name);
 
 struct LibreSsl3X509CertInfo {
     Asn1String* version;
