@@ -1277,7 +1277,7 @@ void ShaderStageTests() {
         const auto& mesh = *state.stages.mesh;
         Require(mesh.inputPrimitive == 7 && mesh.primitivesPerGroup == 10 && mesh.verticesPerGroup == 30 && mesh.maxVertices == 256 && mesh.maxPrimitives == 32 && mesh.threadsPerGroup == 256 && mesh.esgsItemSize == 4 && mesh.outputPrimitiveSize == 3, "a rect-list subgroup did not decode as ten pre-expanded triangles per subgroup");
         rect.userConfig[0x242] = 17;
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(rect); }, "unsupported geometry input or output assembly");
+        Require(AgcDriver::Graphics::DecodeState(rect).stages.mesh->inputPrimitive == 17, "primitive 17 did not decode as geometry input");
     }
     {
         auto fast = makeState();
@@ -1380,6 +1380,42 @@ void ShaderStageTests() {
         lines.context[0x29b] = 1;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(lines); }, "depth bias or nonstandard rasterization");
     }
+    {
+        for (const std::uint32_t primitive : {7u, 17u}) {
+            auto rect = makeState();
+            rect.userConfig[0x242] = primitive;
+            rect.userConfig[0x24b] = 1;
+            rect.context[0x103] = 0xffffffffu;
+            rect.context[0x2d5] = 0x2030;
+            rect.userConfig[0x25b] = (63u << 9u) | 21u;
+            rect.context[0x1ff] = 63;
+            rect.context[0x2ce] = 3;
+            rect.context[0x29b] = 2;
+            rect.context[0x2ab] = 4;
+            rect.shader[0x8a] = 3u << 29u;
+            rect.shader[0x8b] = 3u << 16u;
+            rect.context[0x1b3] = 2;
+            rect.context[0x1b4] = 2;
+            const auto state = AgcDriver::Graphics::DecodeState(rect);
+            Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.mesh.has_value(), "a rect-list geometry draw did not decode on the geometry mesh path");
+            Require(!state.rectList && state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !state.primitiveRestart, "a rect-list geometry draw did not keep rectList false, triangle-list topology and primitiveRestart false");
+            Require(AgcDriver::Graphics::RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Triangle, "a rect-list geometry draw with triangle output did not rasterize as triangles");
+            const auto& mesh = *state.stages.mesh;
+            Require(mesh.inputPrimitive == primitive && mesh.primitivesPerGroup == 21u && mesh.verticesPerGroup == 63u && mesh.maxVertices == 63u && mesh.maxPrimitives == 21u && mesh.outputPrimitiveSize == 3u && mesh.esgsItemSize == 4u, "rect-list geometry subgroup assembly changed");
+            const AgcDriver::Graphics::Context context{};
+            const auto rules = AgcDriver::Graphics::MeshArgumentRulesFor(context, mesh, 63u);
+            Require(rules.inputSize == 3u && rules.step == 3u, "rect-list geometry mesh arguments did not use 3-vertex step-3 input assembly");
+            Require(AgcDriver::Graphics::DrawRejection(rect, false).empty(), "the precheck rejected a non-indexed rect-list geometry draw");
+            Require(AgcDriver::Graphics::DrawRejection(rect, true).find("primitive restart") != std::string::npos, "the precheck accepted indexed primitive restart on a rect-list geometry draw");
+            rect.userConfig[0x25b] = (2u << 9u) | 1u;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(rect); }, "invalid geometry subgroup output");
+            rect.userConfig[0x25b] = (63u << 9u) | 21u;
+            rect.context[0x2d5] = 0x0200200d;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(rect); }, "Patch topology and HS_EN disagree");
+            rect.context[0x2d5] = 0x202d;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(rect); }, "Patch topology and HS_EN disagree");
+        }
+    }
     queue.context[0x2ab] = 0;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "invalid VGT_ESGS_RING_ITEMSIZE");
     queue.context[0x2ab] = 4;
@@ -1465,6 +1501,13 @@ void ShaderStageTests() {
         const auto& subgroup = geometry.tessellationGeometry;
         Require(subgroup && subgroup->inputPrimitive == 4 && subgroup->primitivesPerGroup == 10 && subgroup->verticesPerGroup == 30 && subgroup->maxVertices == 192 && subgroup->maxPrimitives == 128 && subgroup->threadsPerGroup == 192 && subgroup->ldsSizeDwords == 1536 && subgroup->esgsItemSize == 4, "the geometry subgroup after tessellation decoded differently");
     }
+    for (const auto output : {0u, 1u, 2u}) {
+        queue.context[0x29b] = output;
+        const auto state = AgcDriver::Graphics::DecodeState(queue);
+        const auto expected = output == 0u ? ShaderRecompiler::RasterPrimitive::Point : output == 1u ? ShaderRecompiler::RasterPrimitive::Line : ShaderRecompiler::RasterPrimitive::Triangle;
+        Require(AgcDriver::Graphics::RasterPrimitiveOf(state) == expected, "tessellation geometry output has the wrong raster primitive class");
+    }
+    queue.context[0x29b] = 2;
     queue.context[0x2d5] = 0x602135;
     {
         const auto real = AgcDriver::Graphics::DecodeState(queue).stages;
@@ -1576,6 +1619,13 @@ void NggVertexWorkgroupTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue, true); }, "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, a line strip from a geometry program or a line list, or a point list from a geometry program, is unsupported");
     queue.userConfig[0x242] = 1;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue, true); }, "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, a line strip from a geometry program or a line list, or a point list from a geometry program, is unsupported");
+    queue.context[0x29b] = 2;
+    queue.userConfig[0x242] = 7;
+    Require(AgcDriver::Graphics::DecodeShaderStages(queue, true).mesh->inputPrimitive == 7, "primitive 7 did not decode as vertex-workgroup input");
+    Require(AgcDriver::Graphics::DecodeState(queue, true).stages.mesh->inputPrimitive == 7, "primitive 7 did not decode as vertex-workgroup draw input");
+    queue.userConfig[0x242] = 17;
+    expectFailure([&] { AgcDriver::Graphics::DecodeShaderStages(queue, true); }, "unsupported geometry input or output assembly");
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue, true); }, "unsupported geometry input or output assembly");
 }
 
 constexpr std::array<std::uint8_t, 8> IdentityExports{0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
@@ -5993,6 +6043,7 @@ void quadPixelMaskTests() {
 }
 
 void DepthRemapTests() {
+    using AgcDriver::Graphics::RasterDepthClamp;
     auto queue = makeState();
     queue.context[0x204] = 0;
     queue.context[0x113] = std::bit_cast<std::uint32_t>(1.0f);
@@ -6003,12 +6054,12 @@ void DepthRemapTests() {
     Require(state.negativeOneToOne && state.viewport.minDepth == -1 && state.viewport.maxDepth == 1 && state.depthRemap.mode == 0, "a negative-one-to-one depth transform decoded with a remap");
     AgcDriver::Graphics::ApplyDepthRemap(remapping, state);
     Require(state.depthRemap.mode == 2 && state.depthRemap.scale == 1.0f && state.depthRemap.offset == 0.0f, "the remap did not take the viewport's depth scale and offset");
-    Require(state.viewport.minDepth == 0 && state.viewport.maxDepth == 1 && !state.negativeOneToOne && state.depthClamp, "the remapped viewport does not clamp at the console's bounds in zero-to-one clip space");
+    Require(state.viewport.minDepth == 0 && state.viewport.maxDepth == 1 && !state.negativeOneToOne && state.depthClamp == RasterDepthClamp::WithoutClip, "the remapped viewport does not clamp at the console's bounds in zero-to-one clip space");
     AgcDriver::Graphics::Context unrestricted{};
     unrestricted.depthRangeUnrestricted = true;
     auto kept = AgcDriver::Graphics::DecodeState(queue);
     AgcDriver::Graphics::ApplyDepthRemap(unrestricted, kept);
-    Require(kept.depthRemap.mode == 0 && kept.viewport.minDepth == -1 && kept.negativeOneToOne && !kept.depthClamp, "an unrestricted device remapped the depth range");
+    Require(kept.depthRemap.mode == 0 && kept.viewport.minDepth == -1 && kept.negativeOneToOne && kept.depthClamp == RasterDepthClamp::Disabled, "an unrestricted device remapped the depth range");
     AgcDriver::Graphics::Context noClamp{};
     auto refused = AgcDriver::Graphics::DecodeState(queue);
     expectFailure([&] { AgcDriver::Graphics::ApplyDepthRemap(noClamp, refused); }, "depth clamping");
@@ -6016,7 +6067,7 @@ void DepthRemapTests() {
     queue.context[0x114] = std::bit_cast<std::uint32_t>(0.5f);
     auto inRange = AgcDriver::Graphics::DecodeState(queue);
     AgcDriver::Graphics::ApplyDepthRemap(remapping, inRange);
-    Require(inRange.depthRemap.mode == 0 && inRange.negativeOneToOne && !inRange.depthClamp, "an in-range depth transform was remapped");
+    Require(inRange.depthRemap.mode == 0 && inRange.negativeOneToOne && inRange.depthClamp == RasterDepthClamp::Disabled, "an in-range depth transform was remapped");
     queue.context[0x204] = 0x80000u;
     queue.context[0x113] = std::bit_cast<std::uint32_t>(2.0f);
     queue.context[0x114] = std::bit_cast<std::uint32_t>(-0.5f);
@@ -6040,7 +6091,7 @@ void DepthRemapTests() {
     floating.depth = AgcDriver::Graphics::DepthTarget{0x10000, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 0.0f, 0};
     floating.depthWrite = true;
     AgcDriver::Graphics::ApplyDepthRemap(remapping, floating);
-    Require(floating.depthRemap.mode == 1 && floating.viewport.minDepth == 0 && floating.viewport.maxDepth == 1 && floating.depthClamp, "a written float depth target refused clipped clamp bounds");
+    Require(floating.depthRemap.mode == 1 && floating.viewport.minDepth == 0 && floating.viewport.maxDepth == 1 && floating.depthClamp == RasterDepthClamp::WithoutClip, "a written float depth target refused clipped clamp bounds");
     auto tessellated = AgcDriver::Graphics::DecodeState(queue);
     tessellated.stages.path = AgcDriver::Graphics::ShaderPath::Tessellation;
     tessellated.stages.tessellation = ShaderRecompiler::TessellationConfiguration{3u, 3u, 1u, 2u, 2u};
@@ -6048,7 +6099,7 @@ void DepthRemapTests() {
     AgcDriver::Graphics::ApplyDepthRemap(unrestricted, nativeTessellation);
     Require(nativeTessellation.depthRemap.mode == 0 && nativeTessellation.viewport.minDepth == -0.5f && nativeTessellation.viewport.maxDepth == 1.5f, "an unrestricted tessellation draw was remapped");
     AgcDriver::Graphics::ApplyDepthRemap(remapping, tessellated);
-    Require(tessellated.depthRemap.mode == 1 && tessellated.depthRemap.scale == 2.0f && tessellated.depthRemap.offset == -0.5f && tessellated.depthClamp, "a tessellation draw did not remap its depth range");
+    Require(tessellated.depthRemap.mode == 1 && tessellated.depthRemap.scale == 2.0f && tessellated.depthRemap.offset == -0.5f && tessellated.depthClamp == RasterDepthClamp::WithoutClip, "a tessellation draw did not remap its depth range");
     auto combined = nativeTessellation;
     combined.stages.mesh = ShaderRecompiler::MeshConfiguration{};
     expectFailure([&] { AgcDriver::Graphics::ApplyDepthRemap(remapping, combined); }, "vertex and tessellation paths only");
@@ -6121,9 +6172,11 @@ void DepthBoundsEmulationTests() {
 }
 
 void ReadOnlyDepthBoundsComparisonTests() {
+    using AgcDriver::Graphics::RasterDepthClamp;
     auto base = AgcDriver::Graphics::DecodeState(makeState());
     base.depth = AgcDriver::Graphics::DepthTarget{0x10000, 0, {64, 64}, VK_FORMAT_D32_SFLOAT_S8_UINT, 0.0f, 0};
-    base.depthTest = base.depthWrite = base.stencilTest = base.depthBias = base.depthBiasPerFace = base.depthClamp = false;
+    base.depthTest = base.depthWrite = base.stencilTest = base.depthBias = base.depthBiasPerFace = false;
+    base.depthClamp = RasterDepthClamp::Disabled;
     base.depthBoundsTest = true;
     base.minDepthBounds = 0.25f;
     base.maxDepthBounds = 0.75f;
@@ -6160,7 +6213,7 @@ void ReadOnlyDepthBoundsComparisonTests() {
     unchanged([](auto& state) { state.minDepthBounds = 0.9f; });
     unchanged([](auto& state) { state.minDepthBounds = std::numeric_limits<float>::quiet_NaN(); });
     unchanged([](auto& state) { state.maxDepthBounds = std::numeric_limits<float>::infinity(); });
-    unchanged([](auto& state) { state.depthClamp = true; state.depthClampMax = 0.5f; });
+    unchanged([](auto& state) { state.depthClamp = RasterDepthClamp::WithoutClip; state.depthClampMax = 0.5f; });
     auto readsDepth = pixel;
     readsDepth.posZ = true;
     unchanged([](auto&) {}, readsDepth);
@@ -16096,6 +16149,16 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         GraphicsPipelineRecipe decoded;
         Require(DecodeGraphicsPipelineRecipe(bytes, decoded), "the recipe does not decode");
         Require(EncodeGraphicsPipelineRecipe(decoded) == bytes, "the recipe does not round-trip byte for byte");
+        for (auto mode : {RasterDepthClamp::WithoutClip, RasterDepthClamp::WithClip}) {
+            auto clampState = state;
+            clampState.depthClamp = mode;
+            const auto clamped = EncodeGraphicsPipelineRecipe(MakeGraphicsPipelineRecipe(clampState, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL));
+            GraphicsPipelineRecipe recovered;
+            Require(DecodeGraphicsPipelineRecipe(clamped, recovered) && recovered.state.depthClamp == mode, "the journal lost the raster depth clamp mode");
+            Require(clamped.size() == bytes.size(), "the clamp mode changed the existing recipe size");
+            const auto first = std::mismatch(bytes.begin(), bytes.end(), clamped.begin());
+            Require(first.first != bytes.end() && *first.first == std::byte{0} && *first.second == static_cast<std::byte>(mode) && std::equal(first.first + 1, bytes.end(), first.second + 1), "the clamp mode changed more than the existing depth clamp byte");
+        }
         for (std::size_t length = 0; length < bytes.size(); length += 7) {
             GraphicsPipelineRecipe scratch;
             Require(!DecodeGraphicsPipelineRecipe(std::span(bytes).first(length), scratch), "a truncated recipe decoded");

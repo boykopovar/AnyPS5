@@ -1092,4 +1092,7 @@ APS5_EXPORT("z2Sl4DL-zCc", PEM_X509_INFO_read_bio_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("DTLSv1_server_method_nid_no_patch") "jmp *__imp_DTLSv1_server_method_nid_postfix(%rip)\n");
 APS5_EXPORT("znTrJH9b2h8", DTLSv1_server_method_nid_no_patch);
 
+__asm__(APS5_ASM_FUNCTION("SSL_set_accept_state_nid_no_patch") "jmp *__imp_SSL_set_accept_state_nid_postfix(%rip)\n");
+APS5_EXPORT("5BoCLZK9mGk", SSL_set_accept_state_nid_no_patch);
+
 }
