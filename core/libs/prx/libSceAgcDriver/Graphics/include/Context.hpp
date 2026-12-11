@@ -68,6 +68,8 @@ inline std::function<void()>& DeviceLostHook() {
     return hook;
 }
 
+void SetDeviceLostHook(std::function<void()> hook);
+
 inline const void*& DeviceLostOwner() {
     static const void* owner = nullptr;
     return owner;

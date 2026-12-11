@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,7 @@ struct MockDevice {
     VkResult submitResult = VK_SUCCESS;
     VkResult createSemaphoreResult = VK_SUCCESS;
     VkResult waitResult = VK_SUCCESS;
+    VkResult watcherResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
     bool lateHandlers = false;
@@ -207,6 +209,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWai
     if (!Owner()) {
         {
             std::lock_guard lock(mockLock);
+            if (mock.watcherResult != VK_SUCCESS) return mock.watcherResult;
             if (mock.timelineValue >= info->pValues[0]) return VK_SUCCESS;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -690,6 +693,27 @@ void BusyCheckFollowsTheWatcher() {
     ExpectNoLeaks(mode);
 }
 
+void WatcherReportsDeviceLoss() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.watcherResult = VK_ERROR_DEVICE_LOST;
+    std::atomic<int> reports{0};
+    SetDeviceLostHook([&reports] { reports.fetch_add(1); });
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (reports.load() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Expect(mode, reports.load() == 1, "a device loss seen only by the progress watcher was not reported");
+        CompleteAll();
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), "the sync after the watcher stopped left a batch in flight");
+    }
+    SetDeviceLostHook({});
+    ExpectNoLeaks(mode);
+}
+
 void WalksAgree() {
     const auto reference = Walk(Mode::NoTimeline);
     for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {
@@ -829,6 +853,7 @@ int main() {
         }
         TimelineCreationFails();
         BusyCheckFollowsTheWatcher();
+        WatcherReportsDeviceLoss();
         WalksAgree();
         SampleQueryPoolsOutliveLateHandlers();
         SampleQueryBatchesNeedNoFenceOffMoltenVk();
