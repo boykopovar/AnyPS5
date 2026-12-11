@@ -204,6 +204,7 @@ void APS5_VABI sceVideoOutModeSetAny_(void* mode, std::uint32_t size) {
 
 int APS5_VABI sceVideoOutAllowOutputResolutionWqhdDetection(int handle) try {
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (VideoOutDriver::Get().GetConfig(handle) == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -587,6 +588,7 @@ int APS5_VABI sceVideoOutAdjustColorSpaceConversion_(int handle, const VideoOutC
 
 int APS5_VABI sceVideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_t option) try {
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (VideoOutDriver::Get().GetConfig(handle) == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     (void)space;
     (void)option;
     return 0;
