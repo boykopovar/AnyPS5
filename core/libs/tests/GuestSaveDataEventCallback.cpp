@@ -19,6 +19,9 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 namespace {
 
@@ -136,7 +139,27 @@ private:
     std::thread thread;
 };
 
-#ifdef __linux__
+#ifdef __APPLE__
+std::set<std::string> Tasks() {
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t count = 0;
+    Check(task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS, "lists the process threads");
+    std::set<std::string> tasks;
+    for (mach_msg_type_number_t index = 0; index < count; ++index) {
+        thread_identifier_info_data_t info{};
+        mach_msg_type_number_t size = THREAD_IDENTIFIER_INFO_COUNT;
+        if (thread_info(threads[index], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&info), &size) == KERN_SUCCESS)
+            tasks.insert(std::to_string(info.thread_id));
+        mach_port_deallocate(mach_task_self(), threads[index]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), count * sizeof(threads[0]));
+    return tasks;
+}
+
+std::size_t TaskCount() {
+    return Tasks().size();
+}
+#elif defined(__linux__)
 std::size_t TaskCount() {
     return static_cast<std::size_t>(std::distance(std::filesystem::directory_iterator("/proc/self/task"), std::filesystem::directory_iterator{}));
 }
@@ -146,7 +169,9 @@ std::set<std::string> Tasks() {
     for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) tasks.insert(entry.path().filename().string());
     return tasks;
 }
+#endif
 
+#if defined(__linux__) || defined(__APPLE__)
 bool WaitForTaskCount(std::size_t count) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (TaskCount() != count) {
@@ -211,20 +236,20 @@ void CheckDelivered(std::size_t index, int callback, void* userdata, std::uint32
 }
 
 void CheckSessionsWithoutRegistration() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto before = TaskCount();
 #endif
     for (int session = 0; session < 2; ++session) {
         const auto label = "session " + std::to_string(session) + " without a registration";
         Check(sceSaveDataInitialize3(nullptr) == 0, label + ": SaveData initializes");
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         Check(TaskCount() == before, label + ": Initialize3 starts no thread, " + std::to_string(before) + " threads before and " + std::to_string(TaskCount()) + " after");
 #endif
         Check(sceSaveDataTerminate() == 0, label + ": SaveData terminates");
     }
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 void CheckDeliveryThreadStartsAtRegistration() {
     const auto before = TaskCount();
     const auto counted = [&](const std::string& what) { return what + ", " + std::to_string(before) + " threads before and " + std::to_string(TaskCount()) + " now"; };
@@ -472,7 +497,7 @@ int main() {
     int firstTag = 0;
     int secondTag = 0;
     CheckSessionsWithoutRegistration();
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     CheckDeliveryThreadStartsAtRegistration();
 #endif
     CheckRegistration();
