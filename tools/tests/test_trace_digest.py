@@ -73,14 +73,25 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
                                              "peak_ms": 14, "excess_ms": 6}])
 
+    def test_phase_deltas(self):
+        trace = trace_digest.Trace(EVENTS + [complete(3, "outer", -500, 32000), complete(3, "inner", 9000, 3000)])
+        result = trace_digest.frame_diagnostics(trace, None, 10, 20)
+        phases = {row["name"]: row for row in result["phases"] if row["tid"] == 3}
+        self.assertEqual(phases["outer"]["within_ms"], 9)
+        self.assertEqual(phases["outer"]["over_ms"], 18)
+        self.assertEqual(phases["outer"]["delta_ms"], 9)
+        self.assertEqual(phases["inner"]["delta_ms"], 1)
+        self.assertEqual(sum(row["ms"] for row in result["concurrency"]), 30)
+
     def test_concurrency_times(self):
         trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
                                     complete(1, "outer", 0, 6000), complete(1, "inner", 1000, 2000),
                                     complete(2, "other", 2000, 2000), complete(3, "batch", 3000, 5000),
                                     complete(3, "draw", 4000, 2000)])
-        result = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10)
+        result = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)
         self.assertEqual({(row["busy_threads"], row["gpu"]): row["ms"] for row in result["concurrency"]},
                          {(0, False): 2, (1, False): 2, (2, False): 1, (2, True): 1, (1, True): 2, (0, True): 2})
+        self.assertTrue(all(row["delta_ms"] is None for row in result["phases"]))
 
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
@@ -90,6 +101,7 @@ class FrameDiagnosticTests(unittest.TestCase):
         result = trace_digest.frame_diagnostics(trace, 40000, 10, 0)
         self.assertEqual(result["frames"], 3)
         self.assertEqual(result["over_budget"], 1)
+        self.assertFalse(result["phases"])
         self.assertTrue(all(row["busy_threads"] <= 1 for row in result["concurrency"]))
 
     def test_diagnostic_cli(self):
@@ -103,7 +115,8 @@ class FrameDiagnosticTests(unittest.TestCase):
                 if "--json" in args:
                     self.assertEqual(json.loads(out.getvalue())["diagnostics"]["over_budget"], 1)
                 elif args:
-                    self.assertIn("Frame budget of 10 ms", out.getvalue())
+                    self.assertIn("&lt;a&gt;&#124;b", out.getvalue())
+                    self.assertIn("Exclusive ms per frame", out.getvalue())
                 else:
                     self.assertNotIn("Frame budget", out.getvalue())
             for value in ("0", "-1", "inf", "nan"):
