@@ -87,10 +87,14 @@ void WriteFailure() {
     Require(stream.Close() == 0, "close original stream");
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 void BufferedFailures() {
     for (bool flushFirst : {false, true}) {
+#ifdef __APPLE__
+        auto* native = funopen(nullptr, nullptr, [](void*, const char*, int) { errno = ENOSPC; return -1; }, nullptr, nullptr);
+#else
         auto* native = std::fopen("/dev/full", "wb");
+#endif
         Require(native != nullptr, "open full device");
         Require(std::setvbuf(native, nullptr, _IOFBF, 4096) == 0, "enable buffering");
         FileStream stream(native);
@@ -115,7 +119,7 @@ int main() {
     RoundTrip();
     Ownership();
     WriteFailure();
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     BufferedFailures();
 #endif
     WebRtcFileWrapper empty{};
