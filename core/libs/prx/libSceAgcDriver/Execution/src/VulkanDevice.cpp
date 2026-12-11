@@ -158,71 +158,12 @@ std::uint64_t InstalledHostMemory() {
 #endif
 }
 
-#ifndef _WIN32
-std::optional<std::uint64_t> ReadNumberAfter(const std::string& path, std::string_view label) {
-    std::ifstream file(path);
-    std::string line;
-    while (std::getline(file, line)) {
-        if (!line.starts_with(label)) continue;
-        const auto value = line.find_first_of("0123456789", label.size());
-        if (value == std::string::npos) return std::nullopt;
-        return std::strtoull(line.c_str() + value, nullptr, 10);
-    }
-    return std::nullopt;
-}
-
-struct CgroupRoom {
-    bool hidden = false;
-    std::optional<std::uint64_t> room;
-};
-
-CgroupRoom CgroupHeadroom() {
-    const auto cgroup = [] {
-        std::ifstream file("/proc/self/cgroup");
-        std::string line;
-        while (std::getline(file, line)) if (line.starts_with("0::")) return std::optional<std::string>{line.substr(3)};
-        return std::optional<std::string>{};
-    }();
-    if (!cgroup.has_value()) return {};
-    auto mounts = [] {
-        std::ifstream file("/proc/self/mountinfo");
-        const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-        return Cgroup2MountsIn(text);
-    }();
-    if (mounts.empty()) mounts.push_back(CgroupMount{"/sys/fs/cgroup", "/"});
-    const auto mount = Cgroup2MountFor(mounts, *cgroup);
-    if (!mount.has_value()) return {true, std::nullopt};
-    return {false, CgroupHeadroomUnder(mount->mountPoint, *CgroupPathUnderMount(*cgroup, mount->root), [](const std::string& path) -> std::optional<std::string> {
-        std::ifstream file(path);
-        std::string text;
-        if (!(file >> text)) return std::nullopt;
-        return text;
-    })};
-}
-#endif
-
-std::optional<std::uint64_t> BackgroundCompileHeadroom() {
-#ifdef _WIN32
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (GlobalMemoryStatusEx(&status) == 0) return std::nullopt;
-    return std::min(static_cast<std::uint64_t>(status.ullAvailPageFile), static_cast<std::uint64_t>(status.ullAvailPhys));
-#else
-    auto headroom = ReadNumberAfter("/proc/meminfo", "MemAvailable:");
-    if (headroom.has_value()) *headroom *= 1024u;
-    const auto cgroup = CgroupHeadroom();
-    if (cgroup.hidden) return std::nullopt;
-    if (cgroup.room.has_value()) headroom = headroom.has_value() ? std::min(*headroom, *cgroup.room) : *cgroup.room;
-    return headroom;
-#endif
-}
-
 }
 
 CompileBudget& BackgroundCompileBudget(VkDriverId driver) {
     static BackgroundCompileBudgets budgets(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), [] {
         auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), InstalledHostMemory());
-        memory.headroom = BackgroundCompileHeadroom;
+        memory.headroom = HostCompileHeadroom;
         return memory;
     }());
     return budgets.For(driver);
@@ -1028,6 +969,7 @@ struct VulkanDevice::State {
     };
     std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
+    std::set<ComputePipelineKey> computePipelinesAdmitting;
     std::set<ComputePipelineKey> computePipelinesFailed;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
@@ -3492,7 +3434,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
         return Outcome::Skipped;
     }
     const auto spirvBytes = shader.spirv.size() * sizeof(std::uint32_t);
-    const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
+    const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), spirvBytes);
     std::optional<CompileMemory::Background> admission;
     if (!dryRun) {
         admission.emplace(PipelineCompileMemory(), spirvBytes);
@@ -3650,12 +3592,27 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
             return *outcome;
         }
         const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
-        const CompileMemory::Background admission(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
+        std::optional<CompileMemory::Background> admission;
+        {
+            struct AdmissionWait {
+                State& state;
+                const ComputePipelineKey& key;
+                AdmissionWait(State& state, const ComputePipelineKey& key) : state(state), key(key) {
+                    std::lock_guard pipelines(state.computePipelinesMutex);
+                    state.computePipelinesAdmitting.insert(key);
+                }
+                ~AdmissionWait() {
+                    std::lock_guard pipelines(state.computePipelinesMutex);
+                    state.computePipelinesAdmitting.erase(key);
+                }
+            } waiting(*state, *key);
+            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
+        }
         if (const auto outcome = existing()) {
             settle(false);
             return *outcome;
         }
-        if (!admission.Admitted()) {
+        if (!admission->Admitted()) {
             settle(false);
             return ComputePrebuildOutcome::Pending;
         }
@@ -3697,6 +3654,7 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
             if (state->computePipelines.contains(key) || state->computePipelinesFailed.contains(key)) return true;
             if (const auto found = state->computePipelinesBuilding.find(key); found != state->computePipelinesBuilding.end()) building = found->second.result;
             else if (!state->computePipelinesQueued.contains(key)) return true;
+            else if (state->computePipelinesAdmitting.contains(key)) return false;
         }
         if (building.valid()) {
             if (building.wait_until(deadline) == std::future_status::timeout) return false;
