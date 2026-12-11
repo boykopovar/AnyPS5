@@ -700,6 +700,17 @@ int main() {
         } else {
             std::printf("stencil replay four-sample checks skipped: %s\n", multisampleSkip.c_str());
         }
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr, "the driver has no command recorder to count samples");
+            recorder->CountSamples();
+        }
+        Draw(*device, PlainPixelCode, plain, replace(0x77u));
+        Draw(*device, depthColumns, 0x53u, replaceOnDepthFailure, 3u, 1u, false, depthLess);
+        Require(LastDraws == plainDraws + 255u, "an unbounded export that replaces on a depth failure recorded " + std::to_string(LastDraws + 1u - plainDraws) + " passes while samples are counted");
+        Check([](std::uint32_t, std::uint32_t) { return false; }, "an unbounded export that replaces on a depth failure draws no color behind the depth while samples are counted");
+        columnsHold([](std::uint32_t x) { return x; }, "an unbounded export that replaces on a depth failure stores its value behind the depth while samples are counted");
         std::puts("stencil replay tests passed");
         return 0;
     } catch (const std::exception& error) {
