@@ -53,9 +53,11 @@ struct TargetFormat {
     VkFormat format;
     std::uint32_t channels;
     std::uint32_t channelBytes;
+    ShaderRecompiler::ColorExportPacking decodedPacking = ShaderRecompiler::ColorExportPacking::Uint;
 };
 
 constexpr TargetFormat R32{"R32_UINT", 0x410u, VK_FORMAT_R32_UINT, 1, 4};
+constexpr TargetFormat R32SInt{"R32_SINT", 0x510u, VK_FORMAT_R32_SINT, 1, 4, ShaderRecompiler::ColorExportPacking::Sint};
 constexpr TargetFormat R32G32{"R32G32_UINT", 0x42cu, VK_FORMAT_R32G32_UINT, 2, 4};
 constexpr TargetFormat R32G32B32A32{"R32G32B32A32_UINT", 0x438u, VK_FORMAT_R32G32B32A32_UINT, 4, 4};
 constexpr TargetFormat R8{"R8_UINT", 0x404u, VK_FORMAT_R8_UINT, 1, 1};
@@ -182,7 +184,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::size_t by
     cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == target.format && color.elementBytes == ElementBytes(target) && color.componentMapping == 0xe4u && color.packing == ShaderRecompiler::ColorExportPacking::Uint && color.bytes == bytes, std::string("the UINT target did not decode as an ") + target.name + " surface with the unsigned integer packing");
+    Require(color.format == target.format && color.elementBytes == ElementBytes(target) && color.componentMapping == 0xe4u && color.packing == target.decodedPacking && color.bytes == bytes, std::string("the ") + target.name + " target did not decode as a surface with its export packing");
     color.packing = packing;
     return color;
 }
@@ -249,7 +251,7 @@ std::uint64_t Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::C
     unpacked.context.pixel->targetExportPacking.fill(ShaderRecompiler::ColorExportPacking::None);
     const auto plain = materialize(unpacked);
     Require(pixelResult->variantId == ShaderRecompiler::GetPreparedArtifact(*handle).variantId && plain->variantId == pixelResult->variantId, "the draw did not use the registered pixel shader");
-    Require(plain->PipelineVariantId() != pixelResult->PipelineVariantId() && materialize(fragment)->PipelineVariantId() == pixelResult->PipelineVariantId(), "the unsigned integer packing did not key its own specialization");
+    Require(plain->PipelineVariantId() != pixelResult->PipelineVariantId() && materialize(fragment)->PipelineVariantId() == pixelResult->PipelineVariantId(), "the export packing did not key its own specialization");
     if (color.packing != ShaderRecompiler::ColorExportPacking::Uint) {
         auto unclamped = fragment;
         unclamped.context.pixel->targetExportPacking[color.exportIndex] = ShaderRecompiler::ColorExportPacking::Uint;
@@ -423,7 +425,9 @@ int main() {
         FormatTests(*device, R8G8B8A8, ExportFp16ABGR, packed, ColorExportPacking::UintClamp8);
         FormatTests(*device, A2B10G10R10, ExportFp16ABGR, packed, ColorExportPacking::UintClamp10_10_10_2);
         FormatTests(*device, R32G32B32A32, ExportFp16ABGR, packed, ColorExportPacking::UintClamp10_10_10_2);
-        std::puts("UINT color target tests passed");
+        FormatTests(*device, R32SInt, Export32R, single, ColorExportPacking::Sint);
+        FormatTests(*device, R32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        std::puts("UINT and SINT color target tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
