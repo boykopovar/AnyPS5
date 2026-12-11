@@ -1119,12 +1119,12 @@ void* NewSctList(std::span<const unsigned char> value, std::int32_t source) {
             PutCtError(CtSctListInvalid);
             return nullptr;
         }
-        SctValue* sct = NewSct(encoded);
+        std::unique_ptr<SctValue, void (*)(SctValue*)> sct(NewSct(encoded), FreeSct);
         if (!sct) return nullptr;
-        if (sk_push_nid_postfix(scts.get(), sct) == 0) {
-            FreeSct(sct);
+        if (sk_push_nid_postfix(scts.get(), sct.get()) == 0) {
             return nullptr;
         }
+        sct.release();
     }
     for (int index = 0; index < scts->num; ++index) {
         auto* sct = reinterpret_cast<SctValue*>(scts->data[index]);
