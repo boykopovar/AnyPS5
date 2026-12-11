@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Italiano](README.it.md) | **简体中文** | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md)
+[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | **简体中文** | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
 
 # 简介
 
@@ -7,8 +7,6 @@
 仅 relinker 的构建可在 macOS 上运行，包括 Apple silicon。
 
 [**网页转换器**](https://boykopovar.github.io/AnyPS5/) - 文件保留在你的设备上。
-
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
 
 包含一个 [relinker](../../core/relinker)，可将可执行文件转换为目标系统的原生格式，以及适用于动态链接的[系统 prx 库](../../core/libs/prx)实现。无需模拟，也没有独立的运行时进程。
 

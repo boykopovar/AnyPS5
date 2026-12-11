@@ -556,6 +556,16 @@ static void TestDictionary() {
     Require(WKArrayGetSize(allKeys) == 2);
     WKRelease(allKeys);
 
+    auto* k1Again = WKStringCreateWithUTF8CString("key1");
+    const void* repeatedKeys[] = { k1, k2, k1Again, k2 };
+    const void* repeatedVals[] = { v1, v2, v2, v1 };
+    auto* repeated = WKDictionaryCreate(repeatedKeys, repeatedVals, 4);
+    Require(WKDictionaryGetSize(repeated) == 2);
+    Require(WKDictionaryGetItemForKey(repeated, k1) == v1);
+    Require(WKDictionaryGetItemForKey(repeated, k2) == v2);
+    WKRelease(repeated);
+    WKRelease(k1Again);
+
     auto* mutDict = WKMutableDictionaryCreate();
     Require(WKDictionarySetItem(mutDict, k1, v1) == true);
     Require(WKDictionarySetItem(mutDict, k1, v2) == false);
@@ -1642,8 +1652,7 @@ static void TestBundleNodeHandle() {
     }
     Require(threwSetterWrongType);
 
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutoFilled(ref));
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutofilled(ref));
+    Require(!handle->htmlInputElementAutoFilled);
     Require(!WKBundleNodeHandleGetHTMLInputElementLastChangeWasUserEdit(ref));
     Require(!WKBundleNodeHandleGetHTMLTextAreaElementLastChangeWasUserEdit(ref));
     Require(handle->htmlInputElementSpellcheckEnabled);
@@ -1651,13 +1660,9 @@ static void TestBundleNodeHandle() {
     Require(handle->htmlInputElementValue.Get() == nullptr);
 
     WKBundleNodeHandleSetHTMLInputElementAutoFilled(ref, true);
-    Require(WKBundleNodeHandleGetHTMLInputElementAutoFilled(ref));
-    Require(WKBundleNodeHandleGetHTMLInputElementAutofilled(ref));
     Require(handle->htmlInputElementAutoFilled);
 
     WKBundleNodeHandleSetHTMLInputElementAutofilled(ref, false);
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutoFilled(ref));
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutofilled(ref));
     Require(!handle->htmlInputElementAutoFilled);
 
     WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(ref, true);
@@ -1693,12 +1698,8 @@ static void TestBundleNodeHandle() {
 
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilled(nullptr, true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilled(docFrame.Get(), true); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutoFilled(nullptr); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutoFilled(docFrame.Get()); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutofilled(nullptr, true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutofilled(docFrame.Get(), true); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutofilled(nullptr); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutofilled(docFrame.Get()); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(nullptr, true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(docFrame.Get(), true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementSpellcheckEnabled(nullptr, false); });

@@ -41,10 +41,12 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -59,9 +61,20 @@ constexpr float MaxSquaredLevel = 32768 * 32768;
 constexpr float MinLevel = 1.995262314968883e-13f;
 constexpr std::size_t ChunkSamples = 4096;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
 WebRtcRmsLevel ReadWritable(WebRtcRmsLevel* level, const char* function) {
-    if (!level || !GuestWritable_nid_no_patch(level, sizeof(*level)))
+    if (!level)
         throw std::invalid_argument(std::string(function) + " requires a level");
+    {
+        ErrnoGuard guard;
+        const GuestArena::HostWrite hostWrite(level, sizeof(*level));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(level, sizeof(*level)))
+            throw std::invalid_argument(std::string(function) + " requires a level");
+    }
     WebRtcRmsLevel host{};
     if (!GuestPtr<WebRtcRmsLevel>(level).CopyIn(host))
         throw std::invalid_argument(std::string(function) + " requires a level");

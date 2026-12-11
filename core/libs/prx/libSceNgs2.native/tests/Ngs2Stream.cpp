@@ -1,7 +1,11 @@
 #include "Ngs2Test.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <source_location>
+#include <span>
 #include <stdexcept>
 #include <vector>
 #include <cstdlib>
@@ -275,6 +279,85 @@ static Ngs2SamplerVoiceState SamplerState(uintptr_t voice) {
     return state;
 }
 
+static void RequireNamed(bool condition, const char* assertion, const std::source_location location = std::source_location::current()) {
+    if (condition) return;
+    std::fprintf(stderr, "%s:%u: %s\n", location.file_name(), location.line(), assertion);
+    std::abort();
+}
+
+static std::vector<float> RenderF32(uintptr_t system, std::uint32_t channels) {
+    std::vector<float> out(static_cast<std::size_t>(Grain) * channels, -1.0f);
+    const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, channels};
+    Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+    return out;
+}
+
+static void RequireF32Prefix(const std::vector<float>& output, const float* samples, std::size_t count, const char* assertion) {
+    bool matches = output.size() >= count;
+    for (std::size_t i = 0; matches && i < count; ++i) matches = std::abs(output[i] - samples[i]) < 0.000001f;
+    for (std::size_t i = count; matches && i < output.size(); ++i) matches = std::abs(output[i]) < 0.000001f;
+    RequireNamed(matches, assertion);
+}
+
+static void TestF32LStream(std::uint32_t channels, std::span<const float> first,
+                           std::span<const float> middle, std::span<const float> last) {
+    constexpr std::uint32_t append = SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND;
+    constexpr std::uint32_t continueStream = SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE;
+    constexpr std::uint32_t playing = SCE_NGS2_VOICE_STATE_FLAG_INUSE | SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, channels);
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+    const auto voice = RackVoice(rack, 0);
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP,
+        Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, channels, 48000, 0, 0, 0}});
+    Patch(voice, master);
+
+    const auto add = [voice](std::span<const float> samples, std::uint32_t declaredFrames, std::uint32_t flags) {
+        const Ngs2WaveformBlock block{0, samples.size_bytes(), 0, 0, declaredFrames, 0, 0};
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+            Ngs2SamplerVoiceWaveformBlocksParam{{}, samples.data(), flags, 1, &block});
+    };
+    bool initialAccepted = true;
+    try {
+        add(first, 8, continueStream);
+    } catch (const std::invalid_argument&) {
+        initialAccepted = false;
+    }
+    RequireNamed(initialAccepted, "F32L partial initial stream block is accepted");
+
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    std::vector<float> initialOutput(3 * channels, 0.0f);
+    initialOutput.insert(initialOutput.end(), first.begin(), first.end());
+    RequireF32Prefix(RenderF32(system, channels), initialOutput.data(), initialOutput.size(),
+        "F32L initial samples render in interleaved channel order before starvation");
+    RequireNamed(Flags(voice) == (playing | SCE_NGS2_VOICE_STATE_FLAG_EMPTY), "F32L drained stream waits in EMPTY state");
+    auto state = SamplerState(voice);
+    RequireNamed(state.num_decoded_samples == 2 && state.decoded_data_size == first.size_bytes(),
+        "F32L initial stream counts consumed frames and bytes");
+
+    const Ngs2WaveformBlock partialBlock{0, channels * sizeof(float) - 1, 0, 0, 1, 0, 0};
+    const Ngs2SamplerVoiceWaveformBlocksParam partialAppend{{}, first.data(), append | continueStream, 1, &partialBlock};
+    RequireNamed(Throws([&] { Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, partialAppend); }),
+        "F32L APPEND rejects a partial frame");
+
+    add(middle, 1, append | continueStream);
+    RequireF32Prefix(RenderF32(system, channels), middle.data() + channels, middle.size() - channels,
+        "F32L APPEND resumes after starvation despite num_samples");
+    RequireNamed(Flags(voice) == (playing | SCE_NGS2_VOICE_STATE_FLAG_EMPTY), "F32L continued APPEND returns to EMPTY while drained");
+    state = SamplerState(voice);
+    RequireNamed(state.num_decoded_samples == 4 && state.decoded_data_size == first.size_bytes() + middle.size_bytes(),
+        "F32L APPEND counts interleaved frames and their actual bytes");
+
+    add(last, 1, append);
+    RequireF32Prefix(RenderF32(system, channels), last.data() + channels, last.size() - channels,
+        "F32L closing APPEND renders the resumed stream");
+    RequireNamed(Flags(voice) == 0, "F32L stream closes at final appended data");
+    state = SamplerState(voice);
+    RequireNamed(state.num_decoded_samples == 0 && state.decoded_data_size == 0 && state.waveform_data == nullptr,
+        "F32L closed stream clears published sampler state");
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 struct BlockEnds {
     std::vector<std::uint32_t> sizes;
 };
@@ -506,6 +589,14 @@ static void TestDrainedStreamReportsEmpty() {
 }
 
 int main() {
+    const float monoFirst[] = {0.25f, -0.5f};
+    const float monoMiddle[] = {0.125f, 0.5f};
+    const float monoLast[] = {-0.25f, 0.75f};
+    TestF32LStream(1, monoFirst, monoMiddle, monoLast);
+    const float stereoFirst[] = {0.25f, -0.5f, 0.125f, -0.25f};
+    const float stereoMiddle[] = {-0.75f, 0.625f, 0.5f, -0.375f};
+    const float stereoLast[] = {0.875f, -0.125f, -0.25f, 0.75f};
+    TestF32LStream(2, stereoFirst, stereoMiddle, stereoLast);
     TestStreamEndsAtDeclaredSamples();
     TestStreamClosedBeforeDeclaredSamples();
     TestStreamRejections();

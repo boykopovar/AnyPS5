@@ -143,16 +143,17 @@ def drain_replay_group(process):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        except BaseException:
+        except BaseException as error:
             try:
                 process.kill()
             except OSError:
                 pass
-            try:
-                process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except BaseException:
-                pass
-            raise
+            if sys.platform != "darwin" or not isinstance(error, PermissionError):
+                try:
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except BaseException:
+                    pass
+                raise
         process.wait(timeout=max(0.0, deadline - time.monotonic()))
         while True:
             try:
@@ -469,7 +470,7 @@ def main(argv=None):
         return 2
     try:
         pattern = re.compile(args.match_regex)
-    except re.error as error:
+    except (re.error, RecursionError, OverflowError) as error:
         print(f"invalid --match-regex: {error}", file=sys.stderr)
         return 2
     minimizer = Minimizer(args, pattern)

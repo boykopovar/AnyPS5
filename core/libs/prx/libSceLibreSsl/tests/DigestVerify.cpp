@@ -1,9 +1,12 @@
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/PkeyContext.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -367,10 +370,240 @@ public:
         return reinterpret_cast<T*>(data + bytes - readableBytes);
     }
 
+    unsigned char* Base() const { return data; }
+    unsigned char* Guard() const { return data + bytes; }
+    std::size_t Size() const { return bytes; }
+
+    static void Protect(void* address, std::size_t length, bool readable, bool writable) {
+#ifdef _WIN32
+        DWORD mode = PAGE_NOACCESS;
+        if (readable && writable) mode = PAGE_READWRITE;
+        else if (readable) mode = PAGE_READONLY;
+        DWORD previous {};
+        Require(VirtualProtect(address, length, mode, &previous) != 0, "page protection");
+#else
+        int mode = PROT_NONE;
+        if (readable) mode |= PROT_READ;
+        if (writable) mode |= PROT_WRITE;
+        Require(mprotect(address, length, mode) == 0, "page protection");
+#endif
+    }
+
 private:
     unsigned char* data = nullptr;
     std::size_t bytes = 0;
 };
+
+struct AccessHookState {
+    std::uintptr_t targetStart = 0;
+    std::uintptr_t targetEnd = 0;
+    void* page = nullptr;
+    std::size_t pageSize = 0;
+    unsigned hits = 0;
+};
+
+AccessHookState* activeReadHook = nullptr;
+AccessHookState* activeWriteHook = nullptr;
+
+void TestReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeReadHook || bytes == 0) return;
+    if (address < activeReadHook->targetEnd && address + bytes > activeReadHook->targetStart) {
+        ++activeReadHook->hits;
+        GuardedPage::Protect(activeReadHook->page, activeReadHook->pageSize, true, true);
+    }
+}
+
+void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!activeWriteHook || bytes == 0) return;
+    if (address < activeWriteHook->targetEnd && address + bytes > activeWriteHook->targetStart) {
+        ++activeWriteHook->hits;
+        GuardedPage::Protect(activeWriteHook->page, activeWriteHook->pageSize, true, true);
+    }
+}
+
+void GuestPointers(const Key& key) {
+    GuardedPage guard;
+    GuardedPage scratch;
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); } catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+
+    auto* guardCtx = reinterpret_cast<EvpMdContext*>(guard.Guard());
+    auto** guardPctx = reinterpret_cast<void**>(guard.Guard());
+    auto* guardMd = reinterpret_cast<const EvpMd*>(guard.Guard());
+    void* guardKey = guard.Guard();
+
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(guardCtx, nullptr, EVP_sha256_nid_postfix(), nullptr, key.pkey);
+    }), "guard context rejects init");
+    Require(References(key) == 1, "guard context takes no key reference");
+
+    EvpMdContext context {};
+    EVP_MD_CTX_init_nid_postfix(&context);
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, guardPctx, EVP_sha256_nid_postfix(), nullptr, key.pkey);
+    }), "guard pctx rejects init");
+    Require(context.pkeyContext == nullptr && References(key) == 1, "guard pctx leaks no key context");
+
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, nullptr, guardMd, nullptr, key.pkey);
+    }), "guard md rejects init");
+    Require(context.pkeyContext == nullptr && References(key) == 1, "guard md leaks no key context");
+
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, nullptr, EVP_sha256_nid_postfix(), nullptr, guardKey);
+    }), "guard pkey rejects init");
+    Require(context.pkeyContext == nullptr, "guard pkey leaves context clean");
+
+    context.pkeyContext = guard.Guard();
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, nullptr, EVP_sha256_nid_postfix(), nullptr, key.pkey);
+    }), "guard existing pkeyContext rejects init");
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(&context, nullptr, 0);
+    }), "guard existing pkeyContext rejects final");
+    context.pkeyContext = nullptr;
+
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(guardCtx, nullptr, 0);
+    }), "guard context rejects final");
+
+    auto* roCtx = reinterpret_cast<EvpMdContext*>(scratch.Base());
+    std::memset(roCtx, 0, sizeof(*roCtx));
+    auto** roPctx = reinterpret_cast<void**>(scratch.Base() + 128);
+    *roPctx = reinterpret_cast<void*>(std::uintptr_t{0x1234});
+    auto* roKey = reinterpret_cast<PkeyHeader*>(scratch.Base() + 256);
+    std::memcpy(roKey, key.pkey, sizeof(PkeyHeader));
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), true, false);
+
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(roCtx, nullptr, EVP_sha256_nid_postfix(), nullptr, key.pkey);
+    }), "read-only context rejects init");
+    Require(References(key) == 1, "read-only context takes no key reference");
+
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, roPctx, EVP_sha256_nid_postfix(), nullptr, key.pkey);
+    }), "read-only pctx rejects init");
+    Require(context.pkeyContext == nullptr && *roPctx == reinterpret_cast<void*>(std::uintptr_t{0x1234}) && References(key) == 1,
+        "read-only pctx leaves context and pctx unchanged");
+
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, nullptr, EVP_sha256_nid_postfix(), nullptr, roKey);
+    }), "read-only pkey rejects init");
+    Require(context.pkeyContext == nullptr, "read-only pkey leaves context clean");
+
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), true, true);
+
+    const auto validSig = Bytes(Sha256Signature);
+    void* pctx = nullptr;
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, &pctx, EVP_sha256_nid_postfix(), nullptr, key.pkey) == 1, "valid init");
+    Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1, "valid update");
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), validSig.size());
+    }), "guard signature rejects final");
+    std::memcpy(guard.Guard() - 16, validSig.data(), 16);
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard() - 16, validSig.size());
+    }), "straddling signature rejects final");
+
+    std::memcpy(scratch.Base(), validSig.data(), validSig.size());
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), false, false);
+    AccessHookState readState{
+        reinterpret_cast<std::uintptr_t>(scratch.Base()),
+        reinterpret_cast<std::uintptr_t>(scratch.Base()) + validSig.size(),
+        scratch.Base(),
+        scratch.Size(),
+        0,
+    };
+    activeReadHook = &readState;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&TestReadHook);
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, scratch.Base(), validSig.size()) == 1, "trapped signature verifies");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    activeReadHook = nullptr;
+    Require(readState.hits == 1, "trapped signature resolves read hook once");
+    Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after signature tests");
+
+    auto** watchedPctx = reinterpret_cast<void**>(scratch.Base());
+    *watchedPctx = nullptr;
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), true, false);
+    AccessHookState writeState{
+        reinterpret_cast<std::uintptr_t>(watchedPctx),
+        reinterpret_cast<std::uintptr_t>(watchedPctx) + sizeof(void*),
+        scratch.Base(),
+        scratch.Size(),
+        0,
+    };
+    activeWriteHook = &writeState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, watchedPctx, EVP_sha256_nid_postfix(), nullptr, key.pkey) == 1, "watched pctx init");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+    Require(writeState.hits >= 1 && *watchedPctx == context.pkeyContext && *watchedPctx != nullptr, "watched pctx written");
+    Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1, "update before wrong-length guard signature");
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), validSig.size() - 1) == 0,
+        "wrong short signature length returns 0 without reading guard signature");
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), validSig.size() + 1000000) == 0,
+        "wrong oversized signature length returns 0 without reading guard signature");
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, guard.Guard(), (std::size_t {1} << 32) + validSig.size()) == 0,
+        "narrowed 32-bit-wrapped signature length returns 0 without reading guard signature");
+    Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after watched pctx");
+
+    auto* guestDigest = reinterpret_cast<EvpMd*>(scratch.Base());
+    *guestDigest = *EVP_sha256_nid_postfix();
+    void* mutablePctx = nullptr;
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, &mutablePctx, guestDigest, nullptr, key.pkey) == 1,
+        "init with guest copy of digest succeeds");
+    Require(context.digest != guestDigest, "init stores host-side digest snapshot in digest context");
+    guestDigest->type = 999999;
+    guestDigest->mdSize = 999999;
+    guestDigest->contextSize = -1;
+    guestDigest->init = nullptr;
+    guestDigest->update = nullptr;
+    guestDigest->finalize = nullptr;
+    guestDigest->copy = nullptr;
+    guestDigest->cleanup = nullptr;
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), false, false);
+    Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1,
+        "update succeeds after guest digest page is corrupted and protected");
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(validSig.data()), validSig.size()) == 1,
+        "final uses retained validated host digest snapshot after guest digest mutation and protection");
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), true, true);
+    *guestDigest = *EVP_sha384_nid_postfix();
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, nullptr, guestDigest, nullptr, nullptr) == 1,
+        "re-init with second guest digest succeeds");
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), false, false);
+    Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1,
+        "update after re-init with protected second guest digest succeeds");
+    const auto sha384Sig = Bytes(Sha384Signature);
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(sha384Sig.data()), sha384Sig.size()) == 1,
+        "final after re-init uses second host digest snapshot");
+    const EvpMd* savedContextDigest = context.digest;
+    context.digest = guardMd;
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(sha384Sig.data()), sha384Sig.size());
+    }), "final rejects tampered unreadable EvpMdContext digest");
+    context.digest = savedContextDigest;
+    auto* rsaPkeyCtx = static_cast<PkeyContext*>(mutablePctx);
+    auto* rsaData = static_cast<RsaPkeyContext*>(rsaPkeyCtx->data);
+    Require(rejectsKeepingErrno([&] {
+        PkeyContextControl_nid_no_patch(rsaPkeyCtx, -1, 1 << 4, 1, 0, guard.Guard());
+    }), "PkeyContextControl rejects unreadable digest");
+    rsaData->digest = guardMd;
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(sha384Sig.data()), sha384Sig.size());
+    }), "final rejects tampered unreadable RsaPkeyContext digest");
+    Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup succeeds while guest digest page remains protected");
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), true, true);
+    context.digest = guardMd;
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, nullptr, EVP_sha256_nid_postfix(), nullptr, key.pkey);
+    }), "init rejects tampered unreadable existing EvpMdContext digest");
+    context.digest = nullptr;
+    Require(References(key) == 1, "guest pointer checks leave one key reference");
+}
 
 void OcspSingleStatusFieldReads() {
     {
@@ -529,6 +762,7 @@ int main(int argc, char** argv) {
     MissingOrForeignState(key);
     CopyAndCleanup(key);
     OcspSingleStatusFieldReads();
+    GuestPointers(key);
     ReleaseKey(key);
     return 0;
 }

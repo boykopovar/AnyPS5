@@ -40,11 +40,7 @@ int APS5_VABI sceOpusDecCancel(void* argument1) {
 }
 
 int APS5_VABI sceOpusDecCreate(void* argument1, std::int32_t argument2, std::int32_t argument3) {
-    if (argument1 == nullptr) return static_cast<int>(ErrorBase);
-    if (argument2 != 8000 && argument2 != 12000 && argument2 != 16000 && argument2 != 24000 && argument2 != 48000) return static_cast<int>(ErrorBase + 0x2);
-    if (argument3 != 1 && argument3 != 2) return static_cast<int>(ErrorBase + 0x3);
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return library.Create(argument1, argument2, argument3);
 }
 
 int APS5_VABI sceOpusDecCtl(void* state, int request, ...) {
@@ -126,14 +122,9 @@ int CheckMultistreamDecode(const void* state, const void* data, std::uint32_t by
 
 extern "C" {
 
-int APS5_VABI sceOpusMultistreamDecInitialize(std::uint32_t* context) {
-    if (context == nullptr) return static_cast<int>(ErrorBase + 0x0d);
-    NotImplemented_nid_no_patch(__func__);
-}
+int APS5_VABI sceOpusMultistreamDecInitialize(std::uint32_t* context) { return library.Initialize(context); }
 
-int APS5_VABI sceOpusMultistreamDecTerminate() {
-    NotImplemented_nid_no_patch(__func__);
-}
+int APS5_VABI sceOpusMultistreamDecTerminate(const std::uint32_t* context) { return library.Terminate(context); }
 
 int APS5_VABI sceOpusMultistreamDecGetSize(std::int32_t channels, std::int32_t streams, std::int32_t coupledStreams) {
     if (channels < 1 || channels > 12) return static_cast<int>(ErrorBase + 0x03);
