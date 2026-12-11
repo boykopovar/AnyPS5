@@ -1596,11 +1596,18 @@ static void RandomDeviceReadWrite() {
             Require(failed[0].data == GuestEnodev && failed[0].fflags == 0);
             RequireFailure(Apply(kq, Change(ident, filter, EvDelete)), GuestEnoent);
         }
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteWrite)), GuestEnodev);
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteRevoke)), GuestEnodev);
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvDelete)), GuestEnoent);
         KernelEqueue eq = 0;
         Require(sceKernelCreateEqueue(&eq, "random device") == SceOk);
         Require(sceKernelAddReadEvent(eq, random, 1, nullptr) == SceEnodev);
         Require(sceKernelAddWriteEvent(eq, random, 1, nullptr) == SceEnodev);
         Require(sceKernelAddReadEvent(0, random, 1, nullptr) == SceEbadf);
+        Require(sceKernelAddFileEvent(eq, random, static_cast<int>(NoteWrite), nullptr) == SceEnodev);
+        Require(sceKernelAddFileEvent(eq, random, static_cast<int>(NoteRevoke), nullptr) == SceEnodev);
+        Require(sceKernelAddFileEvent(0, random, static_cast<int>(NoteWrite), nullptr) == SceEbadf);
+        Require(sceKernelDeleteFileEvent(eq, random) == SceEnoent);
         Require(sceKernelDeleteEqueue(eq) == SceOk);
         Require(close_nid_postfix(random) == 0);
     }
