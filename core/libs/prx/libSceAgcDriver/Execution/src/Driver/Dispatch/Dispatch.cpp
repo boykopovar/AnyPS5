@@ -794,10 +794,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             timing.Mark("capture_resources");
             compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             if ((compiledResult->groupMultiplier > 1u || compiledResult->windowSelects) && !localDevice->ComputePipelineReady(*compiledResult)) {
-                if (localDevice->CanPersistPipelineJournal()) {
-                    Graphics::RecordComputePipelineInput(invocation.Request(), request.context.memory, *compiledResult, capture.get());
-                }
                 stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
+                if (localDevice->CanPersistPipelineJournal() && !Graphics::RecordComputePipelineInput(invocation.Request(), request.context.memory, *compiledResult, capture.get())) noDispatchCache = true;
                 request.target.windowSelects = false;
                 request.target.splitWaveGroups = false;
                 request.context.memory = memory;
