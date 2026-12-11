@@ -27,6 +27,8 @@ struct BufferResource {
     std::uint32_t formattedReadMask = 0;
     bool scalar = false;
     std::uint8_t typedAlignment = 1;
+    bool dynamicAccess = false;
+    std::uint32_t staticReadExtent = 0;
 
     bool operator==(const BufferResource& other) const = default;
 };
@@ -122,6 +124,7 @@ struct ImageResource {
     bool volumeGather = false;
     std::uint32_t byElements = 0;
     std::uint32_t byComponents = 0;
+    std::uint32_t byTexelBytes = 0;
     IrBufferFormat packedFormat = IrBufferFormat::Invalid;
     std::uint32_t emulatedCompare = 0;
     std::uint32_t table = NoTable;

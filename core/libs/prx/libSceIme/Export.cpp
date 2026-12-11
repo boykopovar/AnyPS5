@@ -681,6 +681,10 @@ bool ImeCapturesKeyboard_nid_postfix() {
     return g_session.has_value() || g_textSink.load() != nullptr;
 }
 
+bool ImeCapturesHostText_nid_postfix() {
+    return g_textSink.load() != nullptr;
+}
+
 void ImeSetHostTextSink_nid_no_patch(ImeHostTextSink sink) {
     g_textSink = sink;
 }
