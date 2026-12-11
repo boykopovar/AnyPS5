@@ -773,11 +773,11 @@ bool RunRetiringTableLookup(AgcDriver::VulkanDevice& device, const GuestBlock& b
     const auto result = CompileTable(device, block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Require(Dispatch(device, result, 5) == Row(block.Texels(5)), "image table reuse: the table before a mutation waited sampled the wrong texels");
+    GuestBlock other(UnimportableBytes);
     auto before = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 7) == Row(block.Texels(7)), "image table reuse: the table used again before a mutation waited sampled the wrong texels");
     Expect(before, 1, 0, "a table used again before a mutation waited");
 
-    GuestBlock other(UnimportableBytes);
     bool retiring = false;
     bool mutationFailed = false;
     std::vector<std::uint32_t> sampled;
