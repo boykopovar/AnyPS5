@@ -1180,13 +1180,16 @@ int main() {
     Check(sceSaveDataAbort() == SaveDataErrorNotInitialized, "abort pre-init is NOT_INITIALIZED");
     Check(sceSaveDataClearProgress() == SaveDataErrorNotInitialized, "clearProgress pre-init is NOT_INITIALIZED");
     Check(sceSaveDataTerminate() == SaveDataErrorNotInitialized, "terminate pre-init is NOT_INITIALIZED");
-    Check(sceSaveDataIsMounted() == SaveDataErrorNotInitialized, "isMounted pre-init is NOT_INITIALIZED");
+    {
+        std::uint32_t preInitVal = 0xdead;
+        Check(sceSaveDataIsMounted(0, &preInitVal) == SaveDataErrorNotInitialized, "isMounted pre-init is NOT_INITIALIZED");
+    }
     Check(sceSaveDataGetMountedSaveDataCount(0, nullptr) == SaveDataErrorNotInitialized, "mounted count pre-init is NOT_INITIALIZED");
     CheckUnmountedCalls();
     Check(sceSaveDataSyncSaveDataMemory(nullptr) == static_cast<int>(0x809F0000), "null param rejected in memory sync");
     Check(sceSaveDataInitialize3(nullptr) == 0, "SaveData initializes");
     std::uint32_t mounted = 0;
-    Check(sceSaveDataIsMounted() == 0, "isMounted is 0 before any mount");
+    Check(sceSaveDataIsMounted(0, &mounted) == 0 && mounted == 0, "isMounted is 0 before any mount");
     Check(sceSaveDataGetMountedSaveDataCount(0, nullptr) == SaveDataErrorParameter, "mounted count null count is PARAMETER");
     Check(sceSaveDataGetMountedSaveDataCount(0, &mounted) == 0 && mounted == 0, "mounted count is zero before a mount");
     mounted = 0x5a5a5a5a;
@@ -1203,9 +1206,11 @@ int main() {
         mount.mount_mode = MountReadWrite | MountCreate2;
         SaveDataMountResult result{};
         Check(sceSaveDataMount3(&mount, &result) == 0, "isMounted: mounts");
-        Check(sceSaveDataIsMounted() == 1, "isMounted is 1 while a save is mounted");
+        std::uint32_t isMountedVal = 0;
+        Check(sceSaveDataIsMounted(0, &isMountedVal) == 0 && isMountedVal == 1, "isMounted writes 1 while a save is mounted");
         Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "isMounted: unmounts");
-        Check(sceSaveDataIsMounted() == 0, "isMounted is 0 after unmount");
+        isMountedVal = 0xdead;
+        Check(sceSaveDataIsMounted(0, &isMountedVal) == 0 && isMountedVal == 0, "isMounted writes 0 after unmount");
     }
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 1u, "CREATE2 of a missing save");
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 0u, "CREATE2 of an existing save");
