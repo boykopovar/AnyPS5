@@ -138,7 +138,15 @@
             "properties": {
               "library": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
               "name": { "type": "string", "pattern": "^[A-Za-z0-9_.$]{1,128}$" },
-              "calls": { "$ref": "#/$defs/positiveCount" }
+              "calls": { "$ref": "#/$defs/positiveCount" },
+              "callers": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.-]{1,64}\\+0x[0-9a-f]{1,16}$"
+                }
+              }
             }
           }
         }
