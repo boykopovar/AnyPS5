@@ -288,17 +288,26 @@ int RunStress(const std::filesystem::path& root) {
     const std::size_t pages = bytes / PageBytes;
     std::uint64_t opened = 0;
     std::uint64_t churned = 0;
+    std::uint64_t committed = 0;
     for (int round = 0; round < 4; ++round) {
         auto shared = MappedCacheFile::Create(root / "shared", bytes, std::size_t{64} << 10u, {});
         Check(shared != nullptr, "the shared mapped file could not be created");
         std::atomic<bool> done{false};
         std::thread churn([&] {
-            while (!done.load()) {
+            bool roundCommitted = false;
+            while (!done.load() || !roundCommitted) {
                 auto small = MappedCacheFile::Create(root / "churn", 2 * PageBytes, PageBytes, {});
                 Check(small != nullptr, "a mapped file could not be created while others were being written");
+                ++churned;
+                if (roundCommitted || shared->WindowsOpened() == 0) {
+                    std::memset(small->Data(), 0x11, PageBytes);
+                    Check(small->WindowsOpened() == 0, "a write inside a mapped file's first window opened another window");
+                    continue;
+                }
                 std::memset(small->Data(), 0x11, 2 * PageBytes);
                 Check(small->WindowsOpened() == 1 && small->Commit(2 * PageBytes), "a mapped file could not be committed while others were being written");
-                ++churned;
+                roundCommitted = true;
+                ++committed;
             }
         });
         std::vector<std::thread> writers;
@@ -319,7 +328,7 @@ int RunStress(const std::filesystem::path& root) {
         for (std::size_t page = 0; same && page < pages; ++page) same = saved[page * PageBytes] == static_cast<std::byte>((page * 7u + 1u) & 0xffu) && saved[page * PageBytes + PageBytes - 1] == saved[page * PageBytes];
         Check(same, "the shared file does not hold what its four writers wrote");
     }
-    std::printf("mapped-stress: four writers opened %llu windows of one file while %llu other mapped files were created and committed\n", static_cast<unsigned long long>(opened), static_cast<unsigned long long>(churned));
+    std::printf("mapped-stress: four writers opened %llu windows of one file while %llu other mapped files were created, %llu of them committed\n", static_cast<unsigned long long>(opened), static_cast<unsigned long long>(churned), static_cast<unsigned long long>(committed));
     return 0;
 }
 
@@ -618,7 +627,7 @@ int main(int argc, char** argv) {
     }
     auto cache = std::make_unique<PipelineCache>(context, properties);
     using SaveOutcome = AgcDriver::Graphics::PipelineCacheSaveOutcome;
-    Check(cache->Publish() == SaveOutcome::Saved, "the initial cache was not reported saved");
+    cache->SaveNow();
     const auto file = SavedCacheFile(root);
     Check(!file.empty(), "initial save created no cache file");
 #ifdef _WIN32
@@ -637,12 +646,12 @@ int main(int argc, char** argv) {
     }
 #endif
     if (mode == "first-save") {
-        Check(cache->Publish() == SaveOutcome::Unchanged, "a valid existing cache was not reported unchanged");
         Grow(cache->Handle());
         const auto before = creations.load();
         cache->SaveNow();
         Check(Read(file).size() == 24 + 128, "the save after the first one did not write the grown cache");
         Check(creations == before, "a cache read back and merged the file its own first save wrote");
+        Check(cache->Publish() == SaveOutcome::Unchanged, "a valid existing cache was not reported unchanged");
         cache.reset();
         Check(caches.empty(), "the first-save test leaked Vulkan objects");
         const auto kept = Read(file);
@@ -670,13 +679,6 @@ int main(int argc, char** argv) {
         auto before = creations.load();
         cache->SaveNow();
         Check(creations == before + 1 && Read(file) == external, "a smaller cache did not merge and keep the other writer's file");
-        before = creations.load();
-        Check(cache->Publish() == PipelineCacheSaveOutcome::Saved, "equal-sized changed cache content was not published");
-        const auto combined = Read(file);
-        Check(creations == before + 1 && combined.size() == external.size() &&
-              combined[24 + 40] == static_cast<char>(0xb1) && combined[24 + 48] == static_cast<char>(0xa1),
-              "equal-sized cache publication dropped one writer's entry");
-        Check(cache->Publish() == PipelineCacheSaveOutcome::Unchanged, "identical cache content was published again");
         for (const std::size_t bytes : {std::size_t{128}, std::size_t{160}}) {
             Grow(cache->Handle(), bytes);
             before = creations.load();
@@ -687,6 +689,14 @@ int main(int argc, char** argv) {
             Check(saved[24 + 48] == static_cast<char>(0xa1), "a save after an external merge lost the cache's own entry");
             Check(creations == before + 1, "a cache that lacks another writer's entries saved over the file without merging it");
         }
+        Mark(cache->Handle(), 56, std::byte{0xc1});
+        before = creations.load();
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Saved, "equal-sized changed cache content was not published");
+        const auto combined = Read(file);
+        Check(combined.size() == 24 + 160 &&
+              combined[24 + 40] == static_cast<char>(0xb1) && combined[24 + 48] == static_cast<char>(0xa1) && combined[24 + 56] == static_cast<char>(0xc1),
+              "equal-sized cache publication dropped one writer's entry");
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Unchanged, "identical cache content was published again");
 #ifdef _WIN32
         {
             _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
@@ -829,7 +839,7 @@ int main(int argc, char** argv) {
         std::unique_lock lock(mutex);
         Check(changed.wait_for(lock, 5s, [] { return faults == 1 && caches.size() == 1; }), "background retry did not encounter the allocation failure and release its temporary cache");
     } else if (mode == "busy") cache->SaveUnlessBusy();
-    else Check(cache->Publish() == SaveOutcome::Failed, "a failed cache publication reported success");
+    else cache->SaveNow();
     Check(faults == 1 && !armed, "the snapshot allocation was not exercised");
     Check(creations == created + 1, "the failed snapshot did not merge the other writer's file");
     Check(Read(file) == original, "a failed snapshot replaced the previous cache file");

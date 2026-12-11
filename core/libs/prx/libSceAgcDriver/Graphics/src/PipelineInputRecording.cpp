@@ -56,7 +56,7 @@ constexpr std::array<std::string_view, 19> NeutralSwitches{
 
 }
 
-const PipelineInputSwitches& PipelineInputCurrentSwitches() {
+const PipelineInputSwitches& CurrentPipelineInputSwitches() {
     static const auto switches = [] {
         PipelineInputSwitches found;
         const auto add = [&](std::string_view name) {
@@ -115,10 +115,21 @@ struct CapturedStage {
     InputRequest request;
 };
 
+struct CopiedStage {
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> object;
+    InputRequest request;
+};
+
 struct RegisteredInput {
     std::weak_ptr<const ShaderRecompiler::RecompileResult> object;
     std::weak_ptr<const PipelineInputRequest> request;
     std::size_t bytes;
+    PipelineInputSubstitution substitution = PipelineInputSubstitution::None;
+};
+
+struct CapturedSource {
+    std::weak_ptr<const ShaderRecompiler::RecompileResult> source;
+    std::weak_ptr<const ShaderRecompiler::RecompileResult> recorded;
 };
 
 struct InputStoreStamp {
@@ -135,6 +146,7 @@ using RequestKey = std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, st
 using GraphicsInputRequests = std::array<std::optional<RequestKey>, static_cast<std::size_t>(ShaderRecompiler::ShaderStage::Mesh) + 1u>;
 struct GraphicsInputKey {
     GraphicsInputRequests requests;
+    std::array<bool, std::tuple_size_v<GraphicsInputRequests>> copied{};
     std::array<VkColorComponentFlags, 8> writeMasks{};
     std::array<std::array<std::uint32_t, 3>, 8> colorExports{};
     std::uint64_t recipe = 0;
@@ -142,16 +154,22 @@ struct GraphicsInputKey {
     auto operator<=>(const GraphicsInputKey&) const = default;
 };
 
-using RecordedGraphicsInputs = std::map<GraphicsInputKey, std::shared_ptr<std::atomic<std::uint64_t>>>;
+struct RecordedGraphicsInputs {
+    std::map<GraphicsInputKey, std::shared_ptr<std::atomic<std::uint64_t>>> publications;
+    std::uint64_t checkedStore = 0;
+};
 
 struct StageInputs {
     std::mutex mutex;
     std::unordered_map<const ShaderRecompiler::RecompileResult*, RegisteredInput> entries;
+    std::unordered_map<const ShaderRecompiler::RecompileResult*, CapturedSource> sources;
     std::size_t pruneAt = 4096;
     std::map<std::weak_ptr<Pipeline>, RecordedGraphicsInputs, std::owner_less<>> graphics;
     std::chrono::steady_clock::time_point nextStoreCheck;
+    std::uint64_t storeChecks = 0;
     InputStoreStamp observedStore;
     std::uint64_t storeGeneration = GraphicsWriteFailed + 1;
+    std::uint32_t localWrites = 0;
 };
 
 StageInputs& registeredInputs() {
@@ -180,6 +198,20 @@ struct InputWriteResult {
 
 InputWriteResult writeInputs(std::span<const InputRequest> requests, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics,
                             const SetPipelineInputGeneration& setTarget) {
+    struct LocalWrite {
+        LocalWrite() {
+            auto& registered = registeredInputs();
+            std::lock_guard lock(registered.mutex);
+            ++registered.localWrites;
+        }
+        ~LocalWrite() {
+            auto& registered = registeredInputs();
+            std::lock_guard lock(registered.mutex);
+            --registered.localWrites;
+        }
+        LocalWrite(const LocalWrite&) = delete;
+        LocalWrite& operator=(const LocalWrite&) = delete;
+    } localWrite;
     using ComputeKey = std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>;
     const auto requestKey = [](const PipelineInputRequest& request) {
         return RequestKey{request.id, request.stage, request.sourceVersion, request.output};
@@ -194,6 +226,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         std::optional<std::filesystem::file_time_type> stamp;
         std::uint64_t size = 0;
         std::uint64_t validBytes = 0;
+        const char* rejected = nullptr;
         std::optional<std::uint64_t> generation;
     };
     static Index& index = *new Index;
@@ -206,28 +239,37 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     const auto stamp = disk.modified;
     const auto storedGeneration = index.size == size && index.stamp == stamp && index.generation && size >= EncodePipelineInputsHeader().size() ?
         ReadPipelineInputsGeneration(path) : std::nullopt;
+    if (index.rejected && index.size == size && index.stamp == stamp) {
+        if (index.generation) setTarget(*index.generation);
+        throw std::runtime_error(index.rejected);
+    }
     if (index.size != size || index.stamp != stamp || (storedGeneration && storedGeneration != index.generation)) {
         observeInputStore(path, disk, true);
         Index current;
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
             current.requests.insert(requestKey(entry));
             if (entry.sourceVersion == sourceVersion) ++current.requestsByModule[entry.output];
-        });
-        if (previous.headerValid) setTarget(previous.generation);
-        if (previous.present && !previous.headerValid && !previous.repairableHeader) {
-            throw std::runtime_error("could not read a compatible pipeline input store");
-        }
-        if (previous.recordErrors) {
-            throw std::runtime_error("the pipeline input store contains incompatible or malformed records");
-        }
-        for (const auto& entry : previous.compute) {
-            current.compute.emplace(entry.id, entry.output, entry.pushConstants);
-            current.computePipelines.emplace(entry.output, entry.pushConstants);
-        }
-        for (const auto& entry : previous.graphics) {
+        }, [&](const PipelineInputGraphics& entry) {
             const auto recipe = PipelineInputRecipeId(entry.recipe);
             current.graphics.emplace(entry.id, recipe);
             ++current.graphicsByRecipe[recipe];
+        });
+        const auto reject = [&](const char* reason) {
+            index = Index{};
+            index.size = size;
+            index.stamp = stamp;
+            index.rejected = reason;
+            if (previous.headerValid) index.generation = previous.generation;
+            throw std::runtime_error(reason);
+        };
+        if (previous.headerValid) setTarget(previous.generation);
+        if (previous.present && !previous.headerValid && !previous.repairableHeader) {
+            reject("could not read a compatible pipeline input store");
+        }
+        if (previous.recordErrors) reject("the pipeline input store contains incompatible or malformed records");
+        for (const auto& entry : previous.compute) {
+            current.compute.emplace(entry.id, entry.output, entry.pushConstants);
+            current.computePipelines.emplace(entry.output, entry.pushConstants);
         }
         current.size = size;
         current.validBytes = previous.validBytes;
@@ -336,7 +378,7 @@ PipelineInputRequest materializedInput(const ShaderRecompiler::RecompileRequest&
     request.context.memory = memory;
     PipelineInputRequest input;
     input.stage = request.shader.stage;
-    input.switches = PipelineInputCurrentSwitches();
+    input.switches = CurrentPipelineInputSwitches();
     input.target = PipelineInputTargetFields(request.target);
     input.context = PipelineInputContextFields(request.context);
     if (capture) {
@@ -432,25 +474,61 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
         auto input = materializedInput(translated, memory, identity, capture);
         auto& registered = registeredInputs();
         std::lock_guard lock(registered.mutex);
-        const auto found = registered.entries.find(result.get());
-        const auto previous = found == registered.entries.end() ? nullptr : found->second.object.lock();
-        if (previous) {
+        const auto same = [&](const ShaderRecompiler::RecompileResult* object) -> std::shared_ptr<const ShaderRecompiler::RecompileResult> {
+            const auto found = registered.entries.find(object);
+            const auto previous = found == registered.entries.end() ? nullptr : found->second.object.lock();
+            if (!previous) return nullptr;
             const auto request = found->second.request.lock();
-            if (request && request->id == input.id && request->sourceVersion == input.sourceVersion && request->output == input.output) return previous;
+            return request && request->id == input.id && request->sourceVersion == input.sourceVersion && request->output == input.output ? previous : nullptr;
+        };
+        if (auto previous = same(result.get())) return previous;
+        if (const auto source = registered.sources.find(result.get()); source != registered.sources.end() && source->second.source.lock() == result) {
+            if (const auto copy = source->second.recorded.lock()) {
+                if (auto previous = same(copy.get())) return previous;
+            }
         }
         const auto bytes = requestBytes(input);
         const auto owner = std::make_shared<const CapturedStage>(*result, std::make_shared<const PipelineInputRequest>(std::move(input)));
         const std::shared_ptr<const ShaderRecompiler::RecompileResult> recorded(owner, &owner->object);
         if (registered.entries.size() >= registered.pruneAt) {
             std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
-            registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
+            std::erase_if(registered.sources, [](const auto& entry) { return entry.second.source.expired() || entry.second.recorded.expired(); });
+            registered.pruneAt = std::max<std::size_t>(4096u, std::max(registered.entries.size(), registered.sources.size()) * 2u);
         }
         registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, owner->request, bytes});
+        registered.sources.insert_or_assign(result.get(), CapturedSource{result, recorded});
         return recorded;
     } catch (const std::exception& error) {
         reportFailure(error.what());
         return result;
     }
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordCopiedGraphicsPipelineStage(
+    const ShaderRecompiler::RecompileResult& source, std::shared_ptr<const ShaderRecompiler::RecompileResult> copy) {
+    if (!copy || !PipelineInputsEnabled() || PipelineJournalReplaying()) return copy;
+    try {
+        auto& registered = registeredInputs();
+        std::lock_guard lock(registered.mutex);
+        const auto found = registered.entries.find(&source);
+        if (found == registered.entries.end() || found->second.object.expired()) return copy;
+        auto request = found->second.request.lock();
+        if (!request) return copy;
+        auto entry = found->second;
+        const auto owner = std::make_shared<const CopiedStage>(CopiedStage{copy, std::move(request)});
+        const std::shared_ptr<const ShaderRecompiler::RecompileResult> recorded(owner, owner->object.get());
+        entry.object = recorded;
+        entry.substitution = PipelineInputSubstitution::Copied;
+        if (registered.entries.size() >= registered.pruneAt) {
+            std::erase_if(registered.entries, [](const auto& registration) { return registration.second.object.expired(); });
+            registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
+        }
+        registered.entries.insert_or_assign(recorded.get(), std::move(entry));
+        return recorded;
+    } catch (const std::exception& error) {
+        reportFailure(error.what());
+    }
+    return copy;
 }
 
 std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result) {
@@ -478,18 +556,29 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
             auto& registered = registeredInputs();
             std::lock_guard lock(registered.mutex);
             const auto now = std::chrono::steady_clock::now();
-            const bool checkStore = now >= registered.nextStoreCheck;
+            const bool checkStore = now >= registered.nextStoreCheck && registered.localWrites == 0;
             if (checkStore) {
                 const auto stamp = inputStoreStamp(PipelineInputsPath());
-                if (registered.observedStore != stamp) {
+                const bool changed = registered.observedStore != stamp;
+                if (changed) {
                     ++registered.storeGeneration;
                     registered.observedStore = stamp;
                 }
                 std::erase_if(registered.graphics, [](const auto& entry) { return entry.first.expired(); });
+                if (changed) {
+                    for (auto& [owner, inputs] : registered.graphics) {
+                        std::erase_if(inputs.publications, [&](const auto& entry) {
+                            const auto generation = entry.second->load(std::memory_order_acquire);
+                            return generation != GraphicsWritePending && generation != registered.storeGeneration;
+                        });
+                    }
+                }
+                ++registered.storeChecks;
                 registered.nextStoreCheck = now + std::chrono::milliseconds(250);
             }
             GraphicsInputKey key;
             std::array<InputRequest, std::tuple_size_v<GraphicsInputRequests>> captured;
+            std::array<PipelineInputSubstitution, std::tuple_size_v<GraphicsInputRequests>> substitutions{};
             key.recipe = ShaderRecompiler::HashBytes(input.recipe);
             if (shaders.size() > key.requests.size() || state.blends.size() > key.writeMasks.size() ||
                 state.colors.size() > key.colorExports.size()) {
@@ -512,6 +601,8 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 captured[index] = found->second.request.lock();
                 if (const auto& request = captured[index]) {
                     key.requests[index].emplace(request->id, request->stage, request->sourceVersion, request->output);
+                    substitutions[index] = found->second.substitution;
+                    key.copied[index] = substitutions[index] != PipelineInputSubstitution::None;
                 }
             }
             auto& recorded = registered.graphics[pipeline];
@@ -519,8 +610,11 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 const auto generation = publication->load(std::memory_order_acquire);
                 return generation == GraphicsWritePending || generation == registered.storeGeneration;
             };
-            if (checkStore) std::erase_if(recorded, [&](const auto& entry) { return !current(entry.second); });
-            if (const auto found = recorded.find(key); found != recorded.end() && current(found->second)) return;
+            if (recorded.checkedStore != registered.storeChecks) {
+                std::erase_if(recorded.publications, [&](const auto& entry) { return !current(entry.second); });
+                recorded.checkedStore = registered.storeChecks;
+            }
+            if (const auto found = recorded.publications.find(key); found != recorded.publications.end() && current(found->second)) return;
             write = std::make_shared<GraphicsWrite>();
             input.stages.reserve(shaders.size());
             requests.reserve(shaders.size());
@@ -535,6 +629,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 if (stage.Generated()) stage.parameters = generatorParameters(context, state);
                 else if (request) {
                     stage.request = request->id;
+                    stage.substitution = substitutions[index];
                     requests.push_back(std::move(captured[index]));
                 } else return;
                 for (const auto& constant : shader.program->specialization) stage.specialization.emplace_back(constant.id, constant.value);
@@ -545,7 +640,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 auto expected = GraphicsWritePending;
                 publication->compare_exchange_strong(expected, GraphicsWriteFailed, std::memory_order_release, std::memory_order_relaxed);
             });
-            recorded.insert_or_assign(key, publication);
+            recorded.publications.insert_or_assign(key, publication);
         }
         for (auto& stage : recipe.stages) stage.identity = {};
         input.id = GraphicsPipelineInputId(input.stages, EncodeGraphicsPipelineRecipe(recipe));
