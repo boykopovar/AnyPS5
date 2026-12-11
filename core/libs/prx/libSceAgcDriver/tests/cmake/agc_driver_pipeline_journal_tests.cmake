@@ -2,6 +2,8 @@ target_include_directories(agc_driver_pipeline_journal_tests PRIVATE $<TARGET_PR
 target_link_libraries(agc_driver_pipeline_journal_tests PRIVATE ${CMAKE_DL_LIBS})
 if(BUILD_TESTING)
     set_tests_properties(agc_driver_pipeline_journal PROPERTIES TIMEOUT 240)
+    add_test(NAME agc_driver_pipeline_journal_fingerprint COMMAND agc_driver_pipeline_journal_tests --fingerprint)
+    set_tests_properties(agc_driver_pipeline_journal_fingerprint PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_pipeline_journal_undecodable_module COMMAND agc_driver_pipeline_journal_tests --undecodable-module)
     add_test(NAME agc_driver_compute_pipeline_background_fallback COMMAND agc_driver_pipeline_journal_tests --background-fallback)
     set_tests_properties(agc_driver_compute_pipeline_background_fallback PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
