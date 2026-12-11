@@ -773,7 +773,7 @@ bool ProvedByIndex(ShaderResources& resources, std::span<const CompiledShader> s
 }
 
 template <typename Change>
-void ProveKeyChange(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, Change change, const std::string& what, std::size_t rebuiltTextures = 2, bool indexed = false) {
+void ProveKeyChange(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, Change change, const std::string& what, std::size_t rebuiltTextures = 2, bool indexed = false, bool depthSettles = false) {
     const CompiledShader shader{ShaderStage::Compute, &program, 0};
     const auto context = device.graphicsContext();
     AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -784,6 +784,11 @@ void ProveKeyChange(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Rec
         Require(resources->SampledTextures().size() == 1u, "image table variants: the 1_5_5_5 variants did not share one texture before " + what);
         if (!indexed) {
             ShaderResources::ProofReport report;
+            if (depthSettles) {
+                // A depth surface registered after the set was built moves the depth serial, and the fast proof leaves a texture
+                // under a depth surface to the full walk until that walk has seen the serial (#27171): exactly one walk, then fast.
+                Require(resources->Revalidate(shader, &report) && report.path == ShaderResources::ProofPath::Full, "image table variants: the set whose 1_5_5_5 variants share one texture under a newer depth surface did not take one full walk before " + what);
+            }
             Require(resources->Revalidate(shader, &report) && report.path == ShaderResources::ProofPath::Fast, "image table variants: the set whose 1_5_5_5 variants share one texture did not take the fast proof before " + what);
         }
     }
@@ -824,7 +829,7 @@ void RunCachedWideTail(AgcDriver::VulkanDevice& device, const GuestBlock& block)
     SetSpanningRecords(block, narrowKeys, wideKeys);
     std::fill_n(block.KeyBytes(), wideKeys, std::uint8_t{0x40});
     AgcDriver::Graphics::DepthSurfaceView(device.graphicsContext(), AgcDriver::Graphics::DepthTarget{AddressOf(block.Texels(Compressed)), 0, {Narrow, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0});
-    ProveKeyChange(device, TableProgram(SpanningEntries(block, false)), [&] { std::fill_n(block.KeyBytes() + narrowKeys, wideKeys - narrowKeys, std::uint8_t{0xff}); }, "the wide borrower's key tail past the narrow representative's 0001 clear became uncompressed");
+    ProveKeyChange(device, TableProgram(SpanningEntries(block, false)), [&] { std::fill_n(block.KeyBytes() + narrowKeys, wideKeys - narrowKeys, std::uint8_t{0xff}); }, "the wide borrower's key tail past the narrow representative's 0001 clear became uncompressed", 2, false, true);
     AgcDriver::Graphics::ClearDepthSurfaces(device.Device());
 }
 
