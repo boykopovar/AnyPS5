@@ -94,6 +94,12 @@ void RunAnyIndex() {
     }
 }
 
+void RunInvalidLength() {
+    constexpr int expectedError = -2144993274;
+    Require(sceAudioOutOpen(0, 0, 0, 0, 48000, 1) == expectedError, "length 0 did not return SCE_AUDIO_OUT_ERROR_INVALID_SIZE");
+    Require(opened == 0, "a zero length opened an audio device");
+}
+
 void RunInvalidSampleRate() {
     constexpr int expectedError = -2144993272;
     Require(sceAudioOutOpen(0, 0, 0, 512, 0, 0) == expectedError, "sample rate 0 did not return SCE_AUDIO_OUT_ERROR_INVALID_PARAM");
@@ -107,6 +113,8 @@ extern "C" Uint32 SDLCALL SDL_WasInit(Uint32) { return SDL_INIT_AUDIO; }
 extern "C" int SDLCALL SDL_GetNumAudioDevices(int) { return 1; }
 extern "C" const char* SDLCALL SDL_GetAudioDeviceName(int, int) { return "Main speakers"; }
 extern "C" int SDLCALL SDL_GetAudioDeviceSpec(int, int, SDL_AudioSpec* spec) { *spec = {}; spec->channels = 2; return 0; }
+extern "C" int SDLCALL SDL_GetDefaultAudioInfo(char**, SDL_AudioSpec*, int) { return -1; }
+extern "C" void SDLCALL SDL_free(void*) {}
 extern "C" const char* SDLCALL SDL_GetCurrentAudioDriver() { return "dummy"; }
 extern "C" const char* SDLCALL SDL_GetError() { return "test error"; }
 extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char* name, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int) {
@@ -140,6 +148,7 @@ int main(int argc, char** argv) {
         else if (mode == "virtual_overflow") RunVirtualOverflow();
         else if (mode == "invalid_format") RunInvalidFormat();
         else if (mode == "invalid_sample_rate") RunInvalidSampleRate();
+        else if (mode == "invalid_length") RunInvalidLength();
         else if (mode == "any_index") RunAnyIndex();
         else Require(false, "invalid buffer size mode");
         std::puts("audio out buffer size tests passed");

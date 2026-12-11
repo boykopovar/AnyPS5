@@ -228,14 +228,14 @@ int APS5_VABI inflateEnd_nid_postfix(GuestZStream* stream) {
 }
 
 int APS5_VABI uncompress_nid_postfix(std::uint8_t* destination, std::uint64_t* destinationLength, const std::uint8_t* source, std::uint64_t sourceLength) {
-    if (!destinationLength) throw std::runtime_error("uncompress: null destination length");
+    if (!destinationLength) GuestFault_nid_no_patch(__func__);
     std::uint8_t probe = 0;
     std::uint64_t left = 0;
     {
         const int savedErrno = errno;
         const bool copiedIn = GuestCopyIn_nid_no_patch(&left, destinationLength, sizeof(left));
         errno = savedErrno;
-        if (!copiedIn) throw std::runtime_error("uncompress: unreadable destination length");
+        if (!copiedIn) GuestFault_nid_no_patch(__func__);
     }
     std::uint64_t remaining = sourceLength;
     std::uint8_t* output = destination;
@@ -244,7 +244,7 @@ int APS5_VABI uncompress_nid_postfix(std::uint8_t* destination, std::uint64_t* d
         const int savedErrno = errno;
         const bool copiedOut = GuestCopyOut_nid_no_patch(destinationLength, &zero, sizeof(zero));
         errno = savedErrno;
-        if (!copiedOut) throw std::runtime_error("uncompress: unwritable destination length");
+        if (!copiedOut) GuestFault_nid_no_patch(__func__);
     } else {
         left = 1;
         output = &probe;
@@ -269,12 +269,10 @@ int APS5_VABI uncompress_nid_postfix(std::uint8_t* destination, std::uint64_t* d
         produced += space - stream.avail_out;
     } while (result == Z_OK);
     if (output != &probe) {
-        const int savedErrno = errno;
         const bool copiedOut = GuestCopyOut_nid_no_patch(destinationLength, &produced, sizeof(produced));
-        errno = savedErrno;
         if (!copiedOut) {
             inflateEnd(&stream);
-            throw std::runtime_error("uncompress: unwritable destination length");
+            GuestFault_nid_no_patch(__func__);
         }
     } else if (produced && result == Z_BUF_ERROR) left = 1;
     const std::uint64_t unused = left + stream.avail_out;

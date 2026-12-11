@@ -1,5 +1,6 @@
 #include "prx/libSceGnmDriver/include/Api.hpp"
 #include "prx/libSceGnmDriverForNeoMode/include/InitSequences.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -13,11 +14,50 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
 constexpr std::uint32_t Untouched = 0xdeadbeefu;
 constexpr std::int32_t SupportNeoMode = 0x00800000;
+
+class StraddlingBuffer {
+public:
+    static constexpr std::size_t Half = 0x10000;
+    StraddlingBuffer() {
+#ifdef _WIN32
+        base_ = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Half * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        DWORD previous = 0;
+        if (!base_ || !VirtualProtect(base_ + Half, Half, PAGE_NOACCESS, &previous)) throw std::runtime_error("could not map a straddling buffer");
+#else
+        void* mapped = mmap(nullptr, Half * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED) throw std::runtime_error("could not map a straddling buffer");
+        base_ = static_cast<std::uint8_t*>(mapped);
+        if (mprotect(base_ + Half, Half, PROT_NONE) != 0) throw std::runtime_error("could not protect a straddling buffer");
+#endif
+    }
+    ~StraddlingBuffer() {
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, Half * 2);
+#endif
+    }
+    StraddlingBuffer(const StraddlingBuffer&) = delete;
+    StraddlingBuffer& operator=(const StraddlingBuffer&) = delete;
+    std::uint32_t* Words(std::size_t writable) {
+        auto* words = reinterpret_cast<std::uint32_t*>(base_ + Half) - writable;
+        std::fill(words, words + writable, Untouched);
+        return words;
+    }
+
+private:
+    std::uint8_t* base_ = nullptr;
+};
 
 constexpr std::array<std::uint32_t, 12> ClearState{
     0xc0012800u, 0x80000000u, 0x80000000u, 0xc0001200u, 0, 0xc0055800u, 0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10,
@@ -73,6 +113,12 @@ void CheckState(const std::array<std::uint32_t, Words>& state, const std::string
     words.fill(Untouched);
     Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(words.data() + 1, 0x101) == 0x100, mode + ": a longer buffer did not get 256 dwords");
     Require(words.back() == Untouched, mode + ": a longer buffer was written past 256 dwords");
+    Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(nullptr, 0x100) == static_cast<std::uint32_t>(-1), mode + ": a null buffer was accepted");
+    Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), 0x100) == static_cast<std::uint32_t>(-1), mode + ": an unwritable buffer was accepted");
+    StraddlingBuffer straddling;
+    auto* partial = straddling.Words(0x40);
+    Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(partial, 0x100) == static_cast<std::uint32_t>(-1), mode + ": a partly unwritable buffer was accepted");
+    Require(std::all_of(partial, partial + 0x40, [](std::uint32_t word) { return word == Untouched; }), mode + ": a partly unwritable buffer was written");
 }
 
 void Put32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
@@ -123,17 +169,16 @@ void WriteParamSfo(const std::filesystem::path& directory, std::int32_t attribut
     Require(static_cast<bool>(file), "cannot write the param.sfo fixture");
 }
 
-int RunSelf(const char* program, std::string_view mode, const std::filesystem::path& directory) {
-    const std::string arguments = "\"" + std::string(program) + "\" " + std::string(mode) + " \"" + directory.string() + "\"";
+int RunSelf(const std::filesystem::path& program, std::string_view mode, const std::filesystem::path& directory) {
 #ifdef _WIN32
-    const std::string command = "\"" + arguments + "\"";
+    const std::wstring arguments = L"\"" + program.native() + L"\" " + std::filesystem::path(mode).native() + L" \"" + directory.native() + L"\"";
+    return _wsystem((L"\"" + arguments + L"\"").c_str());
 #else
-    const std::string command = arguments;
+    return std::system(("\"" + program.string() + "\" " + std::string(mode) + " \"" + directory.string() + "\"").c_str());
 #endif
-    return std::system(command.c_str());
 }
 
-int Child(std::string_view mode, const char* directory) {
+int Child(std::string_view mode, const std::filesystem::path& directory) {
     std::filesystem::current_path(directory);
     if (mode == "--base") {
         CheckState(BaseState, "base mode");
@@ -164,7 +209,7 @@ int Child(std::string_view mode, const char* directory) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 3) return Child(argv[1], argv[2]);
+        if (argc == 3) return Child(argv[1], ArgumentPath(argv, 2));
         const auto root = std::filesystem::temp_directory_path() / ("gnm_default_state_200_" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(root);
         const struct {
@@ -183,7 +228,7 @@ int main(int argc, char** argv) {
             const auto directory = root / test.name;
             std::filesystem::create_directories(directory);
             if (test.paramSfo) WriteParamSfo(directory, test.attribute);
-            if (RunSelf(argv[0], test.mode, directory) != 0) {
+            if (RunSelf(ArgumentPath(argv, 0), test.mode, directory) != 0) {
                 std::fprintf(stderr, "Gnm default state 200: case failed: %s\n", test.name);
                 failed = 1;
             }
