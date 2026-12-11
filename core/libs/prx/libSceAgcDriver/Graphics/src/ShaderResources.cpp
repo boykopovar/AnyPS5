@@ -1440,6 +1440,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             // Unwritten pages need no comparison; partially resident textures compare only committed
             // pages. The compare goes through the flush hook: it waits for recorded work over the
             // surface (counted, and named for the [hooksync] line).
+            bool precomparedUsed = false;
             const auto equalsCommitted = [&] {
                 const bool digested = !it->slabs.has_value() && it->digests.size() == GuestMemory::DigestPages(address, bytes) && !it->digests.empty();
                 if (!digested && (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty())) return false;
@@ -1450,6 +1451,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                     GuestMemory::FlushGpuWrites(address, bytes);
                     if (digested) counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
                     counters.precompareUsed.fetch_add(1, std::memory_order_relaxed);
+                    precomparedUsed = true;
                     return *known;
                 }
                 if (!digested) return GuestMemory::EqualsCommitted(address, it->bytes);
@@ -1469,7 +1471,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted()) {
                 it->generation = snapshotGeneration;
                 it->committed = std::move(committed);
-                it->untracked = untracked;
+                it->untracked = precomparedUsed ? std::array<std::uint64_t, 4>{} : untracked;
                 touchTexture(cache, it);
                 LookupRecord record{it->texture.get(), resource, guestBytes, *keys, generation, nullptr};
                 if (generation == 0 && it->committed.has_value()) {
