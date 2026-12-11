@@ -565,7 +565,8 @@ bool SetEntryIssuers(LibreSsl3X509Crl* crl) {
                 crl->flags |= InvalidFlag;
                 return true;
             }
-            LibreSsl3Stack* decoded = DecodeCertificateIssuers(&ExtensionAt(*entry->extensions, issuerPosition));
+            std::unique_ptr<LibreSsl3Stack, void (*)(void*)> decoded(
+                DecodeCertificateIssuers(&ExtensionAt(*entry->extensions, issuerPosition)), FreeIssuerNames);
             if (!decoded) {
                 crl->flags |= InvalidFlag;
                 return true;
@@ -573,18 +574,16 @@ bool SetEntryIssuers(LibreSsl3X509Crl* crl) {
             if (!crl->issuers) {
                 crl->issuers = reinterpret_cast<const LibreSsl3Stack*>(sk_new_nid_postfix(nullptr));
                 if (!crl->issuers) {
-                    FreeIssuerNames(decoded);
                     PutError(AuxError);
                     return false;
                 }
             }
             if (!sk_push_nid_postfix(
-                    const_cast<LibreSslStack*>(reinterpret_cast<const LibreSslStack*>(crl->issuers)), decoded)) {
-                FreeIssuerNames(decoded);
+                    const_cast<LibreSslStack*>(reinterpret_cast<const LibreSslStack*>(crl->issuers)), decoded.get())) {
                 PutError(AuxError);
                 return false;
             }
-            current = decoded;
+            current = decoded.release();
         }
         entry->issuer = current;
         int position = -1;
@@ -1394,18 +1393,18 @@ void PutNestedErrors(int count) {
     for (int index = 0; index < count; ++index) PutError(NestedAsn1Error);
 }
 
-bool ReadIdentifier(std::span<const unsigned char> input, unsigned char& identifier, std::uint64_t& number,
+bool ReadIdentifier(std::span<const unsigned char> input, unsigned char& identifier, std::uint32_t& number,
     std::size_t& headerLength) {
     if (input.empty()) return false;
     identifier = input[0];
-    number = static_cast<std::uint64_t>(identifier & TagNumberMask);
+    number = static_cast<std::uint32_t>(identifier & TagNumberMask);
     headerLength = 1;
     if (number == TagNumberMask) {
         number = 0;
         for (;;) {
             if (headerLength == input.size()) return false;
             const unsigned char octet = input[headerLength++];
-            if (number > MaxTagNumberBeforeShift) return false;
+            if (number > (std::numeric_limits<std::uint32_t>::max() >> 7)) return false;
             number = (number << 7) | (octet & 0x7f);
             if (!(octet & 0x80)) break;
         }
@@ -1447,10 +1446,6 @@ bool ReadLength(std::span<const unsigned char> input, unsigned char identifier, 
         }
         decoded = 0;
         for (; count != 0; --count) decoded = (decoded << 8) | input[headerLength++];
-        if (decoded > MaxLength) {
-            PutError(BadObjectHeader);
-            return false;
-        }
     }
     if (decoded > input.size() - headerLength) {
         PutError(TooLong);
@@ -1463,7 +1458,7 @@ bool ReadLength(std::span<const unsigned char> input, unsigned char identifier, 
 std::unique_ptr<LibreSslGeneralName, void (*)(void*)> DecodeGeneralName(std::span<const unsigned char>& input) {
     std::unique_ptr<LibreSslGeneralName, void (*)(void*)> empty(nullptr, FreeIssuerName);
     unsigned char identifier = 0;
-    std::uint64_t number = 0;
+    std::uint32_t number = 0;
     std::size_t headerLength = 0;
     if (!ReadIdentifier(input, identifier, number, headerLength)) {
         PutError(BadObjectHeader);
@@ -1562,7 +1557,7 @@ LibreSsl3Stack* DecodeCertificateIssuers(const LibreSsl3X509Extension* extension
     if (value->length > 0 && !value->data) throw std::invalid_argument("X509_CRL: null certificateIssuer data");
     const std::span<const unsigned char> input(value->data, static_cast<std::size_t>(value->length));
     unsigned char identifier = 0;
-    std::uint64_t number = 0;
+    std::uint32_t number = 0;
     std::size_t headerLength = 0;
     if (!ReadIdentifier(input, identifier, number, headerLength)) {
         PutError(BadObjectHeader);

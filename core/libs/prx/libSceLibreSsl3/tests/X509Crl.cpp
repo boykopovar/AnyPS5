@@ -1395,7 +1395,7 @@ void TestCertificateIssuerInvalidMiddle() {
     Require(allocations.empty());
 }
 
-void RequireAuxiliaryAllocationFailures(const Bytes& der, bool allowSilentReasonMalloc, bool expectAuxError) {
+void RequireAuxiliaryAllocationFailures(const Bytes& der, bool allowSilentReasonMalloc, int expectedAuxErrors) {
     bool invalid = false;
     bool sawMallocFailure = false;
     int auxErrors = 0;
@@ -1442,15 +1442,18 @@ void RequireAuxiliaryAllocationFailures(const Bytes& der, bool allowSilentReason
     Require(completed);
     Require(invalid);
     Require(sawMallocFailure);
-    Require(expectAuxError ? auxErrors >= 1 : auxErrors == 0);
+    Require(auxErrors == expectedAuxErrors);
     Require(allocations.empty());
 }
 
 void TestCertificateIssuerAllocationFailures() {
-    RequireAuxiliaryAllocationFailures(Hex(IndirectCrlHex), true, true);
-    RequireAuxiliaryAllocationFailures(Hex(FiveNamesCrlHex), false, true);
-    RequireAuxiliaryAllocationFailures(Hex(DirectCrlHex), true, false);
-    RequireAuxiliaryAllocationFailures(Hex(FourIssuersCrlHex), false, true);
+    constexpr int OuterStackCreationAllocations = 2;
+    constexpr int OuterStackGrowthAllocations = 1;
+    RequireAuxiliaryAllocationFailures(Hex(IndirectCrlHex), true, OuterStackCreationAllocations);
+    RequireAuxiliaryAllocationFailures(Hex(FiveNamesCrlHex), false, OuterStackCreationAllocations);
+    RequireAuxiliaryAllocationFailures(Hex(DirectCrlHex), true, 0);
+    RequireAuxiliaryAllocationFailures(Hex(FourIssuersCrlHex), false,
+        OuterStackCreationAllocations + OuterStackGrowthAllocations);
 }
 
 void TestFiveNamesOneEntry() {
