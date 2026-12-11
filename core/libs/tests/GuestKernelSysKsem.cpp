@@ -175,16 +175,8 @@ void Metadata() {
     Require(Later(Status(d).st_atim, read.st_atim));
     KernelEqueue queue = 0;
     Require(sceKernelCreateEqueue(&queue, "ksem") == 0);
-    for (const bool write : {false, true}) {
-        bool threw = false;
-        try {
-            if (write) sceKernelAddWriteEvent(queue, d, 1, nullptr);
-            else sceKernelAddReadEvent(queue, d, 1, nullptr);
-        } catch (const std::exception&) {
-            threw = true;
-        }
-        Require(threw);
-    }
+    Require(sceKernelAddReadEvent(queue, d, 1, nullptr) == static_cast<int>(0x80020016));
+    Require(sceKernelAddWriteEvent(queue, d, 1, nullptr) == static_cast<int>(0x80020016));
     Require(sceKernelDeleteEqueue(queue) == 0);
     Require(ksem_destroy_nid_postfix(id) == 0);
 }

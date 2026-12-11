@@ -1,4 +1,5 @@
 #include "GraphicsTests.hpp"
+#include "AllocationCounter.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -617,7 +618,26 @@ void RunPairedSamplerTests() {
     Require(visited(0u, 64u).empty(), "an image paired with no sampler visited one");
 }
 
+#ifdef APS5_AGC_ALLOCATION_COUNT
+void RunSamplerBorderColorMessageTests() {
+    Fields fields;
+    fields.clampX = 4;
+    fields.borderColorType = 3;
+    const auto words = pack(fields);
+    const BorderColor color{0x3f000000u, 0x3e800000u, 0x3e000000u, 0x3f800000u};
+    BeginAllocationCount_nid_no_patch();
+    for (std::uint32_t index = 0; index < 64u; ++index)
+        Require(DecodeSamplerResource(words, false, false, false, &color).borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                "a border color read from the table must decode to the custom border color");
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0u, "AGC graphics: a sampler that reads its border color from the table must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
+}
+#endif
+
 void RunGuestSamplerResourceTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    RunSamplerBorderColorMessageTests();
+#endif
     RunPairedSamplerTests();
     Fields base;
     auto result = DecodeSamplerResource(pack(base));

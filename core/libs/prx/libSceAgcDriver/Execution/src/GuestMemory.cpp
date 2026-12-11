@@ -64,13 +64,13 @@
 #endif
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include <sys/mman.h>
 #endif
 #endif
 
@@ -1016,6 +1016,25 @@ MapsScan mappingAbove(std::uintptr_t cursor, HostRun& run) {
 }
 #endif
 
+#if defined(__linux__)
+bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end, bool writable) {
+    for (auto cursor = begin; cursor < end;) {
+        std::uintptr_t runEnd = end;
+        const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, end, &runEnd);
+        if (logical < 0 || (logical & PROT_READ) == 0 || (writable && (logical & PROT_WRITE) == 0)) return false;
+        cursor = runEnd > cursor && runEnd < end ? runEnd : end;
+    }
+    return true;
+}
+
+bool readTrapped(std::uintptr_t cursor, std::uintptr_t& next) {
+    std::uintptr_t runEnd = next;
+    const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, next, &runEnd);
+    if (runEnd > cursor && runEnd < next) next = runEnd;
+    return logical >= 0;
+}
+#endif
+
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
 // order, stopping early when it returns false. Returns false when the address space cannot be queried.
 template <class Emit>
@@ -1093,8 +1112,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 }
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
                 const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
-                const auto next = std::min<std::uintptr_t>(end, query.vma_end);
+                auto next = std::min<std::uintptr_t>(end, query.vma_end);
+#if defined(__linux__)
+                if (readable || !readTrapped(cursor, next)) recordRun(next, readable, writable);
+#else
                 recordRun(next, readable, writable);
+#endif
                 if (!emit(PageRun{cursor, next, readable, writable})) return true;
                 cursor = next;
                 continue;
@@ -1154,8 +1177,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             cursor = gapEnd;
             continue;
         }
-        const auto next = std::min(end, run.last);
+        auto next = std::min(end, run.last);
+#if defined(__linux__)
+        if (run.readable || !readTrapped(cursor, next)) recordRun(next, run.readable, run.writable);
+#else
         recordRun(next, run.readable, run.writable);
+#endif
         if (!emit(PageRun{cursor, next, run.readable, run.writable})) return true;
         cursor = next;
 #endif
@@ -1220,7 +1247,7 @@ bool readableWithoutQuery(std::uintptr_t address, std::size_t bytes) {
 
 // Checks that [address, address + bytes) is mapped with read (and, if asked, write) access. Returns
 // an empty string when it is, otherwise why it is not.
-bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason) {
+bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason, bool readTraps = false) {
     const TimedAccess timed(CounterVerify, bytes);
     if (onOwnLiveStack(address, bytes)) return true;
 #ifdef __linux__
@@ -1228,6 +1255,9 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 #endif
     bool accessible = true;
     const bool queried = describePages(address, bytes, [&](const PageRun& run) {
+#if defined(__linux__)
+        if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end, writable)) return true;
+#endif
         if (!run.readable) {
             accessible = false;
             if (reason != nullptr) {
@@ -1250,7 +1280,7 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 
 std::string verify(std::uintptr_t address, std::size_t bytes, bool writable) {
     std::string reason;
-    checkAccess(address, bytes, writable, &reason);
+    checkAccess(address, bytes, writable, &reason, true);
     return reason;
 }
 
@@ -4048,6 +4078,8 @@ std::atomic<void (*)(std::uint64_t, std::size_t)> readGuard{nullptr};
 std::mutex accessHookMutex;
 bool (*flushMayWait)(std::uint64_t, std::size_t) = nullptr;
 bool (*readGuardMayWait)(std::uint64_t, std::size_t) = nullptr;
+std::atomic<bool (*)(std::uint64_t, std::size_t)> queuedWriteRecorder{nullptr};
+std::atomic<void (*)()> queuedWriteSubmitter{nullptr};
 
 bool AccessHookMayWait(const std::atomic<void (*)(std::uint64_t, std::size_t)>& hook, bool (* const& mayWait)(std::uint64_t, std::size_t), std::uint64_t address, std::size_t bytes) {
     bool (*predict)(std::uint64_t, std::size_t) = nullptr;
@@ -4086,6 +4118,23 @@ bool RefusingWaits() {
 void RefuseWait(WaitRefusal reason) {
     if (threadRefusal == WaitRefusal::None) threadRefusal = reason;
     throw WouldWait(reason);
+}
+
+void SetQueuedWriteRecorder(bool (*recorder)(std::uint64_t, std::size_t)) {
+    queuedWriteRecorder.store(recorder, std::memory_order_release);
+}
+
+bool RecordQueuedWrites(std::uint64_t address, std::size_t bytes) {
+    const auto recorder = queuedWriteRecorder.load(std::memory_order_acquire);
+    return recorder != nullptr && recorder(address, bytes);
+}
+
+void SetQueuedWriteSubmitter(void (*submitter)()) {
+    queuedWriteSubmitter.store(submitter, std::memory_order_release);
+}
+
+void SubmitQueuedWrites() {
+    if (const auto submitter = queuedWriteSubmitter.load(std::memory_order_acquire)) submitter();
 }
 
 void SetFlushHook(void (*hook)(std::uint64_t, std::size_t), bool (*mayWait)(std::uint64_t, std::size_t)) {
@@ -4538,6 +4587,43 @@ bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return true;
     FlushGpuWrites(address, bytes.size());
     return EqualsCommittedUnsynced(address, bytes);
+}
+
+bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element) {
+    if (count == 0 || element.empty()) return true;
+    if (stride == 0 || count == 1) {
+        count = 1;
+        stride = element.size();
+    }
+    constexpr auto Limit = std::numeric_limits<std::uint64_t>::max();
+    require(count - 1 <= (Limit - element.size()) / stride, "repeated guest range overflows");
+    const auto span = static_cast<std::size_t>(stride * (count - 1) + element.size());
+    require(address <= Limit - span, "repeated guest range wraps the address space");
+    GuardRead(address, span);
+    FlushGpuWrites(address, span);
+    const TimedAccess timed(CounterCompare, span);
+#ifndef _WIN32
+    if (Accessible(reinterpret_cast<const void*>(address), span)) {
+        for (std::size_t index = 0; index < count; ++index) {
+            if (std::memcmp(reinterpret_cast<const void*>(address + index * stride), element.data(), element.size()) != 0) return false;
+        }
+        return true;
+    }
+#endif
+    constexpr std::size_t ChunkBytes = std::size_t{1} << 20;
+    struct RepeatChunkStorage {};
+    auto& chunk = HostThreadLocal<std::vector<std::byte>, RepeatChunkStorage>();
+    const auto perChunk = std::max<std::size_t>(1, ChunkBytes / stride);
+    for (std::size_t first = 0; first < count; first += perChunk) {
+        const auto blocks = std::min(perChunk, count - first);
+        const auto bytes = static_cast<std::size_t>(stride * (blocks - 1) + element.size());
+        if (chunk.size() < bytes) chunk.resize(bytes);
+        copyCommitted(address + first * stride, std::span(chunk).first(bytes));
+        for (std::size_t index = 0; index < blocks; ++index) {
+            if (std::memcmp(chunk.data() + index * stride, element.data(), element.size()) != 0) return false;
+        }
+    }
+    return true;
 }
 
 bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes) {

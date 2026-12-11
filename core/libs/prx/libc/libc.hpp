@@ -12,6 +12,7 @@
 #include "prx/libc/include/LibcxxStreamPosition.hpp"
 #include "prx/libc/include/LibcxxStringbufSet.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
 #include "prx/libc/include/LibcxxIstreamDestructors.hpp"
 #include "prx/libc/include/LibcxxOstringstreamVtable.hpp"
