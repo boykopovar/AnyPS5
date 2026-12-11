@@ -101,6 +101,10 @@ bool isRetiring(const Range& range) {
     return false;
 }
 
+bool continuesRun(const Range& before, const Range& after) {
+    return before.address + before.bytes == after.address && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
+}
+
 std::atomic<std::uint64_t> generation{1};
 std::atomic<std::uint64_t> mapGeneration{1};
 std::atomic<std::size_t> retiringRanges{0};
@@ -1006,23 +1010,20 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
     }
     std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a->first < b->first; });
     auto ranges = std::make_shared<Lease::Ranges>();
-    const auto continues = [](const Range& before, const Range& after) {
-        return before.address + before.bytes == after.address && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
-    };
     for (const auto target : targets) {
         if (!ranges->empty() && target->first < ranges->back()->address + ranges->back()->bytes) continue;
         auto first = target;
         while (first != registered.begin()) {
             auto previous = std::prev(first);
             while (previous != registered.begin() && previous->second->bytes == 0) --previous;
-            if (previous->second->bytes == 0 || !continues(*previous->second, *first->second)) break;
+            if (previous->second->bytes == 0 || !continuesRun(*previous->second, *first->second)) break;
             first = previous;
         }
         for (auto current = first;;) {
             ranges->push_back(current->second);
             auto next = std::next(current);
             while (next != registered.end() && next->second->bytes == 0) ++next;
-            if (next == registered.end() || !continues(*current->second, *next->second)) break;
+            if (next == registered.end() || !continuesRun(*current->second, *next->second)) break;
             current = next;
         }
     }
@@ -1068,6 +1069,19 @@ void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std
 std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t address, bool next) {
     std::lock_guard lock(registry().mutex);
     return lookupLocked(address, next);
+}
+
+std::uint64_t GuestAllocationsRegisteredReadableRunEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
+    std::lock_guard lock(registry().mutex);
+    auto range = lookupLocked(address, false);
+    if (range == nullptr || !range->HostReadable()) return 0;
+    while (range->address + range->bytes < address + bytes) {
+        auto next = lookupLocked(range->address + range->bytes, false);
+        if (next == nullptr || !continuesRun(*range, *next)) break;
+        range = std::move(next);
+    }
+    return range->address + range->bytes;
 }
 
 Lease GuestAllocationsAcquireAll_nid_postfix() {

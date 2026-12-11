@@ -7833,6 +7833,146 @@ void viewAtRangeLimitTests() {
     ::operator delete(block, std::align_val_t{blockBytes});
 }
 
+void limitDescriptorRunTests() {
+    constexpr std::size_t blockBytes = 131072;
+    constexpr std::size_t firstBytes = 65536;
+    constexpr std::size_t secondBytes = 4096;
+    constexpr std::size_t runTailBytes = 8192;
+    constexpr std::size_t pieceBytes = 4096;
+    auto* block = static_cast<std::byte*>(::operator new(blockBytes, std::align_val_t{firstBytes}));
+    for (std::size_t index = 0; index < blockBytes; ++index) block[index] = static_cast<std::byte>(index * 7u);
+    auto* second = block + firstBytes;
+    auto* readWrite = block + 98304;
+    auto* readOnly = readWrite + pieceBytes;
+    auto* unreadable = block + 114688;
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, firstBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, second, secondBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, readWrite, pieceBytes, true, true, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, readOnly, pieceBytes, true, false, true);
+        GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, unreadable, pieceBytes, false, false, false);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+    {
+        const auto runEnd = [](const std::byte* at, std::uint64_t bytes) { return AgcDriver::Graphics::RegisteredReadableRunEnd(reinterpret_cast<std::uint64_t>(at), bytes); };
+        const std::weak_ptr<const GuestAllocations::Range> first = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(block), false);
+        const std::weak_ptr<const GuestAllocations::Range> next = GuestAllocations::GuestAllocationsLookup_nid_postfix(reinterpret_cast<std::uintptr_t>(second), false);
+        Require(runEnd(block, 0xffffffffu) == reinterpret_cast<std::uint64_t>(second) + secondBytes, "the readable run of two touching allocations did not end at the second");
+        Require(first.use_count() == 1 && next.use_count() == 1, "a readable run query kept a reference to the allocations it answered for");
+        Require(runEnd(block, secondBytes) == reinterpret_cast<std::uint64_t>(second), "a readable run query walked on past an allocation that already covers the bytes asked for");
+        Require(runEnd(readWrite, 0xffffffffu) == reinterpret_cast<std::uint64_t>(readOnly), "the readable run of an allocation went on into a touching one whose access flags differ");
+        Require(runEnd(unreadable, 0xffffffffu) == 0, "an allocation that is not host readable started a readable run");
+    }
+    const auto* base = second + secondBytes - runTailBytes;
+    const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+    const auto bound = [&](bool ps4, const std::byte* at, std::uint32_t bytes, std::uint32_t stride = 0) {
+        ShaderRecompiler::SetGcnGuestShaders(ps4);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        mock = MockVulkan{};
+        const auto context = mockContext();
+        auto words = vsharp(at, bytes);
+        words[1] |= stride << 16u;
+        vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, words));
+        VkDeviceSize range = 0;
+        bool same = false;
+        {
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto& write = findWrite(0);
+            Require(write.buffers.size() == 1, "a V# of the range limit was not bound");
+            range = write.buffers[0].range;
+            same = range <= blockBytes - static_cast<std::size_t>(at - block) && sameBytes(bufferBytes(write.buffers[0].buffer), at, static_cast<std::size_t>(range));
+        }
+        Require(mock.live == 0, "a V# of the range limit leaked Vulkan objects");
+        return std::pair{range, same};
+    };
+    const auto limit = mockContext().limits.maxStorageBufferRange;
+    const auto ps4 = bound(true, base, limit);
+    Require(ps4.first == runTailBytes && ps4.second, "a PS4 title's V# of the range limit was not bound up to the end of the registered run holding its base");
+    const auto longRun = bound(true, block, 0xffffffffu);
+    Require(longRun.first == limit && longRun.second, "a PS4 title's V# past the range limit at the start of a longer registered run was not bound by the limit");
+    constexpr std::uint32_t stride = 0x200;
+    const auto strided = bound(true, block + firstBytes + 0x100 - limit, limit / stride, stride);
+    Require(strided.first == limit && strided.second, "a PS4 title's strided V# of the range limit that ends in the second allocation of its run was cut at the end of the first");
+    const auto ps5 = bound(false, base, limit);
+    Require(ps5.first == limit, "a PS5 title's V# of exactly the range limit was not bound by the limit as before");
+    const auto flagsChange = bound(true, readOnly - 2048, limit);
+    Require(flagsChange.first == 2048 && flagsChange.second, "a PS4 title's V# of the range limit was bound past the allocation holding its base into a touching one whose access flags differ");
+    for (const bool nullDescriptors : {true, false}) {
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(unreadable, limit)));
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.nullDescriptors = nullDescriptors;
+        context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
+        context.oversizedBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x2000});
+        const VkDescriptorBufferInfo expected = nullDescriptors ? VkDescriptorBufferInfo{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE} : VkDescriptorBufferInfo{context.oversizedBuffer, 0, AgcDriver::Graphics::EmptyBufferBytes};
+        {
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto& write = findWrite(0);
+            Require(write.buffers.size() == 1 && write.buffers[0].buffer == expected.buffer && write.buffers[0].offset == expected.offset && write.buffers[0].range == expected.range,
+                    std::string("a PS4 title's V# of the range limit whose base is not host readable was not bound as ") + (nullDescriptors ? "a null descriptor with nullDescriptor" : "the oversized placeholder without nullDescriptor"));
+        }
+        Require(mock.live == 0, "a PS4 title's V# of the range limit whose base is not host readable leaked Vulkan objects");
+    }
+    {
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        auto readOnlyRun = makeBinding(Role::GuestBuffers, 0, 1, vsharp(base, limit));
+        readOnlyRun.bufferWritten = {false};
+        vertex.bindings.push_back(readOnlyRun);
+        mock = MockVulkan{};
+        const auto context = mockContext();
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::Recorder recorder(context);
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const std::array<AgcDriver::Graphics::CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            const auto moved = resources.MovedReadOnlyBuffers(stages, recorder, &color);
+            Require(moved.has_value() && moved->empty(), "a cached build did not reuse the binding of its PS4 V# of the range limit for the same words");
+            auto pastRun = color;
+            pastRun.address = reinterpret_cast<std::uint64_t>(second) + secondBytes + 2048;
+            pastRun.bytes = 4096;
+            bool accepted = true;
+            try {
+                AgcDriver::Graphics::CheckBufferAliases(resources, stages, pastRun, 0, 0);
+            } catch (const std::exception&) {
+                accepted = false;
+            }
+            Require(accepted, "a cached build's alias check refused a render target past the run its PS4 V# of the range limit is bound to");
+            auto inRun = color;
+            inRun.address = reinterpret_cast<std::uint64_t>(second);
+            inRun.bytes = 4096;
+            expectFailure([&] { AgcDriver::Graphics::CheckBufferAliases(resources, stages, inRun, 0, 0); }, "aliases the render target");
+            recorder.Sync();
+        }
+        Require(mock.live == 0, "the cache checks of a PS4 V# of the range limit leaked Vulkan objects");
+    }
+    {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, unreadable);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, readOnly);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, readWrite);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, second);
+        GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+    ::operator delete(block, std::align_val_t{firstBytes});
+}
+
 void guestBufferViewBytesTests() {
     using AgcDriver::Graphics::GuestBufferMemory;
     for (const std::uint64_t bytes : {2ull, 3ull, 4ull, 6ull, 7ull, 16ull, 4096ull, 4098ull}) {
@@ -17663,6 +17803,7 @@ int main(int argc, char** argv) {
         unsetFormatStorageImageTests();
         oversizedDescriptorTests();
         viewAtRangeLimitTests();
+        limitDescriptorRunTests();
         guestBufferViewBytesTests();
         descriptorSnapshotTests();
         drawMovedInPlaceTests();

@@ -211,6 +211,7 @@ struct RegisteredPiece {
 };
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces = nullptr);
 std::uint64_t RegisteredReadableEnd(std::uint64_t address);
+std::uint64_t RegisteredReadableRunEnd(std::uint64_t address, std::uint64_t bytes);
 
 // A persistent device copy of one registered range of the main guest image (which cannot be host
 // imported); see GuestBufferMemory.cpp.
