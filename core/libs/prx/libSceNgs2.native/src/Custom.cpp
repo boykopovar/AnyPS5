@@ -66,9 +66,7 @@ static int CheckDelayModule(std::uint32_t rackId, const Ngs2CustomRackModuleInfo
     if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || info.state_size != 0 || info.state_offset != 0) {
         throw std::runtime_error("NGS2: this custom Delay rack or module state is not implemented");
     }
-    if (info.option == nullptr) {
-        throw std::runtime_error("NGS2: this custom Delay module option size is not implemented");
-    }
+    if (info.option == nullptr) return SCE_NGS2_OK;
     if (info.option->size != sizeof(Ngs2CustomDelayModuleOption)) return SCE_NGS2_ERROR_INVALID_OPTION_SIZE;
     Ngs2CustomDelayModuleOption delay{};
     std::memcpy(&delay, info.option, sizeof(delay));
@@ -246,6 +244,7 @@ int Ngs2SetupUserFx(Ngs2Rack& rack, const Ngs2CustomRackOption& option) {
             rack.customModuleOptions[m].assign(data, data + info.option->size);
         }
         rack.customModules[m] = {info.module_id, info.source_buffer_id, info.extra_buffer_id, info.dest_buffer_id, static_cast<std::uint16_t>(info.state_offset), info.state_size, 0, 0};
+        if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER) rack.masteringMeterStateOffset = info.state_offset;
         if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_DELAY && info.option != nullptr) {
             Ngs2CustomDelayModuleOption delayOpt{};
             std::memcpy(&delayOpt, info.option, sizeof(delayOpt));
@@ -469,7 +468,7 @@ static void ApplyMasteringModuleParam(Ngs2Voice& voice, const Ngs2VoiceParamHead
             mixer.configured = true;
             return;
         }
-        case SCE_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER: voice.peakMeterMode = ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type; return;
+        case SCE_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER: Ngs2SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type); return;
         default: voice.outputId = ParamAs<Ngs2MasteringVoiceOutputParam>(param).output_id; return;
     }
 }
@@ -921,6 +920,10 @@ void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t samp
         }
         if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER) {
             ProcessChannelMixer(voice, m, grain);
+            continue;
+        }
+        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER) {
+            Ngs2UpdatePeakMeter(voice, grain);
             continue;
         }
         if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_FILTER &&
