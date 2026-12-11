@@ -1205,6 +1205,119 @@ void TestGeneralNames() {
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
 
+struct IpRangeValue {
+    Asn1String* min;
+    Asn1String* max;
+};
+
+struct IpChoiceValue {
+    std::int32_t type;
+    void* value;
+};
+
+struct IpFamilyValue {
+    Asn1String* addressFamily;
+    IpChoiceValue* choice;
+};
+
+void FreeIpFamilies(void* value) {
+    auto* families = static_cast<LibreSslStack*>(value);
+    for (int index = 0; index < sk_num_nid_postfix(families); ++index) {
+        auto* family = static_cast<IpFamilyValue*>(sk_value_nid_postfix(families, index));
+        ASN1_OCTET_STRING_free_nid_postfix(family->addressFamily);
+        if (family->choice && family->choice->type == 1) {
+            auto* entries = static_cast<LibreSslStack*>(family->choice->value);
+            for (int entryIndex = 0; entryIndex < sk_num_nid_postfix(entries); ++entryIndex) {
+                auto* entry = static_cast<IpChoiceValue*>(sk_value_nid_postfix(entries, entryIndex));
+                if (entry->type == 0) ASN1_OCTET_STRING_free_nid_postfix(static_cast<Asn1String*>(entry->value));
+                if (entry->type == 1) {
+                    auto* range = static_cast<IpRangeValue*>(entry->value);
+                    ASN1_OCTET_STRING_free_nid_postfix(range->min);
+                    ASN1_OCTET_STRING_free_nid_postfix(range->max);
+                    free_nid_postfix(range);
+                }
+                free_nid_postfix(entry);
+            }
+            sk_free_nid_postfix(entries);
+        }
+        free_nid_postfix(family->choice);
+        free_nid_postfix(family);
+    }
+    sk_free_nid_postfix(families);
+}
+
+void RequireBits(const void* value, const Bytes& data) {
+    const auto* bits = static_cast<const Asn1String*>(value);
+    Require(bits && bits->type == 3 && bits->length == static_cast<std::int32_t>(data.size()));
+    Require(std::memcmp(bits->data, data.data(), data.size()) == 0);
+}
+
+void TestIpAddrBlocks() {
+    const Bytes ipv4 = FromHex("04020001");
+    const Bytes prefix = FromHex("0303000a00");
+    const Bytes range = Element(0x30, FromHex("0302000a2304030200" "0b"));
+    const Bytes listed = Element(0x30, Joined({ipv4, Element(0x30, Joined({prefix, range}))}));
+    const Bytes inherited = Element(0x30, FromHex("040200020500"));
+    auto* families = static_cast<LibreSslStack*>(DecodeValue(290, Element(0x30, Joined({listed, inherited}))));
+    Require(families != nullptr);
+    RequireQueue({});
+    Require(sk_num_nid_postfix(families) == 2);
+    const auto* first = static_cast<const IpFamilyValue*>(sk_value_nid_postfix(families, 0));
+    Require(first->addressFamily->type == 4 && first->addressFamily->length == 2 && first->addressFamily->data[1] == 1);
+    Require(first->choice && first->choice->type == 1);
+    const auto* entries = static_cast<const LibreSslStack*>(first->choice->value);
+    Require(sk_num_nid_postfix(entries) == 2);
+    const auto* prefixEntry = static_cast<const IpChoiceValue*>(sk_value_nid_postfix(entries, 0));
+    Require(prefixEntry->type == 0);
+    RequireBits(prefixEntry->value, {0x0a, 0x00});
+    const auto* rangeEntry = static_cast<const IpChoiceValue*>(sk_value_nid_postfix(entries, 1));
+    Require(rangeEntry->type == 1);
+    RequireBits(static_cast<const IpRangeValue*>(rangeEntry->value)->min, {0x0a});
+    RequireBits(static_cast<const IpRangeValue*>(rangeEntry->value)->max, {0x0b});
+    const auto* second = static_cast<const IpFamilyValue*>(sk_value_nid_postfix(families, 1));
+    Require(second->choice && second->choice->type == 0);
+    Require(second->choice->value == reinterpret_cast<void*>(std::uintptr_t{1}));
+    FreeIpFamilies(families);
+    Require(allocations.empty());
+    auto* empty = static_cast<LibreSslStack*>(DecodeValue(290, FromHex("3000")));
+    Require(empty != nullptr && sk_num_nid_postfix(empty) == 0);
+    RequireQueue({});
+    FreeIpFamilies(empty);
+    Require(allocations.empty());
+    Require(DecodeValue(83, FromHex("0300")) == nullptr);
+    const std::vector<int> emptyBits = DrainReasons();
+    Require(!emptyBits.empty());
+    const auto bitsNested = [&](int count) {
+        std::vector<int> queue = emptyBits;
+        queue.insert(queue.end(), static_cast<std::size_t>(count), 58);
+        return queue;
+    };
+    const auto withFamily = [&](const Bytes& rest) { return Element(0x30, Element(0x30, Joined({ipv4, rest}))); };
+    RequireMalformed(290, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("30020000"), {159}},
+        {FromHex("30020500"), {168, 58, 58}},
+        {FromHex("30021000"), {149, 58}},
+        {FromHex("30023000"), {121, 58}},
+        {FromHex("300430020500"), {168, 58, 58, 58}},
+        {withFamily({}), {121, 58}},
+        {withFamily(FromHex("0000")), {159, 58}},
+        {withFamily(FromHex("050100")), {144, 58, 58, 58, 58}},
+        {withFamily(FromHex("0400")), {143, 58, 58}},
+        {withFamily(FromHex("05000500")), {148, 58}},
+        {withFamily(FromHex("30020000")), {159, 58, 58, 58}},
+        {withFamily(FromHex("30020400")), {143, 58, 58, 58, 58}},
+        {withFamily(FromHex("30020300")), bitsNested(6)},
+        {withFamily(FromHex("300630040302000a")), {121, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("30023000")), {121, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("30021000")), {149, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("300430020400")), {168, 58, 58, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("300c300a0302000a0302000b0500")), {148, 58, 58, 58, 58, 58, 58}},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(290, Element(0x30, listed), FreeIpFamilies))
+        Require(!queue.empty());
+}
+
 void TestUnsupported() {
     Fixture certificatePolicies(89, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&certificatePolicies.extension); });
@@ -1410,6 +1523,7 @@ int main() {
     TestStructuredRoundTrips();
     TestNidResolution();
     TestGeneralNames();
+    TestIpAddrBlocks();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();
