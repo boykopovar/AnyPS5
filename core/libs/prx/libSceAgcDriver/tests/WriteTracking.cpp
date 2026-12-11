@@ -1327,6 +1327,41 @@ void CheckRewatchedDirectMemoryComparedWhenShared() {
     std::cout << "rewatched direct memory: compared once shared, not armed; other shared direct memory still collected\n";
 }
 
+void CheckPrivateRewatchRefusesSharedDirectMemory() {
+    constexpr std::size_t bytes = 2 * Block;
+    auto* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * bytes, Block));
+    Require(memory != nullptr, "cannot reserve the shared private rewatch fixture");
+    struct Cleanup {
+        std::uint8_t* memory;
+        HANDLE section = nullptr;
+        ~Cleanup() {
+            GuestArena::GuestArenaReset_nid_postfix(memory, 2 * bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * bytes);
+            if (section == nullptr) return;
+            GuestArena::GuestArenaForgetSection_nid_postfix(section);
+            CloseHandle(section);
+        }
+    } cleanup{memory};
+    cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(cleanup.section != nullptr, "cannot create the shared private rewatch backing");
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const auto native = [](const std::uint8_t* address) {
+        MEMORY_BASIC_INFORMATION info{};
+        Require(VirtualQuery(address, &info, sizeof(info)) == sizeof(info), "cannot query the shared private rewatch fixture");
+        return info;
+    };
+    GuestArena::GuestArenaMapDirect_nid_postfix(memory, bytes, cleanup.section, 0, PAGE_READWRITE);
+    Require(native(memory).Type == MEM_PRIVATE && Watched(base, bytes), "the direct memory is not resident and watched");
+    Unwatch(base, Block);
+    Require(RewatchPrivate(base, Block) && Watched(base, Block), "resident direct memory did not return to the write watch through a private rewatch");
+    GuestArena::GuestArenaMapDirect_nid_postfix(memory + bytes, bytes, cleanup.section, 0, PAGE_READWRITE);
+    Require(native(memory).Type == MEM_MAPPED && native(memory + bytes).Type == MEM_MAPPED, "a second mapping kept the direct memory resident");
+    Unwatch(base, Block);
+    Require(!RewatchPrivate(base, Block), "a private rewatch restored tracking over a shared view");
+    Require(!Watched(base, Block), "a refused private rewatch left a shared view watched");
+    std::cout << "private rewatch: resident direct memory restored, shared direct memory refused\n";
+}
+
 struct ComparedSharing {
     static constexpr std::size_t bytes = 2 * Block;
     std::uint8_t* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * bytes, Block));
@@ -3101,6 +3136,7 @@ int main(int argc, char** argv) {
         if (std::wstring_view(GetCommandLineW()).ends_with(RewatchedSharedMode)) {
             CheckRewatchedDirectMemoryComparedWhenShared();
             CheckImportedDirectMemoryComparedWhenShared();
+            CheckPrivateRewatchRefusesSharedDirectMemory();
             return 0;
         }
         if (std::wstring_view(GetCommandLineW()).ends_with(ImportAliasSharedMode)) {
