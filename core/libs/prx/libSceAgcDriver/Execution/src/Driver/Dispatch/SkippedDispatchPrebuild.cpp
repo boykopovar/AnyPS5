@@ -333,7 +333,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         };
         if (const auto rsrc1 = queue.shader.find(0x212); rsrc1 != queue.shader.end()) {
             const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
-            if (SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule) != nullptr) {
+            if (SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule, {}) != nullptr) {
                 state.calls.Add();
                 EndAttempt(gate, true);
                 return;
