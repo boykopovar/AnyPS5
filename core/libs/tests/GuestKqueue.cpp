@@ -1583,7 +1583,7 @@ static std::string TemporaryName(const char* stem) {
 static void RandomDeviceReadWrite() {
     const int kq = kqueue_nid_postfix();
     Require(kq >= 0);
-    for (const char* path : {"/dev/random", "/dev/urandom"}) {
+    for (const char* path : {"/dev/random", "/dev/urandom", "/dev/null"}) {
         const int random = open_nid_postfix(path, 0, 0);
         Require(random >= 0);
         const auto ident = static_cast<std::uintptr_t>(random);
@@ -1596,11 +1596,18 @@ static void RandomDeviceReadWrite() {
             Require(failed[0].data == GuestEnodev && failed[0].fflags == 0);
             RequireFailure(Apply(kq, Change(ident, filter, EvDelete)), GuestEnoent);
         }
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteWrite)), GuestEnodev);
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteRevoke)), GuestEnodev);
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvDelete)), GuestEnoent);
         KernelEqueue eq = 0;
         Require(sceKernelCreateEqueue(&eq, "random device") == SceOk);
         Require(sceKernelAddReadEvent(eq, random, 1, nullptr) == SceEnodev);
         Require(sceKernelAddWriteEvent(eq, random, 1, nullptr) == SceEnodev);
         Require(sceKernelAddReadEvent(0, random, 1, nullptr) == SceEbadf);
+        Require(sceKernelAddFileEvent(eq, random, static_cast<int>(NoteWrite), nullptr) == SceEnodev);
+        Require(sceKernelAddFileEvent(eq, random, static_cast<int>(NoteRevoke), nullptr) == SceEnodev);
+        Require(sceKernelAddFileEvent(0, random, static_cast<int>(NoteWrite), nullptr) == SceEbadf);
+        Require(sceKernelDeleteFileEvent(eq, random) == SceEnoent);
         Require(sceKernelDeleteEqueue(eq) == SceOk);
         Require(close_nid_postfix(random) == 0);
     }
