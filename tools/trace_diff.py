@@ -12,7 +12,7 @@ counts as zero in the other. Times are per frame, so captures with different fra
 
 The deltas are B minus A. A capture's digest is built by trace_digest.py, so the same caveats apply: buffer-full
 losses make the slice timings describe retained events only. Use --a-frames or --b-frames to select the matching
-scene in each capture. Each selected frame ends at the next recorded present."""
+scene in each capture. Both captures need at least one complete frame between recorded presents."""
 
 
 class FrameWindowError(ValueError):
@@ -24,19 +24,21 @@ def select_scene_presents(trace, path, window):
     if start < 0 or count <= 0:
         raise FrameWindowError(f"{path}: a frame window needs a nonnegative start and a positive count")
     end = start + count
-    available = max(0, len(trace.presents) - 1)
+    bounds = trace.frame_boundaries()
+    available = max(0, len(bounds) - 1)
     if end > available:
         raise FrameWindowError(f"{path}: frame window {start}:{count} exceeds the complete frame count of {available}")
-    selected = trace.presents[start:end + 1]
-    if any(selected[index - 1][0] >= selected[index][0] for index in range(1, len(selected))):
-        raise FrameWindowError(f"{path}: selected frames need strictly increasing present timestamps")
-    trace.presents = selected
-    return {"start": start, "count": count, "start_ms": selected[0][0] / 1000, "end_ms": selected[-1][0] / 1000}
+    trace.presents = trace.presents[start:end]
+    trace.window_end = bounds[end]
+    return {"start": start, "count": count, "start_ms": bounds[start] / 1000, "end_ms": bounds[end] / 1000}
 
 
 def digest_capture(path, window):
     trace = trace_digest.load_trace(path)
     selected = select_scene_presents(trace, path, window) if window is not None else None
+    bounds = trace.frame_boundaries()
+    if any(left >= right for left, right in zip(bounds, bounds[1:])):
+        raise FrameWindowError(f"{path}: compared frames need strictly increasing present timestamps")
     return trace_digest.digest(trace, None, None, 0, None), selected
 
 
@@ -44,10 +46,9 @@ def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None):
     a, a_window = digest_capture(a_path, a_frames)
     b, b_window = digest_capture(b_path, b_frames)
     windowed = a_window is not None or b_window is not None
-    if windowed:
-        for path, digest in ((a_path, a), (b_path, b)):
-            if not digest["frames"]:
-                raise FrameWindowError(f"{path}: windowed comparison needs at least one complete frame in each capture")
+    for path, digest in ((a_path, a), (b_path, b)):
+        if not digest["frames"]:
+            raise FrameWindowError(f"{path}: comparison needs at least one complete frame in each capture")
 
     a_threads = thread_timings(a["threads"])
     b_threads = thread_timings(b["threads"])
@@ -77,7 +78,9 @@ def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None):
               "threads": threads, "slices": slices[:top]}
     if windowed:
         result["windows"] = {"a": a_window, "b": b_window}
-        result["event_loss"] = {"a": a.get("event_loss", []), "b": b.get("event_loss", [])}
+    event_loss = {"a": a.get("event_loss", []), "b": b.get("event_loss", [])}
+    if windowed or any(event_loss.values()):
+        result["event_loss"] = event_loss
     return result
 
 
@@ -92,16 +95,22 @@ def thread_timings(rows):
 
 def markdown(result):
     lines = [f"Frames: A {result['frames']['a']}, B {result['frames']['b']}"]
-    if "windows" in result:
+    windows = result.get("windows", {})
+    event_loss = result.get("event_loss", {})
+    if windows or any(event_loss.values()):
         lines.append("")
-        for side, window in result["windows"].items():
-            description = (f"{window['start']}:{window['count']} ({window['start_ms']:g} to {window['end_ms']:g} ms in the capture)"
-                           if window is not None else "whole capture")
-            lines.append(f"- {side.upper()} window: {description}")
-            for loss in result["event_loss"][side]:
+        for side in ("a", "b"):
+            if side in windows:
+                window = windows[side]
+                description = (f"{window['start']}:{window['count']} ({window['start_ms']:g} to {window['end_ms']:g} ms in the capture)"
+                               if window is not None else "whole capture")
+                lines.append(f"- {side.upper()} window: {description}")
+            elif event_loss.get(side):
+                lines.append(f"- {side.upper()} capture:")
+            for loss in event_loss.get(side, []):
                 name = trace_digest.markdown_text(loss["thread"])
                 lines.append(f"  - {name}: {loss['events_lost']} events lost; buffer full at {loss['at_ms']:g} ms in the capture.")
-        if any(result["event_loss"].values()):
+        if any(event_loss.values()):
             lines += ["", "Timings describe retained events only. Loss markers refer to the original captures."]
     lines += ["", "| thread | A busy ms/frame | B busy ms/frame | delta busy | A wait ms/frame | B wait ms/frame | delta wait |",
               "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]

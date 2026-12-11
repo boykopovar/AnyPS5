@@ -113,7 +113,8 @@ class SelectFixture(unittest.TestCase):
         if not tests.exists():
             self.assertFalse((self.build / "select.ninja").exists())
             return output, None
-        shown = subprocess.run(["ctest", "--test-dir", str(self.build), "-N", "-I", tests.read_text(encoding="utf-8").strip()],
+        indices = "0,0,0," + ",".join(json.loads(tests.read_text(encoding="utf-8")))
+        shown = subprocess.run(["ctest", "--test-dir", str(self.build), "-N", "-I", indices],
                                check=True, capture_output=True, text=True).stdout
         return output, set(re.findall(r"Test +#\d+: (\S+)", shown))
 
@@ -142,6 +143,57 @@ class SelectTests(SelectFixture):
                 output, selected = self.select("alpha/alpha.h", changed)
                 self.assertIsNone(selected)
                 self.assertIn(changed, output)
+
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                     "needs CMake, Ninja and a C compiler")
+class NestedBuildTests(unittest.TestCase):
+    def assert_header_selected(self, directory, source, build):
+        graph = directory / "graph.json"
+        for name, content in PROJECT.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        compiler = (shutil.which("gcc") or shutil.which("cc")).replace("\\", "/")
+        subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+        subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True)
+        SelectFixture.tool("dump", build, graph)
+        (source / "alpha/alpha.h").write_text("#define ALPHA 7\n", encoding="utf-8")
+        changed = directory / "changed.txt"
+        changed.write_text("alpha/alpha.h\n", encoding="utf-8")
+
+        SelectFixture.tool("select", build, graph, changed)
+
+        tests = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+        self.assertEqual(set(tests.values()), {"alpha", "alpha_data", "script"})
+
+    def test_selects_changed_header_when_build_contains_source(self):
+        for in_source in (True, False):
+            with self.subTest(in_source=in_source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                build = root / "build"
+                source = build if in_source else build / "source"
+                self.assert_header_selected(root, source, build)
+
+    def test_selects_changed_header_with_aliased_cmake_roots(self):
+        cases = (("real", "alias"), ("alias", "real"), ("real/source", "alias"), ("real", "alias/build"))
+        for source_name, build_name in cases:
+            with self.subTest(source=source_name, build=build_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                real, alias = root / "real", root / "alias"
+                real.mkdir()
+                try:
+                    alias.symlink_to(real, target_is_directory=True)
+                except OSError as error:
+                    if getattr(error, "winerror", None) != 1314:
+                        raise
+                    import _winapi
+                    _winapi.CreateJunction(str(real), str(alias))
+                self.assert_header_selected(root, root / source_name, root / build_name)
+                if build_name == "alias/build":
+                    build = select_tests.Build(root / build_name)
+                    self.assertIsNone(build.repo(real / "build" / "CMakeFiles" / "generated.h"))
+
 
 class DuplicateGraphKeyTests(unittest.TestCase):
     def test_rejects_duplicate_graph_object_keys(self):
@@ -196,10 +248,8 @@ class SelectGraphStateTests(SelectFixture):
         changed = self.build / "changed-nul.txt"
         changed.write_bytes(b"alpha/alpha.h\0")
         self.tool("select", self.build, self.graph, changed)
-        indices = (self.build / "select.tests").read_text(encoding="utf-8").strip()
-        shown = subprocess.run(["ctest", "--test-dir", str(self.build), "-N", "-I", indices],
-                               check=True, capture_output=True, text=True).stdout
-        self.assertEqual(set(re.findall(r"Test +#\d+: (\S+)", shown)), {"alpha", "alpha_data", "script"})
+        selected = json.loads((self.build / "select.tests").read_text(encoding="utf-8"))
+        self.assertEqual(set(selected.values()), {"alpha", "alpha_data", "script"})
 
     def test_missing_graph_runs_everything(self):
         self.assertIsNone(self.select("alpha/alpha.h", graph=self.build / "missing.json")[1])
@@ -233,6 +283,25 @@ class SelectGraphStateTests(SelectFixture):
         self.assertNotIn("invalid test graph", result.stderr)
         self.assertFalse((self.build / "select.tests").exists())
         self.assertFalse((self.build / "select.ninja").exists())
+
+    def test_reordered_ctest_registrations_invalidate_the_saved_selection(self):
+        _, selected = self.select("alpha/alpha.h")
+        self.assertEqual(selected, {"alpha", "alpha_data", "script"})
+        registration = self.build / "CTestTestfile.cmake"
+        original = registration.read_bytes()
+        alpha, beta = b'subdirs("alpha")', b'subdirs("beta")'
+        self.assertIn(alpha, original)
+        self.assertIn(beta, original)
+        reordered = re.sub(rb'subdirs\("(alpha|beta)"\)', lambda match: beta if match[1] == b"alpha" else alpha, original)
+        registration.write_bytes(reordered)
+        try:
+            result = subprocess.run([sys.executable, str(TOOL), "ctest", str(self.build), "-N"],
+                                    capture_output=True, text=True)
+        finally:
+            registration.write_bytes(original)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Run select again and rebuild the selected targets", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_test_missing_from_the_graph_runs(self):
         graph = json.loads(self.graph.read_text(encoding="utf-8"))
@@ -323,6 +392,19 @@ class TargetsTests(SelectFixture):
             cmake.write_text(original, encoding="utf-8")
             subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
 
+    def test_uses_configured_ctest_without_path_lookup(self):
+        calls = (
+            (["ctest", str(self.build), "-N", "-R", "^alpha$"], "Total Tests: 1"),
+            (["targets", str(self.build), "^alpha$"], "alpha_tests"),
+        )
+        for arguments, expected in calls:
+            with self.subTest(command=arguments[0]):
+                result = subprocess.run([sys.executable, str(TOOL), *arguments],
+                                        env={**os.environ, "PATH": ""}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected, result.stdout)
+
+
 
 class SelectArgumentTests(SelectFixture):
     def test_cmake_env_wrapper_uses_its_test_executable(self):
@@ -391,6 +473,30 @@ class SelectArgumentTests(SelectFixture):
         finally:
             cmake.write_text(original, encoding="utf-8")
             script.unlink(missing_ok=True)
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
+
+    def test_selected_relative_env_runner_keeps_a_shared_executable(self):
+        cmake = self.source / "alpha/CMakeLists.txt"
+        original = cmake.read_text(encoding="utf-8")
+        try:
+            cmake.write_text(original.replace("NAME alpha_data COMMAND alpha_tests",
+                                              "NAME alpha_data COMMAND ${CMAKE_COMMAND} -E env ./alpha_tests${CMAKE_EXECUTABLE_SUFFIX}"),
+                             encoding="utf-8")
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
+            graph = self.build / "relative-env-graph.json"
+            self.tool("dump", self.build, graph)
+            subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+            targets = self.tool("targets", self.build, "^alpha_data$").splitlines()
+            self.assertEqual([Path(target).stem for target in targets], ["alpha_tests"])
+            self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
+            subprocess.run(["ninja", "-C", str(self.build), "-f", "select.ninja", "selected"],
+                           check=True, capture_output=True)
+            output = self.tool("ctest", self.build, "--output-on-failure")
+            self.assertIn("100% tests passed", output)
+        finally:
+            cmake.write_text(original, encoding="utf-8")
             subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
             subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
 
@@ -511,6 +617,21 @@ class FixtureBuildTests(unittest.TestCase):
         self.assertIn("beta_cleanup", output)
         self.assertNotIn("alpha", output)
         self.assertFalse(any(path.is_file() for path in (self.build / "alpha").glob("alpha_tests*")))
+
+    def test_targets_builds_cleanup_for_an_exact_regex(self):
+        marker = self.build / "cleanup/cleanup.ran"
+        marker.unlink(missing_ok=True)
+        subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+
+        regex = "^beta$"
+        targets = SelectTests.tool("targets", self.build, regex).splitlines()
+        self.assertCountEqual([Path(target).stem for target in targets],
+                              ["beta_tests", "fixture_prepare_tests", "cleanup_tests"])
+        subprocess.run(["ninja", "-C", str(self.build), *targets], check=True, capture_output=True)
+        result = subprocess.run(["ctest", "--test-dir", str(self.build), "-R", regex, "--output-on-failure"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.is_file(), "CTest did not execute the fixture cleanup")
 
     def test_changed_setup_builds_and_runs_its_consumer(self):
         output = self.run_selected("beta/setup.c", self.graph)
@@ -684,6 +805,22 @@ class BuildErrorTests(unittest.TestCase):
                     self.assertIn(str(selected), stderr.getvalue())
                     run.assert_not_called()
 
+    def test_missing_ctest_is_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            (build / "CMakeCache.txt").write_text(f"CMAKE_CTEST_COMMAND:INTERNAL={build / 'gone' / 'ctest'}\n",
+                                                  encoding="utf-8")
+            for selection in (None, '{"1": "unit"}\n'):
+                with self.subTest(selection=selection):
+                    if selection:
+                        (build / "select.tests").write_text(selection, encoding="utf-8")
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), "ctest", directory],
+                                            env={**os.environ, "PATH": ""}, capture_output=True, encoding="utf-8",
+                                            timeout=60)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("ctest not found", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def test_cache_without_the_build_locations_is_reported_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "CMakeCache.txt").write_text("# empty\n", encoding="utf-8")
@@ -725,6 +862,43 @@ class BuildErrorTests(unittest.TestCase):
                 build = select_tests.Build(directory)
                 self.assertEqual(build.path, os.path.normpath(directory))
                 self.assertEqual(build.source, os.path.normpath("C:/work/source"))
+
+    def test_build_tool_without_wincodepage_is_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "CMakeCache.txt").write_text(
+                f"CMAKE_CACHEFILE_DIR:INTERNAL={directory}\nCMAKE_HOME_DIRECTORY:INTERNAL={directory}\n"
+                "CMAKE_MAKE_PROGRAM:FILEPATH=make\n", encoding="utf-8")
+            failure = subprocess.CalledProcessError(1, ["make", "-C", directory, "-t", "wincodepage"],
+                                                    stderr="make: invalid option -- 't'\n")
+            with mock.patch.object(select_tests.sys, "platform", "win32"), \
+                    mock.patch.object(select_tests.subprocess, "run", side_effect=failure), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    select_tests.main(["dump", directory, str(Path(directory) / "graph.json")])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("wincodepage", stderr.getvalue())
+        self.assertIn("invalid option", stderr.getvalue())
+
+    def test_wincodepage_failure_with_non_utf8_diagnostics_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "CMakeCache.txt").write_text(
+                f"CMAKE_CACHEFILE_DIR:INTERNAL={directory}\nCMAKE_HOME_DIRECTORY:INTERNAL={directory}\n"
+                "CMAKE_MAKE_PROGRAM:FILEPATH=make\n", encoding="utf-8")
+            run = subprocess.run
+            child = [sys.executable, "-c",
+                     "import sys; sys.stderr.buffer.write(bytes([0xff]) + b' invalid option'); sys.exit(1)"]
+
+            def failing_probe(command, *args, **kwargs):
+                return run(child, *args, **kwargs)
+
+            with mock.patch.object(select_tests.sys, "platform", "win32"), \
+                    mock.patch.object(select_tests.subprocess, "run", failing_probe), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    select_tests.main(["dump", directory, str(Path(directory) / "graph.json")])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Ninja 1.11", stderr.getvalue())
+        self.assertIn("\ufffd invalid option", stderr.getvalue())
 
     def test_explain_accepts_utf8_bom_in_graph_and_changed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -945,10 +1119,10 @@ class CTestIndexFileTests(unittest.TestCase):
             root = Path(directory)
             (root / "CTestTestfile.cmake").write_text(
                 f'add_test(available "{Path(sys.executable).as_posix()}" --version)\n', encoding="utf-8")
-            (root / "select.tests").write_text("0,0,0,2\n", encoding="utf-8")
+            (root / "select.tests").write_text('{"2": "available"}\n', encoding="utf-8")
             result = subprocess.run([sys.executable, str(TOOL), "ctest", directory],
                                     capture_output=True, text=True)
-            self.assertIn("No tests were found", result.stderr)
+            self.assertIn("Run select again", result.stderr)
             self.assertNotEqual(result.returncode, 0)
 
     def test_empty_selection_can_succeed_with_registered_tests(self):
@@ -957,10 +1131,147 @@ class CTestIndexFileTests(unittest.TestCase):
             (root / "CTestTestfile.cmake").write_text(
                 f'add_test(should_not_run "{Path(sys.executable).as_posix()}" -c "raise SystemExit(1)")\n',
                 encoding="utf-8")
-            (root / "select.tests").write_text("0,0,0,\n", encoding="utf-8")
-            result = subprocess.run([sys.executable, str(TOOL), "ctest", directory],
-                                    capture_output=True, text=True)
+            for selection in ("{}\n", "0,0,0,\n"):
+                (root / "select.tests").write_text(selection, encoding="utf-8")
+                result = subprocess.run([sys.executable, str(TOOL), "ctest", directory],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rerun_failed_uses_only_previous_failures_in_the_saved_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(retry "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(unselected "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(previously_passed "{runner}" --version)\n'
+                'set_tests_properties(previously_passed PROPERTIES FIXTURES_SETUP prior_fixture)\n'
+                'set_tests_properties(unselected PROPERTIES FIXTURES_REQUIRED prior_fixture)\n',
+                encoding="utf-8")
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+            self.assertIn("2 tests failed out of 3", history.stdout)
+            command = [sys.executable, str(TOOL), "ctest", directory, "--rerun-failed",
+                       "-R", "^previously_passed$"]
+            saved = root / "select.tests"
+            saved.write_text('{"1": "retry", "3": "previously_passed"}\n', encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: retry")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:\s+unselected")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:\s+previously_passed")
+
+            saved.write_text('{"3": "previously_passed"}\n', encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
+    def test_rerun_failed_keeps_preset_environment_and_ignores_preset_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            retry = "import os; print(os.environ.get('RERUN_PRESET_ENV')); raise SystemExit(1)"
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(retry "{runner}" -c "{retry}")\n'
+                f'add_test(passed "{runner}" --version)\n'
+                'set_tests_properties(retry PROPERTIES LABELS failing)\n'
+                'set_tests_properties(passed PROPERTIES LABELS passing)\n',
+                encoding="utf-8")
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [
+                    {"name": "filtered", "configurePreset": "config",
+                     "environment": {"RERUN_PRESET_ENV": "preset reached retry"},
+                     "output": {"outputOnFailure": True}, "filter": {"include": {"name": "^passed$"}}},
+                    {"name": "union", "inherits": "filtered",
+                     "filter": {"include": {"useUnion": True, "label": "passing"},
+                                "exclude": {"name": "^retry$", "label": "failing"}}},
+                ],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            (root / "select.tests").write_text('{"1": "retry"}\n', encoding="utf-8")
+            for preset in (["--preset", "filtered"], ["--preset=union"]):
+                with self.subTest(preset=preset):
+                    history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+                    self.assertIn("1 tests failed out of 2", history.stdout)
+                    command = [sys.executable, str(TOOL), "ctest", directory, *preset, "--rerun-failed"]
+                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+                    self.assertRegex(result.stdout, r"Start\s+1: retry")
+                    self.assertNotRegex(result.stdout, r"Start\s+\d+: passed")
+                    self.assertIn("preset reached retry", result.stdout)
+
+    def test_rerun_failed_rejects_changed_registration_under_preset_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text(
+                'if(CTEST_CONFIGURATION_TYPE STREQUAL "Release")\n'
+                f'  add_test(release_only "{runner}" --version)\n'
+                'endif()\n'
+                f'add_test(retry "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(passed "{runner}" --version)\n',
+                encoding="utf-8")
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [{"name": "release", "configurePreset": "config", "configuration": "Release"}],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            (root / "select.tests").write_text('{"1": "retry"}\n', encoding="utf-8")
+
+            history = subprocess.run(["ctest", "--test-dir", directory, "-C", "Release"],
+                                     capture_output=True, text=True)
+            self.assertRegex(history.stdout, r"Start\s+2: retry")
+            self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
+            for configuration in (["--preset", "release"], ["-C", "Release"]):
+                with self.subTest(configuration=configuration):
+                    command = [sys.executable, str(TOOL), "ctest", directory, *configuration, "--rerun-failed"]
+                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("CTest preset or configuration changes the saved test registration", result.stderr)
+                    self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
+    def test_rerun_failed_distinguishes_same_named_tests_in_separate_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text("subdirs(passes fails)\n", encoding="utf-8")
+            for name, status in (("passes", 0), ("fails", 1)):
+                subdir = root / name
+                subdir.mkdir()
+                (subdir / "CTestTestfile.cmake").write_text(
+                    f'add_test(same "{runner}" -c "raise SystemExit({status})")\n', encoding="utf-8")
+
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+            self.assertIn("1 tests failed out of 2", history.stdout)
+            (root / "select.tests").write_text('{"1": "same"}\n', encoding="utf-8")
+            command = [sys.executable, str(TOOL), "ctest", directory, "--rerun-failed"]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
+    def test_legacy_nonempty_selection_must_be_regenerated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(other "{Path(sys.executable).as_posix()}" --version)\n', encoding="utf-8")
+            (root / "select.tests").write_text("0,0,0,1\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOL), "ctest", directory, "-N"],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Run select again", result.stderr)
+
+    def test_selection_past_the_registered_tests_must_be_regenerated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(other "{Path(sys.executable).as_posix()}" --version)\n', encoding="utf-8")
+            (root / "select.tests").write_text(json.dumps({"2": "wanted"}), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOL), "ctest", directory, "-N"],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Run select again", result.stderr)
 
     def test_large_selection_is_passed_to_ctest_without_an_oversized_argument(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -969,8 +1280,8 @@ class CTestIndexFileTests(unittest.TestCase):
             (root / "CTestTestfile.cmake").write_text(
                 "".join(f'add_test(test_{i} "{Path(sys.executable).as_posix()}" --version)\n'
                         for i in range(1, count + 2)), encoding="utf-8")
-            (root / "select.tests").write_text(
-                "0,0,0," + ",".join(map(str, range(1, count + 1))), encoding="utf-8-sig")
+            expected = {i: f"test_{i}" for i in range(1, count + 1)}
+            (root / "select.tests").write_text(json.dumps(expected), encoding="utf-8-sig")
             result = subprocess.run([sys.executable, str(TOOL), "ctest", directory, "-N"],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -979,13 +1290,14 @@ class CTestIndexFileTests(unittest.TestCase):
 
             build = object.__new__(select_tests.Build)
             build.path = str(root)
+            build.ctest = "ctest"
             build.source = str(root)
             graph = {"tests": {f"test_{i}": {} for i in range(1, count + 2)}}
             picked = set(graph["tests"]) - {f"test_{count + 1}"}
             with mock.patch.object(build, "leaves", return_value=[]), \
                     mock.patch.object(build, "outputs", return_value=[]):
                 run, targets, total = select_tests.plan(build, graph, picked)
-            self.assertEqual(run, list(range(1, count + 1)))
+            self.assertEqual(run, expected)
             self.assertEqual(targets, [])
             self.assertEqual(total, count + 1)
 
@@ -998,7 +1310,7 @@ class PlanTests(unittest.TestCase):
         build.leaves.return_value = ["tests/shared_tests", "helper"]
         build.target.side_effect = lambda test: "tests/shared_tests" if test.get("command") else None
         graph = {"tests": {"selected": {}, "other": {}}}
-        self.assertEqual(select_tests.plan(build, graph, {"selected"}), ([1], ["tests/shared_tests", "helper"], 2))
+        self.assertEqual(select_tests.plan(build, graph, {"selected"}), ({1: "selected"}, ["tests/shared_tests", "helper"], 2))
 
     def test_plan_empty_run_avoids_invoking_ctest(self):
         build = mock.Mock()
@@ -1007,11 +1319,12 @@ class PlanTests(unittest.TestCase):
         build.target.side_effect = lambda t: "tests/alpha_tests"
         graph = {"tests": {"alpha": {}}}
         run, leaves, count = select_tests.plan(build, graph, set())
-        self.assertEqual(run, [])
+        self.assertEqual(run, {})
         self.assertEqual(leaves, [])
         self.assertEqual(count, 1)
         build.tests.assert_called_once_with()
 
+    @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
     def test_selection_of_only_disabled_tests_runs_nothing_and_succeeds(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1021,9 +1334,10 @@ class PlanTests(unittest.TestCase):
             build = object.__new__(select_tests.Build)
             build.path = str(root)
             build.source = str(root)
+            build.ctest = "ctest"
             with mock.patch.object(build, "leaves", return_value=[]):
                 run, targets, total = select_tests.plan(build, {"tests": {"off": {}}}, {"off"})
-            self.assertEqual((run, targets, total), ([], [], 1))
+            self.assertEqual((run, targets, total), ({}, [], 1))
             (root / "select.tests").write_text(select_tests.CTEST_INDEX_PREFIX + "\n", encoding="utf-8")
             result = subprocess.run([sys.executable, str(TOOL), "ctest", directory],
                                     capture_output=True, text=True)
@@ -1053,6 +1367,7 @@ class MissingCommandTests(unittest.TestCase):
             listed[4]["command"] = [helper]
             build = object.__new__(select_tests.Build)
             build.path = str(root)
+            build.ctest = "ctest"
             with mock.patch.object(select_tests.subprocess, "run", return_value=mock.Mock(stdout=json.dumps({"tests": listed}))) as run:
                 _, recovered = build.tests()
             self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")

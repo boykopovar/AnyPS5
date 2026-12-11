@@ -1,4 +1,5 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -7,7 +8,9 @@
 #include <unistd.h>
 #endif
 
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
@@ -28,57 +31,6 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
         return;
     }
     Require(false, location);
-}
-
-void Reset(WebRtcExpFilter& filter, float alpha) {
-    _ZN3rtc9ExpFilter5ResetEf_nid_postfix(&filter, alpha);
-}
-
-float Apply(WebRtcExpFilter& filter, float exponent, float sample) {
-    return _ZN3rtc9ExpFilter5ApplyEff_nid_postfix(&filter, exponent, sample);
-}
-
-void TestReset() {
-    WebRtcExpFilter filter {0.25f, 7.0f, 3.0f};
-    Reset(filter, 0.5f);
-    Require(filter.alpha == 0.5f);
-    Require(filter.filtered == WebRtcExpFilterValueUndefined);
-    Require(filter.max == 3.0f);
-}
-
-void TestApply() {
-    WebRtcExpFilter filter {0.0f, 0.0f, WebRtcExpFilterValueUndefined};
-    Reset(filter, 0.5f);
-    Require(Apply(filter, 1.0f, 4.0f) == 4.0f);
-    Require(Apply(filter, 1.0f, 8.0f) == 6.0f);
-    Require(Apply(filter, 2.0f, 10.0f) == 9.0f);
-    Require(filter.filtered == 9.0f);
-    float alpha = std::pow(0.5f, 0.5f);
-    float expected = alpha * 9.0f + (1 - alpha) * 1.0f;
-    Require(Apply(filter, 0.5f, 1.0f) == expected);
-    Require(Apply(filter, 1.0f, 1000.0f) > 400.0f);
-}
-
-void TestUndefinedOutputRestarts() {
-    WebRtcExpFilter filter {0.0f, 0.0f, WebRtcExpFilterValueUndefined};
-    Reset(filter, 0.5f);
-    Require(Apply(filter, 1.0f, 0.0f) == 0.0f);
-    Require(Apply(filter, 1.0f, -2.0f) == -1.0f);
-    Require(Apply(filter, 1.0f, 10.0f) == 10.0f);
-}
-
-void TestMax() {
-    WebRtcExpFilter filter {0.0f, 0.0f, 5.0f};
-    Reset(filter, 0.5f);
-    Require(Apply(filter, 1.0f, 9.0f) == 5.0f);
-    Require(Apply(filter, 1.0f, 1.0f) == 3.0f);
-    Require(Apply(filter, 1.0f, 5.0f) == 4.0f);
-    Require(filter.max == 5.0f);
-}
-
-void TestNullFilter() {
-    RequireInvalidArgument([] { _ZN3rtc9ExpFilter5ResetEf_nid_postfix(nullptr, 0.5f); });
-    RequireInvalidArgument([] { _ZN3rtc9ExpFilter5ApplyEff_nid_postfix(nullptr, 1.0f, 1.0f); });
 }
 
 struct GuardedPage {
@@ -109,6 +61,9 @@ struct GuardedPage {
 #endif
     }
 
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
     template<typename T> T* As() const { return static_cast<T*>(base); }
 
     void SetReadOnly() const {
@@ -121,6 +76,69 @@ struct GuardedPage {
     }
 };
 
+template<typename T>
+struct MappedObject {
+    GuardedPage page;
+    T* get() const { return page.As<T>(); }
+    T& operator*() const { return *get(); }
+    T* operator->() const { return get(); }
+};
+
+void Reset(WebRtcExpFilter& filter, float alpha) {
+    _ZN3rtc9ExpFilter5ResetEf_nid_postfix(&filter, alpha);
+}
+
+float Apply(WebRtcExpFilter& filter, float exponent, float sample) {
+    return _ZN3rtc9ExpFilter5ApplyEff_nid_postfix(&filter, exponent, sample);
+}
+
+void TestReset() {
+    MappedObject<WebRtcExpFilter> filter;
+    *filter = WebRtcExpFilter {0.25f, 7.0f, 3.0f};
+    Reset(*filter, 0.5f);
+    Require(filter->alpha == 0.5f);
+    Require(filter->filtered == WebRtcExpFilterValueUndefined);
+    Require(filter->max == 3.0f);
+}
+
+void TestApply() {
+    MappedObject<WebRtcExpFilter> filter;
+    *filter = WebRtcExpFilter {0.0f, 0.0f, WebRtcExpFilterValueUndefined};
+    Reset(*filter, 0.5f);
+    Require(Apply(*filter, 1.0f, 4.0f) == 4.0f);
+    Require(Apply(*filter, 1.0f, 8.0f) == 6.0f);
+    Require(Apply(*filter, 2.0f, 10.0f) == 9.0f);
+    Require(filter->filtered == 9.0f);
+    float alpha = std::pow(0.5f, 0.5f);
+    float expected = alpha * 9.0f + (1 - alpha) * 1.0f;
+    Require(Apply(*filter, 0.5f, 1.0f) == expected);
+    Require(Apply(*filter, 1.0f, 1000.0f) > 400.0f);
+}
+
+void TestUndefinedOutputRestarts() {
+    MappedObject<WebRtcExpFilter> filter;
+    *filter = WebRtcExpFilter {0.0f, 0.0f, WebRtcExpFilterValueUndefined};
+    Reset(*filter, 0.5f);
+    Require(Apply(*filter, 1.0f, 0.0f) == 0.0f);
+    Require(Apply(*filter, 1.0f, -2.0f) == -1.0f);
+    Require(Apply(*filter, 1.0f, 10.0f) == 10.0f);
+}
+
+void TestMax() {
+    MappedObject<WebRtcExpFilter> filter;
+    *filter = WebRtcExpFilter {0.0f, 0.0f, 5.0f};
+    Reset(*filter, 0.5f);
+    Require(Apply(*filter, 1.0f, 9.0f) == 5.0f);
+    Require(Apply(*filter, 1.0f, 1.0f) == 3.0f);
+    Require(Apply(*filter, 1.0f, 5.0f) == 4.0f);
+    Require(filter->max == 5.0f);
+}
+
+void TestNullFilter() {
+    RequireInvalidArgument([] { _ZN3rtc9ExpFilter5ResetEf_nid_postfix(nullptr, 0.5f); });
+    RequireInvalidArgument([] { _ZN3rtc9ExpFilter5ApplyEff_nid_postfix(nullptr, 1.0f, 1.0f); });
+}
+
 void TestGuardedPointers() {
     {
         GuardedPage page;
@@ -129,6 +147,45 @@ void TestGuardedPointers() {
         RequireInvalidArgument([&] { _ZN3rtc9ExpFilter5ResetEf_nid_postfix(page.As<WebRtcExpFilter>(), 0.25f); });
         RequireInvalidArgument([&] { _ZN3rtc9ExpFilter5ApplyEff_nid_postfix(page.As<WebRtcExpFilter>(), 1.0f, 8.0f); });
     }
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    GuardedPage readOnly;
+    *readOnly.As<WebRtcExpFilter>() = WebRtcExpFilter{0.5f, 4.0f, 10.0f};
+    readOnly.SetReadOnly();
+
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.base);
+    g_expectedHostWriteSize = sizeof(WebRtcExpFilter);
+
+    g_expectedHostWriteHits = 0;
+    errno = 71;
+    RequireInvalidArgument([&] { _ZN3rtc9ExpFilter5ResetEf_nid_postfix(readOnly.As<WebRtcExpFilter>(), 0.25f); });
+    Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+    g_expectedHostWriteHits = 0;
+    errno = 71;
+    RequireInvalidArgument([&] { _ZN3rtc9ExpFilter5ApplyEff_nid_postfix(readOnly.As<WebRtcExpFilter>(), 1.0f, 8.0f); });
+    Require(g_expectedHostWriteHits == 1 && errno == 71);
 }
 
 }
@@ -140,5 +197,6 @@ int main() {
     TestMax();
     TestNullFilter();
     TestGuardedPointers();
+    TestHostWriteGuards();
     std::puts("libwebrtc ExpFilter tests passed");
 }

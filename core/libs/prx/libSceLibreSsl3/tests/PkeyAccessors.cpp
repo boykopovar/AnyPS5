@@ -1,11 +1,26 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -15,15 +30,211 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
+class ReadOnlyPage {
+public:
+    ReadOnlyPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(data != nullptr);
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0);
+        bytes = static_cast<std::size_t>(page);
+        data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(data != nullptr && data != MAP_FAILED);
+#endif
+    }
+
+    ~ReadOnlyPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+
+    LibreSsl3EvpPkey* Set(const LibreSsl3EvpPkey& value) {
+        Require(sizeof(value) <= bytes);
+        std::memcpy(data, &value, sizeof(value));
+        return static_cast<LibreSsl3EvpPkey*>(data);
+    }
+
+    void Protect() {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data, bytes, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ) == 0);
+#endif
+    }
+
+private:
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+template <typename TCall>
+void RejectsKeepingErrno(TCall call, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool threw = false;
+    try { call(); } catch (const std::invalid_argument&) { threw = true; }
+    Require(threw && errno == 71, location);
+}
+
+void Set1RsaGuestPointers() {
+    LibreSsl3Rsa held{};
+    held.references = 2;
+    LibreSsl3Rsa offered{};
+    offered.references = 1;
+    RejectsKeepingErrno([&] { EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(reinterpret_cast<LibreSsl3EvpPkey*>(0x10), &offered); });
+    Require(offered.references == 1);
+
+    LibreSsl3EvpPkey initial{};
+    initial.type = 6;
+    initial.references = 1;
+    initial.key = &held;
+    ReadOnlyPage page;
+    LibreSsl3EvpPkey* readOnly = page.Set(initial);
+    page.Protect();
+    RejectsKeepingErrno([&] { EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(readOnly, &offered); });
+    Require(std::memcmp(readOnly, &initial, sizeof(initial)) == 0);
+    Require(held.references == 2 && offered.references == 1);
+}
+
 int customFreeCalls;
 
 void APS5_VABI FreeCustom(LibreSsl3EvpPkey*) {
     ++customFreeCalls;
 }
 
+int liveAllocations;
+
+void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
+    void* result = std::malloc(size ? size : 1);
+    Require(result != nullptr);
+    ++liveAllocations;
+    return result;
+}
+
+void APS5_VABI Free_nid_no_patch(void* pointer) {
+    if (!pointer) return;
+    --liveAllocations;
+    std::free(pointer);
+}
+
+void* APS5_VABI Calloc_nid_no_patch(std::size_t count, std::size_t size) {
+    void* result = Allocate_nid_no_patch(count * size);
+    std::memset(result, 0, count * size);
+    return result;
+}
+
+void* APS5_VABI Reallocate_nid_no_patch(void*, std::size_t) { throw std::runtime_error("unexpected reallocation"); }
+void* APS5_VABI Align_nid_no_patch(std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
+void* APS5_VABI Realign_nid_no_patch(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected realigned allocation"); }
+int APS5_VABI PosixAlign_nid_no_patch(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned allocation"); }
+
+void FreeKeyData() {
+    LibreSsl3Rsa assignedRsa{};
+    assignedRsa.references = 2;
+    LibreSsl3EvpPkey* rsaKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(rsaKey != nullptr && EVP_PKEY_assign_nid_postfix(rsaKey, 6, &assignedRsa) == 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(rsaKey);
+    Require(assignedRsa.references == 1);
+
+    LibreSsl3Rsa pssRsa{};
+    pssRsa.references = 2;
+    LibreSsl3EvpPkey* pssKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(pssKey != nullptr && EVP_PKEY_assign_nid_postfix(pssKey, 912, &pssRsa) == 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(pssKey);
+    Require(pssRsa.references == 1);
+
+    LibreSsl3EcKey assignedEc{};
+    assignedEc.references = 2;
+    LibreSsl3EvpPkey* ecKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(ecKey != nullptr && EVP_PKEY_assign_nid_postfix(ecKey, 408, &assignedEc) == 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(ecKey);
+    Require(assignedEc.references == 1);
+
+    LibreSsl3PkeyAsn1Method guestMethod{};
+    guestMethod.keyFree = FreeCustom;
+    int guestData = 7;
+    LibreSsl3EvpPkey* guestKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(guestKey != nullptr);
+    guestKey->type = 28;
+    guestKey->method = &guestMethod;
+    guestKey->key = &guestData;
+    const int callsBefore = customFreeCalls;
+    EVP_PKEY_free_nid_disambig1_nid_postfix(guestKey);
+    Require(customFreeCalls == callsBefore + 1 && guestData == 7);
+
+    LibreSsl3PkeyAsn1Method silentMethod{};
+    LibreSsl3EvpPkey* silentKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(silentKey != nullptr);
+    silentKey->type = 28;
+    silentKey->method = &silentMethod;
+    silentKey->key = &guestData;
+    EVP_PKEY_free_nid_disambig1_nid_postfix(silentKey);
+    Require(customFreeCalls == callsBefore + 1 && guestData == 7);
+
+    LibreSsl3EvpPkey* bareKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(bareKey != nullptr);
+    bareKey->type = 28;
+    bareKey->key = &guestData;
+    EVP_PKEY_free_nid_disambig1_nid_postfix(bareKey);
+    Require(guestData == 7);
+
+    LibreSsl3EvpPkey* unreadable = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(unreadable != nullptr);
+    unreadable->type = 6;
+    unreadable->method = reinterpret_cast<const void*>(0x10);
+    unreadable->key = &guestData;
+    RejectsKeepingErrno([&] { EVP_PKEY_free_nid_disambig1_nid_postfix(unreadable); });
+    Require(unreadable->references == 1 && unreadable->key == &guestData);
+    unreadable->method = nullptr;
+    unreadable->type = 28;
+    EVP_PKEY_free_nid_disambig1_nid_postfix(unreadable);
+
+    LibreSsl3EvpPkey* dhKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(dhKey != nullptr);
+    bool rejected = false;
+    try {
+        EVP_PKEY_assign_nid_postfix(dhKey, 28, &guestData);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    Require(rejected && dhKey->type == 0 && dhKey->key == nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(dhKey);
+    Require(liveAllocations == 0);
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(LibreSsl3EvpPkey)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 }
 
 int main() {
+    std::array<void*, 10> api{reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
+        reinterpret_cast<void*>(Calloc_nid_no_patch), reinterpret_cast<void*>(Reallocate_nid_no_patch),
+        reinterpret_cast<void*>(Align_nid_no_patch), reinterpret_cast<void*>(Realign_nid_no_patch),
+        reinterpret_cast<void*>(PosixAlign_nid_no_patch)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
     LibreSsl3EvpPkey key{};
     key.references = 1;
     LibreSsl3Rsa rsa{};
@@ -43,6 +254,13 @@ int main() {
     other.key = &ec;
     Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&other) == nullptr);
     Require(ERR_get_error_nid_postfix() == 0x06fff07f);
+    for (const int type : {6, 912}) {
+        LibreSsl3EvpPkey empty{};
+        empty.references = 1;
+        empty.type = type;
+        Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&empty) == nullptr);
+        Require(ERR_get_error_nid_postfix() == 0);
+    }
 
     LibreSsl3EvpPkey assigned{};
     assigned.references = 1;
@@ -83,6 +301,15 @@ int main() {
     Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&ecKey, &firstRsa) == 1);
     Require(replacedEc.references == 1 && firstRsa.references == 2);
 
+    LibreSsl3Rsa replacedPss{};
+    replacedPss.references = 2;
+    LibreSsl3EvpPkey pssKey{};
+    pssKey.references = 1;
+    pssKey.type = 912;
+    pssKey.key = &replacedPss;
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&pssKey, &firstRsa) == 1);
+    Require(replacedPss.references == 1 && firstRsa.references == 3 && pssKey.type == 6);
+
     LibreSsl3PkeyAsn1Method customMethod{};
     customMethod.keyFree = FreeCustom;
     LibreSsl3EvpPkey customKey{};
@@ -91,7 +318,7 @@ int main() {
     customKey.key = &customKey;
     Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&customKey, &firstRsa) == 1);
     Require(customFreeCalls == 1 && customKey.type == 6 && customKey.key == &firstRsa);
-    Require(firstRsa.references == 3);
+    Require(firstRsa.references == 4);
 
     LibreSsl3EvpPkey overflowKey{};
     overflowKey.references = 1;
@@ -134,6 +361,90 @@ int main() {
         threw = true;
     }
     Require(threw);
+
+    Set1RsaGuestPointers();
+    FreeKeyData();
+    {
+        const ScopedHostWriteHook hostWriteHook;
+        static const LibreSsl3EvpPkey readOnlyKey{1};
+        const int ecRefsBefore = ec.references;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&readOnlyKey);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        threw = false;
+        try {
+            EVP_PKEY_assign_nid_postfix(const_cast<LibreSsl3EvpPkey*>(&readOnlyKey), 6, &rsa);
+        } catch (const std::invalid_argument&) {
+            threw = errno == 71;
+        }
+        Require(threw && g_expectedHostWriteHits == 1);
+
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        threw = false;
+        try {
+            EVP_PKEY_set1_EC_KEY_nid_postfix(const_cast<LibreSsl3EvpPkey*>(&readOnlyKey), &ec);
+        } catch (const std::invalid_argument&) {
+            threw = errno == 71;
+        }
+        Require(threw && g_expectedHostWriteHits == 1 && ec.references == ecRefsBefore);
+
+        LibreSsl3EvpPkey hostWriteAssignKey{};
+        hostWriteAssignKey.references = 1;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&hostWriteAssignKey);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        Require(EVP_PKEY_assign_nid_postfix(&hostWriteAssignKey, 6, &rsa) == 1);
+        Require(errno == EBUSY && g_expectedHostWriteHits == 2 && hostWriteAssignKey.type == 6 && hostWriteAssignKey.key == &rsa);
+
+        LibreSsl3EvpPkey hostWriteEcKey{};
+        hostWriteEcKey.references = 1;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&hostWriteEcKey);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&hostWriteEcKey, &ec) == 1);
+        Require(errno == EBUSY && g_expectedHostWriteHits == 2 && hostWriteEcKey.type == 408 && hostWriteEcKey.key == &ec && ec.references == ecRefsBefore + 1);
+
+        const int rsaRefsBefore = rsa.references;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&readOnlyKey);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        threw = false;
+        try {
+            EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(const_cast<LibreSsl3EvpPkey*>(&readOnlyKey), &rsa);
+        } catch (const std::invalid_argument&) {
+            threw = errno == 71;
+        }
+        Require(threw && g_expectedHostWriteHits == 1 && rsa.references == rsaRefsBefore);
+
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        threw = false;
+        try {
+            EVP_PKEY_free_nid_disambig1_nid_postfix(const_cast<LibreSsl3EvpPkey*>(&readOnlyKey));
+        } catch (const std::invalid_argument&) {
+            threw = errno == 71;
+        }
+        Require(threw && g_expectedHostWriteHits == 1);
+
+        ReadOnlyPage writablePage;
+        LibreSsl3EvpPkey initialWritable{};
+        initialWritable.references = 2;
+        LibreSsl3EvpPkey* hostWriteRsaKey = writablePage.Set(initialWritable);
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(hostWriteRsaKey);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(hostWriteRsaKey, &rsa) == 1);
+        Require(errno == EBUSY && g_expectedHostWriteHits == 1 && hostWriteRsaKey->type == 6 && hostWriteRsaKey->key == &rsa && rsa.references == rsaRefsBefore + 1);
+
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        EVP_PKEY_free_nid_disambig1_nid_postfix(hostWriteRsaKey);
+        Require(errno == EBUSY && g_expectedHostWriteHits == 1 && hostWriteRsaKey->references == 1 && rsa.references == rsaRefsBefore + 1);
+
+        Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(hostWriteRsaKey, nullptr) == 0);
+        Require(rsa.references == rsaRefsBefore);
+    }
 
     Require(ERR_get_error_nid_postfix() == 0);
     std::puts("libSceLibreSsl3 EVP_PKEY accessor tests passed");

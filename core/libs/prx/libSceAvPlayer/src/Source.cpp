@@ -20,6 +20,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
+#include <libavutil/common.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
 #include <libswresample/swresample.h>
@@ -40,6 +41,7 @@ constexpr std::uint32_t AudioChunkSamples = 1024;
 constexpr std::uint32_t AudioMaxChannels = 8;
 constexpr std::uint32_t VideoDecodeAheadFrames = 4;
 constexpr std::uint32_t UnsyncedVideoDecodeAheadFrames = 12;
+constexpr std::uint32_t VideoHeldFrames = 4;
 constexpr std::size_t VideoPacketLimit = 30;
 constexpr std::size_t AudioPacketLimit = 8;
 constexpr std::size_t AudioOnlyPacketLimit = 30;
@@ -59,11 +61,17 @@ std::uint64_t StreamDuration(const AVFormatContext& format, const AVStream& stre
     return duration != 0 ? duration : ToMillis(format.duration, AVRational{1, AV_TIME_BASE});
 }
 
-std::uint64_t FrameMillis(const AVFrame& frame, AVRational timeBase) {
+std::int64_t SourceStart(const AVFormatContext& format) {
+    return format.start_time == AV_NOPTS_VALUE ? 0 : format.start_time;
+}
+
+std::uint64_t FrameMillis(const AVFormatContext& format, const AVFrame& frame, AVRational timeBase) {
     auto timestamp = frame.best_effort_timestamp;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pts;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pkt_dts;
-    return ToMillis(timestamp, timeBase);
+    if (timestamp == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) return 0;
+    const auto origin = av_rescale_q(SourceStart(format), AVRational{1, AV_TIME_BASE}, timeBase);
+    return ToMillis(av_sat_sub64(timestamp, origin), timeBase);
 }
 
 bool IsStreamSupported(const AVStream& stream) {
@@ -157,7 +165,7 @@ struct Decoder {
     std::deque<PacketItem> packets;
     std::uint64_t queuedBytes = 0;
     std::deque<Frame> frames;
-    std::vector<std::uint8_t*> free;
+    std::deque<std::uint8_t*> free;
     std::vector<std::uint8_t*> allocated;
     std::optional<Frame> current;
     std::deque<std::uint8_t*> handedOut;
@@ -287,9 +295,12 @@ public:
         return true;
     }
 
+    bool StartAccepted(std::uint64_t startTime) const override {
+        return (duration == 0 || startTime <= duration) && (video.stream >= 0 || audio.stream >= 0);
+    }
+
     int Start(std::uint64_t startTime) override {
-        if (duration != 0 && startTime > duration) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-        if (video.stream < 0 && audio.stream < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+        if (!StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         if (remote) remote->Start();
         for (auto* decoder : {&video, &audio}) {
             if (decoder->stream < 0) continue;
@@ -299,7 +310,7 @@ public:
                 return result;
             }
         }
-        addVideoDecodeAheadBuffers();
+        addOptionalVideoBuffers();
         const auto start = startTime != 0 ? startTime : startOffset;
         startOffset = 0;
         seek(start);
@@ -561,7 +572,7 @@ private:
     }
 
     bool takeVideo(AvPlayerFrameInfoEx& info) {
-        if (!started || video.stream < 0 || speed < 0) return false;
+        if (!started || video.stream < 0 || speed < 0 || (reposition && reposition->announce)) return false;
         if (speed != NormalSpeed) dropLateAudio();
         auto& frames = video.frames;
         const bool synced = syncMode == SyncModeDefault;
@@ -590,7 +601,7 @@ private:
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
-        if (!started || paused || audio.stream < 0 || speed != NormalSpeed) return false;
+        if (!started || paused || audio.stream < 0 || speed != NormalSpeed || (reposition && reposition->announce)) return false;
         auto& frames = audio.frames;
         while (!frames.empty() && frames.front().epoch < minEpoch) recycleFront(audio);
         if (frames.empty()) {
@@ -711,10 +722,14 @@ private:
         return SCE_OK;
     }
 
-    void addVideoDecodeAheadBuffers() {
+    void addOptionalVideoBuffers() {
         if (video.stream < 0) return;
-        if (syncMode != SyncModeDefault && addVideoBuffers(UnsyncedVideoDecodeAheadFrames)) return;
-        addVideoBuffers(VideoDecodeAheadFrames);
+        if (syncMode != SyncModeDefault && addVideoBuffers(UnsyncedVideoDecodeAheadFrames)) {
+            if (addVideoBuffers(VideoHeldFrames)) video.retained = std::max<std::size_t>(video.retained, VideoHeldFrames);
+            return;
+        }
+        if (!addVideoBuffers(VideoDecodeAheadFrames)) return;
+        if (addVideoBuffers(VideoHeldFrames)) video.retained = std::max<std::size_t>(video.retained, VideoHeldFrames);
     }
 
     bool addVideoBuffers(std::uint32_t count) {
@@ -766,9 +781,11 @@ private:
     }
 
     void seek(std::uint64_t milliseconds) {
-        const auto target = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
+        const auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
+        const auto origin = SourceStart(*format);
+        const auto target = av_sat_add64(origin, position);
         if (avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), target, target, 0) < 0) {
-            avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), 0, 0, 0);
+            avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), origin, origin, 0);
         }
     }
 
@@ -844,7 +861,8 @@ private:
                 seek(requested->target);
                 {
                     std::lock_guard lock(mutex);
-                    if (reposition == requested) reposition.reset();
+                    if (reposition != requested) continue;
+                    reposition.reset();
                     presentationClock.Rebase(static_cast<double>(requested->target));
                     ++demuxEpoch;
                     minEpoch = demuxEpoch;
@@ -875,7 +893,8 @@ private:
             }
             const int result = av_read_frame(format, packet);
             if (result < 0) {
-                if (result != AVERROR_EOF && !avio_feof(format->pb)) {
+                const int ioError = format->pb ? format->pb->error : 0;
+                if (result != AVERROR_EOF || (ioError < 0 && ioError != AVERROR_EOF)) {
                     APS5_LOG_ERR("Could not read a packet: %d", result);
                     events.OnError();
                 } else if (looping) {
@@ -1017,8 +1036,8 @@ private:
         }
         if (stopping) return Acquire::Stopping;
         if (epoch < minEpoch) return Acquire::Stale;
-        buffer = decoder.free.back();
-        decoder.free.pop_back();
+        buffer = decoder.free.front();
+        decoder.free.pop_front();
         return Acquire::Buffer;
     }
 
@@ -1036,7 +1055,7 @@ private:
 
     bool deliverVideo(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.stream;
-        const auto timestamp = FrameMillis(frame, format->streams[index]->time_base);
+        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         std::uint64_t epoch = 0;
         std::uint64_t skipBefore = 0;
         bool seamless = false;
@@ -1107,7 +1126,7 @@ private:
 
     bool deliverAudio(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.stream;
-        const auto timestamp = FrameMillis(frame, format->streams[index]->time_base);
+        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         const auto channels = frame.ch_layout.nb_channels;
         if (channels <= 0 || channels > static_cast<int>(AudioMaxChannels) || frame.sample_rate <= 0) {
             events.OnError();
@@ -1120,7 +1139,14 @@ private:
             epoch = decoder.epoch;
             skipBefore = decoder.skipBefore;
         }
-        if (timestamp + static_cast<std::uint64_t>(frame.nb_samples) * 1000 / static_cast<std::uint64_t>(frame.sample_rate) <= skipBefore) return true;
+        int firstSample = 0;
+        if (skipBefore > timestamp) {
+            const auto elapsed = skipBefore - timestamp;
+            const auto rate = static_cast<std::uint64_t>(frame.sample_rate);
+            if (elapsed > static_cast<std::uint64_t>(frame.nb_samples) * 1000 / rate) return true;
+            firstSample = static_cast<int>((elapsed * rate + 999) / 1000);
+            if (firstSample >= frame.nb_samples) return true;
+        }
         if (!resampler || resamplerFormat != frame.format || resamplerRate != frame.sample_rate || av_channel_layout_compare(&resamplerLayout, &frame.ch_layout) != 0) {
             swr_free(&resampler);
             av_channel_layout_uninit(&resamplerLayout);
@@ -1140,7 +1166,7 @@ private:
             events.OnError();
             return false;
         }
-        for (int offset = 0; offset < converted; offset += static_cast<int>(AudioChunkSamples)) {
+        for (int offset = firstSample; offset < converted; offset += static_cast<int>(AudioChunkSamples)) {
             const auto samples = std::min<int>(converted - offset, static_cast<int>(AudioChunkSamples));
             std::uint8_t* buffer = nullptr;
             if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;

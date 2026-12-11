@@ -11,9 +11,13 @@
 #include <string>
 #include <vector>
 
+namespace ShaderRecompiler {
+struct NanSpeculationConfig;
+}
+
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 96;
+inline constexpr std::uint32_t FormatVersion = 121;
 
 enum class LoadStatus {
     Loaded,
@@ -51,6 +55,7 @@ struct Counters {
 };
 
 [[nodiscard]] std::uint64_t SourceVersion();
+[[nodiscard]] std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32);
 
 void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
 
@@ -83,6 +88,7 @@ void Flush();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();
+[[nodiscard]] std::uint64_t MappedBytes();
 [[nodiscard]] Counters Totals();
 
 }

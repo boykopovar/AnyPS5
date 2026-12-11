@@ -1,5 +1,9 @@
 import sys
+import contextlib
+import errno
+import io
 import json
+import os
 import argparse
 import re
 import xml.etree.ElementTree as ET
@@ -17,7 +21,7 @@ NO_RAW_SOCKET = re.compile(r"skipped,.*cannot create a raw socket", re.IGNORECAS
 
 HIGH_REFRESH_LIMITATION = re.compile(r"current display does not provide 120 Hz", re.IGNORECASE)
 DEVICE_LOG_SOURCE = re.compile(r"\[[^\]]*:\d+ [^\]]*\] ")
-DEVICE_LOG_SUBSYSTEM = re.compile(r"\[(?:float-controls|gpu|pipeline-cache|pipeline-journal|shader-disk-cache|time|write-watch)\] ")
+DEVICE_LOG_SUBSYSTEM = re.compile(r"\[(?:detile|float-controls|gpu|pipeline-cache|pipeline-journal|shader-disk-cache|time|write-watch)\] ")
 VULKAN_LOADER_LOG = re.compile(r"\[Vulkan Loader\] (?:(?:DEBUG|INFO|WARNING) \| )?(?:LAYER|DRIVER):(?:\s|$)")
 HDR_OUTPUT_STATUS = re.compile(
     r"\[videoout\] HDR output (?:available: peak [0-9]+\.[0-9] nits, full frame [0-9]+\.[0-9] nits, black [0-9]+\.[0-9]{4} nits"
@@ -138,6 +142,26 @@ def main(argv=None):
         parser.error(f"{args.junit}: {error}")
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        status = report(args, found)
+    try:
+        sys.stdout.write(output.getvalue())
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+    return status
+
+
+def report(args, found):
     if args.list:
         for name, output in found:
             reason = next((match.group(0) for line in output.splitlines()

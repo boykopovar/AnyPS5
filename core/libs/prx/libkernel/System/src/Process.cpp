@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #else
@@ -48,6 +49,7 @@
 #include <vector>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -533,9 +535,10 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
         block.push_back(0);
     }
     block.push_back(0);
+    const auto directory = HostExecutable::LaunchDirectory("exec");
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), nullptr,
+                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), directory.c_str(),
                         &startup.StartupInfo, &process))
         throw std::system_error(GetLastError(), std::system_category(), "exec: creating the converted executable");
     const std::unique_ptr<void, void (*)(HANDLE)> child(process.hProcess, ExecCloseHandle);
@@ -736,7 +739,11 @@ static GuestResourceUsage ResourceUsage(const struct rusage& native) {
     result.ru_utime.tv_usec = static_cast<std::int64_t>(native.ru_utime.tv_usec);
     result.ru_stime.tv_sec = static_cast<std::int64_t>(native.ru_stime.tv_sec);
     result.ru_stime.tv_usec = static_cast<std::int64_t>(native.ru_stime.tv_usec);
+#ifdef __APPLE__
+    result.ru_maxrss = static_cast<std::int64_t>(native.ru_maxrss) / 1024;
+#else
     result.ru_maxrss = static_cast<std::int64_t>(native.ru_maxrss);
+#endif
     result.ru_ixrss = static_cast<std::int64_t>(native.ru_ixrss);
     result.ru_idrss = static_cast<std::int64_t>(native.ru_idrss);
     result.ru_isrss = static_cast<std::int64_t>(native.ru_isrss);
@@ -1116,11 +1123,34 @@ int KernelSetProcessProperty_nid_no_patch(const void* name, std::int64_t value1,
 
 int APS5_VABI sceKernelUuidCreate(std::uint32_t* uuid) {
     if (!uuid) return sceInvalidArgument;
-    std::array<std::uint32_t, 4> value;
-    HostEntropy_nid_no_patch(value.data(), sizeof(value));
-    value[1] = (value[1] & 0x0fffffffu) | 0x40000000u;
-    value[2] = (value[2] & 0xffffff3fu) | 0x80u;
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), sizeof(value))) return SCE_KERNEL_ERROR_EFAULT;
+    static std::mutex uuidMutex;
+    static bool uuidSeeded = false;
+    static std::array<std::uint8_t, 8> uuidClockAndNode;
+    static std::uint64_t uuidLastTime = 0;
+    std::uint64_t time;
+    std::array<std::uint8_t, 8> clockAndNode;
+    {
+        std::lock_guard guard(uuidMutex);
+        if (!uuidSeeded) {
+            HostEntropy_nid_no_patch(uuidClockAndNode.data(), uuidClockAndNode.size());
+            uuidClockAndNode[0] = static_cast<std::uint8_t>((uuidClockAndNode[0] & 0x3fu) | 0x80u);
+            uuidClockAndNode[2] = static_cast<std::uint8_t>(uuidClockAndNode[2] | 0x01u);
+            uuidSeeded = true;
+        }
+        constexpr std::uint64_t gregorianToUnix100ns = 12219292800ull * 10000000ull;
+        const std::uint64_t now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 100) + gregorianToUnix100ns;
+        time = now > uuidLastTime ? now : uuidLastTime + 1;
+        uuidLastTime = time;
+        clockAndNode = uuidClockAndNode;
+    }
+    std::array<std::uint8_t, 16> value;
+    for (int i = 0; i < 4; ++i) value[i] = static_cast<std::uint8_t>(time >> (8 * i));
+    value[4] = static_cast<std::uint8_t>(time >> 32);
+    value[5] = static_cast<std::uint8_t>(time >> 40);
+    value[6] = static_cast<std::uint8_t>(time >> 48);
+    value[7] = static_cast<std::uint8_t>(((time >> 56) & 0x0fu) | 0x10u);
+    std::memcpy(value.data() + 8, clockAndNode.data(), clockAndNode.size());
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
 }
 
@@ -1177,6 +1207,30 @@ static int IoPermission(int operation, void* parameters) {
     return 0;
 }
 
+static int ExtendedFpuState(int operation, void* parameters) {
+    constexpr int i386GetXfpustate = 11;
+    constexpr std::uint32_t firstRejectedLength = 1024;
+    constexpr std::uint32_t largestAcceptedLength = 512;
+    std::uint64_t address = 0;
+    std::uint32_t length = 0;
+    if (operation == i386GetXfpustate) {
+        std::uint32_t arguments[2];
+        if (!GuestCopyIn_nid_no_patch(arguments, parameters, sizeof(arguments))) return SysarchFailure(guestFault);
+        address = arguments[0];
+        length = arguments[1];
+    } else {
+        unsigned char arguments[16];
+        if (!GuestCopyIn_nid_no_patch(arguments, parameters, sizeof(arguments))) return SysarchFailure(guestFault);
+        std::memcpy(&address, arguments, sizeof(address));
+        std::memcpy(&length, arguments + 8, sizeof(length));
+    }
+    if (length >= firstRejectedLength) return SysarchFailure(guestInvalid);
+    if (length == 0) return 0;
+    if (length > largestAcceptedLength) NotImplemented_nid_no_patch("sysarch: XFPUSTATE length between the largest measured accepted and smallest rejected");
+    if (address == 0) return SysarchFailure(guestFault);
+    NotImplemented_nid_no_patch("sysarch: copying out the extended FPU state");
+}
+
 int APS5_VABI sysarch(int operation, void* parameters) {
     constexpr int i386GetLdt = 0;
     constexpr int i386SetLdt = 1;
@@ -1201,6 +1255,7 @@ int APS5_VABI sysarch(int operation, void* parameters) {
     }
     if (operation == i386GetLdt || operation == i386SetLdt) return SysarchFailure(guestInvalid);
     if (operation == i386GetIoperm || operation == i386SetIoperm) return IoPermission(operation, parameters);
+    if (std::find(xfpuStateOperations.begin(), xfpuStateOperations.end(), operation) != xfpuStateOperations.end()) return ExtendedFpuState(operation, parameters);
     const bool i386 = operation == i386GetFsBase || operation == i386GetGsBase;
     if (!i386 && operation != getFsBase && operation != getGsBase && operation != setGsBase && operation != i386SetGsBase)
         NotImplemented_nid_no_patch(("sysarch: operation " + std::to_string(operation)).c_str());
@@ -1272,6 +1327,11 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
         const auto times = GetReapedChildProcessTimes_nid_no_patch();
         result.ru_utime = TimevalFromHundredNanoseconds(times.user);
         result.ru_stime = TimevalFromHundredNanoseconds(times.kernel);
+#else
+        struct rusage native{};
+        if (::getrusage(RUSAGE_CHILDREN, &native) != 0)
+            throw std::system_error(errno, std::generic_category(), "getrusage: getrusage failed");
+        result = ResourceUsage(native);
 #endif
         if (!WriteGuest(usage, &result, sizeof(result))) {
             *__error_nid_postfix() = guestFault;
@@ -1300,6 +1360,10 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
     result.ru_utime.tv_usec = static_cast<std::int64_t>(userMicros % 1000000ULL);
     result.ru_stime.tv_sec = static_cast<std::int64_t>(kernelMicros / 1000000ULL);
     result.ru_stime.tv_usec = static_cast<std::int64_t>(kernelMicros % 1000000ULL);
+    PROCESS_MEMORY_COUNTERS memory{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)))
+        throw std::system_error(GetLastError(), std::system_category(), "getrusage: GetProcessMemoryInfo failed");
+    result.ru_maxrss = static_cast<std::int64_t>(memory.PeakWorkingSetSize / 1024);
 #else
     struct rusage native{};
 #ifdef __APPLE__
@@ -1439,10 +1503,8 @@ int APS5_VABI setpriority_nid_postfix(int which, int who, int niceval) {
         *__error_nid_postfix() = guestAccess;
         return -1;
     }
-    if (which != guestPriorityProcess) {
-        throw std::runtime_error(std::string("setpriority: setting the nice value of ") +
-                                 (which == guestPriorityGroup ? "PRIO_PGRP" : "PRIO_USER") + " to " + std::to_string(niceval) +
-                                 " is not verified on the console");
+    if (which == guestPriorityUser) {
+        throw std::runtime_error("setpriority: setting the nice value of PRIO_USER to " + std::to_string(niceval) + " is not verified on the console");
     }
     return 0;
 }
@@ -1451,7 +1513,8 @@ int APS5_VABI getdtablesize_nid_postfix(void) {
     GuestResourceLimit limit{};
     getrlimit_nid_postfix(guestRlimitNofile, &limit);
 
-    std::int64_t tableSize = limit.rlim_cur;
+    constexpr std::int64_t ConsoleMaxFilesPerProc = 12555;
+    std::int64_t tableSize = std::min(limit.rlim_cur, ConsoleMaxFilesPerProc);
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     tableSize = std::min(tableSize, static_cast<std::int64_t>(::getdtablesize()));
 #endif
