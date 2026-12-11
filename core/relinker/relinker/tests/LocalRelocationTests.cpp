@@ -192,7 +192,7 @@ int main(const int argc, char** argv) {
             Layout layout;
             layout.Type = kPc32;
             RequireAccepted(binary, logs, MakeImage(layout), "an R_X86_64_PC32 relocation against a defined local symbol",
-                            static_cast<std::int64_t>(kSlotVaddr) - 0x1008);
+                            0x1008 - static_cast<std::int64_t>(kSlotVaddr));
         }
 
         {
@@ -200,7 +200,7 @@ int main(const int argc, char** argv) {
             layout.Type = kPc32;
             layout.Addend = 8;
             RequireAccepted(binary, logs, MakeImage(layout), "an R_X86_64_PC32 relocation with a positive addend",
-                            static_cast<std::int64_t>(kSlotVaddr) - 0x1008 + 8);
+                            0x1008 - static_cast<std::int64_t>(kSlotVaddr) + 8);
         }
 
         {
@@ -208,7 +208,7 @@ int main(const int argc, char** argv) {
             layout.Type = kPc32;
             layout.Addend = -4;
             RequireAccepted(binary, logs, MakeImage(layout), "an R_X86_64_PC32 relocation with a negative addend",
-                            static_cast<std::int64_t>(kSlotVaddr) - 0x1008 - 4);
+                            0x1008 - static_cast<std::int64_t>(kSlotVaddr) - 4);
         }
 
         {
@@ -216,6 +216,22 @@ int main(const int argc, char** argv) {
             layout.Type = kPc32;
             layout.SymbolValue = kSlotVaddr;
             RequireAccepted(binary, logs, MakeImage(layout), "an R_X86_64_PC32 relocation against the slot itself", 0);
+        }
+
+        {
+            Layout layout;
+            layout.Type = kPc32;
+            layout.Section = kShnAbs;
+            RequireRejected(binary, logs, MakeImage(layout), "an R_X86_64_PC32 relocation against an SHN_ABS symbol",
+                            "R_X86_64_PC32 against an absolute defined local, hidden or internal symbol");
+        }
+
+        {
+            Layout layout;
+            layout.Type = kPc32;
+            layout.SymbolValue = 0x5000;
+            RequireRejected(binary, logs, MakeImage(layout), "an R_X86_64_PC32 relocation against an unmapped symbol",
+                            "Defined local, hidden or internal symbol is not inside a matching PT_LOAD segment");
         }
 
         {

@@ -245,7 +245,7 @@ def main():
         for label, value, addend in (("pc32-forward", 0x200, 0x18), ("pc32-backward", 0x240, -0x10),
                                      ("pc32-crosses-nothing", 0x1000, 0x20)):
             image = build_image(2, 0, 0, value=value, addend=addend)
-            expected = struct.pack("<i", SLOT - value + addend)
+            expected = struct.pack("<i", value + addend - SLOT)
             for target, options, magic in TARGETS:
                 data, registry = run_case(f"{label}-{target}", image, options)
                 assert data.startswith(magic), (label, target)
@@ -265,6 +265,12 @@ def main():
             pc32_out_of_range = build_image(2, 0, 0, value=SLOT + 0x80000001, addend=0)
             run_case("pc32-out-of-range", pc32_out_of_range, [],
                      expected_error="R_X86_64_PC32 relocation result exceeds the signed 32-bit range")
+            pc32_absolute_symbol = build_image(2, 0, 0, section=SHN_ABS, value=0x1234)
+            run_case("pc32-absolute-symbol", pc32_absolute_symbol, [],
+                     expected_error="R_X86_64_PC32 against an absolute defined local, hidden or internal symbol")
+            pc32_unmapped_symbol = build_image(2, 0, 0, value=0x5000)
+            run_case("pc32-unmapped-symbol", pc32_unmapped_symbol, [],
+                     expected_error="Defined local, hidden or internal symbol is not inside a matching PT_LOAD segment")
             run_case("pc32-unbacked-slot", build_image(2, 0, 0, value=0x200, slot=0xFFFFC), [],
                      expected_error="writable file-backed PT_LOAD segment")
 

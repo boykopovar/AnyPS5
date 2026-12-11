@@ -599,6 +599,17 @@ RelinkResult RelinkerPipeline::Relink() {
         }
         return std::nullopt;
     };
+    const auto validateDefinedSymbolMapping = [&](const std::uint64_t value, const std::uint8_t symbolType,
+                                                   const std::string& name, const FileByteOffset symOff) {
+        const std::uint32_t flags = symbolType == STT_FUNC ? PF_X : 0;
+        const bool functionRoot = functionSymbolRoots && symbolType == STT_FUNC;
+        const bool mapped = std::any_of(programHeaders.begin(), programHeaders.end(), [&](const ProgramHeader& ph) {
+            const auto limit = functionRoot ? ph.FileSize : ph.MemorySize;
+            return ph.Type == PT_LOAD && (ph.Flags & flags) == flags && value >= ph.MappedAddress && value - ph.MappedAddress < limit;
+        });
+        if (!mapped)
+            throw RelinkerException("Defined local, hidden or internal symbol is not inside a matching PT_LOAD segment: " + name, symOff);
+    };
     std::uint32_t localPltRelocationCount = 0;
     auto extractRela = [&](const FileByteOffset relaOff, const ByteCount relaSize, const bool plt) {
         for (ByteCount off = 0; relaSize >= relaEntSize && off <= relaSize - relaEntSize; off += relaEntSize) {
@@ -673,6 +684,12 @@ RelinkResult RelinkerPipeline::Relink() {
                 const std::int64_t effectiveAddend = relType == R_X86_64_64 ? rAddend : 0;
                 std::uint64_t value = 0;
                 std::memcpy(&value, raw.data() + symOff + 8, sizeof(value));
+                if (relType == R_X86_64_PC32 && section == SHN_ABS)
+                    throw RelinkerException(
+                        "R_X86_64_PC32 against an absolute defined local, hidden or internal symbol: "
+                        "S + A - P depends on the final load base: " + name, pos);
+                if (section != SHN_ABS)
+                    validateDefinedSymbolMapping(value, symbolType, name, symOff);
                 if (relType == R_X86_64_PC32) {
                     if (rOffset > std::numeric_limits<std::uint64_t>::max() - 4)
                         throw RelinkerException("Relocation target address overflow", pos);
@@ -680,13 +697,13 @@ RelinkResult RelinkerPipeline::Relink() {
                     if (!target)
                         throw RelinkerException("Local relocation target is not inside a writable file-backed PT_LOAD segment", pos);
                     std::int64_t delta = 0;
-                    if (rOffset >= value) {
-                        const auto magnitude = rOffset - value;
+                    if (value >= rOffset) {
+                        const auto magnitude = value - rOffset;
                         if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                             throw RelinkerException("R_X86_64_PC32 relocation result exceeds the signed 32-bit range: " + name, pos);
                         delta = static_cast<std::int64_t>(magnitude);
                     } else {
-                        const auto magnitude = value - rOffset;
+                        const auto magnitude = rOffset - value;
                         if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                             throw RelinkerException("R_X86_64_PC32 relocation result exceeds the signed 32-bit range: " + name, pos);
                         delta = -static_cast<std::int64_t>(magnitude);
@@ -731,14 +748,6 @@ RelinkResult RelinkerPipeline::Relink() {
                         throw RelinkerException("Absolute defined symbol relocation target is not inside a writable file-backed PT_LOAD segment", pos);
                     localAbsoluteRelocations.push_back({rOffset, *targetFileOffset, resolved});
                 } else {
-                    const std::uint32_t flags = symbolType == STT_FUNC ? PF_X : 0;
-                    const bool functionRoot = functionSymbolRoots && symbolType == STT_FUNC;
-                    const bool mapped = std::any_of(programHeaders.begin(), programHeaders.end(), [&](const ProgramHeader& ph) {
-                        const auto limit = functionRoot ? ph.FileSize : ph.MemorySize;
-                        return ph.Type == PT_LOAD && (ph.Flags & flags) == flags && value >= ph.MappedAddress && value - ph.MappedAddress < limit;
-                    });
-                    if (!mapped)
-                        throw RelinkerException("Defined local, hidden or internal symbol is not inside a matching PT_LOAD segment: " + name, symOff);
                     if (resolved > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                         throw RelinkerException("Defined symbol relocation address exceeds signed 64-bit range", pos);
                     localRelativeRelocations.push_back({rOffset, static_cast<std::int64_t>(resolved)});
@@ -1156,18 +1165,18 @@ RelinkResult RelinkerPipeline::Relink() {
             appendRela(dynSection.RelaData, relocation.Target, R_X86_64_RELATIVE, relocation.Addend);
         }
         std::map<std::uint64_t, std::uint64_t> patchedFileRanges;
-        if (!localAbsoluteRelocations.empty()) {
-            const auto insertPatchRanges = [&insertRange, &patchedFileRanges](const std::vector<RelinkPatch>& existing) {
-                for (const auto& patch : existing) {
-                    if (patch.Bytes.empty()) continue;
-                    const auto size = static_cast<std::uint64_t>(patch.Bytes.size());
-                    const auto end = patch.Offset <= std::numeric_limits<std::uint64_t>::max() - size
-                        ? patch.Offset + size
-                        : std::numeric_limits<std::uint64_t>::max();
-                    if (patch.Offset < end)
-                        insertRange(patchedFileRanges, patch.Offset, end);
-                }
-            };
+        const auto insertPatchRanges = [&insertRange, &patchedFileRanges](const std::vector<RelinkPatch>& existing) {
+            for (const auto& patch : existing) {
+                if (patch.Bytes.empty()) continue;
+                const auto size = static_cast<std::uint64_t>(patch.Bytes.size());
+                const auto end = patch.Offset <= std::numeric_limits<std::uint64_t>::max() - size
+                    ? patch.Offset + size
+                    : std::numeric_limits<std::uint64_t>::max();
+                if (patch.Offset < end)
+                    insertRange(patchedFileRanges, patch.Offset, end);
+            }
+        };
+        if (!localAbsoluteRelocations.empty() || !localWordRelocations.empty()) {
             insertPatchRanges(patches);
             insertPatchRanges(syscallPatches);
         }
@@ -1182,26 +1191,16 @@ RelinkResult RelinkerPipeline::Relink() {
             std::memcpy(bytes.data(), &relocation.Value, sizeof(relocation.Value));
             patches.push_back({relocation.FileOffset, std::move(bytes)});
         }
-    }
 
-    for (const auto& relocation : localWordRelocations) {
-        for (const auto& patch : patches) {
-            if (patch.Bytes.empty()) continue;
-            const auto begin = patch.Offset;
-            const auto finish = begin + patch.Bytes.size();
-            if (relocation.FileOffset < finish && begin < relocation.FileOffset + 4)
+        for (const auto& relocation : localWordRelocations) {
+            const auto end = relocation.FileOffset + 4;
+            if (overlaps(patchedFileRanges, relocation.FileOffset, end))
                 throw RelinkerException("Local relocation overlaps a relinker patch for the same slot", relocation.Target);
+            insertRange(patchedFileRanges, relocation.FileOffset, end);
+            std::vector<std::uint8_t> bytes(4);
+            std::memcpy(bytes.data(), &relocation.Value, sizeof(relocation.Value));
+            patches.push_back({relocation.FileOffset, std::move(bytes)});
         }
-        for (const auto& patch : syscallPatches) {
-            if (patch.Bytes.empty()) continue;
-            const auto begin = patch.Offset;
-            const auto finish = begin + patch.Bytes.size();
-            if (relocation.FileOffset < finish && begin < relocation.FileOffset + 4)
-                throw RelinkerException("Local relocation overlaps a relinker patch for the same slot", relocation.Target);
-        }
-        std::vector<std::uint8_t> bytes(4);
-        std::memcpy(bytes.data(), &relocation.Value, sizeof(relocation.Value));
-        patches.push_back({relocation.FileOffset, std::move(bytes)});
     }
 
     std::vector<CallRegistryEntry> entries;
