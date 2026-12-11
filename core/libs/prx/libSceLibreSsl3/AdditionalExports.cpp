@@ -7,15 +7,7 @@
 
 extern "C" {
 
-int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI SSL_CTX_set0_chain_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI SSL_set_accept_state_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -39,8 +31,8 @@ int APS5_VABI X509_set_pubkey_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI tls_accept_socket_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI tls_accept_socket_nid_postfix(TlsContext* context, TlsContext** cctx, int socket) {
+    return TlsTransportAccept_nid_no_patch(context, cctx, socket);
 }
 
 int APS5_VABI SSL_CTX_set_max_early_data_nid_postfix(void* ctx, std::uint32_t maxEarlyData) {
@@ -54,18 +46,10 @@ void APS5_VABI SSL_set_quic_use_legacy_codepoint_nid_postfix(void* ssl, int useL
     (void)useLegacy;
 }
 
-int APS5_VABI RSAPublicKey_dup_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI Unknown_PBYz0kpXwg8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("PBYz0kpXwg8", Unknown_PBYz0kpXwg8_nid_no_patch);
-
-int APS5_VABI X509_new_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI SSL_get_peer_quic_transport_params_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -104,10 +88,6 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix() {
 void APS5_VABI SSL_CTX_set_post_handshake_auth_nid_postfix(void* ctx, int value) {
     (void)ctx;
     (void)value;
-}
-
-int APS5_VABI OBJ_obj2txt_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI EVP_MD_block_size_nid_postfix(const void* md) {

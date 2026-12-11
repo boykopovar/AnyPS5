@@ -1398,10 +1398,10 @@ T CopyGuestRecord(const T* source, const char* function, const char* what) {
     return value;
 }
 
-LibreSslRsaMethod CopyGuestMethod(const LibreSslRsa* rsa, const char* function, const char* nullMessage) {
-    if (!rsa) throw std::invalid_argument(std::string(function) + nullMessage);
+LibreSslRsaMethod CopyGuestMethod(const LibreSslRsa* rsa, const char* function) {
+    if (!rsa) GuestFault_nid_no_patch(function);
     const auto* method = CopyGuestRecord(rsa, function, "RSA").meth;
-    if (!method) throw std::invalid_argument(std::string(function) + nullMessage);
+    if (!method) GuestFault_nid_no_patch(function);
     return CopyGuestRecord(method, function, "RSA method");
 }
 
@@ -1484,11 +1484,11 @@ bool CopyGuestDerObject(const unsigned char* source, std::int64_t available, std
 }
 
 int ByteCount(const LibreSslBignum* guestNumber, const char* function) {
-    if (!guestNumber) throw std::invalid_argument(std::string(function) + ": null modulus");
+    if (!guestNumber) GuestFault_nid_no_patch(function);
     const LibreSslBignum number = CopyGuestRecord(guestNumber, function, "modulus");
     if (number.top == 0) return 0;
     if (number.top < 0) throw std::invalid_argument(std::string(function) + ": negative modulus word count");
-    if (!number.d) throw std::invalid_argument(std::string(function) + ": null modulus words");
+    if (!number.d) GuestFault_nid_no_patch(function);
     const std::uint64_t topWord = CopyGuestRecord(number.d + (number.top - 1), function, "modulus words");
     const std::int64_t bits = static_cast<std::int64_t>(number.top - 1) * 64 + std::bit_width(topWord);
     if (bits > INT_MAX - 7) throw std::invalid_argument(std::string(function) + ": modulus bit count overflows int");
@@ -1501,7 +1501,7 @@ extern "C" {
 
 int LibreSslRsaFlags_nid_no_patch(const LibreSslRsa* rsa) {
     if (!rsa) return 0;
-    return CopyGuestMethod(rsa, "RSA_flags_nid_postfix", ": null method").flags;
+    return CopyGuestMethod(rsa, "RSA_flags_nid_postfix").flags;
 }
 
 int APS5_VABI RSA_flags_nid_postfix(const LibreSslRsa* rsa) {
@@ -1509,7 +1509,7 @@ int APS5_VABI RSA_flags_nid_postfix(const LibreSslRsa* rsa) {
 }
 
 int LibreSslRsaSize_nid_no_patch(const LibreSslRsa* rsa) {
-    if (!rsa) throw std::invalid_argument("RSA_size_nid_postfix: null key");
+    if (!rsa) GuestFault_nid_no_patch("RSA_size_nid_postfix");
     return ByteCount(static_cast<const LibreSslBignum*>(CopyGuestRecord(rsa, "RSA_size_nid_postfix", "RSA").n), "RSA_size_nid_postfix");
 }
 
@@ -1541,7 +1541,7 @@ LibreSslRsa* APS5_VABI RSA_new_nid_postfix(void) {
 void LibreSslRsaFree_nid_no_patch(LibreSslRsa* rsa) {
     if (!rsa) return;
     if (std::atomic_ref<int>(rsa->references).fetch_sub(1) - 1 > 0) return;
-    if (!rsa->meth) throw std::invalid_argument("RSA_free_nid_postfix: null method");
+    if (!rsa->meth) GuestFault_nid_no_patch("RSA_free_nid_postfix");
     if (rsa->engine) NotImplemented_nid_no_patch("RSA_free: releasing an ENGINE");
     if (rsa->exData) NotImplemented_nid_no_patch("RSA_free: freeing ex_data");
     if (rsa->blinding || rsa->mtBlinding) NotImplemented_nid_no_patch("RSA_free: freeing blinding");
@@ -1556,9 +1556,9 @@ void APS5_VABI RSA_free_nid_postfix(LibreSslRsa* rsa) {
 }
 
 int LibreSslRsaPublicEncrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) throw std::invalid_argument("RSA_public_encrypt_nid_postfix: null key or method");
+    if (!rsa || !rsa->meth) GuestFault_nid_no_patch("RSA_public_encrypt_nid_postfix");
     const auto encrypt = Operation<RsaCrypt>(*rsa->meth, OperationPublicEncrypt);
-    if (!encrypt) throw std::invalid_argument("RSA_public_encrypt_nid_postfix: method without rsa_pub_enc");
+    if (!encrypt) GuestFault_nid_no_patch("RSA_public_encrypt_nid_postfix");
     return encrypt(length, from, to, rsa, padding);
 }
 
@@ -1567,9 +1567,9 @@ int APS5_VABI RSA_public_encrypt_nid_postfix(int length, const unsigned char* fr
 }
 
 int LibreSslRsaPublicDecrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) throw std::invalid_argument("RSA_public_decrypt_nid_postfix: null key or method");
+    if (!rsa || !rsa->meth) GuestFault_nid_no_patch("RSA_public_decrypt_nid_postfix");
     const auto decrypt = Operation<RsaCrypt>(*rsa->meth, OperationPublicDecrypt);
-    if (!decrypt) throw std::invalid_argument("RSA_public_decrypt_nid_postfix: method without rsa_pub_dec");
+    if (!decrypt) GuestFault_nid_no_patch("RSA_public_decrypt_nid_postfix");
     return decrypt(length, from, to, rsa, padding);
 }
 
@@ -1578,8 +1578,8 @@ int APS5_VABI RSA_public_decrypt_nid_postfix(int length, const unsigned char* fr
 }
 
 int LibreSslRsaPrivateEncrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    const auto encrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_private_encrypt_nid_postfix", ": null key or method"), OperationPrivateEncrypt);
-    if (!encrypt) throw std::invalid_argument("RSA_private_encrypt_nid_postfix: method without rsa_priv_enc");
+    const auto encrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_private_encrypt_nid_postfix"), OperationPrivateEncrypt);
+    if (!encrypt) GuestFault_nid_no_patch("RSA_private_encrypt_nid_postfix");
     return encrypt(length, from, to, rsa, padding);
 }
 
@@ -1588,8 +1588,8 @@ int APS5_VABI RSA_private_encrypt_nid_postfix(int length, const unsigned char* f
 }
 
 int LibreSslRsaPrivateDecrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    const auto decrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_private_decrypt_nid_postfix", ": null key or method"), OperationPrivateDecrypt);
-    if (!decrypt) throw std::invalid_argument("RSA_private_decrypt_nid_postfix: method without rsa_priv_dec");
+    const auto decrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_private_decrypt_nid_postfix"), OperationPrivateDecrypt);
+    if (!decrypt) GuestFault_nid_no_patch("RSA_private_decrypt_nid_postfix");
     return decrypt(length, from, to, rsa, padding);
 }
 
@@ -1598,9 +1598,9 @@ int APS5_VABI RSA_private_decrypt_nid_postfix(int length, const unsigned char* f
 }
 
 int LibreSslRsaSign_nid_no_patch(int type, const unsigned char* digest, unsigned int digestLength, unsigned char* signature, unsigned int* signatureLength, LibreSslRsa* rsa) {
-    if (!rsa) throw std::invalid_argument("RSA_sign_nid_postfix: null key");
+    if (!rsa) GuestFault_nid_no_patch("RSA_sign_nid_postfix");
     if (CopyGuestRecord(rsa, "RSA_sign_nid_postfix", "RSA").flags & RsaFlagSignVerify) {
-        if (const auto sign = CopyGuestMethod(rsa, "RSA_sign_nid_postfix", ": null method").sign)
+        if (const auto sign = CopyGuestMethod(rsa, "RSA_sign_nid_postfix").sign)
             return reinterpret_cast<RsaSign>(sign)(type, digest, digestLength, signature, signatureLength, rsa);
     }
     const DigestObject* object = nullptr;
@@ -1645,7 +1645,7 @@ int LibreSslRsaSign_nid_no_patch(int type, const unsigned char* digest, unsigned
     }
     const int result = RSA_private_encrypt_nid_postfix(static_cast<int>(length), data, signature, rsa, PaddingPkcs1);
     if (result <= 0) return 0;
-    if (!signatureLength) throw std::invalid_argument("RSA_sign_nid_postfix: null signature length");
+    if (!signatureLength) GuestFault_nid_no_patch("RSA_sign_nid_postfix");
     const auto written = static_cast<unsigned int>(result);
     const int savedErrno = errno;
     const bool stored = GuestCopyOut_nid_no_patch(signatureLength, &written, sizeof(written));
@@ -1659,9 +1659,9 @@ int APS5_VABI RSA_sign_nid_postfix(int type, const unsigned char* digest, unsign
 }
 
 int LibreSslRsaVerify_nid_no_patch(int type, const unsigned char* digest, unsigned int digestLength, const unsigned char* signature, unsigned int signatureLength, LibreSslRsa* rsa) {
-    if (!rsa) throw std::invalid_argument("RSA_verify_nid_postfix: null key");
+    if (!rsa) GuestFault_nid_no_patch("RSA_verify_nid_postfix");
     if (rsa->flags & RsaFlagSignVerify) {
-        if (!rsa->meth) throw std::invalid_argument("RSA_verify_nid_postfix: null method");
+        if (!rsa->meth) GuestFault_nid_no_patch("RSA_verify_nid_postfix");
         if (rsa->meth->verify) return reinterpret_cast<RsaVerify>(rsa->meth->verify)(type, digest, digestLength, signature, signatureLength, rsa);
     }
     if (signatureLength != static_cast<unsigned int>(RSA_size_nid_postfix(rsa))) {
