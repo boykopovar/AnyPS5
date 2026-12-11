@@ -1714,7 +1714,7 @@ bool DrawRecipes() {
 }
 
 const char* DrawRecipeMissName(DrawRecipeMiss miss) {
-    constexpr std::array<const char*, static_cast<std::size_t>(DrawRecipeMiss::Count)> names{"none", "not recordable", "target gone", "template gone", "objects gone", "proof", "buffers"};
+    constexpr std::array<const char*, static_cast<std::size_t>(DrawRecipeMiss::Count)> names{"none", "not recordable", "target gone", "template gone", "objects gone", "proof", "buffers", "recorder lost"};
     return names[static_cast<std::size_t>(miss)];
 }
 
@@ -2442,7 +2442,7 @@ DrawPlanVerifyCounts ReadDrawPlanVerifyCounts() {
 
 namespace {
 
-DrawInputs prepareDrawInputs(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawPlan& drawPlan, DrawTimer& timer, PerformanceTimer& timing) {
+DrawInputs prepareDrawInputs(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawPlan& drawPlan, DrawTimer& timer, PerformanceTimer& timing, const std::function<bool()>& deviceCurrent) {
     DrawInputs inputs;
     const auto reads = draw.indirect ? std::numeric_limits<std::uint64_t>::max() : static_cast<std::uint64_t>(draw.indexCount) * draw.instanceCount;
     inputs.indexBytes = drawPlan.indexBytes;
@@ -2460,14 +2460,16 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
-    if (state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; })) {
+    const bool partialWriteWithLateKill = state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; });
+    const bool sampleMaskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
+    const auto requireCompatibleSampleCounting = [&] {
+        if (!partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
         const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
-    }
-    if (SampleMaskAfterEarlyTests(context, state, shaders)) {
-        const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
-    }
+        if (recorder == nullptr || !recorder->CountingSamples()) return;
+        Require(!partialWriteWithLateKill, "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
+        Require(!sampleMaskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
+    };
+    requireCompatibleSampleCounting();
     timer.phase(PhaseValidate);
     timing.Mark("validate");
     inputs.maxIndex = draw.indexed ? 0u : draw.firstVertex + draw.indexCount - 1u;
@@ -2596,6 +2598,13 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const auto use = draw.indexSize == 2 ? (skipRestart ? Recorder::SnapshotUse::Index16Restart : Recorder::SnapshotUse::Index16) : (skipRestart ? Recorder::SnapshotUse::Index32Restart : Recorder::SnapshotUse::Index32);
         const bool restartTable = skipRestart && state.stages.mesh && (state.stages.mesh->inputPrimitive == 5 || state.stages.mesh->inputPrimitive == 6);
         const auto* behindWriter = needsResolvedVertexIndex ? nullptr : InPlaceIndexBehindWriter(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, static_cast<bool>(state.stages.mesh), skipRestart, draw.firstVertex);
+        if (behindWriter == nullptr && deviceCurrent && !draw.indirect) {
+            if (!Recorder::FlushDrawIndices(context.recorder, draw.indexAddress, static_cast<std::size_t>(indexBytes), deviceCurrent)) {
+                inputs.result = DrawResult::RecorderLost;
+                return inputs;
+            }
+            requireCompatibleSampleCounting();
+        }
         const auto* import = behindWriter != nullptr ? behindWriter : InPlaceDrawInput(context, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, nullptr, static_cast<std::size_t>(indexBytes), reads);
         DrawInputCopy copy;
         if (import == nullptr) copy = CopyDrawInput(context, context.recorder, draw.indexAddress, static_cast<std::size_t>(indexBytes), draw.indexSize, use, 0, !BindsIndexCopy(state));
@@ -3804,7 +3813,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     for (const auto image : record.multisampleImages) passAttachments.EmplaceBack(PassAttachment{image, true, 0u, 0u, 0u});
     const bool unknownMemory = addressBased || resources.UsesAddressTable() || resources.HasCopiedWrites();
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
-    const auto drawUse = resources.BeginDrawUse(*recorder);
+    const auto drawUse = resources.BeginDrawUse(*recorder, false);
     const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr);
     static const bool addressReadPasses = std::getenv("APS5_NO_ADDRESS_READ_PASSES") == nullptr;
     const bool readOnlyBda = addressReadPasses && resources.BdaReadOnly();
@@ -4798,7 +4807,7 @@ const char* targetObligation(const Context& context, const State& state, std::sp
     return repeatedDepth ? DepthTargetObligation(context, *state.depth, state.depthWrite) : nullptr;
 }
 
-bool prepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, DrawWork& prepared) {
+bool prepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, DrawWork& prepared, const std::function<bool()>& deviceCurrent) {
     auto*& recipeOut = prepared.recipeOut;
     auto& stencilReferences = prepared.stencilReferences;
     for (const auto& shader : shaders) {
@@ -4849,8 +4858,8 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     const auto planSource = inlinePlan.has_value() ? PlanSource::Inline : PlanSource::Prepared;
     if (VerifyDrawPlan()) requireDrawPlanTaken(context, state, draw, shaders, plan, planSource);
     if (plan.nothing) return false;
-    inputs = prepareDrawInputs(context, state, draw, shaders, plan, timer, timing);
-    if (inputs.result == DrawResult::NeedsIndividualRecords) return false;
+    inputs = prepareDrawInputs(context, state, draw, shaders, plan, timer, timing, deviceCurrent);
+    if (inputs.result != DrawResult::Handled) return false;
     if (inputs.nothing) return false;
     const auto* args = prepared.args = draw.indirect ? &*draw.indirect : nullptr;
     const auto indexBytes = inputs.indexBytes;
@@ -5118,18 +5127,16 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             Require(!imageRead && !resources->ReadsImage(target.resident.get()) && !resources->ReadsOverlap(target.color.MemoryAddress(), static_cast<std::size_t>(target.color.bytes)) && !inputOverlaps(target.color.MemoryAddress(), target.color.bytes), "stencil replay refuses attachment feedback reads");
         }
         if (state.depth) {
-            const bool d16 = state.depth->format == VK_FORMAT_D16_UNORM || state.depth->format == VK_FORMAT_D16_UNORM_S8_UINT;
-            const auto planeBytes = [&](std::uint32_t bytesPerTexel) {
-                return static_cast<std::size_t>(DepthPlaneBytes(*state.depth, bytesPerTexel));
-            };
-            const auto depthBytes = planeBytes(d16 ? 2u : 4u);
-            const auto stencilBytes = state.depth->stencilAddress != 0u ? planeBytes(1u) : std::size_t{0};
-            const auto planeRead = [&](std::uint64_t plane, std::size_t length) { return length != 0u && (resources->ReadsOverlap(plane, length) || inputOverlaps(plane, length)); };
-            Require(!planeRead(state.depth->address, depthBytes) && !planeRead(state.depth->stencilAddress, stencilBytes), "stencil replay refuses depth or stencil feedback reads");
+            const auto& depth = *state.depth;
+            const bool d16 = depth.format == VK_FORMAT_D16_UNORM || depth.format == VK_FORMAT_D16_UNORM_S8_UINT;
+            const auto planeBytes = [&](std::uint32_t bytesPerTexel) { return DepthPlaneBytes(depth, bytesPerTexel); };
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> planes{{{depth.address, planeBytes(d16 ? 2u : 4u)}, {depth.stencilAddress, planeBytes(1u)}}};
             const auto boundPlane = [&](std::uint64_t address, std::uint64_t length) {
-                const auto overlaps = [&](std::uint64_t plane, std::uint64_t planeLength) { return plane != 0u && planeLength != 0u && address < plane + planeLength && plane < address + length; };
-                return overlaps(state.depth->address, depthBytes) || overlaps(state.depth->stencilAddress, stencilBytes);
+                return std::ranges::any_of(planes, [&](const auto& plane) { return plane.first != 0u && address < plane.first + plane.second && plane.first < address + length; });
             };
+            const auto planeRead = [&](const auto& plane) { return plane.first != 0u && (resources->DescriptorRangesOverlap(plane.first, static_cast<std::size_t>(plane.second), resolved.moved) || inputOverlaps(plane.first, plane.second)); };
+            const auto movedRead = [&](const ShaderResources::MovedBuffer& entry) { return entry.address != 0u && boundPlane(entry.address, entry.size); };
+            Require(!std::ranges::any_of(planes, planeRead) && !std::ranges::any_of(resolved.moved, movedRead), "stencil replay refuses depth or stencil feedback reads");
             for (const auto& shader : shaders) {
                 for (const auto& binding : shader.program->bindings) {
                     if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages && binding.role != ShaderRecompiler::DescriptorRole::ImageTable) continue;
@@ -5637,7 +5644,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
     pipeline->Begin(recording, *framebuffer, state.renderExtent, state, masked.has_value() ? &*masked : nullptr);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline Begin OK");
-    const auto drawUse = recorded ? resources->BeginDrawUse(*recorder) : nullptr;
+    const auto drawUse = recorded ? resources->BeginDrawUse(*recorder, true) : nullptr;
     resources->BindDrawUse(commands, pipeline->Layout(), drawUse.get());
     if (pipeline->HeapStages() != 0u) context.bindlessTable->Heap().Bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), pipeline->HeapStages());
     if (pixelLdsSubgroup != 0u) BindPixelFunctionLds(context, commands, pipeline->Layout());
@@ -5875,7 +5882,7 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
     Draw(context, meshed, captured, second, snapshots, nullptr, trace);
 }
 
-DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipeOut, const DrawTraceContext* trace, std::uint64_t shape, const PreparedDraw* preparedDraw) {
+DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipeOut, const DrawTraceContext* trace, std::uint64_t shape, const PreparedDraw* preparedDraw, const std::function<bool()>& deviceCurrent) {
     const DepthCopySourceScope depthCopySource(state.depthCopySource);
     if (draw.indirect && draw.indirect->capturedRecords) {
         const auto& args = *draw.indirect;
@@ -5926,7 +5933,7 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
         } heldSpace{prepared};
         bool sharePrepared = false;
         try {
-            if (!prepareDraw(context, firstWindow, draw, shaders, snapshots, prepared)) {
+            if (!prepareDraw(context, firstWindow, draw, shaders, snapshots, prepared, {})) {
                 keepHeldSpace(prepared);
                 return DrawResult::Handled;
             }
@@ -5997,7 +6004,7 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
         }
     } heldSpace{prepared};
     try {
-        if (prepareDraw(context, state, draw, shaders, snapshots, prepared)) recordDrawWork(context, state, draw, shaders, prepared);
+        if (prepareDraw(context, state, draw, shaders, snapshots, prepared, deviceCurrent)) recordDrawWork(context, state, draw, shaders, prepared);
     } catch (...) {
         ThreadTargetMemo().Invalidate();
         keepHeldSpace(prepared);
@@ -6030,7 +6037,7 @@ std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const Sta
     }
 }
 
-DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace) {
+DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace, const std::function<bool()>& deviceCurrent) {
     const DepthCopySourceScope depthCopySource(state.depthCopySource);
     if (context.recorder != nullptr) context.recorder->BoundKeptBytes();
     static_cast<void>(snapshots);
@@ -6063,7 +6070,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     const auto plan = planDraw(context, state, draw, shaders, &recipe, outcome, timer);
     DrawInputs inputs;
     if (plan.nothing) inputs.nothing = true;
-    else inputs = prepareDrawInputs(context, state, draw, shaders, plan, timer, timing);
+    else inputs = prepareDrawInputs(context, state, draw, shaders, plan, timer, timing, deviceCurrent);
+    if (inputs.result == DrawResult::RecorderLost) return miss(DrawRecipeMiss::RecorderLost);
     if (inputs.nothing) {
         result.recorded = true;
         return result;
