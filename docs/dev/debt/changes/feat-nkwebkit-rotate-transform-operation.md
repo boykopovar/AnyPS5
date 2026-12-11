@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Functional
+
+- [RotateTransformOperation](../../../core/libs/prx/libSceNKWebKit/src/RotateTransformOperation.cpp) (libSceNKWebKit) - not compared with a console module: its WebKit revision is unverified. It follows the pinned [RotateTransformOperation.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/transforms/RotateTransformOperation.cpp) like `TranslateTransformOperation`. The firmware `blend` takes a `double`, read as the Replace progress of the pinned `BlendingContext`; it reads the type field of `from` instead of calling `primitiveType`, and its matrix path (non-zero angles about different axes) throws. A non-rotate type throws `std::invalid_argument` where WebKit release-asserts. `rotate3d` converts degrees like the pinned `deg2rad`, so it can differ from `rotate` in the last bits. Unreadable or unwritable object, `other`, `from` or result pointers call `GuestFault_nid_no_patch`.

@@ -114,6 +114,7 @@
 #include "prx/libSceNKWebKit/include/DOMExceptionExports.hpp"
 #include "prx/libSceNKWebKit/include/RegionExports.hpp"
 #include "prx/libSceNKWebKit/include/PerspectiveTransformOperationExports.hpp"
+#include "prx/libSceNKWebKit/include/RotateTransformOperationExports.hpp"
 #include "prx/libSceNKWebKit/include/ContentSearchUtilitiesExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorContentSearchRegexExports.hpp"
 #include "prx/libSceNKWebKit/include/SpeculatedTypeExports.hpp"
