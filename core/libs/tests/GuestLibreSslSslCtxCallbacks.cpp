@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 
 struct TestCallbacks {
     void* slots[58];
@@ -37,16 +38,20 @@ static void Require(bool condition, std::source_location location = std::source_
     std::abort();
 }
 
-template<typename TAction> static void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::exception&) { return; }
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
     Require(false, location);
 }
 
 static void TestInfoCallback() {
     TestCallbacks callbacks {};
     TestCtx ctx {};
-    RequireThrows([] { SSL_CTX_set_info_callback_nid_postfix(nullptr, &Marker[0]); });
-    RequireThrows([&] { SSL_CTX_set_info_callback_nid_postfix(Context(&ctx), &Marker[0]); });
+    RequireFault([] { SSL_CTX_set_info_callback_nid_postfix(nullptr, &Marker[0]); }, "SSL_CTX_set_info_callback_nid_postfix");
+    RequireFault([&] { SSL_CTX_set_info_callback_nid_postfix(Context(&ctx), &Marker[0]); }, "SSL_CTX_set_info_callback_nid_postfix");
     ctx.internal = &callbacks;
     SSL_CTX_set_info_callback_nid_postfix(Context(&ctx), &Marker[0]);
     Require(OnlySlots(callbacks, 11, &Marker[0], -1, nullptr));
@@ -57,8 +62,8 @@ static void TestInfoCallback() {
 static void TestNewSessionCallback() {
     TestCallbacks callbacks {};
     TestCtx ctx {};
-    RequireThrows([] { SSL_CTX_sess_set_new_cb_nid_postfix(nullptr, &Marker[0]); });
-    RequireThrows([&] { SSL_CTX_sess_set_new_cb_nid_postfix(Context(&ctx), &Marker[0]); });
+    RequireFault([] { SSL_CTX_sess_set_new_cb_nid_postfix(nullptr, &Marker[0]); }, "SSL_CTX_sess_set_new_cb_nid_postfix");
+    RequireFault([&] { SSL_CTX_sess_set_new_cb_nid_postfix(Context(&ctx), &Marker[0]); }, "SSL_CTX_sess_set_new_cb_nid_postfix");
     ctx.internal = &callbacks;
     SSL_CTX_sess_set_new_cb_nid_postfix(Context(&ctx), &Marker[0]);
     Require(OnlySlots(callbacks, 3, &Marker[0], -1, nullptr));
@@ -69,8 +74,8 @@ static void TestNewSessionCallback() {
 static void TestCertVerifyCallback() {
     TestCallbacks callbacks {};
     TestCtx ctx {};
-    RequireThrows([] { SSL_CTX_set_cert_verify_callback_nid_postfix(nullptr, &Marker[0], &Marker[1]); });
-    RequireThrows([&] { SSL_CTX_set_cert_verify_callback_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]); });
+    RequireFault([] { SSL_CTX_set_cert_verify_callback_nid_postfix(nullptr, &Marker[0], &Marker[1]); }, "SSL_CTX_set_cert_verify_callback_nid_postfix");
+    RequireFault([&] { SSL_CTX_set_cert_verify_callback_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]); }, "SSL_CTX_set_cert_verify_callback_nid_postfix");
     ctx.internal = &callbacks;
     SSL_CTX_set_cert_verify_callback_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]);
     Require(OnlySlots(callbacks, 6, &Marker[0], 7, &Marker[1]));
@@ -83,8 +88,8 @@ static void TestCertVerifyCallback() {
 static void TestClientCertCallback() {
     TestCallbacks callbacks {};
     TestCtx ctx {};
-    RequireThrows([] { SSL_CTX_set_client_cert_cb_nid_postfix(nullptr, &Marker[0]); });
-    RequireThrows([&] { SSL_CTX_set_client_cert_cb_nid_postfix(Context(&ctx), &Marker[0]); });
+    RequireFault([] { SSL_CTX_set_client_cert_cb_nid_postfix(nullptr, &Marker[0]); }, "SSL_CTX_set_client_cert_cb_nid_postfix");
+    RequireFault([&] { SSL_CTX_set_client_cert_cb_nid_postfix(Context(&ctx), &Marker[0]); }, "SSL_CTX_set_client_cert_cb_nid_postfix");
     ctx.internal = &callbacks;
     SSL_CTX_set_client_cert_cb_nid_postfix(Context(&ctx), &Marker[0]);
     Require(OnlySlots(callbacks, 8, &Marker[0], -1, nullptr));
@@ -95,8 +100,8 @@ static void TestClientCertCallback() {
 static void TestNextProtoSelectCallback() {
     TestCallbacks callbacks {};
     TestCtx ctx {};
-    RequireThrows([] { SSL_CTX_set_next_proto_select_cb_nid_postfix(nullptr, &Marker[0], &Marker[1]); });
-    RequireThrows([&] { SSL_CTX_set_next_proto_select_cb_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]); });
+    RequireFault([] { SSL_CTX_set_next_proto_select_cb_nid_postfix(nullptr, &Marker[0], &Marker[1]); }, "SSL_CTX_set_next_proto_select_cb_nid_postfix");
+    RequireFault([&] { SSL_CTX_set_next_proto_select_cb_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]); }, "SSL_CTX_set_next_proto_select_cb_nid_postfix");
     ctx.internal = &callbacks;
     SSL_CTX_set_next_proto_select_cb_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]);
     Require(OnlySlots(callbacks, 48, &Marker[0], 49, &Marker[1]));
@@ -109,8 +114,8 @@ static void TestNextProtoSelectCallback() {
 static void TestAlpnSelectCallback() {
     TestCallbacks callbacks {};
     TestCtx ctx {};
-    RequireThrows([] { SSL_CTX_set_alpn_select_cb_nid_postfix(nullptr, &Marker[0], &Marker[1]); });
-    RequireThrows([&] { SSL_CTX_set_alpn_select_cb_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]); });
+    RequireFault([] { SSL_CTX_set_alpn_select_cb_nid_postfix(nullptr, &Marker[0], &Marker[1]); }, "SSL_CTX_set_alpn_select_cb_nid_postfix");
+    RequireFault([&] { SSL_CTX_set_alpn_select_cb_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]); }, "SSL_CTX_set_alpn_select_cb_nid_postfix");
     ctx.internal = &callbacks;
     SSL_CTX_set_alpn_select_cb_nid_postfix(Context(&ctx), &Marker[0], &Marker[1]);
     Require(OnlySlots(callbacks, 50, &Marker[0], 51, &Marker[1]));
