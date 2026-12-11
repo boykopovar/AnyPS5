@@ -49,6 +49,8 @@ bool systemMemoryHeap(const VkPhysicalDeviceMemoryProperties& memory, std::uint3
     return typed;
 }
 
+std::atomic<void (*)(const BufferPool*) noexcept> hostMemoryRelease{nullptr};
+
 constexpr VkBufferUsageFlags deviceUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 }
@@ -75,6 +77,10 @@ BufferPool::~BufferPool() {
     for (const auto& [memory, block] : imageBlocks) MemoryAccounting::Free(freeMemory, device, memory);
 }
 
+void BufferPool::ReleaseHostMemoryWith(void (*release)(const BufferPool* refused) noexcept) {
+    hostMemoryRelease.store(release, std::memory_order_release);
+}
+
 VkDeviceMemory BufferPool::AllocateMemory(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage) {
     return allocateMemoryWithReuse(allocation, operation, hostType, allocatedType, newImage, {});
 }
@@ -88,8 +94,11 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     VkDeviceSize reclaimed = 0;
     VkDeviceSize released = 0;
     const auto exhausted = [](VkResult value) { return value == VK_ERROR_OUT_OF_DEVICE_MEMORY || value == VK_ERROR_OUT_OF_HOST_MEMORY || value == VK_ERROR_TOO_MANY_OBJECTS; };
+    const auto hostVisible = [&](std::uint32_t type) { return type < memoryProperties.memoryTypeCount && (memoryProperties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0; };
     if (exhausted(result)) {
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
+        const auto release = hostMemoryRelease.load(std::memory_order_acquire);
+        if (release != nullptr && (hostVisible(allocation.memoryTypeIndex) || (hostType.has_value() && hostVisible(*hostType)))) release(this);
         reclaimed = trim();
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (reclaimed != 0) {

@@ -17256,6 +17256,16 @@ int main(int argc, char** argv) {
             std::cout << "Depth-copy linear buffer accounting and retention passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--bda-table-cache-off") {
+            {
+                auto context = mockContext();
+                context.bufferDeviceAddress = true;
+                context.limits.maxStorageBufferRange = 1u << 27;
+                RunBdaTableSwitchTests(context);
+            }
+            Require(mock.live == 0, "BDA table switch tests leaked Vulkan objects");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--sparse-buffer-holes") {
             bool passed = false;
             {

@@ -1,7 +1,10 @@
 #include "BdaTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
@@ -17,6 +20,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -26,8 +30,11 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <set>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -167,6 +174,431 @@ void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
     change(false);
     ::operator delete(block, std::align_val_t{piece});
 }
+
+struct TableBuild {
+    std::unique_ptr<GuestBufferMemory> memory;
+    std::unique_ptr<BdaResources> bda;
+    std::vector<std::byte> fresh;
+};
+
+class TableBuilds {
+public:
+    explicit TableBuilds(const Context& context) : importing(context), block(::operator new(piece, std::align_val_t{piece})) {
+        std::memset(block, 0x5a, piece);
+        importing.hostImportAlignment = piece;
+        change(true);
+    }
+    ~TableBuilds() {
+        ClearSnapshotCopies(importing.device);
+        ClearUploadCopies(importing.device);
+        change(false);
+        ::operator delete(block, std::align_val_t{piece});
+    }
+    TableBuilds(const TableBuilds&) = delete;
+    TableBuilds& operator=(const TableBuilds&) = delete;
+    TableBuild Prepare(std::uint8_t fill, std::initializer_list<std::uint64_t> offsets, std::size_t size = 512) const {
+        alignas(256) static std::array<std::byte, 2048> source{};
+        const auto address = reinterpret_cast<std::uint64_t>(source.data());
+        std::array<std::byte, 512> bytes{};
+        bytes.fill(static_cast<std::byte>(fill));
+        TableBuild result;
+        result.memory = std::make_unique<GuestBufferMemory>(importing);
+        result.memory->AcquireRegistered();
+        for (const auto offset : offsets) result.memory->AddSnapshot({address + offset, std::span(bytes).first(size)});
+        result.memory->Upload(true);
+        const auto ranges = result.memory->AddressRanges();
+        const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
+        result.fresh.resize(sizeof(header) + ranges.size() * sizeof(ranges.front()));
+        std::memcpy(result.fresh.data(), &header, sizeof(header));
+        std::memcpy(result.fresh.data() + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
+        return result;
+    }
+    TableBuild BuildAt(std::uint8_t fill, std::initializer_list<std::uint64_t> offsets, std::size_t size = 512) const {
+        auto result = Prepare(fill, offsets, size);
+        result.bda = std::make_unique<BdaResources>(importing, *result.memory);
+        return result;
+    }
+    TableBuild Build(std::uint8_t fill, std::uint64_t shift, bool second = false) const {
+        return second ? BuildAt(fill, {shift, shift + 512}) : BuildAt(fill, {shift});
+    }
+    static std::vector<std::size_t> Differing(const TableBuild& from, const TableBuild& to) {
+        constexpr auto header = sizeof(ShaderRecompiler::BdaAbi::Header);
+        constexpr auto range = sizeof(ShaderRecompiler::BdaAbi::Range);
+        std::vector<std::size_t> indexes;
+        for (std::size_t index = 0; header + (index + 1) * range <= std::min(from.fresh.size(), to.fresh.size()); ++index) {
+            if (std::memcmp(from.fresh.data() + header + index * range, to.fresh.data() + header + index * range, range) != 0) indexes.push_back(index);
+        }
+        return indexes;
+    }
+    static bool Exact(const TableBuild& built) {
+        const auto bytes = built.bda->TableBytes();
+        return bytes.size() == built.fresh.size() && std::memcmp(bytes.data(), built.fresh.data(), bytes.size()) == 0;
+    }
+    static void Release(TableBuild& built) {
+        built.memory->WriteBack();
+        built.bda.reset();
+        built.memory.reset();
+    }
+    Context importing;
+
+private:
+    static constexpr std::size_t piece = 65536;
+    void change(bool add) const {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+    void* block;
+};
+
+struct CountedAllocations {
+    PFN_vkAllocateMemory allocate = nullptr;
+    std::uint32_t type = 0;
+    bool refuseType = false;
+    std::uint64_t attempts = 0;
+};
+
+CountedAllocations countedAllocations;
+
+VKAPI_ATTR VkResult VKAPI_CALL countedAllocation(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory) {
+    ++countedAllocations.attempts;
+    if (countedAllocations.refuseType && info->memoryTypeIndex == countedAllocations.type) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return countedAllocations.allocate(device, info, allocator, memory);
+}
+
+VKAPI_ATTR void VKAPI_CALL deviceHeapAtBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    reported->heapBudget[0] = VkDeviceSize{1} << 30u;
+    reported->heapUsage[0] = 0;
+    reported->heapBudget[1] = VkDeviceSize{1} << 20u;
+    reported->heapUsage[1] = VkDeviceSize{1} << 20u;
+}
+
+void retiredTableTests(const Context& context) {
+    const TableBuilds tables(context);
+    const auto& importing = tables.importing;
+    const auto build = [&](std::uint8_t fill, std::uint64_t shift, bool second = false) { return tables.Build(fill, shift, second); };
+    const auto exact = [](const TableBuild& built) { return TableBuilds::Exact(built); };
+    const auto release = [](TableBuild& built) { TableBuilds::Release(built); };
+    const auto patched = [] {
+        const auto counters = BdaResources::TableCacheCounters();
+        return std::pair{counters.patchedTables, counters.patchedRanges};
+    };
+    std::size_t unit = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        Require(BdaResources::RetiredTableBytes() == 0, "a recorder began with retired BDA tables");
+        const auto start = patched();
+        auto a = build(0x61, 0);
+        auto b = build(0x62, 0);
+        Require(exact(a) && exact(b), "a BDA table does not hold its build's ranges");
+        Require(a.fresh.size() == b.fresh.size() && a.fresh != b.fresh, "two snapshots with other bytes did not give two tables of one size");
+        Require(patched() == start && BdaResources::RetiredTableBytes() == 0, "a BDA table was built into the buffer of a table that a build still owns");
+        const auto size = a.fresh.size();
+        release(a);
+        unit = BdaResources::RetiredTableBytes();
+        Require(unit >= BufferPool::Capacity(size), "a BDA table released with the GPU mutex held was not kept at the bytes of its allocation: " + std::to_string(unit) + " bytes kept for a table of " + std::to_string(size));
+        auto c = build(0x63, 256);
+        Require(patched().first == start.first + 1, "a BDA table that differs from a retired one in one range was not built into its buffer");
+        Require(patched().second == start.second + 1, "a BDA table built into a retired one wrote " + std::to_string(patched().second - start.second) + " ranges where one differs");
+        Require(BdaResources::RetiredTableBytes() == 0, "a retired BDA table that a build took is still counted as kept");
+        Require(exact(c), "a BDA table built into a retired table differs from a new one");
+        Require(exact(b), "building into a retired BDA table changed a table that a build owns");
+        const auto taken = c.bda->Table().buffer;
+        release(c);
+        auto d = build(0x64, 0, true);
+        Require(d.fresh.size() != size && exact(d), "a BDA table with one more range does not hold its build's ranges");
+        Require(patched().first == start.first + 1 && BdaResources::RetiredTableBytes() == unit, "a BDA table was built into a retired table of another range count");
+        auto e = build(0x65, 768);
+        Require(patched() == std::pair{start.first + 2, start.second + 2} && e.bda->Table().buffer == taken, "a retired BDA table was not kept past a table of another range count");
+        Require(exact(e) && exact(d) && exact(b), "a BDA table built past a table of another range count differs from a new one");
+        release(b);
+        release(d);
+        release(e);
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables outlived the recorder of their device");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        auto a = build(0x71, 0);
+        auto b = build(0x72, 0);
+        const auto start = patched();
+        a.memory->WriteBack();
+        bool held = true;
+        std::thread([&] {
+            held = AgcDriver::GuestMemory::GpuMutex().HeldByThisThread();
+            a.bda.reset();
+        }).join();
+        Require(!held, "the releasing thread holds the GPU mutex");
+        Require(BdaResources::RetiredTableBytes() == unit, "a BDA table released without the GPU mutex was not kept: " + std::to_string(BdaResources::RetiredTableBytes()) + " bytes kept instead of " + std::to_string(unit));
+        a.memory.reset();
+        auto c = build(0x73, 256);
+        Require(patched().first == start.first + 1, "a BDA table was not built into one that was released without the GPU mutex");
+        Require(patched().second == start.second + 1, "a BDA table built into one released without the GPU mutex wrote " + std::to_string(patched().second - start.second) + " ranges where one differs");
+        Require(BdaResources::RetiredTableBytes() == 0, "a BDA table released without the GPU mutex is still counted as kept after a build took it");
+        Require(exact(c), "a BDA table built into one released without the GPU mutex differs from a new one");
+        Require(exact(b), "building into a BDA table released without the GPU mutex changed a table that a build owns");
+        b.memory->WriteBack();
+        c.memory->WriteBack();
+        std::thread([&] {
+            b.bda.reset();
+            c.bda.reset();
+        }).join();
+        Require(BdaResources::RetiredTableBytes() == 2 * unit, "two BDA tables released without the GPU mutex were not both kept");
+        b.memory.reset();
+        c.memory.reset();
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "BDA tables released without the GPU mutex outlived the recorder of their device");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        auto large = build(0x81, 0, true);
+        auto first = build(0x82, 0);
+        auto second = build(0x83, 256);
+        auto measured = build(0x86, 1024, true);
+        release(measured);
+        const auto largeUnit = BdaResources::RetiredTableBytes();
+        Require(largeUnit >= unit && large.fresh.size() > first.fresh.size() && second.fresh.size() == first.fresh.size(), "the tables of the retired table cap test do not have the sizes it needs");
+        BdaResources::ServeRetiredTables(importing.device, largeUnit + unit);
+        Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables were kept across a change of their cap");
+        const auto start = patched();
+        release(large);
+        release(first);
+        Require(BdaResources::RetiredTableBytes() == largeUnit + unit, "retired BDA tables within the cap were not all kept");
+        const auto newest = second.bda->Table().buffer;
+        release(second);
+        Require(BdaResources::RetiredTableBytes() == 2 * unit, "a retired BDA table past the cap did not release the oldest one: " + std::to_string(BdaResources::RetiredTableBytes()) + " bytes kept");
+        auto other = build(0x84, 512, true);
+        Require(patched() == start && exact(other), "a BDA table was built into the retired table that the cap released");
+        auto next = build(0x85, 768);
+        Require(patched().first == start.first + 1 && BdaResources::RetiredTableBytes() == unit && exact(next), "a retired BDA table did not serve a build after the cap released the oldest");
+        Require(next.bda->Table().buffer == newest, "a build was not served by the newest of two retired BDA tables");
+        BdaResources::ServeRetiredTables(importing.device, unit - 1);
+        Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables were kept across a second change of their cap");
+        const auto requested = next.fresh.size();
+        release(other);
+        release(next);
+        Require(BdaResources::RetiredTableBytes() == 0, "a BDA table of " + std::to_string(requested) + " bytes whose allocation of " + std::to_string(unit) + " is larger than the cap was kept");
+        BdaResources::ServeRetiredTables(importing.device, unit);
+        auto last = build(0x87, 0);
+        release(last);
+        Require(BdaResources::RetiredTableBytes() == unit, "a BDA table whose allocation is as large as the cap was not kept");
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables outlived the recorder that set their cap");
+    {
+        const auto start = patched();
+        auto f = build(0x66, 0);
+        Require(exact(f), "a BDA table built without a recorder does not hold its build's ranges");
+        release(f);
+        auto g = build(0x67, 256);
+        Require(patched() == start && BdaResources::RetiredTableBytes() == 0 && exact(g), "a BDA table was retired without a recorder serving its device");
+        release(g);
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        const std::initializer_list<std::uint64_t> first{0, 512, 1024, 1536};
+        const std::initializer_list<std::uint64_t> moved{0, 512, 1280, 1536};
+        const std::initializer_list<std::uint64_t> spread{256, 512, 1024, 1792};
+        auto kept = tables.BuildAt(0xb1, first, 256);
+        Require(exact(kept), "a BDA table of several ranges does not hold its build's ranges");
+        std::vector<std::vector<std::size_t>> steps;
+        for (const auto& offsets : {moved, first, spread, first}) {
+            const auto start = patched();
+            auto previous = std::move(kept);
+            previous.memory->WriteBack();
+            previous.bda.reset();
+            kept = tables.BuildAt(0xb1, offsets, 256);
+            auto differing = TableBuilds::Differing(previous, kept);
+            Require(kept.fresh.size() == previous.fresh.size() && patched().first == start.first + 1, "a BDA table of several ranges was not built into the retired one before it (step " + std::to_string(steps.size()) + ")");
+            Require(patched().second == start.second + differing.size(), "a BDA table built into a retired one wrote " + std::to_string(patched().second - start.second) + " ranges where " + std::to_string(differing.size()) + " differ (step " + std::to_string(steps.size()) + ")");
+            Require(exact(kept), "a BDA table built into a retired table that was itself built into one differs from a new one (step " + std::to_string(steps.size()) + ")");
+            steps.push_back(std::move(differing));
+            previous.memory.reset();
+        }
+        Require(steps[0].size() == 1 && steps[1] == steps[0], "the tables of the retired table sequence test do not differ in one range, there and back");
+        Require(steps[2].size() == 2 && steps[2].back() > steps[2].front() + 1 && steps[2].front() != steps[0].front() && steps[2].back() != steps[0].front() && steps[3] == steps[2], "the tables of the retired table sequence test do not differ in two ranges that are not neighbours, there and back");
+        release(kept);
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables outlived the recorder of the sequence test");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        constexpr std::size_t rounds = 256;
+        const auto start = BdaResources::TableCacheCounters();
+        std::mutex handover;
+        std::vector<std::unique_ptr<BdaResources>> owned;
+        std::atomic<std::size_t> retiredBuilds{0};
+        std::atomic<bool> finished{false};
+        std::thread releasing([&] {
+            for (;;) {
+                const bool last = finished.load();
+                std::vector<std::unique_ptr<BdaResources>> taken;
+                {
+                    std::lock_guard lock(handover);
+                    taken.swap(owned);
+                }
+                const auto count = taken.size();
+                taken.clear();
+                retiredBuilds.fetch_add(count);
+                if (last && count == 0) return;
+                std::this_thread::yield();
+            }
+        });
+        std::vector<std::unique_ptr<GuestBufferMemory>> memories;
+        std::size_t reaped = 0;
+        bool exactTables = true;
+        for (std::size_t round = 0; round < rounds; ++round) {
+            auto built = build(static_cast<std::uint8_t>(round), 256 * (round % 7));
+            exactTables = exactTables && exact(built);
+            built.memory->WriteBack();
+            {
+                std::lock_guard lock(handover);
+                owned.push_back(std::move(built.bda));
+            }
+            memories.push_back(std::move(built.memory));
+            for (const auto done = retiredBuilds.load(); reaped < done; ++reaped) memories[reaped].reset();
+        }
+        finished.store(true);
+        releasing.join();
+        memories.clear();
+        const auto end = BdaResources::TableCacheCounters();
+        const auto built = (end.misses - start.misses) - (end.patchedTables - start.patchedTables);
+        Require(exactTables, "a BDA table built while another thread retired tables differs from a new one");
+        Require(retiredBuilds.load() == rounds, "the releasing thread of the retired table stress test did not release every build");
+        Require(end.patchedTables != start.patchedTables, "no BDA table of the retired table stress test was built into a retired one");
+        Require(BdaResources::RetiredTableBytes() == built * unit, "tables retired and taken on two threads left " + std::to_string(BdaResources::RetiredTableBytes()) + " bytes kept where " + std::to_string(built) + " tables of " + std::to_string(unit) + " bytes were built");
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables outlived the recorder of the stress test");
+}
+
+void retiredTableRecoveryTests(const Context& context, const BdaTestAccess& access) {
+    constexpr std::uint32_t hostType = 0;
+    constexpr std::uint32_t deviceType = 1;
+    DeviceFunctions functions{};
+    functions.allocateMemory = countedAllocation;
+    countedAllocations = {context.Resolved(&DeviceFunctions::allocateMemory, "vkAllocateMemory"), deviceType, false, 0};
+    auto typed = context;
+    typed.bufferPool.reset();
+    typed.cacheReclaim = ReleaseTextureCaches;
+    typed.memory.memoryTypeCount = 2;
+    typed.memory.memoryHeapCount = 2;
+    typed.memory.memoryHeaps[1].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    typed.memory.memoryTypes[deviceType] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1};
+    const auto counted = [&](Context& pooled) {
+        auto counting = pooled;
+        counting.functions = &functions;
+        counting.bufferPool.reset();
+        pooled.bufferPool = GetBufferPool(counting);
+    };
+    counted(typed);
+    const TableBuilds tables(typed);
+    const auto& importing = tables.importing;
+    const auto* const pool = GetBufferPool(importing).get();
+    const auto patched = [] { return BdaResources::TableCacheCounters().patchedTables; };
+    const auto refused = [&](const Context& asking, std::uint32_t type, std::optional<std::uint32_t> fallback = std::nullopt) {
+        VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        info.allocationSize = 4096;
+        info.memoryTypeIndex = type;
+        const auto attempts = countedAllocations.attempts;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        std::uint32_t placed = type;
+        access.limitMemory(0);
+        countedAllocations.refuseType = fallback.has_value();
+        try {
+            memory = GetBufferPool(asking)->AllocateMemory(info, "retired table recovery test", fallback, &placed);
+        } catch (const std::exception&) {
+        }
+        countedAllocations.refuseType = false;
+        access.limitMemory(std::nullopt);
+        if (memory != VK_NULL_HANDLE) MemoryAccounting::Free(asking, memory);
+        return std::tuple{memory != VK_NULL_HANDLE, countedAllocations.attempts - attempts, placed};
+    };
+    const auto failed = [](std::uint64_t attempts, std::uint32_t type) { return std::tuple{false, attempts, type}; };
+    const auto placed = [](std::uint64_t attempts, std::uint32_t type) { return std::tuple{true, attempts, type}; };
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(importing);
+    recorder.Activate();
+    ReleaseTextureCaches(~std::uint64_t{0});
+    Require(ReleaseTextureCaches(~std::uint64_t{0}) == 0, "the retired table recovery test needs texture caches with nothing to release");
+    refused(importing, hostType);
+    Require(refused(importing, hostType) == failed(1, hostType), "a refused host-visible allocation was tried again though the pool held nothing and no table was retired");
+    Require(refused(importing, deviceType, hostType) == failed(2, deviceType), "a device-local allocation refused in its host fallback too was not tried once in each memory type with no table retired");
+    auto a = tables.Build(0x91, 0);
+    auto b = tables.Build(0x92, 0);
+    TableBuilds::Release(a);
+    const auto unit = BdaResources::RetiredTableBytes();
+    TableBuilds::Release(b);
+    Require(unit != 0 && BdaResources::RetiredTableBytes() == 2 * unit, "two BDA tables were not kept before the allocation recovery test");
+    Require(ReleaseTextureCaches(~std::uint64_t{0}) == 0 && BdaResources::RetiredTableBytes() == 2 * unit, "the texture cache release counted or released retired BDA tables");
+    auto budgeted = importing;
+    budgeted.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{1});
+    budgeted.memoryProperties2 = deviceHeapAtBudget;
+    budgeted.memory.memoryHeaps[0].flags = 0;
+    budgeted.memory.memoryTypes[hostType].heapIndex = 0;
+    Require(budgeted.DeviceMemoryType((1u << hostType) | (1u << deviceType), 1, "retired table recovery test") == hostType, "retired BDA tables made a device-local heap at its budget look as if it had room");
+    Require(BdaResources::RetiredTableBytes() == 2 * unit, "choosing the memory type of an allocation released retired BDA tables");
+    refused(importing, deviceType);
+    Require(refused(importing, deviceType) == failed(1, deviceType), "a refused device-local allocation with no host fallback was tried again for retired BDA tables, which hold host-visible memory");
+    Require(BdaResources::RetiredTableBytes() == 2 * unit, "a refused device-local allocation with no host fallback released retired BDA tables");
+    auto foreign = importing;
+    foreign.device = reinterpret_cast<VkDevice>(std::uintptr_t{0x7e57});
+    counted(foreign);
+    Require(GetBufferPool(foreign).get() != pool && BdaResources::ReleaseRetiredTables(GetBufferPool(foreign).get()) == 0, "another pool released the retired BDA tables of the served one");
+    Require(refused(foreign, hostType) == failed(1, hostType) && BdaResources::RetiredTableBytes() == 2 * unit, "a refused allocation of another pool released or counted retired BDA tables that are not its own");
+    {
+        const auto start = patched();
+        auto other = tables.Prepare(0x95, {0});
+        other.bda = std::make_unique<BdaResources>(foreign, *other.memory);
+        Require(patched() == start && TableBuilds::Exact(other) && BdaResources::RetiredTableBytes() == 2 * unit, "a build on another device took a retired BDA table of the served one");
+        TableBuilds::Release(other);
+        Require(BdaResources::RetiredTableBytes() == 2 * unit, "a BDA table of a device that is not served was kept");
+    }
+    const auto start = patched();
+    Require(refused(importing, hostType) == placed(2, hostType), "a refused host-visible allocation did not succeed in the same pool once the retired BDA tables were released");
+    Require(BdaResources::RetiredTableBytes() == 0, "a refused host-visible allocation left retired BDA tables kept");
+    auto c = tables.Build(0x93, 256);
+    Require(patched() == start && TableBuilds::Exact(c), "a BDA table was built into a retired table that allocation recovery released");
+    TableBuilds::Release(c);
+    Require(BdaResources::RetiredTableBytes() == unit, "a BDA table was not kept after allocation recovery released the retired tables");
+    refused(importing, deviceType);
+    Require(refused(importing, deviceType, hostType) == placed(3, hostType), "a device-local allocation refused in its host fallback too did not succeed there once the retired BDA tables were released");
+    Require(BdaResources::RetiredTableBytes() == 0, "a refused host fallback left retired BDA tables kept");
+    auto d = tables.Build(0x94, 512);
+    TableBuilds::Release(d);
+    Require(BdaResources::ReleaseRetiredTables(pool) == unit && BdaResources::RetiredTableBytes() == 0, "the served pool did not release its retired BDA tables");
+}
+
+}
+
+void RunBdaTableSwitchTests(const Context& context) {
+    const TableBuilds tables(context);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(tables.importing);
+    recorder.Activate();
+    const auto start = BdaResources::TableCacheCounters();
+    auto a = tables.Build(0x61, 0);
+    auto b = tables.Build(0x62, 0);
+    Require(TableBuilds::Exact(a) && TableBuilds::Exact(b) && a.fresh.size() == b.fresh.size(), "a BDA table built with APS5_NO_BDA_TABLE_CACHE set does not hold its build's ranges");
+    TableBuilds::Release(a);
+    Require(BdaResources::RetiredTableBytes() == 0, "a BDA table was retired with APS5_NO_BDA_TABLE_CACHE set");
+    auto c = tables.Build(0x63, 256);
+    const auto end = BdaResources::TableCacheCounters();
+    Require(end.hits == start.hits && end.misses == start.misses, "the BDA table switch test ran without APS5_NO_BDA_TABLE_CACHE");
+    Require(end.patchedTables == start.patchedTables && end.patchedRanges == start.patchedRanges, "a BDA table was built into a retired one with APS5_NO_BDA_TABLE_CACHE set");
+    Require(TableBuilds::Exact(c) && TableBuilds::Exact(b), "a BDA table built with APS5_NO_BDA_TABLE_CACHE set differs from a new one");
+    TableBuilds::Release(b);
+    TableBuilds::Release(c);
+}
+
+namespace {
 
 void importCrossingTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t half = 65536;
@@ -6168,6 +6600,8 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     fixedReadOnlyRangeMirrorTests(context, access);
     addressTableKeyTests();
     snapshotTableTests(context, access);
+    retiredTableTests(context);
+    retiredTableRecoveryTests(context, access);
     importSpanTests(context);
     importRunGrowthTests(context);
     importRunReplacedTests(context);
