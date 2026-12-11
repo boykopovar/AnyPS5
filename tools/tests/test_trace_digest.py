@@ -171,6 +171,61 @@ class GpuOccupancyTests(unittest.TestCase):
         result = trace_digest.digest(self.trace([(0, 10000), (5000, 10000)], thread="worker"))
         self.assertEqual(result["threads"][0]["busy_ms_per_frame"], 10)
 
+    def test_gpu_classes_come_from_the_batches_with_class_ranges(self):
+        events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}},
+                  {"name": "present", "ph": "i", "ts": 0, "args": {"present": 1}},
+                  {"name": "present", "ph": "i", "ts": 10000, "args": {"present": 2}},
+                  {"name": "present", "ph": "i", "ts": 20000, "args": {"present": 3}},
+                  {"name": "present", "ph": "i", "ts": 30000, "args": {"present": 4}},
+                  {"name": "present", "ph": "i", "ts": 40000, "args": {"present": 5}},
+                  dict(complete(1, "batch", 0, 4000), args={"batch": 1}),
+                  dict(complete(1, "copy", 500, 1000), args={"batch": 1}),
+                  dict(complete(1, "draw", 1500, 2000), args={"batch": 1}),
+                  dict(complete(1, "batch", 5000, 4000), args={"batch": 2}),
+                  dict(complete(1, "draw", 5500, 3000), args={"batch": 2}),
+                  dict(complete(1, "batch", 10000, 3000), args={"batch": 3}),
+                  dict(complete(1, "batch", 15000, 3000), args={"batch": 4}),
+                  dict(complete(1, "batch", 20000, 3000), args={"batch": 5}),
+                  dict(complete(1, "batch", 25000, 3000), args={"batch": 6}),
+                  dict(complete(1, "batch", 30000, 3000), args={"batch": 7}),
+                  dict(complete(1, "batch", 35000, 3000), args={"batch": 8}),
+                  dict(complete(1, "batch", 45000, 4000), args={"batch": 9}),
+                  dict(complete(1, "draw", 45500, 3000), args={"batch": 9})]
+        classes = trace_digest.digest(trace_digest.Trace(events))["gpu_classes"]
+        self.assertEqual((classes["timed_batches"], classes["untimed_batches"]), (2, 6))
+        self.assertEqual(classes["timed_presents"], 1.0)
+        self.assertTrue(classes["timed_presents_estimated"])
+        self.assertEqual((classes["timed_batch_ms"], classes["untimed_batch_ms"]), (4.0, 3.0))
+        self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 2, "ms": 5.0, "ms_per_timed_present": 5.0},
+                                              {"name": "copy", "ranges": 1, "ms": 1.0, "ms_per_timed_present": 1.0}])
+        lines = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events))).splitlines()
+        self.assertIn("- draw x2 5.00, copy x1 1.00", lines)
+
+    def test_gpu_classes_count_the_presents_their_batches_were_recorded_in(self):
+        events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}}]
+        events += [{"name": "present", "ph": "i", "ts": 10000 * index, "args": {"present": 100 + index, "first_batch": first}}
+                   for index, first in enumerate((1, 4, 5, 6))]
+        events.append({"name": "present", "ph": "i", "ts": 40000, "args": {"present": 104}})
+        events += [dict(complete(1, "batch", 1000, 2500), args={"batch": 1}), dict(complete(1, "draw", 1200, 2000), args={"batch": 1}),
+                   dict(complete(1, "batch", 4000, 2500), args={"batch": 2}), dict(complete(1, "draw", 4200, 2000), args={"batch": 2}),
+                   dict(complete(1, "batch", 10500, 2500), args={"batch": 3}), dict(complete(1, "draw", 10700, 2000), args={"batch": 3}),
+                   dict(complete(1, "batch", 20500, 2000), args={"batch": 4}), dict(complete(1, "batch", 30500, 2000), args={"batch": 5}),
+                   dict(complete(1, "batch", 35000, 2000), args={"batch": 6})]
+        result = trace_digest.digest(trace_digest.Trace(events))
+        classes = result["gpu_classes"]
+        self.assertEqual((classes["timed_presents"], classes["timed_presents_estimated"]), (1, False))
+        self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 3, "ms": 6.0, "ms_per_timed_present": 6.0}])
+        self.assertIn("- draw x3 6.00", trace_digest.markdown(result).splitlines())
+
+    def test_first_batch_must_be_a_positive_integer(self):
+        for value in (0, -1, True, "4", 1.5):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "first_batch"):
+                    trace_digest.Trace([{"name": "present", "ph": "i", "ts": 0, "args": {"present": 1, "first_batch": value}}])
+
+    def test_no_class_ranges_leave_out_gpu_classes(self):
+        self.assertNotIn("gpu_classes", trace_digest.digest(self.trace([(0, 10000), (5000, 10000)])))
+
     def test_cli_reports_overlapping_gpu_batches_in_json_and_markdown(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "capture.json"
@@ -367,6 +422,16 @@ class TraceJsonNestingTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), original)
 
 class TraceDigestTests(unittest.TestCase):
+    def test_standalone_capture_includes_the_final_present_interval(self):
+        events = [
+            complete(1, "Driver.Packet", 1000, 4000),
+            {"name": "present", "ph": "i", "ts": 0, "args": {"present": 600}},
+            {"name": "present window end", "ph": "i", "ts": 16000},
+        ]
+        result = trace_digest.digest(trace_digest.Trace(events))
+        self.assertEqual((result["frames"], result["window_ms"]), (1, 16.0))
+        self.assertEqual(result["slowest_frames"][0]["present"], 600)
+
 
     def test_summary_symlink_loop_is_reported_without_traceback(self):
         loop = Path(self.directory.name) / "loop.jsonl"
@@ -434,7 +499,7 @@ class TraceDigestTests(unittest.TestCase):
         for record in ("{", '{"trace": }', "{} trailing"):
             for mode in ("capture", "intervals"):
                 with self.subTest(record=record, mode=mode):
-                    path.write_text("{}\n\n" + record + "\n", encoding="utf-8")
+                    path.write_text(json.dumps(SUMMARY) + "\n\n" + record + "\n", encoding="utf-8")
                     with self.assertRaises(ValueError) as raised:
                         if mode == "capture":
                             trace_digest.load_summary(path, self.trace)
@@ -886,7 +951,7 @@ class TraceDigestTests(unittest.TestCase):
                     trace.write_bytes(gzip.compress(data) if trace.suffix == ".gz" else data)
                     self.assertEqual(self.json_output(trace), expected)
 
-    def test_utf16_bom_plain_trace_matches_native_gzip(self):
+    def test_utf16_bom_trace_matches_native_gzip(self):
         events = [dict(event, args={"name": "worker \u03a9"}) if event["name"] == "thread_name" and event["tid"] == 1
                   else event for event in EVENTS]
         text = json.dumps({"traceEvents": events}, ensure_ascii=False)
@@ -894,9 +959,16 @@ class TraceDigestTests(unittest.TestCase):
         expected = self.json_output(self.trace)
         plain = self.trace.with_suffix("")
         for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
-            with self.subTest(encoding=encoding):
-                plain.write_bytes(bom + (text + "\r\n").encode(encoding))
-                self.assertEqual(self.json_output(plain), expected)
+            data = bom + (text + "\r\n").encode(encoding)
+            cases = (
+                ("plain", plain, data),
+                ("gzip", self.trace, gzip.compress(data)),
+                ("split-gzip", self.trace, gzip.compress(data[:1]) + gzip.compress(data[1:])),
+            )
+            for kind, path, payload in cases:
+                with self.subTest(encoding=encoding, kind=kind):
+                    path.write_bytes(payload)
+                    self.assertEqual(self.json_output(path), expected)
 
     def test_utf8_bom_summary_preserves_the_digest(self):
         expected = self.json_output(self.trace)

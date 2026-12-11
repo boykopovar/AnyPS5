@@ -531,7 +531,12 @@ private:
     friend class AgcDriver::VulkanDevice;
     bool refreshData(VkCommandBuffer commands, const CompiledShader& shader, Recorder* recorder);
     std::optional<std::size_t> shaderDataAllocation(const CompiledShader& shader) const;
-    VkBuffer shaderDataBuffer(const CompiledShader& shader) const;
+    struct BoundData {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        const DrawBindings::Snapshot* snapshot = nullptr;
+    };
+    std::optional<BoundData> boundShaderData(const CompiledShader& shader, const DrawBindings* overlay) const;
     void forgetShaderDataWords(const CompiledShader& shader);
     struct DescribedRange {
         const char* kind;
@@ -880,6 +885,7 @@ private:
     std::vector<SamplerSource> samplerSources;
     bool readsBorderColorTable = false;
     bool reusable = false;
+    bool unresolvedLiveTableEntry = false;
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
@@ -889,10 +895,12 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    std::uint64_t depthSerialSeen = 0;
     std::uint64_t provedEpoch = 0;
     std::uint64_t provedProof = 0;
     std::uint64_t provedPending = 0;
     std::uint64_t provedRetired = 0;
+    std::uint64_t provedDepth = 0;
     bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report);
     // The import table's identity when the direct regions' serials were last proved.
     HostImportsProof importsProof;

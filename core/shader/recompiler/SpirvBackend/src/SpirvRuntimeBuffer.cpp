@@ -160,7 +160,7 @@ bool runtimeBufferFormat(const SpirvEmitterState& state, std::uint32_t resource)
     if (state.registrationModules) return !state.program.Info().buffers.at(resource).descriptorFormatted;
     if (!plannedBuffer(state, resource)) return false;
     const auto& buffer = state.program.Info().buffers[resource];
-    return PipelineSpecialization::RuntimeBufferFormat(computeStage(state), !buffer.formatted && !buffer.descriptorFormatted && buffer.formattedReadMask == 0u);
+    return PipelineSpecialization::RuntimeBufferFormat(computeStage(state), buffer.descriptorFormatted || buffer.formattedReadMask != 0u, buffer.formatted, !buffer.written && !buffer.atomic);
 }
 
 bool runtimeBufferAlignment(const SpirvEmitterState& state, std::uint32_t resource) {
