@@ -148,7 +148,9 @@ def gh(*args, attempts=3, delay=0.5):
         if result.returncode == 0:
             return result.stdout
         transient = any(code in result.stderr for code in ("500", "502", "503", "504", "server error", "connection reset", "Connection reset", "timed out", "i/o timeout", "TLS handshake", "stream error:", "unexpected EOF",
-                                                          "A connection attempt failed because the connected party did not properly respond"))
+                                                          "A connection attempt failed because the connected party did not properly respond",
+                                                          "An existing connection was forcibly closed by the remote host",
+                                                          "An established connection was aborted"))
         if attempt + 1 == attempts or not transient:
             raise subprocess.CalledProcessError(result.returncode, ["gh", *args], output=result.stdout, stderr=result.stderr)
         time.sleep(delay * (2 ** attempt))
@@ -369,7 +371,7 @@ def missing_commits(commits):
         out = subprocess.run(
             ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
             cwd=_repository_root(), input="\n".join(commits) + "\n", env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         return list(commits)
@@ -401,15 +403,29 @@ def partial_clone_filter():
 
 def fetch_heads(base_sha, prs, check_existing=False):
     remote = f"https://github.com/{REPO}.git"
+    shallow = git("rev-parse", "--is-shallow-repository").strip() == "true"
     commits = [base_sha] + [pr["sha"] for pr in prs.values()]
     if check_existing:
         commits = missing_commits(commits)
-    selected = partial_clone_filter() if commits else ""
+    selected = partial_clone_filter() if shallow or commits else ""
     options = [f"--filter={selected}"] if selected else []
+    if shallow:
+        progress("fetching complete Git history before comparing pull requests")
+        failure = None
+        try:
+            git("fetch", "--unshallow", "--no-recurse-submodules", "--no-write-fetch-head", "--no-tags",
+                "-q", *options, remote, base_sha)
+        except subprocess.CalledProcessError as error:
+            failure = error
+        if git("rev-parse", "--is-shallow-repository").strip() == "true":
+            if failure is not None:
+                raise failure
+            raise ValueError("repository is still shallow after fetching the upstream base. "
+                             "Fetch the remaining history from the remote that contains it before comparing branches.")
     for start in range(0, len(commits), FETCH_REFS):
         batch = commits[start:start + FETCH_REFS]
         try:
-            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", *options, remote, *batch)
+            git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", *options, remote, *batch)
         except subprocess.CalledProcessError:
             fetch_each(remote, batch, base_sha, prs, options)
         progress(f"fetched {min(start + FETCH_REFS, len(commits))}/{len(commits)} missing commits" if check_existing
@@ -425,7 +441,7 @@ def fetch_each(remote, batch, base_sha, prs, options=()):
         owners.setdefault(pr["sha"], []).append(number)
     for sha in batch:
         try:
-            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", *options, remote, sha)
+            git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", *options, remote, sha)
             continue
         except subprocess.CalledProcessError:
             if sha == base_sha or sha not in owners:
@@ -434,16 +450,16 @@ def fetch_each(remote, batch, base_sha, prs, options=()):
             moved = git("ls-remote", "--exit-code", remote, f"refs/pull/{number}/head").split()[0]
             if moved == sha:
                 raise ValueError(f"cannot fetch the head {sha} of pull request #{number}")
-            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", *options, remote, moved)
+            git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", *options, remote, moved)
             progress(f"pull request #{number} moved from {sha[:10]} to {moved[:10]} during this run; comparing {moved[:10]}")
             prs[number]["sha"] = moved
 
 
-def merge(*args):
+def merge(*args, path_errors="replace"):
     root = _repository_root()
     result = subprocess.run(["git", "-c", "core.quotePath=false", *GIT_CONFIG, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", *args],
                             cwd=root, capture_output=True)
-    lines = result.stdout.decode("utf-8", errors="replace").rstrip("\0").split("\0")
+    lines = result.stdout.decode("utf-8", errors=path_errors).rstrip("\0").split("\0")
     if result.returncode not in (0, 1) or not lines[0]:
         required = (2, 40) if any(arg.startswith("--merge-base") for arg in args) else (2, 38)
         found = re.match(rb"git version (\d+)\.(\d+)", subprocess.run(["git", *GIT_CONFIG, "version"], capture_output=True).stdout)
@@ -757,8 +773,9 @@ def pull_file_data(pr):
 
 
 def scan(pr):
+    pr["base_conflicts"] = set()
     try:
-        tree, conflicted = merge(BASE_REF, pr["ref"])
+        tree, conflicted = merge(BASE_REF, pr["ref"], path_errors="surrogateescape")
     except RuntimeError:
         if merge_base(pr["ref"]) is not None:
             raise
@@ -768,6 +785,7 @@ def scan(pr):
         pr["added_exports"] = source_changed_exports(diff, "+")
         pr["removed_exports"] = source_changed_exports(diff, "-")
         return
+    pr["base_conflicts"] = conflicted
     pr["tree"] = None if conflicted else commit(tree, pr["ref"])
     old, new = (merge_base(pr["ref"]), pr["ref"]) if conflicted else (BASE_REF, pr["tree"])
     pr["files"], pr["added"] = set(), set()
@@ -909,6 +927,9 @@ def overlaps(prs, a, b):
             uncompared = pa.get("files", set()) & pb.get("files", set())
             if uncompared:
                 found["uncompared"] = uncompared
+                path_groups = tuple(paths for paths in (pa.get("base_conflicts"), pb.get("base_conflicts")) if paths)
+                if path_groups:
+                    found["base_conflicts"] = path_groups
                 shared_functions = set()
                 for path in uncompared:
                     shared_functions.update(
@@ -940,17 +961,40 @@ def compare_all(prs, pairs, jobs):
     return rows
 
 
-def code_span(item):
+def code_span(item, preserve_edge_spaces=False):
     item = str(item)
     runs = re.findall(r"`+", item)
     delimiter = "`" * (max((len(run) for run in runs), default=0) + 1)
-    if "`" in item:
+    edge_spaces = item.startswith(" ") and item.endswith(" ") and item.strip(" ")
+    if "`" in item or (preserve_edge_spaces and edge_spaces):
         return f"{delimiter} {item} {delimiter}"
     return f"{delimiter}{item}{delimiter}"
 
 
 def cell(items):
     return "<br>".join(code_span(item) for item in sorted(items or ()))
+
+
+def conflict_path_cell(path_groups, budget):
+    if any(len(group) > budget for group in path_groups):
+        return None
+    escapes = str.maketrans({"\\": r"\\", "|": r"\|", "\r": r"\r", "\n": r"\n"})
+    parts = {}
+    for group in path_groups:
+        for path in group:
+            if path in parts:
+                continue
+            if parts:
+                budget -= len("<br>")
+            if len(path) + 2 > budget:
+                return None
+            escaped = path.translate(escapes).encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+            part = code_span(escaped, preserve_edge_spaces=True)
+            budget -= len(part)
+            if budget < 0:
+                return None
+            parts[path] = part
+    return "<br>".join(parts[path] for path in sorted(parts))
 
 
 
@@ -1027,7 +1071,22 @@ def report(rows, blob, main_exports=None):
             shared = cell(found.get("uncompared_functions"))
             lines.append(f"| {pull(blob, number)} | {cell(found['uncompared'])} | {shared} |")
     body = "\n".join(lines) + "\n"
-    return body if len(body) <= MAX_REPORT_CHARS else truncated(lines)
+    if len(body) > MAX_REPORT_CHARS:
+        return truncated(lines)
+
+    heading = "\n| Pull request | Base-conflict files in either pull request |\n|---|---|\n"
+    remaining = MAX_REPORT_CHARS - len(body) - len(heading)
+    diagnostics = []
+    for number, found in sorted(uncompared.items()):
+        if path_groups := found.get("base_conflicts"):
+            prefix = f"| {pull(blob, number)} | "
+            suffix = " |\n"
+            budget = remaining - len(prefix) - len(suffix)
+            if budget > 0 and (paths := conflict_path_cell(path_groups, budget)) is not None:
+                row = prefix + paths + suffix
+                diagnostics.append(row)
+                remaining -= len(row)
+    return body + heading + "".join(diagnostics) if diagnostics else body
 
 
 def truncated(lines):
@@ -1269,18 +1328,32 @@ def main(argv=None):
     parser.add_argument("--branch", help="check a local branch against the open pull requests instead")
     parser.add_argument("--names", nargs="+", metavar="NAME",
                         help="before writing code, show whether each function is implemented on the base and which open pull requests add it or edit its body")
+    parser.add_argument("--from-file", action="append", default=[], metavar="PATH",
+                        help="append --names from a UTF-8 file, one name per line; repeat or use - for standard input")
     parser.add_argument("--repo", help="owner/name; defaults to the upstream of the current checkout")
     parser.add_argument("--jobs", type=int, default=8, help="number of pull request comparisons to run at once")
     parser.add_argument("--head-repo", help="head repository owner/name for --branch with the same branch name; must be the correct fork because its matching pull request is excluded")
     args = parser.parse_args(argv)
-    if sum(map(bool, (args.out, args.branch, args.names))) != 1:
-        parser.error("pass exactly one of --out, --branch or --names")
+    if sum(map(bool, (args.out, args.branch, args.names or args.from_file))) != 1:
+        parser.error("pass exactly one of --out, --branch, --names or --from-file")
     if args.head_repo is not None and (not args.branch or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+", args.head_repo) or args.head_repo.split("/", 1)[1] in (".", "..")):
         parser.error("--head-repo needs --branch and a GitHub owner/name")
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     global REPO
     try:
+        file_names = []
+        for path in args.from_file:
+            try:
+                file_names.extend(nid_names.symbol_file(path))
+            except ValueError:
+                parser.error(f"--from-file {path} is not valid UTF-8")
+            except OSError as error:
+                parser.error(str(error))
+        names = [*(args.names or []), *(name for raw in file_names if (name := raw.strip()))]
+        if args.from_file and not names:
+            parser.error("--from-file produced no names")
+        args.names = names or None
         noisy = [name for name in args.names or () if not name or NAME_NOISE.search(name)]
         if noisy:
             raise ValueError("--names takes one function name per argument, without whitespace or control characters: "
@@ -1289,7 +1362,7 @@ def main(argv=None):
         prs = open_prs(args.base)
         BASE_REF = base_commit(args.base)
         branch_sha = resolve_branch(args.branch) if args.branch else None
-        fetch_heads(BASE_REF, prs, check_existing=bool(args.names))
+        fetch_heads(BASE_REF, prs, check_existing=bool(args.names or args.branch))
         if args.names:
             found = pull_requests_with(args.names, prs, args.jobs)
             status = main_status(args.names, BASE_REF)

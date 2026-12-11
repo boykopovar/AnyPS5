@@ -31,6 +31,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/KeptUnits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
@@ -39,6 +40,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "IntermediateRepresentation/include/IntermediateRepresentation/IrMetadata/BufferFormat.hpp"
+#include <vulkan/vulkan_format_traits.hpp>
 #include <algorithm>
 #include <filesystem>
 #include <array>
@@ -655,7 +657,8 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         Require(!layerRows || (descriptor.baseArray < geometry.imageLayers && rowLayers <= context.limits.maxImageDimension2D / 2u), "a 1D array past maxImageArrayLayers whose viewed slices need more than maxImageDimension2D rows is not implemented");
         const bool ordinary2D = (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray)
             && !srgbExpand && !residentSnapshot && clear == nullptr && !depthCompare && !IsRepackedTextureFormat(descriptor.format);
-        const auto firstLevel = ordinary2D ? 0u : descriptor.baseLevel;
+        static const bool baseLevelTrim = std::getenv("APS5_NO_BASE_LEVEL_TRIM") == nullptr;
+        const auto firstLevel = ordinary2D && !baseLevelTrim ? 0u : descriptor.baseLevel;
         const auto lastLevel = std::min(descriptor.lastLevel, descriptor.mipCount - 1u);
         Require(descriptor.baseLevel <= lastLevel, "a guest texture view whose base level is past its last level is not implemented");
         const auto levelCount = lastLevel - firstLevel + 1u;
@@ -727,7 +730,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             std::unique_ptr<CommandBatch> batch;
             VkCommandBuffer commands = VK_NULL_HANDLE;
             if (recorder != nullptr) {
-                commands = recorder->Commands();
+                commands = recorder->Commands(PassBreak::Upload);
                 recorder->Keep(owned);
             } else {
                 batch = std::make_unique<CommandBatch>(context);
@@ -790,7 +793,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             std::shared_ptr<DeviceBuffer> tiled;
             std::shared_ptr<DeviceBuffer> linear;
             if (recorder != nullptr) {
-                commands = recorder->Commands();
+                commands = recorder->Commands(PassBreak::Upload);
                 if (staging != nullptr || !sources.empty()) {
                     tiled = recorder->UploadScratchBuffer(Recorder::UploadScratch::Tiled, snapshotSize);
                     linear = recorder->UploadScratchBuffer(Recorder::UploadScratch::Linear, static_cast<std::size_t>((linearBytes + 3u) & ~std::uint64_t{3}));
@@ -1297,7 +1300,7 @@ bool Texture::refreshSrgbExpand() {
     std::unique_ptr<CommandBatch> batch;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     if (recorder != nullptr) {
-        commands = recorder->Commands();
+        commands = recorder->Commands(PassBreak::Copy);
         recorder->Keep(owned);
         recorder->Keep(storageSource);
     } else {
@@ -1357,7 +1360,7 @@ bool Texture::RefreshDepthCopy() {
     std::unique_ptr<CommandBatch> batch;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     if (recorder != nullptr) {
-        commands = recorder->Commands();
+        commands = recorder->Commands(PassBreak::Copy);
         recorder->Keep(linear, linear->Size());
         recorder->Keep(owned);
         recorder->Keep(storageSource);
@@ -1431,7 +1434,7 @@ bool Texture::refreshBlockCopy() {
     std::unique_ptr<CommandBatch> batch;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     if (recorder != nullptr) {
-        commands = recorder->Commands();
+        commands = recorder->Commands(PassBreak::Copy);
         recorder->Keep(owned);
         recorder->Keep(storageSource);
     } else {
@@ -1708,6 +1711,21 @@ VkFormat PackedStorageViewFormat(VkFormat format) {
     }
 }
 
+bool SameViewComponentLayout(VkFormat image, VkFormat view) {
+    if (image == view) return true;
+    const auto imageFormat = static_cast<vk::Format>(image);
+    const auto viewFormat = static_cast<vk::Format>(view);
+    const auto count = vk::componentCount(imageFormat);
+    if (count == 0 || count != vk::componentCount(viewFormat)) return false;
+    for (std::uint8_t component = 0; component < count; ++component) {
+        const auto* name = vk::componentName(imageFormat, component);
+        std::uint8_t match = 0;
+        while (match < count && std::strcmp(name, vk::componentName(viewFormat, match)) != 0) ++match;
+        if (match == count || vk::componentBits(imageFormat, component) != vk::componentBits(viewFormat, match)) return false;
+    }
+    return true;
+}
+
 // Storage images cannot use sRGB formats; the shader works on the raw encoded values either way.
 // The answer is a property of the physical device, so it is computed once per format (every storage
 // image lookup asks: a live vkGetPhysicalDeviceFormatProperties call each time was measurable) and
@@ -1798,6 +1816,31 @@ std::uint32_t Float16StorageComponents(VkFormat format) {
     }
 }
 
+std::optional<VkImageFormatProperties> QueryStorageImageFormat(const Context& context, const VkImageCreateInfo& image) {
+    VkImageFormatProperties properties{};
+    VkResult result;
+    if (context.imageFormatProperties2 != nullptr) {
+        const VkPhysicalDeviceImageFormatInfo2 requested{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            image.pNext, image.format, image.imageType, image.tiling, image.usage, image.flags};
+        VkImageFormatProperties2 supported{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        result = context.imageFormatProperties2(context.physical, &requested, &supported);
+        properties = supported.imageFormatProperties;
+    } else {
+        result = context.imageFormatProperties(context.physical, image.format, image.imageType, image.tiling, image.usage, image.flags, &properties);
+    }
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) return std::nullopt;
+    Check(result, "query storage image format properties");
+    return properties;
+}
+
+bool StorageImageFitsWithUsage(const Context& context, const VkImageCreateInfo& image) {
+    if (context.imageFormatProperties2 == nullptr && context.imageFormatProperties == nullptr) return true;
+    const auto properties = context.storageImageFormats != nullptr ? context.storageImageFormats->Properties(context, image) : QueryStorageImageFormat(context, image);
+    return properties && properties->maxExtent.width >= image.extent.width && properties->maxExtent.height >= image.extent.height &&
+        properties->maxExtent.depth >= image.extent.depth && properties->maxMipLevels >= image.mipLevels &&
+        properties->maxArrayLayers >= image.arrayLayers && (properties->sampleCounts & image.samples) != 0;
+}
+
 bool Float16TransfersKeepBits(const Context& context, VkFormat format, bool colorAttachment) {
     const auto components = Float16StorageComponents(format);
     if (components == 0u) return true;
@@ -1845,6 +1888,7 @@ bool Float16TransfersKeepBits(const Context& context, VkFormat format, bool colo
         if (colorAttachment) info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        Require(StorageImageFitsWithUsage(context, info), "fp16 storage transfer probe image format is unsupported");
         Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage fp16 storage transfer probe");
         VkMemoryRequirements requirements{};
         context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
@@ -1937,26 +1981,64 @@ VkImageCreateFlags StorageImageFlags(const GuestTextureResource& descriptor) {
     return (descriptor.dimension == TextureDimension::kCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) | (descriptor.dimension == TextureDimension::k3D ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u) | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 }
 
-VkImageUsageFlags StorageImageUsage(const Context& context, VkFormat format, TextureDimension dimension) {
+bool QueryColorAttachmentSupport(const Context& context, VkFormat format) {
     VkFormatProperties properties{};
     context.formatProperties(context.physical, format, &properties);
+    return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+}
+
+VkImageUsageFlags StorageImageUsage(const Context& context, VkFormat format, TextureDimension dimension) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if ((dimension == TextureDimension::k2D || dimension == TextureDimension::k3D || dimension == TextureDimension::k2DArray) && (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!context.imageViewFormatReinterpretation && PackedStorageViewFormat(format) != VK_FORMAT_UNDEFINED) usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    if (dimension == TextureDimension::k2D || dimension == TextureDimension::k3D || dimension == TextureDimension::k2DArray) {
+        const bool attachable = context.storageImageFormats != nullptr ? context.storageImageFormats->ColorAttachment(context, format) : QueryColorAttachmentSupport(context, format);
+        if (attachable) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
     return usage;
 }
 
 bool StorageImageFitsWithUsage(const Context& context, VkFormat format, const GuestTextureResource& descriptor, VkImageUsageFlags usage) {
-    if (context.imageFormatProperties == nullptr) return false;
+    if (context.imageFormatProperties2 == nullptr && context.imageFormatProperties == nullptr) return false;
     const auto geometry = DescribeSurface(descriptor);
-    VkImageFormatProperties properties{};
-    const auto result = context.imageFormatProperties(context.physical, format, ImageTypeFor(descriptor.dimension), VK_IMAGE_TILING_OPTIMAL, usage, StorageImageFlags(descriptor), &properties);
-    return result == VK_SUCCESS && properties.maxExtent.width >= descriptor.width && properties.maxExtent.height >= descriptor.height && properties.maxExtent.depth >= geometry.imageDepth && properties.maxMipLevels >= descriptor.mipCount && properties.maxArrayLayers >= geometry.imageLayers;
+    VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image.flags = StorageImageFlags(descriptor);
+    image.imageType = ImageTypeFor(descriptor.dimension);
+    image.format = format;
+    image.extent = {descriptor.width, descriptor.height, geometry.imageDepth};
+    image.mipLevels = descriptor.mipCount;
+    image.arrayLayers = geometry.imageLayers;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = usage;
+    return StorageImageFitsWithUsage(context, image);
 }
 
-bool StorageImageFits(const Context& context, VkFormat format, const GuestTextureResource& descriptor) {
-    return StorageImageFitsWithUsage(context, format, descriptor, StorageImageUsage(context, format, descriptor.dimension));
 }
 
+bool StorageImageFormatCache::ColorAttachment(const Context& context, VkFormat format) {
+    const auto key = std::tuple{reinterpret_cast<std::uintptr_t>(context.physical), reinterpret_cast<std::uintptr_t>(context.formatProperties), format};
+    std::lock_guard lock(mutex);
+    if (const auto found = colorAttachments.find(key); found != colorAttachments.end()) return found->second;
+    const bool attachable = QueryColorAttachmentSupport(context, format);
+    colorAttachments.emplace(key, attachable);
+    return attachable;
+}
+
+std::optional<VkImageFormatProperties> StorageImageFormatCache::Properties(const Context& context, const VkImageCreateInfo& image) {
+    const auto* chain = static_cast<const VkBaseInStructure*>(image.pNext);
+    if (chain != nullptr && (chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO || chain->pNext != nullptr)) {
+        return QueryStorageImageFormat(context, image);
+    }
+    const auto query = context.imageFormatProperties2 != nullptr ? reinterpret_cast<std::uintptr_t>(context.imageFormatProperties2) : reinterpret_cast<std::uintptr_t>(context.imageFormatProperties);
+    Key key{reinterpret_cast<std::uintptr_t>(context.physical), query, image.format, image.imageType, image.tiling, image.usage, image.flags, {}};
+    if (const auto* list = static_cast<const VkImageFormatListCreateInfo*>(image.pNext); list != nullptr && list->viewFormatCount != 0) {
+        key.viewFormats.assign(list->pViewFormats, list->pViewFormats + list->viewFormatCount);
+    }
+    std::lock_guard lock(mutex);
+    if (const auto found = formats.find(key); found != formats.end()) return found->second;
+    const auto properties = QueryStorageImageFormat(context, image);
+    formats.emplace(std::move(key), properties);
+    return properties;
 }
 
 bool StorageFormatAvailable(const Context& context, std::uint32_t guestFormat) {
@@ -2098,11 +2180,9 @@ std::shared_ptr<StorageTexture> StorageTexture::Create(const Context& context, T
 std::shared_ptr<StorageTexture> StorageTexture::CreateRaw16Depth(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel) {
     const auto typed = ResolveTextureFormat(descriptor.format);
     Require(typed == VK_FORMAT_R16_SNORM || typed == VK_FORMAT_R16_SINT || typed == VK_FORMAT_R16_SFLOAT, "raw depth alias storage needs a signed or float R16 format");
-    const bool typedStorage = typed != VK_FORMAT_R16_SINT && StorageFormatOrUndefined(context, typed) == typed && StorageImageFits(context, typed, descriptor);
+    const bool typedStorage = typed != VK_FORMAT_R16_SINT && StorageFormatOrUndefined(context, typed) == typed;
     const auto backing = typedStorage ? typed : VK_FORMAT_R16_UINT;
     Require(StorageFormatOrUndefined(context, VK_FORMAT_R16_UINT) == VK_FORMAT_R16_UINT, "raw depth storage needs R16_UINT storage support");
-    Require(StorageImageFits(context, backing, descriptor), "raw depth storage backing is not usable for this image");
-    Require(backing == VK_FORMAT_R16_UINT || StorageImageFitsWithUsage(context, VK_FORMAT_R16_UINT, descriptor, VK_IMAGE_USAGE_STORAGE_BIT), "raw depth storage has no usable R16_UINT view");
     return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, backing, typedStorage ? typed : VK_FORMAT_UNDEFINED, VK_FORMAT_R16_UINT);
 }
 
@@ -2137,17 +2217,6 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
     return texture;
 }
 
-void StorageTexture::clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range) {
-    if (imageFormat == VK_FORMAT_R8G8B8A8_UINT && storageFormat == VK_FORMAT_R32_UINT) {
-        const auto bits = value.uint32[0];
-        for (std::uint32_t component = 0; component < 4; ++component) value.uint32[component] = (bits >> (8 * component)) & 0xffu;
-    } else if (imageFormat == UintStorageViewFormat(storageFormat)) {
-        const auto components = Float16StorageComponents(storageFormat);
-        for (std::uint32_t component = 0; component < components; ++component) value.uint32[component] = Float16Bits(value.float32[component]);
-    }
-    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
-}
-
 StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat rawStorageFormat, VkFormat typedViewFormat, VkFormat rawViewFormat) : context(context), detiler(detiler), descriptor(descriptor) {
     try {
         Require(!IsBlockCompressed(descriptor.format), "block-compressed textures cannot be storage images");
@@ -2158,9 +2227,8 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         storageFormat = vkFormat;
         rawUINTViewFormat = rawViewFormat;
         guestTypedStorageViewFormat = rawViewFormat != VK_FORMAT_UNDEFINED || typedViewFormat != VK_FORMAT_UNDEFINED ? typedViewFormat : storageFormat;
-        VkFormatProperties storageProperties{};
-        context.formatProperties(context.physical, vkFormat, &storageProperties);
-        attachable = (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k3D || descriptor.dimension == TextureDimension::k2DArray) && (storageProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+        const auto usage = StorageImageUsage(context, vkFormat, descriptor.dimension);
+        attachable = (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
         imageFormat = descriptor.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float) && storageFormat == VK_FORMAT_R32_UINT ? VK_FORMAT_R8G8B8A8_UINT : StorageImageFormatFor(context, storageFormat, attachable);
 #ifdef APS5_DEBUG_LOG
         AGC_LOG_DEFERRED(stdout, "StorageTexture address=0x%llx %ux%u mips=%u mip=%u layers=%u base=%u dim=%d tile=%d format=%u vk=%d", static_cast<unsigned long long>(descriptor.baseAddress), descriptor.width, descriptor.height, descriptor.mipCount, mipLevel,
@@ -2196,7 +2264,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
 
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         // Sampled views of other same-size formats (sRGB, reinterpretations) read the image directly.
-        imageInfo.flags = (descriptor.dimension == TextureDimension::kCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) | (descriptor.dimension == TextureDimension::k3D ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u) | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        imageInfo.flags = StorageImageFlags(descriptor);
         imageInfo.imageType = ImageTypeFor(descriptor.dimension);
         imageInfo.format = imageFormat;
         imageInfo.extent = {descriptor.width, descriptor.height, geometry.imageDepth};
@@ -2205,8 +2273,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         imageInfo.arrayLayers = geometry.imageLayers;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-        imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        if (attachable) imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        imageInfo.usage = usage;
         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         std::array<VkFormat, 3> storageViewFormats{};
@@ -2216,6 +2283,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
             for (std::uint32_t index = 0; index < storageViewFormatCount; ++index) {
                 if (storageViewFormats[index] == format) return;
             }
+            Require(storageViewFormatCount < storageViewFormats.size(), "too many storage image view formats");
             storageViewFormats[storageViewFormatCount++] = format;
         };
         addStorageViewFormat(imageFormat);
@@ -2223,12 +2291,50 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         addStorageViewFormat(guestTypedStorageViewFormat);
         addStorageViewFormat(rawUINTViewFormat);
         VkImageFormatListCreateInfo formatList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
-        if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && storageViewFormatCount > 1 && context.imageFormatList) {
+        const auto restrictViews = [&] {
             allowedViewFormats = storageViewFormats;
             allowedViewFormatCount = storageViewFormatCount;
             formatList.viewFormatCount = allowedViewFormatCount;
             formatList.pViewFormats = allowedViewFormats.data();
             imageInfo.pNext = &formatList;
+        };
+        if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && storageViewFormatCount > 1 && context.imageFormatList) restrictViews();
+        if (!StorageImageFitsWithUsage(context, imageInfo)) {
+            if (rawUINTViewFormat != VK_FORMAT_UNDEFINED) {
+                const bool hadTypedView = guestTypedStorageViewFormat != VK_FORMAT_UNDEFINED;
+                imageFormat = imageInfo.format = rawUINTViewFormat;
+                if (!hadTypedView || !StorageImageFitsWithUsage(context, imageInfo)) {
+                    storageFormat = imageFormat;
+                    guestTypedStorageViewFormat = VK_FORMAT_UNDEFINED;
+                    imageInfo.usage = StorageImageUsage(context, imageFormat, descriptor.dimension);
+                    attachable = (imageInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+                    allowedViewFormatCount = 0;
+                    imageInfo.pNext = nullptr;
+                    if (!hadTypedView || !StorageImageFitsWithUsage(context, imageInfo)) {
+                        const auto typed = ResolveTextureFormat(descriptor.format);
+                        const auto reason = "raw depth typed format " + std::to_string(typed) + " with usage " + std::to_string(StorageImageUsage(context, typed, descriptor.dimension)) +
+                            " and backing format " + std::to_string(imageFormat) + " with usage " + std::to_string(imageInfo.usage);
+                        NotImplemented_nid_no_patch(reason.c_str());
+                    }
+                }
+            } else {
+                const auto reportUnsupported = [&] {
+                    const auto reason = "storage image format " + std::to_string(storageFormat) + " with usage " + std::to_string(imageInfo.usage);
+                    NotImplemented_nid_no_patch(reason.c_str());
+                };
+                const auto packedView = PackedStorageViewFormat(storageFormat);
+                if (packedView == VK_FORMAT_UNDEFINED || !context.imageViewFormatReinterpretation) reportUnsupported();
+                imageInfo.format = packedView;
+                if (context.imageFormatList) {
+                    addStorageViewFormat(packedView);
+                    restrictViews();
+                }
+                if (!StorageImageFitsWithUsage(context, imageInfo)) reportUnsupported();
+                imageFormat = packedView;
+            }
+        }
+        if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && imageFormat != rawUINTViewFormat) {
+            Require(StorageImageFitsWithUsage(context, rawUINTViewFormat, descriptor, VK_IMAGE_USAGE_STORAGE_BIT), "raw depth storage has no usable R16_UINT view");
         }
         Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &imageInfo, nullptr, &image), "vkCreateImage storage");
         imageAllocation = AllocateImageMemory(context, image, imageInfo, "vkAllocateMemory storage texture", true, true);
@@ -2242,6 +2348,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
 }
 
 bool StorageTexture::AllowsViewFormat(VkFormat format) const {
+    if (!context.imageViewFormatReinterpretation && !SameViewComponentLayout(imageFormat, format)) return false;
     if (allowedViewFormatCount == 0) return true;
     for (std::uint32_t index = 0; index < allowedViewFormatCount; ++index) {
         if (allowedViewFormats[index] == format) return true;
@@ -2250,7 +2357,7 @@ bool StorageTexture::AllowsViewFormat(VkFormat format) const {
 }
 
 bool StorageTexture::AllowsSampledFormat(std::uint32_t guestFormat) const {
-    if (allowedViewFormatCount == 0) return true;
+    if (allowedViewFormatCount == 0 && context.imageViewFormatReinterpretation) return true;
     try {
         const auto vkFormat = SampledTextureFormat(context, guestFormat);
         if (!AllowsViewFormat(vkFormat)) return false;
@@ -2449,6 +2556,10 @@ bool ClearLayoutFor(VkFormat format, ClearLayout& layout) {
         case VK_FORMAT_R32G32B32A32_UINT: uniform(ClearKind::Uint, 4, 32); return true;
         case VK_FORMAT_R32G32B32A32_SINT: uniform(ClearKind::Sint, 4, 32); return true;
         case VK_FORMAT_R32G32B32A32_SFLOAT: uniform(ClearKind::Float, 4, 32); return true;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: layout = {ClearKind::Unorm, 3, {{0, 5, 2}, {5, 6, 1}, {11, 5, 0}}}; return true;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: layout = {ClearKind::Unorm, 4, {{0, 5, 2}, {5, 5, 1}, {10, 5, 0}, {15, 1, 3}}}; return true;
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: layout = {ClearKind::Unorm, 4, {{0, 1, 3}, {1, 5, 2}, {6, 5, 1}, {11, 5, 0}}}; return true;
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16: layout = {ClearKind::Unorm, 4, {{0, 4, 3}, {4, 4, 0}, {8, 4, 1}, {12, 4, 2}}}; return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: layout = {ClearKind::Unorm, 4, {{0, 10, 0}, {10, 10, 1}, {20, 10, 2}, {30, 2, 3}}}; return true;
         case VK_FORMAT_A2B10G10R10_UINT_PACK32: layout = {ClearKind::Uint, 4, {{0, 10, 0}, {10, 10, 1}, {20, 10, 2}, {30, 2, 3}}}; return true;
         case VK_FORMAT_A2R10G10B10_UNORM_PACK32: layout = {ClearKind::Unorm, 4, {{0, 10, 2}, {10, 10, 1}, {20, 10, 0}, {30, 2, 3}}}; return true;
@@ -2651,7 +2762,37 @@ bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<c
     return FillClearColor(format, elementBytes, pattern, clear);
 }
 
+void StorageTexture::clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range) {
+    if (imageFormat == PackedStorageViewFormat(storageFormat)) {
+        ClearLayout layout{};
+        Require(ClearLayoutFor(storageFormat, layout) && layout.kind == ClearKind::Unorm, "packed storage backing needs a UNORM clear layout");
+        std::uint32_t bits = 0;
+        for (std::uint32_t index = 0; index < layout.channels; ++index) {
+            const auto& channel = layout.channel[index];
+            const auto maximum = (1u << channel.bits) - 1u;
+            const auto code = static_cast<std::uint32_t>(std::lround(std::clamp(value.float32[channel.component], 0.0f, 1.0f) * maximum));
+            bits |= code << channel.offset;
+        }
+        value = {};
+        value.uint32[0] = bits;
+    } else if (imageFormat == VK_FORMAT_R8G8B8A8_UINT && storageFormat == VK_FORMAT_R32_UINT) {
+        const auto bits = value.uint32[0];
+        for (std::uint32_t component = 0; component < 4; ++component) value.uint32[component] = (bits >> (8 * component)) & 0xffu;
+    } else if (imageFormat == UintStorageViewFormat(storageFormat)) {
+        if (storageFormat == VK_FORMAT_R16_SNORM) {
+            value.uint32[0] = static_cast<std::uint16_t>(std::lround(std::clamp(value.float32[0], -1.0f, 1.0f) * 32767.0f));
+        } else {
+            const auto components = Float16StorageComponents(storageFormat);
+            for (std::uint32_t component = 0; component < components; ++component) value.uint32[component] = Float16Bits(value.float32[component]);
+        }
+    }
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+}
+
 VkImageView StorageTexture::createView(std::uint32_t mip, bool firstLayer, VkFormat format, bool layered) const {
+    if (!AllowsViewFormat(format)) {
+        NotImplemented_nid_no_patch(("storage image view format " + std::to_string(format) + " for backing format " + std::to_string(imageFormat)).c_str());
+    }
     Require(mip < descriptor.mipCount, "storage texture mip level is outside the texture");
     Require(!firstLayer || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::k1DArray, "a first-layer storage view needs a 1D or 2D array surface");
     Require(!layered || (descriptor.dimension == TextureDimension::k2D && geometry.imageLayers == 1), "a 2D array storage view of a 2D surface needs a one-layer surface");
@@ -2676,7 +2817,7 @@ bool StorageTexture::singlePass() {
     if (singlePassState < 0) {
         const auto elementBytes = BytesPerElement(descriptor.format);
         const auto format = TextureDetiler::ImageElementFormat(elementBytes);
-        bool eligible = context.singlePassStorage && format != VK_FORMAT_UNDEFINED && BlockWidth(descriptor.format) == 1 && !geometry.thick && geometry.imageDepth == 1 && (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::kCube);
+        bool eligible = context.singlePassStorage && format != VK_FORMAT_UNDEFINED && AllowsViewFormat(format) && BlockWidth(descriptor.format) == 1 && !geometry.thick && geometry.imageDepth == 1 && (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::kCube);
         if (eligible) {
             VkFormatProperties properties{};
             context.formatProperties(context.physical, format, &properties);
@@ -2707,6 +2848,9 @@ VkImageView StorageTexture::elementLayerView(std::uint32_t level, std::uint32_t 
 
 VkImageView StorageTexture::AttachmentView(VkFormat format, std::uint32_t mip, std::uint32_t depthSlice, std::uint32_t layers, std::uint32_t layer) {
     Require(attachable, "storage image cannot be a color attachment");
+    if (!AllowsViewFormat(format)) {
+        NotImplemented_nid_no_patch(("storage image attachment view format " + std::to_string(format) + " for backing format " + std::to_string(imageFormat)).c_str());
+    }
     Require(mip < descriptor.mipCount, "attachment mip exceeds the storage image");
     const bool volume = descriptor.dimension == TextureDimension::k3D;
     const bool array = !volume && descriptor.dimension == TextureDimension::k2DArray;
@@ -2874,7 +3018,7 @@ VkImageView StorageTexture::ElementView() {
     if (descriptor.dimension != TextureDimension::k2D || geometry.imageLayers != 1) return VK_NULL_HANDLE;
     const auto bytes = BytesPerElement(descriptor.format);
     const auto format = bytes == 1 ? VK_FORMAT_R8_UINT : bytes == 2 ? VK_FORMAT_R16_UINT : bytes == 4 ? VK_FORMAT_R32_UINT : bytes == 8 ? VK_FORMAT_R32G32_UINT : VK_FORMAT_UNDEFINED;
-    if (format == VK_FORMAT_UNDEFINED || StorageFormatOrUndefined(context, format) != format) return VK_NULL_HANDLE;
+    if (format == VK_FORMAT_UNDEFINED || !AllowsViewFormat(format) || StorageFormatOrUndefined(context, format) != format) return VK_NULL_HANDLE;
     elementView = createView(0, false, format);
     return elementView;
 }
@@ -2970,6 +3114,7 @@ std::atomic<std::uint64_t> orderedFlushSkips{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
+std::atomic<bool> storeFailureForTest{false};
 
 }
 
@@ -3613,7 +3758,7 @@ std::array<std::uint64_t, 2> StorageTexture::unitContentHash(std::uint32_t unit)
 }
 
 void StorageTexture::hashBeforeUnwatch(std::uint64_t address, std::size_t bytes, bool proven) {
-    if (released || unwatchHash.size() != trackedLayers || generationBaseline.size() == guestBytes) return;
+    if (released || unwatchHash.size() != trackedLayers || baselineHeld()) return;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         const auto begin = layerBegin(unit);
         const auto unitBytes = static_cast<std::size_t>(layerBytes(unit));
@@ -3638,14 +3783,26 @@ void StorageTexture::hashBeforeUnwatch(std::uint64_t address, std::size_t bytes,
     }
 }
 
+bool StorageTexture::matchesBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const {
+    const auto begin = layerBegin(unit);
+    const auto end = begin + layerBytes(unit);
+    constexpr auto page = GuestMemory::DigestPageBytes;
+    if (from >= to || from < begin || to > end || (from != begin && from % page != 0) || (to != end && to % page != 0)) return false;
+    const auto offset = static_cast<std::size_t>(from / page - begin / page);
+    const auto bytes = static_cast<std::size_t>(to - from);
+    const auto digests = std::span<const std::uint64_t>(baselineDigests[unit]).subspan(offset, GuestMemory::DigestPages(from, bytes));
+    return GuestMemory::EqualsCommittedDigestsUnsynced(from, bytes, digests);
+}
+
 void StorageTexture::readBaseline(std::uint32_t unit) {
-    const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
-    GuestMemory::ReadCommittedUnsynced(layerBegin(unit), std::span<std::byte>(generationBaseline).subspan(offset, static_cast<std::size_t>(layerBytes(unit))));
+    std::vector<std::byte> bytes(static_cast<std::size_t>(layerBytes(unit)));
+    GuestMemory::ReadCommittedUnsynced(layerBegin(unit), bytes);
+    GuestMemory::PageDigests(layerBegin(unit), bytes, baselineDigests[unit]);
     baselineDue[unit] = false;
 }
 
 void StorageTexture::rebaseBeforeUnwatch(std::uint64_t address, std::size_t bytes, bool proven) {
-    if (released || !proven || !anyBaselineDue.load(std::memory_order_relaxed) || generationBaseline.size() != guestBytes) return;
+    if (released || !proven || !anyBaselineDue.load(std::memory_order_relaxed) || !baselineHeld()) return;
     std::vector<std::byte> copy;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         if (!baselineDue[unit]) continue;
@@ -3670,7 +3827,7 @@ void StorageTexture::rebaseBeforeUnwatch(std::uint64_t address, std::size_t byte
             });
             continue;
         }
-        std::memcpy(generationBaseline.data() + static_cast<std::size_t>(begin - descriptor.baseAddress), copy.data(), unitBytes);
+        GuestMemory::PageDigests(begin, copy, baselineDigests[unit]);
         baselineDue[unit] = false;
     }
     anyBaselineDue.store(std::find(baselineDue.begin(), baselineDue.end(), true) != baselineDue.end(), std::memory_order_relaxed);
@@ -3679,7 +3836,7 @@ void StorageTexture::rebaseBeforeUnwatch(std::uint64_t address, std::size_t byte
 void StorageTexture::applyRebase(std::uint64_t ticket, std::uint32_t unit) {
     if (rebaseTicket[unit] != ticket) return;
     rebaseTicket[unit] = 0;
-    if (generationBaseline.size() == guestBytes) readBaseline(unit);
+    if (baselineHeld()) readBaseline(unit);
 }
 
 void StorageTexture::awaitRebase(std::uint32_t unit) {
@@ -3724,10 +3881,7 @@ const char* StorageTexture::BaselineMissText(BaselineMiss miss) {
 }
 
 StorageTexture::BaselineMiss StorageTexture::baselineMiss(std::uint32_t unit) const {
-    if (generationBaseline.size() == guestBytes) {
-        const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
-        return GuestMemory::EqualsCommittedUnsynced(layerBegin(unit), std::span<const std::byte>(generationBaseline).subspan(offset, static_cast<std::size_t>(layerBytes(unit)))) ? BaselineMiss::None : BaselineMiss::UploadCopyDiffers;
-    }
+    if (baselineHeld()) return matchesBaseline(unit, layerBegin(unit), layerBegin(unit) + layerBytes(unit)) ? BaselineMiss::None : BaselineMiss::UploadCopyDiffers;
     if (guestBytes <= GenerationBaselineBytes) return BaselineMiss::NoUploadCopy;
     if (unwatchHash.size() != trackedLayers) return BaselineMiss::NoUnwatchHash;
     const auto& entry = unwatchHash[unit];
@@ -3740,18 +3894,18 @@ bool StorageTexture::unitChangedOutsideWatch(std::uint32_t unit) const {
     if (released || unit >= trackedLayers) return false;
     if (layerPending[unit] || rebaseTicket[unit] != 0 || savedTicket[unit] != 0) return false;
     const bool held = layerOriginal[unit] && original.size() == guestBytes;
-    if (!held && (generationBaseline.size() != guestBytes || layerGeneration[unit] == 0)) return false;
+    if (!held && (!baselineHeld() || layerGeneration[unit] == 0)) return false;
     const auto begin = layerBegin(unit);
     const auto bytes = static_cast<std::size_t>(layerBytes(unit));
     if (GuestMemory::Watched(begin, bytes)) return false;
     const auto offset = static_cast<std::size_t>(begin - descriptor.baseAddress);
     if (held) return !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(offset, bytes));
     if (baselineDue[unit]) return true;
-    return !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(generationBaseline).subspan(offset, bytes));
+    return !matchesBaseline(unit, begin, begin + bytes);
 }
 
 bool StorageTexture::ChangedOutsideWatch() const {
-    if (released || (generationBaseline.size() != guestBytes && original.size() != guestBytes)) return false;
+    if (released || (!baselineHeld() && original.size() != guestBytes)) return false;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         if (unitChangedOutsideWatch(unit)) return true;
     }
@@ -3917,8 +4071,16 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     auto now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     const auto stampLayers = [&](bool selectedOnly) {
         const bool whole = !selectedOnly || layers == nullptr;
-        if (guestBytes > GenerationBaselineBytes) generationBaseline.clear();
-        else if (whole && generationBaseline.size() != guestBytes) generationBaseline.resize(static_cast<std::size_t>(guestBytes));
+        std::vector<std::byte> read;
+        if (guestBytes > GenerationBaselineBytes) baselineDigests.clear();
+        else if (whole && !baselineHeld()) {
+            std::vector<std::vector<std::uint64_t>> digests(trackedLayers);
+            read.resize(static_cast<std::size_t>(trackedLayerBytes));
+            for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+                GuestMemory::PageDigests(layerBegin(layer), std::span<const std::byte>(read).first(static_cast<std::size_t>(layerBytes(layer))), digests[layer]);
+            }
+            baselineDigests = std::move(digests);
+        }
         bool unsettled = false;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (!whole && !(*layers)[layer]) continue;
@@ -3926,10 +4088,11 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
             rebaseTicket[layer] = 0;
             forgetKeptAtUnwatch(layer);
             layerGeneration[layer] = collectedLayerGeneration(layer, now);
-            if (generationBaseline.size() != guestBytes) continue;
+            if (!baselineHeld()) continue;
             if (unitSettled(layer)) {
-                const auto offset = static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress);
-                GuestMemory::ReadCommitted(layerBegin(layer), std::span<std::byte>(generationBaseline).subspan(offset, static_cast<std::size_t>(layerBytes(layer))));
+                read.resize(static_cast<std::size_t>(layerBytes(layer)));
+                GuestMemory::ReadCommitted(layerBegin(layer), read);
+                GuestMemory::PageDigests(layerBegin(layer), read, baselineDigests[layer]);
             } else {
                 baselineDue[layer] = true;
                 unsettled = true;
@@ -3963,7 +4126,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         VkCommandBuffer commands = VK_NULL_HANDLE;
         auto timing = Recorder::NoTiming;
         if (recorder != nullptr) {
-            commands = recorder->Commands();
+            commands = recorder->Commands(PassBreak::Upload);
             timing = recorder->BeginGpuTiming(Recorder::CommandClass::DccClear);
             if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
             ++Profile().storageRecordedClears;
@@ -4061,7 +4224,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         if (recorder != nullptr) {
             // A queued label store in the surface lands before the detile reads it.
             recorder->FlushStoresOverlapping(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-            commands = recorder->Commands();
+            commands = recorder->Commands(PassBreak::Upload);
             timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageUpload);
             if (linear) recorder->Keep(linear, linear->Size());
             // The image itself must outlive the recorded copy: the cache may evict it right after.
@@ -4663,7 +4826,7 @@ std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segme
         }
         // A queued label store in a run lands before the detile reads it.
         for (const auto& [begin, end] : reads) recorder->FlushStoresOverlapping(begin, static_cast<std::size_t>(end - begin));
-        commands = recorder->Commands();
+        commands = recorder->Commands(PassBreak::Upload);
         timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageUpload);
         if (linear) recorder->Keep(linear, linear->Size());
         if (gatherBuffer) recorder->Keep(gatherBuffer, gatherBuffer->Size());
@@ -4997,7 +5160,7 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
     if (recorder != nullptr) {
         recorder->FlushKeyStoresOverlapping(flushBegin, static_cast<std::size_t>(flushEnd - flushBegin));
         recorder->FlushStoresOverlapping(flushBegin, static_cast<std::size_t>(flushEnd - flushBegin));
-        commands = recorder->Commands(&covered);
+        commands = recorder->Commands(PassBreak::WriteBack, &covered);
         timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageWriteBack);
         if (linear) recorder->Keep(linear, linear->Size());
         if (tiledScratch) recorder->Keep(tiledScratch, tiledScratch->Size());
@@ -5712,7 +5875,7 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
     if (recorder != nullptr) {
         recorder->FlushKeyStoresOverlapping(hullBegin, hullBytes);
         recorder->FlushStoresOverlapping(hullBegin, hullBytes);
-        commands = recorder->Commands();
+        commands = recorder->Commands(PassBreak::WriteBack);
         timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageWriteBack);
         recorder->Keep(scratch, scratch->Size());
         if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
@@ -6149,6 +6312,11 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     const auto* noting = Recorder::Active();
     const auto firstNote = noting != nullptr ? noting->WriteNoteCount() : 0;
     std::exception_ptr failure;
+    std::vector<const StorageTexture*> trapped;
+    std::vector<const StorageTexture*> failed;
+    for (const auto& texture : flush) {
+        if (texture->readTrapped.load(std::memory_order_acquire)) trapped.push_back(texture.get());
+    }
     const auto previousReason = std::exchange(flushReason, reason);
     for (const auto& texture : flush) {
         try {
@@ -6157,9 +6325,21 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             texture->writeBack(address, bytes);
         } catch (...) {
             if (!failure) failure = std::current_exception();
+            if (std::find(trapped.begin(), trapped.end(), texture.get()) != trapped.end()) failed.push_back(texture.get());
         }
     }
     flushReason = previousReason;
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!failed.empty()) {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (const auto* texture : failed) {
+            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) continue;
+            texture->readTrapped.store(true, std::memory_order_release);
+            texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+        }
+    }
+#endif
     if (failure) std::rethrow_exception(failure);
     // The stores above went into the unit shadows where slabs took them: the consumer reads the
     // import, so they are published under the same hold, after every store.
@@ -6724,6 +6904,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         for (auto* texture : pending.textures) {
             if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > OccasionalStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
+            if (!texture->writtenOccasionally.load(std::memory_order_relaxed)) continue;
 #if defined(__APPLE__) || defined(_WIN32)
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->readTrapped.load(std::memory_order_acquire) && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
             if (trap && std::any_of(pending.textures.begin(), pending.textures.end(), coversTrapped)) continue;
@@ -7352,13 +7533,11 @@ std::uint64_t StorageTexture::PublishIntoMirror(const MirrorTarget& target, std:
     const auto hullEnd = ranges.back().second;
     std::uint64_t publishedBytes = 0;
     for (const auto& [from, to] : ranges) publishedBytes += to - from;
-    auto linear = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(sliceLinearBytes * arrayLayers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    auto scratch = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(guestBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto linear = recorder->UploadScratchBuffer(Recorder::UploadScratch::Linear, static_cast<std::size_t>(sliceLinearBytes * arrayLayers));
+    auto scratch = recorder->UploadScratchBuffer(Recorder::UploadScratch::Tiled, static_cast<std::size_t>(guestBytes));
     detiler.BeginBatch();
-    const auto commands = recorder->Commands();
+    const auto commands = recorder->Commands(PassBreak::WriteBack);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::MirrorPublish);
-    recorder->Keep(linear, linear->Size());
-    recorder->Keep(scratch, scratch->Size());
     if (target.keep != nullptr) recorder->Keep(target.keep);
     if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
     Recorder::CountBarriers(Recorder::CommandClass::MirrorPublish, 5);
@@ -7522,6 +7701,10 @@ void StorageTexture::SetFlushFailureForTest(bool fail) {
 
 int StorageTexture::TakeFlushFailureForTest() {
     return flushFailureFiredForTest.exchange(0, std::memory_order_acq_rel);
+}
+
+void StorageTexture::SetStoreFailureForTest(bool fail) {
+    storeFailureForTest.store(fail, std::memory_order_release);
 }
 
 bool StorageTexture::OrderedFlushArmedForTest() {
@@ -7855,7 +8038,7 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
             BumpPendingSerial();
         }
     }
-    const auto commands = recorder->Commands();
+    const auto commands = recorder->Commands(PassBreak::Metadata);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::DccClear);
     if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
     Recorder::CountBarriers(Recorder::CommandClass::DccClear, 2);
@@ -7992,7 +8175,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     // below makes those units stale (nothing for a 64 KiB-multiple surface).
     PublishShadow(begin, bytes, PublishScope::PartialUnits, PublishReason::FillClear);
     GuestMemory::MarkWritten(begin, bytes);
-    const auto commands = recorder->Commands();
+    const auto commands = recorder->Commands(PassBreak::Fill);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::FillClear);
     Recorder::CountBarriers(Recorder::CommandClass::FillClear, 2);
     if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
@@ -8104,7 +8287,7 @@ bool StorageTexture::ClearMip(const std::array<std::byte, 16>& texel, std::uint3
     if (trace && (descriptor.dccAddress != 0 || aliasedKeys) && traced.fetch_add(1) < 16) std::fprintf(stderr, "[fill-cover] clear of mip %u of 0x%llx+0x%llx (format %u, keys 0x%llx%s): pattern %08x %08x %08x %08x\n", level, static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), descriptor.format, static_cast<unsigned long long>(descriptor.dccAddress), aliasedKeys ? " aliased" : "", pattern[0], pattern[1], pattern[2], pattern[3]);
     PublishShadow(begin, bytes, PublishScope::PartialUnits, PublishReason::FillClear);
     GuestMemory::MarkWritten(begin, bytes);
-    const auto commands = recorder->Commands();
+    const auto commands = recorder->Commands(PassBreak::Fill);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::FillClear);
     Recorder::CountBarriers(Recorder::CommandClass::FillClear, 2);
     if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
@@ -8220,7 +8403,7 @@ bool StorageTexture::CopyFrom(StorageTexture& source, const char*& refusal) {
         }
     }
     GuestMemory::MarkWritten(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    const auto commands = recorder->Commands();
+    const auto commands = recorder->Commands(PassBreak::Copy);
     const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::Copy);
     Recorder::CountBarriers(Recorder::CommandClass::Copy, 2);
     if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
@@ -8686,7 +8869,7 @@ std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vec
     VkCommandBuffer commands = VK_NULL_HANDLE;
     auto timing = Recorder::NoTiming;
     if (recorder != nullptr) {
-        commands = recorder->Commands();
+        commands = recorder->Commands(PassBreak::Copy);
         timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageUpload);
         if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
         if (auto other = source.weak_from_this().lock()) keepStorageTexture(*recorder, std::move(other));
@@ -8834,15 +9017,15 @@ bool StorageTexture::unitSettled(std::uint32_t unit) const {
     return recorder == nullptr || !recorder->PendingWriteOverlaps(begin, static_cast<std::size_t>(bytes));
 }
 
-bool StorageTexture::unchangedSinceBaseline(std::uint64_t from, std::uint64_t to) const {
-    const auto& baseline = originalHolds(from, static_cast<std::size_t>(to - from)) ? original : generationBaseline;
-    if (baseline.size() != guestBytes) return false;
+bool StorageTexture::unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const {
+    if (!originalHolds(from, static_cast<std::size_t>(to - from))) return baselineHeld() && matchesBaseline(unit, from, to);
+    if (original.size() != guestBytes) return false;
     const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
-    return GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(baseline).subspan(offset, static_cast<std::size_t>(to - from)));
+    return GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(offset, static_cast<std::size_t>(to - from)));
 }
 
 bool StorageTexture::cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const {
-    if (!unchangedSinceBaseline(from, to)) return false;
+    if (!unchangedSinceBaseline(layer, from, to)) return false;
     if (edge || layerPendingSince[layer] == 0) return true;
     const std::array<std::uint64_t, 1> since{layerPendingSince[layer]};
     std::array<std::uint8_t, 1> changed{};
@@ -8929,8 +9112,12 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (lastStored <= firstStored) return;
     struct ReleaseReadTrap {
         StorageTexture& texture;
-        ~ReleaseReadTrap() { texture.releaseReadTraps(false); }
+        int exceptions = std::uncaught_exceptions();
+        ~ReleaseReadTrap() {
+            if (std::uncaught_exceptions() == exceptions) texture.releaseReadTraps(false);
+        }
     } releaseReadTrap{*this};
+    if (storeFailureForTest.exchange(false, std::memory_order_acq_rel)) throw std::runtime_error("StorageTexture::storeLayers: injected failure for a test");
     constexpr std::uint64_t block = 65536;
     const auto spanBegin = firstStored & ~(block - 1);
     const auto spanBlocks = static_cast<std::size_t>((lastStored - spanBegin + block - 1) / block);
@@ -9070,7 +9257,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
             if (layers[layer] && !skippedLayer[layer]) {
                 layerGeneration[layer] = collectedLayerGeneration(layer, now, !memoizedCollect);
                 forgetUnwatchHash(layer, 1);
-                if (memoizedCollect && generationBaseline.size() == guestBytes) {
+                if (memoizedCollect && baselineHeld()) {
                     baselineDue[layer] = true;
                     rebaseTicket[layer] = 0;
                     anyBaselineDue.store(true, std::memory_order_relaxed);
@@ -9182,7 +9369,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         if (recorder != nullptr) {
             recorder->FlushKeyStoresOverlapping(firstStored, static_cast<std::size_t>(lastStored - firstStored));
             recorder->FlushStoresOverlapping(firstStored, static_cast<std::size_t>(lastStored - firstStored));
-            commands = recorder->Commands();
+            commands = recorder->Commands(PassBreak::WriteBack);
             timing = recorder->BeginGpuTiming(Recorder::CommandClass::StorageWriteBack);
             if (linear) recorder->Keep(linear, linear->Size());
             if (tiledScratch) recorder->Keep(tiledScratch, tiledScratch->Size());

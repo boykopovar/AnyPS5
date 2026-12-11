@@ -31,6 +31,14 @@ def trace_of(items):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_cli_default_window_includes_the_recorded_capture_end(self):
+        path = Path(self.tmp.name) / "capture.json"
+        end = {"name": "present window end", "ph": "i", "ts": 16000, "pid": 7, "tid": 2, "s": "g"}
+        path.write_text(json.dumps(document(self.items + [end])), encoding="utf-8")
+
+        self.assertEqual(trace_timeline.main([str(path)]), 0)
+        self.assertIn("window 0.000 to 16.000 ms", path.with_suffix(".html").read_text(encoding="utf-8"))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
