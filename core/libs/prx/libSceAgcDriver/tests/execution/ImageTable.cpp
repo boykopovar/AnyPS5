@@ -2062,12 +2062,14 @@ void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
     const auto afterSecond = ShaderRecompiler::ResourceMaterializer::TableReuse();
     Require(layoutOnly == (afterSecond.layoutShared > afterFirst.layoutShared), layoutOnly ? "layout-only table: a second capture of an unchanged column did not reuse its layout" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES reused a layout snapshot");
     Require(!Faulted(second) && second.words == first.words && second.variantId == first.variantId, "layout-only table: the reused layout read differently:\n" + second.log);
+    constexpr auto imageInstruction = 19u * sizeof(std::uint32_t);
+    const auto paletteAddress = reinterpret_cast<std::uintptr_t>(Root.data()) + PaletteOffset;
     Keys[0] = 300;
     const auto past = RunPointer(device, UnboundedPointerCode, 1);
-    RequireSnapshotFault(past, "unmapped", "layout-only table: an entry past the captured palette did not fault as unmapped", true);
+    RequireSnapshotFault(past, "unmapped", "layout-only table: an entry past the captured palette did not fault as unmapped", paletteAddress + Keys[0] * 32u, imageInstruction);
     Keys[0] = 0x10000u;
     const auto capped = RunPointer(device, UnboundedPointerCode, 1);
-    RequireSnapshotFault(capped, "outside the snapshot", "layout-only table: a key past the key cap did not fault as outside the snapshot", true);
+    RequireSnapshotFault(capped, "outside the snapshot", "layout-only table: a key past the key cap did not fault as outside the snapshot", paletteAddress + Keys[0] * 32u, imageInstruction);
     SetEntry(300, Image(UintTexels.data(), Format32UInt));
     Keys[0] = 300;
     constexpr std::uint32_t ExpandedPaletteBytes = PaletteOffset + 301u * 32u;
