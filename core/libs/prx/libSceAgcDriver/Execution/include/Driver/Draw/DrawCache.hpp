@@ -191,7 +191,7 @@ struct DispatchDescriptorMove {
 };
 
 struct DispatchRelocationCounters {
-    std::uint64_t lookups = 0, relocated = 0, noDonor = 0, donors = 0, refused = 0, contentChanged = 0, descriptorChanged = 0, descriptorSplit = 0, unreadable = 0, movedDescriptors = 0, recipesDropped = 0, learned = 0, evicted = 0;
+    std::uint64_t lookups = 0, relocated = 0, noDonor = 0, donors = 0, refused = 0, contentChanged = 0, descriptorChanged = 0, descriptorSplit = 0, descriptorChained = 0, unreadable = 0, movedDescriptors = 0, recipesDropped = 0, learned = 0, evicted = 0;
 };
 
 bool DecodeProgramsCurrent(const DrawDecode& decode, const ShaderRegistry& registry);

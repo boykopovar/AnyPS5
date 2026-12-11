@@ -272,6 +272,10 @@ int main() {
         check(tableTogether == tableShared + 1, "two table inputs moved together were not served by a relocated entry");
         PairRound(6, InputC(), InputA(), "the table moved with one input moved and the other kept");
         check(AgcDriver::DriverDetail::DispatchRelocationsMade() == tableTogether, "table inputs that shared a buffer in every earlier dispatch were relocated onto two buffers");
+        PairRound(7, InputA(), InputB(), "table inputs on two buffers");
+        const auto apart = AgcDriver::DriverDetail::DispatchRelocationsMade();
+        PairRound(8, InputB(), InputC(), "the table moved with each input moved onto the next one's old buffer");
+        check(AgcDriver::DriverDetail::DispatchRelocationsMade() == apart, "table inputs whose moves chain onto each other were relocated");
 
         std::printf("dispatch relocation: %llu dispatches served by relocated entries\n", static_cast<unsigned long long>(AgcDriver::DriverDetail::DispatchRelocationsMade() - first));
         LibcRunShutdown_nid_postfix();
