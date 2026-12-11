@@ -133,8 +133,13 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
 1. **Find bursts of slow frames.** Consecutive positive-length frames strictly over budget form a run.
    Runs are ranked by the sum of their excess milliseconds. Use the start time to locate the burst in
    `tools/trace_timeline.py`. The last present needs an end marker or matching summary to count as a frame.
+2. **Check parallel work.** The concurrency table partitions elapsed time by budget group, number of
+   non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
 
-`--top` limits the list of runs. Counts cover all positive frame intervals.
+`--top` limits each ranked list. The concurrency table and counts always cover all retained data.
+`--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
+Folded counters have no individual slice boundaries. Short folded scopes, dropped events and missing GPU
+timestamps can all leave apparent gaps. See [performance tracing](BUILD.md#performance-trace) for capture limits.
 
 ## Shader registers
 
