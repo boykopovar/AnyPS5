@@ -1,6 +1,7 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include "Ngs2Test.hpp"
 
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -1822,14 +1823,42 @@ static void TestMasteringPeakMeterState() {
     }
     Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 1, 0}) == SCE_NGS2_OK);
     Require(sceNgs2VoiceGetState(voice, header, 8) == SCE_NGS2_OK);
-    bool threw = false;
-    try {
-        sceNgs2VoiceGetState(voice, header, 172);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    const auto readWord = [&](std::size_t offset) {
+        std::uint32_t word = 0;
+        std::memcpy(&word, state.data() + offset, sizeof(word));
+        return word;
+    };
+    const auto readLevel = [&](std::size_t index) { return std::bit_cast<float>(readWord(16 + index * sizeof(float))); };
+    const auto peakOutput = RenderChannels(fixture.system, 2);
+    Require(peakOutput[(Grain - 1) * 2] == 0.5f);
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 2 && readLevel(0) == 0.5f && readLevel(1) == 0.0f && readLevel(2) == 0.5f);
+    Require(readLevel(3) == 0.0f);
+    Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 2, 0}) == SCE_NGS2_OK);
+    const auto rmsOutput = RenderChannels(fixture.system, 2);
+    float squares = 0.0f;
+    for (std::uint32_t sample = 0; sample < Grain; ++sample) squares += rmsOutput[2 * sample] * rmsOutput[2 * sample];
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 2 && std::abs(readLevel(0) - std::sqrt(squares / Grain)) < 1e-6f);
+    Require(readLevel(1) == 0.0f && readLevel(2) == readLevel(0));
+    Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 0, 0}) == SCE_NGS2_OK);
+    RenderChannels(fixture.system, 2);
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 0 && readLevel(0) == 0.0f && readLevel(2) == 0.0f);
     fixture.Destroy();
+
+    const MasteringFixture upstreamMeter(ModulesRackOption(2, 176, {{0x18, 20, 156}, {0x17, 0, 0}}), 2, 0);
+    Ngs2CustomVoiceChannelMixerParam matrix{};
+    matrix.level[0][0] = 0.25f;
+    Require(MasteringControl(upstreamMeter.voice, 0x40001701, matrix) == SCE_NGS2_OK);
+    Require(MasteringControl(upstreamMeter.voice, 0x40001800, Ngs2VoicePeakMeterParam{{}, 1, 0}) == SCE_NGS2_OK);
+    const auto attenuated = RenderChannels(upstreamMeter.system, 2);
+    Require(attenuated[(Grain - 1) * 2] == 0.125f);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 172) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 176) == SCE_NGS2_OK);
+    Require(readWord(16) == 0 && std::bit_cast<float>(readWord(20)) == 0.5f && readWord(24) == 0);
+    Require(readWord(172) == 2);
+    upstreamMeter.Destroy();
 
     const MasteringFixture plain(ModulesRackOption(2, 16, {{0x17, 0, 0}}), 2, 0);
     Require(sceNgs2VoiceGetState(plain.voice, header, 172) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);

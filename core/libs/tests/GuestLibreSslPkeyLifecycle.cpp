@@ -72,6 +72,74 @@ int APS5_VABI PosixAlign(void** output, std::size_t alignment, std::size_t size)
     static_cast<void>(size);
     return 12;
 }
+
+struct TestAsn1Method {
+    int pkeyId;
+    int pkeyBaseId;
+    std::uint64_t pkeyFlags;
+    void* unused[13];
+    int (APS5_VABI* parameterMissing)(const void* pkey);
+    int (APS5_VABI* parameterCopy)(void* to, const void* from);
+};
+static_assert(offsetof(TestAsn1Method, parameterMissing) == 120 && offsetof(TestAsn1Method, parameterCopy) == 128);
+
+const void* missingKey = nullptr;
+void* copiedTo = nullptr;
+const void* copiedFrom = nullptr;
+int APS5_VABI ParametersMissing(const void* pkey) {
+    missingKey = pkey;
+    return 1;
+}
+int APS5_VABI ParametersPresent(const void* pkey) {
+    missingKey = pkey;
+    return 0;
+}
+int APS5_VABI CopyParameters(void* to, const void* from) {
+    copiedTo = to;
+    copiedFrom = from;
+    return 7;
+}
+
+void SetKey(std::uint64_t* key, int type, const void* method) {
+    std::memset(key, 0, 56);
+    std::memcpy(key, &type, sizeof(type));
+    std::memcpy(key + 2, &method, sizeof(method));
+}
+
+void TestCopyParametersThroughMethod() {
+    std::uint64_t to[7];
+    std::uint64_t from[7];
+    TestAsn1Method missing{};
+    missing.parameterMissing = ParametersMissing;
+    missing.parameterCopy = CopyParameters;
+    SetKey(to, 116, &missing);
+    SetKey(from, 116, &missing);
+    Require(EVP_PKEY_copy_parameters_nid_postfix(to, from) == 0, "missing parameters fail");
+    Require(missingKey == from && copiedTo == nullptr, "param_missing is asked about the source and param_copy is not called");
+    Require(ERR_get_error_nid_postfix() == ErrorCode(6, 0xfff, 103) && ERR_get_error_nid_postfix() == 0, "missing parameters queue EVP_R_MISSING_PARAMETERS");
+
+    TestAsn1Method present{};
+    present.parameterMissing = ParametersPresent;
+    present.parameterCopy = CopyParameters;
+    SetKey(from, 116, &present);
+    Require(EVP_PKEY_copy_parameters_nid_postfix(to, from) == 7, "param_copy's result is returned");
+    Require(copiedTo == to && copiedFrom == from && ERR_get_error_nid_postfix() == 0, "param_copy receives both keys and queues nothing");
+
+    TestAsn1Method empty{};
+    SetKey(from, 116, &empty);
+    copiedTo = nullptr;
+    Require(EVP_PKEY_copy_parameters_nid_postfix(to, from) == 0 && copiedTo == nullptr, "a method without param_copy returns 0");
+    Require(ERR_get_error_nid_postfix() == 0, "a method without param_copy queues nothing");
+
+    SetKey(from, 116, reinterpret_cast<const void*>(0x10));
+    bool threw = false;
+    try {
+        EVP_PKEY_copy_parameters_nid_postfix(to, from);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "an unreadable method throws");
+}
 }
 
 int main() {
@@ -94,6 +162,7 @@ int main() {
     EVP_PKEY_free_nid_postfix(pkey);
     EVP_PKEY_free_nid_postfix(nullptr);
     Require(liveAllocations == 0, "key lifecycle releases its allocation");
+    TestCopyParametersThroughMethod();
 
     constexpr std::uint64_t firstSentinel = ErrorCode(2, 3, 17);
     constexpr std::uint64_t secondSentinel = ErrorCode(4, 5, 19);
