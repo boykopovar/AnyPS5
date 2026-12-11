@@ -5127,18 +5127,16 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             Require(!imageRead && !resources->ReadsImage(target.resident.get()) && !resources->ReadsOverlap(target.color.MemoryAddress(), static_cast<std::size_t>(target.color.bytes)) && !inputOverlaps(target.color.MemoryAddress(), target.color.bytes), "stencil replay refuses attachment feedback reads");
         }
         if (state.depth) {
-            const bool d16 = state.depth->format == VK_FORMAT_D16_UNORM || state.depth->format == VK_FORMAT_D16_UNORM_S8_UINT;
-            const auto planeBytes = [&](std::uint32_t bytesPerTexel) {
-                return static_cast<std::size_t>(DepthPlaneBytes(*state.depth, bytesPerTexel));
-            };
-            const auto depthBytes = planeBytes(d16 ? 2u : 4u);
-            const auto stencilBytes = state.depth->stencilAddress != 0u ? planeBytes(1u) : std::size_t{0};
-            const auto planeRead = [&](std::uint64_t plane, std::size_t length) { return length != 0u && (resources->ReadsOverlap(plane, length) || inputOverlaps(plane, length)); };
-            Require(!planeRead(state.depth->address, depthBytes) && !planeRead(state.depth->stencilAddress, stencilBytes), "stencil replay refuses depth or stencil feedback reads");
+            const auto& depth = *state.depth;
+            const bool d16 = depth.format == VK_FORMAT_D16_UNORM || depth.format == VK_FORMAT_D16_UNORM_S8_UINT;
+            const auto planeBytes = [&](std::uint32_t bytesPerTexel) { return DepthPlaneBytes(depth, bytesPerTexel); };
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> planes{{{depth.address, planeBytes(d16 ? 2u : 4u)}, {depth.stencilAddress, planeBytes(1u)}}};
             const auto boundPlane = [&](std::uint64_t address, std::uint64_t length) {
-                const auto overlaps = [&](std::uint64_t plane, std::uint64_t planeLength) { return plane != 0u && planeLength != 0u && address < plane + planeLength && plane < address + length; };
-                return overlaps(state.depth->address, depthBytes) || overlaps(state.depth->stencilAddress, stencilBytes);
+                return std::ranges::any_of(planes, [&](const auto& plane) { return plane.first != 0u && address < plane.first + plane.second && plane.first < address + length; });
             };
+            const auto planeRead = [&](const auto& plane) { return plane.first != 0u && (resources->DescriptorRangesOverlap(plane.first, static_cast<std::size_t>(plane.second), resolved.moved) || inputOverlaps(plane.first, plane.second)); };
+            const auto movedRead = [&](const ShaderResources::MovedBuffer& entry) { return entry.address != 0u && boundPlane(entry.address, entry.size); };
+            Require(!std::ranges::any_of(planes, planeRead) && !std::ranges::any_of(resolved.moved, movedRead), "stencil replay refuses depth or stencil feedback reads");
             for (const auto& shader : shaders) {
                 for (const auto& binding : shader.program->bindings) {
                     if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages && binding.role != ShaderRecompiler::DescriptorRole::ImageTable) continue;
