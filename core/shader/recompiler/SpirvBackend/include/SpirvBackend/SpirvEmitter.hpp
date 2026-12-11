@@ -60,6 +60,7 @@ struct SpirvTargetOptions {
     bool narrowReadFirstLaneExchange = true;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct SpirvEmitInfo {
