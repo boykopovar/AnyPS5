@@ -1805,7 +1805,17 @@ void EcdhDerivation() {
     auto* rsaKey = NewNativeKey(LibreSsl3PkeyRsa);
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(destination, rsaKey) == 0);
     ExpectErrors({EvpCode(101)});
+    auto* otherRsa = NewNativeKey(LibreSsl3PkeyRsa);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(otherRsa, rsaKey) == 0);
+    ExpectErrors({});
+    ReleaseKey(otherRsa);
     ReleaseKey(rsaKey);
+    auto* empty = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    auto* otherEmpty = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(empty, otherEmpty) == 0);
+    ExpectErrors({});
+    ReleaseKey(otherEmpty);
+    ReleaseKey(empty);
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(destination, source) == 1);
     auto* copied = static_cast<EcKey*>(destination->key);
     Require(copied->group != nullptr && copied->group->curve.nid == P256);

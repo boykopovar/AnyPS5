@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelAddAmprEvent and sceKernelAddAmprSystemEvent]
+
+- [sceKernelAddAmprEvent, sceKernelAddAmprSystemEvent, sceKernelDeleteAmprEvent and sceKernelDeleteAmprSystemEvent](../../../core/libs/prx/libkernel/Equeue/Equeue.cpp) (libkernel) - the console's codes for the two delete exports are unmeasured: a not-live equeue, null included, is taken to report `EBADF` (0x80020009) and an id with no `EVFILT_AMPR` note `ENOENT` (0x80020002). Inferred from the Add twin's measurement of the same `EqueuePin` and from `ENOENT` measured through raw `kevent` on `EVFILT_AIO`, `EVFILT_LIO`, `EVFILT_SENDFILE` and `EVFILT_PROCDESC`, not through an `sceKernel*` wrapper. `sceKernelAddAmprEvent` does return `EBADF` for a not-live equeue, null included, as [obSCEne's census](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L25680-L25694) measured in its own title on a PS5 with system software 12.40, as `sceKernelAddTimerEvent` does. Both `SystemEvent` forwards inherit, unprobed.
