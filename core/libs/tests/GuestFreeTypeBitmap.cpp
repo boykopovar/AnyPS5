@@ -16,6 +16,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -76,12 +77,13 @@ public:
 };
 
 template <typename TCall>
-static bool RefusesUnreadable(TCall call) {
+static bool Faults(const char* function, TCall call) {
     errno = 71;
     try {
         call();
-    } catch (const std::invalid_argument&) {
-        return errno == 71;
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        return message.starts_with(function) && message.find("faults on") != std::string::npos && errno == 71;
     }
     return false;
 }
@@ -297,33 +299,62 @@ static void TestUnreadableGuestPointers(GuestLibrary* library) {
     auto* const unreadable = reinterpret_cast<GuestBitmap*>(std::uintptr_t{0x10});
     GuestBitmap source{};
     GuestBitmap target{};
-    Require(RefusesUnreadable([&] { FT_Bitmap_Copy_nid_postfix(unreadableLibrary, &source, &target); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Convert_nid_postfix(unreadableLibrary, &source, &target, 1); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Embolden_nid_postfix(unreadableLibrary, &target, 0, 0); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Done_nid_postfix(unreadableLibrary, &target); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_New_nid_postfix(unreadable); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Copy_nid_postfix(library, unreadable, &target); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Copy_nid_postfix(library, &source, unreadable); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Convert_nid_postfix(library, unreadable, &target, 1); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Convert_nid_postfix(library, &source, unreadable, 1); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Embolden_nid_postfix(library, unreadable, 0, 0); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Done_nid_postfix(library, unreadable); }));
+    unsigned char pixel = 0x80;
+    GuestBitmap gray{1, 1, 1, &pixel, 256, FT_PIXEL_MODE_GRAY, 0, nullptr};
+    GuestBitmap bgra{1, 1, 4, &pixel, 256, FT_PIXEL_MODE_BGRA, 0, nullptr};
+    Require(Faults("FT_Bitmap_Copy", [&] { FT_Bitmap_Copy_nid_postfix(unreadableLibrary, &source, &target); }));
+    Require(Faults("FT_Bitmap_Convert", [&] { FT_Bitmap_Convert_nid_postfix(unreadableLibrary, &source, &target, 1); }));
+    Require(Faults("FT_Bitmap_Embolden", [&] { FT_Bitmap_Embolden_nid_postfix(unreadableLibrary, &gray, 64, 0); }));
+    Require(Faults("FT_Bitmap_Done", [&] { FT_Bitmap_Done_nid_postfix(unreadableLibrary, &target); }));
+    Require(Faults("FT_Bitmap_New", [&] { FT_Bitmap_New_nid_postfix(unreadable); }));
+    Require(Faults("FT_Bitmap_Init", [&] { FT_Bitmap_Init_nid_postfix(unreadable); }));
+    Require(Faults("FT_Bitmap_Copy", [&] { FT_Bitmap_Copy_nid_postfix(library, unreadable, &target); }));
+    Require(Faults("FT_Bitmap_Copy", [&] { FT_Bitmap_Copy_nid_postfix(library, &source, unreadable); }));
+    Require(Faults("FT_Bitmap_Convert", [&] { FT_Bitmap_Convert_nid_postfix(library, unreadable, &target, 1); }));
+    Require(Faults("FT_Bitmap_Convert", [&] { FT_Bitmap_Convert_nid_postfix(library, &source, unreadable, 1); }));
+    Require(Faults("FT_Bitmap_Embolden", [&] { FT_Bitmap_Embolden_nid_postfix(library, unreadable, 0, 0); }));
+    Require(Faults("FT_Bitmap_Embolden", [&] { FT_Bitmap_Embolden_nid_postfix(unreadableLibrary, unreadable, 64, 64); }));
+    Require(Faults("FT_Bitmap_Done", [&] { FT_Bitmap_Done_nid_postfix(library, unreadable); }));
+
+    errno = 71;
+    Require(FT_Bitmap_Copy_nid_postfix(unreadableLibrary, unreadable, unreadable) == 0);
+    Require(FT_Bitmap_Embolden_nid_postfix(unreadableLibrary, &target, 64, 64) == FT_Err_Invalid_Argument);
+    Require(FT_Bitmap_Embolden_nid_postfix(unreadableLibrary, &gray, 0, 31) == 0);
+    Require(FT_Bitmap_Embolden_nid_postfix(unreadableLibrary, &gray, 64, -64) == FT_Err_Invalid_Argument);
+    Require(FT_Bitmap_Embolden_nid_postfix(unreadableLibrary, &bgra, 64, 64) == 0);
+    Require(errno == 71 && pixel == 0x80 && gray.width == 1 && gray.rows == 1 && bgra.width == 1);
 
     const GuestBitmap record{1, 2, 3, nullptr, 4, 5, 6, nullptr};
     const ReadOnlyBitmap readOnly(record);
-    Require(RefusesUnreadable([&] { FT_Bitmap_New_nid_postfix(readOnly.Get()); }));
+    Require(Faults("FT_Bitmap_New", [&] { FT_Bitmap_New_nid_postfix(readOnly.Get()); }));
     {
         const ScopedHostWriteHook hook;
         g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.Get());
         g_expectedHostWriteSize = sizeof(GuestBitmap);
         g_expectedHostWriteHits = 0;
-        Require(RefusesUnreadable([&] { FT_Bitmap_Copy_nid_postfix(library, &source, readOnly.Get()); }));
+        Require(Faults("FT_Bitmap_Copy", [&] { FT_Bitmap_Copy_nid_postfix(library, &source, readOnly.Get()); }));
         Require(g_expectedHostWriteHits == 1);
     }
-    Require(RefusesUnreadable([&] { FT_Bitmap_Convert_nid_postfix(library, &source, readOnly.Get(), 1); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Embolden_nid_postfix(library, readOnly.Get(), 0, 0); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Done_nid_postfix(library, readOnly.Get()); }));
+    Require(Faults("FT_Bitmap_Convert", [&] { FT_Bitmap_Convert_nid_postfix(library, &gray, readOnly.Get(), 1); }));
+    Require(Faults("FT_Bitmap_Done", [&] { FT_Bitmap_Done_nid_postfix(library, readOnly.Get()); }));
+    Require(FT_Bitmap_Copy_nid_postfix(library, readOnly.Get(), readOnly.Get()) == 0);
+    Require(FT_Bitmap_Convert_nid_postfix(library, &source, readOnly.Get(), 1) == FT_Err_Invalid_Argument);
+    Require(FT_Bitmap_Embolden_nid_postfix(library, readOnly.Get(), 64, 64) == FT_Err_Invalid_Argument);
+
+    const GuestBitmap grayRecord{1, 1, 1, &pixel, 256, FT_PIXEL_MODE_GRAY, 0, nullptr};
+    const ReadOnlyBitmap readOnlyGray(grayRecord);
+    Require(Faults("FT_Bitmap_Embolden", [&] { FT_Bitmap_Embolden_nid_postfix(library, readOnlyGray.Get(), 64, 0); }));
+    Require(FT_Bitmap_Embolden_nid_postfix(library, readOnlyGray.Get(), 0, 0) == 0);
+    const GuestBitmap noneRecord{1, 1, 1, &pixel, 256, FT_PIXEL_MODE_NONE, 0, nullptr};
+    const ReadOnlyBitmap readOnlyNone(noneRecord);
+    FT_Bitmap nativeNone{1, 1, 1, &pixel, 256, FT_PIXEL_MODE_NONE, 0, nullptr};
+    Require(FT_Bitmap_Embolden_nid_postfix(library, readOnlyNone.Get(), 64, 64) == FT_Bitmap_Embolden(library->host, &nativeNone, 64, 64));
+    Require(FT_Bitmap_Convert_nid_postfix(library, readOnlyNone.Get(), readOnlyNone.Get(), 1) == FT_Err_Invalid_Argument);
+
     Require(std::memcmp(readOnly.Get(), &record, sizeof(record)) == 0);
+    Require(std::memcmp(readOnlyGray.Get(), &grayRecord, sizeof(grayRecord)) == 0);
+    Require(std::memcmp(readOnlyNone.Get(), &noneRecord, sizeof(noneRecord)) == 0);
+    Require(pixel == 0x80);
     Require(target.buffer == nullptr && target.rows == 0 && target.width == 0);
 }
 
@@ -379,18 +410,19 @@ int main() {
     Require(target.buffer == nullptr);
     Require(FT_Bitmap_Convert_nid_postfix(library, &unsupported, &target, 1) == FT_Err_Invalid_Argument);
     Require(target.buffer == nullptr && target.width == 0);
-    bool overlapThrew = false;
-    try {
-        FT_Bitmap_Convert_nid_postfix(library, &target, &target, 1);
-    } catch (const std::runtime_error&) {
-        overlapThrew = true;
-    }
-    Require(overlapThrew);
+    Require(FT_Bitmap_Convert_nid_postfix(library, &target, &target, 1) == FT_Err_Invalid_Argument);
     unsigned char sharedPixel = 17;
     auto sharedPtr = std::make_unique<GuestBitmap>(GuestBitmap{1, 1, 1, &sharedPixel, 256, FT_PIXEL_MODE_GRAY, 0, nullptr});
     auto& shared = *sharedPtr;
     auto aliasPtr = std::make_unique<GuestBitmap>(shared);
     auto& alias = *aliasPtr;
+    bool overlapThrew = false;
+    try {
+        FT_Bitmap_Convert_nid_postfix(library, &shared, &shared, 1);
+    } catch (const std::runtime_error&) {
+        overlapThrew = true;
+    }
+    Require(overlapThrew && sharedPixel == 17);
     for (const bool convert : {false, true}) {
         overlapThrew = false;
         try {
