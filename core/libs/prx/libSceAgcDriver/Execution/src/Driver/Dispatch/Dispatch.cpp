@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetTwins.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -808,6 +809,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             }
             timing.Mark("materialize");
+            static const bool traceTwins = std::getenv("APS5_TRACE_OFFSET_TWINS") != nullptr;
+            if (traceTwins) {
+                static OffsetTwinTable twins;
+                if (const auto line = twins.Note(address, request.shader.code)) std::fprintf(stderr, "%s\n", line->c_str());
+            }
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();

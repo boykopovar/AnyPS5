@@ -49,6 +49,8 @@ void RequireThrows(Function function, std::source_location location = std::sourc
 
 using Bytes = std::vector<unsigned char>;
 
+constexpr std::uint64_t DigestAndKeyTypeNotSupported = (13u << 24) | (0xfffu << 12) | 198u;
+
 constexpr int P256 = 415;
 constexpr int Sha256WithRsaEncryption = 668;
 constexpr int EcdsaWithSha256 = 794;
@@ -2026,9 +2028,25 @@ void CheckUnsupportedKeys() {
     const unsigned char secret[3] {0x01, 0x02, 0x03};
     LibreSsl3EvpPkey* mac = EVP_PKEY_new_mac_key_nid_postfix(LibreSsl3PkeyHmac, nullptr, secret, 3);
     Require(mac != nullptr);
-    AllowUnsupported([&] { X509_sign_nid_postfix(&fixture.certificate, mac, EVP_sha256_nid_postfix()); });
-    Require(fixture.signature.length == 0);
+    ERR_clear_error_nid_postfix();
+    Require(X509_sign_nid_postfix(&fixture.certificate, mac, EVP_sha256_nid_postfix()) == 0);
+    Require(ERR_get_error_nid_postfix() == DigestAndKeyTypeNotSupported);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(fixture.signature.length == 0 && fixture.inner.parameter == nullptr && fixture.outer.parameter == nullptr);
+    Require(fixture.inner.algorithm == fixture.outer.algorithm);
     EVP_PKEY_free_nid_disambig1_nid_postfix(mac);
+
+    LibreSsl3EvpPkey* rsa = ReadPrivateKey();
+    const void* const algorithmBefore = fixture.outer.algorithm;
+    Encoding cacheBefore {};
+    std::memcpy(&cacheBefore, fixture.info.encoding, sizeof(cacheBefore));
+    Require(X509_sign_nid_postfix(&fixture.certificate, rsa, EVP_sha512_256_nid_postfix()) == 0);
+    Require(ERR_get_error_nid_postfix() == DigestAndKeyTypeNotSupported);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(fixture.signature.length == 0 && fixture.inner.parameter == nullptr && fixture.outer.parameter == nullptr);
+    Require(fixture.outer.algorithm == algorithmBefore && fixture.inner.algorithm == algorithmBefore);
+    Require(std::memcmp(&cacheBefore, fixture.info.encoding, sizeof(cacheBefore)) == 0);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(rsa);
 }
 
 void CheckCertificateInfoGaps() {
@@ -2840,7 +2858,8 @@ void CheckEd25519AndUnmodelledFields() {
         edKey.type = Ed25519KeyType;
         RequireThrows([&] { X509_sign_nid_postfix(decoded.cert, &edKey, nullptr); });
         Require(SignedBytes(decoded.cert) == beforeSig && CachedBytes(*decoded.Info()) == beforeEnc);
-        RequireThrows([&] { X509_sign_nid_postfix(decoded.cert, &edKey, EVP_sha256_nid_postfix()); });
+        Require(X509_sign_nid_postfix(decoded.cert, &edKey, EVP_sha256_nid_postfix()) == 0);
+        ERR_clear_error_nid_postfix();
         Require(SignedBytes(decoded.cert) == beforeSig && CachedBytes(*decoded.Info()) == beforeEnc);
     }
 
