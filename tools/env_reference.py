@@ -1,7 +1,10 @@
 import argparse
+import contextlib
+import errno
 import bisect
 import functools
 import io
+import os
 import posixpath
 import re
 import sys
@@ -13,6 +16,15 @@ from nid_names import CPP_TOKEN
 from sanitizer_report import cell
 
 NON_NEWLINE = re.compile(r"[^\r\n]")
+_CPP_TRIGGER = re.compile(r'//|/\*|"|\'')
+_RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
+_STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
+_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
+_CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
+_PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
+_STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
+_RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
+_NEWLINE_RE = re.compile(r"\n")
 READER_TOKENS = {
     "getenv": ("getenv",),
     "_wgetenv": ("wgetenv",),
@@ -21,6 +33,7 @@ READER_TOKENS = {
     "kibSetting": ("kibSetting",),
     "EnvInt": ("EnvInt",),
     "configured": ("configured", "PipelineSwitch"),
+    "SwitchOn": ("SwitchOn",),
     "environmentCount": ("environmentCount",),
     "EnvironmentNumber": ("EnvironmentNumber",),
     "GetEnvironmentVariableA": ("GetEnvironmentVariableA",),
@@ -40,8 +53,9 @@ SKIP = {"build", "build-linux", "build-relinker", "3rdparty", ".git"}
 
 INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", "environmentCount", "EnvironmentNumber",
                    "MebibytesFromEnvironment"}
+LITERAL_DEFAULT_READERS = {"kibSetting", "EnvInt", "environmentCount", "MebibytesFromEnvironment"}
 IDENTIFIER_READERS = ("getenv", "IsEnvironmentSet", "MaskFromEnvironment", "kibSetting", "EnvInt", "configured",
-                      "PipelineSwitch", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
+                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
 STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString"}
 NULL_TEST = re.compile(r"[!=]=\s*(nullptr|NULL|0)\b|!\s*(?:std::)?_?w?getenv\s*\(")
 INTEGER_TEST = re.compile(r"\b(atoi|strtol|strtoul|strtoll|strtoull|stoi|stol|stoul|from_chars|atoi64|_wtoi|_wtol|_wtoi64)\s*\(")
@@ -65,29 +79,85 @@ def forms(prefixes=PREFIXES):
         ("_wgetenv", re.compile(r'(?:std::)?_?wgetenv\(\s*L"(?P<name>' + name + r')"\s*\)')),
         ("IsEnvironmentSet", re.compile(r'IsEnvironmentSet\(\s*"(?P<name>' + name + r')"\s*\)')),
         ("MaskFromEnvironment", re.compile(r'MaskFromEnvironment\(\s*"(?P<name>' + name + r')"\s*\)')),
-        ("kibSetting", re.compile(r'kibSetting\(\s*"(?P<name>' + name + r')"\s*,\s*(?P<default>' + INTEGER + r')')),
-        ("EnvInt", re.compile(r'EnvInt\(\s*"(?P<name>' + name + r')"\s*,\s*(?P<default>-?' + INTEGER + r')')),
+        ("kibSetting", re.compile(r'kibSetting\(\s*"(?P<name>' + name + r')"\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
+        ("EnvInt", re.compile(r'EnvInt\(\s*"(?P<name>' + name + r')"\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
         ("configured", re.compile(r'\b(?:configured|PipelineSwitch)\(\s*"(?P<name>' + name + r')"'
                                   r'(?:\s*,\s*(?P<default>' + INTEGER + r')[uUlL]*)?')),
-        ("environmentCount", re.compile(r'\benvironmentCount\(\s*"(?P<name>' + name + r')"\s*,\s*(?P<default>' + INTEGER + r')')),
+        ("environmentCount", re.compile(r'\benvironmentCount\(\s*"(?P<name>' + name + r')"\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
         ("EnvironmentNumber", re.compile(r'\bEnvironmentNumber\(\s*"(?P<name>' + name + r')"\s*\)')),
         ("GetEnvironmentVariableA", re.compile(r'GetEnvironmentVariableA\(\s*"(?P<name>' + name + r')"')),
         ("GetEnvironmentVariableW", re.compile(r'GetEnvironmentVariableW\(\s*L"(?P<name>' + name + r')"')),
         ("addWideString", re.compile(r'\baddWideString\(\s*u"(?P<name>' + name + r')"\s*\)')),
         ("MebibytesFromEnvironment", re.compile(r'\bMebibytesFromEnvironment\(\s*"(?P<name>' + name + r')"'
-                                                r'\s*,\s*(?P<default>' + INTEGER + r')')),
+                                                r'\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
         ("EnvironmentPath", re.compile(r'\bEnvironmentPath\(\s*L"(?P<name>' + name + r')"\s*,\s*"(?P=name)"\s*\)')),
         ("CapturedEnvironmentEntry", re.compile(r'[A-Za-z_]\w*(?:\s*\[\s*[^\]]*\s*\])?\s*\.first\s*==\s*'
                                                 r'"(?P<name>' + name + r')"')),
+        ("SwitchOn", re.compile(r'\bSwitchOn\(\s*"(?P<name>' + name + r')"\s*\)')),
     )
     return tuple((reader, re.compile(form.pattern.replace(r"\(", r"\s*\(", 1), form.flags)) for reader, form in readers)
 
 
+_IDENTIFIER_READER_RE = re.compile(r"\b(?:" + "|".join(IDENTIFIER_READERS) + r")\b")
+
+
+@functools.lru_cache(maxsize=None)
+def _line_read_anchors(prefixes=PREFIXES):
+    name = _name(prefixes)
+    return {
+        "getenv": re.compile(r'getenv\s*\(\s*"' + name + r'"\s*\)'),
+        "_wgetenv": re.compile(r'wgetenv\s*\(\s*L"' + name + r'"\s*\)'),
+        "CapturedEnvironmentEntry": re.compile(r'\.first\s*==\s*"' + name + r'"'),
+    }
+
+
+def _anchored_matches(reader, form, anchor, line):
+    results = []
+    if reader == "getenv":
+        for hit in anchor.finditer(line):
+            pos = hit.start()
+            start = pos - 5 if pos >= 5 and line[pos - 5:pos] == "std::" else pos
+            if start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+                continue
+            match = form.match(line, start)
+            if match is not None:
+                results.append((reader, match))
+        return results
+    if reader == "_wgetenv":
+        for hit in anchor.finditer(line):
+            pos = hit.start()
+            start = pos - 1 if pos >= 1 and line[pos - 1] == "_" else pos
+            if start >= 5 and line[start - 5:start] == "std::":
+                start -= 5
+            if start > 0 and (line[start - 1].isalnum() or line[start - 1] == "_"):
+                continue
+            match = form.match(line, start)
+            if match is not None:
+                results.append((reader, match))
+        return results
+    if anchor.search(line) is None:
+        return results
+    for match in form.finditer(line):
+        if match.start() == 0 or not (line[match.start() - 1].isalnum() or line[match.start() - 1] == "_"):
+            results.append((reader, match))
+    return results
+
+
 def line_reads(line, prefixes=PREFIXES):
-    return [(reader, match) for reader, form in forms(tuple(prefixes))
-            if any(token in line for token in READER_TOKENS[reader])
-            for match in form.finditer(line)
-            if match.start() == 0 or not (line[match.start() - 1].isalnum() or line[match.start() - 1] == "_")]
+    prefixes = tuple(prefixes)
+    anchors = _line_read_anchors(prefixes)
+    results = []
+    for reader, form in forms(prefixes):
+        if not any(token in line for token in READER_TOKENS[reader]):
+            continue
+        anchor = anchors.get(reader)
+        if anchor is not None:
+            results.extend(_anchored_matches(reader, form, anchor, line))
+            continue
+        for match in form.finditer(line):
+            if match.start() == 0 or not (line[match.start() - 1].isalnum() or line[match.start() - 1] == "_"):
+                results.append((reader, match))
+    return results
 
 
 def documented_pattern(prefixes):
@@ -108,10 +178,10 @@ def kind_of(reader, window):
     return "string"
 
 
-def default_of(match, window):
+def default_of(match, window, reader=None):
     default = match.groupdict().get("default")
-    if default:
-        return default
+    if default or reader in LITERAL_DEFAULT_READERS:
+        return default or ""
     found = re.search(r"\?[\s\S]*?:\s*([+-]?)\s*(" + INTEGER + ")", window)
     return "".join(found.groups()) if found else ""
 
@@ -151,17 +221,127 @@ def source_files(root):
     root = Path(root)
     if not root.is_dir():
         return
-    for path in sorted(root.rglob("*")):
-        if path.suffix not in EXTENSIONS or any(part in SKIP for part in path.relative_to(root).parts):
-            continue
-        yield path
+    paths = []
+    for current, dirs, files in os.walk(root):
+        dirs[:] = [name for name in dirs if name not in SKIP]
+        current_path = Path(current)
+        for filename in files:
+            if "." in filename:
+                path = current_path / filename
+                if path.suffix in EXTENSIONS:
+                    paths.append(path)
+    paths.sort()
+    yield from paths
+
+
+def _blank_preserve_eol(span):
+    if "\n" not in span and "\r" not in span:
+        return " " * len(span)
+    return NON_NEWLINE.sub(" ", span)
+
+
+def _token_before(text, index, floor):
+    scan_start = index
+    while scan_start > floor and text[scan_start - 1] in _PRE_TOKEN_CHARS:
+        scan_start -= 1
+    if scan_start == index:
+        return None, None, index
+    for token in _CODE_TOKEN.finditer(text, scan_start):
+        if token.start() >= index:
+            break
+        if token.end() > index:
+            return token.start(), token.group(), token.end()
+        if token.end() == index:
+            return token.start(), token.group(), index
+    return None, None, index
+
+
+def _scan_cpp(text, blank_raw_char, blank_string, preserve_eol):
+    out = []
+    pos = 0
+    cursor = 0
+    floor = 0
+    no_block_close = False
+    length = len(text)
+    while cursor < length:
+        trigger = _CPP_TRIGGER.search(text, cursor)
+        if trigger is None:
+            break
+        index = trigger.start()
+        token = trigger.group()
+        if token == "//":
+            end = text.find("\n", index + 2)
+            if end == -1:
+                end = length
+            out.append(text[pos:index])
+            span = text[index:end]
+            out.append(_blank_preserve_eol(span) if preserve_eol else " " * (end - index))
+            pos = cursor = floor = end
+        elif token == "/*":
+            if no_block_close:
+                cursor = floor = index + 2
+                continue
+            close = text.find("*/", index + 2)
+            if close == -1:
+                no_block_close = True
+                cursor = floor = index + 2
+                continue
+            end = close + 2
+            out.append(text[pos:index])
+            out.append(_blank_preserve_eol(text[index:end]) if preserve_eol else " " * (end - index))
+            pos = cursor = floor = end
+        elif token == '"':
+            tok_start, tok_text, tok_end = _token_before(text, index, floor)
+            if tok_end > index:
+                cursor = floor = tok_end
+                continue
+            if tok_text in _RAW_PREFIXES:
+                raw_match = _RAW_BODY.match(text, index)
+                if raw_match is not None:
+                    end = raw_match.end()
+                    if blank_raw_char:
+                        out.append(text[pos:tok_start])
+                        out.append(_blank_preserve_eol(text[tok_start:end]) if preserve_eol else " " * (end - tok_start))
+                        pos = end
+                    cursor = floor = end
+                    continue
+            str_match = _STRING_BODY.match(text, index)
+            if str_match is not None:
+                start = tok_start if tok_text in _STRING_PREFIXES else index
+                end = str_match.end()
+                if blank_string:
+                    out.append(text[pos:start])
+                    out.append(_blank_preserve_eol(text[start:end]) if preserve_eol else " " * (end - start))
+                    pos = end
+                cursor = floor = end
+            else:
+                cursor = floor = index + 1
+        else:
+            tok_start, tok_text, tok_end = _token_before(text, index, floor)
+            if tok_end > index:
+                cursor = floor = tok_end
+                continue
+            char_match = _CHAR_BODY.match(text, index)
+            if char_match is not None:
+                start = tok_start if tok_text in _STRING_PREFIXES else index
+                end = char_match.end()
+                if blank_raw_char:
+                    out.append(text[pos:start])
+                    out.append(_blank_preserve_eol(text[start:end]) if preserve_eol else " " * (end - start))
+                    pos = end
+                cursor = floor = end
+            else:
+                cursor = floor = index + 1
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def cpp_reads(text):
     if "//" not in text and "/*" not in text and 'R"' not in text and "'" not in text:
         return text
-    return CPP_TOKEN.sub(lambda match: NON_NEWLINE.sub(" ", match.group())
-                         if match.lastgroup in ("comment", "raw", "char") else match.group(), text)
+    return _scan_cpp(text, blank_raw_char=True, blank_string=False, preserve_eol=True)
 
 
 def python_reads(text):
@@ -178,7 +358,7 @@ def python_reads(text):
 def _blank_non_code(text):
     if '"' not in text and "'" not in text and "//" not in text and "/*" not in text:
         return text
-    return CPP_TOKEN.sub(lambda token: token.group() if token.group("code") else " " * len(token.group()), text)
+    return _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=False)
 
 
 class _NamedRead:
@@ -215,7 +395,7 @@ def computed_forms(prefixes=PREFIXES):
     prefix = "|".join(re.escape(prefix) for prefix in prefixes)
     declaration = re.compile(r'\b(?P<ident>[A-Za-z_]\w*)\s*=\s*(?:u8|u|U|L)?"(?P<prefix>(?:' + prefix + r')[A-Za-z0-9_]*)"'
                              r'\s*\+\s*(?:std::)?to_string\s*\(\s*(?P<slot>[A-Za-z_]\w*)\s*'
-                             r'(?:(?P<sign>[+-])\s*(?P<offset>' + COMPUTED_INTEGER + r'))?\s*\)\s*\+\s*"(?P<suffix>[A-Za-z0-9_]*)"')
+                             r'(?:(?P<sign>[+-])\s*(?P<offset>' + COMPUTED_INTEGER + r'))?\s*\)(?:\s*\+\s*"(?P<suffix>[A-Za-z0-9_]*)"|(?=\s*[;,]))')
     loop = re.compile(r'\bfor\s*\(\s*[^;{}]*?\b(?P<slot>[A-Za-z_]\w*)\s*=\s*(?P<start>' + COMPUTED_INTEGER + r')\s*;\s*'
                       r'(?P=slot)\s*<\s*(?P<bound>[^;{}]+?)\s*;\s*(?:(?P=slot)\s*\+\+|\+\+\s*(?P=slot))\s*\)')
     reader = re.compile(r'(?<![\w:])(?:std::)?(?P<reader>' + "|".join(IDENTIFIER_READERS) + r')\s*\(\s*'
@@ -261,13 +441,82 @@ def _loop_bound(bound, text):
     return _integer(constant.group(1)) if constant else None
 
 
+@functools.lru_cache(maxsize=None)
+def _computed_decl_anchor(prefixes=PREFIXES):
+    prefix = "|".join(re.escape(prefix) for prefix in prefixes)
+    return re.compile(r'"(?:' + prefix + r')[A-Za-z0-9_]*"\s*\+\s*(?:std::)?to_string\s*\(')
+
+
+_CONTROL_HEAD = re.compile(r'(?P<keyword>if|for|while|switch)\b(?:(?<=if)\s*constexpr\b)?\s*(?=\()')
+_DO_HEAD = re.compile(r'do\b')
+_ELSE_HEAD = re.compile(r'\s*else\b')
+_WHILE_TAIL = re.compile(r'\s*while\b\s*(?=\()')
+
+
+def _closing(code, at):
+    depth = 0
+    for index in range(at, len(code)):
+        if code[index] in "([{":
+            depth += 1
+        elif code[index] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(code)
+
+
+def _statement_end(code, at):
+    while at < len(code) and code[at].isspace():
+        at += 1
+    if at >= len(code):
+        return len(code)
+    if code[at] == "{":
+        return _closing(code, at)
+    head = _CONTROL_HEAD.match(code, at)
+    if head:
+        end = _statement_end(code, _closing(code, head.end()) + 1)
+        other = _ELSE_HEAD.match(code, end + 1) if head.group("keyword") == "if" else None
+        return _statement_end(code, other.end()) if other else end
+    head = _DO_HEAD.match(code, at)
+    if head:
+        end = _statement_end(code, head.end())
+        tail = _WHILE_TAIL.match(code, end + 1)
+        if tail is None:
+            return end
+        semicolon = code.find(";", _closing(code, tail.end()))
+        return len(code) if semicolon < 0 else semicolon
+    depth = 0
+    for index in range(at, len(code)):
+        if code[index] in "([{":
+            depth += 1
+        elif code[index] in ")]}":
+            if depth == 0:
+                return index
+            depth -= 1
+        elif code[index] == ";" and depth == 0:
+            return index
+    return len(code)
+
+
 def computed_reads(text, prefixes=PREFIXES):
-    declaration, loop, reader = computed_forms(tuple(prefixes))
-    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"))
+    if "to_string" not in text or ".c_str" not in text:
+        return []
+    prefixes = tuple(prefixes)
+    if _computed_decl_anchor(prefixes).search(text) is None:
+        return []
+    declaration, loop, reader = computed_forms(prefixes)
+    declarations = list(declaration.finditer(text))
+    if not declarations:
+        return []
+    readers = list(reader.finditer(text))
+    if not readers:
+        return []
+    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
+    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _statement_end(code, match.end()))
              for match in loop.finditer(text)]
     names, wildcards = {}, {}
-    for match in declaration.finditer(text):
-        expand = max((item for item in loops if item[0] < match.start() and item[1] == match.group("slot")),
+    for match in declarations:
+        expand = max((item for item in loops if item[0] < match.start() < item[4] and item[1] == match.group("slot")),
                      default=None)
         bound = _loop_bound(expand[3], text) if expand else None
         ident = match.group("ident")
@@ -276,20 +525,22 @@ def computed_reads(text, prefixes=PREFIXES):
             offset = _integer(match.group("offset")) if match.group("offset") else 0
             if match.group("sign") == "-":
                 offset = -offset
-            names.setdefault(ident, set()).update(match.group("prefix") + str(value) + match.group("suffix")
+            names.setdefault(ident, set()).update(match.group("prefix") + str(value) + (match.group("suffix") or "")
                                                   for value in range(start + offset, bound + offset))
         else:
-            wildcards.setdefault(ident, set()).add(match.group("prefix") + "*" + match.group("suffix"))
+            wildcards.setdefault(ident, set()).add(match.group("prefix") + "*" + (match.group("suffix") or ""))
     found = []
-    for match in reader.finditer(text):
+    for match in readers:
         ident = match.group("ident")
         for name in sorted(names.get(ident, set()) | wildcards.get(ident, set())):
             found.append((match.group("reader"), _NamedRead(match, name)))
     return found
 
 
-SHADOW = re.compile(r'(?<![\w.:>])[A-Za-z_][\w:]*(?:\s*[*&]+\s*|\s+)(?:const\s+)?(?P<name>[A-Za-z_]\w*)\s*(?P<after>[=;,)\[{(])')
+SHADOW = re.compile(r'(?<![\w.:>])(?!(?:return|throw|delete|else|goto|co_return|co_yield|co_await)\b)[A-Za-z_][\w:]*(?:\s*[*&]+\s*|\s+)(?:const\s+)?(?P<name>[A-Za-z_]\w*)\s*(?P<after>[=;,)\[{(])')
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+ARRAY_EXTENT = re.compile(r'\[\s*\w*\s*\]\s*')
+ARRAY_INSIDE = re.compile(r'\s*\w*\s*')
 
 
 def literal_start(prefixes=PREFIXES):
@@ -299,24 +550,57 @@ def literal_start(prefixes=PREFIXES):
 def uncommented(text):
     if "//" not in text and "/*" not in text:
         return text
-    return CPP_TOKEN.sub(lambda token: " " * len(token.group()) if token.group("comment") else token.group(), text)
+    return _scan_cpp(text, blank_raw_char=False, blank_string=False, preserve_eol=False)
+
+
+@functools.lru_cache(maxsize=None)
+def _declared_rhs(prefixes=PREFIXES):
+    return re.compile(r'=\s*(?:u8|u|U|L)?"(?P<name>' + _name(prefixes) + r')"\s*;')
 
 
 def declared_constants(commentless, prefixes=PREFIXES):
+    if "=" not in commentless or ";" not in commentless or '"' not in commentless:
+        return {}
     found = {}
-    for match in constant_forms(tuple(prefixes))[0].finditer(commentless):
-        found.setdefault(match.group(1), set()).add(match.group("name"))
+    rhs = _declared_rhs(tuple(prefixes))
+    for match in rhs.finditer(commentless):
+        end = match.start()
+        while end > 0 and commentless[end - 1].isspace():
+            end -= 1
+        if end > 0 and commentless[end - 1] == "]":
+            opening = commentless.rfind("[", 0, end - 1)
+            if opening >= 0 and ARRAY_INSIDE.fullmatch(commentless, opening + 1, end - 1):
+                end = opening
+                while end > 0 and commentless[end - 1].isspace():
+                    end -= 1
+        start = end
+        while start > 0 and (commentless[start - 1].isalnum() or commentless[start - 1] == "_"):
+            start -= 1
+        before = start
+        while before > 0 and commentless[before - 1].isspace():
+            before -= 1
+        if commentless.endswith((".", "->", "::"), 0, before):
+            continue
+        if start < end and (commentless[start].isascii() and (commentless[start].isalpha() or commentless[start] == "_")):
+            found.setdefault(commentless[start:end], set()).add(match.group("name"))
     return found
 
 
 def shadowed_names(commentless, prefixes=PREFIXES):
-    literal = literal_start(prefixes)
+    literal = _declared_rhs(tuple(prefixes))
     names = set()
+    offset = 0
     for line in commentless.split("\n"):
+        start = offset
+        offset += len(line) + 1
         if "constexpr" in line:
             continue
         for match in SHADOW.finditer(line):
-            if match.group("after") == "=" and literal.match(line, match.start("after")):
+            position = start + match.start("after")
+            if match.group("after") == "[":
+                extent = ARRAY_EXTENT.match(commentless, position)
+                position = extent.end() if extent else position
+            if literal.match(commentless, position):
                 continue
             names.add(match.group("name"))
     return names
@@ -379,8 +663,6 @@ def identifier_reads(code, constants, shadowed, prefixes=PREFIXES):
 
 
 def reads(roots, prefixes=PREFIXES):
-    found = {}
-    prefixes = tuple(prefixes)
     raw_sources = []
     for root in roots:
         for path in source_files(root):
@@ -389,6 +671,12 @@ def reads(roots, prefixes=PREFIXES):
             except (OSError, UnicodeDecodeError) as error:
                 raise ValueError(f"cannot read {path.as_posix()}: {error}") from error
             raw_sources.append((path, raw))
+    return reads_from_sources(raw_sources, prefixes)
+
+
+def reads_from_sources(raw_sources, prefixes=PREFIXES):
+    found = {}
+    prefixes = tuple(prefixes)
     raw_by_path = dict(raw_sources)
     cleaned = {}
     uncommented_cache = {}
@@ -414,18 +702,22 @@ def reads(roots, prefixes=PREFIXES):
     quoted_prefixes = (tuple('"' + prefix for prefix in prefixes)
                        if prefixes and all(prefix and not prefix[0].isspace() for prefix in prefixes) else None)
     declared = {}
-    has_declared = False
+    all_declared_idents = set()
     for path, raw in raw_sources:
         if quoted_prefixes is None or any(prefix in raw for prefix in quoted_prefixes):
             item = declared_constants(commentless_of(path), prefixes)
             if item:
-                has_declared = True
+                all_declared_idents.update(item)
             declared[path] = item
         else:
             declared[path] = {}
 
+    declared_ident_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(ident) for ident in sorted(all_declared_idents)) + r")\b")
+        if all_declared_idents else None
+    )
     includes_cache = {}
-    index = _source_index([path for path, _ in raw_sources]) if has_declared else None
+    index = _source_index([path for path, _ in raw_sources]) if declared_ident_re is not None else None
 
     def includes_of(path):
         targets = includes_cache.get(path)
@@ -442,7 +734,8 @@ def reads(roots, prefixes=PREFIXES):
         if has_literal and "to_string" in raw:
             matches += computed_reads(text_of(path), prefixes)
         code = None
-        if has_declared and any(reader in raw for reader in IDENTIFIER_READERS):
+        if (declared_ident_re is not None and _IDENTIFIER_READER_RE.search(raw) is not None
+                and declared_ident_re.search(raw) is not None):
             constants = _visible_constants(path, includes_of, declared)
             if constants:
                 text = text_of(path)
@@ -453,7 +746,7 @@ def reads(roots, prefixes=PREFIXES):
         text = text_of(path)
         if code is None:
             code = _blank_non_code(text)
-        starts = [0] + [match.end() for match in re.finditer("\n", text)]
+        starts = [0] + [match.end() for match in _NEWLINE_RE.finditer(text)]
         for reader, match in matches:
             number = bisect.bisect_right(starts, match.start())
             start = max(code.rfind(token, 0, match.start()) for token in ";{}") + 1
@@ -461,10 +754,25 @@ def reads(roots, prefixes=PREFIXES):
             end = end + 1 if end >= 0 else len(text)
             window = expression_window(text, code, matches, match, start, end)
             found.setdefault(match.group("name"), []).append(
-                (path.as_posix(), number, kind_of(reader, window), default_of(match, window)))
+                (path.as_posix(), number, kind_of(reader, window), default_of(match, window, reader)))
     for sites in found.values():
         sites.sort()
     return found
+
+
+def reads_with_includes(seeds, paths, load):
+    index = _source_index(paths)
+    sources = {}
+    pending = list(seeds)
+    while pending:
+        path = pending.pop()
+        if path in sources:
+            continue
+        raw = load(path)
+        sources[path] = raw
+        if "#" in raw and "include" in raw:
+            pending.extend(_resolve_includes(path, cpp_reads(raw), index))
+    return reads_from_sources(list(sources.items()))
 
 
 def documented(path, prefixes=PREFIXES):
@@ -542,11 +850,37 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            return report(argv)
+    finally:
+        write_output(output.getvalue())
+
+
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
+def report(argv):
     parser = argparse.ArgumentParser(
         description="list the environment names the code reads, or check them against a reference document")
-    parser.add_argument("--check", action="store_true",
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--check", action="store_true",
                         help="compare the names the code reads with the document and fail on a mismatch")
-    parser.add_argument("--table", action="store_true",
+    output.add_argument("--table", action="store_true",
                         help="emit the reference table rows, grouped by library")
     parser.add_argument("--doc", default=DOC, help="reference document to check (default: %(default)s)")
     parser.add_argument("--root", action="append", default=None,

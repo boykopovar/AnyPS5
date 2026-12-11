@@ -1,7 +1,7 @@
 include(${CMAKE_SOURCE_DIR}/cmake/Zlib.cmake)
 
-function(add_bundled_libpng)
-    if(TARGET png_backend)
+function(add_bundled_libpng target)
+    if(TARGET ${target})
         return()
     endif()
 
@@ -9,7 +9,7 @@ function(add_bundled_libpng)
     set(pngBinaryDir ${CMAKE_BINARY_DIR}/3rdparty/libpng)
     configure_file(${pngSourceDir}/scripts/pnglibconf.h.prebuilt ${pngBinaryDir}/pnglibconf.h COPYONLY)
 
-    add_library(png_backend STATIC EXCLUDE_FROM_ALL
+    add_library(${target} STATIC EXCLUDE_FROM_ALL
         ${pngSourceDir}/png.c
         ${pngSourceDir}/pngerror.c
         ${pngSourceDir}/pngget.c
@@ -25,13 +25,13 @@ function(add_bundled_libpng)
         ${pngSourceDir}/pngwrite.c
         ${pngSourceDir}/pngwtran.c
         ${pngSourceDir}/pngwutil.c)
-    target_include_directories(png_backend PUBLIC ${pngSourceDir} ${pngBinaryDir})
-    target_compile_options(png_backend PRIVATE -w)
-    target_link_libraries(png_backend PUBLIC zlibstatic)
-    set_target_properties(png_backend PROPERTIES
+    target_include_directories(${target} PUBLIC ${pngSourceDir} ${pngBinaryDir})
+    target_compile_options(${target} PRIVATE -w)
+    target_link_libraries(${target} PUBLIC zlibstatic)
+    set_target_properties(${target} PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         C_VISIBILITY_PRESET hidden)
     install(FILES ${pngSourceDir}/LICENSE DESTINATION licenses/libpng)
 endfunction()
 
-add_bundled_libpng()
+add_bundled_libpng(png_backend)

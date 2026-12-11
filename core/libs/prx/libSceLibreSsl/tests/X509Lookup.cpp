@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -36,6 +37,16 @@ void RequireThrows(TAction action, const char* message) {
         action();
     } catch (const std::exception&) {
         return;
+    }
+    Require(false, message);
+}
+
+template<typename TAction>
+void RequireFault(TAction action, const char* message) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("faults on") != std::string_view::npos) return;
     }
     Require(false, message);
 }
@@ -101,6 +112,7 @@ void Unsupported() {
     store = X509_STORE_new_nid_postfix();
     Lookups(store)->num = 1;
     RequireInvalidArgument([&] { X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix()); }, "a null listed lookup");
+    RequireFault([&] { X509_STORE_free_nid_postfix(store); }, "X509_LOOKUP_shutdown dereferences a null listed lookup");
 
     store = X509_STORE_new_nid_postfix();
     store->param->id = nullptr;
