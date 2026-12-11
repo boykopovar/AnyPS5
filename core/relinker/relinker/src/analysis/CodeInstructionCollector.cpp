@@ -3,6 +3,7 @@
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <relinker/analysis/RelativeJumpTables.hpp>
+#include <relinker/parsing/ElfReader.hpp>
 #include <relinker/parsing/RelrRelocations.hpp>
 #include <codegen/IInstructionScanner.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
@@ -42,9 +43,14 @@ public:
         for (const auto& [slot, target] : Values) result.push_back(target);
         return result;
     }
+    std::map<Domain::VirtualAddress, Domain::VirtualAddress> SlotTargets() const override {
+        return Values;
+    }
 };
 
 constexpr std::uint16_t RegisterBit(const unsigned index) { return static_cast<std::uint16_t>(1u << index); }
+
+constexpr std::size_t MaxZeroPaddingAfterTransfer = 64;
 
 bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, const std::size_t begin, const unsigned computed) {
     constexpr std::uint16_t arguments = RegisterBit(7) | RegisterBit(6) | RegisterBit(2) | RegisterBit(1) | RegisterBit(8) | RegisterBit(9);
@@ -259,11 +265,13 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
     }
     std::set<std::uint64_t> roots;
+    std::set<std::uint64_t> rangeOnlyRoots;
     std::set<std::uint64_t> functionEntries;
     std::map<std::uint64_t, std::uint64_t> functions;
+    std::set<std::uint64_t> unwindBegins;
     std::map<std::uint64_t, std::uint64_t> tables;
     const auto inTable = [&](std::uint64_t address) { const auto after = tables.upper_bound(address); return after != tables.begin() && address < std::prev(after)->second; };
-    const auto addRoot = [&](std::uint64_t address) { if (isCode(address) && !inTable(address)) roots.insert(address); };
+    const auto addRoot = [&](std::uint64_t address) { if (isCode(address) && !inTable(address) && !roots.insert(address).second) rangeOnlyRoots.erase(address); };
     const auto sceFunctionAfter = [&](std::uint64_t address) {
         return std::upper_bound(sceFunctions.begin(), sceFunctions.end(), address, [](std::uint64_t value, const Domain::CodeRange& function) { return value < function.Begin; });
     };
@@ -355,7 +363,8 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     const auto addAddressTakenRoot = [&](std::uint64_t address, const std::uint8_t* code, const Codegen::DecodedInstructionInfo& info) {
         if (!info.HasRipRelativeDisp || code[info.OpcodeOffset] != 0x8d || !(info.RexPrefix & 8)) return;
         const auto displacement = std::bit_cast<std::int32_t>(Io::ReadU32(bytes, fileOffset(address, info.Length) + info.RipRelativeDispOffset));
-        const auto target = address + info.Length + static_cast<std::int64_t>(displacement);
+        auto target = address + info.Length + static_cast<std::int64_t>(displacement);
+        if (info.AddressSize32) target = static_cast<std::uint32_t>(target);
         if (!sceFunctions.empty() || functions.empty() || !isCode(target) || inTable(target) || inFunction(target)) {
             addPointerRoot(target);
             return;
@@ -380,10 +389,14 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
         if (!mapped) throw Domain::RelinkerException("Code analysis: function is not file-backed", begin);
         const auto [position, inserted] = functions.emplace(begin, begin + size);
-        if (!inserted && !symbolAlias && position->second != begin + size)
-            throw Domain::RelinkerException("Code analysis: conflicting function ranges", begin);
+        if (!inserted && !symbolAlias && position->second != begin + size) {
+            if (position->second < begin + size || unwindBegins.contains(begin))
+                throw Domain::RelinkerException("Code analysis: conflicting function ranges", begin);
+            position->second = begin + size;
+        }
+        if (!symbolAlias) unwindBegins.insert(begin);
         position->second = std::max(position->second, begin + size);
-        roots.insert(begin);
+        if (roots.insert(begin).second) rangeOnlyRoots.insert(begin);
     };
     range(0, 64);
     if (const auto entry = Io::ReadU64(bytes, 24); entry != 0) addRoot(entry);
@@ -452,6 +465,9 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                     throw Domain::RelinkerException("Code analysis: invalid GNU hash chain", address);
                 if (chain & 1) break;
             }
+        } else {
+            const auto symbolOffset = table(6, 0x61000039, symbolCount * 24);
+            symbolCount = ElfReader(bytes).ReadDynamicSymbolCount(symbolOffset, firstSymbol);
         }
     }
     std::uint64_t symbols = 0;
@@ -573,7 +589,34 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     for (const auto& [begin, end] : functions) functionBytes += end - begin;
     std::uint64_t decodedBytes = 0;
     report(1000);
+    std::set<std::uint64_t> discardedFunctions;
+    const auto insideEnclosingInstruction = [&](std::uint64_t begin, std::uint64_t end) {
+        for (auto outer = functions.lower_bound(begin); outer != functions.begin();) {
+            --outer;
+            const auto [outerBegin, outerEnd] = *outer;
+            if (outerEnd <= begin || end > outerEnd || discardedFunctions.contains(outerBegin)) continue;
+            const auto offset = fileOffset(outerBegin, outerEnd - outerBegin);
+            for (auto address = outerBegin; address < begin;) {
+                try {
+                    const auto length = decoder.DecodeInstruction(bytes.data() + offset + address - outerBegin, outerEnd - address).Length;
+                    if (length == 0 || length > outerEnd - address) break;
+                    address += length;
+                } catch (const Codegen::CodegenException&) {
+                    break;
+                }
+                if (address > begin) return true;
+            }
+        }
+        return false;
+    };
+    std::uint64_t decodedEnd = 0;
     for (const auto& [begin, end] : functions) {
+        if (begin < decodedEnd && rangeOnlyRoots.contains(begin) && insideEnclosingInstruction(begin, end)) {
+            discardedFunctions.insert(begin);
+            roots.erase(begin);
+            continue;
+        }
+        decodedEnd = std::max(decodedEnd, end);
         const auto offset = fileOffset(begin, end - begin);
         for (auto address = begin; address < end;) {
             Codegen::DecodedInstructionInfo info;
@@ -633,11 +676,16 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         bool afterTransfer = false;
         for (std::size_t position = nextPaddedStart(0); position < size;) {
             if (progress && position % 65536 < 16) report(3500 + 2500 * (scannedBytes + position) / scanBytes);
-            const auto aligned = (position + 15) & ~std::size_t{15};
-            const bool zeroPadding = afterTransfer && aligned != position && aligned <= size && std::all_of(text + position, text + aligned, [](const std::uint8_t value) { return value == 0; });
+            std::size_t paddingEnd = position;
+            if (afterTransfer) {
+                const auto limit = std::min(size, position + MaxZeroPaddingAfterTransfer);
+                while (paddingEnd < limit && text[paddingEnd] == 0) ++paddingEnd;
+                if (paddingEnd % 16 != 0 && paddingEnd < limit) paddingEnd = position;
+                while (paddingEnd > position && paddingEnd % 16 != 0) --paddingEnd;
+            }
             afterTransfer = false;
-            if (zeroPadding) {
-                position = aligned;
+            if (paddingEnd != position) {
+                position = paddingEnd;
                 continue;
             }
             if (position + 1 < size && text[position] == 0 && text[position + 1] == 0) {

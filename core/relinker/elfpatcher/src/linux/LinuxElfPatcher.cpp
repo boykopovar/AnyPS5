@@ -121,17 +121,61 @@ void RequireZeroImportSlotAddends(const std::vector<std::uint8_t>& table) {
     }
 }
 
+void RequireRelativeAddendsInImage(const std::vector<Domain::ProgramHeader>& headers, const std::vector<std::uint8_t>& table) {
+    auto first = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t end = 0;
+    for (const auto& header : headers) {
+        if (header.Type != PT_LOAD || header.MemorySize == 0) continue;
+        first = std::min(first, header.MappedAddress);
+        end = std::max(end, header.MemorySize > std::numeric_limits<std::uint64_t>::max() - header.MappedAddress
+            ? std::numeric_limits<std::uint64_t>::max() : header.MappedAddress + header.MemorySize);
+    }
+    for (std::size_t entry = 0; entry < table.size(); entry += kRelaEntrySize) {
+        if (static_cast<std::uint32_t>(Io::ReadU64(table, entry + 8)) != R_X86_64_RELATIVE) continue;
+        const auto addend = Io::ReadU64(table, entry + 16);
+        if (addend < first || addend > end)
+            throw Domain::RelinkerException("Relative relocation addend is outside the ELF image", addend);
+    }
+}
+
 void RequireFileRange(const std::vector<std::uint8_t>& buf, const Domain::ProgramHeader& load) {
     if (load.Offset > buf.size() || load.FileSize > buf.size() - load.Offset)
         throw Domain::RelinkerException("PT_LOAD at " + Hex(load.MappedAddress) + " has file bytes outside the input");
 }
 
 void RequireLoaded(const std::vector<Domain::ProgramHeader>& headers, const std::uint64_t address, const std::uint64_t size, const std::uint32_t flags, const std::string& what) {
-    for (const auto& header : headers)
-        if (header.Type == PT_LOAD && (header.Flags == 0 || (header.Flags & flags) == flags) && address >= header.MappedAddress && address - header.MappedAddress < header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress))
-            return;
-    const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
-    throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : "a") + " PT_LOAD segment");
+    const auto reject = [&]() {
+        const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
+        throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : (flags & PF_W) != 0 ? "a writable" : "a") + " PT_LOAD segment");
+    };
+    const auto owner = [&](const std::uint64_t vaddr) -> const Domain::ProgramHeader* {
+        const Domain::ProgramHeader* found = nullptr;
+        for (const auto& header : headers) {
+            if (header.Type != PT_LOAD || header.MemorySize == 0 || vaddr < header.MappedAddress || vaddr - header.MappedAddress >= header.MemorySize) continue;
+            if (!found || header.MappedAddress > found->MappedAddress) found = &header;
+        }
+        return found;
+    };
+    const auto nextStart = [&](const std::uint64_t vaddr) {
+        auto next = std::numeric_limits<std::uint64_t>::max();
+        for (const auto& header : headers)
+            if (header.Type == PT_LOAD && header.MemorySize != 0 && header.MappedAddress > vaddr)
+                next = std::min(next, header.MappedAddress);
+        return next;
+    };
+    const auto coveredUntil = [&](const std::uint64_t vaddr) {
+        const auto* segment = owner(vaddr);
+        if (!segment || (segment->Flags != 0 && (segment->Flags & flags) != flags)) reject();
+        if (segment->MappedAddress > std::numeric_limits<std::uint64_t>::max() - segment->MemorySize)
+            throw Domain::RelinkerException("PT_LOAD at " + Hex(segment->MappedAddress) + " has a memory range beyond the address space");
+        return std::min(segment->MappedAddress + segment->MemorySize, nextStart(vaddr));
+    };
+    if (size == 0) {
+        coveredUntil(address);
+        return;
+    }
+    if (address > std::numeric_limits<std::uint64_t>::max() - size) reject();
+    for (std::uint64_t covered = address; covered < address + size; covered = coveredUntil(covered)) {}
 }
 
 std::uint64_t RelocationWidth(const std::vector<std::uint8_t>& relocations, const std::size_t entry) {
@@ -193,7 +237,16 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
         auto& load = headers[loads[position]];
         const auto prefix = load.MappedAddress % kDefaultLoadAlignment;
         const bool congruent = load.Offset % kDefaultLoadAlignment == prefix;
-        if (load.FileSize == 0 || (congruent && prefix == 0))
+        const bool alignmentCongruent = load.Alignment <= 1 || load.Offset % load.Alignment == load.MappedAddress % load.Alignment;
+        if (load.FileSize == 0 && prefix == 0) {
+            if (!alignmentCongruent) {
+                if (load.Alignment > kDefaultLoadAlignment && (load.Alignment & (load.Alignment - 1)) == 0)
+                    lowered = std::max(lowered, load.Alignment);
+                load.Alignment = congruent ? kDefaultLoadAlignment : 1;
+            }
+            continue;
+        }
+        if (congruent && prefix == 0 && alignmentCongruent)
             continue;
         const auto pageStart = load.MappedAddress - prefix;
         std::vector<std::uint8_t> image(static_cast<std::size_t>(prefix), 0);
@@ -208,17 +261,19 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
             }
         }
         const auto mapped = load.Offset - prefix;
-        bool differs = !congruent;
+        bool differs = !congruent || !alignmentCongruent;
         for (std::size_t index = 0; index < image.size() && !differs; ++index)
-            differs = covered[index] && buf[static_cast<std::size_t>(mapped) + index] != image[index];
+            differs = covered[index] && (buf[static_cast<std::size_t>(mapped) + index] != image[index] || (load.FileSize == 0 && image[index] != 0));
         if (!differs)
             continue;
         Io::AlignBuffer(buf, static_cast<std::size_t>(kDefaultLoadAlignment));
         buf.insert(buf.end(), image.begin(), image.end());
         const auto offset = static_cast<std::uint64_t>(buf.size());
-        buf.resize(static_cast<std::size_t>(offset + load.FileSize));
+        const auto fileSize = load.FileSize == 0 ? std::min(load.MemorySize, kDefaultLoadAlignment - prefix) : load.FileSize;
+        buf.resize(static_cast<std::size_t>(offset + fileSize));
         std::copy_n(buf.begin() + static_cast<std::ptrdiff_t>(load.Offset), static_cast<std::size_t>(load.FileSize), buf.begin() + static_cast<std::ptrdiff_t>(offset));
         load.Offset = offset;
+        load.FileSize = fileSize;
         if (load.Alignment > kDefaultLoadAlignment && (load.Alignment & (load.Alignment - 1)) == 0)
             lowered = std::max(lowered, load.Alignment);
         load.Alignment = std::min(load.Alignment, kDefaultLoadAlignment);
@@ -250,14 +305,18 @@ std::vector<TracedImport> TracedImports(const Domain::SysVDynamicSection& dynSec
             const auto type = static_cast<std::uint32_t>(info);
             const auto symbol = info >> 32;
             const auto target = Io::ReadU64(table, entry);
-            if ((type != R_X86_64_GLOB_DAT && type != R_X86_64_JUMP_SLOT) || symbol == 0)
+            if ((type != R_X86_64_GLOB_DAT && type != R_X86_64_JUMP_SLOT && type != R_X86_64_64) || symbol == 0)
                 continue;
-            if (type == R_X86_64_GLOB_DAT && !dynSection.FunctionImports.contains(target))
+            if (type != R_X86_64_JUMP_SLOT && !dynSection.FunctionImports.contains(target))
+                continue;
+            if (type == R_X86_64_64 && Io::ReadU64(table, entry + 16) != 0)
                 continue;
             if (symbol >= dynSection.DynSymData.size() / kSymEntrySize)
                 throw Domain::RelinkerException("Invalid import symbol index", target);
             const auto symbolOffset = static_cast<std::size_t>(symbol * kSymEntrySize);
-            if (Io::ReadU16(dynSection.DynSymData, symbolOffset + 6) != SHN_UNDEF || dynSection.DynSymData[symbolOffset + 4] >> 4 == STB_WEAK)
+            if (Io::ReadU16(dynSection.DynSymData, symbolOffset + 6) != SHN_UNDEF)
+                continue;
+            if ((dynSection.DynSymData[symbolOffset + 4] & 15) == STT_OBJECT)
                 continue;
             auto name = ReadDynamicString(dynSection.DynStrData, Io::ReadU32(dynSection.DynSymData, symbolOffset));
             if (name.empty())
@@ -280,6 +339,8 @@ Domain::SysVDynamicSection ImportsByNid(Domain::SysVDynamicSection dynSection) {
         if (offset >= dynSection.DynStrData.size())
             throw Domain::RelinkerException("DT_NEEDED string offset is out of bounds", offset);
         const auto name = ReadDynamicString(dynSection.DynStrData, static_cast<std::uint32_t>(offset));
+        if (!name.starts_with("$ORIGIN") && name.find('/') != std::string::npos)
+            throw Domain::RelinkerException("Unsupported dependency path: " + name);
         const auto library = Domain::NeededLibraryName(name);
         if (library == name)
             continue;
@@ -332,9 +393,13 @@ std::vector<std::uint8_t> TracePrologue(const std::uint64_t vaddr, const std::ui
     const auto loop = code.size();
     code.insert(code.end(), {0x4c, 0x39, 0xe3, 0x73, 0x00});
     const auto exit = code.size();
-    code.insert(code.end(), {0x48, 0x8b, 0x03, 0x48, 0x8b, 0x3c, 0x03, 0x48, 0x8b, 0x73, 0x08, 0x48, 0x01, 0xde, 0x48, 0x8b, 0x53, 0x10, 0x48, 0x01, 0xda});
+    code.insert(code.end(), {0x48, 0x8b, 0x03, 0x48, 0x8b, 0x3c, 0x03, 0x48, 0x85, 0xff, 0x74, 0x00});
+    const auto nullSlot = code.size() - 1;
+    code.insert(code.end(), {0x48, 0x8b, 0x73, 0x08, 0x48, 0x01, 0xde, 0x48, 0x8b, 0x53, 0x10, 0x48, 0x01, 0xda});
     rip({0xff, 0x15}, function);
-    code.insert(code.end(), {0x48, 0x8b, 0x0b, 0x48, 0x89, 0x04, 0x0b, 0x48, 0x83, 0xc3, 0x18, 0xeb});
+    code.insert(code.end(), {0x48, 0x8b, 0x0b, 0x48, 0x89, 0x04, 0x0b});
+    code[nullSlot] = static_cast<std::uint8_t>(code.size() - (nullSlot + 1));
+    code.insert(code.end(), {0x48, 0x83, 0xc3, 0x18, 0xeb});
     code.push_back(static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<std::int64_t>(loop) - static_cast<std::int64_t>(code.size() + 1))));
     code[exit - 1] = static_cast<std::uint8_t>(code.size() - exit);
     code.insert(code.end(), {0x48, 0x83, 0xc4, 0x08, 0x41, 0x5c, 0x5b, 0x5a});
@@ -445,14 +510,15 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
         throw Domain::RelinkerException("--trace-imports requires libc.prx among the libraries");
     RequireZeroImportSlotAddends(dynSection.RelaData);
     RequireZeroImportSlotAddends(dynSection.RelaPltData);
+    RequireRelativeAddendsInImage(originalHeaders, dynSection.RelaData);
     if (_fixedBase)
         RequireOnlyDependencies(dynSection.DynamicSegmentData);
     RequireLoaded(originalHeaders, Io::ReadU64(sourceElf, kEhdrEntryOffset), 1, PF_X, "e_entry");
     for (const auto& [relocationTable, name] : {std::pair{&dynSection.RelaData, "RELA r_offset"}, std::pair{&dynSection.RelaPltData, "JMPREL r_offset"}})
         for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize)
-            RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), 0, name);
+            RequireLoaded(originalHeaders, Io::ReadU64(*relocationTable, entry), RelocationWidth(*relocationTable, entry), PF_W, name);
     if (!dynSection.RelaPltData.empty())
-        RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, 0, "DT_PLTGOT");
+        RequireLoaded(originalHeaders, originalPltGotVaddr, lazyBinding ? kLazyPltGotBytes : kPltGotEntryBytes, lazyBinding ? PF_W : 0U, "DT_PLTGOT");
     const auto traced = _traceImports ? TracedImports(dynSection) : std::vector<TracedImport>{};
     const std::uint64_t base = _fixedBase.value_or(0);
     const auto address = [this, base](const std::uint64_t vaddr) {
@@ -522,6 +588,47 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
 
     const auto dynSymOff = static_cast<std::uint64_t>(buf.size());
     auto symbols = table(dynSection.DynSymData, false);
+    RequireWholeEntries(symbols, kSymEntrySize, "Dynamic symbol table");
+    if ((_traceImports || mainStackEntry) && symbols.empty())
+        symbols.resize(kSymEntrySize, 0);
+    const auto inputSymbolCount = static_cast<std::uint32_t>(symbols.size() / kSymEntrySize);
+    std::vector<std::uint32_t> definedSymbols;
+    for (std::uint32_t index = 1; index < inputSymbolCount; ++index) {
+        if (Io::ReadU16(symbols, static_cast<std::size_t>(index) * kSymEntrySize + 6) != SHN_UNDEF)
+            definedSymbols.push_back(index);
+    }
+    const auto numDefined = static_cast<std::uint32_t>(definedSymbols.size());
+    const std::uint32_t firstDefined = definedSymbols.empty() ? inputSymbolCount : definedSymbols.front();
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> symHashes;
+    std::vector<std::uint8_t> sortedSymbols;
+    if (!definedSymbols.empty() && firstDefined + numDefined != inputSymbolCount)
+        throw Domain::RelinkerException("Defined dynamic symbols are not contiguous");
+    for (const auto* relocationTable : {&dynSection.RelaData, &dynSection.RelaPltData}) {
+        for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize) {
+            const auto r_sym = Io::ReadU64(*relocationTable, entry + 8) >> 32;
+            if (r_sym != 0 && r_sym >= inputSymbolCount)
+                throw Domain::RelinkerException("Invalid import symbol index", Io::ReadU64(*relocationTable, entry));
+            if (r_sym >= firstDefined && r_sym < firstDefined + numDefined)
+                throw Domain::RelinkerException("Relocation references a defined dynamic symbol");
+        }
+    }
+    if (!definedSymbols.empty()) {
+        symHashes.reserve(numDefined);
+        for (const std::uint32_t symIdx : definedSymbols) {
+            const auto offset = Io::ReadU32(symbols, static_cast<std::size_t>(symIdx) * kSymEntrySize);
+            const char* name = offset < dynStrSize ? reinterpret_cast<const char*>(buf.data() + dynStrOff + offset) : "";
+            symHashes.emplace_back(symIdx, GnuHash(name));
+        }
+        std::stable_sort(symHashes.begin(), symHashes.end(), [numDefined](const auto& a, const auto& b) {
+            return (a.second % numDefined) < (b.second % numDefined);
+        });
+        sortedSymbols.reserve(static_cast<std::size_t>(numDefined) * kSymEntrySize);
+        for (const auto& [origIdx, hash] : symHashes) {
+            const auto* src = symbols.data() + static_cast<std::size_t>(origIdx) * kSymEntrySize;
+            sortedSymbols.insert(sortedSymbols.end(), src, src + kSymEntrySize);
+        }
+        symbols.resize(static_cast<std::size_t>(firstDefined) * kSymEntrySize);
+    }
     const auto traceSymbol = symbols.size() / kSymEntrySize;
     if (_traceImports) {
         Io::AppendU32(symbols, static_cast<std::uint32_t>(traceSymbolStrOff));
@@ -533,59 +640,20 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     }
     std::uint64_t mainStackSymbol = 0;
     if (mainStackEntry) {
-        RequireWholeEntries(symbols, kSymEntrySize, "Dynamic symbol table");
-        if (symbols.empty())
-            symbols.resize(kSymEntrySize, 0);
         mainStackSymbol = symbols.size() / kSymEntrySize;
         const auto mainStackSymbolOff = symbols.size();
         symbols.resize(symbols.size() + kSymEntrySize, 0);
         Io::WriteU32(symbols, mainStackSymbolOff, static_cast<std::uint32_t>(mainStackNameOff));
         symbols[mainStackSymbolOff + 4] = static_cast<std::uint8_t>((STB_GLOBAL << 4) | STT_FUNC);
     }
+    const auto symoffset = static_cast<std::uint32_t>(symbols.size() / kSymEntrySize);
+    symbols.insert(symbols.end(), sortedSymbols.begin(), sortedSymbols.end());
     for (std::uint8_t b : symbols)
         buf.push_back(b);
     alignBuf(buf, kDynSymAlignment);
 
     const auto hashOff = static_cast<std::uint64_t>(buf.size());
     const auto symbolCount = static_cast<std::uint32_t>(symbols.size() / kSymEntrySize);
-    std::vector<std::uint32_t> definedSymbols;
-    for (std::uint32_t index = 1; index < symbolCount; ++index) {
-        if (Io::ReadU16(symbols, index * kSymEntrySize + 6) != SHN_UNDEF)
-            definedSymbols.push_back(index);
-    }
-    const auto numDefined = static_cast<std::uint32_t>(definedSymbols.size());
-    const std::uint32_t symoffset = definedSymbols.empty() ? symbolCount : definedSymbols.front();
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> symHashes;
-    if (!definedSymbols.empty()) {
-        for (std::size_t i = 1; i < definedSymbols.size(); ++i) {
-            if (definedSymbols[i] != definedSymbols[i - 1] + 1)
-                throw Domain::RelinkerException("Defined dynamic symbols are not contiguous");
-        }
-        for (const auto* relocationTable : {&dynSection.RelaData, &dynSection.RelaPltData}) {
-            for (std::size_t entry = 0; entry < relocationTable->size(); entry += kRelaEntrySize) {
-                const auto r_sym = static_cast<std::uint32_t>(Io::ReadU64(*relocationTable, entry + 8) >> 32);
-                if (r_sym >= symoffset && r_sym < symoffset + numDefined)
-                    throw Domain::RelinkerException("Relocation references a defined dynamic symbol");
-            }
-        }
-        symHashes.reserve(numDefined);
-        for (const std::uint32_t symIdx : definedSymbols) {
-            const auto offset = Io::ReadU32(symbols, symIdx * kSymEntrySize);
-            const char* name = offset < dynStrSize ? reinterpret_cast<const char*>(buf.data() + dynStrOff + offset) : "";
-            symHashes.emplace_back(symIdx, GnuHash(name));
-        }
-        std::stable_sort(symHashes.begin(), symHashes.end(), [numDefined](const auto& a, const auto& b) {
-            return (a.second % numDefined) < (b.second % numDefined);
-        });
-        std::vector<std::uint8_t> sortedSymbols;
-        sortedSymbols.reserve(numDefined * kSymEntrySize);
-        for (const auto& [origIdx, hash] : symHashes) {
-            const auto* src = symbols.data() + origIdx * kSymEntrySize;
-            sortedSymbols.insert(sortedSymbols.end(), src, src + kSymEntrySize);
-        }
-        std::copy(sortedSymbols.begin(), sortedSymbols.end(), symbols.begin() + static_cast<std::ptrdiff_t>(symoffset * kSymEntrySize));
-        std::copy(sortedSymbols.begin(), sortedSymbols.end(), buf.begin() + static_cast<std::ptrdiff_t>(dynSymOff + symoffset * kSymEntrySize));
-    }
     if (definedSymbols.empty()) {
         Io::AppendU32(buf, 1);
         Io::AppendU32(buf, symbolCount);
