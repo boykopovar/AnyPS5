@@ -499,7 +499,9 @@ int main() {
         program.Info().usesFaultBuffer = true;
         require(!AnalyzeProgramRequirements(program).readOnlyStorage, "fault-buffer writes must keep result guards");
         program.Info().usesFaultBuffer = false;
-        program.Info().runtimeImageModes.emplace_back().emplace_back().targetMerge = true;
+        ImageResource merge;
+        merge.targetMerge = true;
+        program.Info().runtimeImageModes.push_back(std::vector<ImageResource>{merge});
         require(!AnalyzeProgramRequirements(program).readOnlyStorage, "runtime target merge writes must keep result guards");
         program.Info().runtimeImageModes.clear();
         auto& block = program.CreateBlock();
