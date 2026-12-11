@@ -5,13 +5,14 @@
 #include <future>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
 static std::atomic<std::uint32_t> workerMxcsrInDtor{0};
 static std::atomic<std::uint32_t> workerMxcsrAfterReturn{0};
-static std::atomic<int> workerStackSeenInDtor{0};
+static std::atomic<bool> workerStackSeenInDtor{false};
 
 struct WorkerTlsHook {
     bool active = false;
@@ -30,9 +31,13 @@ static void APS5_VABI WorkerThreadDtor() {
     asm volatile("stmxcsr %0" : "=m"(mxcsr));
     workerMxcsrInDtor.store(mxcsr, std::memory_order_relaxed);
     int local = 0;
-    void* start = nullptr;
-    void* end = nullptr;
-    workerStackSeenInDtor.store(sceKernelIsStack(&local, &start, &end), std::memory_order_relaxed);
+    std::thread([&local] {
+        void* start = nullptr;
+        void* end = nullptr;
+        const bool seen = sceKernelIsStack(&local, &start, &end) == 0 && start != nullptr &&
+            static_cast<void*>(&local) >= start && static_cast<void*>(&local) < end;
+        workerStackSeenInDtor.store(seen, std::memory_order_relaxed);
+    }).join();
 }
 struct ThreadContext {
     Pthread thread = nullptr;
@@ -113,7 +118,7 @@ int main() {
         if (result != &context) throw std::runtime_error("Thread return value was lost");
         if ((workerMxcsrInDtor.load() & 0x9fc0) != 0x9fc0)
             throw std::runtime_error("Guest thread MXCSR was not active during thread cleanup");
-        if (workerStackSeenInDtor.load() != SCE_OK)
+        if (!workerStackSeenInDtor.exchange(false))
             throw std::runtime_error("Guest thread stack was no longer registered during thread cleanup");
 #ifndef __APPLE__
         if (context.incomingHostMxcsr != hostMxcsrBefore)
