@@ -907,6 +907,7 @@ struct VulkanDevice::State {
     };
     std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
+    std::set<ComputePipelineKey> computePipelinesAdmitting;
     std::set<ComputePipelineKey> computePipelinesFailed;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
@@ -3498,8 +3499,23 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             return;
         }
         const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
-        const CompileMemory::Background admission(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
-        if (!admission.Admitted() || HasComputePipeline(shader)) {
+        std::optional<CompileMemory::Background> admission;
+        {
+            struct AdmissionWait {
+                State& state;
+                const ComputePipelineKey& key;
+                AdmissionWait(State& state, const ComputePipelineKey& key) : state(state), key(key) {
+                    std::lock_guard pipelines(state.computePipelinesMutex);
+                    state.computePipelinesAdmitting.insert(key);
+                }
+                ~AdmissionWait() {
+                    std::lock_guard pipelines(state.computePipelinesMutex);
+                    state.computePipelinesAdmitting.erase(key);
+                }
+            } waiting(*state, *key);
+            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
+        }
+        if (!admission->Admitted() || HasComputePipeline(shader)) {
             settle(false);
             return;
         }
@@ -3540,6 +3556,7 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
             if (state->computePipelines.contains(key) || state->computePipelinesFailed.contains(key)) return true;
             if (const auto found = state->computePipelinesBuilding.find(key); found != state->computePipelinesBuilding.end()) building = found->second.result;
             else if (!state->computePipelinesQueued.contains(key)) return true;
+            else if (state->computePipelinesAdmitting.contains(key)) return false;
         }
         if (building.valid()) {
             if (building.wait_until(deadline) == std::future_status::timeout) return false;
