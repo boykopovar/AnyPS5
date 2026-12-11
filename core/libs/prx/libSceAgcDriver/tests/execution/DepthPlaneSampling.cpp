@@ -306,14 +306,14 @@ void DrawColor(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2
     DrawTriangle(device, extent, 0.0f, color, std::nullopt);
 }
 
-ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t pipeAlignedMetadata = 0) {
+ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0, bool metadataPipeAligned = false) {
     const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
     std::vector<std::uint32_t> userData(16, 0u);
     const auto out = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(output.data())), static_cast<std::uint32_t>((reinterpret_cast<std::uintptr_t>(output.data()) >> 32u) & 0xffffu), static_cast<std::uint32_t>(output.size_bytes()), 0x31016facu};
     auto texture = TextureDescriptor(texels, shape);
-    if (pipeAlignedMetadata != 0u) {
-        const auto meta = pipeAlignedMetadata >> 8u;
-        texture[6] = (1u << 19u) | (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u);
+    if (metadata != 0) {
+        const auto meta = metadata >> 8u;
+        texture[6] = (metadataPipeAligned ? 1u << 19u : 0u) | (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u);
         texture[7] = static_cast<std::uint32_t>(meta >> 8u);
     }
     std::copy(out.begin(), out.end(), userData.begin());
@@ -536,7 +536,7 @@ void SampleClearedDepthMetadataWithoutFill(AgcDriver::VulkanDevice& device, Gues
     std::memset(texels, 0, 0x10000u);
     std::fill_n(keys, AgcDriver::Graphics::HtileMetadataBytes(extent) / sizeof(*keys), 0xfffffff0u);
     const Shape shape{Format16Unorm, extent.width, extent.height, Type2D, 0, Swizzle64KbZX};
-    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, reinterpret_cast<std::uintptr_t>(keys));
+    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, reinterpret_cast<std::uintptr_t>(keys), true);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         DispatchLoad(device, sample, shape, output);
@@ -552,7 +552,7 @@ void SampleClearedR32MetadataWithoutFill(AgcDriver::VulkanDevice& device, GuestB
     std::memset(texels, 0, 0x10000u);
     std::fill_n(keys, AgcDriver::Graphics::HtileMetadataBytes(extent) / sizeof(*keys), 0xfffc0000u);
     const Shape shape{Format32Float, extent.width, extent.height, Type2D, 0, Swizzle64KbZX};
-    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, reinterpret_cast<std::uintptr_t>(keys));
+    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, reinterpret_cast<std::uintptr_t>(keys), true);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         DispatchLoad(device, sample, shape, output);
@@ -571,7 +571,7 @@ bool SamplePendingMetadataWrite(AgcDriver::VulkanDevice& device, GuestBlock& blo
     std::memset(texels, 0, 0x10000u);
     std::fill_n(keys, bytes / sizeof(*keys), 0xfffffff0u);
     const Shape shape{Format16Unorm, extent.width, extent.height, Type2D, 0, Swizzle64KbZX};
-    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, reinterpret_cast<std::uintptr_t>(keys));
+    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, reinterpret_cast<std::uintptr_t>(keys), true);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     auto* recorder = Recorder::Active();
@@ -593,6 +593,32 @@ bool SamplePendingMetadataWrite(AgcDriver::VulkanDevice& device, GuestBlock& blo
     Require(std::all_of(keys, keys + bytes / sizeof(*keys), [](std::uint32_t word) { return word == 0xfffc000fu; }), "the pending GPU write over the HTILE did not land");
     std::printf("pending HTILE write: %u sampled pixels 0x%08x\n", Threads, output.front());
     return true;
+}
+
+void SampleExpandedDepthMetadata(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
+    auto* texels = block.At(ReloadOffset);
+    auto* keys = reinterpret_cast<std::uint32_t*>(block.At(0x900000));
+    std::fill_n(keys, 4096u / sizeof(*keys), 0xfffc000fu);
+    const VkExtent2D extent{128, 128};
+    const auto surface = reinterpret_cast<std::uintptr_t>(texels);
+    const auto metadata = reinterpret_cast<std::uintptr_t>(keys);
+    AgcDriver::Graphics::DepthTarget depth{surface, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    depth.depthSwizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+    depth.htileAddress = metadata;
+    DrawTriangle(device, extent, DrawnDepth, std::nullopt, depth);
+    const Shape shape{Format32Float, extent.width, extent.height, Type2D, 0, Swizzle64KbZX};
+    const auto sample = CompileLoad(device, texels, shape, 0, output, false, 0, metadata);
+    std::fill(output.begin(), output.end(), 0xdeadbeefu);
+    const auto program = reinterpret_cast<std::uintptr_t>(Load2D.data());
+    auto prepared = device.PrepareDispatch(sample, {}, Threads, program);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.Dispatch(sample, 1, 1, 1, {}, program, std::move(prepared));
+        device.WaitIdle();
+    }
+    Expect(output, Bits(DrawnDepth), "expanded HTILE through a resident D32 sampled view");
+    std::printf("resident depth 0x%llx HTILE 0x%llx word 0x%08x: %u sampled pixels 0x%08x\n",
+                static_cast<unsigned long long>(surface), static_cast<unsigned long long>(metadata), keys[0], Threads, output.front());
 }
 
 bool GuestWriteAfterDrawCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::span<std::uint32_t> output) {
@@ -912,6 +938,11 @@ void ParallelAtlasCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", "0");
+#else
+    setenv("APS5_TEMPLATE_AUDIT_MS", "0", 0);
+#endif
     try {
         const std::vector<std::string> arguments(argv + 1, argv + argc);
         const bool evicting = std::find(arguments.begin(), arguments.end(), "--evicting") != arguments.end();
@@ -920,6 +951,10 @@ int main(int argc, char** argv) {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block.At(OutputOffset)), Threads);
+        if (std::find(arguments.begin(), arguments.end(), "--sampled-metadata-only") != arguments.end()) {
+            SampleExpandedDepthMetadata(*device, block, output);
+            return 0;
+        }
         if (std::find(arguments.begin(), arguments.end(), "--unregistered-d16-htile-only") != arguments.end()) {
             SampleClearedDepthMetadataWithoutFill(*device, block, output);
             return 0;

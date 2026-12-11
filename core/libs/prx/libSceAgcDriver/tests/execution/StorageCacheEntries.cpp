@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -12,10 +13,19 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -36,11 +46,11 @@ alignas(256) constexpr std::array<std::uint32_t, 8> StoreCode{
     0x7e020280, 0x7e0402f2, 0x7e0602f2, 0x7e0802f2, 0x7e0a02f2, 0xf0201f08, 0x00010200, 0xbf810000,
 };
 
-std::array<std::uint32_t, 8> TextureDescriptor(std::uint64_t address) {
+std::array<std::uint32_t, 8> TextureDescriptor(std::uint64_t address, std::uint32_t side = Side) {
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((Side - 1u) & 3u) << 30u),
-        ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32UInt << 20u) | (((side - 1u) & 3u) << 30u),
+        ((side - 1u) >> 2u) | ((side - 1u) << 14u),
         0xfacu | (TileR64KBX << 20u) | (Type2D << 28u),
         0u,
         0u,
@@ -82,6 +92,59 @@ void SetVariable(const char* name, const char* value) {
 #endif
 }
 
+int WorkingSet(bool shared, bool limited) {
+    SetVariable("APS5_STORAGE_CACHE_ENTRIES", "");
+    SetVariable("APS5_TEXTURE_CACHE_MIB", "1024");
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+    context.limits.maxMemoryAllocationCount = limited ? 256u : 1u << 20u;
+    const std::uint32_t count = limited ? 200u : 2600u;
+    const auto bytes = static_cast<std::size_t>(count * Stride);
+    std::vector<std::uint32_t> storage((bytes + Stride) / 4u, 0u);
+    const auto base = (reinterpret_cast<std::uintptr_t>(storage.data()) + Stride - 1u) & ~std::uintptr_t{Stride - 1u};
+    auto* texels = reinterpret_cast<void*>(base);
+    { GuestAllocations::Mutation mutation; mutation.Add(texels, bytes, true, true, true); }
+    const auto clear = [&] {
+        AgcDriver::Graphics::ClearCachedTextures(device->Device());
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(texels);
+    };
+    try {
+        const auto store = [&](std::uint32_t index) {
+            const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(base + index * Stride, 64));
+            Require(AgcDriver::Graphics::SurfaceGuestBytes(resource) <= Stride, "the fixture surface is larger than its stride");
+            return AgcDriver::Graphics::CachedStorageSurface(context, resource);
+        };
+        std::vector<std::weak_ptr<StorageTexture>> images(count);
+        auto& gpu = AgcDriver::GuestMemory::GpuMutex();
+        if (shared || limited) {
+            std::lock_guard lock(gpu);
+            for (std::uint32_t i = 0; i < count; ++i) images[i] = store(i);
+        } else {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                std::lock_guard lock(gpu);
+                images[i] = store(i);
+            }
+        }
+        const auto kept = limited ? 128u : shared ? count : 2048u;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto image = images[i].lock();
+            const bool cached = image != nullptr && image->Cached();
+            Require(cached == (i >= count - kept), "unexpected storage cache membership at surface " + std::to_string(i));
+        }
+        if (shared) {
+            std::lock_guard lock(gpu);
+            for (std::uint32_t i = 0; i < count; ++i) Require(store(i) == images[i].lock(), "the next GPU hold recreated an active storage surface");
+        }
+    } catch (...) {
+        clear();
+        throw;
+    }
+    clear();
+    return 0;
+}
+
 void InUse(AgcDriver::VulkanDevice& device, std::uint64_t base, bool budget) {
     using AgcDriver::Graphics::Recorder;
     const auto cached = [&](std::uint32_t surface) { return StorageTexture::FindLive(base + surface * Stride, SurfaceBytes) != nullptr; };
@@ -119,6 +182,9 @@ void InUse(AgcDriver::VulkanDevice& device, std::uint64_t base, bool budget) {
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
+        if (mode == "--working-set") return WorkingSet(true, false);
+        if (mode == "--one-off") return WorkingSet(false, false);
+        if (mode == "--allocation-budget") return WorkingSet(false, true);
         const bool unlimited = mode == "--unlimited";
         const bool profile = mode == "--profile";
         const bool inUseBudget = mode == "--in-use-budget";

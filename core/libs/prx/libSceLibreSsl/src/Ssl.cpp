@@ -96,7 +96,8 @@ struct Dtls1State {
 
 struct SslMethodInternal {
     int version;
-    unsigned char beforeConnect[36];
+    unsigned char beforeAccept[28];
+    void* accept;
     void* connect;
     unsigned char rest[112];
 };
@@ -117,6 +118,7 @@ static_assert(sizeof(Ssl3State) == 144);
 static_assert(offsetof(Dtls1StateInternal, mtu) == 636);
 static_assert(sizeof(Dtls1State) == 40);
 static_assert(sizeof(SslMethodInternal) == 160);
+static_assert(offsetof(SslMethodInternal, accept) == 32);
 static_assert(offsetof(SslMethodInternal, connect) == 40);
 static_assert(sizeof(SslMethod) == 48);
 
@@ -174,6 +176,7 @@ constexpr int ControlGetMaxProtoVersion = 131;
 constexpr int ControlGetSignatureNid = 132;
 constexpr int Dtls1Version = 0xFEFF;
 constexpr int StateConnectBefore = 0x5000;
+constexpr int StateAcceptBefore = 0x6000;
 constexpr std::int64_t DtlsMinimumMtu = 228;
 constexpr std::int64_t MinimumSendFragment = 512;
 constexpr std::int64_t MaximumPlainLength = 16384;
@@ -214,6 +217,20 @@ Ssl3StateInternal& RequiredSsl3Internal(const LibreSslSsl& connection, const cha
     return *state.internal;
 }
 
+static_assert(offsetof(LibreSslCert, dhTemporaryAuto) == 48 && offsetof(LibreSslCert, ecdhTemporaryAuto) == 72);
+
+std::int64_t SetCertificateAuto(LibreSslSsl* ssl, int LibreSslCert::* field, std::int64_t argument, const char* function) {
+    const LibreSslSsl& connection = Connection(ssl, function);
+    Method(connection, function);
+    auto* const certificate = static_cast<LibreSslCert*>(connection.cert);
+    const int value = static_cast<int>(argument);
+    const int savedErrno = errno;
+    const bool written = certificate && GuestCopyOut_nid_no_patch(&(certificate->*field), &value, sizeof(value));
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(function);
+    return 1;
+}
+
 bool Ssl3ControlNotModelled(int command) {
     switch (command) {
     case ControlSetTmpRsa:
@@ -231,9 +248,7 @@ bool Ssl3ControlNotModelled(int command) {
     case ControlSetTlsExtStatusResponse:
     case ControlSetGroups:
     case ControlSetGroupsList:
-    case ControlSetEcdhAuto:
     case ControlGetServerTmpKey:
-    case ControlSetDhAuto:
     case ControlSetChain:
     case ControlAddChainCert:
     case ControlGetSharedGroup:
@@ -356,12 +371,23 @@ void APS5_VABI SSL_set_connect_state_nid_postfix(LibreSslSsl* ssl) {
     LibreSslSsl& connection = Connection(ssl, __func__);
     LibreSslSslInternal& internal = Internal(ssl, __func__);
     const SslMethodInternal& method = Method(connection, __func__);
-    if (connection.encReadCtx || connection.readHash || internal.encWriteCtx || internal.aeadReadCtx || internal.aeadWriteCtx || internal.writeHash)
-        NotImplemented_nid_no_patch("SSL_set_connect_state: freeing a live cipher or hash context");
     connection.server = 0;
     internal.shutdown = 0;
     internal.state = StateConnectBefore;
     internal.handshakeFunc = method.connect;
+    LibreSslClearCipherState_nid_no_patch(connection, internal, __func__);
+}
+
+void APS5_VABI SSL_set_accept_state_nid_postfix(LibreSslSsl* ssl) {
+    LibreSslSsl& connection = Connection(ssl, __func__);
+    LibreSslSslInternal& internal = Internal(ssl, __func__);
+    const SslMethodInternal& method = Method(connection, __func__);
+    if (connection.encReadCtx || connection.readHash || internal.encWriteCtx || internal.aeadReadCtx || internal.aeadWriteCtx || internal.writeHash)
+        NotImplemented_nid_no_patch("SSL_set_accept_state: freeing a live cipher or hash context");
+    connection.server = 1;
+    internal.shutdown = 0;
+    internal.state = StateAcceptBefore;
+    internal.handshakeFunc = method.accept;
 }
 
 std::int64_t APS5_VABI SSL_ctrl_nid_postfix(LibreSslSsl* ssl, int command, std::int64_t argument, void* pointer) {
@@ -435,6 +461,10 @@ std::int64_t APS5_VABI SSL_ctrl_nid_postfix(LibreSslSsl* ssl, int command, std::
         Method(connection, __func__);
         return static_cast<int>(RequiredSsl3(connection, __func__).flags);
     }
+    case ControlSetDhAuto:
+        return SetCertificateAuto(ssl, &LibreSslCert::dhTemporaryAuto, argument, __func__);
+    case ControlSetEcdhAuto:
+        return SetCertificateAuto(ssl, &LibreSslCert::ecdhTemporaryAuto, argument, __func__);
     case ControlSetTlsExtDebugArgument:
         Method(Connection(ssl, __func__), __func__);
         Internal(ssl, __func__).tlsextDebugArg = pointer;
