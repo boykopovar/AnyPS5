@@ -35,6 +35,16 @@ static int NativeAtMark(std::uintptr_t socket) {
     return mark != 0;
 }
 
+static void RequireNativeMark(int descriptor, std::uintptr_t native, std::source_location location = std::source_location::current()) {
+    for (;;) {
+        const int before = NativeAtMark(native);
+        const int mark = sockatmark_nid_postfix(descriptor);
+        if (NativeAtMark(native) != before) continue;
+        Require(mark == before, location);
+        return;
+    }
+}
+
 static void CheckFlag(int socket, int expected) {
     for (const std::uint32_t capacity : {0u, 1u, 3u, 4u, 8u}) {
         std::array<std::uint8_t, 8> bytes;
@@ -132,11 +142,11 @@ int main() {
         Require(::send(native, "!", 1, MSG_OOB) == 1);
         Require(::send(native, "B", 1, 0) == 1);
         std::array<char, 3> received{};
-        Require(sockatmark_nid_postfix(accepted) == NativeAtMark(acceptedNative));
+        RequireNativeMark(accepted, acceptedNative);
         Require(sceNetRecv(accepted, received.data(), 1, 0) == 1);
-        Require(sockatmark_nid_postfix(accepted) == NativeAtMark(acceptedNative));
+        RequireNativeMark(accepted, acceptedNative);
         Require(sceNetRecv(accepted, received.data() + 1, 1, 0) == 1);
-        Require(sockatmark_nid_postfix(accepted) == NativeAtMark(acceptedNative));
+        RequireNativeMark(accepted, acceptedNative);
         Require(sceNetRecv(accepted, received.data() + 2, 1, 0) == 1);
         Require(std::memcmp(received.data(), "A!B", 3) == 0);
         const int off = 0;

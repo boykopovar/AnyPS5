@@ -551,7 +551,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -588,6 +590,8 @@ constexpr int ReasonInvalidMaskDigest = 156;
 constexpr int ReasonInvalidDigest = 157;
 constexpr int ReasonSaltLengthTooSmall = 164;
 constexpr int ReasonInvalidDigestLength = 143;
+constexpr int ReasonAlgorithmMismatch = 100;
+constexpr int ReasonInvalidX931Digest = 142;
 constexpr int ReasonInputNotInitialized = 111;
 constexpr int ReasonNoDefaultDigest = 158;
 constexpr int ReasonInvalidDigestType = 138;
@@ -760,8 +764,11 @@ bool CheckPaddingDigest(const DigestMethod* digest, int padding) {
         QueueRsaError(ReasonInvalidPaddingMode);
         return false;
     }
-    if (padding == LibreSsl3RsaPaddingX931)
-        NotImplemented_nid_no_patch("check_padding_md for X9.31 padding");
+    if (padding == LibreSsl3RsaPaddingX931) {
+        if (LibreSsl3::RsaX931HashId_nid_no_patch(digest->type) != -1) return true;
+        QueueRsaError(ReasonInvalidX931Digest);
+        return false;
+    }
     switch (digest->type) {
     case Md4Type:
     case Md5Type:
@@ -785,17 +792,32 @@ bool CheckPaddingDigest(const DigestMethod* digest, int padding) {
     }
 }
 
+std::mutex temporaryBufferMutex;
+std::unordered_map<const LibreSsl3RsaKeyContext*, std::size_t> temporaryBufferSizes;
+
 bool SetupTemporaryBuffer(LibreSsl3RsaKeyContext* keyContext, const LibreSsl3Rsa* rsa) {
-    if (keyContext->temporaryBuffer) return true;
     const int size = LibreSsl3::RsaByteCount_nid_no_patch(rsa);
     if (size <= 0) return false;
-    auto* buffer = static_cast<unsigned char*>(calloc_nid_postfix(1, static_cast<std::size_t>(size)));
+    const auto needed = static_cast<std::size_t>(size);
+    std::lock_guard lock(temporaryBufferMutex);
+    const auto found = temporaryBufferSizes.find(keyContext);
+    if (keyContext->temporaryBuffer && found != temporaryBufferSizes.end() && found->second >= needed) return true;
+    auto* buffer = static_cast<unsigned char*>(calloc_nid_postfix(1, needed));
     if (!buffer) {
         QueueRsaError(AllocationFailure);
         return false;
     }
+    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
     keyContext->temporaryBuffer = buffer;
+    temporaryBufferSizes[keyContext] = needed;
     return true;
+}
+
+void ReleaseTemporaryBuffer(LibreSsl3RsaKeyContext* keyContext) {
+    std::lock_guard lock(temporaryBufferMutex);
+    temporaryBufferSizes.erase(keyContext);
+    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
+    keyContext->temporaryBuffer = nullptr;
 }
 
 std::optional<int> CheckAutomaticLength(LibreSsl3PkeyContext* context, const LibreSsl3PkeyMethod* method,
@@ -859,7 +881,31 @@ int APS5_VABI RsaSign(LibreSsl3PkeyContext* context, unsigned char* signature, s
             *signatureLength = ret;
             return 1;
         } else if (keyContext->padding == LibreSsl3RsaPaddingX931) {
-            NotImplemented_nid_no_patch("RSA X9.31 signing");
+            const int keySize = EVP_PKEY_size_nid_postfix(static_cast<LibreSsl3EvpPkey*>(context->key));
+            if (static_cast<std::size_t>(keySize) < contentLength + 1) {
+                QueueRsaError(ReasonKeySizeTooSmall);
+                return -1;
+            }
+            if (!SetupTemporaryBuffer(keyContext, rsa)) {
+                QueueRsaError(AllocationFailure);
+                return -1;
+            }
+            std::vector<unsigned char> contentCopy;
+            CopyGuestBytes(content, contentLength, contentCopy, "EVP_PKEY_sign unreadable digest");
+            CheckedWrite signatureWrite;
+            signatureWrite.OpenOrReject(signature, static_cast<std::size_t>(keySize),
+                "EVP_PKEY_sign with an unwritable signature buffer");
+            if (contentLength) std::memcpy(keyContext->temporaryBuffer, contentCopy.data(), contentLength);
+            keyContext->temporaryBuffer[contentLength] =
+                static_cast<unsigned char>(LibreSsl3::RsaX931HashId_nid_no_patch(keyContext->digest->type));
+            std::vector<unsigned char> signatureBytes(static_cast<std::size_t>(LibreSsl3::RsaByteCount_nid_no_patch(rsa)));
+            const int ret = LibreSsl3::RsaPrivateEncrypt_nid_no_patch(static_cast<int>(contentLength + 1),
+                keyContext->temporaryBuffer, signatureBytes.data(), rsa, LibreSsl3RsaPaddingX931);
+            if (ret < 0) return ret;
+            signatureWrite.WriteAtOrReject(0, signatureBytes.data(), static_cast<std::size_t>(ret),
+                "EVP_PKEY_sign with an unwritable signature buffer");
+            *signatureLength = ret;
+            return 1;
         } else {
             return -1;
         }
@@ -927,7 +973,29 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
             if (verified <= 0) return 0;
             return 1;
         } else if (keyContext->padding == LibreSsl3RsaPaddingX931) {
-            NotImplemented_nid_no_patch("RSA X9.31 verification");
+            if (!SetupTemporaryBuffer(keyContext, rsa)) return 0;
+            const int signatureBytes = static_cast<int>(static_cast<std::uint32_t>(signatureLength));
+            std::vector<unsigned char> signatureCopy;
+            const unsigned char* decryptSig = signature;
+            if (modulusSize > 0 && signatureBytes > 0 && signatureBytes <= modulusSize) {
+                CopyGuestBytes(signature, static_cast<std::size_t>(signatureBytes), signatureCopy,
+                    "EVP_PKEY_verify unreadable signature");
+                decryptSig = signatureCopy.data();
+            }
+            int ret = LibreSsl3::RsaPublicDecrypt_nid_no_patch(signatureBytes, decryptSig,
+                keyContext->temporaryBuffer, rsa, LibreSsl3RsaPaddingX931);
+            if (ret < 1) return 0;
+            --ret;
+            if (keyContext->temporaryBuffer[ret] !=
+                static_cast<unsigned char>(LibreSsl3::RsaX931HashId_nid_no_patch(keyContext->digest->type))) {
+                QueueRsaError(ReasonAlgorithmMismatch);
+                return 0;
+            }
+            if (ret != keyContext->digest->digestSize) {
+                QueueRsaError(ReasonInvalidDigestLength);
+                return 0;
+            }
+            rslen = static_cast<std::size_t>(ret);
         } else {
             return -1;
         }
@@ -1002,7 +1070,7 @@ void APS5_VABI RsaContextClear(LibreSsl3PkeyContext* context) {
     auto* keyContext = static_cast<LibreSsl3RsaKeyContext*>(context->data);
     if (!keyContext) return;
     if (keyContext->publicExponent) BN_clear_free_nid_postfix(keyContext->publicExponent);
-    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
+    ReleaseTemporaryBuffer(keyContext);
     if (keyContext->oaepLabel) free_nid_postfix(keyContext->oaepLabel);
     free_nid_postfix(keyContext);
     context->data = nullptr;
