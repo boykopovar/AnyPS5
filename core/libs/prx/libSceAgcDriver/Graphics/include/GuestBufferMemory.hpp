@@ -92,10 +92,11 @@ struct ImportProbe {
 };
 
 ImportProbe ProbeImportWriteProtection(const Context& context);
-ImportProbe ProbeDmaBufImportWriteProtection(const Context& context);
+ImportProbe ProbeDmaBufImportWriteProtection(const Context& context, bool sparse = false);
 ImportWatch PrepareImportWatch(const Context& context);
 void SetImportWatch(const Context& context, ImportWatch watch);
 bool DmaBufImportSelected(const Context& context);
+bool SparseDmaBufImportSelected(const Context& context);
 
 enum class ImportRequester : std::uint8_t { Map, Build, Access, Join, Segment, ColorTarget, Label };
 inline constexpr std::size_t ImportRequesterCount = 7;
@@ -370,7 +371,7 @@ HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
 void ClearImageMirrors(VkDevice device);
-void ClearHostImports(VkDevice device);
+void ClearHostImports(VkDevice device, bool retiringDevice = false);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;

@@ -473,6 +473,7 @@ struct HostImports {
     // dma-buf imports are assumed CPU-coherent until the probe measures otherwise, so the
     // fallback keeps main's pre-probe behaviour and only an incoherent measurement skips it.
     bool dmaBufImportsCoherent = true;
+    bool sparseDmaBufImportsCoherent = false;
     bool watchPrivateImports = false;
     std::map<VkDevice, ImportSettle> settles;
 #ifdef _WIN32
@@ -1179,7 +1180,7 @@ VkMemoryRequirements dmaBufBufferRequirements(const Context& context, const Host
 }
 
 bool createSparseDmaBufImport(const Context& context, HostImport& entry, int file, std::span<const GuestArena::SharedBackingRun> runs) {
-    if (runs.empty()) return false;
+    if (runs.empty() || !Imports().sparseDmaBufImportsCoherent) return false;
     const auto lead = runs[0].offset % SparseBlockBytes;
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
     if (!context.sparseBinding || (runs.size() == 1 && entry.bytes <= ImportChunkBytes / 2) || (!ownQueue && !GuestMemory::GpuMutex().HeldByThisThread()) || udmabufDevice() < 0) return false;
@@ -1680,8 +1681,23 @@ void settleImportsNow(const Context& context, HostImports& state, std::uint64_t 
 }
 #endif
 
+#ifndef _WIN32
+void decideSparseDmaBufCoherence(const Context& context, HostImports& state) {
+    state.sparseDmaBufImportsCoherent = false;
+    if (!context.dmaBufImport || !context.sparseBinding || !state.dmaBufImportsCoherent) return;
+    const auto probe = ProbeDmaBufImportWriteProtection(context, true);
+    if (probe.failure != nullptr) {
+        std::fprintf(stderr, "[write-watch] sparse dma-buf coherence probe failed at %s (%d); sparse imports are disabled\n", probe.failure, static_cast<int>(probe.result));
+        return;
+    }
+    state.sparseDmaBufImportsCoherent = probe.staleAfterFill == 0;
+    std::fprintf(stderr, "[write-watch] sparse dma-buf imports are %sCPU-coherent (%u of %u pages stale after a GPU store); sparse imports are %s\n", state.sparseDmaBufImportsCoherent ? "" : "not ", probe.staleAfterFill, probe.pages, state.sparseDmaBufImportsCoherent ? "enabled" : "disabled");
+}
+#endif
+
 void decideImportWatch(const Context& context, HostImports& state) {
     if (state.watchDevice == context.device) return;
+    state.sparseDmaBufImportsCoherent = false;
 #ifdef _WIN32
     state.watchDevice = context.device;
     state.unwatchImports = true;
@@ -1721,13 +1737,16 @@ void decideImportWatch(const Context& context, HostImports& state) {
                 std::fprintf(stderr, "[write-watch] no write watch: host imports are compared; dma-buf imports %s CPU-coherent (%u of %u pages stale after a GPU store over CPU writes)\n", state.dmaBufImportsCoherent ? "are" : "are not", dmaBuf.staleAfterFill, dmaBuf.pages);
             }
         }
+        decideSparseDmaBufCoherence(context, state);
         return;
     }
     if (request == ImportWatchRequest::Watch) {
+        decideSparseDmaBufCoherence(context, state);
         std::fprintf(stderr, "[write-watch] host imports stay watched (APS5_WRITE_WATCH_IMPORTS=watch)\n");
         return;
     }
     if (request == ImportWatchRequest::Unwatch) {
+        decideSparseDmaBufCoherence(context, state);
         state.unwatchImports = true;
         state.unwatchDmaBufImports = true;
         std::fprintf(stderr, "[write-watch] host imports are compared, not watched (APS5_WRITE_WATCH_IMPORTS=unwatch)\n");
@@ -1755,6 +1774,7 @@ void decideImportWatch(const Context& context, HostImports& state) {
     state.unwatchDmaBufImports = dmaBuf.writtenAfterSubmit != 0 || dmaBuf.writtenAfterFill != 0 || dmaBuf.writtenByCpu == 0;
     state.dmaBufImportsCoherent = dmaBuf.staleAfterFill == 0;
     std::fprintf(stderr, "[write-watch] dma-buf imports keep write protection: %s (%u of %u scratch pages written after a GPU read, %u after a GPU write, %u after the import, %u seen after a CPU store, %u stale after a GPU store over CPU writes); imported ranges %s%s\n", state.unwatchDmaBufImports ? "no" : "yes", dmaBuf.writtenAfterSubmit, dmaBuf.pages, dmaBuf.writtenAfterFill, dmaBuf.writtenAtImport, dmaBuf.writtenByCpu, dmaBuf.staleAfterFill, state.unwatchDmaBufImports ? "are compared" : "stay watched", state.dmaBufImportsCoherent ? "" : "; dma-buf imports are not CPU-coherent and are not used");
+    decideSparseDmaBufCoherence(context, state);
     state.dmaBufSelected = state.unwatchImports && !state.unwatchDmaBufImports && state.dmaBufImportsCoherent;
 #endif
 }
@@ -4980,11 +5000,15 @@ void ClearImageMirrors(VkDevice device) {
     }
 }
 
-void ClearHostImports(VkDevice device) {
+void ClearHostImports(VkDevice device, bool retiringDevice) {
     clearCarriedShadows(device);
     clearPassShadows(device);
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+    if (retiringDevice && state.watchDevice == device) {
+        state.watchDevice = VK_NULL_HANDLE;
+        state.sparseDmaBufImportsCoherent = false;
+    }
     state.parked.erase(device);
     state.importedAtMap.clear();
 #ifdef _WIN32
@@ -5196,23 +5220,25 @@ ImportProbe ProbeImportWriteProtection(const Context& context) {
 #endif
 }
 
-ImportProbe ProbeDmaBufImportWriteProtection(const Context& context) {
+ImportProbe ProbeDmaBufImportWriteProtection(const Context& context, bool sparse) {
     ImportProbe probe;
 #ifdef _WIN32
     static_cast<void>(context);
+    static_cast<void>(sparse);
     probe.failure = "the Linux write watch";
     return probe;
 #elif defined(__APPLE__)
     static_cast<void>(context);
+    static_cast<void>(sparse);
     probe.failure = "dma-buf import support";
     return probe;
 #else
-    if (!context.dmaBufImport) {
-        probe.failure = "dma-buf import support";
+    if (!context.dmaBufImport || (sparse && !context.sparseBinding)) {
+        probe.failure = sparse ? "sparse dma-buf import support" : "dma-buf import support";
         return probe;
     }
     constexpr std::uint64_t page = 4096;
-    const std::uint64_t alignment = std::max<std::uint64_t>(context.hostImportAlignment, page);
+    const std::uint64_t alignment = std::max<std::uint64_t>(context.hostImportAlignment, sparse ? SparseBlockBytes : page);
     const std::uint64_t bytes = (4 * page + alignment - 1) / alignment * alignment;
     probe.pages = static_cast<std::uint32_t>(bytes / page);
     const int file = memfd_create("aps5-dma-buf-import-probe", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -5238,7 +5264,46 @@ ImportProbe ProbeDmaBufImportWriteProtection(const Context& context) {
             return "dup";
         }
         const GuestArena::SharedBackingRun whole{0, import.bytes};
-        return createDmaBufImport(context, import, copy, std::span<const GuestArena::SharedBackingRun>(&whole, 1), result);
+        const char* step = createDmaBufImport(context, import, copy, std::span<const GuestArena::SharedBackingRun>(&whole, 1), result);
+        if (step != nullptr || !sparse) return step;
+        const VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
+        bufferInfo.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+        bufferInfo.size = bytes;
+        bufferInfo.usage = SparseImportUsage;
+        ImportFamilies families;
+        shareDmaBufImport(context, bufferInfo, families, true);
+        VkBuffer buffer = VK_NULL_HANDLE;
+        if ((result = context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &bufferInfo, nullptr, &buffer)) != VK_SUCCESS) return "vkCreateBuffer";
+        VkMemoryRequirements requirements{};
+        context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
+        if (requirements.size > bytes || ((requirements.memoryTypeBits >> import.memoryType) & 1u) == 0) {
+            context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
+            result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+            return "sparse probe memory requirements";
+        }
+        context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, import.buffer, nullptr);
+        import.buffer = buffer;
+        const VkSparseMemoryBind memory{0, requirements.size, import.memory, 0, 0};
+        const VkSparseBufferMemoryBindInfo buffers{buffer, 1, &memory};
+        VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+        bind.bufferBindCount = 1;
+        bind.pBufferBinds = &buffers;
+        const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence = VK_NULL_HANDLE;
+        if ((result = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &info, nullptr, &fence)) != VK_SUCCESS) return "vkCreateFence";
+        const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
+        {
+            std::unique_lock<std::mutex> queueLock;
+            if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
+            result = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
+            if (result == VK_SUCCESS) {
+                result = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, 10'000'000'000ull);
+                if (result != VK_SUCCESS) context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(ownQueue ? context.sparseQueue : context.queue);
+            }
+        }
+        context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
+        return result == VK_SUCCESS ? nullptr : "sparse probe binding";
     }, [&](std::uint32_t& pages) { return GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() ? collectWriteWatch(base, bytes, pages) : (pages = 0, true); }, probe);
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(base), bytes);
     munmap(mapped, bytes);
@@ -5261,9 +5326,17 @@ bool DmaBufImportSelected(const Context& context) {
     return state.dmaBufSelected;
 }
 
+bool SparseDmaBufImportSelected(const Context& context) {
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    decideImportWatch(context, state);
+    return state.dmaBufSelected && context.sparseBinding && state.sparseDmaBufImportsCoherent;
+}
+
 void SetImportWatch(const Context& context, ImportWatch watch) {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+    if (state.watchDevice != context.device) state.sparseDmaBufImportsCoherent = false;
     state.watchDevice = context.device;
     state.unwatchImports = watch == ImportWatch::Unwatch;
     state.unwatchDmaBufImports = state.unwatchImports;

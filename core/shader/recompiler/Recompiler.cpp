@@ -969,6 +969,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
+    targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;

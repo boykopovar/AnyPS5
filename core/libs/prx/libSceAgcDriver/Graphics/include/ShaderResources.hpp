@@ -334,7 +334,7 @@ public:
         std::shared_ptr<DrawBindings> bindings;
         std::shared_ptr<std::atomic<bool>> ownRecord;
     };
-    std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder) const;
+    std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder, bool separateBindings) const;
     void CompleteDrawUse(const DrawUse& use) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;

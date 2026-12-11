@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -179,8 +180,13 @@ constexpr std::uint8_t kSentinel = 0x5A;
 std::uint8_t* protectedPage = nullptr;
 volatile sig_atomic_t faults = 0;
 
+sigjmp_buf boundaryReturn;
+volatile sig_atomic_t checkingBoundary = 0;
+
 void onFault(int number, siginfo_t* info, void*) {
     const auto* address = static_cast<const std::uint8_t*>(info->si_addr);
+    const auto offset = reinterpret_cast<std::uintptr_t>(address);
+    if (checkingBoundary && offset < 32u) siglongjmp(boundaryReturn, static_cast<int>(offset) + 1);
     if (address < protectedPage || address >= protectedPage + kPage) {
         signal(number, SIG_DFL);
         return;
@@ -265,6 +271,16 @@ void run(Machine& machine) {
           "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "cc");
 }
 
+int runBoundary(Machine& machine) {
+    const int fault = sigsetjmp(boundaryReturn, 1);
+    if (fault == 0) {
+        checkingBoundary = 1;
+        run(machine);
+    }
+    checkingBoundary = 0;
+    return fault;
+}
+
 struct Addressing {
     Bytes Memory;
     std::uint8_t RexIndexBase;
@@ -329,6 +345,9 @@ void boundaryExecution() {
         body.at(match->ReturnBranchOffset) = 0xC3;
         require(body.size() <= kPage, "32-bit masked store stub exceeds its code page");
         std::memcpy(code, body.data(), body.size());
+        auto* const native = code + kPage;
+        std::memcpy(native, site.data(), site.size());
+        native[site.size()] = 0xC3;
         const auto halfMask = static_cast<std::uint8_t>((1u << (elements / 2)) - 1u);
         const auto firstUpper = static_cast<std::uint8_t>(1u << (elements / 2));
         const auto allMask = static_cast<std::uint8_t>((1u << elements) - 1u);
@@ -357,12 +376,20 @@ void boundaryExecution() {
             machine.Code = reinterpret_cast<std::uint64_t>(code);
             const auto input = machine;
             require(mprotect(protectedPage, kPage, PROT_READ | PROT_WRITE) == 0, "Cannot unprotect the 4 GiB boundary page");
+            auto reference = input;
+            reference.Code = reinterpret_cast<std::uint64_t>(native);
+            const int nativeFault = runBoundary(reference);
             std::memset(target - 16, kFill, 64);
             std::memset(stack - 8 - 128, kSentinel, 128);
             require(mprotect(protectedPage, kPage, PROT_READ) == 0, "Cannot protect the 4 GiB boundary page");
             faults = 0;
-            run(machine);
+            const int loweredFault = runBoundary(machine);
             ++runs;
+            require(loweredFault == nativeFault, "4 GiB boundary masked store fault differs from the native instruction");
+            if (nativeFault != 0) {
+                require(faults == 1, "Masked store did not probe the upper page before the native address wrapped");
+                continue;
+            }
             bool touchesProtected = false;
             for (unsigned element = 0; element < elements; ++element) {
                 const bool active = ((pattern >> element) & 1) != 0;
