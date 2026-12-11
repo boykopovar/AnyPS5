@@ -43,8 +43,11 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,6 +56,13 @@
 #include <utility>
 #include <source_location>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -82,13 +92,59 @@ int APS5_VABI RateTrackerPosixAlign_nid_no_patch(void** pointer, std::size_t ali
     return *pointer ? 0 : 12;
 }
 
-struct Tracker {
+template<typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+struct TrackerState {
     WebRtcRateTracker object;
     std::int64_t time = 0;
+};
+
+struct Tracker {
+    MappedObject<TrackerState> storage;
+    WebRtcRateTracker& object;
+    std::int64_t& time;
     static std::int64_t APS5_VABI RateTrackerTime_nid_no_patch(const WebRtcRateTracker* object) {
-        return reinterpret_cast<const Tracker*>(object)->time;
+        return reinterpret_cast<const TrackerState*>(object)->time;
     }
-    explicit Tracker(std::int64_t bucketMilliseconds = 100, std::size_t bucketCount = 10) {
+    explicit Tracker(std::int64_t bucketMilliseconds = 100, std::size_t bucketCount = 10)
+        : object(storage.ref().object), time(storage.ref().time) {
         _ZN3rtc11RateTrackerC1Elm_nid_postfix(&object, bucketMilliseconds, bucketCount);
         static void* const table[] = {nullptr, nullptr, reinterpret_cast<void*>(&RateTrackerTime_nid_no_patch)};
         object.vtable = table;
@@ -228,7 +284,9 @@ void TestAbi() {
         std::array<unsigned char, 16> before;
         WebRtcRateTracker object;
         std::array<unsigned char, 16> after;
-    } guarded;
+    };
+    MappedObject<Guarded> guardedObj;
+    auto& guarded = guardedObj.ref();
     std::memset(&guarded, 0x5a, sizeof(guarded));
     _ZN3rtc11RateTrackerC1Elm_nid_postfix(&guarded.object, 100, 10);
     Require(lastSize == 88 && lastAllocated == guarded.object.sampleBuckets);
@@ -300,6 +358,160 @@ void TestOddBucketRounding() {
     Require(tracker.ComputeRateForInterval(3) == 7000.0 / 3.0);
 }
 
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        address_ = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        Require(address_ != nullptr);
+#else
+        void* mapped = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        address_ = mapped;
+#endif
+    }
+    ~GuardedPage() {
+        if (!address_)
+            return;
+#ifdef _WIN32
+        VirtualFree(address_, 0, MEM_RELEASE);
+#else
+        munmap(address_, 4096);
+#endif
+    }
+    template<typename T>
+    T* As() const {
+        return static_cast<T*>(address_);
+    }
+
+private:
+    void* address_ = nullptr;
+};
+
+struct ReadOnlyPage {
+    void* address = nullptr;
+    std::size_t size = 0;
+
+    ReadOnlyPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        address = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(address != nullptr);
+        std::memset(address, 0, size);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(address, size, PAGE_READONLY, &oldProtect) != 0);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        address = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(address != MAP_FAILED);
+        Require(mprotect(address, size, PROT_READ) == 0);
+#endif
+    }
+    ~ReadOnlyPage() {
+        if (!address)
+            return;
+#ifdef _WIN32
+        VirtualFree(address, 0, MEM_RELEASE);
+#else
+        munmap(address, size);
+#endif
+    }
+    template<typename T>
+    T* As() const {
+        return static_cast<T*>(address);
+    }
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+std::size_t g_hostWriteCalls = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    ++g_hostWriteCalls;
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+template<typename TAction>
+void RequireInvalidArgument(TAction action) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    Require(false);
+}
+
+void TestGuardedPointers() {
+    GuardedPage guard;
+    Tracker valid;
+    valid.AddSamples(1);
+    valid.AdvanceTime(150);
+    RequireInvalidArgument([&] { _ZN3rtc11RateTrackerC1Elm_nid_postfix(guard.As<WebRtcRateTracker>(), 100, 10); });
+    RequireInvalidArgument([&] { _ZN3rtc11RateTrackerD1Ev_nid_postfix(guard.As<WebRtcRateTracker>()); });
+    RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(guard.As<WebRtcRateTracker>(), 1); });
+    RequireInvalidArgument([&] { _ZNK3rtc11RateTracker22ComputeRateForIntervalEl_nid_postfix(guard.As<const WebRtcRateTracker>(), 100); });
+
+    auto* const realVtable = valid.object.vtable;
+    valid.object.vtable = guard.As<void* const>();
+    RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(&valid.object, 1); });
+    RequireInvalidArgument([&] { _ZNK3rtc11RateTracker22ComputeRateForIntervalEl_nid_postfix(&valid.object, 100); });
+    valid.object.vtable = realVtable;
+
+    auto* const realBuckets = valid.object.sampleBuckets;
+    valid.object.sampleBuckets = guard.As<std::int64_t>();
+    RequireInvalidArgument([&] { _ZN3rtc11RateTrackerD1Ev_nid_postfix(&valid.object); });
+    RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(&valid.object, 1); });
+    RequireInvalidArgument([&] { _ZNK3rtc11RateTracker22ComputeRateForIntervalEl_nid_postfix(&valid.object, 100); });
+    valid.object.sampleBuckets = realBuckets;
+
+    const std::size_t realBucketCount = valid.object.bucketCount;
+    valid.object.bucketCount = std::numeric_limits<std::size_t>::max();
+    RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(&valid.object, 1); });
+    RequireInvalidArgument([&] { _ZNK3rtc11RateTracker22ComputeRateForIntervalEl_nid_postfix(&valid.object, 100); });
+    valid.object.bucketCount = realBucketCount;
+
+    ReadOnlyPage readOnly;
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+    g_expectedHostWriteSize = sizeof(WebRtcRateTracker);
+    g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
+    errno = 71;
+    RequireInvalidArgument([&] { _ZN3rtc11RateTrackerC1Elm_nid_postfix(readOnly.As<WebRtcRateTracker>(), 100, 10); });
+    Require(g_expectedHostWriteHits == 1 && g_hostWriteCalls == 1 && errno == 71);
+    g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
+    errno = 72;
+    RequireInvalidArgument([&] { _ZN3rtc11RateTrackerD1Ev_nid_postfix(readOnly.As<WebRtcRateTracker>()); });
+    Require(g_expectedHostWriteHits == 1 && g_hostWriteCalls == 1 && errno == 72);
+    g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
+    errno = 73;
+    RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(readOnly.As<WebRtcRateTracker>(), 1); });
+    Require(g_hostWriteCalls == 0 && errno == 73);
+    valid.object.sampleBuckets = readOnly.As<std::int64_t>();
+    g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
+    errno = 74;
+    RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(&valid.object, 1); });
+    Require(g_hostWriteCalls == 0 && errno == 74);
+    valid.object.sampleBuckets = realBuckets;
+}
+
 }
 
 int main() {
@@ -319,6 +531,7 @@ int main() {
         TestPartialRounding();
         TestReleaseSamples();
         TestOddBucketRounding();
+        TestGuardedPointers();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "RateTracker exception: %s\n", error.what());
         return 1;

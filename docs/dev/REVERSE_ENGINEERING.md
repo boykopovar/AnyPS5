@@ -19,7 +19,9 @@ one settles, and how to cite it.
 
 When sources disagree, say so in the pull request and in the debt entry.
 
-[prosper](https://github.com/mattias800/prosper)'s console oracle has published such measurements for libSceRtc, libc, libSceHttp, libSceNet, libSceUserService, libkernel and libSceAgc's packet builders. `python3 tools/library-oracle/library_oracle.py` replays them against the built modules, after `cmake --build build --target library_oracle_replay`: it downloads the measurements from a pinned commit, checks their digest and fails on a result that is not in [known.tsv](../../tools/library-oracle/known.tsv). A pull request that fixes a listed case removes its line, and one that adds a difference explains it there.
+[prosper](https://github.com/mattias800/prosper)'s console oracle has published such measurements for libSceRtc, libc, libSceHttp, libSceNet, libSceUserService, libkernel and libSceAgc's packet builders. `python3 tools/library-oracle/library_oracle.py` replays them against the built modules, after `cmake --build build --target library_oracle_replay libs`, which builds the replay executable and the unpatched modules it loads from `build/core/libs/libs/unpatched`: it downloads the measurements from a pinned commit, checks their digest and fails on a result that is not in [known.tsv](../../tools/library-oracle/known.tsv). A pull request that fixes a listed case removes its line, and one that adds a difference explains it there.
+
+`python3 tools/run_job_manager_reference.py` runs the CPU JobManager fixtures of [JobManagerReference.cpp](../../core/libs/tests/JobManagerReference.cpp) through native relinker startup on Windows and Linux, against an owned `libSceJobManager.prx` (`--module`, a decrypted SELF or ELF) or the host fallback (`--host`). Configure with `BUILD_TESTING=ON` and build both `libs` and `job_manager_reference` before running it; the default build does not produce `job_manager_reference.prx`. It needs `--build` (a build directory with `core/libs/libs`) and `--relinker`, and on Windows `--toolchain`, the directory with the compiler runtime DLLs. Every fixture runs by default; `--cases` runs the named ones instead, and `--suite parity` leaves out `node_pool` and `worker_wait`, which stall with the owned module on host kernel services. Each fixture gets `--timeout` seconds (20 by default, at most 30) and prints one JSON result line. The per-fixture logs and `results.json` go to `--output`, which must not exist yet, or to a temporary directory whose path is printed. The exit status is 0 when every fixture passes, 1 when one fails or times out, and 2 when the arguments, staging or relinking fail.
 
 ## Public source baselines
 
@@ -72,6 +74,10 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
 
 1. Unwrap the title's decrypted `eboot.bin` with `tools/unwrap_self.py`
    ([GAME_TESTING](GAME_TESTING.md)).
+   Run `python3 tools/inspect_self.py eboot.bin` to read the original metadata. In the JSON, `inner_elf`
+   and `records[].offset` are byte offsets in the SELF. `program_headers[].offset` is the original ELF
+   `p_offset`, and `vaddr` is the virtual address. The program header's `size` and `memory` are its
+   file and memory sizes in bytes.
 2. Relink it with `--registry` ([USAGE](../user/USAGE.md)). `app.registry.json` lists every import of the executable
    with its `nid`, `relocationType`, `targetOffset` (the GOT slot) and `callSites` (virtual addresses). Bundled modules'
    registries have no `callSites`. `tools/nid_names.py --name sceXxx` gives the NID of a name, and `--nid` the name of a
@@ -98,7 +104,16 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
    disassembly for every executable segment and writes `<prefix>.asm`, `<prefix>.imports.txt` and
    `<prefix>.exports.txt`. It names each import call, PLT stub, GOT reference and export entry from the module's NIDs
    through the database of `tools/nid_names.py`, which is downloaded on first use unless `--db` names a CSV or
-   `--no-names` prints the NIDs instead. It needs binutils `objdump`.
+   `--no-names` prints the NIDs instead. Disassembly requires GNU binutils `objdump` with x86-64 support. On ARM Linux,
+   put `x86_64-linux-gnu-objdump` on `PATH` if the host `objdump` cannot disassemble x86-64.
+
+   In the assembly listing, `LEA` instructions that compute the exact address of an exported function or data
+   object relative to the instruction pointer show `; address of <name>`. This also covers zero-initialized
+   objects in the module's memory image.
+
+   On stripped modules, look for `unwind_<address>` in the assembly listing. These labels mark unnamed code ranges
+   from the ELF unwind index when the listing has an instruction at that address. Direct calls and jumps to a
+   labeled range start carry the same label. One function can have several ranges.
 
    To name symbols in Ghidra without disassembling or downloading a database:
 
@@ -111,18 +126,24 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
    from Ghidra's Jython extension with this map. Function exports inside executable file-backed segments get `f`;
    aliases at the same address get `l`, keeping one function name. Unnamed `DT_INIT` and `DT_FINI` functions inside
    executable file-backed segments get `elf_init` and `elf_fini`; an existing function export keeps its name.
-   Import slots are `imp_` labels and other exports are labels too. TLS exports and
-   unallocated common symbols are omitted because their values are not addresses. Names use ASCII letters, digits and
+   Import slots are `imp_` labels. The Ghidra map and assembly listing omit labels for absolute symbols (including
+   linker constants and ELF version names), TLS offsets and unallocated common symbols. The text and JSON export
+   inventories retain these symbols. Names use ASCII letters, digits and
    underscores: other characters become underscores, a leading digit gets an underscore prefix, and names are limited
    to Ghidra's 2000 characters. Collisions get `_2`, `_3`, and so on within that limit.
    Initialization and cleanup arrays add `elf_init_array_<index>`, `elf_fini_array_<index>` and, for executables,
    `elf_preinit_array_<index>` function entries. The tool reads stored pointers and resolves `R_X86_64_RELATIVE`
-   and defined, non-TLS, non-IFUNC `R_X86_64_64` targets. Entries requiring runtime resolution, conflicting or
+   and defined, non-TLS, non-IFUNC `R_X86_64_64` targets. An absolute relocation target can identify an image address
+   in a fixed-address executable. Entries requiring runtime resolution, conflicting or
    overlapping relocations, and targets without executable file backing are omitted. Existing function exports
    keep their names. This static map does not execute initializers or apply runtime symbol interposition.
 
    This mode reads only a local NID database or cache, prints to stdout and cannot be combined with `--symbols-json`
    or `--out`. Without a local database it uses NIDs; `--no-names` skips the database entirely.
+
+   For machine-readable inspection, use `python3 tools/annotate_module.py module.guest.prx --symbols-json --no-names`.
+   It prints `imports`, `exports` and `tls_exports` to stdout without running objdump. Each record has an
+   `address`, the original `symbol` and its display `name`. Omit `--no-names` and supply `--db` to use a local NID database.
 
    Local `R_X86_64_IRELATIVE` resolver addresses inside executable file-backed segments get
    `irelative_resolver_<address>` function names unless a function export already names that address.
@@ -159,8 +180,19 @@ debt entry, never in code or test names.
 
 ## Export and NID tools
 
-- `tools/export_gap.py --module <name> --export-table <file> --nids <file> --db <nid-db>` lists the console exports an AnyPS5 library does not provide.
-- `tools/stubgen.py --module <name> --nids <file> --db <nid-db> --out <dir>` writes an `Export.cpp` skeleton and the matching technical-debt lines for the exports it is given.
-- `tools/audit_nid_names.py <database>` audits the hash consistency of a local NID/name database with the stub generator's first-record policy.
+- `tools/export_gap.py --module <name> --nids <file> --db <nid-db>` lists the console exports an AnyPS5 library does not provide. To read a genstub export table, replace `--nids <file>` with `--export-table <dir>`, where `<dir>` contains `<name>.c`.
+- With the console module in ELF format, use `--elf <module.prx>` in place of `--nids <file>`. This compares one module at a time. It reads NID-shaped names from the dynamic exports, including sectionless SCE symbol tables, and ignores imports and other names. An ELF without any matching exports produces an error.
+- `tools/stubgen.py --module <name> --nids <file> --db <nid-db> --out <file>` writes an `Export.cpp` skeleton to the named file and prints the matching technical-debt lines. Pass `--td-out <file>` to save those lines separately.
+  Keep the input NID list and name database separate from both destinations. The CLI rejects output paths that
+  alias an input or each other before writing. Existing output files at distinct paths can be replaced.
+- `tools/audit_nid_names.py <database>` audits the hash consistency of a local NID/name database using the stub generator's duplicate handling.
+  It reports one selected name per NID. A later name replaces the first when the later name hashes to that NID
+  and the earlier name does not. Exit 1 means at least one selected name still fails the hash check.
+  For lookups using an existing database, pass `tools/nid_names.py --offline --db <database> --nid <nid>` to prevent downloads.
 - `tools/pe_symbol_inventory.py <module>` inventories the code symbols and identity metadata of a PE module without reading samples.
+  The `code` ranges are half-open and use RVAs, as do the symbol addresses. Add `image_base` for the preferred
+  virtual address. `symbol_source` identifies the COFF table or the export fallback and can name the fallback
+  even when no code symbols were found.
+- `python3 tools/nid_names.py --from-file symbols.txt --json` computes NIDs for a UTF-8 list without a database.
+  Put one symbol name per nonempty line. Repeat `--from-file` for several files or pass `--from-file -` to read stdin.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.

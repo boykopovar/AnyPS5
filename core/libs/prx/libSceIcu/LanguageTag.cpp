@@ -11,10 +11,12 @@
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -91,6 +93,10 @@ constexpr char kUnicodeExtension = 'u';
 constexpr std::size_t kMinimumTagLength = 2;
 constexpr std::size_t kMaximumExtlang = 3;
 constexpr std::size_t kAttributeCapacity = 100;
+constexpr std::size_t kTypeCapacity = 128;
+constexpr std::string_view kTypeYes = "yes";
+constexpr std::string_view kPosixKey = "va";
+constexpr std::string_view kPosixValue = "posix";
 constexpr std::size_t kNone = static_cast<std::size_t>(-1);
 constexpr std::string_view kPosixVariant = "_POSIX";
 constexpr std::string_view kAttributeKey = "attribute";
@@ -435,6 +441,7 @@ struct Output {
 };
 
 bool AppendUnicodeExtension(std::string_view value, std::vector<Extension>& into, bool& posixVariant, std::int32_t& status) {
+    const bool variantExists = posixVariant;
     posixVariant = false;
     std::size_t position = 0;
     bool hasKeys = false;
@@ -471,7 +478,65 @@ bool AppendUnicodeExtension(std::string_view value, std::vector<Extension>& into
         AddExtension(collected, Extension{std::string(kAttributeKey), std::move(joined)});
     }
 
-    if (hasKeys) NotImplemented_nid_no_patch("uloc_forLanguageTag: -u- keywords need the ICU keyTypeData resource");
+    std::string_view bcpKey;
+    std::size_t typeStart = 0;
+    std::size_t typeEnd = 0;
+    bool haveKey = false;
+    bool haveType = false;
+    for (bool done = !hasKeys; !done;) {
+        std::string_view nextKey;
+        bool haveNext = false;
+        bool emit = false;
+        if (position < value.size()) {
+            std::size_t end = value.find(kSeparator, position);
+            if (end == std::string_view::npos) end = value.size();
+            const std::string_view subtag = value.substr(position, end - position);
+            if (!IsUnicodeLocaleKey(subtag)) {
+                if (!haveType) typeStart = position;
+                typeEnd = end;
+                haveType = true;
+            } else if (haveKey) {
+                emit = true;
+                nextKey = subtag;
+                haveNext = true;
+            } else {
+                bcpKey = subtag;
+                haveKey = true;
+            }
+            position = end;
+            if (position < value.size()) ++position;
+        } else {
+            emit = true;
+            done = true;
+        }
+        if (!emit) continue;
+        const std::string keyText(bcpKey);
+        const char* legacyKey = uloc_toLegacyKey_nid_postfix(keyText.c_str());
+        if (!legacyKey) {
+            status = Icu::IllegalArgument;
+            return false;
+        }
+        const std::string key = legacyKey == keyText.c_str() ? Lowered(keyText) : std::string(legacyKey);
+        std::string type(kTypeYes);
+        if (haveType) {
+            if (typeEnd - typeStart >= kTypeCapacity) {
+                status = Icu::IllegalArgument;
+                return false;
+            }
+            const std::string typeText(value.substr(typeStart, typeEnd - typeStart));
+            const char* legacyType = uloc_toLegacyType_nid_postfix(key.c_str(), typeText.c_str());
+            if (!legacyType) {
+                status = Icu::IllegalArgument;
+                return false;
+            }
+            type = legacyType == typeText.c_str() ? Lowered(typeText) : std::string(legacyType);
+        }
+        if (!variantExists && key == kPosixKey && type == kPosixValue) posixVariant = true;
+        else AddExtension(collected, Extension{key, std::move(type)});
+        bcpKey = nextKey;
+        haveKey = haveNext;
+        haveType = false;
+    }
 
     for (Extension& entry : collected) AddExtension(into, std::move(entry));
     return true;
@@ -569,8 +634,6 @@ constexpr std::size_t kFullNameCapacity = 157;
 constexpr std::size_t kKeywordNameCapacity = 25;
 constexpr std::size_t kMaximumKeywords = 25;
 constexpr std::string_view kUndetermined = "und";
-constexpr std::string_view kPosixKey = "va";
-constexpr std::string_view kPosixValue = "posix";
 constexpr std::string_view kVariantPrivateUse = "-x-lvariant-";
 
 constexpr Replacement kDeprecatedLanguages[] = {
@@ -986,7 +1049,16 @@ struct ToTag {
                 }
                 extension = Extension{std::string(kAttributeKey), std::string()};
             } else if (name.size() > 1) {
-                NotImplemented_nid_no_patch("uloc_toLanguageTag: locale keywords need the ICU keyTypeData resource");
+                const char* key = uloc_toUnicodeLocaleKey_nid_postfix(name.c_str());
+                const char* type = key ? uloc_toUnicodeLocaleType(name.c_str(), value.c_str()) : nullptr;
+                if (!type) {
+                    if (strict) {
+                        status = Icu::IllegalArgument;
+                        return;
+                    }
+                    continue;
+                }
+                extension = Extension{std::string(key), type == value.c_str() ? Lowered(value) : std::string(type)};
             } else {
                 const bool valid = name[0] == kPrivateUse ? SeparatedList(ValidPrivateUse, value)
                                                           : IsExtensionSingleton(name) && SeparatedList(ValidExtension, value);
@@ -1138,59 +1210,94 @@ std::string ToLanguageTag(const char* localeID, bool strict, std::int32_t& statu
     return sink;
 }
 
+bool GuestRead(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool GuestWrite(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+std::int32_t ReadStatus(const std::int32_t* status) {
+    Icu::RequireStatus(status);
+    std::int32_t value = 0;
+    if (!GuestRead(&value, status, sizeof(value))) throw std::invalid_argument("libSceIcu: unreadable UErrorCode");
+    return value;
+}
+
+bool ReadText(const char* source, std::string& text) {
+    for (;;) {
+        char chunk[0x1000];
+        const auto address = reinterpret_cast<std::uintptr_t>(source + text.size());
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestRead(chunk, source + text.size(), count)) return false;
+        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
+        text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : count);
+        if (end) return true;
+    }
+}
+
+std::int32_t Deliver(const std::string& text, char* destination, std::int32_t capacity, std::int32_t* status,
+                     std::int32_t incoming, std::int32_t error) {
+    const std::int32_t length = Icu::Checked(static_cast<std::int64_t>(text.size()));
+    const std::int32_t room = capacity > 0 ? capacity : 0;
+    const std::int32_t written = std::min(length, room);
+    std::int32_t outgoing = incoming;
+    std::string output(text, 0, static_cast<std::size_t>(written));
+    if (error > 0) {
+        outgoing = error;
+    } else if (length > room) {
+        outgoing = Icu::BufferOverflow;
+    } else if (length < capacity) {
+        output.push_back('\0');
+        if (outgoing == Icu::NotTerminated) outgoing = 0;
+    } else {
+        outgoing = length == capacity ? Icu::NotTerminated : Icu::BufferOverflow;
+    }
+    if (!output.empty() && !GuestWrite(destination, output.data(), output.size()))
+        throw std::invalid_argument("libSceIcu: unwritable buffer");
+    if (outgoing != incoming && !GuestWrite(status, &outgoing, sizeof(outgoing)))
+        throw std::invalid_argument("libSceIcu: unwritable UErrorCode");
+    return length;
+}
+
 }
 
 extern "C" {
 
 std::int32_t APS5_VABI uloc_forLanguageTag(const char* langtag, char* localeID, std::int32_t capacity,
                                            std::int32_t* parsedLength, std::int32_t* status) {
-    if (Icu::Failure(status)) return 0;
+    const std::int32_t incoming = ReadStatus(status);
+    if (incoming > 0) return 0;
     if (!langtag) APS5_INVALID_ARG_EX;
     if (capacity > 0 && !localeID) APS5_INVALID_ARG_EX;
 
-    Output output = Convert(langtag);
-    if (parsedLength) *parsedLength = output.length;
+    std::string input;
+    if (!ReadText(langtag, input)) APS5_INVALID_ARG_EX;
+    Output output = Convert(input);
+    if (parsedLength && !GuestWrite(parsedLength, &output.length, sizeof(output.length))) APS5_INVALID_ARG_EX;
 
-    const std::int32_t length = Icu::Checked(static_cast<std::int64_t>(output.text.size()));
-    const std::int32_t room = capacity > 0 ? capacity : 0;
-    const std::int32_t written = std::min(length, room);
-    if (written > 0) std::copy_n(output.text.data(), written, localeID);
-
-    if (output.status > 0) {
-        *status = output.status;
-        return length;
-    }
-    if (length > room) {
-        *status = Icu::BufferOverflow;
-    } else {
-        Icu::Terminate(localeID, capacity, length, status);
-    }
-    return length;
+    return Deliver(output.text, localeID, capacity, status, incoming, output.status);
 }
 
 std::int32_t APS5_VABI uloc_toLanguageTag(const char* localeID, char* langtag, std::int32_t capacity,
                                           std::int8_t strict, std::int32_t* status) {
-    if (Icu::Failure(status)) return 0;
+    const std::int32_t incoming = ReadStatus(status);
+    if (incoming > 0) return 0;
     if (!localeID) APS5_INVALID_ARG_EX;
     if (capacity > 0 && !langtag) APS5_INVALID_ARG_EX;
 
+    std::string id;
+    if (!ReadText(localeID, id)) APS5_INVALID_ARG_EX;
     std::int32_t error = 0;
-    const std::string text = ToLanguageTag(localeID, strict != 0, error);
-    const std::int32_t length = Icu::Checked(static_cast<std::int64_t>(text.size()));
-    const std::int32_t room = capacity > 0 ? capacity : 0;
-    const std::int32_t written = std::min(length, room);
-    if (written > 0) std::copy_n(text.data(), written, langtag);
-
-    if (error > 0) {
-        *status = error;
-        return length;
-    }
-    if (length > room) {
-        *status = Icu::BufferOverflow;
-    } else {
-        Icu::Terminate(langtag, capacity, length, status);
-    }
-    return length;
+    const std::string text = ToLanguageTag(id.c_str(), strict != 0, error);
+    return Deliver(text, langtag, capacity, status, incoming, error);
 }
 
 }

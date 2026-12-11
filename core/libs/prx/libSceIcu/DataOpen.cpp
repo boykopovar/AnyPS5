@@ -1,13 +1,19 @@
 #include "prx/libSceIcu/DataInfo.hpp"
+#include "prx/libSceIcu/DataName.hpp"
+#include <udatamem.h>
 #include "prx/libc/include/General.hpp"
+#include "ucmndata.h"
+#include "udatamem.h"
 #include <unicode/udata.h>
+#include "prx/libSceIcu/DataMemoryOwnership.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <exception>
-#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -31,28 +37,6 @@ UBool U_CALLCONV AcceptData(void* context, const char*, const char*, const UData
     }
 }
 
-const char* CopyText(const char* source, std::string& text, UErrorCode& status, const char* caller) {
-    if (!source || U_FAILURE(status)) return nullptr;
-    constexpr int GuestOutOfMemory = 12;
-    constexpr int GuestNameTooLong = 63;
-    constexpr std::size_t maxSize = std::numeric_limits<std::int32_t>::max();
-    for (std::size_t size = 256;; size = std::min(size * 2, maxSize)) {
-        const int savedErrno = errno;
-        const int error = CopyGuestString_nid_no_patch(source, size, text);
-        errno = savedErrno;
-        if (error == 0) return text.c_str();
-        if (error == GuestOutOfMemory) {
-            status = U_MEMORY_ALLOCATION_ERROR;
-            return nullptr;
-        }
-        if (error != GuestNameTooLong) NotImplemented_nid_no_patch(caller);
-        if (size == maxSize) {
-            status = U_ILLEGAL_ARGUMENT_ERROR;
-            return nullptr;
-        }
-    }
-}
-
 UDataMemory* OpenData(const char* path, const char* type, const char* name, std::int32_t* status,
                      DataChoice* choice, const char* caller) {
     if (!status) return nullptr;
@@ -66,12 +50,12 @@ UDataMemory* OpenData(const char* path, const char* type, const char* name, std:
     auto hostStatus = static_cast<UErrorCode>(entered);
 
     std::string nameCopy, pathCopy, typeCopy;
-    const char* hostName = CopyText(name, nameCopy, hostStatus, caller);
+    const char* hostName = Icu::CopyDataName(name, nameCopy, hostStatus, caller);
     const char* hostPath = nullptr;
     const char* hostType = "";
     if (hostName && *hostName && (!choice || choice->callback)) {
-        hostPath = CopyText(path, pathCopy, hostStatus, caller);
-        if (type) hostType = CopyText(type, typeCopy, hostStatus, caller);
+        hostPath = Icu::CopyDataName(path, pathCopy, hostStatus, caller);
+        if (type) hostType = Icu::CopyDataName(type, typeCopy, hostStatus, caller);
     }
 
     std::unique_ptr<UDataMemory, decltype(&udata_close)> data(
@@ -82,14 +66,26 @@ UDataMemory* OpenData(const char* path, const char* type, const char* name, std:
     if (choice && choice->exception) std::rethrow_exception(choice->exception);
     const auto outgoing = static_cast<std::int32_t>(hostStatus);
     if (outgoing != entered) {
-        const int savedErrno = errno;
         const bool written = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
-        errno = savedErrno;
         if (!written) NotImplemented_nid_no_patch(caller);
+    }
+    if (data && U_SUCCESS(hostStatus)) {
+        IcuDataMemoryOwnership::Register(data.get(), data->pHeader, data->mapAddr, data->map);
     }
     return data.release();
 }
 
+std::string AppDataName(const char* packageName, const char* caller) {
+    std::string name(packageName);
+    const auto separator = name.rfind('/');
+    const std::string_view base = separator == std::string::npos ? std::string_view(name) : std::string_view(name).substr(separator + 1);
+    if (base == "icudt68l" || base == U_ICUDATA_NAME) NotImplemented_nid_no_patch(caller);
+    if constexpr (U_FILE_SEP_CHAR != '/') {
+        if (name.find(U_FILE_SEP_CHAR) != std::string::npos) NotImplemented_nid_no_patch(caller);
+        std::replace(name.begin(), name.end(), '/', U_FILE_SEP_CHAR);
+    }
+    return name;
+}
 }
 
 extern "C" UDataMemory* APS5_VABI udata_open_nid_postfix(const char* path, const char* type, const char* name,
@@ -102,4 +98,34 @@ extern "C" UDataMemory* APS5_VABI udata_openChoice_nid_postfix(const char* path,
                                                               std::int32_t* status) {
     DataChoice choice{callback, context, type, name, {}};
     return OpenData(path, type, name, status, &choice, __func__);
+}
+
+extern "C" void APS5_VABI udata_setAppData_nid_postfix(const char* packageName, const void* data, std::int32_t* status) {
+    if (!status) return;
+    std::int32_t entered = 0;
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&entered, status, sizeof(entered));
+    errno = savedErrno;
+    if (!readable) throw std::invalid_argument("udata_setAppData: unreadable status");
+    if (U_FAILURE(static_cast<UErrorCode>(entered))) return;
+    UErrorCode hostStatus = U_ZERO_ERROR;
+    if (!data) {
+        udata_setAppData(packageName, data, &hostStatus);
+    } else {
+        UDataMemory memory;
+        UDataMemory_init(&memory);
+        UDataMemory_setData(&memory, data);
+        udata_checkCommonData(&memory, &hostStatus);
+        if (U_SUCCESS(hostStatus)) {
+            if (!packageName) throw std::invalid_argument("udata_setAppData: null package name");
+            const std::string name = AppDataName(packageName, __func__);
+            udata_setAppData(name.c_str(), data, &hostStatus);
+        }
+    }
+    if (hostStatus == U_ZERO_ERROR) return;
+    const auto outgoing = static_cast<std::int32_t>(hostStatus);
+    const int savedWriteErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
+    errno = savedWriteErrno;
+    if (!written) throw std::invalid_argument("udata_setAppData: unwritable status");
 }
