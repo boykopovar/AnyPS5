@@ -1583,7 +1583,7 @@ static std::string TemporaryName(const char* stem) {
 static void RandomDeviceReadWrite() {
     const int kq = kqueue_nid_postfix();
     Require(kq >= 0);
-    for (const char* path : {"/dev/random", "/dev/urandom"}) {
+    for (const char* path : {"/dev/random", "/dev/urandom", "/dev/null"}) {
         const int random = open_nid_postfix(path, 0, 0);
         Require(random >= 0);
         const auto ident = static_cast<std::uintptr_t>(random);
