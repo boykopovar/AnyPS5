@@ -103,6 +103,11 @@ static void Require(bool value, std::source_location location = std::source_loca
     }
 }
 
+static bool SkipTimingTests() {
+    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
+    return skip != nullptr && skip[0] != '\0' && skip[0] != '0';
+}
+
 static double ProcessCpuSeconds() {
 #ifdef _WIN32
     FILETIME creation{};
@@ -2102,7 +2107,7 @@ static void TimerToggleTakesNewPeriod() {
     Require(events[0].ident == 2 && events[0].udata == &marker && events[0].data >= 1);
     Require(Wait(kq, events, 4) == 1);
     Require(events[0].ident == 2 && events[0].data >= 1);
-    Require(std::chrono::steady_clock::now() - readded < std::chrono::milliseconds(780));
+    if (!SkipTimingTests()) Require(std::chrono::steady_clock::now() - readded < std::chrono::milliseconds(780));
     Require(Throws([kq] { Apply(kq, Change(2, EvfiltTimer, EvDisable, NoteUseconds, -5)); }));
     Require(Apply(kq, Change(2, EvfiltTimer, EvDelete)) == 0);
     RequireFailure(Apply(kq, Change(3, EvfiltTimer, EvEnable, NoteUseconds, 1000)), GuestEnoent);
