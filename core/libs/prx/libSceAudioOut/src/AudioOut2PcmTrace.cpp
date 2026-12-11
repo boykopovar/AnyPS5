@@ -119,7 +119,7 @@ private:
                     queuedBytes -= text.size();
                 }
             }
-            if (late != 0) std::fprintf(stderr, "[audioout2-pcm] a context was destroyed after waiting 100 ms with %llu of its records not yet written; they are written after it\n", static_cast<unsigned long long>(late));
+            if (late != 0) std::fprintf(stderr, "[audioout2-pcm] a context was destroyed after waiting 100 ms with %llu trace records up to its last one not yet written, records of other contexts included; they are written after it\n", static_cast<unsigned long long>(late));
             if (text.empty()) continue;
             if (!WriteRecord(text)) return;
             {
