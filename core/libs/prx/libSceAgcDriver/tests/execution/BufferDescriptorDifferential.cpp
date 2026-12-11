@@ -293,7 +293,7 @@ public:
     }
 
     void RequireSpecialized() {
-        const bool runtimeWords = ShaderRecompiler::PipelineSpecialization::RuntimeBufferStride(true) && ShaderRecompiler::PipelineSpecialization::RuntimeBufferFormat(true, !current->formatted);
+        const bool runtimeWords = ShaderRecompiler::PipelineSpecialization::RuntimeBufferStride(true) && ShaderRecompiler::PipelineSpecialization::RuntimeBufferFormat(true, current->formatted, current->formatted, !current->store);
         const bool runtimeAlignment = ShaderRecompiler::PipelineSpecialization::RuntimeBufferAlignment(true, !current->store);
         const auto modules = sides[Specialized].modules.size();
         if (!runtimeWords) Require(modules > 1u, std::string("buffer descriptor differential: every V# of ") + current->name + " compiled to one specialized module, although the specialized side folds V# dword 1 or dword 3 into specialization constants, so the specialized side did not specialize");
