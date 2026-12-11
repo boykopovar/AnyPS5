@@ -216,6 +216,13 @@ void Player::checkEndOfFile() {
         previous = state;
         state = State::EndOfFile;
     }
+    const auto closed = controllerClosed;
+    deliver({EventWarningId, SCE_AVPLAYER_ERROR_WAR_LOOPING_BACK, false, false});
+    if (*closed) return;
+    {
+        std::lock_guard lock(mutex);
+        if (!source || state != State::EndOfFile) return;
+    }
     deliver({EventStateStop, 0, false, false});
 }
 

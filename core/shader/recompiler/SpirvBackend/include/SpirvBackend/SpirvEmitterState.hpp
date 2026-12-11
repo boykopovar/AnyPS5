@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <span>
@@ -79,9 +80,19 @@ struct SpirvTableImageVariable {
     std::uint32_t variable = 0;
 };
 
+struct SpirvSwizzleSelector {
+    std::uint32_t selector = 0;
+    std::uint32_t index = 0;
+    std::uint32_t channel = 0;
+    std::uint32_t one = 0;
+};
+
 struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
+    std::array<SpirvSwizzleSelector, 4> swizzle{};
+    std::uint32_t modeSelector = 0;
+    std::vector<std::pair<std::uint32_t, const ImageResource*>> conversionModes;
     std::uint32_t samplerElement = 0;
     bool active = false;
     bool uniform = false;
@@ -100,9 +111,24 @@ struct SpirvBindlessProbe {
     std::uint32_t unreadable = 0;
 };
 
+struct SpirvInlineSite {
+    std::size_t offset = 0;
+    std::size_t words = 0;
+    std::uint32_t result = 0;
+    std::uint32_t merge = 0;
+    std::vector<std::uint32_t> arguments;
+    std::vector<std::uint32_t> defined;
+};
+
+struct SpirvOutlinedRegion {
+    std::uint32_t function = 0;
+    std::vector<SpirvInlineSite> sites;
+};
+
 struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
     SpirvTableAccess tableAccess;
+    std::map<std::vector<std::uint32_t>, SpirvOutlinedRegion> outlinedRegions;
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
 
     SpirvModule module;
@@ -122,6 +148,8 @@ struct SpirvEmitterState {
     bool narrowReadFirstLaneExchange = false;
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
+    bool bdaSpanReadInline = false;
+    std::uint32_t splitWaves = 1;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -188,6 +216,9 @@ struct SpirvEmitterState {
         std::uint32_t length = 0;
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
+    std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t nestedRegionDepth = 0;
+    std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
     std::uint32_t bdaPagetableVariable = 0;
     std::uint32_t faultBufferVariable = 0;
@@ -215,6 +246,10 @@ struct SpirvEmitterState {
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;
     std::uint32_t integerMulF64Function = 0;
+    std::array<std::uint32_t, 4> roundedAddF64Functions {};
+    std::array<std::uint32_t, 4> roundedMulF64Functions {};
+    std::array<std::uint32_t, 8> roundedFmaF64Functions {};
+    std::array<std::uint32_t, 8> roundedFmaScaleF64Functions {};
     std::uint32_t integerF64FromF32Function = 0;
     std::uint32_t integerF32FromF64Function = 0;
     std::array<std::array<std::uint32_t, 2>, 2> bdaDwordReadFunctions {};
@@ -234,6 +269,8 @@ struct SpirvEmitterState {
     // False for programs with workgroup barriers: faulting BDA accesses then continue (see BdaInvocationsMayStop).
     bool bdaStopsInvocations = true;
     bool bdaFaultMasksWrites = false;
+    bool endedWavesStay = false;
+    std::uint32_t endedWaveVariable = 0;
     std::array<std::uint32_t, 2> bdaFaultedVariables {};
     bool continueTarget = false;
     // Execution scope of the barriers that keep one guest wave's LDS accesses in program order across
@@ -394,6 +431,25 @@ private:
     std::vector<const IrValue*>* added = nullptr;
 };
 
+struct RuntimeBufferFields {
+    std::uint32_t word1 = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t swizzle = 0;
+    std::uint32_t hasRecords = 0;
+    std::uint32_t present = 0;
+    std::uint32_t misalignment = 0;
+    std::uint32_t word3 = 0;
+    std::uint32_t invalid = 0;
+    std::uint32_t addTid = 0;
+    std::uint32_t indexShift = 0;
+    std::uint32_t indices = 0;
+    std::uint32_t indexMask = 0;
+    std::uint32_t modeZero = 0;
+    std::uint32_t modeBelowTwo = 0;
+    std::uint32_t modeTwo = 0;
+    std::uint32_t formatPresent = 0;
+};
+
 struct SpirvValueEmitContext {
     explicit SpirvValueEmitContext(SpirvEmitterState& state);
 
@@ -416,6 +472,7 @@ struct SpirvValueEmitContext {
 
     SpirvEmitterState& state;
     SpirvDefinitionTable definitions;
+    std::map<std::array<std::uint32_t, 4>, std::deque<std::pair<const IrBlock*, RuntimeBufferFields>>> bufferFields;
     std::uint32_t scratchU32Variable = 0;
     SpirvValueEmitContext* otherHalf = nullptr;
     std::uint32_t half = 0;
