@@ -515,11 +515,11 @@ void keyTests() {
 }
 
 struct Fixture {
-    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u) : context(device.GetContext()) {
+    Fixture(const Device& device, std::uint32_t records, std::uint32_t missing, std::uint32_t list, std::uint32_t workingSet = 0u, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t peakSlots = 0u, std::uint32_t fixedBuckets = 0u) : context(device.GetContext()) {
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
         const auto neededSlots = std::max(peakSlots, records + 1u);
         Require(capacities.sampledImages >= neededSlots, "the device's update-after-bind sampled image limit is below the test's peak slots (" + std::to_string(neededSlots) + "): " + std::to_string(capacities.sampledImages));
-        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), capacities.sampledImages, std::min(capacities.storageImages, 64u)}, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, ringCapacity);
+        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), capacities.sampledImages, std::min(capacities.storageImages, 64u)}, fixedBuckets != 0u ? fixedBuckets : DeviceImageKeys::InitialBuckets, fixedBuckets != 0u ? fixedBuckets : DeviceImageKeys::MaxBuckets, ringCapacity);
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
         total = records + missing;
@@ -948,6 +948,79 @@ void growthTests(const Device& device) {
     recorder.FlushDeferredReleases();
 }
 
+void displacementTests(const Device& device) {
+    constexpr std::uint32_t Buckets = 64u;
+    constexpr std::uint32_t Records = 4096u;
+    constexpr std::uint32_t List = 64u;
+    constexpr std::uint32_t Groups = 1u;
+    constexpr std::uint32_t Threads = Groups * 64u;
+    constexpr std::uint32_t Iterations = 1u;
+    constexpr std::uint32_t Home = 10u;
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    Fixture fixture(device, 0u, Records, List, 0u, BindlessTable::DefaultRingCapacity, Table::ProbeSteps + 2u, Buckets);
+    auto& table = *fixture.table;
+    const auto homeOf = [&](std::uint32_t record) { return Table::Hash(RecordKey(record)) & (Buckets - 1u); };
+    std::vector<std::uint32_t> first;
+    std::vector<std::uint32_t> pushed;
+    std::vector<std::uint32_t> late;
+    for (std::uint32_t record = 0; record < Records; ++record) {
+        const auto home = homeOf(record);
+        if (home == Home && first.empty()) {
+            first.push_back(record);
+        } else if (home == Home && late.empty()) {
+            late.push_back(record);
+        } else if (home == Home + 1u && pushed.size() + 1u < Table::ProbeSteps) {
+            pushed.push_back(record);
+        }
+    }
+    Require(first.size() == 1u && late.size() == 1u && pushed.size() + 1u == Table::ProbeSteps, "no collision fixture for the fixed-size bindless table");
+    std::vector<std::uint32_t> residents = first;
+    residents.insert(residents.end(), pushed.begin(), pushed.end());
+    std::vector<std::uint32_t> all = residents;
+    all.push_back(late[0]);
+    for (std::uint32_t index = 0; index < List; ++index) fixture.order[index] = all[index % all.size()];
+    std::memcpy(fixture.indices->Bytes().data(), fixture.order.data(), fixture.order.size() * 4u);
+    std::array<std::shared_ptr<Buffer>, 2> results;
+    for (auto& result : results) result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
+    std::vector<std::uint32_t> modeOf(fixture.total, 0u);
+    const auto insert = [&](std::uint32_t record) {
+        const auto slot = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(record % DistinctImages), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Require(table.Insert(RecordKey(record), DeviceImageValue{slot, RecordMode(record), 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a bindless record of the collision fixture was not inserted");
+    };
+    for (const auto record : residents) {
+        insert(record);
+        imageOf[record] = record % DistinctImages;
+        modeOf[record] = RecordMode(record);
+    }
+    table.Publish(recorder);
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x811u), Groups);
+    const auto before = table.Totals();
+    Require(before.uploads == 1u && before.buckets == Buckets, "the first publication of the fixed-size table was not one full upload");
+    insert(late[0]);
+    auto movedImage = imageOf;
+    auto movedMode = modeOf;
+    movedImage[late[0]] = late[0] % DistinctImages;
+    movedMode[late[0]] = RecordMode(late[0]);
+    table.Publish(recorder);
+    const auto after = table.Totals();
+    Require(after.buckets == Buckets, "the fixed-size bindless table grew");
+    Require(after.uploads == before.uploads && after.bucketUpdates >= before.bucketUpdates + 2u, "a displacing insert was not published as bucket updates of the new key's and the moved key's buckets");
+    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[1], 0x822u), Groups);
+    recorder.OweHostRead();
+    recorder.Submit();
+    recorder.Sync();
+    std::uint32_t failures = 0;
+    failures += Mismatches(results[0]->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "lookup before the displacing insert");
+    failures += Mismatches(results[1]->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, movedImage, movedMode); }, "lookup after an incremental publication that moved a resident key");
+    Require(failures == 0u, std::to_string(failures) + " invocations read wrong bindless results after a key moved inside its probe window");
+    std::cout << "probe window displacement passed: " << (after.bucketUpdates - before.bucketUpdates) << " bucket updates, " << Buckets << " buckets\n";
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+}
+
 double Benchmark(const Device& device, std::uint32_t records, std::uint32_t workingSet) {
     constexpr std::uint32_t Groups = 16384u;
     constexpr std::uint32_t Threads = Groups * 64u;
@@ -1126,6 +1199,7 @@ int main(int argc, char** argv) {
         gpuTests(*device);
         dedupTests(*device);
         growthTests(*device);
+        displacementTests(*device);
         discardTests(*device);
         return 0;
     } catch (const std::exception& error) {
