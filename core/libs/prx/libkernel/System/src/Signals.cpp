@@ -298,7 +298,9 @@ bool MarkPending(int guest, std::int32_t code, std::int64_t value = 0) {
         } else {
             auto& queued = pending.queued[guest];
             const bool merged = code == GuestSiKernel && std::find_if(queued.begin(), queued.end(), [](const QueuedSignal& entry) { return entry.code == GuestSiKernel; }) != queued.end();
-            if (!merged && queued.size() + pending.lwp[guest].load(std::memory_order_relaxed) < MaxQueuedPerSignal) queued.push_back(QueuedSignal{code, -1, value});
+            const bool full = queued.size() + pending.lwp[guest].load(std::memory_order_relaxed) >= MaxQueuedPerSignal;
+            if (full && code == GuestSiQueue) return false;
+            if (!merged && !full) queued.push_back(QueuedSignal{code, -1, value});
             pending.words[SignalWord(guest)].fetch_or(SignalBit(guest), std::memory_order_relaxed);
         }
     }
