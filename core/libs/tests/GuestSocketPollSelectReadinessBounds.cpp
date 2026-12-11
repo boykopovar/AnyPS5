@@ -124,6 +124,11 @@ void TestSelectTcpReadiness() {
     Require(send_nid_postfix(client, sendData, 4, 0) == 4);
 
     serverReadSet.Zero();
+    serverReadSet.Set(server);
+    Require(select_nid_postfix(server + 1, &serverReadSet, nullptr, nullptr, &boundedTimeout) == 1);
+    Require(serverReadSet.IsSet(server));
+
+    serverReadSet.Zero();
     serverWriteSet.Zero();
     serverReadSet.Set(server);
     serverWriteSet.Set(server);
