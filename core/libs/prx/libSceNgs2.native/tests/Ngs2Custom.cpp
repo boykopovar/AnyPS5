@@ -1072,7 +1072,7 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay, bool 
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
-static void TestCustomConvolution(std::uint32_t grain) {
+static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
 #ifndef APS5_NGS2_PS4_LIBRARY
     const auto system = CreateSystem();
     Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
@@ -1083,11 +1083,13 @@ static void TestCustomConvolution(std::uint32_t grain) {
     option.custom_rack_option.rack_option.max_voices = 1;
     option.custom_rack_option.rack_option.max_ports = 1;
     option.custom_rack_option.rack_option.max_matrices = 1;
-    option.custom_rack_option.num_buffers = 1;
+    option.custom_rack_option.num_buffers = routed ? 2 : 1;
     option.custom_rack_option.num_modules = 1;
     option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_SUBMIXER_MIN_STATE_SIZE;
     option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION;
     option.custom_rack_option.module[0].state_size = 64;
+    option.custom_rack_option.module[0].dest_buffer_id = routed ? 1 : 0;
+    option.custom_rack_option.port[0].source_buffer_id = routed ? 1 : 0;
     option.max_channels = 2;
     option.max_inputs = 1;
     const struct {
@@ -1920,6 +1922,7 @@ int main() {
     TestCustomDelay(1, DelayOption{20, 1, 8, 20000.0f, 0}, true);
     TestCustomConvolution(Grain);
     TestCustomConvolution(192);
+    TestCustomConvolution(Grain, true);
     TestUserFxChain();
     TestWideCustomSubmixer();
     TestRackOptions();
