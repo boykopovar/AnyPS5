@@ -581,9 +581,9 @@ int TessellationGeometryFit() {
     const auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
     using Role = ShaderRecompiler::DescriptorRole;
-    const auto limit = AgcDriver::VulkanDeviceTestAccess::Context(*device).limits.maxDescriptorSetStorageBuffers;
-    if (limit < 13u) {
-        std::printf("runtime graphics tessellation geometry fit skipped, the capture pass needs 13 storage buffers and the device allows %u\n", limit);
+    const auto limits = AgcDriver::VulkanDeviceTestAccess::Context(*device).limits;
+    if (limits.maxDescriptorSetStorageBuffers < 13u || limits.maxPerStageDescriptorStorageBuffers < 6u) {
+        std::printf("runtime graphics tessellation geometry fit skipped, the capture pass needs 13 storage buffers and the mesh and pixel stages 6 each, and the device allows %u and %u per stage\n", limits.maxDescriptorSetStorageBuffers, limits.maxPerStageDescriptorStorageBuffers);
         return VulkanTestSkipped;
     }
     AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest({0u, 0u, 24u, 0u, 0u, false});
@@ -710,6 +710,7 @@ int main(int argc, char** argv) {
         Require(!compare || runtime, "--compare runs with run-time graphics fields, but APS5_RUNTIME_GRAPHICS_FIELDS is off");
         Require(clamp == "none" || clamp == "set-storage-buffers" || clamp == "stage-resources" || clamp == "stage-resources-without-update-after-bind", "--clamp takes none, set-storage-buffers, stage-resources or stage-resources-without-update-after-bind");
         Require(scene == "states" || scene == "indirect-records" || scene == "indirect-records-over-limit" || scene == "indirect-records-tightened" || scene == "indirect-records-forwarded" || scene == "warm-then-clamp" || scene == "second-color-target", "--scene takes states, indirect-records, indirect-records-over-limit, indirect-records-tightened, indirect-records-forwarded, warm-then-clamp or second-color-target");
+        Require((!record && !compare) || scene == "states" || scene == "indirect-records", "--record and --compare apply only to --scene states and indirect-records");
         Layout layout;
         bool libraries = false;
         {
@@ -815,7 +816,7 @@ int main(int argc, char** argv) {
             const auto two = Draw(state, layout.values, {true, false});
             const auto restarts = Since(middle);
             Require(restarts.draws == 1u, "the same draw with a second color target, one resource over the limit, restarted " + std::to_string(restarts.draws) + " times; expected once");
-            Require(one.text == two.text, "the restarted draw with a second color target drew other pixels into the first target");
+            Require(one.covered != 0u && one.text == two.text, "the restarted draw with a second color target drew no pixels or other pixels into the first target");
             AgcDriverShutdown_nid_postfix();
             std::printf("runtime graphics second color target passed\n");
             return 0;
