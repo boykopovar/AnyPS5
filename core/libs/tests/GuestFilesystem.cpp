@@ -2491,14 +2491,23 @@ int main() {
         funlockfile_nid_postfix(stream);
 
         Require(fflush_nid_postfix(stream) == 0);
-        bool unsupported = false;
-        try {
-            fgetc_nid_postfix(stream);
-
-        } catch (const std::runtime_error&) {
-            unsupported = true;
+        {
+            std::array<int, 256> characters{};
+            *__error_nid_postfix() = 1234;
+            for (std::size_t index = 0; index < characters.size(); ++index) {
+                switch (index % 4) {
+                case 0: characters[index] = fgetc_nid_postfix(stream); break;
+                case 1: characters[index] = getc_nid_postfix(stream); break;
+                case 2: characters[index] = getc_unlocked_nid_postfix(stream); break;
+                default: characters[index] = __srget_nid_postfix(stream); break;
+                }
+                Require(characters[index] >= 0 && characters[index] <= 255);
+            }
+            Require(*__error_nid_postfix() == 1234);
+            Require(std::any_of(characters.begin(), characters.end(), [&](int value) { return value != characters[0]; }));
+            Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0);
+            Require(fwide_nid_postfix(stream, 0) < 0);
         }
-        Require(unsupported);
         Require(fclose_nid_postfix(stream) == 0);
         for (const char* mode : {"wb", "ab", "r+b"}) {
             bool rejected = false;
@@ -2517,6 +2526,10 @@ int main() {
         Require(fread_nid_postfix(first, 1, sizeof(first), reopened) == sizeof(first));
         Require(fread_nid_postfix(second, 1, sizeof(second), reopened) == sizeof(second));
         Require(std::memcmp(first, second, sizeof(first)) != 0);
+        {
+            const int character = fgetc_nid_postfix(reopened);
+            Require(character >= 0 && character <= 255);
+        }
         Require(feof_nid_postfix(reopened) == 0 && ferror_nid_postfix(reopened) == 0);
         Require(freopen_nid_postfix(presentName.c_str(), "rb", reopened) == reopened);
         Require(fread_nid_postfix(first, 1, sizeof(first), reopened) == std::filesystem::file_size(present) && fgetc_nid_postfix(reopened) == -1);
