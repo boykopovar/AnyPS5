@@ -8,8 +8,6 @@ Wersja z samym relinkerem działa na macOS, także na procesorach Apple silicon.
 
 [**Konwerter w przeglądarce**](https://boykopovar.github.io/AnyPS5/) - pliki pozostają na Twoim urządzeniu.
 
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
-
 Zawiera [relinker](../../core/relinker), który konwertuje plik wykonywalny do natywnego formatu systemu docelowego, oraz implementacje [systemowych bibliotek prx](../../core/libs/prx) przystosowane do dynamicznego linkowania. Bez emulacji i bez osobnego procesu środowiska uruchomieniowego.
 
 [**Discord**](https://discord.gg/x9naWVzC6A), [Użycie](USAGE.md), [Instrukcja kompilacji](../dev/BUILD.md), [Architektura](../dev/ARCHITECTURE.md), [Dług techniczny projektu](../dev/TechnicalDebt.md), [konwencje stylu kodu](../dev/CONVENTIONS.md), [współtworzenie projektu](../../CONTRIBUTING.md)

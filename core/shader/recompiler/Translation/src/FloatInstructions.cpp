@@ -852,7 +852,12 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
         }
         result = nanResultF32({sources[0], sources[1], sources[2]}, result, &invalidProductF32(args[0], args[1]));
     }
-    writeOperand(inst.destination, result);
+    RdnaOperand destination = inst.destination;
+    if (opcode == IrOpcode::FPMad32 && destination.omod != 0u && !ieeeMode) {
+        result = &scaleF32Result(destination.omod, IrF32(*result)).Value();
+        destination.omod = 0u;
+    }
+    writeOperand(destination, result);
     return true;
 }
 
