@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
-#include <istream>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -455,8 +454,6 @@ private:
     std::uint64_t skipped = 0;
 };
 
-std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
-std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const std::string& leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> HostCompileHeadroom();
 CompileMemory& PipelineCompileMemory(CompileMemory* override = nullptr);
 

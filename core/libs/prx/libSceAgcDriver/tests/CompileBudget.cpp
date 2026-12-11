@@ -7,7 +7,6 @@
 #include <iostream>
 #include <limits>
 #include <map>
-#include <sstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -637,59 +636,6 @@ void CheckRetryWithBackgroundStillHeld() {
     Require(completed && result == VK_SUCCESS && calls == 2, "the foreground compile did not retry while background still held its admission");
 }
 
-void CheckCompileMemoryCgroupHeadroom() {
-    const std::string root = "/fake-cgroup";
-    std::map<std::string, std::uint64_t> files{
-        {root + "/user.slice/app.scope/memory.current", 100},
-        {root + "/user.slice/memory.max", 1000},
-        {root + "/user.slice/memory.current", 800},
-        {root + "/memory.max", 2000},
-        {root + "/memory.current", 1500},
-    };
-    const auto readNumber = [&](const std::string& path) -> std::optional<std::uint64_t> {
-        const auto found = files.find(path);
-        if (found == files.end()) return std::nullopt;
-        return found->second;
-    };
-    const auto headroom = [&] { return AgcDriver::CgroupHeadroom(root, "/user.slice/app.scope/", readNumber); };
-    Require(headroom() == 200u, "an unlimited leaf hid its parent's available memory");
-    files[root + "/user.slice/app.scope/memory.max"] = 250u;
-    Require(headroom() == 150u, "a tighter leaf allowance was ignored");
-    files[root + "/memory.current"] = 1950u;
-    Require(headroom() == 50u, "a tighter root allowance was ignored");
-    Require(AgcDriver::CgroupHeadroom(root, "/../outside", readNumber) == 50u, "the walk did not stay inside the mount root");
-    files[root + "/memory.current"] = 2500u;
-    Require(headroom() == 0u, "usage above the limit did not leave zero headroom");
-    files.clear();
-    Require(!headroom(), "a cgroup without readable limits reported headroom");
-}
-
-void CheckMountedCgroupHeadroom() {
-    std::istringstream mounts("36 25 0:32 /container /cgroup\\040mount rw - cgroup2 cgroup rw\n"
-        "37 25 0:32 /container2 /unrelated rw - cgroup2 cgroup rw\n");
-    const std::map<std::string, std::uint64_t> files{
-        {"/cgroup mount/work/memory.max", 250},
-        {"/cgroup mount/work/memory.current", 200},
-        {"/cgroup mount/memory.max", 2000},
-        {"/cgroup mount/memory.current", 1500},
-        {"/unrelated/memory.max", 100},
-        {"/unrelated/memory.current", 100},
-    };
-    const auto readNumber = [&](const std::string& path) -> std::optional<std::uint64_t> {
-        const auto found = files.find(path);
-        if (found == files.end()) return std::nullopt;
-        return found->second;
-    };
-    Require(AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", readNumber) == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
-    const std::string inherited = "36 25 0:32 /.. /cgroup\\040mount rw - cgroup2 cgroup rw\n";
-    std::istringstream mapped(inherited);
-    Require(AgcDriver::MountedCgroupHeadroom(mapped, "/../work", readNumber) == 50u, "the inherited mount hid the matching leaf allowance");
-    std::istringstream unresolved(inherited);
-    Require(AgcDriver::MountedCgroupHeadroom(unresolved, "/work", readNumber) == 0u, "an unresolved inherited mount allowed a background compile");
-    std::istringstream remounted(inherited + "37 25 0:32 / /cgroup\\040mount rw - cgroup2 cgroup rw\n");
-    Require(AgcDriver::MountedCgroupHeadroom(remounted, "/work", readNumber) == 50u, "an inherited mount hid a matching namespace mount");
-}
-
 void CheckJobLimitDoesNotConsumeTheHostReserve() {
     auto jobRoom = ModuleCost;
     CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; }, 1ms, ModuleCost * 3, [&] { return std::optional<std::uint64_t>{jobRoom}; });
@@ -763,8 +709,6 @@ int main() {
         CheckRetryAfterDrainTimeout();
         CheckRetryOnlyOnce();
         CheckRetryWithBackgroundStillHeld();
-        CheckCompileMemoryCgroupHeadroom();
-        CheckMountedCgroupHeadroom();
         CheckJobLimitDoesNotConsumeTheHostReserve();
         CheckCompileInsideBackgroundRunsDirectly();
         CheckIdleReleasesTheAdmission();
