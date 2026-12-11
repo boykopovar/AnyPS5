@@ -5,13 +5,16 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <jemalloc/jemalloc.h>
+#include <memory>
 #include <mutex>
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 namespace {
 struct Space {
@@ -163,6 +166,11 @@ int Alignment(std::size_t a) {
     const auto m = a - 1;
     return m ? std::countr_zero(m) + 1 : 0;
 }
+struct JemspaceDeleter {
+    void operator()(void* allocation) const {
+        anyps5_jemspace_free(allocation);
+    }
+};
 }
 extern "C" {
 void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned flags) {
@@ -245,11 +253,19 @@ int APS5_VABI sceJemspacePosixMemalign(void* p, void** allocation, std::size_t a
     if (!std::has_single_bit(alignment)) {
         return 22;
     }
-    void* value = anyps5_jemspace_mallocx(size, Flags(p) | Alignment(alignment));
-    if (!value) {
+    std::unique_ptr<void, JemspaceDeleter> owner(anyps5_jemspace_mallocx(size, Flags(p) | Alignment(alignment)));
+    if (!owner) {
         return 12;
     }
-    *allocation = value;
+    const int savedErrno = errno;
+    void* value = owner.get();
+    const bool stored = GuestCopyOut_nid_no_patch(allocation, &value, sizeof(value));
+    errno = savedErrno;
+    if (!stored) {
+        owner.reset();
+        GuestFault_nid_no_patch(__func__);
+    }
+    owner.release();
     return 0;
 }
 std::size_t APS5_VABI sceJemspaceMallocUsableSize(const void* allocation) {

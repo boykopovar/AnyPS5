@@ -69,7 +69,6 @@ static void PipeReadEvents() {
     Require(sceKernelDeleteReadEvent(eq, pipe[0]) == SCE_OK);
     Require(sceKernelDeleteReadEvent(eq, pipe[0]) == SCE_KERNEL_ERROR_ENOENT);
 
-#ifndef __APPLE__
     int oneWay[2];
     Require(pipe_nid_postfix(oneWay) == 0);
     Require(sceKernelAddWriteEvent(eq, oneWay[1], 1, &marker) == SCE_OK);
@@ -86,7 +85,6 @@ static void PipeReadEvents() {
     Require(sceKernelDeleteWriteEvent(eq, oneWay[1]) == SCE_OK);
     Require(sceKernelAddWriteEvent(eq, oneWay[1], 1, nullptr) == SCE_KERNEL_ERROR_EPIPE);
     Require(close_nid_postfix(oneWay[1]) == 0);
-#endif
     Require(close_nid_postfix(pipe[0]) == 0);
     Require(sceKernelDeleteEqueue(eq) == SCE_OK);
 }

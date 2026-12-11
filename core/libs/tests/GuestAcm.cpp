@@ -13,7 +13,6 @@
 #include <future>
 #include <initializer_list>
 #include <stdexcept>
-#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -24,17 +23,6 @@
 
 static void Require(bool value) {
     if (!value) std::abort();
-}
-
-template <typename TCall>
-static void RequireNotImplemented(TCall call, const std::string& function) {
-    try {
-        call();
-    } catch (const std::runtime_error& error) {
-        Require(error.what() == function + " not implemented");
-        return;
-    }
-    std::abort();
 }
 
 static void TestForwardTransformExecution() {
@@ -615,6 +603,9 @@ int main() {
     outputs[0] = sourceData;
     Require(sceAcm_Panner(&commandBatch, 1, sources, 2, 1, 1, sources, sources, nullptr, outputs) == 0);
     Require(commandBatch.offset == 32 && commandBatch.buffer_size == 128);
+    AcmBatchId pannerBatch = 0;
+    Require(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &pannerBatch) == 0 && pannerBatch != 0);
+    Require(sceAcmBatchWait(context1, pannerBatch, 0) == 0);
     TestRingAdvance();
     TestAudio3dChainEncoders();
     std::uint64_t commandWords[4];
@@ -646,11 +637,12 @@ int main() {
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
     AcmBatchId submitted = 0;
-    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted)); }, "sceAcmBatchStartBuffer");
-    Require(submitted == 0);
+    Require(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
+    Require(sceAcmBatchWait(context1, submitted, 0) == 0);
     const AcmBatchInfo* const complexDescriptors[]{&commandBatch};
-    RequireNotImplemented([&] { static_cast<void>(sceAcmBatchStartBuffers(context1, 0, complexDescriptors, nullptr, &submitted)); }, "sceAcmBatchStartBuffers");
-    Require(submitted == 0);
+    submitted = 0;
+    Require(sceAcmBatchStartBuffers(context1, 0, complexDescriptors, nullptr, &submitted) == 0 && submitted != 0);
+    Require(sceAcmBatchWait(context1, submitted, 0) == 0);
     alignas(128) std::byte realCommands[128]{};
     AcmBatchInfo realBatch{realCommands, 0, sizeof(realCommands)};
     Require(sceAcm_FFT(&realBatch, 512, 1, 0, sources, 0, outputs, 1) == 0 && realBatch.offset == 72);
@@ -1297,9 +1289,53 @@ int main() {
     munmap(reverbHeaderGuardMem, 3 * acmPageSize);
 #endif
 
+    AcmBatchInfo initInfo{};
+    Require(sceAcmBatchInitialize(nullptr, 256, &initInfo) == BadPointer);
+    alignas(128) std::byte initBuffer[256]{};
+    Require(sceAcmBatchInitialize(initBuffer, 0, nullptr) == BadPointer);
+    Require(sceAcmBatchInitialize(initBuffer, sizeof(initBuffer), &initInfo) == 0);
+    Require(initInfo.buffer == initBuffer);
+    Require(initInfo.offset == 0);
+    Require(initInfo.buffer_size == sizeof(initBuffer));
+
+    AcmBatchInfo liteInfo{};
+    Require(sceAcmBatchInitializeLite(nullptr, 256, &liteInfo) == BadPointer);
+    Require(sceAcmBatchInitializeLite(initBuffer, 0, nullptr) == BadPointer);
+    Require(sceAcmBatchInitializeLite(initBuffer, sizeof(initBuffer), &liteInfo) == 0);
+    Require(liteInfo.buffer == initBuffer && liteInfo.offset == 0 && liteInfo.buffer_size == sizeof(initBuffer));
+
+    std::uint32_t startBatch = 0;
+    Require(sceAcmBatchStart(0, &initInfo, nullptr, &startBatch) == BadContext);
+    Require(sceAcmBatchStart(999999, &initInfo, nullptr, &startBatch) == BadContext);
+    Require(sceAcmBatchStart(context1, nullptr, nullptr, &startBatch) == BadPointer);
+    Require(sceAcmBatchStart(context1, &initInfo, nullptr, nullptr) == BadPointer);
+    Require(sceAcmBatchStart(context1, &initInfo, badError, &startBatch) == BadPointer);
+    Require(sceAcmBatchStart(context1, &initInfo, nullptr, &startBatch) == 0 && startBatch != 0);
+    Require(sceAcmBatchWait(context1, startBatch, 0) == 0);
+
+    Require(sceAcmBatchProcess(0, &initInfo, nullptr) == BadContext);
+    Require(sceAcmBatchProcess(999999, &initInfo, nullptr) == BadContext);
+    Require(sceAcmBatchProcess(context1, nullptr, nullptr) == BadPointer);
+    Require(sceAcmBatchProcess(context1, &initInfo, badError) == BadPointer);
+    Require(sceAcmBatchProcess(context1, &initInfo, nullptr) == 0);
+
+    std::uint32_t multiBatch = 0;
+    const AcmBatchInfo* const multiInfos[1] = {&initInfo};
+    Require(sceAcmBatchStartMultiple(0, 1, multiInfos, nullptr, &multiBatch) == BadContext);
+    Require(sceAcmBatchStartMultiple(999999, 1, multiInfos, nullptr, &multiBatch) == BadContext);
+    Require(sceAcmBatchStartMultiple(context1, 1, nullptr, nullptr, &multiBatch) == BadPointer);
+    Require(sceAcmBatchStartMultiple(context1, 1, multiInfos, nullptr, nullptr) == BadPointer);
+    Require(sceAcmBatchStartMultiple(context1, 1, multiInfos, badError, &multiBatch) == BadPointer);
+    Require(sceAcmBatchStartMultiple(context1, 0, multiInfos, nullptr, &multiBatch) == 0 && multiBatch != 0);
+    Require(sceAcmBatchStartMultiple(context1, 1, multiInfos, nullptr, &multiBatch) == 0 && multiBatch != 0);
+    Require(sceAcmBatchWait(context1, multiBatch, 0) == 0);
+
     Require(sceAcmContextDestroy(context1) == 0);
     Require(sceAcmContextDestroy(context1) == BadContext);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &batch1) == BadContext);
+    Require(sceAcmBatchStart(context1, &initInfo, nullptr, &startBatch) == BadContext);
+    Require(sceAcmBatchProcess(context1, &initInfo, nullptr) == BadContext);
+    Require(sceAcmBatchStartMultiple(context1, 1, multiInfos, nullptr, &multiBatch) == BadContext);
     const AcmBatchInfo* const noInfosAfter[1] = {nullptr};
     Require(sceAcmBatchStartBuffers(context1, 0, noInfosAfter, nullptr, &batch1) == BadContext);
     Require(sceAcmBatchWait(context1, batch1, 0) == BadContext);
