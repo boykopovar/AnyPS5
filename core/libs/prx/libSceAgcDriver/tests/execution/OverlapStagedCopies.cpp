@@ -238,7 +238,7 @@ void CopyBackOverlapCheck() {
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     auto* recorder = AgcDriver::Graphics::Recorder::Active();
     check(recorder != nullptr, "copy-back overlap check needs the active recorder");
-    std::array<bool, 5> overlap{};
+    std::array<bool, 8> overlap{};
     recorder->OpenBatch();
     recorder->DeferDispatchBarrier(ComputeQueue, {}, {});
     recorder->AfterRun([&](auto& current) {
@@ -250,8 +250,13 @@ void CopyBackOverlapCheck() {
         overlap[3] = current.AfterRunWrite(0x1200, 0x1280);
         overlap[4] = current.AfterRunWrite(0x1180, 0x1210);
     });
+    recorder->AfterRun([&](auto& current) {
+        overlap[5] = current.AfterRunWrite(0x2000, 0x2100);
+        overlap[6] = current.AfterRunWrite(0x2050, 0x2060);
+        overlap[7] = current.AfterRunWrite(0x2000, 0x2020);
+    });
     static_cast<void>(recorder->Commands());
-    check(overlap == std::array{false, false, true, false, true}, "overlapping copy-backs were not separated from adjacent ranges");
+    check(overlap == std::array{false, false, true, false, true, false, true, true}, "overlapping copy-backs were not separated from adjacent ranges");
     recorder->Sync();
     std::puts("overlap staged copy-backs: overlapping and adjacent ranges classified");
 }

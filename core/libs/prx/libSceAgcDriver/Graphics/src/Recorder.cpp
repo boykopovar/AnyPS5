@@ -2252,7 +2252,6 @@ bool Recorder::AfterRunWrite(std::uint64_t begin, std::uint64_t end) {
     Require(open != nullptr && open->afterRunMerging, "a merged copy-back outside a run's end");
     auto& written = open->afterRunWritten;
     const bool overlaps = std::any_of(written.begin(), written.end(), [&](const auto& range) { return begin < range.second && range.first < end; });
-    if (overlaps) written.clear();
     written.emplace_back(begin, end);
     open->afterRunWrote = true;
     return overlaps;
