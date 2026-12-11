@@ -1,0 +1,5 @@
+# libSceUsbStorage
+
+## add Functional
+
+- [the directory argument](../../../core/libs/prx/libSceUsbStorage/Export.cpp) (libSceUsbStorage) - every export taking a `directory` reads it with `CopyGuestString_nid_no_patch` instead of dereferencing the guest pointer: the `DirectoryNames` exports throw `<export>: an unreadable directory is not implemented`, and `sceUsbStorageRequestUnmap` reads its mount path the same way after the null check and throws `sceUsbStorageRequestUnmap: an unreadable directory is not implemented` instead of running a host `strlen`. `0x10000` scans 65536 bytes, i.e. a string not NUL-terminated within 65536 bytes throws; `libSceContentExport` uses `MaximumCheckedPathLength + 1` = 0x10001, so a 65536-character path is refused here. A null directory resolves to the device root in `DirectoryNames` and stays `UsbStorage::InvalidArgument` in `sceUsbStorageRequestUnmap`; the other refusals are unchanged. The console answer for an unreadable or longer string is not measured. Closes when: measured on a PS5
