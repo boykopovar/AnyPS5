@@ -5,9 +5,9 @@ hardware computed. Use it to settle instruction semantics that the ISA documenta
 measured rows as expected values in `core/libs/prx/libSceAgcDriver/tests/execution/`.
 
 The PS5 GPU is gfx1013. Other RDNA2 GPUs (gfx103x) share the VALU, SALU, DS, MUBUF and MIMG encodings, apart from ops that
-exist only on gfx10.1 (`v_mad_legacy_f32`, `v_mac_legacy_f32`, `v_mul_lo_i32`, `s_dcache_discard`, ...). RDNA3 also runs
-the tool, but differs from gfx1013 in more places ([RDNA3 differences](#rdna3-gfx11-differences)). Say which GPU you
-measured on in the PR.
+exist only on gfx10.1 (`v_mad_legacy_f32`, `v_mac_legacy_f32`, `v_mul_lo_i32`, `s_dcache_discard`, ...). RDNA3 and RDNA4
+also run the tool, but differ from gfx1013 in more places ([RDNA3 differences](#rdna3-gfx11-differences),
+[RDNA4 differences](#rdna4-gfx12-differences)). Say which GPU you measured on in the PR.
 
 ## Requirements
 
@@ -54,8 +54,8 @@ use hyphens; Python keywords use underscores. Record these settings alongside th
 
 | Python keyword | Values |
 | --- | --- |
-| `ieee` | 0 or 1: IEEE mode disabled or enabled |
-| `dx10_clamp` | 0 or 1: DX10 clamp disabled or enabled |
+| `ieee` | 0 or 1: IEEE mode disabled or enabled; `None` (`--ieee none`) on gfx12, whose kernel descriptor has no such field |
+| `dx10_clamp` | 0 or 1: DX10 clamp disabled or enabled; `None` (`--dx10-clamp none`) on gfx12, whose kernel descriptor has no such field |
 | `denorm32`, `denorm16` | 0: flush input/output; 1: preserve input, flush output; 2: flush input, preserve output; 3: preserve both |
 | `round32`, `round16` | 0: nearest even; 1: toward +infinity; 2: toward -infinity; 3: toward zero |
 | `fp16_overflow` | 0: overflow to infinity; 1: clamp computed overflow to the largest finite value (an infinite source operand still produces infinity, as does `v_div_fixup_f16` for a zero denominator or an infinite numerator, but not for an infinite quotient; `v_rcp_f16`, `v_rsq_f16` and `v_log_f16` of zero are clamped) |
@@ -91,6 +91,8 @@ results = run(body, rows, wave64=True, ieee=0, dx10_clamp=1,
 Usual workflow: run the instruction on rows that separate the candidate models (edge values, NaN payloads, rounding
 ties), write a model that matches every row, implement it, and put measured rows in the execution test.
 
+`--validate-only` checks the input rows and reports the padded row count and the number of dispatches without assembling or running the kernel, so it runs without an AMD GPU; with `--json` the report is JSON. `--coarse` places the input and output in coarse-grained GPU memory instead of the default fine-grained memory.
+
 ## Curated probe catalog
 
 [`probe_catalog.py`](../../tools/hw-oracle/probe_catalog.py) provides a small checked-in set of explicit, reviewable
@@ -113,6 +115,12 @@ python3 tools/hw-oracle/probe_catalog.py generate --output-dir /tmp/anyps5-probe
 Each generated case directory contains `body.s`, `rows.txt` and `probe.json`. These files can also be passed to
 `hw_oracle.py` directly, with the required floating-point options from `probe.json`.
 
+A probe can store additional input words in the optional `extra_words` array. Each word is an unsigned 32-bit integer
+or a decimal or hexadecimal string, as in the input rows. The generated bundle packs a nonempty array into
+`extra.bin` in little-endian order. Pass that file as `--extra extra.bin` when running the bundle directly. Every dispatch receives
+the same payload at the [input buffer offset described above](#kernel). Use the lane ID in the body to select words
+for individual lanes.
+
 To run the catalog, provide a user-chosen label for the machine and GPU, then ask for the report summary:
 
 ```sh
@@ -121,10 +129,11 @@ python3 tools/hw-oracle/probe_catalog.py coverage --results-dir measurements --d
 ```
 
 `run` measures every default catalog entry; repeat `--probe ID` to select explicit entries. It does not overwrite an existing
-measurement file. Reports include the hardware-oracle runtime and assembly target, the exact catalog digest, all input
-and output words, and the user-supplied device label. The ordinary `run` command does not check the label against the
-physical GPU. The assembly target alone does not identify a GPU model or driver. `coverage` checks each probe
-definition digest, inputs and settings. Adding another probe leaves existing measurements valid; editing a probe marks only that
+measurement file. Reports include the hardware-oracle runtime and assembly target, the exact catalog digest, the
+input rows and output words, the payload size and SHA-256, and the user-supplied device label. The ordinary `run`
+command does not check the label against the physical GPU. The assembly target alone does not identify a GPU model or
+driver. `coverage` checks each probe definition digest, inputs and settings. Adding another probe leaves existing
+measurements valid; editing a probe marks only that
 probe's old report stale. It reports missing, stale or invalid files separately and exits 1 when the selected probe set
 is incomplete. Use `--json` for machine-readable coverage data.
 
@@ -175,7 +184,9 @@ HW_ORACLE_RUNTIME=vulkan HW_ORACLE_VULKAN_RUNNER="$RUNNER" \
 python3 tools/hw-oracle/compare_results.py hardware.json recompiler.json
 ```
 
-The report's `runtime` field says which side produced it.
+The report's `runtime` field says which side produced it. Pass `--max-differences N` to print at most N differing words,
+or zero for counts only. The comparison still checks every word. Exit status 1 means a difference was found,
+and 2 means the reports were invalid or incompatible.
 
 - Compute only.
 - Whole waves: Python pads the rows with zeros to the wave size, so cross-lane instructions see the padded lanes.
@@ -200,6 +211,23 @@ here; a result that depends on these differences needs a run on RDNA2.
 
 `v_mul_legacy_f32`, `ds_wrxchg2_rtn_*` and `ds_wrxchg2st64_rtn_*` still assemble under these names and give the same
 results as their gfx11 names `v_mul_dx9_zero_f32`, `ds_storexchg_2addr_rtn_*` and `ds_storexchg_2addr_stride64_rtn_*`.
+
+## RDNA4 (gfx12) differences
+
+Measured on gfx1201 (Radeon AI PRO R9700, AMD Windows driver 32.0.31044.16, HIP runtime). The PS5's gfx1013 is not
+measured here; a result that depends on these differences needs a run on RDNA2.
+
+- The gfx12 kernel descriptor has no IEEE mode or DX10 clamp field, so `template.s` leaves out `.amdhsa_ieee_mode` and
+  `.amdhsa_dx10_clamp`. Pass `ieee=None` and `dx10_clamp=None` (`--ieee none --dx10-clamp none`). An integer for either
+  is rejected on gfx12, and `None` is rejected on older targets. JSON reports record `null`. `compare_results.py`
+  rejects a report whose two modes do not match its `assembly_target` the same way, and treats `null` and an integer as
+  different settings.
+- `template.s` waits with `s_wait_kmcnt 0` and `s_wait_loadcnt 0`. comgr still assembles `s_waitcnt` for gfx12, but as
+  SOPP opcode 9 (`s_waitcnt lgkmcnt(0)` is `bf89fc07`), not as one of the gfx12 counter waits (`s_wait_kmcnt 0` is
+  `bfc70000`). A body that waits for its own memory operations uses `s_wait_loadcnt`, `s_wait_storecnt`, `s_wait_dscnt` or
+  `s_wait_kmcnt`.
+- `probe_catalog.py` passes 0 or 1 for both modes, so its probes don't run on gfx12.
+- `ds_cmpst_b32` is not accepted, as on gfx11.
 
 ## Limits
 

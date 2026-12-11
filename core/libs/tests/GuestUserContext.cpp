@@ -5,15 +5,21 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include <cstddef>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #include <xmmintrin.h>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 using ContextEntry = void (APS5_VABI*)();
@@ -140,6 +146,7 @@ struct Fibre {
 
 Stack g_restoreStack;
 Stack g_contextStack;
+Stack g_signalFailureStack;
 Stack g_jobStack;
 Stack g_exitStack;
 std::uint64_t g_arguments[6] = {};
@@ -155,6 +162,93 @@ void Require(bool value, const char* what) {
         std::fprintf(stderr, "User context check failed: %s\n", what);
         std::abort();
     }
+}
+
+std::size_t SystemPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 0;
+#endif
+}
+
+void CheckSignalcontextPartialWrite() {
+    const auto pageSize = SystemPageSize();
+    Require(pageSize > sizeof(UserUcontext) + 144, "system pages can hold the signal frame");
+    const auto base = reinterpret_cast<std::uintptr_t>(g_signalFailureStack.bytes);
+    const auto end = base + StackBytes;
+    const auto firstPage = (base + pageSize - 1) & ~(static_cast<std::uintptr_t>(pageSize) - 1);
+    const auto readOnlyPage = firstPage + pageSize;
+    const auto writablePage = readOnlyPage + pageSize;
+    Require(writablePage + 128 + sizeof(UserUcontext) + 16 < end, "signal failure stack has two interior pages");
+    std::memset(g_signalFailureStack.bytes, 0x5a, StackBytes);
+    UserUcontext context{};
+    context.mcontext.rsp = writablePage + 128 + sizeof(UserUcontext) + 16;
+    context.sigmask[0] = 0xffffffffu;
+    context.link = reinterpret_cast<UserUcontext*>(std::uintptr_t{0x12345678});
+    const UserUcontext originalContext = context;
+    std::vector<std::uint8_t> originalStack(StackBytes);
+    std::memcpy(originalStack.data(), g_signalFailureStack.bytes, StackBytes);
+#ifdef _WIN32
+    DWORD oldProtection = 0;
+    Require(VirtualProtect(reinterpret_cast<void*>(readOnlyPage), pageSize, PAGE_READONLY, &oldProtection) != 0, "protect the signal frame page read-only");
+#else
+    Require(mprotect(reinterpret_cast<void*>(readOnlyPage), pageSize, PROT_READ) == 0, "protect the signal frame page read-only");
+#endif
+    const auto savedAddress = static_cast<std::uintptr_t>((context.mcontext.rsp - 128 - sizeof(UserUcontext)) & ~static_cast<std::uint64_t>(15));
+    const auto infoAddress = (savedAddress - 80) & ~static_cast<std::uintptr_t>(15);
+    const auto stackBegin = infoAddress - 3 * sizeof(std::uint64_t) - 16;
+    const auto stackEnd = savedAddress + sizeof(UserUcontext);
+    Require(GuestWritable_nid_no_patch(reinterpret_cast<void*>(savedAddress), sizeof(UserUcontext)), "saved context destination is writable");
+    Require(!GuestWritable_nid_no_patch(reinterpret_cast<void*>(stackBegin), stackEnd - stackBegin), "complete signal frame includes a read-only page");
+    *__error_nid_postfix() = 0;
+    const int result = signalcontext_nid_postfix(&context, 15, nullptr);
+    const int guestError = *__error_nid_postfix();
+#ifdef _WIN32
+    DWORD ignoredProtection = 0;
+    const bool restored = VirtualProtect(reinterpret_cast<void*>(readOnlyPage), pageSize, oldProtection, &ignoredProtection) != 0;
+#else
+    const bool restored = mprotect(reinterpret_cast<void*>(readOnlyPage), pageSize, PROT_READ | PROT_WRITE) == 0;
+#endif
+    Require(restored, "restore the signal frame page protection");
+    Require(result == -1 && guestError == GuestEfault, "signalcontext rejects a partially writable stack frame");
+    Require(std::memcmp(&context, &originalContext, sizeof(context)) == 0, "signalcontext leaves context unchanged after stack preflight failure");
+    Require(std::memcmp(g_signalFailureStack.bytes, originalStack.data(), StackBytes) == 0, "signalcontext leaves all stack bytes unchanged after stack preflight failure");
+}
+
+void CheckSignalcontextMinimumHeadroom() {
+    constexpr std::uint64_t MinimumHeadroom = 128 + sizeof(UserUcontext) + 80 + 15 + 3 * sizeof(std::uint64_t) + 16;
+    const auto base = reinterpret_cast<std::uintptr_t>(g_signalFailureStack.bytes) + 8;
+    std::memset(g_signalFailureStack.bytes, 0x6b, StackBytes);
+    UserUcontext context{};
+    context.mcontext.rsp = base + MinimumHeadroom;
+    context.sigmask[0] = 0xffffffffu;
+    const UserUcontext originalContext = context;
+    *__error_nid_postfix() = 0;
+    Require(signalcontext_nid_postfix(&context, 15, nullptr) == 0, "signalcontext accepts the exact checked headroom boundary");
+    const auto savedAddress = (originalContext.mcontext.rsp - 128 - sizeof(UserUcontext)) & ~static_cast<std::uint64_t>(15);
+    Require(context.mcontext.rsp == base, "minimum-headroom frame starts at the supplied stack boundary");
+    Require(context.link == reinterpret_cast<UserUcontext*>(savedAddress), "minimum-headroom context links to its saved copy");
+    Require(std::memcmp(reinterpret_cast<const void*>(savedAddress), &originalContext, sizeof(originalContext)) == 0, "minimum-headroom frame preserves the original context");
+}
+
+void CheckSignalcontextHighStackPointer() {
+    std::memset(g_signalFailureStack.bytes, 0x7c, StackBytes);
+    const std::vector<std::uint8_t> originalStack(g_signalFailureStack.bytes, g_signalFailureStack.bytes + StackBytes);
+    UserUcontext context{};
+    context.mcontext.rsp = std::numeric_limits<std::uint64_t>::max();
+    context.sigmask[0] = 0xffffffffu;
+    context.link = reinterpret_cast<UserUcontext*>(std::uintptr_t{0x12345678});
+    const UserUcontext originalContext = context;
+    *__error_nid_postfix() = 0;
+    const int result = signalcontext_nid_postfix(&context, 15, nullptr);
+    const int guestError = *__error_nid_postfix();
+    Require(result == -1 && guestError == GuestEfault, "signalcontext rejects an unmapped high guest stack range without wrapping");
+    Require(std::memcmp(&context, &originalContext, sizeof(context)) == 0, "high-stack rejection leaves the guest context unchanged");
+    Require(std::memcmp(g_signalFailureStack.bytes, originalStack.data(), StackBytes) == 0, "high-stack rejection leaves the guest stack unchanged");
 }
 
 std::uint16_t ControlWord() {
@@ -273,6 +367,31 @@ void CheckErrors() {
     Require(invalid.mcontext.len == 0 && invalid.mcontext.rip == context.mcontext.rip, "makecontext leaves a context without a valid mc_len untouched");
     makecontext_nid_postfix(nullptr, &EntryThunk, 0);
 
+    *__error_nid_postfix() = 0;
+    Require(signalcontext_nid_postfix(nullptr, 15, nullptr) == -1 && *__error_nid_postfix() == GuestEinval, "signalcontext rejects a null context");
+    *__error_nid_postfix() = 0;
+    Require(signalcontext_nid_postfix(reinterpret_cast<UserUcontext*>(0x10), 15, nullptr) == -1 && *__error_nid_postfix() == GuestEfault, "signalcontext rejects an invalid context pointer");
+    UserUcontext badStack = context;
+    badStack.mcontext.rsp = 0x10;
+    *__error_nid_postfix() = 0;
+    Require(signalcontext_nid_postfix(&badStack, 15, nullptr) == -1 && *__error_nid_postfix() == GuestEfault, "signalcontext rejects an unmapped stack pointer");
+    UserUcontext unmappedStack = context;
+    unmappedStack.mcontext.rsp = 0x10000;
+    *__error_nid_postfix() = 0;
+    Require(signalcontext_nid_postfix(&unmappedStack, 15, nullptr) == -1 && *__error_nid_postfix() == GuestEfault, "signalcontext rejects a mapped context with an inaccessible stack range");
+    Require(unmappedStack.link == context.link && unmappedStack.mcontext.rip == context.mcontext.rip, "signalcontext leaves context untouched when stack validation fails");
+
+    UserUcontext signalContext = context;
+    signalContext.mcontext.rsp = reinterpret_cast<std::uint64_t>(g_contextStack.bytes + StackBytes);
+    signalContext.sigmask[0] = 0xffffffffu;
+    *__error_nid_postfix() = 42;
+    Require(signalcontext_nid_postfix(&signalContext, 15, nullptr) == 0 && *__error_nid_postfix() == 42, "signalcontext preserves errno on a valid context and stack");
+    Require(signalContext.link != nullptr && signalContext.mcontext.len == sizeof(UserMcontext), "signalcontext links the saved context and initializes mcontext");
+    Require((signalContext.sigmask[0] & (1u << 14)) == 0, "signalcontext unmasks the delivered signal");
+    Require(signalContext.mcontext.rdi == reinterpret_cast<std::uint64_t>(&signalContext), "signalcontext passes the context pointer as rdi");
+    CheckSignalcontextPartialWrite();
+    CheckSignalcontextMinimumHeadroom();
+    CheckSignalcontextHighStackPointer();
 }
 
 void CheckCapture() {
@@ -556,10 +675,144 @@ int ExitFromContext() {
 
 }
 
+
+std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+std::uint8_t* AllocatePages(std::size_t bytes) {
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(pages != nullptr, "allocate pages");
+#else
+    void* pages = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(pages != MAP_FAILED, "allocate pages");
+#endif
+    return static_cast<std::uint8_t*>(pages);
+}
+
+void ProtectPages(std::uint8_t* pages, std::size_t bytes, bool readable) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages, bytes, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0, "protect pages");
+#else
+    Require(mprotect(pages, bytes, readable ? PROT_READ : PROT_NONE) == 0, "protect pages");
+#endif
+}
+
+template <typename Action>
+bool Faults(Action action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void CheckMakecontextPointers() {
+    const std::size_t page = PageBytes();
+    UserUcontext captured{};
+    Require(getcontext_nid_postfix(&captured) == 0, "capture a context for the pointer checks");
+    captured.stackPointer = g_contextStack.bytes;
+    captured.stackSize = StackBytes;
+
+    std::uint8_t* const unreadable = AllocatePages(page * 2);
+    ProtectPages(unreadable + page, page, false);
+    auto* const missing = reinterpret_cast<UserUcontext*>(unreadable + page);
+    Require(Faults([&] { makecontext_nid_postfix(missing, &EntryThunk, 0); }), "makecontext faults on an unreadable context");
+    auto* const straddling = reinterpret_cast<UserUcontext*>(unreadable + page - sizeof(UserUcontext) / 2);
+    std::memcpy(straddling, &captured, sizeof(UserUcontext) / 2);
+    Require(Faults([&] { makecontext_nid_postfix(straddling, &EntryThunk, 0); }), "makecontext faults on a context that runs into an unreadable page");
+
+    std::uint8_t* const readOnly = AllocatePages(page);
+    std::memcpy(readOnly, &captured, sizeof(captured));
+    ProtectPages(readOnly, page, true);
+    auto* const frozen = reinterpret_cast<UserUcontext*>(readOnly);
+    Require(Faults([&] { makecontext_nid_postfix(frozen, &EntryThunk, 0); }), "makecontext faults on a context it cannot write");
+    Require(std::memcmp(readOnly, &captured, sizeof(captured)) == 0, "a context that cannot be written stays as it was");
+
+    std::uint8_t* const partial = AllocatePages(page * 2);
+    UserUcontext* const partlyWritable = reinterpret_cast<UserUcontext*>(partial + page - offsetof(UserUcontext, mcontext));
+    std::memcpy(partlyWritable, &captured, sizeof(captured));
+    ProtectPages(partial, page, true);
+    Require(!Faults([&] { makecontext_nid_postfix(partlyWritable, &EntryThunk, 0); }),
+        "makecontext writes only the machine context, so a context whose earlier part is read-only still works");
+    Require(partlyWritable->mcontext.rdi == reinterpret_cast<std::uint64_t>(partlyWritable) && partlyWritable->mcontext.rip != captured.mcontext.rip &&
+            partlyWritable->mcontext.rsp == partlyWritable->mcontext.rbx && partlyWritable->mcontext.len == sizeof(UserMcontext),
+        "makecontext sets the machine context of a context whose earlier part is read-only");
+
+    std::uint8_t* const invalidated = AllocatePages(page * 2);
+    UserUcontext* const lenOnly = reinterpret_cast<UserUcontext*>(invalidated + page - offsetof(UserUcontext, mcontext) - offsetof(UserMcontext, len));
+    std::memcpy(lenOnly, &captured, sizeof(captured));
+    ProtectPages(invalidated, page, true);
+    Require(!Faults([&] { makecontext_nid_postfix(lenOnly, &EntryThunk, 7); }),
+        "makecontext stores only mc_len when it invalidates a context, so a read-only machine context before it still works");
+    Require(lenOnly->mcontext.len == 0 && lenOnly->mcontext.rip == captured.mcontext.rip && lenOnly->mcontext.rsp == captured.mcontext.rsp,
+        "makecontext invalidates a context by clearing mc_len and nothing else");
+
+    std::uint8_t* const registersOnly = AllocatePages(page * 2);
+    UserUcontext* const beforeFpstate = reinterpret_cast<UserUcontext*>(registersOnly + page - offsetof(UserUcontext, mcontext) - offsetof(UserMcontext, fpstate));
+    std::memcpy(beforeFpstate, &captured, sizeof(captured));
+    ProtectPages(registersOnly + page, page, true);
+    Require(!Faults([&] { makecontext_nid_postfix(beforeFpstate, &EntryThunk, 0); }),
+        "makecontext stores only the seven registers it changes, so a context whose fpstate is read-only still works");
+    Require(beforeFpstate->mcontext.rdi == reinterpret_cast<std::uint64_t>(beforeFpstate) && beforeFpstate->mcontext.rip != captured.mcontext.rip &&
+            beforeFpstate->mcontext.rsp == beforeFpstate->mcontext.rbx && beforeFpstate->mcontext.rbp == 0,
+        "makecontext sets the registers of a context whose fpstate is read-only");
+    Require(std::memcmp(beforeFpstate->mcontext.fpstate, captured.mcontext.fpstate, sizeof(captured.mcontext.fpstate)) == 0,
+        "makecontext leaves the fpstate of the context as it was");
+
+    std::uint8_t* const readThrough = AllocatePages(page * 2);
+    constexpr std::size_t consumed = offsetof(UserUcontext, stackSize) + sizeof(captured.stackSize);
+    UserUcontext* const endsAtStackSize = reinterpret_cast<UserUcontext*>(readThrough + page - consumed);
+    std::memcpy(endsAtStackSize, &captured, consumed);
+    ProtectPages(readThrough + page, page, false);
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtStackSize, &EntryThunk, 0); }),
+        "makecontext reads only mc_len, the stack pointer and the stack size, so a context that is unreadable after them still works");
+    Require(endsAtStackSize->mcontext.rdi == reinterpret_cast<std::uint64_t>(endsAtStackSize) && endsAtStackSize->mcontext.rip != captured.mcontext.rip &&
+            endsAtStackSize->mcontext.rsp == endsAtStackSize->mcontext.rbx && endsAtStackSize->mcontext.rbp == 0,
+        "makecontext sets the registers of a context that is unreadable after the stack size");
+
+    std::uint8_t* const afterLength = AllocatePages(page * 2);
+    constexpr std::size_t throughLength = offsetof(UserUcontext, mcontext) + offsetof(UserMcontext, len) + sizeof(captured.mcontext.len);
+    UserUcontext* const endsAtLength = reinterpret_cast<UserUcontext*>(afterLength + page - throughLength);
+    std::memcpy(endsAtLength, &captured, throughLength);
+    ProtectPages(afterLength + page, page, false);
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtLength, &EntryThunk, 7); }) && endsAtLength->mcontext.len == 0,
+        "makecontext invalidates a context for too many arguments without reading its stack fields");
+
+    std::uint8_t* const afterPointer = AllocatePages(page * 2);
+    constexpr std::size_t throughPointer = offsetof(UserUcontext, stackPointer) + sizeof(captured.stackPointer);
+    UserUcontext withoutStack = captured;
+    withoutStack.stackPointer = nullptr;
+    UserUcontext* const endsAtPointer = reinterpret_cast<UserUcontext*>(afterPointer + page - throughPointer);
+    std::memcpy(endsAtPointer, &withoutStack, throughPointer);
+    ProtectPages(afterPointer + page, page, false);
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtPointer, &EntryThunk, 0); }) && endsAtPointer->mcontext.len == 0,
+        "makecontext invalidates a context without a stack pointer without reading the stack size");
+
+    std::uint8_t* const frozenStack = AllocatePages(page);
+    ProtectPages(frozenStack, page, true);
+    UserUcontext context = captured;
+    context.stackPointer = frozenStack;
+    context.stackSize = page;
+    Require(Faults([&] { makecontext_nid_postfix(&context, &EntryThunk, 0); }), "makecontext faults on a stack it cannot write");
+    Require(context.mcontext.rip == captured.mcontext.rip && context.mcontext.len == captured.mcontext.len,
+        "a context whose stack cannot be written stays as it was");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "exit-on-return") == 0) return ExitFromContext();
     CheckErrors();
     CheckCapture();
+    CheckMakecontextPointers();
     CheckRestore();
     CheckSignalMask();
     std::thread([] {

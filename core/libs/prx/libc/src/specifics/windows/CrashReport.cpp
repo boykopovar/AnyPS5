@@ -6,8 +6,10 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
+#include "prx/libc/include/RuntimeThrowHandoff.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
+#include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <algorithm>
 #include <atomic>
@@ -21,6 +23,7 @@
 #include <iterator>
 #include <utility>
 #include <mutex>
+#include "ClzeroEmulation.hpp"
 #include "Sse4aEmulation.hpp"
 
 namespace {
@@ -38,9 +41,86 @@ void Report(const char* format, ...) {
     log_file::CrashWrite(log_file::StandardError, buffer, static_cast<std::size_t>(length));
 }
 
-void ReportAllThreads();
+struct CapturedThread {
+    DWORD id;
+    char name[128];
+    CONTEXT context;
+    std::uint64_t frames[12];
+    std::size_t frameCount;
+    std::uint64_t candidates[24];
+    std::size_t candidateCount;
+};
+
+struct ReportScratch {
+    CallTraceEntry entries[64];
+    CallTraceEntry own[32];
+    CallTraceCount counts[32];
+    CapturedThread captured[128];
+};
+ReportScratch g_faultScratch;
+ReportScratch g_watchdogScratch;
+
+constexpr DWORD EndDeadlineMilliseconds = 10000;
+constexpr DWORD EndDeadlinePollMilliseconds = 100;
+constexpr DWORD EndDeadlineIdlePollMilliseconds = 1000;
+constexpr DWORD AbortCode = 0xc0000409;
+constexpr std::uint64_t AbortReportExpired = UINT64_MAX;
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+std::atomic<std::uint64_t> g_abortReportState{0};
+std::atomic<ULONGLONG> g_dumpDeadline{0};
+DWORD g_endDeadlineThread = 0;
+
+DWORD WINAPI EndAtDeadline(LPVOID) {
+    for (;;) {
+        const auto dumpDeadline = g_dumpDeadline.load();
+        if (dumpDeadline != 0 && GetTickCount64() >= dumpDeadline) break;
+        auto abortReport = g_abortReportState.load();
+        const auto abortStarted = static_cast<DWORD>(abortReport >> 32);
+        if (abortReport != 0 && GetTickCount() - abortStarted >= EndDeadlineMilliseconds &&
+            g_abortReportState.compare_exchange_strong(abortReport, AbortReportExpired)) break;
+        Sleep(dumpDeadline == 0 && abortReport == 0 ? EndDeadlineIdlePollMilliseconds : EndDeadlinePollMilliseconds);
+    }
+    TerminateProcess(GetCurrentProcess(), AbortCode);
+    return 0;
+}
+
+void InstallEndDeadline() {
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&EndAtDeadline), &pinned)) return;
+    if (HANDLE watchdog = CreateThread(nullptr, 0, EndAtDeadline, nullptr, 0, &g_endDeadlineThread)) {
+        CloseHandle(watchdog);
+    } else {
+        g_endDeadlineThread = 0;
+    }
+}
+
+void ArmDumpDeadline() {
+    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return;
+    g_dumpDeadline.store(GetTickCount64() + EndDeadlineMilliseconds);
+}
+
+bool BeginAbortReport() {
+    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return false;
+    auto active = g_abortReportState.load();
+    while (active != AbortReportExpired) {
+        const auto next = active == 0 ? (std::uint64_t{GetTickCount()} << 32) | 1 : active + 1;
+        if (g_abortReportState.compare_exchange_weak(active, next)) return true;
+    }
+    return false;
+}
+
+void EndAbortReport() {
+    auto active = g_abortReportState.load();
+    while (active != AbortReportExpired) {
+        const auto next = static_cast<std::uint32_t>(active) == 1 ? 0 : active - 1;
+        if (g_abortReportState.compare_exchange_weak(active, next)) return;
+    }
+}
+
+void ReportAllThreads(ReportScratch& scratch);
 void ReportStackCandidates(std::uint64_t rsp, int limit, std::uint64_t span);
-void ReportCallTrace();
+void ReportCallTrace(ReportScratch& scratch);
 
 void DescribeAddress(std::uint64_t address, char* buffer, std::size_t size) {
     HMODULE module = nullptr;
@@ -190,6 +270,8 @@ void InstallWatch() {
 bool g_sse4aEmulation = true;
 bool g_sse4aTrace = false;
 std::atomic<unsigned long long> g_sse4aEmulated{0};
+bool g_clwbTrace = false;
+std::atomic<unsigned long long> g_clwbEmulated{0};
 
 bool IsEnvironmentSet(const char* name) {
     const char* value = std::getenv(name);
@@ -232,6 +314,30 @@ void TraceSse4a(std::uint64_t rip, const sse4a::Instruction& instruction, const 
         std::snprintf(operands, sizeof(operands), "xmm%u, xmm%u", instruction.destination, instruction.source);
     }
     Report("[sse4a] #%llu %s %s (length %u, index %u, %u bytes) at %s on thread %lu\n", count, mnemonic, operands, field.length, field.index, static_cast<unsigned>(instruction.size), line, GetCurrentThreadId());
+}
+
+void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
+    static std::mutex mutex;
+    static std::uint64_t seen[128];
+    static std::size_t seenCount = 0;
+    static bool full = false;
+    {
+        std::lock_guard lock(mutex);
+        for (std::size_t i = 0; i < seenCount; ++i) {
+            if (seen[i] == rip) return;
+        }
+        if (seenCount < sizeof(seen) / sizeof(seen[0])) {
+            seen[seenCount++] = rip;
+        } else {
+            if (full) return;
+            full = true;
+            Report("[clwb] trace table full; suppressing further new rips\n");
+            return;
+        }
+    }
+    char line[MAX_PATH + 64];
+    DescribeAddress(rip, line, sizeof(line));
+    Report("[clwb] #%llu clwb (%u bytes) at %s on thread %lu\n", count, static_cast<unsigned>(size), line, GetCurrentThreadId());
 }
 
 constexpr DWORD GccExceptionMask = 0x20ffffffu;
@@ -361,8 +467,37 @@ bool HandleSse4a(EXCEPTION_POINTERS* info) {
     return true;
 }
 
+bool HandleClwb(EXCEPTION_POINTERS* info) {
+    const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
+    auto* context = info->ContextRecord;
+    const auto rip = context->Rip;
+    std::uint8_t bytes[clwb::kMaxInstructionSize];
+    const std::size_t available = ReadCode(rip, bytes, sizeof(bytes));
+    std::uint64_t nextRip = rip;
+    std::size_t size = 0;
+    if (!clwb::EmulateRip(bytes, available, nextRip, &size)) return false;
+    context->Rip = nextRip;
+    const auto count = ++g_clwbEmulated;
+    if (g_clwbTrace) TraceClwb(rip, size, count);
+    return true;
+}
+
+bool HandleClzero(EXCEPTION_POINTERS* info) {
+    const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
+    auto* context = info->ContextRecord;
+    std::uint8_t bytes[clzero::kMaxInstructionSize];
+    const auto copied = ReadCode(context->Rip, bytes, sizeof(bytes));
+    if (clzero::Emulate(bytes, copied, *context)) return true;
+    const auto line = clzero::Line(bytes, copied, *context);
+    if (line == 0 || clzero::LineWritable(line)) return false;
+    if (!GuestArena::GuestArenaHandleWrite_nid_postfix(line)) return false;
+    return clzero::Emulate(bytes, copied, *context);
+}
+
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
-    static std::atomic<bool> reported{false};
+    static std::atomic<DWORD> reportingThread{0};
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const auto* fault = info->ExceptionRecord;
     if (fault->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && fault->NumberParameters >= 2 && fault->ExceptionInformation[0] == 1 && GuestArena::GuestArenaHandleWrite_nid_postfix(fault->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
@@ -370,15 +505,22 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     if (HandleWatch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (GuestArena::GuestArenaRecoverWrite_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleSse4a(info)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (HandleClwb(info)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (HandleClzero(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleHostFault(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const auto* record = info->ExceptionRecord;
     if ((record->ExceptionCode & GccExceptionMask) == GccException) {
+        const auto handoff = LibcRuntimeThrowHandoff_nid_no_patch(info);
+        if (handoff == RuntimeThrowHandoff::Redirected) return EXCEPTION_CONTINUE_EXECUTION;
+        if (handoff == RuntimeThrowHandoff::InProgress) return EXCEPTION_CONTINUE_SEARCH;
         if (const auto frame = FrameWithoutUnwindData(*info->ContextRecord)) ReportUndeliverableException(info, frame);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!IsFatal(record->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
-    if (reported.exchange(true)) {
-        // Another thread is already reporting; let it finish before this fault ends the process.
+    DWORD firstReporter = 0;
+    const DWORD currentThread = GetCurrentThreadId();
+    if (!reportingThread.compare_exchange_strong(firstReporter, currentThread)) {
+        if (firstReporter == currentThread) return EXCEPTION_CONTINUE_SEARCH;
         Sleep(INFINITE);
     }
     LibcRunEndFlush_nid_no_patch();
@@ -390,15 +532,17 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         LocalFree(description);
     }
     Report("\nFATAL: unhandled exception 0x%08lx on thread %lu '%s'\n", record->ExceptionCode, GetCurrentThreadId(), threadName);
+    if (const char* hint = LibcCrashHint_nid_no_patch()) Report("  note: %s\n", hint);
     DescribeAddress(context->Rip, line, sizeof(line));
     Report("  rip %s\n", line);
     if (record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
-        std::uint8_t bytes[8];
+        std::uint8_t bytes[clwb::kMaxInstructionSize];
         const std::size_t available = ReadCode(context->Rip, bytes, sizeof(bytes));
         char hex[3 * sizeof(bytes) + 1] = "";
         for (std::size_t i = 0; i < available; ++i) std::snprintf(hex + 3 * i, sizeof(hex) - 3 * i, "%02x ", bytes[i]);
-        Report("  bytes %s(sse4a emulation %s, %llu emulated so far)\n", hex, g_sse4aEmulation ? "on" : "off", g_sse4aEmulated.load());
+        Report("  bytes %s(sse4a emulation %s, %llu emulated so far; %llu clwb emulated so far)\n", hex, g_sse4aEmulation ? "on" : "off", g_sse4aEmulated.load(), g_clwbEmulated.load());
         if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) Report("  %s is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time\n", name);
+        else if (clwb::InstructionLength(bytes, available) != 0) Report("  CLWB is a cache-line write-back instruction this CPU lacks\n");
     }
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
         const char* kind = record->ExceptionInformation[0] == 0 ? "read" : record->ExceptionInformation[0] == 1 ? "write" : "execute";
@@ -484,16 +628,16 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
             }
         }
     }
-    ReportCallTrace();
+    ReportCallTrace(g_faultScratch);
     std::fflush(stderr);
-    ReportAllThreads();
+    ReportAllThreads(g_faultScratch);
     LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void ReportCallTrace() {
-    static CallTraceEntry entries[64];
+void ReportCallTrace(ReportScratch& scratch) {
+    auto& entries = scratch.entries;
     const std::size_t count = CopyCallTrace_nid_no_patch(entries, std::size(entries));
     if (count == 0) return;
     char line[MAX_PATH + 64];
@@ -503,7 +647,7 @@ void ReportCallTrace() {
         Report("    #%llu thread %llu %s %s from %s\n", static_cast<unsigned long long>(entries[index].sequence),
             static_cast<unsigned long long>(entries[index].thread), entries[index].library, entries[index].name, line);
     }
-    static CallTraceEntry own[32];
+    auto& own = scratch.own;
     const std::uint64_t thread = GetCurrentThreadId();
     const std::size_t owned = CopyThreadCallTrace_nid_no_patch(thread, own, std::size(own));
     if (owned != 0) {
@@ -513,7 +657,7 @@ void ReportCallTrace() {
             Report("    #%llu %s %s from %s\n", static_cast<unsigned long long>(own[index].sequence), own[index].library, own[index].name, line);
         }
     }
-    static CallTraceCount counts[32];
+    auto& counts = scratch.counts;
     std::uint64_t total = 0;
     const std::size_t counted = CopyCallCounts_nid_no_patch(counts, std::size(counts), &total);
     if (counted == 0) return;
@@ -563,28 +707,19 @@ void ReportThreadContext(const CONTEXT* context, DWORD threadId, const char* nam
     }
 }
 
-void ReportAllThreads() {
+void ReportAllThreads(ReportScratch& scratch) {
     const DWORD current = GetCurrentThreadId();
     const DWORD pid = GetCurrentProcessId();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return;
     THREADENTRY32 entry{};
     entry.dwSize = sizeof(entry);
-    struct CapturedThread {
-        DWORD id;
-        char name[128];
-        CONTEXT context;
-        std::uint64_t frames[12];
-        std::size_t frameCount;
-        std::uint64_t candidates[24];
-        std::size_t candidateCount;
-    };
-    static CapturedThread captured[128];
+    auto& captured = scratch.captured;
     std::size_t capturedCount = 0;
     std::size_t skippedCount = 0;
     if (Thread32First(snapshot, &entry)) {
         do {
-            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current) continue;
+            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current || entry.th32ThreadID == g_endDeadlineThread) continue;
             if (capturedCount >= sizeof(captured) / sizeof(captured[0])) {
                 ++skippedCount;
                 continue;
@@ -632,8 +767,14 @@ DWORD WINAPI HangWatchdog(LPVOID param) {
     Libc::SetHostMxcsr();
     const auto seconds = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(param));
     Sleep(static_cast<DWORD>(seconds * 1000ull));
+    ArmDumpDeadline();
+    LibcRunEndFlush_nid_no_patch();
     Report("\nFATAL: timed dump after %llu s (APS5_HANG_DUMP_SECS); aborting\n", seconds);
+    ReportCallTrace(g_watchdogScratch);
+    ReportAllThreads(g_watchdogScratch);
+    LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
+    std::signal(SIGABRT, SIG_DFL);
     std::abort();
     return 0;
 }
@@ -664,14 +805,16 @@ void ReportBacktrace(const char* what, bool reportThreads) {
         Report("    #%u %s\n", static_cast<unsigned>(i), line);
     }
     ReportStackCandidates(reinterpret_cast<std::uint64_t>(__builtin_frame_address(0)), 32, 0x4000);
-    ReportCallTrace();
-    if (reportThreads) ReportAllThreads();
+    ReportCallTrace(g_faultScratch);
+    if (reportThreads) ReportAllThreads(g_faultScratch);
     std::fflush(stderr);
 }
 
 void AbortSignalHandler(int) {
+    const bool deadlineArmed = BeginAbortReport();
     ReportBacktrace("abort() (SIGABRT)", true);
     LibcRunFailureReports_nid_no_patch();
+    if (deadlineArmed) EndAbortReport();
 }
 
 void InvalidParameterHandler(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, std::uintptr_t) {
@@ -688,8 +831,10 @@ struct ExitReporter {
 } g_exitReporter;
 
 const bool g_crashReportInstalled = [] {
+    InstallEndDeadline();
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
+    g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     AddVectoredExceptionHandler(1, ReportCrash);
     std::signal(SIGABRT, AbortSignalHandler);
     _set_invalid_parameter_handler(InvalidParameterHandler);

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import contextlib
 import io
@@ -36,6 +37,8 @@ LIMITATIONS = [
     "skipped, the host cannot allocate a buffer of more than 2 GiB",
     "skipped, the host has no interface that can join 224.0.0.251",
     "skipped, the host mounts /dev/shm noexec, so named shared memory is not mapped executable",
+    "skipped, the host has no image that ends inside a 16 KiB page with free memory above it",
+    "skipped, the host has no image segment that starts inside a 16 KiB page holding no other loaded segment below it",
     "skipped, unproven on CPU Vulkan (llvmpipe): host write over a shadowed unit: the import made without the GPU lock was refused",
     "skipped, host imports unavailable: carried shadows not tested",
     "skipped, host import of the test block refused: carried shadows not tested",
@@ -201,6 +204,26 @@ class CheckSkipsTests(unittest.TestCase):
                                      f'<system-out>{output}</system-out></testcase></testsuite>', encoding="utf-8")
                     result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            junit = Path(directory) / "junit.xml"
+            cases = "".join(f'<testcase name="guest_case_{index}"><skipped message="SKIP_RETURN_CODE=77"/><system-out>skipped, flaky {"x" * 200}</system-out></testcase>' for index in range(2000))
+            junit.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen([sys.executable, "-I", str(TOOL), str(junit), "--json"],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+            self.assertEqual(process.returncode, 1)
 
 
 class CtestSkipPolicyTests(unittest.TestCase):
@@ -556,6 +579,14 @@ class DeviceSkipPolicyTests(unittest.TestCase):
 
 
 class SkipCliOutputTests(unittest.TestCase):
+    def test_cli_names_the_malformed_junit_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "malformed-junit.xml"
+            path.write_text("<testsuite>", encoding="utf-8")
+            result = subprocess.run([sys.executable, check_skips.__file__, str(path)], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(path.name.encode(), result.stderr)
+
     def test_only_unexpected_skip_is_reported(self):
         xml = (
             '<testsuites><testsuite>'
@@ -747,6 +778,11 @@ class SkipReportTests(unittest.TestCase):
     def test_running_test_without_skipped_marker_is_not_a_skip(self):
         self.assertEqual(self.skipped('<testsuite><testcase name="coverage" status="run"/></testsuite>'), [])
 
+    def test_unknown_ctest_status_is_rejected(self):
+        for status, children in (("typo", ""), ("", ""), ("pass", '<skipped message="no display"/>')):
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, "invalid testcase status.*coverage"):
+                self.skipped(f'<testsuite><testcase name="coverage" status="{status}">{children}</testcase></testsuite>')
+
     def test_skip_message_preserves_the_device_reason(self):
         found = self.skipped('<testsuite><testcase name="gpu"><skipped message="the device has no required extension"/></testcase></testsuite>')
         self.assertEqual(len(found), 1)
@@ -795,7 +831,10 @@ class NotRunTests(unittest.TestCase):
                     self.assertNotIn("Traceback", checked.stderr)
 
 
-
+class HighRefreshLimitationTests(unittest.TestCase):
+    def test_high_refresh_limitation_matches_only_the_refresh_message(self):
+        self.assertTrue(check_skips.high_refresh_limitation('test: skipped, current display does not provide 120 Hz\n'))
+        self.assertFalse(check_skips.high_refresh_limitation('test: skipped, other reason\n'))
 
 
 class DeviceLimitationsTests(unittest.TestCase):
