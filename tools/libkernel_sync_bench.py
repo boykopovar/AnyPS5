@@ -11,7 +11,7 @@ def run(executable, affinity, scale, select):
         command.append(f"--affinity={affinity}")
     if select:
         command.append(f"--filter={select}")
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=300)
+    completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     if completed.returncode or "guest_kernel_sync_contention: ok" not in completed.stdout:
         raise RuntimeError(f"{command}: {completed.returncode}\n{completed.stdout}\n{completed.stderr}")
     rows = {}

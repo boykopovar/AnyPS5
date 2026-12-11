@@ -13754,8 +13754,10 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
             ImportWatch decided;
             ~Restore() { SetImportWatch(context, decided); }
         } restore{base, decided};
-        for (const bool changed : {false, true}) {
-            const std::string what = std::string(changed ? "a CPU store that changed a byte" : "a CPU store that left the bytes as they were") + (imported ? " over a watched host import" : " over watched memory");
+        for (const int variant : {0, 1, 2, 3}) {
+            const bool changed = (variant & 1) != 0;
+            const bool uploaded = (variant & 2) != 0;
+            const std::string what = std::string(changed ? "a CPU store that changed a byte" : "a CPU store that left the bytes as they were") + (imported ? " over a watched host import" : " over watched memory") + (uploaded ? " an image was uploaded from" : "");
             void* block = AllocateWatched(bytes, 65536);
             if (block == nullptr) {
                 std::cout << "no write watching: unchanged CPU stamps not tested\n";
@@ -13803,6 +13805,14 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
             Require(DescribeSurface(resource).guestBytes == surfaceBytes, "(c) unexpected surface size");
             {
                 auto image = StorageTexture::Create(context, detiler, resource, 0);
+                if (uploaded) {
+                    recorder.Keep(image);
+                    image->Refresh();
+                    recorder.Submit();
+                    device.WaitQueue();
+                    recorder.Sync();
+                    Require(image->HeldBaselineBytes() != 0 && image->HeldBaselineBytes() < surfaceBytes, "(c) " + what + ": the uploaded image did not retain a compact baseline");
+                }
                 const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 const auto commands = recorder.Commands();
                 recorder.Keep(image);
@@ -13810,7 +13820,12 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
                 context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-                image->MarkDirty();
+                if (uploaded) {
+                    image->MarkWholeWritten();
+                    Require(image->OriginalSnapshotBytes() == 0, "(c) " + what + ": the image written whole inside the watch keeps a guest copy of " + std::to_string(image->OriginalSnapshotBytes()) + " bytes");
+                } else {
+                    image->MarkDirty();
+                }
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> beside{{{address - 64, address - 16}, {address + surfaceBytes, address + surfaceBytes + 64}}};
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> touching{{{address - 64, address - 16}, {address + surfaceBytes - 4, address + surfaceBytes}}};
                 Require(!StorageTexture::AnyPendingOverlaps(beside) && StorageTexture::AnyPendingOverlaps(touching), "(c) " + what + ": a set of ranges beside the pending image or touching its last word was answered wrongly");
@@ -13847,6 +13862,109 @@ void unchangedCpuStampTests(const Device& device, Recorder& recorder) {
         }
     }
     std::cout << "unchanged CPU stamps: ok\n";
+}
+
+bool rebasedBaselineTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (base.hostImportAlignment == 0) {
+        std::cout << "host imports unavailable: a baseline taken as a unit leaves the watch not tested\n";
+        return false;
+    }
+    constexpr std::size_t unit = 65536;
+    constexpr std::uint32_t side = 256;
+    constexpr std::size_t surfaceBytes = static_cast<std::size_t>(side) * side * 4;
+    constexpr std::size_t lastUnit = surfaceBytes / unit - 1;
+    const auto decided = PrepareImportWatch(base);
+    SetImportWatch(base, ImportWatch::Watch);
+    struct Restore {
+        const Context& context;
+        ImportWatch decided;
+        ~Restore() { SetImportWatch(context, decided); }
+    } restore{base, decided};
+    const auto settle = [&] {
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    for (const bool open : {false, true}) {
+        const std::string what = open ? "with a batch open" : "with the recorder idle";
+        void* block = AllocateWatched(surfaceBytes, unit);
+        if (block == nullptr) {
+            std::cout << "no write watching: a baseline taken as a unit leaves the watch not tested\n";
+            return false;
+        }
+        auto* memory = static_cast<std::uint8_t*>(block);
+        std::memset(memory, 0x5a, surfaceBytes);
+        const auto address = reinterpret_cast<std::uint64_t>(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, surfaceBytes, true, true, true);
+        }
+        struct Unregister {
+            const Context& context;
+            void* block;
+            std::uint64_t address;
+            std::size_t bytes;
+            ~Unregister() {
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(block);
+                }
+                HostImportFor(context, address, bytes);
+                ReleaseWatched(block, bytes);
+            }
+        } unregister{base, block, address, surfaceBytes};
+        AgcDriver::GuestMemory::CollectWritesUncached(address, surfaceBytes);
+        TextureDetiler detiler(base);
+        auto context = base;
+        context.detiler = &detiler;
+        GuestTextureResource resource{};
+        resource.baseAddress = address;
+        resource.width = side;
+        resource.height = side;
+        resource.mipCount = 1;
+        resource.tileMode = TextureTileMode::kR64KBX;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        Require(DescribeSurface(resource).guestBytes == surfaceBytes, "(c) unexpected surface size");
+        {
+            auto image = StorageTexture::Create(context, detiler, resource, 0);
+            recorder.Keep(image);
+            if (!AgcDriver::GuestMemory::Watched(address, surfaceBytes) || HostImportFor(context, address, surfaceBytes) == nullptr) {
+                std::cout << "the image's host import left its memory unwatched: a baseline taken as a unit leaves the watch not tested\n";
+                return false;
+            }
+            image->Refresh();
+            settle();
+            Require(image->HeldBaselineBytes() != 0 && image->HeldBaselineBytes() < surfaceBytes && image->OriginalSnapshotBytes() == 0, "(c) " + what + ": the image uploaded inside the watch did not retain a compact baseline");
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const auto commands = recorder.Commands();
+            recorder.Keep(image);
+            const VkClearColorValue value{{1.0f, 0.0f, 0.0f, 1.0f}};
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            image->MarkDirty();
+            image->WriteBack();
+            settle();
+            Require(AgcDriver::GuestMemory::Watched(address, surfaceBytes), "(c) " + what + ": the image's range left the watch before the test took a unit out");
+            if (open) static_cast<void>(recorder.Commands());
+            AgcDriver::GuestMemory::Unwatch(address + lastUnit * unit, unit);
+            Require(!AgcDriver::GuestMemory::Watched(address + lastUnit * unit, unit) && AgcDriver::GuestMemory::Watched(address, lastUnit * unit), "(c) " + what + ": the last unit did not leave the watch alone");
+            settle();
+            Require(image->OriginalSnapshotBytes() == 0, "(c) " + what + ": the image holds a guest copy of " + std::to_string(image->OriginalSnapshotBytes()) + " bytes after its unit left the watch, so its baseline is not what answers");
+            Require(!image->ChangedOutsideWatch(), "(c) " + what + ": a unit whose stored results nothing changed reports a change outside the watch");
+            memory[lastUnit * unit + 5] = static_cast<std::uint8_t>(memory[lastUnit * unit + 5] ^ 0x17u);
+            Require(image->ChangedOutsideWatch(), "(c) " + what + ": a CPU write into the unit outside the watch after the stored results is not seen");
+        }
+        recorder.Sync();
+    }
+    std::cout << "baseline taken as a unit leaves the watch: ok\n";
+    return true;
 }
 
 bool rewrittenBlockTests(const Device& device, Recorder& recorder) {
@@ -21091,6 +21209,7 @@ int main(int argc, char** argv) {
             unchangedCpuStampTests(device, recorder);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--rebased-baseline-only") return rebasedBaselineTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--rewritten-blocks-only") return rewrittenBlockTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--rewritten-stale-units-only") return rewrittenStaleUnitTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--idle-writeback-race-only") {
@@ -21637,6 +21756,7 @@ int main(int argc, char** argv) {
         singlePassTests(device, recorder, false);
         singlePassTests(device, recorder, true);
         unchangedCpuStampTests(device, recorder);
+        rebasedBaselineTests(device, recorder);
         rewrittenBlockTests(device, recorder);
         rewrittenStaleUnitTests(device, recorder);
         repeatedNeighbourStoreTests(device, recorder);

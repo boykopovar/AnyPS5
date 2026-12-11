@@ -76,6 +76,7 @@ struct TableFormatFilter {
     VkPhysicalDevice real = VK_NULL_HANDLE;
     PFN_vkGetPhysicalDeviceFormatProperties format = nullptr;
     PFN_vkGetPhysicalDeviceImageFormatProperties image = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 image2 = nullptr;
     bool refuseSnorm = false;
 };
 
@@ -85,9 +86,19 @@ VKAPI_ATTR void VKAPI_CALL TableFilteredFormat(VkPhysicalDevice, VkFormat format
     tableFormatFilter.format(tableFormatFilter.real, format, properties);
 }
 
+bool TableRefusesImageFormat(VkFormat format) {
+    return tableFormatFilter.refuseSnorm && format == VK_FORMAT_R16_SNORM;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL TableForwardImageFormat(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
-    if (tableFormatFilter.refuseSnorm && format == VK_FORMAT_R16_SNORM) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (TableRefusesImageFormat(format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return tableFormatFilter.image(tableFormatFilter.real, format, type, tiling, usage, flags, properties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL TableForwardImageFormat2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
+    if (TableRefusesImageFormat(requested->format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (tableFormatFilter.refuseSnorm && requested->format == VK_FORMAT_R16_UINT && requested->pNext != nullptr) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    return tableFormatFilter.image2(tableFormatFilter.real, requested, properties);
 }
 
 alignas(256) std::array<float, Width * Height> FloatTexels{};
@@ -1579,10 +1590,12 @@ void RunDepthStorageTableTests(AgcDriver::VulkanDevice& device) {
     maskedSerial += 0x1000u;
     masked.formatProperties = TableFilteredFormat;
     masked.imageFormatProperties = TableForwardImageFormat;
+    masked.imageFormatProperties2 = TableForwardImageFormat2;
     masked.memoryProperties2 = nullptr;
     tableFormatFilter.real = context.physical;
     tableFormatFilter.format = context.formatProperties;
     tableFormatFilter.image = context.imageFormatProperties;
+    tableFormatFilter.image2 = context.imageFormatProperties2;
     tableFormatFilter.refuseSnorm = true;
     Require(AgcDriver::Graphics::DepthSurfaceView(masked, {plane(5), stencil(5), {Width, Height}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0u}) != VK_NULL_HANDLE, "depth storage table: the image-query-refused SNORM surface was not created");
     std::vector<std::uint16_t> initial(static_cast<std::size_t>(Width) * Height, 0x8000u);
