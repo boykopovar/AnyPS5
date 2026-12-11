@@ -1317,6 +1317,15 @@ static void CheckUnknownRootsAndTopLevelNames() {
         *__error_nid_postfix() = 13;
         Require(sysctl_nid_postfix(mib, 2, &value, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
         Require(value == 0x5a5a5a5a && length == sizeof(value));
+        const int newValue = 7;
+        *__error_nid_postfix() = 13;
+        Require(sysctl_nid_postfix(mib, 2, &value, &length, &newValue, sizeof(newValue)) == -1 && *__error_nid_postfix() == 2);
+        Require(value == 0x5a5a5a5a && length == sizeof(value));
+        *__error_nid_postfix() = 13;
+        Require(sysctl_nid_postfix(mib, 2, nullptr, nullptr, &newValue, sizeof(newValue)) == -1 && *__error_nid_postfix() == 2);
+        const int deep[] = {root, 1, 2};
+        *__error_nid_postfix() = 13;
+        Require(sysctl_nid_postfix(deep, 3, nullptr, nullptr, &newValue, sizeof(newValue)) == -1 && *__error_nid_postfix() == 2);
     }
     struct TopLevel {
         const char* name;
