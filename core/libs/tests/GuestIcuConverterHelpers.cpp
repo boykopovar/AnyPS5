@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "unicode/ucnv.h"
 #include <algorithm>
 #include <array>
@@ -327,13 +328,14 @@ void Signatures() {
 template<class TCall>
 void RequiresRuntimeErrorKeepingErrno(TCall call, const char* message) {
     errno = 71;
-    bool threw = false;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
     }
-    Require(threw && errno == 71, message);
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
 }
 
 void SignatureGuestPointers() {
