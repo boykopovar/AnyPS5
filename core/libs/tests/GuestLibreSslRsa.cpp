@@ -913,28 +913,86 @@ static void TestAddedDigestObjects() {
         {"1.2.3.4", "2a0304", -1, 1},
         {"2.16.840.1.101.3.4.2.1", "608648016503040201", DigestSha256, 0},
     };
-    bool accepted[2] {};
-    for (std::size_t index = 0; index < std::size(cases); ++index) {
+    for (const auto& added : cases) {
         OBJ_cleanup_nid_postfix();
         ERR_clear_error_nid_postfix();
-        const int nid = OBJ_create_nid_postfix(cases[index].oid, "testDigest", "Test Digest");
+        const int nid = OBJ_create_nid_postfix(added.oid, "testDigest", "Test Digest");
         Require(nid >= 956);
-        const int type = cases[index].type < 0 ? nid : cases[index].type;
-        const auto signature = Sign(DigestInfo(Hex(cases[index].encoding), Null, digest));
-        try {
-            const int result = Verify(type, digest, signature, rsa);
-            accepted[index] = result == cases[index].expected;
-            if (!accepted[index]) std::fprintf(stderr, "added digest %s: expected %d or not implemented, got %d\n", cases[index].oid, cases[index].expected, result);
-        } catch (const std::runtime_error& error) {
-            Require(std::strstr(error.what(), "RSA_verify") && std::strstr(error.what(), "not implemented"));
-            accepted[index] = true;
-        }
+        const auto signature = Sign(DigestInfo(Hex(added.encoding), Null, digest));
+        Require(Verify(added.type < 0 ? nid : added.type, digest, signature, rsa) == added.expected);
+        Require(ERR_get_error_nid_postfix() == (added.expected ? 0 : 0x04fff064));
+        Require(Verify(nid, digest, signature, rsa) == 1);
+        Require(ERR_get_error_nid_postfix() == 0);
         OBJ_cleanup_nid_postfix();
-        ERR_clear_error_nid_postfix();
+        Require(Verify(nid, digest, signature, rsa) == 0);
+        Require(ERR_get_error_nid_postfix() == 0x04fff064);
+        Require(ERR_get_error_nid_postfix() == 0);
     }
     RSA_free_nid_postfix(rsa);
-    Require(accepted[0]);
-    Require(accepted[1]);
+}
+
+static Bytes Indefinite(unsigned char tag, const Bytes& content) {
+    return Concat({{tag, 0x80}, content, {0x00, 0x00}});
+}
+
+static void RequireVerify(LibreSslRsa* rsa, const Bytes& digest, const Bytes& encoded, int expected, std::initializer_list<std::uint64_t> errors, std::source_location location = std::source_location::current()) {
+    ERR_clear_error_nid_postfix();
+    Require(Verify(DigestSha256, digest, Sign(encoded), rsa) == expected, location);
+    for (const auto code : errors) Require(ERR_get_error_nid_postfix() == code, location);
+    Require(ERR_get_error_nid_postfix() == 0, location);
+}
+
+static void TestVerifyAnyObject() {
+    const auto spki = Hex(CavpSpki);
+    auto* rsa = Decode(spki, static_cast<long>(spki.size()));
+    const auto hash = Pattern(20, 5);
+    const auto rsaEncryption = Sign(DigestInfo(Hex("2a864886f70d010101"), Null, hash));
+    Require(Verify(6, hash, rsaEncryption, rsa) == 1);
+    Require(Verify(1, hash, rsaEncryption, rsa) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x04fff064);
+    const auto unknown = Sign(DigestInfo({0x2A, 0x03, 0x04}, Null, hash));
+    Require(Verify(0, hash, unknown, rsa) == 1);
+    Require(Verify(0, Pattern(20, 6), unknown, rsa) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x04fff068);
+    Require(ERR_get_error_nid_postfix() == 0);
+    RSA_free_nid_postfix(rsa);
+}
+
+static void TestVerifyBer() {
+    const auto spki = Hex(CavpSpki);
+    auto* rsa = Decode(spki, static_cast<long>(spki.size()));
+    const auto digest = Pattern(32, 9);
+    const auto sha256 = Hex("608648016503040201");
+    const auto object = Encode(0x06, sha256);
+    const auto algorithm = Encode(0x30, Concat({object, Null}));
+    const auto hash = Encode(0x04, digest);
+    const Bytes first(digest.begin(), digest.begin() + 12);
+    const Bytes second(digest.begin() + 12, digest.end());
+    RequireVerify(rsa, digest, Indefinite(0x30, Concat({algorithm, hash})), 1, {});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Indefinite(0x30, Concat({object, Null})), hash})), 1, {});
+    RequireVerify(rsa, digest, Indefinite(0x30, Concat({Indefinite(0x30, Concat({object, Null})), hash})), 1, {});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({algorithm, Encode(0x24, Concat({Encode(0x04, first), Encode(0x13, second)}))})), 1, {});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({algorithm, Indefinite(0x24, Concat({Encode(0x04, first), Indefinite(0x24, Encode(0x80, second))}))})), 1, {});
+    Bytes nested = Encode(0x04, digest);
+    for (int depth = 0; depth < 6; ++depth) nested = Encode(0x24, nested);
+    RequireVerify(rsa, digest, Encode(0x30, Concat({algorithm, nested})), 1, {});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({algorithm, Encode(0x24, nested)})), 0, {0x0dfff0c5, 0x0dfff03a});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({Encode(0x26, Concat({Encode(0x04, Bytes(sha256.begin(), sha256.begin() + 4)), Encode(0x04, Bytes(sha256.begin() + 4, sha256.end()))})), Null})), hash})), 1, {});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Bytes {0x25, 0x00}})), hash})), 1, {});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Indefinite(0x25, Null)})), hash})), 1, {});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Encode(0x25, Bytes {0x04, 0x01, 0x00})})), hash})), 0, {0x0dfff090, 0x0dfff03a, 0x0dfff03a});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Encode(0x21, Bytes {0x01, 0x01, 0xff})})), hash})), 0, {0x04fff068});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Indefinite(0x30, Indefinite(0x30, Bytes {0x02, 0x01, 0x05}))})), hash})), 0, {0x04fff068});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Indefinite(0xa0, Bytes {0x02, 0x01, 0x05})})), hash})), 0, {0x04fff068});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Bytes {0x30, 0x80, 0x02, 0x01, 0x05}})), hash})), 0, {0x0dfff089, 0x0dfff03a, 0x0dfff03a});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({Encode(0x30, Concat({object, Bytes {0x30, 0x80, 0x02, 0x05, 0x05}})), hash})), 0, {0x0dfff09b, 0x0dfff066, 0x0dfff03a, 0x0dfff03a, 0x0dfff03a});
+    RequireVerify(rsa, digest, Concat({{0x30, 0x80}, algorithm, hash}), 0, {0x0dfff089});
+    RequireVerify(rsa, digest, Indefinite(0x30, algorithm), 0, {0x0dfff079});
+    RequireVerify(rsa, digest, Bytes {0x30, 0x80, 0x00, 0x00}, 0, {0x0dfff079});
+    RequireVerify(rsa, digest, Concat({Indefinite(0x30, Concat({algorithm, hash})), Null}), 0, {0x04fff068});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({algorithm, Encode(0x24, Concat({Encode(0x04, first), {0x00, 0x00}, Encode(0x04, second)}))})), 0, {0x0dfff09f, 0x0dfff03a});
+    RequireVerify(rsa, digest, Encode(0x30, Concat({algorithm, {0x24, 0x80}, Encode(0x04, digest)})), 0, {0x0dfff089, 0x0dfff03a});
+    RSA_free_nid_postfix(rsa);
 }
 
 struct Keygens {
@@ -1261,6 +1319,8 @@ int main() {
     TestPublicKeyChecks();
     TestVerify();
     TestAddedDigestObjects();
+    TestVerifyAnyObject();
+    TestVerifyBer();
     TestGenerateKey();
     TestGenerateKeyGuestPointers();
     TestPublicKeyInfoGuestPointers();
