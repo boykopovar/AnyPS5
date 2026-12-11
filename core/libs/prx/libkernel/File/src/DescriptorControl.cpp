@@ -726,7 +726,7 @@ void ShareDescriptor(int from, int to) {
     File::ShareArchivedFile(from, to);
     std::lock_guard lock(g_mutex);
     auto& source = Materialize(from);
-    if (source.pipe && !source.owner) source.owner = std::make_shared<int>(0);
+    if (!source.owner) source.owner = std::make_shared<int>(0);
     auto copy = source;
     copy.closeOnExec = false;
     g_entries[to] = std::move(copy);
