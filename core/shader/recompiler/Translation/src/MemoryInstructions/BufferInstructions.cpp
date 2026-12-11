@@ -1,4 +1,5 @@
 #include "Translation/TranslationContext.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <array>
 #include <stdexcept>
 
@@ -40,7 +41,10 @@ void TranslationContext::bufferLoadToLds(const RdnaInstruction& inst, const Memo
     IrValue& lane = ir.Emit(IrOpcode::LaneId, IrType::U32, {});
     IrValue& target = ir.IAdd(ir.IAdd(base, ir.ShiftLeftLogical(lane, ir.Constant(2u))), ir.Constant(inst.memoryOffset));
     IrValue& active = ir.LogicalAnd(ir.GetExec(), ir.ULessThan(target, ir.Constant(bufferLdsBytes)));
-    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), &active}, addMemoryInfo(memory, inst.programCounter));
+    MemoryInfo ldsMemory = memory;
+    ldsMemory.lds = true;
+    IrValue* previous = &ir.Constant(0u);
+    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), previous, &active}, addMemoryInfo(ldsMemory, inst.programCounter));
     IrValue& dword = memory.dataBits == 32u ? loaded : widenSubdword(&loaded, memory.dataBits, memory.dataSigned).Value();
     MemoryInfo shared;
     shared.kind = ResourceKind::Lds;
@@ -90,9 +94,15 @@ bool TranslationContext::bufferLoad(const RdnaInstruction& inst) {
         bufferLoadToLds(inst, memory, opcode, resource, address);
         return true;
     }
-    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), &exec}, addMemoryInfo(memory, inst.programCounter));
+    IrValue* previous = bufferPreviousValue(inst, memory);
+    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), previous, &exec}, addMemoryInfo(memory, inst.programCounter));
     if (memory.dataBits != 32u) {
-        writeOperand(inst.destination, &widenSubdword(&loaded, memory.dataBits, memory.dataSigned).Value());
+        IrU32 widened = widenSubdword(&loaded, memory.dataBits, memory.dataSigned);
+        if (!GcnGuestShaders()) {
+            IrValue& type = ir.BitwiseAnd(ir.ShiftRightLogical(*resource->Argument(3u), ir.Constant(30u)), ir.Constant(3u));
+            widened = IrU32(ir.Select(ir.INotEqual(type, ir.Constant(0u)), *previous, widened.Value()));
+        }
+        writeOperand(inst.destination, &widened.Value());
     } else if (memory.dataDwords == 1u) {
         writeOperand(inst.destination, &loaded);
     } else {
@@ -116,7 +126,8 @@ bool TranslationContext::bufferLoadFormatD16(const RdnaInstruction& inst) {
     IrValue* resource = getBufferResource(memory);
     const BufferAddress address = readBufferAddress(inst);
     IrValue& exec = ir.GetExec();
-    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), &exec}, addMemoryInfo(memory, inst.programCounter));
+    IrValue* previous = bufferPreviousValue(inst, memory);
+    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), previous, &exec}, addMemoryInfo(memory, inst.programCounter));
     if (count == 1u) {
         writeRawU32(inst.destination, IrU32(loaded));
         return true;
@@ -135,6 +146,40 @@ bool TranslationContext::bufferLoadFormatD16(const RdnaInstruction& inst) {
         }
     }
     return true;
+}
+
+IrValue* TranslationContext::bufferPreviousValue(const RdnaInstruction& inst, const MemoryInfo& memory) {
+    if (!memory.d16) {
+        if (memory.dataDwords <= 1u) return readOperand(inst.destination, IrType::U32);
+        std::array<IrValue*, 4> previous{};
+        for (std::uint32_t component = 0u; component < memory.dataDwords; ++component) {
+            previous[component] = readOperand(offsetOperand(inst.destination, component), IrType::U32);
+        }
+        switch (memory.dataDwords) {
+        case 2u:
+            return &ir.Emit(IrOpcode::CompositeConstructU32x2, IrType::U32x2, {previous[0], previous[1]});
+        case 3u:
+            return &ir.Emit(IrOpcode::CompositeConstructU32x3, IrType::U32x3, {previous[0], previous[1], previous[2]});
+        default:
+            return &ir.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {previous[0], previous[1], previous[2], previous[3]});
+        }
+    }
+    if (memory.dataDwords <= 1u) return readOperand(inst.destination, IrType::U32);
+    std::array<IrValue*, 4> halves{};
+    for (std::uint32_t half = 0u; half < memory.dataDwords; ++half) {
+        IrValue& word = *readOperand(plainOperand(offsetOperand(inst.destination, half / 2u)), IrType::U32);
+        halves[half] = half % 2u == 0u
+            ? &ir.BitwiseAnd(word, ir.Constant(0xffffu))
+            : &ir.ShiftRightLogical(word, ir.Constant(16u));
+    }
+    switch (memory.dataDwords) {
+    case 2u:
+        return &ir.Emit(IrOpcode::CompositeConstructU32x2, IrType::U32x2, {halves[0], halves[1]});
+    case 3u:
+        return &ir.Emit(IrOpcode::CompositeConstructU32x3, IrType::U32x3, {halves[0], halves[1], halves[2]});
+    default:
+        return &ir.Emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {halves[0], halves[1], halves[2], halves[3]});
+    }
 }
 
 bool TranslationContext::bufferStoreFormatD16(const RdnaInstruction& inst) {

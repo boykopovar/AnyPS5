@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 
 namespace ShaderRecompiler {
 
@@ -535,11 +536,12 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         const auto& buffer = info.buffers[index];
         const auto fields = BufferSpecializationFields(descriptor);
         const auto format = (fields.word3 >> 12u) & 0x7fu;
-        if (buffer.descriptorFormatted && format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) fail("buffer specialization has an unsupported format");
+        const bool discardedType = !GcnGuestShaders() && ((fields.word3 >> 30u) & 0x3u) != 0u;
+        if (!discardedType && buffer.descriptorFormatted && format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) fail("buffer specialization has an unsupported format");
         const auto misalignment = fields.misalignment;
         auto alignment = static_cast<std::uint32_t>(buffer.typedAlignment);
-        if (buffer.descriptorFormatted && format != 0u) alignment = std::max(alignment, std::min(GetFormatInfo(static_cast<IrBufferFormat>(format)).byteSize, 4u));
-        if (alignment == 0u || misalignment % alignment != 0u) fail("is a formatted buffer access through a V# whose base is not aligned to its element");
+        if (!discardedType && buffer.descriptorFormatted && format != 0u) alignment = std::max(alignment, std::min(GetFormatInfo(static_cast<IrBufferFormat>(format)).byteSize, 4u));
+        if (!discardedType && (alignment == 0u || misalignment % alignment != 0u)) fail("is a formatted buffer access through a V# whose base is not aligned to its element");
         const bool compute = stage == IrShaderStage::Compute;
         const bool runtimeStride = PipelineSpecialization::RuntimeBufferStride(compute);
         const bool runtimeFormat = PipelineSpecialization::RuntimeBufferFormat(compute, buffer.descriptorFormatted || buffer.formattedReadMask != 0u, buffer.formatted, !buffer.written && !buffer.atomic);
@@ -554,7 +556,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
             if (!runtimeAlignment) plan.specialization.push_back({first + 2u, fields.tail});
             if (!runtimeAlignment) plan.specialization.push_back({first + 3u, misalignment});
         }
-        if (buffer.formattedReadMask != 0u) {
+        if (buffer.formattedReadMask != 0u && !discardedType) {
             for (std::uint32_t component = 0; component < 4u; ++component) {
                 if ((buffer.formattedReadMask & (1u << component)) == 0u) continue;
                 const auto selector = (fields.word3 >> (component * 3u)) & 7u;
@@ -675,6 +677,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         if (physical.role == DescriptorRole::GuestBuffers) {
             for (const auto resource : compact.resources) {
                 const auto& buffer = info.buffers.at(resource);
+                const auto& descriptor = snapshot.buffers.at(resource);
+                if (buffer.lds && !GcnGuestShaders() && ((descriptor.dwords[3] >> 30u) & 3u) != 0u) fail("buffer descriptor uses an unsupported type for an LDS-target load");
                 physical.bufferAtomic.push_back(buffer.atomic);
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);

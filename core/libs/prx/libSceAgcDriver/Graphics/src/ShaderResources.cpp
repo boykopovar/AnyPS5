@@ -59,6 +59,7 @@
 #include <unordered_set>
 #include <utility>
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #ifdef _WIN32
 #include "prx/libSceAgcDriver/Execution/include/HostMemorySplit.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -6439,7 +6440,12 @@ static std::uint64_t ReadBoundBytes(const ShaderRecompiler::DescriptorBinding& b
 std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent, std::uint32_t readBound) {
     Require(words.size() == 4, "buffer descriptor must contain four DWORDs");
     const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1] & ~0x40000000u, words[2], words[3]}};
-    Require(descriptor.Type() == 0u, "buffer descriptor uses an unsupported type");
+    const bool discardedType = !ShaderRecompiler::GcnGuestShaders() && (descriptor.Type() == 2u || descriptor.Type() == 3u);
+    Require(descriptor.Type() == 0u || (discardedType && read && !written && !atomic), "buffer descriptor uses an unsupported type");
+    if (discardedType) {
+        allocations.push_back({0, EmptyBufferBytes, false, nullptr, ShaderRecompiler::DescriptorRole::GuestBuffers, false});
+        return allocations.size() - 1;
+    }
     const auto address = descriptor.Base48();
     const auto declaredBytes = guestBufferBytes(words);
     const auto byteSize = ReadBoundBytes(declaredBytes, written, atomic, readBound);
