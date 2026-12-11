@@ -253,7 +253,7 @@ int APS5_VABI getc_unlocked_nid_postfix(FileStream* stream) {
     stream->KeepDirectoryReadError(result == -1);
     return result;
 }
-int APS5_VABI __srget_nid_postfix(FileStream* stream) { return getc_unlocked_nid_postfix(stream); }
+int APS5_VABI __srget_nid_postfix(FileStream* stream) { return fgetc_nid_postfix(stream); }
 int APS5_VABI getchar_nid_postfix() { return fgetc_nid_postfix(__stdinp_nid_postfix); }
 char* APS5_VABI gets_nid_postfix(char* buffer) {
     if (buffer == nullptr) throw std::invalid_argument("gets: null buffer");
