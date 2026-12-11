@@ -356,6 +356,17 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
     if (!readable)
         GuestFault_nid_no_patch(__func__);
     const auto deadline = XtimePoint(wanted, "_Mtx_timedlock");
+    if (!__atomic_load_n(handle, __ATOMIC_ACQUIRE)) {
+        const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
+        if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
+            auto* created = new (std::nothrow) DinkumwareMutex();
+            if (!created)
+                return threadNomem;
+            void* expected = nullptr;
+            if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                delete created;
+        }
+    }
     auto* mutex = ResolveMutex(handle, "_Mtx_timedlock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {

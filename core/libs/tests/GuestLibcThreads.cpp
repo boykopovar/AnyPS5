@@ -185,7 +185,9 @@ static void TimedMutex() {
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
 
     void* empty = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Mtx_timedlock_nid_postfix(&empty, &future); });
+    Require(_Mtx_timedlock_nid_postfix(&empty, &future) == success && empty != nullptr);
+    Require(_Mtx_unlock_nid_postfix(&empty) == success);
+    _Mtx_destroy_nid_postfix(&empty);
     RequireThrows<std::runtime_error>([&] { _Mtx_timedlock_nid_postfix(nullptr, &future); });
     RequireThrows<std::runtime_error>([&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); });
     _Mtx_destroy_nid_postfix(&mutex);

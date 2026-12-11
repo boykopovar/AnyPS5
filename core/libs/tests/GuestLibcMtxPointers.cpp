@@ -23,6 +23,8 @@ static void Require(bool condition) {
 }
 
 constexpr int plain = 0x01;
+constexpr int timedOut = 2;
+constexpr int busy = 3;
 
 template <typename Call>
 static bool Faults(Call call) {
@@ -102,6 +104,17 @@ int main(int argc, char** argv) {
     if (selected(4)) Require(Faults([&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); }));
     if (selected(5)) Require(Faults([&] { _Mtx_destroy_nid_postfix(nullptr); }));
     if (selected(6)) Require(Faults([&] { _Mtx_timedlock_nid_postfix(nullptr, &target); }));
+
+    if (selected(7)) {
+        void* lazy = nullptr;
+        Require(_Mtx_timedlock_nid_postfix(&lazy, &target) == 0 && lazy != nullptr);
+        Require(_Mtx_timedlock_nid_postfix(&lazy, &target) == timedOut);
+        Require(_Mtx_trylock_nid_postfix(&lazy) == busy);
+        Require(_Mtx_unlock_nid_postfix(&lazy) == 0);
+        Require(_Mtx_trylock_nid_postfix(&lazy) == 0);
+        Require(_Mtx_unlock_nid_postfix(&lazy) == 0);
+        _Mtx_destroy_nid_postfix(&lazy);
+    }
 
     _Mtx_destroy_nid_postfix(&mutex);
     Require(mutex != original);
