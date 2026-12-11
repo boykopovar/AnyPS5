@@ -296,9 +296,9 @@ int main(int argc, char** argv) {
         } else {
             check(EmptySkipped("a settled indirect draw with no vertices", {0u, 1u, 0u, 0u}), "a settled indirect draw with no vertices");
             check(EmptySkipped("a settled indirect draw with no instances", {3u, 0u, 0u, 0u}), "a settled indirect draw with no instances");
-            check(Drawn("a settled indirect draw of one triangle", Producer::None, {3u, 1u, 0u, 0u}, {}, false), "a settled indirect draw of one triangle");
             check(Drawn("an indirect draw whose empty record an address-based dispatch rewrites", Producer::Address, {0u, 0u, 0u, 0u}, {3u, 1u, 0u, 0u}, true), "an indirect draw whose empty record an address-based dispatch rewrites");
             check(Drawn("an indirect draw whose empty record a buffer store rewrites", Producer::Buffer, {0u, 0u, 0u, 0u}, {3u, 1u, 0u, 0u}, true), "an indirect draw whose empty record a buffer store rewrites");
+            check(Drawn("a settled indirect draw of one triangle", Producer::None, {3u, 1u, 0u, 0u}, {}, false), "a settled indirect draw of one triangle");
         }
         for (const auto& failure : failures) std::cerr << failure << '\n';
         AgcDriverShutdown_nid_postfix();
