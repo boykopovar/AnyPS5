@@ -19,7 +19,7 @@ void PutEngineError(int reason) {
 }
 
 int RequireNoEngine(const void* engine, const char* function) {
-    if (engine != nullptr) NotImplemented_nid_no_patch(function);
+    if (engine != nullptr) throw std::invalid_argument(function);
     PutEngineError(PassedNullParameter);
     return 0;
 }
@@ -84,8 +84,7 @@ void* APS5_VABI ENGINE_load_private_key_nid_postfix(void* engine, const char*, v
 int APS5_VABI ENGINE_set_default_nid_postfix(void* engine, unsigned int flags) {
     if ((flags & EngineMethodDefaultMask) == 0u) return 1;
     if (engine == nullptr) throw std::invalid_argument(std::string(__func__) + ": null engine");
-    NotImplemented_nid_no_patch("ENGINE_set_default of an ENGINE, which this library cannot create");
-    return 0;
+    throw std::invalid_argument("ENGINE_set_default of an ENGINE, which this library cannot create");
 }
 
 }

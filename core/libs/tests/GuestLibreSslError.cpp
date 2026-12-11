@@ -195,13 +195,13 @@ int main() {
     Require(ENGINE_load_private_key_nid_postfix(nullptr, "key", nullptr, nullptr) == nullptr, "a null engine loads a key");
     Require(ERR_get_error_nid_postfix() == nullEngine, "ENGINE_load_private_key of null pushes ERR_R_PASSED_NULL_PARAMETER");
     Require(ERR_get_error_nid_postfix() == 0, "each call pushes one error");
-    RequireThrows([&] { ENGINE_get_next_nid_postfix(&notAnEngine); }, "ENGINE_get_next of a pointer that is no engine");
-    RequireThrows([&] { ENGINE_init_nid_postfix(&notAnEngine); }, "ENGINE_init of a pointer that is no engine");
-    RequireThrows([&] { ENGINE_finish_nid_postfix(&notAnEngine); }, "ENGINE_finish of a pointer that is no engine");
-    RequireThrows([&] { ENGINE_free_nid_postfix(&notAnEngine); }, "ENGINE_free of a pointer that is no engine");
-    RequireThrows([&] { ENGINE_ctrl_nid_postfix(&notAnEngine, 1, 0, nullptr, nullptr); }, "ENGINE_ctrl of a pointer that is no engine");
-    RequireThrows([&] { ENGINE_ctrl_cmd_nid_postfix(&notAnEngine, "SO_PATH", 0, nullptr, nullptr, 1); }, "ENGINE_ctrl_cmd of a pointer that is no engine");
-    RequireThrows([&] { ENGINE_load_private_key_nid_postfix(&notAnEngine, "key", nullptr, nullptr); }, "ENGINE_load_private_key of a pointer that is no engine");
+    RequireThrowsInvalidArgument([&] { ENGINE_get_next_nid_postfix(&notAnEngine); }, "ENGINE_get_next of a pointer that is no engine");
+    RequireThrowsInvalidArgument([&] { ENGINE_init_nid_postfix(&notAnEngine); }, "ENGINE_init of a pointer that is no engine");
+    RequireThrowsInvalidArgument([&] { ENGINE_finish_nid_postfix(&notAnEngine); }, "ENGINE_finish of a pointer that is no engine");
+    RequireThrowsInvalidArgument([&] { ENGINE_free_nid_postfix(&notAnEngine); }, "ENGINE_free of a pointer that is no engine");
+    RequireThrowsInvalidArgument([&] { ENGINE_ctrl_nid_postfix(&notAnEngine, 1, 0, nullptr, nullptr); }, "ENGINE_ctrl of a pointer that is no engine");
+    RequireThrowsInvalidArgument([&] { ENGINE_ctrl_cmd_nid_postfix(&notAnEngine, "SO_PATH", 0, nullptr, nullptr, 1); }, "ENGINE_ctrl_cmd of a pointer that is no engine");
+    RequireThrowsInvalidArgument([&] { ENGINE_load_private_key_nid_postfix(&notAnEngine, "key", nullptr, nullptr); }, "ENGINE_load_private_key of a pointer that is no engine");
     Require(ERR_peek_error_nid_postfix() == 0, "a refused engine pushes no error");
 
     static_assert(std::is_same_v<decltype(ENGINE_get_id_nid_postfix(nullptr)), const char*>);
@@ -255,12 +255,12 @@ int main() {
             Require(ENGINE_set_default_nid_postfix(&notAnEngine, flag) == 1, "ENGINE_set_default ignores non-2.5.4 flag bit on non-null engine");
         } else {
             RequireThrowsInvalidArgument([&] { ENGINE_set_default_nid_postfix(nullptr, flag); }, "ENGINE_set_default throws invalid_argument for active bit on null engine");
-            RequireThrows([&] { ENGINE_set_default_nid_postfix(&notAnEngine, flag); }, "ENGINE_set_default throws for active bit on non-null engine");
+            RequireThrowsInvalidArgument([&] { ENGINE_set_default_nid_postfix(&notAnEngine, flag); }, "ENGINE_set_default throws for active bit on non-null engine");
         }
     }
     for (unsigned int flags : {0x06FFu, 0xFFFFu, 0xFFFFFFFFu}) {
         RequireThrowsInvalidArgument([&] { ENGINE_set_default_nid_postfix(nullptr, flags); }, "ENGINE_set_default throws invalid_argument for combined flags on null engine");
-        RequireThrows([&] { ENGINE_set_default_nid_postfix(&notAnEngine, flags); }, "ENGINE_set_default throws for combined flags on non-null engine");
+        RequireThrowsInvalidArgument([&] { ENGINE_set_default_nid_postfix(&notAnEngine, flags); }, "ENGINE_set_default throws for combined flags on non-null engine");
     }
     Require(ERR_peek_error_nid_postfix() == 0, "ENGINE_set_default pushes no error");
 

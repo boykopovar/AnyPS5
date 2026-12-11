@@ -381,7 +381,7 @@ int APS5_VABI EVP_CipherInit_ex_nid_postfix(LibreSslEvpCipherCtx* ctx, const Lib
     const auto* current = LoadField<const LibreSslEvpCipher*>(ctx, CipherField, __func__);
     const bool engineCipher = LoadField<void*>(ctx, EngineField, __func__) && current && (!cipher || LoadCipher(cipher, __func__).nid == LoadCipher(current, __func__).nid);
     if (!engineCipher && cipher) {
-        if (engine) NotImplemented_nid_no_patch("EVP_CipherInit_ex: ENGINE implementation");
+        if (engine) throw std::invalid_argument("EVP_CipherInit_ex: an ENGINE, which this library cannot create");
         const auto requested = LoadCipher(cipher, __func__);
         if (current) {
             const auto flags = LoadField<std::uint64_t>(ctx, FlagsField, __func__);

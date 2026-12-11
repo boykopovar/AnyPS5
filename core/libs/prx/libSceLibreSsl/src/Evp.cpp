@@ -315,7 +315,7 @@ template<class TContext> TContext& RequireContext(TContext* context, const char*
 }
 
 void RequireNoEngineOrKey(const EvpMdContext& context, const char* function) {
-    if (context.engine) NotImplemented_nid_no_patch((std::string(function) + ": ENGINE").c_str());
+    if (context.engine) throw std::invalid_argument(std::string(function) + ": an ENGINE, which this library cannot create");
 }
 
 void ReleaseData(EvpMdContext& context) {
@@ -336,7 +336,7 @@ int CleanupContext(EvpMdContext& context, const char* function) {
 
 int DigestInit(EvpMdContext& context, const EvpMd* type, void* engine, const char* function) {
     RequireNoEngineOrKey(context, function);
-    if (engine) NotImplemented_nid_no_patch((std::string(function) + ": ENGINE").c_str());
+    if (engine) throw std::invalid_argument(std::string(function) + ": an ENGINE, which this library cannot create");
     context.flags &= ~FlagCleaned;
     if (!type) {
         if (!context.digest) return Fail(NoDigestSet);

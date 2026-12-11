@@ -398,6 +398,18 @@ static int Process(unsigned char* context, Update update, Final final, const Byt
     return result;
 }
 
+static void TestForeignEngine() {
+    int notAnEngine = 0;
+    for (int encrypt : {1, 0}) {
+        auto cipher = XorBlockCipher();
+        unsigned char context[ContextBytes] {};
+        bool refused = false;
+        try { EVP_CipherInit_ex_nid_postfix(Context(context), EvpCipher(&cipher), &notAnEngine, XorKey, nullptr, encrypt); }
+        catch (const std::invalid_argument& error) { refused = std::string(error.what()).find("which this library cannot create") != std::string::npos; }
+        Require(refused && Load<const Cipher*>(context, CipherOffset) == nullptr);
+    }
+}
+
 static void TestPadding() {
     const auto cipher = XorBlockCipher();
     for (std::size_t length : {0, 1, 15, 16, 17, 31, 32, 33, 48}) {
@@ -1638,5 +1650,6 @@ int main() {
     TestEvpCleanup();
     TestInPlaceOverlapAndDecryptFailure();
     TestGuestPointers();
+    TestForeignEngine();
     return 0;
 }

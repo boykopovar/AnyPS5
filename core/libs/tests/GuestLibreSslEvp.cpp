@@ -61,6 +61,14 @@ template<typename TAction> static void RequireFault(TAction action, const char* 
     Require(false, location);
 }
 
+template<typename TAction> static void RequireForeignEngine(TAction action, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::invalid_argument& error) {
+        Require(std::string(error.what()).find("which this library cannot create") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
 static void RequireQueued(std::uint64_t reason, std::source_location location = std::source_location::current()) {
     Require(ERR_get_error_nid_postfix() == (6u << 24 | 0xfffu << 12 | reason), location);
     Require(ERR_get_error_nid_postfix() == 0, location);
@@ -752,5 +760,20 @@ int main() {
     OneShotCleanup();
     TestMdCtxCopy();
     TestGuestPointers();
+    int notAnEngine = 0;
+    EvpMdContext engineContext{};
+    EVP_MD_CTX_init_nid_postfix(&engineContext);
+    RequireForeignEngine([&] { EVP_DigestInit_ex_nid_postfix(&engineContext, sha256, &notAnEngine); });
+    std::array<unsigned char, 32> engineDigest{};
+    std::uint32_t engineDigestSize = 0;
+    RequireForeignEngine([&] { EVP_Digest_nid_postfix("abc", 3, engineDigest.data(), &engineDigestSize, sha256, &notAnEngine); });
+    engineContext.engine = &notAnEngine;
+    RequireForeignEngine([&] { EVP_MD_CTX_cleanup_nid_postfix(&engineContext); });
+    RequireForeignEngine([&] { EVP_DigestInit_ex_nid_postfix(&engineContext, sha256, nullptr); });
+    HmacContext engineHmac{};
+    HMAC_CTX_init_nid_postfix(&engineHmac);
+    RequireForeignEngine([&] { HMAC_Init_ex_nid_postfix(&engineHmac, "key", 3, sha256, &notAnEngine); });
+    HMAC_CTX_cleanup_nid_postfix(&engineHmac);
+    Require(liveBlocks == 0);
     return 0;
 }
