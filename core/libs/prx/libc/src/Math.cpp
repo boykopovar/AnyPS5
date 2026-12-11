@@ -28,6 +28,18 @@
  * is preserved.
  * ====================================================
  */
+/* Derived from FreeBSD lib/msun/src/e_expf.c (release/11.4.0); lib/msun/src/s_log1pf.c (release/11.4.0) */
+/* Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com. */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
 /* Derived from FreeBSD lib/msun/src/s_cbrt.c (release/11.4.0) */
 /*
  * ====================================================
@@ -4699,11 +4711,6 @@ double APS5_VABI __powidf2_nid_postfix(double base, int exponent) {
         base *= base;
     }
     return reciprocal ? 1.0 / result : result;
-}
-float APS5_VABI expf_nid_postfix(float x) {
-    const float result = std::exp(x);
-    if (std::isfinite(x) && (std::isinf(result) || result == 0.0f)) errno = ERANGE;
-    return result;
 }
 static float LogfMsun(float x, bool fused) {
     const float ln2_hi = static_cast<float>(6.9313812256e-01);
