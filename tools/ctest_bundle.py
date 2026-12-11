@@ -24,7 +24,8 @@ def source_identity(root):
         for key, revision in (("head", "HEAD"), ("tree", "HEAD^{tree}")):
             command = subprocess.run(
                 ["git", "-C", str(root), "rev-parse", "--verify", revision],
-                capture_output=True, text=True, timeout=10, check=True)
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=10, check=True)
             value = command.stdout.strip()
             if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
                 raise ValueError("invalid Git object identity")
