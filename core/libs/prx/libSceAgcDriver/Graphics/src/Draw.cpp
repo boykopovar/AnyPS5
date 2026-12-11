@@ -56,6 +56,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <type_traits>
 #include <utility>
@@ -566,6 +567,7 @@ enum class CmaskState { Expanded, Cleared, Partial };
 struct CmaskProof {
     std::size_t bytes = 0;
     std::uint64_t generation = 0;
+    std::uint64_t tiles = 0;
 };
 
 AgcDriver::Mutex& cmaskProofMutex() {
@@ -578,17 +580,17 @@ std::unordered_map<std::uint64_t, CmaskProof>& cmaskProofs() {
     return proofs;
 }
 
-bool cmaskProved(std::uint64_t address, std::size_t bytes) {
+bool cmaskProved(std::uint64_t address, std::size_t bytes, std::uint64_t tiles = 0) {
     if (GuestMemory::CollectWrites(address, bytes) == 0) return false;
     std::lock_guard lock(cmaskProofMutex());
     const auto found = cmaskProofs().find(address);
-    return found != cmaskProofs().end() && found->second.bytes == bytes && !GuestMemory::StoredOver(address, bytes, found->second.generation);
+    return found != cmaskProofs().end() && found->second.bytes == bytes && (found->second.tiles == 0 || found->second.tiles == tiles) && !GuestMemory::StoredOver(address, bytes, found->second.generation);
 }
 
-void proveCmask(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+void proveCmask(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t tiles = 0) {
     std::lock_guard lock(cmaskProofMutex());
     if (generation == 0) cmaskProofs().erase(address);
-    else cmaskProofs()[address] = {bytes, generation};
+    else cmaskProofs()[address] = {bytes, generation, tiles};
 }
 
 void requireCmaskCodes(std::uint32_t codes) {
@@ -621,7 +623,7 @@ CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::v
     if (color.coverageSamples > color.samples) {
         for (std::uint32_t tileY = 0; tileY < layout.TilesY(); ++tileY) {
             for (std::uint32_t tileX = 0; tileX < layout.TilesX(); ++tileX) {
-                const auto nibble = layout.Nibble(tileX, tileY);
+                const auto nibble = layout.Nibble(tileX, tileY, color.cmaskSlice);
                 const auto code = (std::to_integer<std::uint32_t>(mask[nibble / 2u]) >> ((nibble % 2u) * 4u)) & 0xfu;
                 if (code != 0u && (code >> 2u) != 3u) {
                     char text[128];
@@ -635,7 +637,7 @@ CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::v
     if (uniform(std::byte{0})) return CmaskState::Cleared;
     for (std::uint32_t tileY = 0; tileY < layout.TilesY(); ++tileY) {
         for (std::uint32_t tileX = 0; tileX < layout.TilesX(); ++tileX) {
-            const auto nibble = layout.Nibble(tileX, tileY);
+            const auto nibble = layout.Nibble(tileX, tileY, color.cmaskSlice);
             const auto code = (std::to_integer<std::uint32_t>(mask[nibble / 2u]) >> ((nibble % 2u) * 4u)) & 0xfu;
             if (code == 0u) cleared.push_back(tileY * layout.TilesX() + tileX);
         }
@@ -645,15 +647,14 @@ CmaskState readCmask(const ColorTarget& color, const CmaskLayout& layout, std::v
     return CmaskState::Partial;
 }
 
-void storeCmaskClearTexels(const ColorTarget& color, const CmaskLayout& layout, const std::vector<std::uint32_t>* tiles, const std::array<std::byte, 16>& texel) {
+void storeCmaskClearTexels(const ColorTarget& color, const ColorTargetLayout& surface, std::uint32_t tilesX, std::uint32_t tilesY, const std::vector<std::uint32_t>* tiles, const std::array<std::byte, 16>& texel) {
     StorageTexture::FlushPending(color.address, color.bytes, nullptr, "fast-clear materialization");
-    const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes);
     Require(surface.Bytes() == color.bytes, "CMASK fast clear over a color target whose layout differs from its surface");
     std::vector<std::byte> texels(surface.Bytes());
     GuestMemory::Read(color.address, texels, surface.Alignment());
     const auto fill = [&](std::uint32_t tile) {
-        const auto x0 = (tile % layout.TilesX()) * 8u;
-        const auto y0 = (tile / layout.TilesX()) * 8u;
+        const auto x0 = (tile % tilesX) * 8u;
+        const auto y0 = (tile / tilesX) * 8u;
         for (auto y = y0; y < std::min(y0 + 8u, color.extent.height); ++y) {
             for (auto x = x0; x < std::min(x0 + 8u, color.extent.width); ++x) std::memcpy(texels.data() + surface.Offset(x, y), texel.data(), color.elementBytes);
         }
@@ -661,7 +662,7 @@ void storeCmaskClearTexels(const ColorTarget& color, const CmaskLayout& layout, 
     if (tiles != nullptr) {
         for (const auto tile : *tiles) fill(tile);
     } else {
-        for (std::uint32_t tile = 0; tile < layout.TilesX() * layout.TilesY(); ++tile) fill(tile);
+        for (std::uint32_t tile = 0; tile < tilesX * tilesY; ++tile) fill(tile);
     }
     GuestMemory::Write(color.address, texels, surface.Alignment());
 }
@@ -672,40 +673,91 @@ void recordCmaskClear(const Context& context, Recorder& recorder, const HostImpo
     StorageTexture::FlushPending(address, bytes, nullptr, "fast-clear materialization");
     if (AnyShadowedOverlaps(address, bytes)) PublishShadow(address, bytes, PublishScope::Whole, PublishReason::Keys);
     recorder.FlushKeyStoresOverlapping(address, bytes);
-    const auto commands = recorder.Commands();
+    const auto commands = recorder.Commands(PassBreak::Metadata);
     if (resident != nullptr && !resident->Cached()) recorder.KeepBytes(resident.get(), static_cast<std::size_t>(resident->BudgetBytes()));
     recorder.Keep(resident);
-    context.detiler->DispatchCmaskClear(commands, import.buffer, HostImportOffset(import, address), bytes, view, color.extent.width, color.extent.height, color.elementBytes, color.clearWords, color.dccAddress == 0);
+    context.detiler->DispatchCmaskClear(commands, import.buffer, HostImportOffset(import, address), bytes, view, color.extent.width, color.extent.height, color.elementBytes, color.clearWords, color.dccAddress == 0, color.cmaskSlice);
     recorder.NotePendingWrite(address, bytes);
     proveCmask(address, bytes, GuestMemory::MarkWritten(address, bytes));
 }
 
+bool gcnCmaskTileCleared(std::uint32_t code, bool oneFragment) {
+    if (code == 0u) return true;
+    if ((code >> 2u) == 3u) return false;
+    if (!oneFragment && (code >> 2u) == 0u) return true;
+    char text[128];
+    std::snprintf(text, sizeof(text), "AGC graphics: CMASK code 0x%x of a %s GCN color target is not implemented", code, oneFragment ? "one-fragment" : "single-sample");
+    throw std::runtime_error(text);
+}
+
+bool gcnCmaskTileOrdered(const ColorTarget& color, const GcnCmaskLayout& layout) {
+    return (color.tileMode == ColorTileMode::GcnThin2D || color.tileMode == ColorTileMode::GcnDisplay2D) && !color.cmaskLinear && layout.Bytes() <= color.cmaskBytes;
+}
+
+std::uint64_t cmaskTileSet(const ColorTarget& color) {
+    if (!ColorTileModeIsGcn(color.tileMode) || !gcnCmaskTileOrdered(color, GcnCmaskLayout(color.extent.width, color.extent.height))) return 0;
+    return (std::uint64_t{color.extent.width} << 32u) | color.extent.height;
+}
+
+std::vector<std::uint32_t> gcnCmaskClearedTiles(const GcnCmaskLayout& layout, std::span<const std::byte> mask, bool oneFragment) {
+    std::vector<std::uint32_t> cleared;
+    for (std::uint32_t tileY = 0; tileY < layout.TilesY(); ++tileY) {
+        for (std::uint32_t tileX = 0; tileX < layout.TilesX(); ++tileX) {
+            const auto nibble = layout.Nibble(tileX, tileY);
+            const auto code = (std::to_integer<std::uint32_t>(mask[nibble / 2u]) >> ((nibble % 2u) * 4u)) & 0xfu;
+            if (gcnCmaskTileCleared(code, oneFragment)) cleared.push_back(tileY * layout.TilesX() + tileX);
+        }
+    }
+    return cleared;
+}
+
+std::vector<std::byte> expandGcnCmaskTiles(const GcnCmaskLayout& layout, std::vector<std::byte> mask, const std::vector<std::uint32_t>& cleared) {
+    for (const auto tile : cleared) {
+        const auto nibble = layout.Nibble(tile % layout.TilesX(), tile / layout.TilesX());
+        mask[nibble / 2u] |= static_cast<std::byte>(0xfu << ((nibble % 2u) * 4u));
+    }
+    return mask;
+}
+
 bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     constexpr std::size_t cmaskAlignment = 128;
+    const GcnCmaskLayout layout(color.extent.width, color.extent.height);
+    const bool ordered = gcnCmaskTileOrdered(color, layout);
     const auto bytes = color.cmaskBytes;
-    if (cmaskProved(color.cmaskAddress, bytes)) return false;
+    const auto tileSet = cmaskTileSet(color);
+    if (cmaskProved(color.cmaskAddress, bytes, tileSet)) return false;
     const auto collected = GuestMemory::CollectWrites(color.cmaskAddress, bytes);
     const auto mask = readCmaskBytes(color.cmaskAddress, bytes, cmaskAlignment);
     const bool oneFragment = color.coverageSamples > color.samples;
+    std::vector<std::uint32_t> cleared;
     std::size_t clearedTiles = 0;
-    for (const auto entry : mask) {
-        for (const auto shift : {0u, 4u}) {
-            const auto code = (std::to_integer<std::uint32_t>(entry) >> shift) & 0xfu;
-            if (code == 0u) {
-                ++clearedTiles;
-            } else if (oneFragment && (code >> 2u) != 3u) {
-                char text[128];
-                std::snprintf(text, sizeof(text), "AGC graphics: CMASK code 0x%x of a one-fragment GCN color target is not implemented", code);
-                throw std::runtime_error(text);
+    std::size_t tiles = mask.size() * 2u;
+    if (ordered) {
+        cleared = gcnCmaskClearedTiles(layout, mask, oneFragment);
+        clearedTiles = cleared.size();
+        tiles = static_cast<std::size_t>(layout.TilesX()) * layout.TilesY();
+    } else {
+        for (const auto entry : mask) {
+            for (const auto shift : {0u, 4u}) {
+                if (gcnCmaskTileCleared((std::to_integer<std::uint32_t>(entry) >> shift) & 0xfu, oneFragment)) ++clearedTiles;
             }
         }
     }
     if (clearedTiles == 0) {
-        proveCmask(color.cmaskAddress, bytes, collected);
+        proveCmask(color.cmaskAddress, bytes, collected, tileSet);
         return false;
     }
-    Require(clearedTiles == mask.size() * 2u, "a GCN CMASK that fast clears only some tiles of its color target is not implemented (the GCN CMASK tile order is not modeled)");
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
+    const auto expanded = ordered ? expandGcnCmaskTiles(layout, mask, cleared) : std::vector<std::byte>(bytes, std::byte{0xff});
+    if (clearedTiles != tiles) {
+        Require(ordered, "a GCN CMASK that fast clears only some tiles of a color target that is not 2D tiled, through a linear CMASK (CB_COLOR_INFO CMASK_IS_LINEAR), or with a CMASK_SLICE smaller than addrlib's padded CMASK is not implemented");
+        const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes, color.pipeBankXor);
+        storeCmaskClearTexels(color, surface, layout.TilesX(), layout.TilesY(), &cleared, texel);
+        if (resident != nullptr) resident->Refresh();
+        GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
+        proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes), tileSet);
+        return false;
+    }
     const char* refusal = nullptr;
     const bool filled = color.mipCount == 1 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
     if (!filled) {
@@ -717,13 +769,12 @@ bool materializeGcnCmaskClear(const ColorTarget& color, const std::shared_ptr<St
         GuestMemory::Write(color.address, texels, surface.Alignment());
         if (resident != nullptr) resident->Refresh();
     }
-    const std::vector<std::byte> expanded(bytes, std::byte{0xff});
     GuestMemory::Write(color.cmaskAddress, expanded, cmaskAlignment);
-    proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+    proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes), tileSet);
     return filled;
 }
 
-bool materializeCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
+bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     if (color.cmaskAddress == 0) return false;
     if (ColorTileModeIsGcn(color.tileMode)) return materializeGcnCmaskClear(color, resident);
     if (context.detiler != nullptr) requireCmaskCodes(context.detiler->CmaskErrors());
@@ -754,14 +805,32 @@ bool materializeCmaskClear(const Context& context, const ColorTarget& color, con
     Require(color.dccAddress == 0, "CMASK fast clear of a DCC color target, whose clear belongs in its DCC keys");
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
-    const bool filled = state == CmaskState::Cleared && color.mipCount == 1 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
+    const bool filled = state == CmaskState::Cleared && color.mipCount == 1 && color.arrayLastSlice == 0 && resident != nullptr && clearToTexel(*resident, texel, color.elementBytes, refusal);
     if (!filled) {
-        storeCmaskClearTexels(color, layout, state == CmaskState::Cleared ? nullptr : &cleared, texel);
+        const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes, color.pipeBankXor);
+        storeCmaskClearTexels(color, surface, layout.TilesX(), layout.TilesY(), state == CmaskState::Cleared ? nullptr : &cleared, texel);
         if (resident != nullptr) resident->Refresh();
     }
     const std::vector<std::byte> expanded(bytes, std::byte{0xff});
     GuestMemory::Write(color.cmaskAddress, expanded, CmaskLayout::Alignment);
     proveCmask(color.cmaskAddress, bytes, GuestMemory::CollectWrites(color.cmaskAddress, bytes));
+    return filled;
+}
+
+bool materializeCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
+    if (color.cmaskAddress == 0 || color.arrayLastSlice == 0 || color.samples > 1 || ColorTileModeIsGcn(color.tileMode)) return materializeCmaskClearOf(context, color, resident);
+    const auto sliceBytes = ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+    bool filled = false;
+    for (std::uint32_t layer = 0; layer < color.layers; ++layer) {
+        auto one = color;
+        one.layers = 1;
+        one.address += layer * sliceBytes;
+        one.arraySlice += layer;
+        if (ColorTileModeIsXor(color.tileMode)) one.pipeBankXor ^= ColorSliceXor(color, color.arraySlice + layer);
+        one.cmaskAddress += layer * color.cmaskSliceBytes;
+        one.cmaskSlice = color.cmaskSlice + layer;
+        filled = materializeCmaskClearOf(context, one, resident) || filled;
+    }
     return filled;
 }
 
@@ -807,7 +876,7 @@ constexpr std::array<const char*, PhaseCount> DrawPhaseNames{"validate", "vertex
 enum SyncReason : std::size_t { SyncNone, SyncNotResident, SyncNoRecorder, SyncDisabled, SyncCopiedWrites, SyncLease, SyncCount };
 constexpr std::array<const char*, SyncCount> SyncReasonNames{"none", "non-resident target", "no recorder", "disabled", "copied writes", "lease"};
 constexpr std::size_t IndirectPathCount = static_cast<std::size_t>(IndirectDrawPath::Count);
-constexpr std::array<const char*, IndirectPathCount> IndirectDrawPathNames{"gpu-side", "patched SGPR not folded", "fetch offset unknown", "non-vertex path", "GE_INDX_OFFSET", "draw index", "vertex range too large", "feature gap", "pending image results", "pending label or copied write", "not imported", "disabled", "index range not fully readable", "index limit unknown", "records settled", "triangle strip through barycentric patches", "quad list"};
+constexpr std::array<const char*, IndirectPathCount> IndirectDrawPathNames{"gpu-side", "patched SGPR not folded", "fetch offset unknown", "non-vertex path", "GE_INDX_OFFSET", "draw index", "vertex range too large", "feature gap", "pending image results", "pending label or copied write", "not imported", "disabled", "index range not fully readable", "index limit unknown", "records settled", "triangle strip through barycentric patches", "stencil replay", "quad list"};
 
 // What became of one draw, for the totals.
 struct DrawOutcome {
@@ -868,6 +937,8 @@ struct DrawProfile {
     std::uint64_t pagesWalked = 0;
     double lookupUs = 0;
     std::array<double, PhaseCount> totalsUs{};
+    std::array<double, PhaseCount> cumulativeUs{};
+    std::uint64_t cumulativeDraws = 0;
     // The longest single draw's time per phase, and the longest draw: the [lock] line's 'draw'
     // hold max (tens of ms against an average well under a millisecond) needs a phase name.
     std::array<double, PhaseCount> maxUs{};
@@ -984,6 +1055,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
     double drawUs = 0;
     for (std::size_t i = 0; i < PhaseCount; ++i) {
         profile.totalsUs[i] += us[i];
+        profile.cumulativeUs[i] += us[i];
         profile.maxUs[i] = std::max(profile.maxUs[i], us[i]);
         drawUs += us[i];
     }
@@ -1003,6 +1075,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         }
     }
     ++profile.draws;
+    ++profile.cumulativeDraws;
     if (outcome.recorded) ++(outcome.waited ? profile.waited : profile.recorded);
     if (outcome.completion) ++profile.completion;
     if (outcome.passBegun) ++profile.passesBegun;
@@ -1432,7 +1505,9 @@ MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecom
     const auto inputSize = mesh.inputPrimitive == 1 ? 1u : mesh.inputPrimitive == 2 ? 2u : 3u;
     const auto step = mesh.inputPrimitive == 5 || mesh.inputPrimitive == 6 ? 1u : inputSize;
     Require(mesh.primitivesPerGroup != 0, "mesh pipeline groups no primitive (zero primitives per group)");
-    return {indexCount, inputSize, step, mesh.primitivesPerGroup, context.meshLimits.maxMeshWorkGroupCount[0], context.meshLimits.maxMeshWorkGroupCount[1], context.meshLimits.maxMeshWorkGroupTotalCount, 0u};
+    const auto maxGroups = context.meshLimits.maxMeshWorkGroupCount[0];
+    const auto layerStride = std::min(maxGroups, ShaderRecompiler::MeshLayerStrideLimit);
+    return {indexCount, inputSize, step, mesh.primitivesPerGroup, maxGroups, context.meshLimits.maxMeshWorkGroupCount[1], context.meshLimits.maxMeshWorkGroupTotalCount, 0u, context.meshLimits.maxMeshWorkGroupCount[2], layerStride};
 }
 
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& draw) {
@@ -1456,11 +1531,23 @@ MeshArguments ResolveMeshArguments(const Pm4::DrawArguments& record, const MeshA
     const auto first = rules.firstIgnored != 0u ? 0u : record.firstVertexOrIndex;
     const auto effective = first < rules.indexCount ? std::min(record.count, rules.indexCount - first) : 0u;
     std::uint32_t groups = 0;
-    if (effective >= rules.inputSize && record.instances != 0) {
-        groups = (effective - rules.inputSize) / rules.step / rules.primitivesPerGroup + 1u;
-        if (groups > rules.maxGroups || record.instances > rules.maxInstances || groups > rules.maxTotal / record.instances) groups = 0;
+    std::uint32_t layers = 0;
+    if (effective >= rules.inputSize && record.instances != 0 && record.instances <= rules.maxInstances) {
+        const auto totalGroups = (effective - rules.inputSize) / rules.step / rules.primitivesPerGroup + 1u;
+        if (totalGroups <= rules.maxGroups) {
+            if (totalGroups <= rules.maxTotal / record.instances) {
+                groups = totalGroups;
+                layers = 1u;
+            }
+        } else if (rules.layerStride != 0u && rules.maxLayers > 1u) {
+            const auto neededLayers = (totalGroups - 1u) / rules.layerStride + 1u;
+            if (neededLayers <= rules.maxLayers && rules.layerStride <= rules.maxTotal / record.instances / neededLayers) {
+                groups = rules.layerStride;
+                layers = neededLayers;
+            }
+        }
     }
-    return {groups, groups != 0 ? record.instances : 0u, groups != 0 ? 1u : 0u, effective, first};
+    return {groups, groups != 0 ? record.instances : 0u, layers, effective, first};
 }
 
 std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters() {
@@ -1502,6 +1589,43 @@ void CountEmptyIndirectDraw(double readMs) {
     stats.indirectReadUs += readMs * 1000.0;
 }
 
+struct IndirectRecordReads {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, bool> onCpu;
+};
+
+IndirectRecordReads& RecordReads() {
+    static auto* reads = new IndirectRecordReads();
+    return *reads;
+}
+
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu) {
+    if (variant == 0) return;
+    auto& reads = RecordReads();
+    std::lock_guard lock(reads.mutex);
+    reads.onCpu[variant] = onCpu;
+}
+
+bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
+    if (variant == 0) return false;
+    auto& reads = RecordReads();
+    std::lock_guard lock(reads.mutex);
+    const auto found = reads.onCpu.find(variant);
+    return found != reads.onCpu.end() && found->second;
+}
+
+bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0) return false;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
+    if (StorageTexture::AnyPendingOverlaps(ranges)) return true;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+    std::lock_guard lock(GuestMemory::GpuMutex());
+    const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
+    if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;
+    const auto drawWriters = DrawCopiedWriters();
+    return std::any_of(drawWriters->begin(), drawWriters->end(), overlaps);
+}
+
 std::uint64_t EmptyIndirectDrawCount() {
     auto& stats = Profile();
     std::lock_guard lock(stats.mutex);
@@ -1518,6 +1642,60 @@ std::array<std::uint64_t, PassBreakCount> DrawPassBreaks() {
     auto& stats = Profile();
     std::lock_guard lock(stats.mutex);
     return stats.passBreaks;
+}
+
+std::size_t DrawPhaseTotals(std::span<const char*> names, std::span<double> microseconds, std::uint64_t& draws) {
+    const auto phases = std::min<std::size_t>({PhaseCount, names.size(), microseconds.size()});
+    auto& profile = Profile();
+    std::lock_guard lock(profile.mutex);
+    for (std::size_t i = 0; i < phases; ++i) {
+        names[i] = DrawPhaseNames[i];
+        microseconds[i] = profile.cumulativeUs[i];
+    }
+    draws = profile.cumulativeDraws;
+    return phases;
+}
+
+DirectCensusReason ClassifyDirectDraw(const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool primitiveListRestart) {
+    using DescriptorBinding = ShaderRecompiler::DescriptorBinding;
+    using ShaderRecompiler::RecompileResult;
+    using Role = ShaderRecompiler::DescriptorRole;
+    using Shape = ShaderRecompiler::DescriptorImageShape;
+    const auto anyBinding = [&](const auto& test) {
+        return std::ranges::any_of(shaders, [&](const CompiledShader& shader) {
+            return shader.program != nullptr && std::ranges::any_of(shader.program->bindings, [&](const DescriptorBinding& binding) { return test(*shader.program, binding); });
+        });
+    };
+    const auto multisample = [](Shape shape) { return shape == Shape::Image2DMultisample || shape == Shape::Image2DMultisampleArray; };
+    const auto unservedImage = [&](const RecompileResult& program, const DescriptorBinding& binding) {
+        if (binding.role == Role::ImageStorageTable) return true;
+        if (binding.role == Role::ImageTable) return !program.bindlessHeap;
+        if (binding.role != Role::GuestImages) return false;
+        if (binding.kind != ShaderRecompiler::DescriptorKind::SampledImage) return true;
+        return (binding.imageShape.has_value() && multisample(*binding.imageShape)) || std::ranges::any_of(binding.imageShapes, multisample);
+    };
+    const auto writesBeyondTargets = [](const RecompileResult&, const DescriptorBinding& binding) {
+        if (binding.role == Role::Gds) return true;
+        if (binding.role != Role::GuestBuffers) return false;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            if (element >= binding.bufferWritten.size() || binding.bufferWritten[element]) return true;
+        }
+        return false;
+    };
+    const bool listTopology = state.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    if (draw.indirect) return DirectCensusReason::Indirect;
+    if (anyBinding([](const RecompileResult&, const DescriptorBinding& binding) { return binding.role == Role::BdaPagetable; })) return DirectCensusReason::Address;
+    if (anyBinding(unservedImage)) return DirectCensusReason::Image;
+    if (anyBinding(writesBeyondTargets)) return DirectCensusReason::Writes;
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && !shader.program->vertexAttributes.empty(); })) return DirectCensusReason::Fetch;
+    if (state.quadList) return DirectCensusReason::QuadList;
+    if (draw.indexed && state.primitiveRestart && !primitiveListRestart && !state.stages.mesh && listTopology) return DirectCensusReason::Restart;
+    if (state.stages.mesh) return DirectCensusReason::Mesh;
+    return DirectCensusReason::Qualifies;
+}
+
+void CountDirectDraw(DirectCensusReason reason) {
+    PerformanceTrace::Amount(DirectCensusScopeNames[static_cast<std::size_t>(reason)], 1);
 }
 
 void CountDrawSkip(DrawSkip kind, double us) {
@@ -2015,6 +2193,8 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
             plan.meshGroups = grid->groups;
             plan.meshLayers = grid->layers;
             plan.meshLayerStride = grid->layerStride;
+        } else if (state.tessellationCapture == nullptr) {
+            plan.meshLayerStride = std::min(context.meshLimits.maxMeshWorkGroupCount[0], ShaderRecompiler::MeshLayerStrideLimit);
         }
     }
     if (state.stages.tessellation) Require(draw.indexCount % state.stages.tessellation->inputControlPoints == 0, "incomplete tessellation patch");
@@ -2890,6 +3070,24 @@ struct IndirectRecord {
     double readMs = 0;
 };
 
+struct ResolvedIndirectRecord {
+    std::uint32_t count = 0;
+    std::uint32_t instances = 0;
+    std::uint32_t first = 0;
+    std::uint32_t vertexOffset = 0;
+    std::uint32_t firstInstance = 0;
+};
+
+std::optional<ResolvedIndirectRecord> ResolveIndirectRecord(const Pm4::DrawParameters& draw, const DrawInputs& inputs, const Pm4::DrawParameters::IndirectDraw& args, const Pm4::DrawArguments& record) {
+    using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
+    if (record.count == 0 || record.instances == 0) return std::nullopt;
+    const auto firstInstance = args.instanceRule == Rule::InPlace ? record.firstInstance : args.instanceConstant;
+    if (!draw.indexed) return ResolvedIndirectRecord{record.count, record.instances, args.vertexRule == Rule::InPlace ? record.firstVertexOrIndex : args.vertexConstant, 0u, firstInstance};
+    const auto boundCount = inputs.indexCount.value_or(draw.indexCount);
+    if (record.firstVertexOrIndex >= boundCount) return std::nullopt;
+    return ResolvedIndirectRecord{std::min(record.count, boundCount - record.firstVertexOrIndex), record.instances, record.firstVertexOrIndex, args.vertexRule == Rule::InPlace ? record.vertexOffset : args.vertexConstant, firstInstance};
+}
+
 void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameters& draw, DrawInputs& inputs, std::vector<Pm4::DrawArguments>& records) {
     const auto bound = inputs.indexCount.value_or(draw.indexCount);
     const auto raw = inputs.indices->Bytes();
@@ -2988,23 +3186,16 @@ bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, co
     } else {
         // The CPU-read records with the driver's rules: an InPlace dimension takes the record's
         // value, a Constant one (the CP writes nowhere) the constant.
-        using Rule = Pm4::DrawParameters::IndirectDraw::Rule;
         for (const auto& record : indirect->records) {
-            if (record.count == 0 || record.instances == 0) continue;
-            const auto firstInstance = args->instanceRule == Rule::InPlace ? record.firstInstance : args->instanceConstant;
+            const auto resolved = ResolveIndirectRecord(draw, inputs, *args, record);
+            if (!resolved) continue;
+            emitted = true;
             if (draw.indexed) {
-                // The CP clamps the index range to INDEX_BUFFER_SIZE (the bound copy).
-                const auto boundCount = inputs.indexCount.value_or(draw.indexCount);
-                if (record.firstVertexOrIndex >= boundCount) continue;
-                const auto vertexOffset = args->vertexRule == Rule::InPlace ? record.vertexOffset : args->vertexConstant;
-                emitted = true;
                 CountVkDraw(VkDrawKind::Indexed);
-                context.Resolved(&DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed")(commands, std::min(record.count, boundCount - record.firstVertexOrIndex), record.instances, record.firstVertexOrIndex, static_cast<std::int32_t>(vertexOffset), firstInstance);
+                context.Resolved(&DeviceFunctions::cmdDrawIndexed, "vkCmdDrawIndexed")(commands, resolved->count, resolved->instances, resolved->first, static_cast<std::int32_t>(resolved->vertexOffset), resolved->firstInstance);
             } else {
-                const auto firstVertex = args->vertexRule == Rule::InPlace ? record.firstVertexOrIndex : args->vertexConstant;
-                emitted = true;
                 CountVkDraw(VkDrawKind::Direct);
-                context.Resolved(&DeviceFunctions::cmdDraw, "vkCmdDraw")(commands, record.count, record.instances, firstVertex, firstInstance);
+                context.Resolved(&DeviceFunctions::cmdDraw, "vkCmdDraw")(commands, resolved->count, resolved->instances, resolved->first, resolved->firstInstance);
             }
         }
     }
@@ -3101,10 +3292,14 @@ std::shared_ptr<Buffer> directMeshArguments(const Context& context, const Pm4::D
 
 std::shared_ptr<Buffer> recordMeshArguments(const Context& context, VkCommandBuffer commands, Recorder* recorder, bool recorded, const State& state, const Pm4::DrawParameters& draw, const IndirectRecord& indirect, const std::function<void(std::uint32_t)>& countBarrier, std::span<const std::uint32_t> restartTable) {
     const auto* args = indirect.args;
-    const auto rules = MeshArgumentRulesFor(context, *state.stages.mesh, draw);
+    auto rules = MeshArgumentRulesFor(context, *state.stages.mesh, draw);
+    if (state.tessellationCapture != nullptr) {
+        rules.maxLayers = 1u;
+        rules.layerStride = 0u;
+    }
     auto arguments = meshArgumentBuffer(context, restartTable);
     if (indirect.path == IndirectDrawPath::Gpu && recorder != nullptr && indirect.argumentImport->address != 0) {
-        const std::array<std::uint32_t, 8> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored};
+        const std::array<std::uint32_t, 10> words{rules.indexCount, rules.inputSize, rules.step, rules.primitivesPerGroup, rules.maxGroups, rules.maxInstances, rules.maxTotal, rules.firstIgnored, rules.maxLayers, rules.layerStride};
         if (recorder->RecordMeshArguments(commands, indirect.argumentImport->address + (args->arguments - indirect.argumentImport->base), arguments->DeviceAddress(), words)) {
             countBarrier(2);
             if (recorded) recorder->NotePendingRead(args->arguments, static_cast<std::size_t>(args->RangeBytes()), Recorder::ReadKind::Indirect);
@@ -3320,7 +3515,7 @@ std::vector<StencilReplayPass> StencilReplayPasses(const State& state, const Pip
     return passes;
 }
 
-void recordStencilReplay(const Context& context, CommandState& recording, const State& state, const State* masked, const Pm4::DrawParameters& draw, const DrawInputs& inputs, std::span<const std::pair<std::uint32_t, std::shared_ptr<Pipeline>>> replay, std::span<const CompiledShader> shaders, const ShaderResources& resources, const std::array<std::byte, PipelinePushConstantBytes>* bytes = nullptr, VkShaderStageFlags stages = 0) {
+void recordStencilReplay(const Context& context, CommandState& recording, const State& state, const State* masked, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, std::span<const std::pair<std::uint32_t, std::shared_ptr<Pipeline>>> replay, std::span<const CompiledShader> shaders, const ShaderResources& resources, const std::array<std::byte, PipelinePushConstantBytes>* bytes = nullptr, VkShaderStageFlags stages = 0) {
     const auto commands = recording.Commands();
     State selected = state;
     auto block = bytes != nullptr ? *bytes : AssemblePushConstants(shaders);
@@ -3352,22 +3547,41 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
             recordDrawCommands(context, commands, selected, piece, inputs, nullptr, VK_NULL_HANDLE, 0, nullptr, unusedSubdraw, firstIndex);
         }
     };
+    std::vector<std::pair<Pm4::DrawParameters, std::optional<std::uint32_t>>> spans;
+    if (indirect == nullptr) spans.emplace_back(draw, std::nullopt);
+    else {
+        Require(indirect->path == IndirectDrawPath::StencilReplay, "stencil replay of an indirect draw requires its records read on the CPU");
+        for (const auto& record : indirect->records) {
+            const auto resolved = ResolveIndirectRecord(draw, inputs, *indirect->args, record);
+            if (!resolved) continue;
+            auto span = draw;
+            span.indirect.reset();
+            span.indexCount = resolved->count;
+            span.instanceCount = resolved->instances;
+            span.firstVertex = draw.indexed ? resolved->vertexOffset : resolved->first;
+            span.firstInstance = resolved->firstInstance;
+            spans.emplace_back(std::move(span), draw.indexed ? std::optional<std::uint32_t>(resolved->first) : std::nullopt);
+        }
+    }
     if (!StencilReplaySplits(replay.size())) {
-        run(draw, std::nullopt, false);
+        for (const auto& [span, firstIndex] : spans) run(span, firstIndex, false);
         return;
     }
-    const auto indexCount = draw.indexed ? inputs.indexCount.value_or(draw.indexCount) : draw.indexCount;
     const bool strip = state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-    const std::uint32_t triangles = strip ? (indexCount >= 3u ? indexCount - 2u : 0u) : indexCount / 3u;
-    for (std::uint32_t instance = 0; instance < draw.instanceCount; ++instance) {
-        for (std::uint32_t triangle = 0; triangle < triangles; ++triangle) {
-            const std::uint32_t first = strip ? triangle : triangle * 3u;
-            auto piece = draw;
-            piece.instanceCount = 1u;
-            piece.firstInstance = draw.firstInstance + instance;
-            piece.indexCount = 3u;
-            if (!draw.indexed) piece.firstVertex += first;
-            run(piece, draw.indexed ? first : 0u, strip && (triangle & 1u) != 0u);
+    for (const auto& [span, firstIndex] : spans) {
+        const auto indexCount = span.indexed && !firstIndex ? inputs.indexCount.value_or(span.indexCount) : span.indexCount;
+        const auto baseIndex = firstIndex.value_or(0u);
+        const std::uint32_t triangles = strip ? (indexCount >= 3u ? indexCount - 2u : 0u) : indexCount / 3u;
+        for (std::uint32_t instance = 0; instance < span.instanceCount; ++instance) {
+            for (std::uint32_t triangle = 0; triangle < triangles; ++triangle) {
+                const std::uint32_t first = strip ? triangle : triangle * 3u;
+                auto piece = span;
+                piece.instanceCount = 1u;
+                piece.firstInstance = span.firstInstance + instance;
+                piece.indexCount = 3u;
+                if (!span.indexed) piece.firstVertex += first;
+                run(piece, span.indexed ? baseIndex + first : 0u, strip && (triangle & 1u) != 0u);
+            }
         }
     }
     if (bitwise) pipeline.SetStencilReplayMasks(recording, state, masked, true, 0xffu);
@@ -3394,7 +3608,7 @@ void pushDrawConstants(const Pipeline& pipeline, VkCommandBuffer commands, const
             const std::array<std::uint32_t, 4> words{static_cast<std::uint32_t>(capturedItems), static_cast<std::uint32_t>(capturedItems >> 32u), static_cast<std::uint32_t>(header), static_cast<std::uint32_t>(header >> 32u)};
             static_assert(ShaderRecompiler::MeshDrawPushOffsetBytes + sizeof(std::uint32_t) * 4 <= ShaderRecompiler::TessellationLevelPushOffsetBytes);
             std::memcpy(block.data() + ShaderRecompiler::MeshDrawPushOffsetBytes, words.data(), sizeof(words));
-            stages |= VK_SHADER_STAGE_GEOMETRY_BIT;
+            stages = DrawPushStages(stages, true);
         }
         pipeline.PushConstants(commands, stages, block);
         return;
@@ -3757,7 +3971,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
     if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
     else {
-        recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.stencilReplay, shaders, resources, pushBytes, pushStages);
+        recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, pushBytes, pushStages);
         for (const auto& [reference, pipeline] : record.stencilReplay) recorder->Keep(pipeline);
     }
     if (record.pipeline->SplitsFaces()) {
@@ -3831,7 +4045,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     keepRecordedDraw(*recorder, record.resources, record.pipeline, record.framebuffer, inputs, record.targets, record.targetSlices, state.scissor, std::move(scratch), std::move(checkRecords), record.listed, record.completion, outcome, drawUse, record.spaceKeep != nullptr && *record.spaceKeep != nullptr ? record.spaceKeep->get() : nullptr, drawBindings.get());
     timer.phase(PhaseKeep);
     if (!record.staged.empty()) {
-        const auto merged = recorder->Commands();
+        const auto merged = recorder->Commands(PassBreak::Draw);
         for (auto& write : record.staged) {
             RecordStagedMerge(context, merged, *write.temporary, write.target, write.mask, write.samples, write.area);
             recorder->Keep(write.temporary);
@@ -4106,7 +4320,7 @@ void rememberShape(const Context& context, std::uint64_t shape, std::span<const 
 }
 
 bool sameColorTarget(const ColorTarget& a, const ColorTarget& b) {
-    return a.address == b.address && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.bytes == b.bytes && a.componentMapping == b.componentMapping && a.tileMode == b.tileMode && a.elementBytes == b.elementBytes && a.packing == b.packing && a.dccAddress == b.dccAddress && a.chainDccAddress == b.chainDccAddress && a.dccAlphaOnMsb == b.dccAlphaOnMsb && a.dccPipeAligned == b.dccPipeAligned && a.cmaskAddress == b.cmaskAddress && a.cmaskBytes == b.cmaskBytes && a.cmaskFastClear == b.cmaskFastClear && a.eqaaFragments == b.eqaaFragments && a.surfaceAddress == b.surfaceAddress && a.surfaceExtent.width == b.surfaceExtent.width && a.surfaceExtent.height == b.surfaceExtent.height && a.mipCount == b.mipCount && a.mip == b.mip && a.mipTail == b.mipTail && a.clearWords == b.clearWords && a.slot == b.slot && a.depth == b.depth && a.depthSlice == b.depthSlice && a.arrayAddress == b.arrayAddress && a.arrayLastSlice == b.arrayLastSlice && a.arraySlice == b.arraySlice && a.layers == b.layers && a.exportIndex == b.exportIndex && a.uintExport == b.uintExport && a.volume == b.volume && a.pipeBankXor == b.pipeBankXor && a.samples == b.samples && a.coverageSamples == b.coverageSamples && a.dccControl == b.dccControl && a.fmaskAddress == b.fmaskAddress && a.fmaskPipeBankXor == b.fmaskPipeBankXor && a.partialWriteMask == b.partialWriteMask && a.staged == b.staged && a.stagedMask == b.stagedMask && a.stagedFormat == b.stagedFormat;
+    return a.address == b.address && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.bytes == b.bytes && a.componentMapping == b.componentMapping && a.tileMode == b.tileMode && a.elementBytes == b.elementBytes && a.packing == b.packing && a.dccAddress == b.dccAddress && a.chainDccAddress == b.chainDccAddress && a.dccAlphaOnMsb == b.dccAlphaOnMsb && a.dccPipeAligned == b.dccPipeAligned && a.cmaskAddress == b.cmaskAddress && a.cmaskBytes == b.cmaskBytes && a.cmaskFastClear == b.cmaskFastClear && a.cmaskLinear == b.cmaskLinear && a.eqaaFragments == b.eqaaFragments && a.surfaceAddress == b.surfaceAddress && a.surfaceExtent.width == b.surfaceExtent.width && a.surfaceExtent.height == b.surfaceExtent.height && a.mipCount == b.mipCount && a.mip == b.mip && a.mipTail == b.mipTail && a.clearWords == b.clearWords && a.slot == b.slot && a.depth == b.depth && a.depthSlice == b.depthSlice && a.arrayAddress == b.arrayAddress && a.arrayLastSlice == b.arrayLastSlice && a.arraySlice == b.arraySlice && a.layers == b.layers && a.exportIndex == b.exportIndex && a.uintExport == b.uintExport && a.volume == b.volume && a.pipeBankXor == b.pipeBankXor && a.samples == b.samples && a.coverageSamples == b.coverageSamples && a.dccControl == b.dccControl && a.fmaskAddress == b.fmaskAddress && a.fmaskPipeBankXor == b.fmaskPipeBankXor && a.partialWriteMask == b.partialWriteMask && a.staged == b.staged && a.stagedMask == b.stagedMask && a.stagedFormat == b.stagedFormat;
 }
 
 bool sameDepthTarget(const DepthTarget& a, const DepthTarget& b) {
@@ -4480,7 +4694,7 @@ bool metadataProved(const ColorTarget& color) {
     const auto keys = std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u);
     const bool proved = (color.dccAddress == 0 || GuestMemory::CollectWrites(color.dccAddress, keys) != 0) &&
         (color.chainDccAddress == 0 || GuestMemory::CollectWrites(color.chainDccAddress, keys) != 0) &&
-        (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes));
+        (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes, cmaskTileSet(color)));
     if (!proved) noteTargetMemo(TargetMemoEvent::Metadata);
     return proved;
 }
@@ -4577,7 +4791,7 @@ const char* targetObligation(const Context& context, const State& state, std::sp
         const auto layers = color.arrayLastSlice != 0 ? color.layers : 0u;
         if (const auto* owed = binding.resident->RefreshObligation(layers != 0 ? color.arraySlice : 0u, layers)) return owed;
         if (const auto* owed = DepthPlanesObligation(context.device, color.MemoryAddress(), color.bytes)) return owed;
-        if (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes)) continue;
+        if (color.cmaskAddress == 0 || cmaskProved(color.cmaskAddress, color.cmaskBytes, cmaskTileSet(color))) continue;
         std::vector<std::uint32_t> cleared;
         if (readCmask(color, CmaskLayout(color.extent.width, color.extent.height), cleared) != CmaskState::Expanded) return "a CMASK clear";
     }
@@ -4594,7 +4808,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
     }
     if (!stencilReferences.empty()) {
-        Require(!draw.indirect && !state.primitiveRestart && !state.rectList && !state.quadList && !state.stages.mesh && !state.stages.tessellation && (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || StencilReplayStrip(context, state, shaders, StencilReplaySplits(stencilReferences.size()))), "stencil replay supports direct triangle lists, and triangle strips whose triangles share one face state and have no flat parameters, without restart, mesh or tessellation");
+        Require(!state.primitiveRestart && !state.rectList && !state.quadList && !state.stages.mesh && !state.stages.tessellation && (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || StencilReplayStrip(context, state, shaders, StencilReplaySplits(stencilReferences.size()))), "stencil replay supports triangle lists, and triangle strips whose triangles share one face state and have no flat parameters, without restart, mesh or tessellation");
         Require(!state.depthBiasPerFace && !ShadersWriteMemory(shaders), "stencil replay refuses face splits and shader memory writes");
         Require(std::ranges::all_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->stencilReplaySafe && (shader.stage == ShaderRecompiler::ShaderStage::Vertex || shader.stage == ShaderRecompiler::ShaderStage::Fragment); }), "stencil replay refuses stages with side effects, clocks, subgroup dependencies or primitive ID inputs");
         if (stencilReferences.size() == 256u) {
@@ -4715,7 +4929,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 // millisecond or more are counted apart; the [texture] line says how many uploaded.
                 binding.resident = refreshResidentTarget(context, state, color, outcome, profile, [&] {
                     if (color.arrayLastSlice != 0) {
-                        Require(color.dccAddress == 0 && color.cmaskAddress == 0 && AttachmentProxyFormat(context, color.format) == VK_FORMAT_UNDEFINED, "a slice of a 2D array color target with DCC, CMASK or an attachment proxy has no resident array image");
+                        Require(color.dccAddress == 0 && (color.cmaskAddress == 0 || !ColorTileModeIsGcn(color.tileMode)) && AttachmentProxyFormat(context, color.format) == VK_FORMAT_UNDEFINED, "a slice of a 2D array color target with DCC, PS4 CMASK or an attachment proxy has no resident array image");
                         const auto array = ArraySurfaceForTarget(color);
                         // DecodeColorBuffer offsets slice s by s times this size; every slice the image stores must agree.
                         const auto sliceBytes = ColorTileModeIsGcn(color.tileMode) ? static_cast<std::uint64_t>(color.bytes) : ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
@@ -4877,7 +5091,6 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (stop == 1) return false;
         if (stop == 2) throw std::runtime_error("injected failure after the draw's resources were resolved");
     }
-    if (state.depth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
     auto& resources = resolved.resources;
     for (std::size_t index = 0; index < targets.size(); ++index) {
         auto& binding = targets[index];
@@ -4975,13 +5188,18 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             return false;
         }
         Require(rangeBytes <= std::numeric_limits<std::size_t>::max(), "indirect draw record range overflow");
-        if (!gpuIndirectDraws) indirect.path = IndirectDrawPath::Disabled;
+        if (!stencilReferences.empty()) indirect.path = IndirectDrawPath::StencilReplay;
+        else if (!gpuIndirectDraws) indirect.path = IndirectDrawPath::Disabled;
         else if (inputs.listRestartPrimitive != 0) indirect.path = IndirectDrawPath::FeatureGap;
         else indirect.path = decide(args->arguments, static_cast<std::size_t>(rangeBytes), indirect.argumentImport);
         if (indirect.path == IndirectDrawPath::Gpu && args->countIndirect) {
             Require(context.drawIndirectCount, "indirect draw count without VK_KHR_draw_indirect_count must be resolved by the driver");
             const auto countPath = decide(args->countAddress, 4, indirect.countImport);
             if (countPath != IndirectDrawPath::Settled) indirect.path = countPath;
+        }
+        if (!shaders.empty() && shaders.front().program != nullptr) {
+            const bool writerPending = indirect.path == IndirectDrawPath::PendingImage || indirect.path == IndirectDrawPath::PendingLabelOrCopy;
+            NoteIndirectRecordsRead(shaders.front().program->variantId, indirect.path != IndirectDrawPath::Gpu && indirect.path != IndirectDrawPath::QuadList && !writerPending);
         }
         if (indirect.path != IndirectDrawPath::Gpu) {
             // The reads wait for the producing batch through the flush hook, as the driver's
@@ -4993,14 +5211,21 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             for (std::uint32_t record = 0; record < count; ++record) records.push_back(Pm4::ReadDrawArguments(*args, record));
             if (profile) indirect.readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count();
             if (inputs.listRestartPrimitive != 0) CompactIndirectListRestart(context, draw, inputs, records);
+            if (!stencilReferences.empty()) {
+                for (const auto& record : records) {
+                    const auto resolved = ResolveIndirectRecord(draw, inputs, *args, record);
+                    Require(!resolved || (static_cast<std::uint64_t>(resolved->firstInstance) + resolved->instances <= 0x100000000ull && (draw.indexed || static_cast<std::uint64_t>(resolved->first) + resolved->count <= 0x100000000ull)), "stencil replay draw indices overflow");
+                }
+            }
             indirect.records = records;
-            if (std::none_of(records.begin(), records.end(), [](const Pm4::DrawArguments& record) { return record.count != 0 && record.instances != 0; })) {
+            if (std::none_of(records.begin(), records.end(), [&](const Pm4::DrawArguments& record) { return ResolveIndirectRecord(draw, inputs, *args, record).has_value(); })) {
                 CountIndirectDraw(indirect.path, indirect.readMs);
                 report(" indirect draw with empty records");
                 return false;
             }
         }
     }
+    if (state.depth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
     // A draw whose only completion work is a BDA fault check (the rect-list stages carry a fault
     // buffer, so every rect-list draw needed one) is recorded too, with the check as a completion
     // action like a dispatch's write-back: its own batch would first wait for everything recorded
@@ -5312,7 +5537,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (recorded && recorder->HasQueuedKeyStores() && (resources->HoldsLease() || recorder->AnyQueuedKeyStore(touches))) recorder->FlushKeyStores();
     // A queued label store over such memory likewise (Recorder::RecordStore).
     if (recorded && recorder->HasQueuedStores() && (resources->HoldsLease() || recorder->AnyQueuedStore(touches))) recorder->FlushStores();
-    const auto commands = recorded ? recorder->Commands() : batch->Handle();
+    const auto commands = recorded ? recorder->Commands(PassBreak::Draw) : batch->Handle();
     if (recorded) prepared.spaceKeep = reserveSpaceKeep(*recorder, *resources);
     std::optional<CommandState> batchRecording;
     if (!recorded) batchRecording.emplace().Begin(commands, false);
@@ -5424,7 +5649,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (recorded) noteDrawFaultToken(context, *recorder, commands, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), args);
     if (stencilReplay.empty()) recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
     else {
-        recordStencilReplay(context, recording, state, masked.has_value() ? &*masked : nullptr, draw, inputs, stencilReplay, shaders, *resources);
+        recordStencilReplay(context, recording, state, masked.has_value() ? &*masked : nullptr, draw, inputs, args != nullptr ? &indirect : nullptr, stencilReplay, shaders, *resources);
         if (recorded) for (const auto& [reference, selectedPipeline] : stencilReplay) recorder->Keep(selectedPipeline);
     }
     if (pipeline->SplitsFaces()) {
@@ -5884,6 +6109,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
                 timer.phase(PhaseReadTarget);
                 continue;
             }
+            ClaimMultisampleTargetMemory(state.colors[index].MemoryAddress(), state.colors[index].bytes);
             if (state.colors[index].fmaskAddress != 0) GuardOneFragmentFmask(context, state.colors[index]);
             auto stored = recipe.targets[index].lock();
             if (stored == nullptr || !StorageImageCached(context, stored.get()) || !StorageImageServesKeys(*stored, SurfaceForTarget(state.colors[index]).dccAddress)) return miss(DrawRecipeMiss::TargetGone);
@@ -6015,8 +6241,9 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassW
     if (pass.mode != ColorMetadataPass::Mode::EliminateFastClear && pass.mode != ColorMetadataPass::Mode::DccDecompress) return writes;
     for (const auto& color : pass.targets) {
         if (color.samples != 1u || color.bytes == 0) return {};
-        writes.emplace_back(color.MemoryAddress(), color.MemoryAddress() + color.bytes);
-        if (color.cmaskAddress != 0) writes.emplace_back(color.cmaskAddress, color.cmaskAddress + std::max<std::size_t>(color.cmaskBytes, 1u));
+        const auto slices = std::max({color.depth, color.layers, 1u});
+        writes.emplace_back(color.MemoryAddress(), color.MemoryAddress() + color.bytes * slices);
+        if (color.cmaskAddress != 0) writes.emplace_back(color.cmaskAddress, color.cmaskAddress + std::max<std::size_t>(color.cmaskBytes * slices, 1u));
         if (color.dccAddress != 0) writes.emplace_back(color.dccAddress, color.dccAddress + std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u));
     }
     return writes;
@@ -6043,7 +6270,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         }
         ClaimMultisampleTargetMemory(color.MemoryAddress(), color.bytes);
         if (color.cmaskAddress != 0) {
-            const auto resident = metadataPassResident(context, color);
+            const auto resident = color.arrayLastSlice != 0 && !ColorTileModeIsGcn(color.tileMode) ? nullptr : metadataPassResident(context, color);
             if (materializeCmaskClear(context, color, resident) && resident != nullptr) resident->MarkDirty();
         }
         if (color.dccAddress == 0) continue;

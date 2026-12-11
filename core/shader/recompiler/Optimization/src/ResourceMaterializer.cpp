@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -2008,6 +2009,24 @@ bool disabledBufferAccesses(const IrResourcePlan& plan, std::uint32_t index, con
     return accessed;
 }
 
+bool narrowAtomic64Image(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return false;
+    const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    if (code == 0u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return false;
+    const auto bytes = GetImageFormatInfo(static_cast<IrBufferFormat>(code)).byteSize;
+    return bytes != 0u && bytes < 8u;
+}
+
+void traceNullAtomic64(const IrResourcePlan& plan, std::uint32_t image, const DescriptorValue& descriptor) {
+    static std::mutex mutex;
+    static std::set<std::pair<std::uint64_t, std::uint32_t>> seen;
+    std::lock_guard lock(mutex);
+    if (!seen.insert({plan.shaderHash, image}).second) return;
+    const auto& words = descriptor.dwords;
+    std::fprintf(stderr, "[image] shader 0x%llx image %u: 64-bit atomics through a T# of format %u, %u bytes per texel, bound as null (T# %08x %08x %08x %08x)\n",
+        static_cast<unsigned long long>(plan.shaderHash), image, (words[1] >> 20u) & 0x1ffu, GetImageFormatInfo(rawImageFormat(descriptor)).byteSize, words[0], words[1], words[2], words[3]);
+}
+
 void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     for (std::uint32_t i = 0u; i < plan.info.buffers.size(); ++i) {
         const auto& buffer = plan.info.buffers[i];
@@ -2034,6 +2053,10 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     for (std::uint32_t i = 0u; i < plan.info.images.size(); ++i) {
         const auto& image = plan.info.images[i];
         if (image.table != NoTable) continue;
+        if (narrowAtomic64Image(image, snapshot.images.at(i))) {
+            traceNullAtomic64(plan, i, snapshot.images.at(i));
+            std::fill(snapshot.images.at(i).dwords.begin(), snapshot.images.at(i).dwords.begin() + 8, 0u);
+        }
         const auto& descriptor = snapshot.images.at(i);
         if (!image.convertedSamples && !image.srgbDecodeCompatible && convertedSampleCompatible(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
             if (IsConvertedUnormTextureFormat(rawImageFormat(descriptor))) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
@@ -2486,11 +2509,13 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         } else if (const auto reduction = (words.dwords[0] >> 29u) & 3u; reduction == 1u || reduction == 2u) {
             record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Reduction, &words);
         } else {
+            const bool hasBorder = Abi::SamplerClampsToBorder(words.dwords[0]);
+            const std::uint32_t entryElements = hasBorder ? Abi::SamplerBorderEntryElements : Abi::SamplerEntryElements;
             const auto hash = hashWords(std::span(words.dwords.data(), 4u), 0);
             auto index = samplerIndex.Find(hash, [&](std::uint32_t known) {
                 return std::equal(words.dwords.begin(), words.dwords.begin() + 4u, out.samplers[known].words.begin());
             });
-            if (!index.has_value() && out.samplers.size() + Abi::SamplerEntryElements > Abi::SamplerElementBudget) {
+            if (!index.has_value() && out.samplers.size() + entryElements > Abi::SamplerElementBudget) {
                 record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Budget, &words);
             } else {
                 if (!index.has_value()) {
@@ -2505,8 +2530,17 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                             out.samplers.push_back(element);
                         }
                     }
+                    if (hasBorder) {
+                        ImageTableSamplerElement integerElement;
+                        std::copy_n(words.dwords.begin(), 4u, integerElement.words.begin());
+                        integerElement.compare = false;
+                        integerElement.point = true;
+                        integerElement.integerBorder = true;
+                        out.samplers.push_back(integerElement);
+                    }
                     samplerIndex.Insert(hash, *index);
                 }
+                record[Abi::SamplerRecordFlags] = hasBorder ? Abi::SamplerHasIntegerBorderFlag : 0u;
                 record[Abi::SamplerRecordElement] = *index;
             }
         }
@@ -2614,8 +2648,8 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     growMap(out.elements.size());
     out.map.resize(out.map.size() + out.elements.size(), 0u);
     out.map[Abi::HeaderSamplerFaults] = static_cast<std::uint32_t>(out.map.size());
-    growMap(out.samplers.size() / Abi::SamplerEntryElements);
-    out.map.resize(out.map.size() + out.samplers.size() / Abi::SamplerEntryElements, 0u);
+    growMap(out.samplers.size());
+    out.map.resize(out.map.size() + out.samplers.size(), 0u);
     out.faults = static_cast<std::uint32_t>(expectedCount + static_cast<std::size_t>(std::count(outside.begin(), outside.end(), true)));
     return out;
 }
@@ -3305,13 +3339,14 @@ std::uint32_t ResourceMaterializer::StorageReadImage(const ShaderInfo& info, std
     for (std::uint32_t index = 0u; index < info.images.size(); ++index) {
         const auto& image = info.images[index];
         if (image.resourceClass != ImageResourceClass::Storage || image.source != read.source || image.dimension != read.dimension || image.r128 != read.r128) continue;
-        if (image.written && !image.atomic && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
+        if (image.written && (!image.atomic || image.atomic64) && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
     }
     return NoTable;
 }
 
 bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled) {
     if (!plainReadFlags(storage) || !plainReadFlags(sampled) || storage.dimension != sampled.dimension) return false;
+    if (storage.atomic64) return sampled.numericClass == IrTextureNumericClass::Uint && sampled.conversionFormat == IrBufferFormat::Invalid && storage.conversionFormat == IrBufferFormat::Invalid;
     if (sampled.conversionFormat != IrBufferFormat::Invalid) return storage.conversionFormat == sampled.conversionFormat && storage.numericClass == IrTextureNumericClass::Uint && sampled.numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(sampled.conversionFormat).packedBitfield;
     if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
     if (storage.numericClass != IrTextureNumericClass::Uint) return false;
