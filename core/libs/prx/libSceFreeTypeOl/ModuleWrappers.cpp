@@ -97,6 +97,7 @@ FREETYPEOL_STUB("LonHHN98tMI", sceFreeTypeOlAddModule)
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <stdexcept>
 #include <vector>
 
 using namespace FreeType;
@@ -294,7 +295,7 @@ const void* ExportModule(const FT_Module_Class* native) {
     for (const auto& entry : ExportedModules()) {
         if (entry.native == native) return entry.Guest();
     }
-    NotImplemented_nid_no_patch(native->module_name);
+    throw std::logic_error("sceFreeTypeOlFtaExportModule: the module class is missing from the exported list");
 }
 
 int AddGuestModule(void* library, const void* module, const char* caller) {

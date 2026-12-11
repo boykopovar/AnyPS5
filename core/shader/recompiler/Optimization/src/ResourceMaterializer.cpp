@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -357,7 +358,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         if (selector != 0u && selector != 1u && selector != 4u) return rejectImage(PoisonReason::Fmask, "FMASK destination channel selector is not implemented");
     }
     if (base.packed) {
-        if (!storage && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) {
+        if (!storage && base.byElements == 0u && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) {
             return rejectImage(PoisonReason::InvalidFormat, "packed image access requires identity swizzle when sampled");
         }
         decoded.packedFormat = format;
@@ -370,8 +371,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         const bool packedSixteen = format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8UInt || format == IrBufferFormat::Format8_8SInt;
         const bool measured = base.packed ? packedEight || (base.byElements == 2u && packedSixteen)
                                           : base.byElements == 4u ? base.byComponents == 1u && eightBit : base.byElements == 2u && (base.byComponents == 1u ? eightBit || sixteenBit : base.byComponents == 2u && eightBitPair);
-        if (!measured || (storage && table) || descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle || rawImageType(descriptor) != ImageType::Color2D) {
-            return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires an identity-swizzled 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
+        if (!measured || (storage && table) || ((!base.packed || storage) && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
+            return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires a 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
                                                                      : "MIMG BY2/BY4 requires an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
         }
         if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
@@ -462,12 +463,18 @@ std::string hexText(std::uint64_t value) {
     return text;
 }
 
-std::uint32_t TableKeyScanLimit() {
-    static const std::uint32_t limit = [] {
+std::optional<std::uint32_t> TableKeyScanFixed() {
+    static const std::optional<std::uint32_t> fixed = []() -> std::optional<std::uint32_t> {
         const char* text = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
-        return text != nullptr ? static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0)) : 256u;
+        if (text == nullptr) return std::nullopt;
+        return static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
     }();
-    return limit;
+    return fixed;
+}
+
+std::uint32_t TableKeyScanLimit(std::uint32_t records) {
+    const auto fixed = TableKeyScanFixed();
+    return fixed ? *fixed : std::max(256u, records / 16u);
 }
 
 bool TableStrict() {
@@ -548,7 +555,7 @@ void reportTables() {
         const auto count = counters.narrowSkips[reason].exchange(0, std::memory_order_relaxed);
         if (count == 0) continue;
         skips += " " + std::string(NarrowSkipNames[reason]) + "=" + std::to_string(count);
-        if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + std::to_string(TableKeyScanLimit()) + ")";
+        if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + (TableKeyScanFixed() ? std::to_string(*TableKeyScanFixed()) : std::string("unset")) + ")";
     }
     ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %.1f ms\n",
         static_cast<unsigned long long>(snapshots), static_cast<unsigned long long>(counters.tables.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.keys.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.selected.exchange(0, std::memory_order_relaxed)), poison.empty() ? " none" : poison.c_str(),
@@ -972,7 +979,7 @@ private:
             const auto size = keyBuffer.GetSize();
             const std::uint64_t first = domain.offset & ~3u;
             const std::uint64_t positions = size >= first + 4u ? (size - first - 4u) / domain.stride + 1u : 0u;
-            if (positions > TableKeyScanLimit() || first > 0xffffffffull) {
+            if (positions > TableKeyScanLimit(records.keys) || first > 0xffffffffull) {
                 auto& widest = tableCounters().narrowPositions;
                 auto seen = widest.load(std::memory_order_relaxed);
                 while (seen < positions && !widest.compare_exchange_weak(seen, positions, std::memory_order_relaxed)) {}
@@ -1209,6 +1216,67 @@ private:
         parentScans.push_back({std::move(scan), records.base, records.size, records.keys});
     }
 
+    std::optional<std::uint64_t> Chase(std::uint64_t pointer, const PointerChase& chase) {
+        if (chase.direct) {
+            const auto low = ImageTableAbi::ScalarAddressDword(pointer, chase.offset, chase.immediate);
+            const auto high = ImageTableAbi::ScalarAddressDword(pointer, chase.offset, chase.readHighImmediate);
+            if (!low.has_value() || !high.has_value() || (*low & 3u) != 0u || (*high & 3u) != 0u || !AddressAccessible(*low) || !AddressAccessible(*high)) return std::nullopt;
+            tables.ranges.emplace_back(*low, sizeof(std::uint32_t));
+            tables.ranges.emplace_back(*high, sizeof(std::uint32_t));
+            return (static_cast<std::uint64_t>(Read(*high)) << 32u) | Read(*low);
+        }
+        DescriptorValue descriptor;
+        descriptor.dwordCount = 4u;
+        for (std::uint32_t dword = 0; dword < 4u; dword++) {
+            const auto address = ImageTableAbi::ScalarAddressDword(pointer, chase.offset, chase.immediate + dword * 4u);
+            if (!address.has_value() || (*address & 3u) != 0u || !AddressAccessible(*address)) return std::nullopt;
+            descriptor.dwords[dword] = chase.edits[dword].Apply(Read(*address));
+            descriptor.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
+            tables.ranges.emplace_back(*address, sizeof(std::uint32_t));
+        }
+        const auto buffer = decodeBufferDescriptor(descriptor);
+        if (buffer.Type() != 0u) return std::nullopt;
+        const auto low = ImageTableAbi::ScalarBufferDword(chase.readOffset, chase.readImmediate, buffer.GetSize());
+        const auto high = ImageTableAbi::ScalarBufferDword(chase.readOffset, chase.readHighImmediate, buffer.GetSize());
+        if (!low.has_value() || !high.has_value()) return std::nullopt;
+        if (((buffer.Base48() + *low) & 3u) != 0u || ((buffer.Base48() + *high) & 3u) != 0u) return std::nullopt;
+        if (!AddressAccessible(buffer.Base48() + *low) || !AddressAccessible(buffer.Base48() + *high)) return std::nullopt;
+        tables.ranges.emplace_back(buffer.Base48() + *low, sizeof(std::uint32_t));
+        tables.ranges.emplace_back(buffer.Base48() + *high, sizeof(std::uint32_t));
+        return (static_cast<std::uint64_t>(Read(buffer.Base48() + *high)) << 32u) | Read(buffer.Base48() + *low);
+    }
+
+    template <typename ReadEntry>
+    void ChaseClosure(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, const ReadEntry& readEntry) {
+        std::unordered_set<std::uint64_t> known;
+        std::vector<std::uint64_t> frontier;
+        for (std::uint32_t record = 0; record < records.keys; record++) {
+            const auto pointer = records.pointers[record];
+            if (pointer != ImageTableAbi::UncapturedPointer && known.insert(pointer).second) frontier.push_back(pointer);
+        }
+        for (std::uint32_t depth = 0; depth < column.pointerChaseDepth && !frontier.empty(); depth++) {
+            std::vector<std::uint64_t> reached;
+            for (const auto pointer : frontier) {
+                for (const auto& chase : column.pointerChases) {
+                    const auto next = Chase(pointer, chase);
+                    if (!next.has_value() || *next == 0u || known.contains(*next)) continue;
+                    if (records.keys >= limit) {
+                        records.outside = true;
+                        continue;
+                    }
+                    known.insert(*next);
+                    records.states.push_back(RecordState::Read);
+                    records.words.push_back(0u);
+                    records.pointers.push_back(*next);
+                    records.addresses.push_back(0u);
+                    readEntry(records.keys++, *next);
+                    reached.push_back(*next);
+                }
+            }
+            frontier = std::move(reached);
+        }
+    }
+
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit) {
         stamp = {};
         comparedRuns.clear();
@@ -1232,38 +1300,18 @@ private:
             while (slotCount < static_cast<std::size_t>(records.keys) * 2u) slotCount *= 2u;
             pointerSlots.assign(slotCount, {0u, NoRecord});
             records.addresses.assign(records.keys, 0u);
-            for (std::uint32_t record = 0; record < records.keys; record++) {
-                if (records.states[record] != RecordState::Read) continue;
-                const auto offset = column.addend + record * column.stride;
-                const auto lowWord = ImageTableAbi::ScalarBufferDword(offset, column.offset, records.size);
-                const auto highWord = ImageTableAbi::ScalarBufferDword(offset, column.offset + 4u, records.size);
-                if (!lowWord.has_value() || !highWord.has_value() || !PageAccessible(records.base + *lowWord, records.base, end) || !PageAccessible(records.base + *highWord, records.base, end)) {
-                    records.states[record] = RecordState::Unmapped;
-                    continue;
-                }
-                std::uint64_t pointer = (static_cast<std::uint64_t>(Read(records.base + *highWord)) << 32u) | Read(records.base + *lowWord);
-                auto slot = static_cast<std::size_t>((pointer * 0x9e3779b97f4a7c15ull) >> 32u) & (slotCount - 1u);
-                while (pointerSlots[slot].second != NoRecord && pointerSlots[slot].first != pointer) slot = (slot + 1u) & (slotCount - 1u);
-                if (const auto seen = pointerSlots[slot].second; seen != NoRecord) {
-                    records.states[record] = records.states[seen];
-                    records.words[record] = records.words[seen];
-                    if (column.buffer || column.pointerKeyed) records.pointers[record] = records.pointers[seen];
-                    continue;
-                }
-                pointerSlots[slot] = {pointer, record};
-                if (column.pointerKeyed) records.pointers[record] = pointer;
+            const auto readEntry = [&](std::uint32_t entry, std::uint64_t pointer) {
                 for (const auto& hop : column.pointerHops) {
                     const auto low = ImageTableAbi::ScalarAddressDword(pointer, hop.offset, hop.immediate);
                     const auto high = ImageTableAbi::ScalarAddressDword(pointer, hop.offset, hop.immediate + 4u);
                     if (!low.has_value() || !high.has_value() || (*low & 3u) != 0u || *high != *low + sizeof(std::uint32_t) || !AddressAccessible(*low) || !AddressAccessible(*high)) {
-                        records.states[record] = RecordState::Unmapped;
-                        break;
+                        records.states[entry] = RecordState::Unmapped;
+                        return;
                     }
                     pointer = (static_cast<std::uint64_t>(Read(*high)) << 32u) | Read(*low);
                     tables.ranges.emplace_back(*low, 2u * sizeof(std::uint32_t));
                 }
-                if (records.states[record] != RecordState::Read) continue;
-                if (column.buffer) records.pointers[record] = pointer;
+                if (column.buffer) records.pointers[entry] = pointer;
                 DescriptorValue value;
                 value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
                 std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
@@ -1280,13 +1328,13 @@ private:
                     const bool onePage = ((addresses[column.dwordCount - 1u] & ~(PageBytes - 1u)) == firstPage) && AddressAccessible(addresses[0]) && wholePages.find(firstPage)->second;
                     for (std::uint32_t dword = onePage ? column.dwordCount : 0u; dword < column.dwordCount; dword++) {
                         if (!AddressAccessible(addresses[dword])) {
-                            records.states[record] = RecordState::Unmapped;
+                            records.states[entry] = RecordState::Unmapped;
                             break;
                         }
                     }
                     indirectDword = 0u;
                     accessibleChecks = 0u;
-                    if (records.states[record] == RecordState::Read) {
+                    if (records.states[entry] == RecordState::Read) {
                         if (runtime.descriptorScope != nullptr) static_cast<void>(runtime.descriptorScope(runtime.userContext, static_cast<std::size_t>(column.dwordCount) * sizeof(std::uint32_t)));
                         const bool ok = runtime.readWords(runtime.userContext, addresses[0], value.dwords.data(), column.dwordCount);
                         if (runtime.descriptorScope != nullptr) static_cast<void>(runtime.descriptorScope(runtime.userContext, 0u));
@@ -1300,20 +1348,43 @@ private:
                     auto address = ImageTableAbi::ScalarAddressDword(pointer, column.indirectOffset, column.indirectImmediate + dword * 4u);
                     if (address.has_value() && (*address & 3u) != 0u) address.reset();
                     if (!address.has_value() || !AddressAccessible(*address)) {
-                        records.states[record] = RecordState::Unmapped;
-                        break;
+                        records.states[entry] = RecordState::Unmapped;
+                        return;
                     }
                     value.dwords[dword] = Read(*address);
                     value.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
                     first = std::min(first, *address);
                     past = std::max(past, *address + sizeof(std::uint32_t));
                 }
-                if (records.states[record] != RecordState::Read) continue;
-                records.words[record] = WordsIndex(records, value);
-                records.addresses[record] = first;
+                if (records.states[entry] != RecordState::Read) return;
+                records.words[entry] = WordsIndex(records, value);
+                records.addresses[entry] = first;
                 tables.ranges.emplace_back(first, past - first);
                 if (column.buffer) records.readRanges.emplace_back(first, past - first);
+            };
+            for (std::uint32_t record = 0; record < records.keys; record++) {
+                if (records.states[record] != RecordState::Read) continue;
+                const auto offset = column.addend + record * column.stride;
+                const auto lowWord = ImageTableAbi::ScalarBufferDword(offset, column.offset, records.size);
+                const auto highWord = ImageTableAbi::ScalarBufferDword(offset, column.offset + 4u, records.size);
+                if (!lowWord.has_value() || !highWord.has_value() || !PageAccessible(records.base + *lowWord, records.base, end) || !PageAccessible(records.base + *highWord, records.base, end)) {
+                    records.states[record] = RecordState::Unmapped;
+                    continue;
+                }
+                const std::uint64_t pointer = (static_cast<std::uint64_t>(Read(records.base + *highWord)) << 32u) | Read(records.base + *lowWord);
+                auto slot = static_cast<std::size_t>((pointer * 0x9e3779b97f4a7c15ull) >> 32u) & (slotCount - 1u);
+                while (pointerSlots[slot].second != NoRecord && pointerSlots[slot].first != pointer) slot = (slot + 1u) & (slotCount - 1u);
+                if (const auto seen = pointerSlots[slot].second; seen != NoRecord) {
+                    records.states[record] = records.states[seen];
+                    records.words[record] = records.words[seen];
+                    if (column.buffer || column.pointerKeyed) records.pointers[record] = records.pointers[seen];
+                    continue;
+                }
+                pointerSlots[slot] = {pointer, record};
+                if (column.pointerKeyed) records.pointers[record] = pointer;
+                readEntry(record, pointer);
             }
+            if (column.pointerKeyed && column.pointerChaseDepth != 0u) ChaseClosure(column, records, limit, readEntry);
             return;
         }
         const bool memoized = TableSnapshotReuse() && !records.narrowed && records.keys != 0u;
@@ -1938,6 +2009,24 @@ bool disabledBufferAccesses(const IrResourcePlan& plan, std::uint32_t index, con
     return accessed;
 }
 
+bool narrowAtomic64Image(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return false;
+    const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    if (code == 0u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return false;
+    const auto bytes = GetImageFormatInfo(static_cast<IrBufferFormat>(code)).byteSize;
+    return bytes != 0u && bytes < 8u;
+}
+
+void traceNullAtomic64(const IrResourcePlan& plan, std::uint32_t image, const DescriptorValue& descriptor) {
+    static std::mutex mutex;
+    static std::set<std::pair<std::uint64_t, std::uint32_t>> seen;
+    std::lock_guard lock(mutex);
+    if (!seen.insert({plan.shaderHash, image}).second) return;
+    const auto& words = descriptor.dwords;
+    std::fprintf(stderr, "[image] shader 0x%llx image %u: 64-bit atomics through a T# of format %u, %u bytes per texel, bound as null (T# %08x %08x %08x %08x)\n",
+        static_cast<unsigned long long>(plan.shaderHash), image, (words[1] >> 20u) & 0x1ffu, GetImageFormatInfo(rawImageFormat(descriptor)).byteSize, words[0], words[1], words[2], words[3]);
+}
+
 void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     for (std::uint32_t i = 0u; i < plan.info.buffers.size(); ++i) {
         const auto& buffer = plan.info.buffers[i];
@@ -1964,6 +2053,10 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     for (std::uint32_t i = 0u; i < plan.info.images.size(); ++i) {
         const auto& image = plan.info.images[i];
         if (image.table != NoTable) continue;
+        if (narrowAtomic64Image(image, snapshot.images.at(i))) {
+            traceNullAtomic64(plan, i, snapshot.images.at(i));
+            std::fill(snapshot.images.at(i).dwords.begin(), snapshot.images.at(i).dwords.begin() + 8, 0u);
+        }
         const auto& descriptor = snapshot.images.at(i);
         if (!image.convertedSamples && !image.srgbDecodeCompatible && convertedSampleCompatible(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
             if (IsConvertedUnormTextureFormat(rawImageFormat(descriptor))) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
@@ -2383,7 +2476,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                     }
                     element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
                 }
-                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
                 const auto kind = DescriptorBindingForImage(mode);
                 const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
@@ -2416,11 +2509,13 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         } else if (const auto reduction = (words.dwords[0] >> 29u) & 3u; reduction == 1u || reduction == 2u) {
             record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Reduction, &words);
         } else {
+            const bool hasBorder = Abi::SamplerClampsToBorder(words.dwords[0]);
+            const std::uint32_t entryElements = hasBorder ? Abi::SamplerBorderEntryElements : Abi::SamplerEntryElements;
             const auto hash = hashWords(std::span(words.dwords.data(), 4u), 0);
             auto index = samplerIndex.Find(hash, [&](std::uint32_t known) {
                 return std::equal(words.dwords.begin(), words.dwords.begin() + 4u, out.samplers[known].words.begin());
             });
-            if (!index.has_value() && out.samplers.size() + Abi::SamplerEntryElements > Abi::SamplerElementBudget) {
+            if (!index.has_value() && out.samplers.size() + entryElements > Abi::SamplerElementBudget) {
                 record[Abi::SamplerRecordFlags] = poison(resource, PoisonReason::Budget, &words);
             } else {
                 if (!index.has_value()) {
@@ -2435,8 +2530,17 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                             out.samplers.push_back(element);
                         }
                     }
+                    if (hasBorder) {
+                        ImageTableSamplerElement integerElement;
+                        std::copy_n(words.dwords.begin(), 4u, integerElement.words.begin());
+                        integerElement.compare = false;
+                        integerElement.point = true;
+                        integerElement.integerBorder = true;
+                        out.samplers.push_back(integerElement);
+                    }
                     samplerIndex.Insert(hash, *index);
                 }
+                record[Abi::SamplerRecordFlags] = hasBorder ? Abi::SamplerHasIntegerBorderFlag : 0u;
                 record[Abi::SamplerRecordElement] = *index;
             }
         }
@@ -2544,8 +2648,8 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     growMap(out.elements.size());
     out.map.resize(out.map.size() + out.elements.size(), 0u);
     out.map[Abi::HeaderSamplerFaults] = static_cast<std::uint32_t>(out.map.size());
-    growMap(out.samplers.size() / Abi::SamplerEntryElements);
-    out.map.resize(out.map.size() + out.samplers.size() / Abi::SamplerEntryElements, 0u);
+    growMap(out.samplers.size());
+    out.map.resize(out.map.size() + out.samplers.size(), 0u);
     out.faults = static_cast<std::uint32_t>(expectedCount + static_cast<std::size_t>(std::count(outside.begin(), outside.end(), true)));
     return out;
 }
@@ -3235,13 +3339,14 @@ std::uint32_t ResourceMaterializer::StorageReadImage(const ShaderInfo& info, std
     for (std::uint32_t index = 0u; index < info.images.size(); ++index) {
         const auto& image = info.images[index];
         if (image.resourceClass != ImageResourceClass::Storage || image.source != read.source || image.dimension != read.dimension || image.r128 != read.r128) continue;
-        if (image.written && !image.atomic && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
+        if (image.written && (!image.atomic || image.atomic64) && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
     }
     return NoTable;
 }
 
 bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled) {
     if (!plainReadFlags(storage) || !plainReadFlags(sampled) || storage.dimension != sampled.dimension) return false;
+    if (storage.atomic64) return sampled.numericClass == IrTextureNumericClass::Uint && sampled.conversionFormat == IrBufferFormat::Invalid && storage.conversionFormat == IrBufferFormat::Invalid;
     if (sampled.conversionFormat != IrBufferFormat::Invalid) return storage.conversionFormat == sampled.conversionFormat && storage.numericClass == IrTextureNumericClass::Uint && sampled.numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(sampled.conversionFormat).packedBitfield;
     if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
     if (storage.numericClass != IrTextureNumericClass::Uint) return false;
@@ -3499,14 +3604,25 @@ void buildCompactPlan(IrResourcePlan& plan) {
     const auto idOf = [&](const IrValue* value, std::uint32_t& id) {
         if (value == nullptr) return false;
         const auto* resolved = value->Resolve();
+        if (resolved != value) return false;
         id = resolved->Id();
         return id < plan.valueStorage.Size() && &plan.valueStorage[id] == resolved;
     };
     try {
+        std::unordered_map<const IrBlock*, std::uint32_t> blockIndices;
+        blockIndices.reserve(plan.blockStorage.size());
+        compact.phiBlockIds.reserve(plan.blockStorage.size());
+        for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) {
+            if (plan.blockStorage[index] == nullptr) return;
+            blockIndices.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
+            compact.phiBlockIds.push_back(plan.blockStorage[index]->Id());
+        }
         compact.values.reserve(plan.valueStorage.Size());
-        for (const auto& stored : plan.valueStorage) {
-            const auto* value = &stored;
-            if (value->ArgumentCount() > 0xffu) return;
+        for (std::size_t valueIndex = 0; valueIndex < plan.valueStorage.Size(); ++valueIndex) {
+            const auto* value = &plan.valueStorage[valueIndex];
+            if (value->Id() != valueIndex || value->IsIdentity() || value->ArgumentCount() > 0xffu) return;
+            const auto bank = static_cast<std::uint32_t>(value->Register().bank);
+            if (bank > 0xfu) return;
             CompactPlanValue entry;
             entry.immediate = value->ImmediateU64();
             entry.flags = value->Flags<std::uint64_t>();
@@ -3515,11 +3631,21 @@ void buildCompactPlan(IrResourcePlan& plan) {
             entry.type = value->Type();
             entry.opcode = value->Opcode();
             entry.argumentCount = static_cast<std::uint8_t>(value->ArgumentCount());
+            entry.registerBank = static_cast<std::uint8_t>(bank);
             entry.hasImmediate = value->HasImmediate();
             for (std::size_t index = 0; index < value->ArgumentCount(); index++) {
                 std::uint32_t id = 0;
                 if (!idOf(value->Argument(index), id)) return;
                 compact.arguments.push_back(id);
+            }
+            if (value->IsPhi()) {
+                if (value->PhiBlockCount() != value->ArgumentCount()) return;
+                entry.firstPhiBlock = static_cast<std::uint32_t>(compact.phiBlocks.size());
+                for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+                    const auto found = blockIndices.find(value->PhiBlock(index));
+                    if (found == blockIndices.end()) return;
+                    compact.phiBlocks.push_back(found->second);
+                }
             }
             compact.values.push_back(entry);
         }
@@ -3538,6 +3664,10 @@ void buildCompactPlan(IrResourcePlan& plan) {
         compact.conditions.assign(plan.controlFlow.size(), CompactResourcePlan::NoValue);
         for (std::size_t block = 0; block < plan.controlFlow.size(); block++) {
             if (plan.controlFlow[block].condition != nullptr && !idOf(plan.controlFlow[block].condition, compact.conditions[block])) return;
+        }
+        compact.uniformFillValues.fill(CompactResourcePlan::NoValue);
+        for (std::size_t index = 0; index < plan.uniformFill.values.size(); ++index) {
+            if (plan.uniformFill.values[index] != nullptr && !idOf(plan.uniformFill.values[index], compact.uniformFillValues[index])) return;
         }
     } catch (const std::exception&) {
         return;
@@ -3608,6 +3738,17 @@ IrResourcePlan ResourceMaterializer::ExtractPlan(const IrProgram& program) const
 void ResourceMaterializer::CompactPlan(IrResourcePlan& plan) {
     plan.compact = {};
     buildCompactPlan(plan);
+}
+
+void ResourceMaterializer::DropIrStorage(IrResourcePlan& plan) {
+    if (plan.compact.values.empty()) return;
+    for (auto& source : plan.descriptorSources) source.dwords.fill(nullptr);
+    for (auto& block : plan.controlFlow) block.condition = nullptr;
+    for (auto& read : plan.srtReads) read.value = nullptr;
+    plan.uniformFill.values.fill(nullptr);
+    plan.valueStorage = {};
+    plan.blockStorage.clear();
+    plan.blockStorage.shrink_to_fit();
 }
 
 void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const {

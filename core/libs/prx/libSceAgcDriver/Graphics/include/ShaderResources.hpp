@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver { class VulkanDevice; }
@@ -89,6 +90,7 @@ bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words);
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding);
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv);
+void LastRecordIndicesSorted(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 
 // The cached storage image of a surface (render targets use it as their resident image); brought up
@@ -141,6 +143,7 @@ public:
     // The layout for `key` (binding, type, count, stage flags per binding, as ShaderResources builds
     // it from `bindings`), created on first use.
     VkDescriptorSetLayout Layout(std::span<const std::uint32_t> key, std::span<const VkDescriptorSetLayoutBinding> bindings, bool updateAfterBind = false, std::span<const VkDescriptorBindingFlags> flags = {});
+    std::optional<std::vector<VkDescriptorBindingFlags>> BindingFlags(VkDescriptorSetLayout layout) const;
     struct SetAllocation {
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -176,6 +179,7 @@ private:
     PFN_vkFreeDescriptorSets freeDescriptorSets = nullptr;
     mutable AgcDriver::Mutex mutex;
     std::map<std::vector<std::uint32_t>, VkDescriptorSetLayout> layouts;
+    std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorBindingFlags>> layoutFlags;
     struct Pool {
         VkDescriptorPool handle = VK_NULL_HANDLE;
         std::size_t liveSets = 0;
@@ -370,6 +374,9 @@ public:
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
+    bool RebaseSpace();
+    bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
+    static std::uint64_t DrawSetWrites();
     bool SpaceHeld() const { return guestMemory.SpaceHeld(); }
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const { return guestMemory.SnapshotsServedInPlace(snapshots); }
     std::shared_ptr<const void> ReleaseSpace() { return guestMemory.ReleaseSpace(); }
@@ -524,7 +531,12 @@ private:
     friend class AgcDriver::VulkanDevice;
     bool refreshData(VkCommandBuffer commands, const CompiledShader& shader, Recorder* recorder);
     std::optional<std::size_t> shaderDataAllocation(const CompiledShader& shader) const;
-    VkBuffer shaderDataBuffer(const CompiledShader& shader) const;
+    struct BoundData {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        const DrawBindings::Snapshot* snapshot = nullptr;
+    };
+    std::optional<BoundData> boundShaderData(const CompiledShader& shader, const DrawBindings* overlay) const;
     void forgetShaderDataWords(const CompiledShader& shader);
     struct DescribedRange {
         const char* kind;
@@ -650,9 +662,6 @@ private:
         GuestTextureResource resource{};
         std::uint64_t guestBytes = 0;
         VkComponentMapping components{};
-        // Sampled elements: the keys read in stage A and the collect made BEFORE stage B's checks
-        // (the generation the entry moves to when they pass).
-        DccKeys keys = DccKeys::Uncompressed;
         std::uint64_t generation = 0;
         // The cache entry's object, storage source, keys and generation as of stage A (texture null:
         // no entry, the full lookup makes one).
@@ -765,6 +774,7 @@ private:
     };
     std::vector<ImagePosition> indexImagePositions;
     bool rebound = false;
+    bool spaceRebased = false;
     // T1 (design_cpu_final M3): brings the overlapping surfaces' own objects up to date exactly as
     // the full walk's lookups would, in the walk's binding order, without the lookups: a storage
     // image's Refresh (which stores the foreign images over its surface first), a view's source's
@@ -829,6 +839,7 @@ private:
         std::uint32_t element;
     };
     std::vector<FaultDescriptor> faultDescriptors;
+    std::vector<std::size_t> tableDescriptors;
     void prepareFaultSlot() const;
     void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);
@@ -874,6 +885,7 @@ private:
     std::vector<SamplerSource> samplerSources;
     bool readsBorderColorTable = false;
     bool reusable = false;
+    bool unresolvedLiveTableEntry = false;
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
@@ -883,10 +895,12 @@ private:
     // no image other than the object's own sources has results pending over its surfaces and
     // regions, so those checks are skipped (see fastRevalidate).
     std::uint64_t pendingSerialSeen = 0;
+    std::uint64_t depthSerialSeen = 0;
     std::uint64_t provedEpoch = 0;
     std::uint64_t provedProof = 0;
     std::uint64_t provedPending = 0;
     std::uint64_t provedRetired = 0;
+    std::uint64_t provedDepth = 0;
     bool revalidateFull(std::span<const CompiledShader> shaders, ProofReport* report);
     // The import table's identity when the direct regions' serials were last proved.
     HostImportsProof importsProof;

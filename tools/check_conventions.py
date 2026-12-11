@@ -50,6 +50,12 @@ NOTES = {".md", ".markdown", ".rst", ".log", ".patch", ".diff"}
 AGENT_FILES = {
     "agents.md", "claude.md", "gemini.md", ".cursorrules", "copilot-instructions.md",
     ".windsurfrules", "windsurf.md", "chatgpt.md", ".chatgptrules", ".aider.conf.yml",
+    "agent.md", "agents.override.md", "claude.local.md", "qwen.md", "warp.md",
+    ".clinerules", ".goosehints", ".rules",
+}
+AGENT_FOLDERS = {
+    ".claude", ".clinerules", ".cursor", ".devin", ".gemini", ".junie", ".kiro", ".qwen", ".windsurf",
+    ".github/instructions",
 }
 DEBT = "docs/dev/TechnicalDebt.md"
 DEBT_DIR = "docs/dev/debt/"
@@ -544,6 +550,7 @@ class Check:
         for path, lines in self.files(lambda p: is_debt(p.as_posix())):
             entry_lines = {start + offset for start, entry in debt_entries(self.show(path)).items() for offset in range(len(entry.split("\n")))}
             for number, text in lines:
+                text = text.removesuffix("\r")
                 if long_debt_entry(text):
                     self.report("debt-length", path, number, f"{len(text)} characters")
                 for label in debt_labels(text) if number in entry_lines else []:
@@ -886,7 +893,11 @@ def heading_anchors(text):
         title = MARKDOWN_LINK.sub(r"\1", title).lower()
         base = "".join("-" if ch == " " else ch for ch in title if ch.isalnum() or ch in "-_ ")
         count = seen.get(base, 0)
-        anchors.add(base if count == 0 else f"{base}-{count}")
+        anchor = f"{base}-{count}" if count else base
+        while anchor in anchors:
+            count += 1
+            anchor = f"{base}-{count}"
+        anchors.add(anchor)
         seen[base] = count + 1
 
     paragraph = []
@@ -1143,6 +1154,9 @@ def allowed_notes(path):
     p = PurePosixPath(path)
     if p.name.lower() in AGENT_FILES:
         return path == "AGENTS.md"
+    parent = f"/{p.parent.as_posix().lower()}/"
+    if any(f"/{folder}/" in parent for folder in AGENT_FOLDERS):
+        return False
     if p.suffix.lower() not in NOTES:
         return None
     return path in ("README.md", "CONTRIBUTING.md") or p.parts[0] == ".github" or p.parts[:2] in (("docs", "dev"), ("docs", "user"))
