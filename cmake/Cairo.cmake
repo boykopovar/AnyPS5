@@ -73,6 +73,8 @@ function(add_bundled_cairo)
         target_compile_definitions(cairo_backend PUBLIC CAIRO_WIN32_STATIC_BUILD)
     endif()
     target_compile_options(cairo_backend PRIVATE -w -fno-strict-aliasing -include ${cairoBinaryDir}/CairoRename.h)
+    set_source_files_properties(${cairoSourceDir}/cairo-gstate.c PROPERTIES COMPILE_OPTIONS
+        $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-fno-sanitize=nonnull-attribute>)
     target_link_libraries(cairo_backend PUBLIC pixman_backend png_backend Threads::Threads)
     if(NOT WIN32 AND NOT APPLE)
         target_link_libraries(cairo_backend PUBLIC m)

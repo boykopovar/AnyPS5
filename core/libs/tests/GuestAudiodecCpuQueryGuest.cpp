@@ -43,6 +43,15 @@ void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = 99;
 }
 
+std::uintptr_t gLastHostWriteAddress = 0;
+std::size_t gHostWriteCalls = 0;
+
+void RecordHostWrite(std::uintptr_t address, std::size_t) {
+    gLastHostWriteAddress = address;
+    ++gHostWriteCalls;
+    errno = 99;
+}
+
 template <typename Operation>
 void RequireThrows(Operation operation, const char* message) {
     try {
@@ -86,6 +95,15 @@ struct ProtectedRegion {
 #endif
     }
 
+    void ProtectReadWrite() {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(address, pageSize, PAGE_READWRITE, &oldProtect) != 0, "read-write protection failed");
+#else
+        Require(mprotect(address, pageSize, PROT_READ | PROT_WRITE) == 0, "read-write protection failed");
+#endif
+    }
+
     ~ProtectedRegion() {
 #ifdef _WIN32
         VirtualFree(address, 0, MEM_RELEASE);
@@ -94,6 +112,17 @@ struct ProtectedRegion {
 #endif
     }
 };
+
+ProtectedRegion* gWatched = nullptr;
+std::size_t gReopened = 0;
+
+void ReopenWatchedPage(std::uintptr_t address, std::size_t) {
+    if (address == reinterpret_cast<std::uintptr_t>(gWatched->address)) {
+        gWatched->ProtectReadWrite();
+        ++gReopened;
+    }
+    errno = 99;
+}
 
 }
 
@@ -217,6 +246,34 @@ int main() {
     auto* readOnlyBsi = guarded.address;
     checkBadDecode({lpcmParam.data(), readOnlyBsi, &auInfo, &pcmItem}, validMem, "read-only decode pBsiInfo");
     Require(lpcmParam[1] == 0 && errno == 71, "failed Decode mutated pParam");
+
+    gLastHostWriteAddress = 0;
+    gHostWriteCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordHostWrite);
+    checkBadDecode({lpcmParam.data(), readOnlyBsi, &auInfo, &pcmItem}, validMem, "read-only decode pBsiInfo host-write");
+    Require(gHostWriteCalls >= 1 && gLastHostWriteAddress == reinterpret_cast<std::uintptr_t>(readOnlyBsi), "EnsureWritable did not open HostWrite");
+
+    initValid();
+    AudiodecAuInfo plainAu{0x18u, auBuf.data(), static_cast<std::uint32_t>(auBuf.size())};
+    AudiodecPcmItem plainPcm{0x18u, pcmBuf.data(), static_cast<std::uint32_t>(pcmBuf.size() * sizeof(float))};
+    const AudiodecCtrl plainCtrl{lpcmParam.data(), lpcmBsi.data(), &plainAu, &plainPcm};
+    Require(sceAudiodecCpuDecode(&plainCtrl, &validMem, LpcmBd) == 0 && pcmBuf[0] != 0.0f, "reference Decode failed");
+    const auto expectedPcm = pcmBuf;
+
+    ProtectedRegion watched;
+    Require(watched.pageSize >= sizeof(expectedPcm), "page smaller than the PCM output");
+    gWatched = &watched;
+    initValid();
+    AudiodecAuInfo watchedAu{0x18u, auBuf.data(), static_cast<std::uint32_t>(auBuf.size())};
+    AudiodecPcmItem watchedPcm{0x18u, watched.address, static_cast<std::uint32_t>(sizeof(expectedPcm))};
+    const AudiodecCtrl watchedCtrl{lpcmParam.data(), lpcmBsi.data(), &watchedAu, &watchedPcm};
+    watched.ProtectReadOnly();
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ReopenWatchedPage);
+    errno = 71;
+    Require(sceAudiodecCpuDecode(&watchedCtrl, &validMem, LpcmBd) == 0, "Decode rejected a watched PCM page");
+    Require(errno == 71, "Decode into a watched PCM page changed errno");
+    Require(gReopened >= 1 && watchedAu.ui_au_size == 960 && watchedPcm.ui_pcm_size == sizeof(expectedPcm), "Decode into a watched PCM page changed the sizes");
+    Require(std::memcmp(watched.address, expectedPcm.data(), sizeof(expectedPcm)) == 0, "Decode into a watched PCM page wrote other samples");
 
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);

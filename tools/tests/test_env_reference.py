@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import sys
 import tempfile
@@ -64,6 +65,65 @@ class ComputedEnvironmentTests(unittest.TestCase):
         self.assertEqual(set(found), {"ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL"})
         self.assertEqual(found["ANYPS5_PAD_PLAYER_1_SERIAL"][0][1], 3)
 
+    def test_a_name_that_ends_with_to_string_is_read_for_every_slot(self):
+        root = self.fixture('for (int slot = 0; slot < 2; ++slot) {\n'
+                            '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1);\n'
+                            '    if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n'
+                            '}\n')
+        found = env_reference.reads([root / "core"], BOTH)
+        self.assertEqual(set(found), {"ANYPS5_PAD_PLAYER_1", "ANYPS5_PAD_PLAYER_2"})
+        self.assertEqual(found["ANYPS5_PAD_PLAYER_1"][0][1], 3)
+
+    def test_a_name_that_ends_with_to_string_without_a_loop_is_an_undetermined_read(self):
+        root = self.fixture('const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                            'if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n')
+        self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), {"ANYPS5_PAD_PLAYER_*"})
+
+    def test_a_name_with_a_runtime_part_after_to_string_is_not_a_pattern(self):
+        for tail in (" + suffix", ".append(suffix)", " .append(suffix)"):
+            with self.subTest(tail=tail):
+                root = self.fixture('for (int slot = 0; slot < 2; ++slot) {\n'
+                                    f'    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot){tail};\n'
+                                    '    if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n'
+                                    '}\n')
+                self.assertEqual(env_reference.reads([root / "core"], BOTH), {})
+
+    def test_a_computed_name_after_its_loop_ends_is_a_pattern(self):
+        for loop in ('for (int slot = 0; slot < 2; ++slot) { consume(slot); }\n', 'for (int slot = 0; slot < 2; ++slot) consume(slot);\n'):
+            for suffix in ("", ' + "_SERIAL"'):
+                with self.subTest(loop=loop, suffix=suffix):
+                    root = self.fixture(loop + 'const int slot = current_slot();\n'
+                                        f'const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot){suffix};\n'
+                                        'const char* value = std::getenv(name.c_str());\n')
+                    self.assertEqual(set(env_reference.reads([root / "core"], BOTH)),
+                                     {"ANYPS5_PAD_PLAYER_*" + ("_SERIAL" if suffix else "")})
+
+    def test_a_loop_body_ends_where_its_statement_ends(self):
+        declaration = ('const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n'
+                       'std::getenv(name.c_str());\n')
+        expanded = {"ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL"}
+        for body, expected in (
+                ('for (int slot = 0; slot < 2; ++slot)\n    if (enabled) {\n        consume(slot);\n' + declaration + '}\n', expanded),
+                ('for (int slot = 0; slot < 2; ++slot)\n    if (enabled) consume(slot);\n    else {\n' + declaration + '}\n', expanded),
+                ('for (int slot = 0; slot < 2; ++slot)\n    if constexpr (Enabled) consume(slot);\n    else {\n' + declaration + '}\n',
+                 expanded),
+                ('for (int slot = 0; slot < 2; ++slot) {\n    consume("}", \'}\');\n' + declaration + '}\n', expanded),
+                ('for (int slot = 0; slot < 2; ++slot) { consume("{", \'{\'); }\nconst int slot = current_slot();\n' + declaration,
+                 {"ANYPS5_PAD_PLAYER_*_SERIAL"})):
+            with self.subTest(body=body):
+                root = self.fixture(body)
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), expected)
+
+    def test_computed_names_use_the_exclusive_loop_bound(self):
+        for start, bound, expected in ((2, 4, {"ANYPS5_PAD_PLAYER_3_SERIAL", "ANYPS5_PAD_PLAYER_4_SERIAL"}),
+                                       (2, 2, set()), (0, 0, set())):
+            with self.subTest(start=start, bound=bound):
+                root = self.fixture(f'for (std::size_t slot = {start}; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n'
+                                    '    if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n'
+                                    '}\n')
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), expected)
+
     def test_a_computed_name_no_reader_uses_is_not_a_read(self):
         root = self.fixture('const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n')
         self.assertEqual(env_reference.reads([root / "core"], BOTH), {})
@@ -72,6 +132,21 @@ class ComputedEnvironmentTests(unittest.TestCase):
         root = self.fixture('const std::string name = "ANYPS5_PAD_PLAYER_SERIAL" + suffix;\n'
                             'if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n')
         self.assertEqual(env_reference.reads([root / "core"], BOTH), {})
+
+    def test_computed_names_resolve_binary_and_suffixed_integer_literals(self):
+        for start, bound, offset, constants in (
+            ("0u", "0b10UL", "1u", ""),
+            ("0b0", "Count", "0b1", "constexpr std::size_t Count = 0b1'0ULL;\n"),
+            ("0ULL", "items.size()", "0x1u",
+             "using Items = std::array<int, 0b10U>;\nItems items;\n"),
+        ):
+            with self.subTest(start=start, bound=bound, offset=offset):
+                root = self.fixture(constants + f'for (std::size_t slot = {start}; slot < {bound}; ++slot) {{\n'
+                                    f'    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + {offset}) + "_SERIAL";\n'
+                                    '    if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n'
+                                    '}\n')
+                names = env_reference.reads([root / "core"], BOTH)
+                self.assertEqual(set(names), {"ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL"})
 
     def test_a_loop_bound_through_a_constant_array_size_resolves_every_slot(self):
         root = self.fixture('inline constexpr std::size_t Slots = 4;\n'
@@ -85,6 +160,20 @@ class ComputedEnvironmentTests(unittest.TestCase):
         self.assertEqual(set(found), {"ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL",
                                       "ANYPS5_PAD_PLAYER_3_SERIAL", "ANYPS5_PAD_PLAYER_4_SERIAL"})
         self.assertEqual(found["ANYPS5_PAD_PLAYER_4_SERIAL"][0][1], 6)
+
+    def test_computed_names_do_not_treat_bound_expression_prefixes_as_literals(self):
+        for expression, bound, declarations in (
+            ("2 * 2", "Slots", ""),
+            ("1 << 2", "serials.size()", "using Serials = std::array<int, Slots>;\nSerials serials;\n"),
+        ):
+            with self.subTest(expression=expression, bound=bound):
+                root = self.fixture(f'constexpr std::size_t Slots = {expression};\n' + declarations
+                                    + f'for (std::size_t slot = 0; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n'
+                                    '    if (const char* value = std::getenv(name.c_str()); value != nullptr) use(value);\n'
+                                    '}\n')
+                names = env_reference.reads([root / "core"], BOTH)
+                self.assertEqual(set(names), {"ANYPS5_PAD_PLAYER_*_SERIAL"})
 
     def test_a_computed_name_without_a_loop_is_an_undetermined_read(self):
         root = self.fixture('const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n'
@@ -138,6 +227,27 @@ class ComputedEnvironmentTests(unittest.TestCase):
 
 
 class EnvReferenceTests(unittest.TestCase):
+    def test_python_comments_do_not_create_reads(self):
+        root = self.fixture()
+        (root / "core" / "Sample.cpp").unlink()
+        source = root / "core" / "settings.py"
+        source.write_text('import os\n'
+                          'message = "hash # is part of a string\u2028also here"\n'
+                          '# getenv("APS5_COMMENT")\n'
+                          'value = os.getenv("APS5_REAL")  # getenv("APS5_INLINE")\n'
+                          'generated = \'\'\'\nstd::getenv("APS5_GENERATED");\n\'\'\'\n', encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(set(found), {"APS5_REAL", "APS5_GENERATED"})
+        self.assertEqual(found["APS5_REAL"][0][1], 4)
+        self.assertEqual(found["APS5_GENERATED"][0][1], 6)
+
+    def test_invalid_python_tokens_report_the_source(self):
+        root = self.fixture()
+        source = root / "core" / "broken.py"
+        source.write_text('value = getenv("APS5_REAL"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "cannot tokenize .*broken.py"):
+            env_reference.reads([root / "core"])
+
     def test_reader_identifiers_require_a_token_boundary(self):
         root = self.fixture()
         source = root / "core" / "Sample.cpp"
@@ -146,6 +256,23 @@ class EnvReferenceTests(unittest.TestCase):
                           'auto c = std::getenv("APS5_REAL");\n'
                           'auto d = os.getenv("APS5_PYTHON");\n', encoding="utf-8")
         self.assertEqual(set(env_reference.reads([root / "core"])), {"APS5_REAL", "APS5_PYTHON"})
+
+    def test_switch_on_reads_a_constant_and_a_literal_name(self):
+        root = self.fixture()
+        (root / "core" / "Switch.hpp").write_text(
+            'inline constexpr const char* FieldsSwitch = "APS5_SWITCH_CONSTANT";\n', encoding="utf-8")
+        source = root / "core" / "Switch.cpp"
+        source.write_text(
+            '#include "Switch.hpp"\n'
+            "auto fields = SwitchOn(FieldsSwitch);\n"
+            'auto literal = SwitchOn\n    ("APS5_SWITCH_LITERAL");\n'
+            'auto other = MySwitchOn("APS5_SWITCH_OTHER");\n'
+            'auto expression = SwitchOn("APS5_SWITCH_EXPRESSION" + offset);\n', encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual({name: locations for name, locations in found.items() if name.startswith("APS5_SWITCH_")}, {
+            "APS5_SWITCH_CONSTANT": [(source.as_posix(), 2, "string", "")],
+            "APS5_SWITCH_LITERAL": [(source.as_posix(), 3, "string", "")],
+        })
 
     def fixture(self):
         directory = tempfile.TemporaryDirectory()
@@ -244,13 +371,37 @@ class EnvReferenceTests(unittest.TestCase):
                  ('environmentCount("ANYPS5_G", 0x10, Maximum, "message")', "integer", "0x10"),
                  ('MebibytesFromEnvironment("ANYPS5_H_MIB", 1\'024)', "integer", "1'024"),
                  ('std::getenv("ANYPS5_I") ? 1 : 0x2A', "string", "0x2A"),
-                 ('std::getenv("ANYPS5_J") ? 1 : 4\'096', "string", "4'096"))
+                 ('std::getenv("ANYPS5_J") ? 1 : 4\'096', "string", "4'096"),
+                 ('std::getenv("ANYPS5_K") ? 1 : -1L', "string", "-1"),
+                 ('std::getenv("ANYPS5_L") ? 1 : - 0x20', "string", "-0x20"),
+                 ('std::getenv("ANYPS5_M") ? 1 : +64', "string", "+64"))
         source.write_text("".join(f"static auto value{index} = {line[0]};\n" for index, line in enumerate(lines)), encoding="utf-8")
         found = env_reference.reads([root / "core"])
         for index, (line, kind, default) in enumerate(lines):
             with self.subTest(line=line):
                 name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
                 self.assertEqual(found[name], [(source.as_posix(), index + 1, kind, default)])
+
+    def test_named_and_expression_defaults_are_read_without_a_default(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        lines = (('environmentCount("ANYPS5_G", Maximum, Maximum, "m")', "integer", ""),
+                 ('kibSetting("ANYPS5_A_KIB", 64 * 1024)', "integer", ""),
+                 ('EnvInt("ANYPS5_B", INT_MIN)', "integer", ""),
+                 ('EnvInt("ANYPS5_C", +3)', "integer", "+3"),
+                 ('MebibytesFromEnvironment("ANYPS5_H_MIB", Default)', "integer", ""),
+                 ('EnvInt("ANYPS5_CONDITIONAL", enabled ? 1 : 2)', "integer", ""),
+                 ('kibSetting("ANYPS5_I_KIB", enabled ? 1 : 2)', "integer", ""),
+                 ('environmentCount("ANYPS5_J", enabled ? 1 : 2, Maximum, "m")', "integer", ""),
+                 ('MebibytesFromEnvironment("ANYPS5_K_MIB", enabled ? 1 : 2)', "integer", ""),
+                 ('configured("ANYPS5_L", enabled ? 1 : 2)', "integer", "2"),
+                 ('PipelineSwitch("ANYPS5_M", enabled ? 1 : 2)', "integer", "2"))
+        source.write_text("".join(f"static auto value{index} = {line[0]};\n" for index, line in enumerate(lines)), encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        for index, (line, kind, default) in enumerate(lines):
+            with self.subTest(line=line):
+                name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
+                self.assertEqual(found.get(name), [(source.as_posix(), index + 1, kind, default)])
 
     def test_long_multiline_reads_are_checked_and_keep_their_locations(self):
         root = self.fixture()
@@ -361,6 +512,13 @@ class EnvReferenceTests(unittest.TestCase):
         self.assertEqual(set(found), {"APS5_PRESENT", "ANYPS5_INTEGER"})
         self.assertEqual(found["APS5_PRESENT"], [(source.as_posix(), 1, "presence", "")])
         self.assertEqual(found["ANYPS5_INTEGER"], [(source.as_posix(), 3, "integer", "")])
+
+    def test_check_and_table_are_mutually_exclusive(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            env_reference.main(["--check", "--table", "--root", "nonexistent"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("not allowed with argument", errors.getvalue())
 
     def test_main_check_rejects_an_undocumented_spaced_read(self):
         root = self.fixture()
@@ -535,6 +693,21 @@ class EnvReferenceTests(unittest.TestCase):
         self.assertEqual(found["APS5_FALLBACK_DB"], [(
             (root / "core" / "Fallback.cpp").as_posix(), 3, "string", "")])
 
+    def test_reads_resolve_a_character_array_constant_passed_to_a_reader(self):
+        declarations = {
+            "APS5_CONSTEXPR_ARRAY": 'constexpr char NAME[] = "APS5_CONSTEXPR_ARRAY";\n',
+            "APS5_CONST_ARRAY": 'static const char NAME [16] = "APS5_CONST_ARRAY";\n',
+            "APS5_WIDE_ARRAY": 'constexpr const wchar_t NAME[] = L"APS5_WIDE_ARRAY";\n',
+        }
+        for name, declaration in declarations.items():
+            with self.subTest(name=name):
+                root = self.fixture()
+                (root / "core" / "Array.cpp").write_text(
+                    declaration + "bool on() { return std::getenv(NAME) != nullptr; }\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn(name, found)
+                self.assertEqual([read[:2] for read in found[name]], [((root / "core" / "Array.cpp").as_posix(), 2)])
+
     def test_a_parameter_with_a_constant_name_is_not_a_read_of_that_constant(self):
         root = self.fixture()
         (root / "core" / "Names.hpp").write_text('static constexpr const char* MODE = "APS5_REAL_MODE";\n', encoding="utf-8")
@@ -552,6 +725,54 @@ class EnvReferenceTests(unittest.TestCase):
             "const char* pick() { const char* MODE = dynamic_name(); return std::getenv(MODE); }\n", encoding="utf-8")
         found = env_reference.reads([root / "core"])
         self.assertNotIn("APS5_REAL_MODE", found)
+
+    def test_a_local_with_a_concatenated_literal_is_not_a_read_of_that_constant(self):
+        for local in ('const char* MODE = "APS5_LOCAL_" "MODE";', 'const char MODE[] = "APS5_LOCAL_" "MODE";',
+                      'static const char MODE [16] = "APS5_LOCAL_" "MODE";'):
+            with self.subTest(local=local):
+                root = self.fixture()
+                (root / "core" / "Names.hpp").write_text('static constexpr const char* MODE = "APS5_REAL_MODE";\n',
+                                                          encoding="utf-8")
+                (root / "core" / "Other.cpp").write_text(
+                    '#include "Names.hpp"\n'
+                    f"const char* pick() {{ {local} return std::getenv(MODE); }}\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertNotIn("APS5_REAL_MODE", found)
+
+    def test_a_constant_whose_initializer_ends_on_the_next_line_is_read(self):
+        for declaration in ('static const char* NAME = "APS5_SPLIT_NAME"\n;', 'static const char NAME[] =\n    "APS5_SPLIT_NAME";',
+                            'static const char NAME[\n16] = "APS5_SPLIT_NAME";'):
+            with self.subTest(declaration=declaration):
+                root = self.fixture()
+                (root / "core" / "Split.cpp").write_text(
+                    f"{declaration}\n"
+                    "const char* value = std::getenv(NAME);\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn("APS5_SPLIT_NAME", found)
+
+    def test_a_local_array_with_a_long_extent_is_a_constant(self):
+        body = ("const char* pick() {\n    static const char NAME[\n" + " " * 64 + "32] = \"APS5_LOCAL_NAME\";\n"
+                "    return std::getenv(NAME);\n}\n")
+        root = self.fixture()
+        (root / "core" / "Local.cpp").write_text(body, encoding="utf-8")
+        self.assertIn("APS5_LOCAL_NAME", env_reference.reads([root / "core"]))
+        root = self.fixture()
+        (root / "core" / "Names.hpp").write_text('static const char NAME[] = "APS5_HEADER_NAME";\n', encoding="utf-8")
+        (root / "core" / "Other.cpp").write_text('#include "Names.hpp"\n' + body, encoding="utf-8")
+        self.assertNotIn("APS5_HEADER_NAME", env_reference.reads([root / "core"]))
+
+    def test_a_member_array_assignment_is_not_a_constant(self):
+        for target in ("config.MODE[0]", "config->MODE[0]", "Config::MODE[0]"):
+            with self.subTest(target=target):
+                root = self.fixture()
+                (root / "core" / "Names.hpp").write_text('static const char MODE[] = "APS5_REAL_MODE";\n', encoding="utf-8")
+                (root / "core" / "Other.cpp").write_text(
+                    '#include "Names.hpp"\n'
+                    f'void set() {{ {target} = "APS5_OTHER_MODE"; }}\n'
+                    "const char* value = std::getenv(MODE);\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn("APS5_REAL_MODE", found)
+                self.assertNotIn("APS5_OTHER_MODE", found)
 
     def test_a_commented_out_declaration_is_not_a_constant(self):
         root = self.fixture()
@@ -747,6 +968,14 @@ class EnvReferenceTests(unittest.TestCase):
         python = root / "core" / "settings.py"
         python.write_text('getenv("APS5_PYTHON")\n', encoding="utf-8")
         self.assertIn("APS5_PYTHON", env_reference.reads([root / "core"]))
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        class ClosedOutput(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        root = self.fixture()
+        with contextlib.redirect_stdout(ClosedOutput()):
+            self.assertEqual(env_reference.main(["--root", str(root / "core"), "--table"]), 0)
 
 
 class KindOfTests(unittest.TestCase):
@@ -831,6 +1060,29 @@ class SourceFileFilterTests(unittest.TestCase):
             (root / "src" / "d.hpp").write_text("x", encoding="utf-8")
             names = [path.name for path in env_reference.source_files(root)]
             self.assertEqual(names, ["a.cpp", "d.hpp"])
+
+    def test_source_files_matches_path_suffix_for_leading_dot_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixtures = (
+                ("Source.cpp", "APS5_SOURCE"),
+                (".tracked.cpp", "APS5_TRACKED"),
+                ("..cpp", "APS5_PHANTOM"),
+                (".cpp", "APS5_DOTONLY"),
+            )
+            for filename, env_name in fixtures:
+                (root / filename).write_text(f'getenv("{env_name}");\n', encoding="utf-8")
+            expected_names = sorted(
+                filename for filename, _ in fixtures
+                if Path(filename).suffix in env_reference.EXTENSIONS
+            )
+            expected_env = {
+                env_name for filename, env_name in fixtures
+                if Path(filename).suffix in env_reference.EXTENSIONS
+            }
+            names = [path.name for path in env_reference.source_files(root)]
+            self.assertEqual(names, expected_names)
+            self.assertEqual(set(env_reference.reads([root])), expected_env)
 class HelperTests(unittest.TestCase):
     def test_library_of_names_the_library_or_core_component(self):
         self.assertEqual(env_reference.library_of("core/libs/prx/libSceFoo/Export.cpp"), "libSceFoo")
@@ -843,6 +1095,62 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(len(blanked), len(text))
         self.assertIn('getenv("ANYPS5_A")', blanked)
         self.assertNotIn("ANYPS5_B", blanked)
+
+    def test_fast_cpp_scanners_match_cpp_token_on_literals_and_digit_separators(self):
+        samples = [
+            'int n = 1\'000\'000; auto s = u8R"d(getenv("APS5_RAW"))d"; // APS5_C\r\nauto a = getenv("APS5_OK");\n',
+            'char c = L\'x\'; /* block\nAPS5_B */ auto b = _wgetenv(L"ANYPS5_W");\n',
+            'int x = 0x1\'2; /* unclosed comment\nauto k = "APS5_KEEP";\n',
+        ]
+        for sample in samples:
+            expected_cpp = env_reference.CPP_TOKEN.sub(
+                lambda m: env_reference.NON_NEWLINE.sub(" ", m.group())
+                if m.lastgroup in ("comment", "raw", "char") else m.group(),
+                sample,
+            )
+            expected_blank = env_reference.CPP_TOKEN.sub(
+                lambda m: m.group() if m.group("code") else " " * len(m.group()),
+                sample,
+            )
+            expected_uncommented = env_reference.CPP_TOKEN.sub(
+                lambda m: " " * len(m.group()) if m.group("comment") else m.group(),
+                sample,
+            )
+            self.assertEqual(env_reference.cpp_reads(sample), expected_cpp)
+            self.assertEqual(env_reference._blank_non_code(sample), expected_blank)
+            self.assertEqual(env_reference.uncommented(sample), expected_uncommented)
+
+    def test_unterminated_block_comment_matches_cpp_token_and_reads(self):
+        samples = [
+            'auto a = getenv("APS5_BEFORE"); /* unclosed getenv("APS5_AFTER")',
+            '/* closed */ auto a = getenv("APS5_BEFORE"); /* unclosed // getenv("APS5_LINE")\ngetenv("APS5_AFTER")',
+        ]
+        for sample in samples:
+            expected_cpp = env_reference.CPP_TOKEN.sub(
+                lambda m: env_reference.NON_NEWLINE.sub(" ", m.group())
+                if m.lastgroup in ("comment", "raw", "char") else m.group(),
+                sample,
+            )
+            expected_blank = env_reference.CPP_TOKEN.sub(
+                lambda m: m.group() if m.group("code") else " " * len(m.group()),
+                sample,
+            )
+            expected_uncommented = env_reference.CPP_TOKEN.sub(
+                lambda m: " " * len(m.group()) if m.group("comment") else m.group(),
+                sample,
+            )
+            self.assertEqual(env_reference.cpp_reads(sample), expected_cpp)
+            self.assertEqual(env_reference._blank_non_code(sample), expected_blank)
+            self.assertEqual(env_reference.uncommented(sample), expected_uncommented)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Unclosed.cpp").write_text(samples[1], encoding="utf-8")
+            self.assertEqual(set(env_reference.reads([root])), {"APS5_BEFORE", "APS5_AFTER"})
+
+    def test_anchored_line_reads_preserve_word_boundaries(self):
+        text = 'foo_std::getenv("APS5_NO"); foo_wgetenv(L"APS5_NO2"); std::getenv("APS5_YES"); std::_wgetenv(L"APS5_YES2");'
+        names = [m.group("name") for _, m in env_reference.line_reads(text)]
+        self.assertEqual(names, ["APS5_YES", "APS5_YES2"])
 
     def test_list_names_writes_sorted_tab_separated_rows(self):
         found = {"ANYPS5_B": [("core/a.cpp", 3, "getenv", "1")],
@@ -868,6 +1176,23 @@ class ConstantTableTests(unittest.TestCase):
         self.assertIn("count", env_reference.shadowed_names("int count = 3;\n"))
         self.assertEqual(env_reference.shadowed_names('const char* kName = "ANYPS5_A";\n'), set())
         self.assertEqual(env_reference.shadowed_names("constexpr int kX = 1;\n"), set())
+
+    def test_statements_that_use_a_constant_do_not_shadow_it(self):
+        for statement in ("return kName;", "throw kName;", "delete kName;", "else kName;", "goto kName;",
+                          "co_return kName;", "co_yield kName;", "co_await kName;"):
+            with self.subTest(statement=statement):
+                self.assertEqual(env_reference.shadowed_names("    " + statement + "\n"), set())
+        self.assertEqual(env_reference.shadowed_names("int returned = 1;\n"), {"returned"})
+
+    def test_a_constant_returned_elsewhere_in_the_file_is_still_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Trace.cpp").write_text(
+                'constexpr const char* kTrace = "APS5_RETURNED_NAME";\n'
+                "const char* TraceName() { return kTrace; }\n"
+                "bool Tracing() { return std::getenv(kTrace) != nullptr; }\n", encoding="utf-8")
+            found = env_reference.reads([root])
+        self.assertEqual([read[:2] for read in found["APS5_RETURNED_NAME"]], [((root / "Trace.cpp").as_posix(), 3)])
 
     def test_identifier_reads_resolves_a_single_known_constant_only(self):
         reads = env_reference.identifier_reads("getenv(kName)", {"kName": {"ANYPS5_A"}}, set())

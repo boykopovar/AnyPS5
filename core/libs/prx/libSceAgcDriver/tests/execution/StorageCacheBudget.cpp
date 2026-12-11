@@ -130,11 +130,120 @@ int RetainedBatch() {
     return 0;
 }
 
+int Stalled(bool enabled) {
+    constexpr std::uint64_t Submissions = 16;
+    constexpr std::uint64_t Keep = 8;
+#ifdef _WIN32
+    Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
+    Require(_putenv_s("APS5_STORAGE_RELEASE_STALLED", enabled ? "16,8" : "") == 0, "cannot set the stalled release rule");
+#else
+    Require(setenv("APS5_TEXTURE_CACHE_MIB", "32", 1) == 0, "cannot set the test cache budget");
+    Require((enabled ? setenv("APS5_STORAGE_RELEASE_STALLED", "16,8", 1) : unsetenv("APS5_STORAGE_RELEASE_STALLED")) == 0, "cannot set the stalled release rule");
+#endif
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    std::vector<std::uint32_t> storage((SurfaceBytes + MaxSurfaces * Stride + Stride) / 4u, 0u);
+    auto* texels = reinterpret_cast<std::uint32_t*>((reinterpret_cast<std::uintptr_t>(storage.data()) + Stride - 1u) & ~std::uintptr_t{Stride - 1u});
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+    const auto blockBytes = static_cast<std::size_t>(SurfaceBytes + (MaxSurfaces - 1u) * Stride);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(texels, blockBytes, true, true, true);
+    }
+    const auto release = [&] {
+        device->WaitIdle();
+        AgcDriver::Graphics::ClearCachedTextures(device->Device());
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(texels);
+    };
+    const auto cached = [&](std::uint32_t surface) { return StorageTexture::FindLive(base + surface * Stride, SurfaceBytes) != nullptr; };
+    try {
+        Recorder::CountPresent();
+        Recorder::CountPresent();
+        const auto before = Recorder::SubmittedBatches();
+        std::uint64_t allocated = 0;
+        for (const std::uint32_t surface : {0u, 1u, 2u, 5u, 6u}) {
+            const auto image = Store(*device, base, surface);
+            Require(image != nullptr, "surface " + std::to_string(surface) + " has no cached storage image");
+            allocated = image->AllocationBytes();
+        }
+        if (enabled) {
+            const auto scansBefore = AgcDriver::Graphics::StorageReclaimScans();
+            Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == 0, "a release with every image used since the last present freed one");
+            Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == 0, "a repeated release with every image used since the last present freed one");
+            Require(AgcDriver::Graphics::StorageReclaimScans() == scansBefore + 2u, "a repeated release in the same present did not scan the storage cache while the stalled rule is set");
+        }
+        {
+            const auto dirty = Store(*device, base, 40, false);
+            Require(dirty != nullptr && dirty->Dirty(), "a store without a flush left no pending results on surface 40");
+        }
+        Require(Recorder::BatchesSincePresent() < Submissions, "the first stores already submitted " + std::to_string(Recorder::BatchesSincePresent()) + " batches");
+        Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == 0, "a release before the stretch counts as stalled freed an image used since the last present");
+        for (std::uint32_t round = 0; round < 64u && Recorder::BatchesSincePresent() < Submissions + Keep; ++round) Require(Store(*device, base, 2) != nullptr, "surface 2 is not cached");
+        Require(Recorder::BatchesSincePresent() >= Submissions + Keep, "the stores submitted too few batches for the stalled rule");
+        Require(Store(*device, base, 2) != nullptr, "surface 2 is not cached");
+        const auto within = Recorder::SubmittedBatches();
+        Require(Store(*device, base, 5) != nullptr, "surface 5 is not cached");
+        Require(Recorder::SubmittedBatches() <= within + Keep / 2u, "one store submitted more batches than half the keep window of " + std::to_string(Keep));
+        {
+            const auto noted = StorageTexture::FindLive(base + 6u * Stride, SurfaceBytes);
+            Require(noted != nullptr, "surface 6 left the cache before the stalled release");
+            noted->NoteUsed(Recorder::SubmittedBatches());
+        }
+        const auto freed = AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0});
+        device->WaitIdle();
+        if (enabled) {
+            Require(freed == 2u * allocated, "a release in a stalled stretch counted " + std::to_string(freed) + " bytes, not the " + std::to_string(2u * allocated) + " bytes of the two images last used " + std::to_string(Submissions) + " batches ago");
+            Require(!cached(0) && !cached(1), "a release in a stalled stretch kept an image last used " + std::to_string(Submissions) + " batches ago");
+        } else {
+            Require(freed == 0, "a release without the stalled rule freed " + std::to_string(freed) + " bytes in a stretch without a present");
+            Require(cached(0) && cached(1), "a release without the stalled rule took an image used since the last present");
+        }
+        Require(cached(5), "a release in a stalled stretch took an image used within the last " + std::to_string(Keep) + " batches");
+        Require(cached(6), "a release in a stalled stretch took an image a draw noted as used in the last batch");
+        for (std::uint32_t round = 0; round < 64u && Recorder::SubmittedBatches() <= within + Keep; ++round) Require(Store(*device, base, 2) != nullptr, "surface 2 is not cached");
+        Require(Recorder::SubmittedBatches() > within + Keep, "the stores submitted too few batches to age surface 5");
+        {
+            const auto noted = StorageTexture::FindLive(base + 6u * Stride, SurfaceBytes);
+            Require(noted != nullptr, "surface 6 left the cache in the first stalled release");
+            noted->NoteUsed(Recorder::SubmittedBatches());
+        }
+        const auto past = AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0});
+        device->WaitIdle();
+        if (enabled) {
+            Require(past == allocated && !cached(5), "a release in a stalled stretch counted " + std::to_string(past) + " bytes for the one image last used more than " + std::to_string(Keep) + " batches ago");
+        } else {
+            Require(past == 0 && cached(5), "a release without the stalled rule took an image used since the last present");
+        }
+        Require(cached(6), "a release in a stalled stretch took an image a draw noted as used within the keep window");
+        Require(cached(2), "a release in a stalled stretch took the image used in the last batch");
+        {
+            const auto kept = StorageTexture::FindLive(base + 40u * Stride, SurfaceBytes);
+            Require(kept != nullptr && kept->Dirty(), "a release in a stalled stretch took the image with pending results");
+        }
+        const auto stale = Recorder::SubmittedBatches() + 2u * Keep;
+        for (std::uint32_t round = 0; round < 64u && Recorder::SubmittedBatches() < stale; ++round) Require(Store(*device, base, 60) != nullptr, "surface 60 is not cached");
+        Require(Recorder::SubmittedBatches() >= stale, "the stores submitted too few batches to age surface 2");
+        Recorder::CountPresent();
+        Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == 0, "a release right after a present did not go by the present rule again");
+        Require(cached(2) && cached(60), "a release right after a present took an image used in the present before it");
+        StorageTexture::FlushPending(base + 40u * Stride, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+    std::puts(enabled ? "storage cache stalled release tests passed" : "storage cache stalled release (unset) tests passed");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--retained-batch") return RetainedBatch();
+        if (argc == 2 && std::string(argv[1]) == "--stalled") return Stalled(true);
+        if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
         Require(argc == 1 || budgetOnly, "storage cache budget: unknown arguments");
 #ifdef _WIN32
@@ -201,17 +310,26 @@ int main(int argc, char** argv) {
                 Require(AgcDriver::Graphics::ReleaseTextureCaches(allocated) == allocated, "a release with a dirty oldest image did not free one clean allocation");
                 Require(StorageTexture::FindLive(base + 3u * Stride, SurfaceBytes) != nullptr, "a release took the dirty oldest image before a clean one");
                 Require(StorageTexture::FindLive(base + 4u * Stride, SurfaceBytes) == nullptr && images[4].expired(), "a release did not take the oldest clean image");
-                images[5].lock()->NoteUsed();
+                images[5].lock()->NoteUsed(AgcDriver::Graphics::Recorder::SubmittedBatches());
                 Require(AgcDriver::Graphics::ReleaseTextureCaches(allocated) == allocated, "a release past a repeated image did not free one clean allocation");
                 Require(StorageTexture::FindLive(base + 5u * Stride, SurfaceBytes) != nullptr, "a release took an image used since eviction last reached it");
                 Require(StorageTexture::FindLive(base + 6u * Stride, SurfaceBytes) == nullptr && images[6].expired(), "a release spared an unused image ahead of a repeated one");
+                AgcDriver::Graphics::Recorder::CountPresent();
+                AgcDriver::Graphics::Recorder::CountPresent();
+                Require(Store(*device, base, 7) != nullptr, "surface 7 is not cached");
                 const auto rest = AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0});
-                Require(rest == allocated * (capacity - 4u), "a release of everything counted " + std::to_string(rest) + " bytes, not the " + std::to_string(allocated * (capacity - 4u)) + " bytes allocated");
+                Require(rest == allocated * (capacity - 5u), "a release of everything counted " + std::to_string(rest) + " bytes, not the " + std::to_string(allocated * (capacity - 5u)) + " bytes of the images not used since the last present");
                 device->WaitIdle();
+                Require(StorageTexture::FindLive(base + 7u * Stride, SurfaceBytes) != nullptr, "a release of everything took an image used since the last present");
                 for (std::uint32_t surface = 0; surface < capacity + 2u; ++surface) {
-                    if (surface == 3u) continue;
+                    if (surface == 3u || surface == 7u) continue;
                     Require(StorageTexture::FindLive(base + surface * Stride, SurfaceBytes) == nullptr && images[surface].expired(), "surface " + std::to_string(surface) + " survived a release of everything");
                 }
+                AgcDriver::Graphics::Recorder::CountPresent();
+                AgcDriver::Graphics::Recorder::CountPresent();
+                Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == allocated, "a release two presents later did not take the image last used before them");
+                device->WaitIdle();
+                Require(StorageTexture::FindLive(base + 7u * Stride, SurfaceBytes) == nullptr, "surface 7 survived a release two presents after its last use");
                 {
                     const auto kept = StorageTexture::FindLive(base + 3u * Stride, SurfaceBytes);
                     Require(kept != nullptr && kept->Dirty(), "a release of everything took the image with pending results");
@@ -221,6 +339,16 @@ int main(int argc, char** argv) {
                 Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == allocated, "a release did not take the image once its results were stored");
                 Require(StorageTexture::FindLive(base + 3u * Stride, SurfaceBytes) == nullptr, "surface 3 survived a release after its results were stored");
                 Require(AgcDriver::Graphics::ReleaseTextureCaches(held) == 0, "a release from empty caches reported freed bytes");
+                Require(Store(*device, base, 8) != nullptr, "surface 8 is not cached");
+                const auto scansBefore = AgcDriver::Graphics::StorageReclaimScans();
+                Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == 0, "a release of a clean image used in the current present freed bytes");
+                Require(AgcDriver::Graphics::StorageReclaimScans() == scansBefore + 1u, "the first release in the present did not scan the storage cache");
+                Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == 0, "a repeated release in the same present freed bytes");
+                Require(AgcDriver::Graphics::StorageReclaimScans() == scansBefore + 1u, "a repeated release in the same present rescanned the all-recent storage cache");
+                AgcDriver::Graphics::Recorder::CountPresent();
+                AgcDriver::Graphics::Recorder::CountPresent();
+                Require(AgcDriver::Graphics::ReleaseTextureCaches(~std::uint64_t{0}) == allocated, "a release two presents later did not evict surface 8");
+                Require(AgcDriver::Graphics::StorageReclaimScans() == scansBefore + 2u, "advancing presents did not rescan the storage cache");
             }
         } catch (...) {
             release();

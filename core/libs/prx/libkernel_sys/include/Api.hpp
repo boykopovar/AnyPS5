@@ -1,12 +1,8 @@
 #pragma once
 
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/GuestUuid.hpp"
 #include "SceTypes.hpp"
-
-struct KernelMapperSubmitResult {
-    std::int32_t result;
-    std::uint32_t errorOffset;
-};
 
 struct GuestAiocb {
     int fildes;
@@ -45,15 +41,6 @@ struct KernelAuthInfo {
 };
 static_assert(sizeof(KernelAuthInfo) == 0x88);
 
-struct GuestUuid {
-    std::uint32_t timeLow;
-    std::uint16_t timeMid;
-    std::uint16_t timeHiAndVersion;
-    std::uint8_t clockSeqHiAndReserved;
-    std::uint8_t clockSeqLow;
-    std::uint8_t node[6];
-};
-
 extern "C" {
 
 int APS5_VABI aio_read_nid_postfix(GuestAiocb* aiocb);
@@ -84,6 +71,7 @@ int APS5_VABI chroot_nid_postfix(const char* path);
 int APS5_VABI symlink_nid_postfix(const char* target, const char* created);
 int APS5_VABI openat_nid_postfix(int fd, const char* path, int flags, ...);
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode);
+int APS5_VABI mkfifoat_nid_postfix(int fd, const char* path, std::uint16_t mode);
 int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag);
 int APS5_VABI lchmod_nid_postfix(const char* path, std::uint16_t mode);
 int APS5_VABI lchflags_nid_postfix(const char* path, std::uint64_t flags);
@@ -132,13 +120,10 @@ int APS5_VABI kmq_setattr_nid_postfix(int descriptor, const GuestMqAttr* attr, G
 std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer, std::size_t length, unsigned int* priority, const GuestTimespec* abstime);
 int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std::size_t length, unsigned int priority, const GuestTimespec* abstime);
 int APS5_VABI kmq_unlink_nid_postfix(const char* path);
-int APS5_VABI ksem_close_nid_postfix(void);
-int APS5_VABI ksem_open_nid_postfix(void);
-int APS5_VABI ksem_unlink_nid_postfix(void);
 int APS5_VABI ktrace_nid_postfix(void);
 int APS5_VABI mdbg_call_nid_postfix(void);
 int APS5_VABI mdbg_service_nid_postfix(void);
-int APS5_VABI mount_nid_postfix(void);
+int APS5_VABI mount_nid_postfix(const char* type, const char* path, int flags, void* data);
 int APS5_VABI openintr_nid_postfix(void);
 int APS5_VABI profil_nid_postfix(void* samples, std::size_t size, std::size_t offset, unsigned int scale);
 int APS5_VABI pthread_attr_getaffinity_np_nid_postfix(const PthreadAttr* attr, std::size_t cpusetSize, void* cpuset);
@@ -187,9 +172,6 @@ int APS5_VABI sceKernelAprSubmitCommandBuffer_TEST(void);
 int APS5_VABI sceKernelBacktraceSelf(void);
 int APS5_VABI sceKernelBeginAppMount(void);
 int APS5_VABI sceKernelBeginAppMount2(void);
-int APS5_VABI sceKernelCallIndirectBuffer(std::uint32_t priority, void* base, std::uint64_t bytes);
-int APS5_VABI sceKernelCallIndirectBuffer2(std::uint32_t priority, void* base, std::uint64_t bytes, KernelMapperSubmitResult* result, std::uint32_t* id);
-int APS5_VABI sceKernelCallIndirectBuffer3(std::uint32_t priority, void* base, std::uint64_t bytes, std::uint32_t* id);
 int APS5_VABI sceKernelClearBootReqNotifyCount(void);
 int APS5_VABI sceKernelClearGameDirectMemory(void);
 int APS5_VABI sceKernelCloseEport(void);
@@ -318,7 +300,6 @@ int APS5_VABI sceKernelGetUtokenUseSoftwagnerForAcmgr(void);
 int APS5_VABI sceKernelGetUtokenUseSoftwagnerForRcmgr(void);
 int APS5_VABI sceKernelGetUtokenWeakenedPortRestrictionForRcmgr(void);
 int APS5_VABI sceKernelGetVrCaptureSize(void);
-int APS5_VABI sceKernelGiveDirectMemoryToMapper(std::int64_t searchStart, std::int64_t searchEnd, std::size_t size, std::size_t alignment, int usage, std::int64_t* offset);
 int APS5_VABI sceKernelHasNeoMode(void);
 int APS5_VABI sceKernelHwGetBdDriveInfo(void);
 int APS5_VABI sceKernelHwHasOpticalOut(void);
@@ -386,7 +367,6 @@ int APS5_VABI sceKernelLwfsTrimBlock(void);
 int64_t APS5_VABI sceKernelLwfsWrite(int32_t fd, const void* data, std::size_t size);
 int APS5_VABI sceKernelMapSanitizerShadowMemory(void);
 int APS5_VABI sceKernelMapTraceMemory(void);
-int APS5_VABI sceKernelMapperGetParam(std::uint64_t* param);
 int APS5_VABI sceKernelMemoryPoolMove(void);
 int APS5_VABI sceKernelMlockall(void);
 int APS5_VABI sceKernelMsync(void* address, std::size_t length, int flags);
@@ -464,28 +444,8 @@ int APS5_VABI sceKernelTitleWorkdaroundIsEnabled(const KernelTitleWorkaround* wo
 int APS5_VABI sceKernelTraceMemoryTypeProtect(void);
 int APS5_VABI sceKernelTriggerEport(void);
 int APS5_VABI sceKernelVirtualQueryAll(void);
-int APS5_VABI sceKernelWaitCommandBufferCompletion(std::uint32_t id);
-int APS5_VABI sceKernelWriteEventQueueOnCompletionCommand(void* dst, std::uint64_t equeue, std::int32_t ident, std::uint64_t data, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteMapCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t type, std::uint64_t protection, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteMapCommand2(void* dst, std::uint64_t address, std::uint64_t size, std::int32_t type, std::int32_t protection, std::int32_t prt, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteMapDirectCommand(void* dst, std::uint64_t address, std::uint64_t directOffset, std::uint64_t size, std::uint64_t type, std::uint64_t protection, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteMapDirectWithGpuMaskIdCommand(void* dst, std::uint64_t address, std::uint64_t directOffset, std::uint64_t size, std::uint64_t type, std::uint64_t protection, std::uint64_t gpuMaskId, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteMapWithGpuMaskIdCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t type, std::uint64_t protection, std::uint64_t gpuMaskId, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteModifyMtypeProtectWithGpuMaskIdCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t type, std::uint64_t protection, std::uint64_t mask, std::uint64_t gpuMaskId, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteModifyProtectCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t protection, std::uint64_t mask, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteModifyProtectWithGpuMaskIdCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t protection, std::uint64_t mask, std::uint64_t gpuMaskId, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteMultiMapCommand(void* dst, std::uint64_t address, std::uint64_t alias, std::uint64_t size, std::uint64_t protection, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteMultiMapWithGpuMaskIdCommand(void* dst, std::uint64_t address, std::uint64_t alias, std::uint64_t size, std::uint64_t protection, std::uint64_t gpuMaskId, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteRemapCommand(void* dst, std::uint64_t address, std::uint64_t source, std::uint64_t size, std::uint64_t protection, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteRemapWithGpuMaskIdCommand(void* dst, std::uint64_t address, std::uint64_t source, std::uint64_t size, std::uint64_t protection, std::uint64_t gpuMaskId, std::uint64_t* outSize);
 int APS5_VABI sceKernelWriteSdkEventLog(void);
 int APS5_VABI sceKernelWriteSdkEventLogV(void);
-int APS5_VABI sceKernelWriteUnmapCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteUnmapToPrtCommand(void* dst, std::uint64_t address, std::uint64_t size, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteWaitOnAddressCommand(void* dst, std::uint64_t address, std::uint64_t reference, std::int32_t compare, std::int32_t flush, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteWaitOnCounterCommand(void* dst, std::uint8_t counter, std::uint32_t reference, std::int32_t compare, std::int32_t flush, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteWriteAddressCommand(void* dst, std::uint64_t address, std::uint64_t value, std::uint64_t* outSize);
-int APS5_VABI sceKernelWriteWriteCounterCommand(void* dst, std::uint8_t counter, std::uint32_t value, std::uint64_t* outSize);
 int APS5_VABI sceKernelYieldCpumode(void);
 int APS5_VABI sceLibcMspaceCreateForMonoMutex(void);
 int APS5_VABI scePthreadAtfork(void (APS5_VABI* prepare)(), void (APS5_VABI* parent)(), void (APS5_VABI* child)());
@@ -528,7 +488,7 @@ int APS5_VABI sysc_e00_nid_postfix(void);
 int APS5_VABI sysc_m00_nid_postfix(void);
 int APS5_VABI sysc_s00_nid_postfix(void);
 int APS5_VABI tcsetsid_nid_postfix(int fd, int pid);
-int APS5_VABI unmount_nid_postfix(void);
+int APS5_VABI unmount_nid_postfix(const char* path, int flags);
 int APS5_VABI utrace_nid_postfix(const void* address, std::size_t length);
 int APS5_VABI uuidgen_nid_postfix(GuestUuid* store, int count);
 int APS5_VABI vfork_nid_postfix(void);
