@@ -271,6 +271,7 @@ void RestoreRequests(std::map<RecordedRequestKey, TranslatedRequest>& translatio
     }
 
     for (const auto& [key, entries] : byCode) {
+        if (entries.empty()) continue;
         const auto gcn = entries.front()->gcnGuestShaders;
         const auto address = entries.front()->codeAddress;
         const bool mixedModes = std::ranges::any_of(entries, [&](const auto* entry) { return entry->gcnGuestShaders != gcn; });

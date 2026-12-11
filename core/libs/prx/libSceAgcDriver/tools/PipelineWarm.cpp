@@ -346,6 +346,7 @@ int Run(const Options& options) {
             std::fprintf(stderr, "pipeline warm: another process uses the source pipeline input store\n");
             return InUse;
         }
+        if (std::filesystem::equivalent(sourcePath, directory / "pipelines.inputs", error)) throw std::runtime_error("the source pipeline input store is the target's own store");
         captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath, {}, {}, AgcDriver::Graphics::PipelineInputReadMode::Metadata);
         if (!captured->headerValid || captured->validBytes != captured->bytes) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
     }
