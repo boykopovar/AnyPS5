@@ -32,6 +32,7 @@ struct TextureDetilerTestAccess {
 };
 
 void RunTextureFormatTests();
+void RunSampledFormatMessageTests();
 void RunTextureTilingTests();
 void RunGuestTextureResourceTests();
 void RunGuestTextureResourceMessageTests();
