@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ShaderRecompiler
 {
@@ -224,7 +225,12 @@ void DefineInputs(SpirvEmitterState& state) {
     }
     if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
-        if (std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
+        if (state.splitWaves > 1u) {
+            std::erase_if(state.inputs, [](const SpirvInputBinding& input) {
+                return input.kind == StageInputKind::GlobalInvocationId;
+            });
+        }
+        if (state.splitWaves > 1u || std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
             return input.kind == StageInputKind::GlobalInvocationId;
         })) {
             addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
@@ -631,7 +637,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
             if (ImageBindingResourceClass(binding.kind) == ImageResourceClass::None) {
                 FailEmit("descriptor binding has an unmapped image resource class");
             }
-            const auto modes = ResourceMaterializer::RuntimeImageModes(state.program.Info().images.at(binding.resources.front()), state.program.Info().maxImageArrayLayers);
+            const auto modes = ResourceMaterializer::RuntimeImageModes(state.program.Info().images.at(binding.resources.front()));
             const auto selected = std::ranges::find_if(modes, [&](const ImageResource& mode) { return DescriptorBindingForImage(mode) == binding.kind; });
             if (selected == modes.end()) FailEmit("static image heap has no runtime mode");
             const auto& image = *selected;

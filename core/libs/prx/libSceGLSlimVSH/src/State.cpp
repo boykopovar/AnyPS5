@@ -90,14 +90,6 @@ bool Config_nid_no_patch(EGLConfig config) {
     return true;
 }
 
-bool Capability_nid_no_patch(GLenum cap) {
-    switch (cap) {
-    case 0x0b44: case 0x0be2: case 0x0bd0: case 0x0b71: case 0x0b90:
-    case 0x0c11: case 0x8037: case 0x809e: case 0x80a0: return true;
-    default: return false;
-    }
-}
-
 GLenum Complete_nid_no_patch(Context& context) {
     if (!context.framebuffer) return Thread().draw ? 0x8cd5 : 0x8cd7;
     GLint width = -1, height = -1;
@@ -124,41 +116,51 @@ Image* Color_nid_no_patch(Context& context, bool read) {
     return surface ? &surface->image : nullptr;
 }
 
-bool Query_nid_no_patch(GLenum name, std::vector<double>& result) {
+bool Query_nid_no_patch(GLenum name, QueryValues& result) {
     auto& c = Current_nid_no_patch();
-    if (Capability_nid_no_patch(name)) { result = {double(c.enabled.contains(name))}; return true; }
+    const auto set1 = [&](double a) { result.data[0] = a; result.count = 1; };
+    const auto set2 = [&](double a, double b) { result.data[0] = a; result.data[1] = b; result.count = 2; };
+    if (const int bit = CapabilityBit_nid_no_patch(name); bit >= 0) {
+        set1(double((c.enabledMask & (1u << bit)) != 0));
+        return true;
+    }
     if (name == 0x0b97 || name == 0x8ca3) {
         Image* image = c.framebuffer ? c.framebuffer->attachments[2].Get() : Thread().draw ? &Thread().draw->image : nullptr;
         double maximum = image && (!c.framebuffer || image->format == 0x8d48) ? 255 : 0;
-        result = {std::clamp(c.state.at(name)[0], 0.0, maximum)};
+        set1(std::clamp(c.state.at(name)[0], 0.0, maximum));
         return true;
     }
-    if (auto it = c.state.find(name); it != c.state.end()) { result = it->second; return true; }
+    if (auto it = c.state.find(name); it != c.state.end()) {
+        const std::size_t n = std::min(it->second.size(), result.data.size());
+        std::copy_n(it->second.data(), n, result.data.data());
+        result.count = n;
+        return true;
+    }
     switch (name) {
-    case 0x8894: result = {double(c.arrayBuffer ? c.arrayBuffer->name : 0)}; break;
-    case 0x8895: result = {double(c.elementBuffer ? c.elementBuffer->name : 0)}; break;
-    case 0x8ca6: result = {double(c.framebuffer ? c.framebuffer->name : 0)}; break;
-    case 0x8ca7: result = {double(c.renderbuffer ? c.renderbuffer->name : 0)}; break;
-    case 0x84e0: result = {double(0x84c0 + c.activeTexture)}; break;
+    case 0x8894: set1(double(c.arrayBuffer ? c.arrayBuffer->name : 0)); break;
+    case 0x8895: set1(double(c.elementBuffer ? c.elementBuffer->name : 0)); break;
+    case 0x8ca6: set1(double(c.framebuffer ? c.framebuffer->name : 0)); break;
+    case 0x8ca7: set1(double(c.renderbuffer ? c.renderbuffer->name : 0)); break;
+    case 0x84e0: set1(double(0x84c0 + c.activeTexture)); break;
     case 0x8069: case 0x8514: {
         auto t = c.textures[c.activeTexture][name == 0x8514];
-        result = {double(t ? t->name : 0)}; break;
+        set1(double(t ? t->name : 0)); break;
     }
-    case 0x8b8d: result = {0}; break;
-    case 0x0d33: case 0x851c: case 0x84e8: result = {2048}; break;
-    case 0x0d3a: result = {2048, 2048}; break;
-    case 0x8869: case 0x8872: case 0x8b4d: result = {8}; break;
-    case 0x8b4c: result = {0}; break;
-    case 0x8dfb: result = {128}; break;
-    case 0x8dfc: result = {8}; break;
-    case 0x8dfd: result = {16}; break;
-    case 0x846d: case 0x846e: result = {1, 1}; break;
-    case 0x0d50: result = {4}; break;
-    case 0x80a8: case 0x80a9: case 0x86a2: case 0x8df9: result = {0}; break;
-    case 0x86a3: case 0x8df8: result.clear(); break;
+    case 0x8b8d: set1(0); break;
+    case 0x0d33: case 0x851c: case 0x84e8: set1(2048); break;
+    case 0x0d3a: set2(2048, 2048); break;
+    case 0x8869: case 0x8872: case 0x8b4d: set1(8); break;
+    case 0x8b4c: set1(0); break;
+    case 0x8dfb: set1(128); break;
+    case 0x8dfc: set1(8); break;
+    case 0x8dfd: set1(16); break;
+    case 0x846d: case 0x846e: set2(1, 1); break;
+    case 0x0d50: set1(4); break;
+    case 0x80a8: case 0x80a9: case 0x86a2: case 0x8df9: set1(0); break;
+    case 0x86a3: case 0x8df8: result.count = 0; break;
     case 0x8dfa: NotImplemented_nid_no_patch(__func__);
-    case 0x8b9a: result = {0x1401}; break;
-    case 0x8b9b: result = {0x1908}; break;
+    case 0x8b9a: set1(0x1401); break;
+    case 0x8b9b: set1(0x1908); break;
     case 0x0d52: case 0x0d53: case 0x0d54: case 0x0d55: case 0x0d56: case 0x0d57: {
         Image* image = nullptr;
         unsigned index = name < 0x0d56 ? 0 : name - 0x0d55;
@@ -176,7 +178,7 @@ bool Query_nid_no_patch(GLenum name, std::vector<double>& result) {
                 if (image->format == 0x1907 && name == 0x0d55) bits = 0;
             }
         }
-        result = {double(bits)}; break;
+        set1(double(bits)); break;
     }
     default: Error_nid_no_patch(0x0500); return false;
     }
