@@ -89,7 +89,7 @@ struct Rig {
 
     ~Rig() {
         tee.reset();
-        for (const Handle handle : {output.read, output.write, errors.read, errors.write, terminalOutput.read, terminalOutput.write, terminalError.read, terminalError.write, file}) Close(handle);
+        for (const Handle handle : {output.read, output.write, errors.read, errors.write, terminalOutput.read, terminalOutput.write, terminalError.read, terminalError.write}) Close(handle);
     }
 };
 
@@ -217,6 +217,186 @@ void AppendKeepsEarlierRuns() {
     Require(Slurp(path) == "first run\nsecond run\n", "opening the file again did not append");
 }
 
+void FilePrimitives() {
+    const auto path = g_directory / "primitives.log";
+    const auto moved = g_directory / "primitives.log.1";
+    Handle file = NoHandle;
+    std::string error;
+    Require(OpenAppend(path.string(), file, error), "open for the size check");
+    Require(WriteAll(file, "twelve bytes", 12), "write for the size check");
+    Require(FileSize(file) == 12, "the size of an open file differs");
+    Require(RenameFile(path.string(), moved.string()), "rename an open file");
+    Require(!std::filesystem::exists(path) && std::filesystem::exists(moved), "the rename left the old name behind");
+    Require(WriteAll(file, "!", 1), "write after the rename");
+    Close(file);
+    Require(Slurp(moved) == "twelve bytes!", "the open file did not follow the rename");
+    Require(RemoveFile(moved.string()), "remove a file");
+    Require(RemoveFile(moved.string()), "removing a missing file is not success");
+    Require(!std::filesystem::exists(moved), "the file is still there after removal");
+}
+
+void MaxBytesValues() {
+    std::uint64_t value = 7;
+    std::string error;
+    Require(ParseMaxBytes(nullptr, value, error) && value == 0 && error.empty(), "an unset limit is not off");
+    Require(ParseMaxBytes("", value, error) && value == 0 && error.empty(), "an empty limit is not off");
+    Require(ParseMaxBytes("0", value, error) && value == 0 && error.empty(), "zero does not turn the limit off");
+    Require(ParseMaxBytes("65536", value, error) && value == 65536, "the smallest limit was refused");
+    Require(ParseMaxBytes("1099511627776", value, error) && value == (std::uint64_t{1} << 40), "the largest limit was refused");
+    for (const char* text : {"-1", "+5", " 5", "1k", "65535", "1099511627777", "99999999999999999999999", "0x10"}) {
+        error.clear();
+        Require(!ParseMaxBytes(text, value, error) && error.find("ANYPS5_LOG_MAX_BYTES") != std::string::npos, text);
+    }
+}
+
+void KeepValues() {
+    unsigned value = 9;
+    std::string error;
+    Require(ParseKeep(nullptr, value, error) && value == 3 && error.empty(), "an unset count is not the default of 3");
+    Require(ParseKeep("", value, error) && value == 3, "an empty count is not the default");
+    Require(ParseKeep("0", value, error) && value == 0, "zero files was refused");
+    Require(ParseKeep("100", value, error) && value == 100, "the largest count was refused");
+    for (const char* text : {"-1", "101", "1000000000000", "x", "3 "}) {
+        error.clear();
+        Require(!ParseKeep(text, value, error) && error.find("ANYPS5_LOG_KEEP") != std::string::npos, text);
+    }
+}
+
+void RotationPolicy() {
+    Require(!RotationNeeded(1000, 1000, 0), "a zero limit rotates");
+    Require(!RotationNeeded(0, 5000, 100), "an empty file rotates before its first line");
+    Require(!RotationNeeded(60, 40, 100), "a write that exactly fills the limit rotates");
+    Require(RotationNeeded(60, 41, 100), "a write past the limit did not rotate");
+    Require(RotationNeeded(10, 5000, 100), "an oversize write into a used file did not rotate first");
+    Require(RotatedName("/var/log/run.log", 2) == "/var/log/run.log.2", "rotated name differs");
+}
+
+void RotatesWhenFull() {
+    const auto path = g_directory / "rotate.log";
+    for (const char* leftover : {"rotate.log", "rotate.log.1", "rotate.log.2", "rotate.log.3"}) RemoveFile((g_directory / leftover).string());
+    Handle file = NoHandle;
+    std::string error;
+    Require(OpenAppend(path.string(), file, error), "open for rotation");
+    Tee tee(file, NoHandle, NoHandle, NoHandle, NoHandle);
+    tee.SetRotation(path.string(), 10, 2);
+    tee.Note("aaaa\n", 5);
+    tee.Note("bbbb\n", 5);
+    tee.Note("cccc\n", 5);
+    tee.Note("dddddddddd\n", 11);
+    tee.Note("e\n", 2);
+    tee.Flush(true);
+    Require(Slurp(path) == "e\n", "the current file does not hold the newest line");
+    Require(Slurp(RotatedName(path.string(), 1)) == "dddddddddd\n", "the first rotated file lacks the last full write");
+    Require(Slurp(RotatedName(path.string(), 2)) == "cccc\n", "the second rotated file lacks the older line");
+    Require(!std::filesystem::exists(RotatedName(path.string(), 3)), "a file beyond the keep count was kept");
+    Require(!tee.FileFailed(), "a rotation was recorded as a failure");
+}
+
+void RotationKeepsCarriedLineWhole() {
+    for (const bool ending : {false, true}) {
+        Rig rig(ending ? "rotate-exit.log" : "rotate-carry.log", false, false);
+        rig.tee->SetRotation(rig.path.string(), 65536, 1);
+        const std::string previous = std::string(65530, 'a') + "\n";
+        rig.tee->Note(previous.data(), previous.size());
+        rig.Write(StandardOutput, "12345");
+        Require(rig.tee->Flush(false), "buffer the line prefix");
+        if (!ending) rig.Write(StandardOutput, "6\n");
+        Require(rig.tee->Flush(ending), "flush the rest of the line");
+        Require(Slurp(RotatedName(rig.path.string(), 1)) == previous, "a carried fragment reached the rotated file");
+        Require(Slurp(rig.path) == (ending ? "12345\n" : "123456\n"), "rotation split the carried line");
+    }
+}
+
+void RotationChecksFollowingLinesSeparately() {
+    Rig rig("rotate-following-line.log", false, false);
+    rig.tee->SetRotation(rig.path.string(), 65536, 1);
+    const std::string previous = std::string(65528, 'a') + "\n";
+    rig.tee->Note(previous.data(), previous.size());
+    rig.Write(StandardOutput, "123");
+    Require(rig.tee->Flush(false), "buffer the prefix of the first line");
+    rig.Write(StandardOutput, "4\nnext\n");
+    Require(rig.tee->Flush(false), "flush both lines from the same read");
+    Require(Slurp(RotatedName(rig.path.string(), 1)) == previous + "1234\n", "rotation moved a line that still fit");
+    Require(Slurp(rig.path) == "next\n", "the following line was not rotated separately");
+}
+
+void RotatesNothingWithoutLimit() {
+    const auto path = g_directory / "unlimited.log";
+    Handle file = NoHandle;
+    std::string error;
+    Require(OpenAppend(path.string(), file, error), "open unlimited");
+    Tee tee(file, NoHandle, NoHandle, NoHandle, NoHandle);
+    for (int index = 0; index < 50; ++index) tee.Note("0123456789\n", 11);
+    tee.Flush(true);
+    Require(!std::filesystem::exists(RotatedName(path.string(), 1)), "a file with no limit was rotated");
+    Require(Slurp(path).size() == 550, "a file with no limit lost lines");
+}
+
+void RotationFailureKeepsAppending() {
+    const auto path = g_directory / "rotate-blocked.log";
+    const std::filesystem::path older = RotatedName(path.string(), 1);
+    const std::filesystem::path blocker = RotatedName(path.string(), 2);
+    for (const auto& leftover : {path, older, blocker}) std::filesystem::remove_all(leftover);
+    std::ofstream(older, std::ios::binary) << "older\n";
+    std::filesystem::create_directory(blocker);
+    std::ofstream(blocker / "kept.txt", std::ios::binary) << "kept\n";
+    Handle file = NoHandle;
+    std::string error;
+    Require(OpenAppend(path.string(), file, error), "open for the blocked rotation");
+    Pipe terminalError;
+    Require(MakePipe(terminalError, error), "terminal pipe");
+    std::string expected;
+    {
+        Tee tee(file, NoHandle, terminalError.write, NoHandle, NoHandle);
+        tee.SetRotation(path.string(), 10, 2);
+        for (int index = 0; index < 20; ++index) {
+            const std::string line = "line " + std::to_string(index) + "\n";
+            tee.Note(line.data(), line.size());
+            expected += line;
+        }
+        tee.Flush(true);
+        Require(!tee.FileFailed(), "a blocked rotation was recorded as a write failure");
+    }
+    Require(Slurp(path) == expected, "the live file stopped growing or lost lines after the rotation failed");
+    Require(Slurp(older) == "older\n", "a rotated file was changed by the blocked rotation");
+    Require(std::filesystem::is_directory(blocker) && Slurp(blocker / "kept.txt") == "kept\n", "the blocking directory was touched");
+    const std::string notices = Drain(terminalError.read);
+    std::size_t count = 0;
+    for (auto at = notices.find("could not be rotated"); at != std::string::npos; at = notices.find("could not be rotated", at + 1)) ++count;
+    Require(count == 1, "the rotation failure was not reported exactly once on the terminal");
+    Close(terminalError.read);
+    Close(terminalError.write);
+}
+
+void InvalidLimitsStopBeforeOpening() {
+    const auto path = g_directory / "limits-refused.log";
+    std::filesystem::remove(path);
+    std::string error;
+#ifdef _WIN32
+    _putenv_s("ANYPS5_LOG_KEEP", "x");
+#else
+    ::setenv("ANYPS5_LOG_KEEP", "x", 1);
+#endif
+    Require(SystemFactory().Create(path.string(), error) == nullptr, "an invalid keep count started a session");
+    Require(error.find("ANYPS5_LOG_KEEP") != std::string::npos, "the error does not name ANYPS5_LOG_KEEP");
+    Require(!std::filesystem::exists(path), "an invalid keep count created the file");
+#ifdef _WIN32
+    _putenv_s("ANYPS5_LOG_KEEP", "");
+    _putenv_s("ANYPS5_LOG_MAX_BYTES", "12");
+#else
+    ::unsetenv("ANYPS5_LOG_KEEP");
+    ::setenv("ANYPS5_LOG_MAX_BYTES", "12", 1);
+#endif
+    error.clear();
+    Require(SystemFactory().Create(path.string(), error) == nullptr && error.find("ANYPS5_LOG_MAX_BYTES") != std::string::npos, "an invalid byte limit was accepted");
+    Require(!std::filesystem::exists(path), "an invalid byte limit created the file");
+#ifdef _WIN32
+    _putenv_s("ANYPS5_LOG_MAX_BYTES", "");
+#else
+    ::unsetenv("ANYPS5_LOG_MAX_BYTES");
+#endif
+}
+
 void RelativePathUsesWorkingDirectory() {
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(g_directory);
@@ -333,7 +513,7 @@ void FullDiskKeepsTerminal() {
     Require(Drain(terminalOutput.read) == "after the disk is full\n", "the terminal lost output after the file failed");
     const std::string notice = Drain(terminalError.read);
     Require(notice.find("ANYPS5_LOG_FILE") != std::string::npos && notice.find("can no longer be written") != std::string::npos, "the failure was not reported once on the terminal");
-    for (const Handle handle : {output.read, output.write, errors.read, errors.write, terminalOutput.read, terminalOutput.write, terminalError.read, terminalError.write, full}) Close(handle);
+    for (const Handle handle : {output.read, output.write, errors.read, errors.write, terminalOutput.read, terminalOutput.write, terminalError.read, terminalError.write}) Close(handle);
 }
 
 #ifdef _WIN32
@@ -382,15 +562,21 @@ std::wstring OwnExecutable() {
     return path;
 }
 
-std::vector<wchar_t> ChildEnvironment(const std::string& variable, bool set) {
+std::vector<wchar_t> ChildEnvironment(const std::string& variable, bool set, int keep) {
     std::vector<std::wstring> entries;
     wchar_t* const block = GetEnvironmentStringsW();
     Require(block != nullptr, "read the environment");
     for (const wchar_t* entry = block; *entry != L'\0'; entry += std::wcslen(entry) + 1) {
-        if (_wcsnicmp(entry, L"ANYPS5_LOG_FILE=", 16) != 0) entries.emplace_back(entry);
+        if (_wcsnicmp(entry, L"ANYPS5_LOG_FILE=", 16) != 0 &&
+            _wcsnicmp(entry, L"ANYPS5_LOG_MAX_BYTES=", 21) != 0 &&
+            _wcsnicmp(entry, L"ANYPS5_LOG_KEEP=", 16) != 0) entries.emplace_back(entry);
     }
     FreeEnvironmentStringsW(block);
     if (set) entries.push_back(L"ANYPS5_LOG_FILE=" + std::filesystem::path(variable).wstring());
+    if (keep >= 0) {
+        entries.emplace_back(L"ANYPS5_LOG_MAX_BYTES=65536");
+        entries.push_back(std::wstring(L"ANYPS5_LOG_KEEP=") + std::to_wstring(keep));
+    }
     std::sort(entries.begin(), entries.end(), [](const std::wstring& left, const std::wstring& right) { return _wcsicmp(left.c_str(), right.c_str()) < 0; });
     std::vector<wchar_t> environment;
     for (const auto& entry : entries) {
@@ -428,12 +614,12 @@ HANDLE Spawn(const std::wstring& application, std::wstring command, wchar_t* env
     return process.hProcess;
 }
 
-Result Run(const std::string& role, const std::string& variable, bool set = true) {
+Result Run(const std::string& role, const std::string& variable, bool set = true, int keep = -1) {
     Pipe out;
     Pipe err;
     std::string error;
     Require(MakePipe(out, error) && MakePipe(err, error), "child pipes");
-    std::vector<wchar_t> environment = ChildEnvironment(variable, set);
+    std::vector<wchar_t> environment = ChildEnvironment(variable, set, keep);
     const std::wstring self = OwnExecutable();
     const HANDLE child = Spawn(self, L"\"" + self + L"\" --child " + std::wstring(role.begin(), role.end()), environment.data(), reinterpret_cast<HANDLE>(out.write), reinterpret_cast<HANDLE>(err.write));
     Close(out.write);
@@ -468,7 +654,7 @@ Result Run(const std::string& role, const std::string& variable, bool set = true
     return result;
 }
 #else
-Result Run(const std::string& role, const std::string& variable, bool set = true) {
+Result Run(const std::string& role, const std::string& variable, bool set = true, int keep = -1) {
     Pipe out;
     Pipe err;
     std::string error;
@@ -479,9 +665,15 @@ Result Run(const std::string& role, const std::string& variable, bool set = true
     posix_spawn_file_actions_adddup2(&actions, static_cast<int>(err.write), 2);
     std::vector<std::string> environment;
     for (char** entry = environ; *entry != nullptr; ++entry) {
-        if (std::strncmp(*entry, "ANYPS5_LOG_FILE=", 16) != 0) environment.emplace_back(*entry);
+        if (std::strncmp(*entry, "ANYPS5_LOG_FILE=", 16) != 0 &&
+            std::strncmp(*entry, "ANYPS5_LOG_MAX_BYTES=", 21) != 0 &&
+            std::strncmp(*entry, "ANYPS5_LOG_KEEP=", 16) != 0) environment.emplace_back(*entry);
     }
     if (set) environment.push_back("ANYPS5_LOG_FILE=" + variable);
+    if (keep >= 0) {
+        environment.emplace_back("ANYPS5_LOG_MAX_BYTES=65536");
+        environment.push_back(std::string("ANYPS5_LOG_KEEP=") + std::to_string(keep));
+    }
     std::vector<char*> pointers;
     for (auto& entry : environment) pointers.push_back(entry.data());
     pointers.push_back(nullptr);
@@ -571,6 +763,31 @@ int ChildMain(const std::string& role) {
     return 2;
 }
 
+void ChildStartupRotatesExistingLog() {
+    const std::string previous = std::string(65535, 'p') + "\n";
+    const std::string older = "previous rotation\n";
+    for (const int keep : {0, 2}) {
+        const auto path = g_directory / (std::string("child-rotate-") + std::to_string(keep) + ".log");
+        const auto first = RotatedName(path.string(), 1);
+        const auto second = RotatedName(path.string(), 2);
+        std::ofstream(path, std::ios::binary) << previous;
+        if (keep == 2) std::ofstream(first, std::ios::binary) << older;
+
+        const Result result = Run("plain", path.string(), true, keep);
+        Require(result.status == 0, "child with log rotation failed");
+        Require(result.out == Line("stdout line") && StandardErrorIs(result.err, Line("stderr line")),
+                "rotation changed the child terminal output");
+        const auto live = Slurp(path);
+        Require(live.size() < 65536 && live.find(Line("stdout line")) != std::string::npos &&
+                live.find(Line("stderr line")) != std::string::npos, "the child did not replace the full live log");
+        if (keep == 2) {
+            Require(Slurp(first) == previous && Slurp(second) == older, "startup rotation lost or reordered backups");
+        } else {
+            Require(!std::filesystem::exists(first) && !std::filesystem::exists(second), "zero retention kept a backup");
+        }
+    }
+}
+
 void ChildProcesses() {
     const auto path = g_directory / "child.log";
     const auto clear = [&] { std::filesystem::remove(path); };
@@ -655,6 +872,16 @@ int main(int argc, char** argv) {
     PartialLineAtExit();
     LongLines();
     AppendKeepsEarlierRuns();
+    FilePrimitives();
+    MaxBytesValues();
+    KeepValues();
+    RotationPolicy();
+    RotatesWhenFull();
+    RotationKeepsCarriedLineWhole();
+    RotationChecksFollowingLinesSeparately();
+    RotatesNothingWithoutLimit();
+    RotationFailureKeepsAppending();
+    InvalidLimitsStopBeforeOpening();
     RelativePathUsesWorkingDirectory();
     UnopenablePath();
     UnsetCreatesNothing();
@@ -662,6 +889,7 @@ int main(int argc, char** argv) {
     MissingTerminalKeepsFile();
     FullDiskKeepsTerminal();
     ChildProcesses();
+    ChildStartupRotatesExistingLog();
     std::error_code ignored;
     std::filesystem::remove_all(g_directory, ignored);
     return g_failures;
