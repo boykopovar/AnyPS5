@@ -167,7 +167,6 @@ void ManyHeaps() {
 }
 
 void SegmentHeap() {
-    const auto before = AgcDriver::MeasureHostMemorySplit({}, 0);
     HANDLE heap = CreateSegmentHeap();
     HANDLE second = CreateSegmentHeap();
     Check(heap != nullptr && second != nullptr, "RtlCreateHeap of two segment heaps");
@@ -182,36 +181,94 @@ void SegmentHeap() {
         std::memset(block, 1, size);
         blocks.push_back(block);
     }
-    const auto after = AgcDriver::MeasureHostMemorySplit({}, 0);
-    std::map<std::uintptr_t, std::uint64_t> segments;
-    std::map<std::uintptr_t, std::uint64_t> large;
     const auto own = RegionOf(heap);
-    segments[own.base] = own.committed;
+    const auto secondRegion = RegionOf(second);
+    const bool shared = secondRegion.base == own.base;
+    std::map<std::uintptr_t, std::uintptr_t> owners;
+    std::map<std::uintptr_t, std::uint64_t> large;
+    owners.try_emplace(own.base, 0);
+    owners.try_emplace(secondRegion.base, 0);
     for (void* block : blocks) {
         if (block == nullptr) continue;
         const auto region = RegionOf(block);
-        (reinterpret_cast<std::uintptr_t>(block) == region.base ? large : segments)[region.base] = region.committed;
+        if (reinterpret_cast<std::uintptr_t>(block) == region.base) large[region.base] = region.committed;
+        else owners.try_emplace(region.base, 0);
     }
     Check(large.size() >= 3 && Sum(large) >= 84 * MiB, "the blocks of 20 MiB and more each have their own allocation");
-    const bool shared = RegionOf(second).base == own.base;
-    const bool secondOwns = shared && reinterpret_cast<std::uintptr_t>(second) < reinterpret_cast<std::uintptr_t>(heap);
+    const auto heapAddress = reinterpret_cast<std::uintptr_t>(heap);
+    std::vector<HANDLE> handles(GetProcessHeaps(0, nullptr));
+    const DWORD count = GetProcessHeaps(static_cast<DWORD>(handles.size()), handles.data());
+    Check(count != 0 && count <= handles.size(), "Windows lists the live heaps for the ownership check");
+    for (const auto handle : std::span(handles).first(std::min<std::size_t>(count, handles.size()))) {
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(handle, &memory, sizeof(memory)) != sizeof(memory)) continue;
+        const auto base = reinterpret_cast<std::uintptr_t>(memory.AllocationBase);
+        const auto address = reinterpret_cast<std::uintptr_t>(handle);
+        const auto owner = owners.find(base);
+        if (owner != owners.end() && (owner->second == 0 || address < owner->second)) owner->second = address;
+    }
+
+    std::vector<AgcDriver::HostHeapAllocation> allocations;
+    const auto after = AgcDriver::MeasureHostMemorySplit({}, 0, &allocations);
+    const auto findAllocation = [&](std::uintptr_t base) {
+        const auto atBase = [=](const auto& allocation) { return allocation.base == base; };
+        Check(std::ranges::count_if(allocations, atBase) == 1, "the reservation is counted once as heap memory");
+        return std::ranges::find_if(allocations, atBase);
+    };
+    for (const auto& [base, owner] : owners) {
+        const auto found = findAllocation(base);
+        const auto expected = owner != 0 ? owner : heapAddress;
+        Check(found != allocations.end() && found->heap == expected && !found->large && found->committed != 0,
+              "the reservation is attributed once as a segment to the expected heap");
+    }
+    for (const auto& [base, bytes] : large) {
+        const auto found = findAllocation(base);
+        Check(found != allocations.end() && found->heap == heapAddress && found->large && found->committed == bytes,
+              "the large allocation is attributed to the allocating heap with its committed size");
+    }
     const auto* usage = Find(after, heap);
     Check(usage != nullptr, "the segment heap is listed");
     if (usage != nullptr) {
         Check(usage->kind == AgcDriver::HostHeapKind::Segment, "the created heap is a segment heap");
-        auto ownedSegments = segments;
-        if (secondOwns) ownedSegments.erase(own.base);
-        Check(usage->segments.count >= ownedSegments.size() && usage->segments.bytes >= Sum(ownedSegments), "the allocations holding the segment heap and its page segments are attributed to it");
         Check(usage->largeBlocks.count == large.size() && usage->largeBlocks.bytes == Sum(large), "the segment heap's large allocations are its large blocks");
     }
     const auto* other = Find(after, second);
-    Check(other != nullptr && other->kind == AgcDriver::HostHeapKind::Segment && other->largeBlocks.count == 0, "the second segment heap has no large allocations");
-    if (other != nullptr && (!shared || secondOwns))
-        Check(other->segments.count >= 1 && other->segments.bytes >= RegionOf(second).committed, "the second heap owns the reservation containing it");
-    Check(after.heaps >= before.heaps + Sum(segments) + Sum(large), "heap memory grows by the segment heap's");
-    Check(OutsideHeaps(after) < OutsideHeaps(before) + MiB, "the segment heap's memory is not counted outside heaps");
+    const bool secondEmpty = other != nullptr && other->kind == AgcDriver::HostHeapKind::Segment && other->largeBlocks.count == 0;
+    if (!secondEmpty) {
+        const char* kind = "not listed";
+        if (other != nullptr) {
+            switch (other->kind) {
+            case AgcDriver::HostHeapKind::Nt: kind = "nt"; break;
+            case AgcDriver::HostHeapKind::Segment: kind = "segment"; break;
+            case AgcDriver::HostHeapKind::Unknown: kind = "unknown"; break;
+            }
+        }
+        std::fprintf(stderr, "second heap: handle=%p kind=%s reservation=0x%llx large blocks=%zu\n", second, kind,
+                     static_cast<unsigned long long>(secondRegion.base), other != nullptr ? other->largeBlocks.count : 0);
+        for (const auto& allocation : allocations) {
+            if (allocation.heap != reinterpret_cast<std::uintptr_t>(second) || !allocation.large) continue;
+            std::fprintf(stderr, "  large allocation base=0x%llx committed=%llu bytes\n",
+                         static_cast<unsigned long long>(allocation.base), static_cast<unsigned long long>(allocation.committed));
+        }
+    }
+    Check(secondEmpty, "the second segment heap has no large allocations");
+    std::uint64_t attributed = 0;
+    std::map<std::uintptr_t, AgcDriver::HostMemoryCount> segmentTotals;
+    for (const auto& allocation : allocations) {
+        attributed += allocation.committed;
+        if (allocation.large) continue;
+        auto& total = segmentTotals[allocation.heap];
+        ++total.count;
+        total.bytes += allocation.committed;
+    }
+    Check(after.heaps == attributed, "the heap total matches the attributed reservations");
+    for (const auto& entry : after.heapList) {
+        const auto expected = segmentTotals[entry.handle];
+        Check(entry.segments.count == expected.count && entry.segments.bytes == expected.bytes,
+              "each heap's segment totals match its attributed reservations");
+    }
     Partition(after, "the classes sum to the private bytes with a segment heap");
-    std::printf("segment heaps %s one allocation; %zu segments, %zu large blocks\n", shared ? "share" : "do not share", segments.size(), large.size());
+    std::printf("segment heaps %s one allocation; %zu segments, %zu large blocks\n", shared ? "share" : "do not share", owners.size(), large.size());
     std::printf("%s\n", AgcDriver::FormatHostMemorySplit(after).c_str());
     HeapDestroy(second);
     HeapDestroy(heap);

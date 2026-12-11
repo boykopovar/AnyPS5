@@ -580,6 +580,12 @@ int main() {
     Require(SetAdvanceOf(library, 0x18072447u, 0xAC00) == 80.0f);
 
     for (FontHandle handle : {font, instance, substitute, memoryFont, mixed, mixedInstance}) Require(sceFontCloseFont(handle) == SCE_FONT_OK);
+#ifdef _WIN32
+    Require(_wputenv_s(L"ANYPS5_SYSTEM_FONTS", L"") == 0);
+    Require(SetAdvanceOf(library, European, 'A') > 0.0f);
+    Require(SetAdvanceOf(library, 0x1808B4D4u, 0x65e5) > 0.0f);
+#endif
+
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(allocations == 0);
     std::filesystem::remove_all(root);

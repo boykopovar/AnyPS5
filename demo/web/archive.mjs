@@ -210,14 +210,19 @@ export class Archive {
       const wrapper = prefix + first + "/";
       if (!files.every(entry => entry.filename.startsWith(wrapper))) break;
       if (["sce_sys", "sce_module", "sce_modules", "prx"].includes(first)) {
-        if (!files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"))) break;
+        const hasMetadata = files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"));
+        const pickedRoot = prefix === "" && this.reader instanceof FolderReader;
+        if (!hasMetadata && !pickedRoot) break;
         let executableCount = 0;
+        let executableName;
         for (const entry of files) {
-          if (!entry.filename.slice(wrapper.length).includes("/") && isElf(await headerBytes(entry))) {
+          const name = entry.filename.slice(wrapper.length);
+          if (!name.includes("/") && isElf(await headerBytes(entry))) {
+            executableName = name;
             if (++executableCount > 1) break;
           }
         }
-        if (executableCount !== 1) break;
+        if (executableCount !== 1 || (!hasMetadata && executableName.toLowerCase() !== "eboot.bin")) break;
       }
       prefix = wrapper;
     }
@@ -259,10 +264,10 @@ export class Archive {
     this.windowsSelectedBytes = this.selectedBytes + (this.icon?.entry.uncompressedSize ?? 0);
     if (this.selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
     const warnings = [];
-    if (!this.files.some(item => item.name.startsWith("sce_sys/"))) warnings.push(translate(locale, "warnSceSysMissing"));
-    else if (!this.icon) warnings.push(translate(locale, "warnIconMissing"));
-    if (!this.modules.length && !moduleDirs.some(present)) warnings.push(translate(locale, "warnModulesMissing"));
-    if (selfModules.length > 0) warnings.push(translate(locale, "warnSelfModuleSkipped", { names: selfModules.join(", ") }));
+    if (!this.files.some(item => item.name.startsWith("sce_sys/"))) warnings.push({ key: "warnSceSysMissing" });
+    else if (!this.icon) warnings.push({ key: "warnIconMissing" });
+    if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
+    if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
     return { name: this.executable.name, files: files.length, modules: this.modules.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }

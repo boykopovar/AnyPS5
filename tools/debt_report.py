@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_conventions import DEBT, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_entries, debt_labels
+from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_entries, debt_labels
+from debt_fold import FoldError, debt_file, fold, parse
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -80,11 +81,38 @@ def debt_files(root, libraries=None):
     return [path for path in files if path.is_file() and (not libraries or path.stem in libraries)]
 
 
+def _undecodable(root):
+    fragments = sorted((root / DEBT_CHANGES).glob("*.md"))
+    for path in fragments:
+        try:
+            path.read_text(encoding="utf-8-sig")
+        except UnicodeError:
+            return path
+    for path in fragments:
+        for operation in parse(path, root):
+            target = root / debt_file(operation.library)
+            try:
+                target.read_text(encoding="utf-8")
+            except UnicodeError:
+                return target
+    return None
+
+
 def entries(root, libraries=None):
+    try:
+        folded, _ = fold(root, write=False)
+    except FoldError as error:
+        raise ValueError(str(error)) from error
+    except UnicodeError as error:
+        path = _undecodable(root)
+        if path is None:
+            raise
+        raise ValueError(f"{path}: {error}") from error
     found = []
     for path in debt_files(root, libraries):
+        text = folded.get(path.stem)
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8") if text is None else text
         except UnicodeError as error:
             raise ValueError(f"{path}: {error}") from error
         rel = path.relative_to(root).as_posix()

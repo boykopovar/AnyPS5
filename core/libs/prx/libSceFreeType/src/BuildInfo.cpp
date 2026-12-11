@@ -33,9 +33,9 @@ FT_Library ReadGuestLibraryVersion(GuestLibrary* library) {
     return host;
 }
 
-FT_Library ReadGuestLibraryOrNotImplemented(GuestLibrary* library, const char* func) {
+FT_Library ReadGuestLibraryOrFault(GuestLibrary* library, const char* func) {
     FT_Library host = nullptr;
-    if (!ReadGuestLibrary(library, host)) NotImplemented_nid_no_patch(func);
+    if (!ReadGuestLibrary(library, host)) GuestFault_nid_no_patch(func);
     return host;
 }
 
@@ -68,7 +68,7 @@ void APS5_VABI FT_Library_Version_nid_postfix(FreeType::GuestLibrary* library, s
 }
 
 std::int32_t APS5_VABI FT_Get_TrueType_Engine_Type_nid_postfix(FreeType::GuestLibrary* library) {
-    return static_cast<std::int32_t>(FT_Get_TrueType_Engine_Type(ReadGuestLibraryOrNotImplemented(library, __func__)));
+    return static_cast<std::int32_t>(FT_Get_TrueType_Engine_Type(ReadGuestLibraryOrFault(library, __func__)));
 }
 
 }

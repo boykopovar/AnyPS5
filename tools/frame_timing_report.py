@@ -68,8 +68,17 @@ def main(argv=None):
     parser.add_argument('--match', default=None, help='keep stages whose name contains this text')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
-    with open(args.log, encoding='utf-8', errors='replace') as handle:
-        frames, rows = summarize(handle, args.start, args.end)
+    if args.top < 0:
+        parser.error("--top must be non-negative")
+    if args.end is not None and args.end < args.start:
+        parser.error("--to must be greater than or equal to --from")
+    try:
+        with open(args.log, encoding='utf-8', errors='replace') as handle:
+            frames, rows = summarize(handle, args.start, args.end)
+    except OSError as error:
+        parser.error(f"{args.log}: {error.strerror or error}")
+    except (ValueError, InvalidOperation) as error:
+        parser.error(f"{args.log}: invalid frame timing data: {error}")
     if args.match is not None:
         rows = [row for row in rows if args.match in row['stage']]
     rows = rows[:args.top]
