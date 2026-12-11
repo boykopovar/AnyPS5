@@ -39,6 +39,7 @@ namespace GuestArena {
 namespace {
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
+std::atomic<void (*)()> openWriteHook{nullptr};
 
 constexpr std::size_t WriteLogRecords = 4096;
 constexpr std::size_t WriteRanges = 4;
@@ -1338,6 +1339,7 @@ std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::siz
             token = ++log.tokens;
             log.open.push_back({token, address, bytes, WriteRecord{0, hostWrite}});
         }
+        if (const auto hook = openWriteHook.load(std::memory_order_acquire)) hook();
         const auto record = loggedRecord(address, bytes, hostWrite);
         if (ranged != nullptr) *ranged = record.count != 0;
         std::lock_guard lock(log.mutex);
@@ -1354,6 +1356,10 @@ std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::siz
         }
         return 0;
     }
+}
+
+void GuestArenaSetOpenWriteHook_nid_no_patch(void (*hook)()) {
+    openWriteHook.store(hook, std::memory_order_release);
 }
 
 void GuestArenaEndWrite_nid_no_patch(std::uint64_t token) noexcept {

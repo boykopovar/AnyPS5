@@ -4,6 +4,8 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -45,6 +47,14 @@ std::uintptr_t pendingEnd = 0;
 
 bool PendingOver(std::uint64_t address, std::size_t bytes) {
     return address < pendingEnd && pendingBegin < address + bytes;
+}
+
+std::atomic<int> openWritePhase{0};
+
+void PauseOpenWrite() {
+    int armed = 1;
+    if (!openWritePhase.compare_exchange_strong(armed, 2)) return;
+    while (openWritePhase.load() != 3) std::this_thread::yield();
 }
 
 std::uintptr_t flushTarget = 0;
@@ -231,6 +241,31 @@ void Run(std::string_view mode) {
     Require(!check(), "a driver store that closed was not caught");
     *byte ^= std::byte{0x80};
     Require(check(), "guest memory changed back after an open driver store did not match");
+
+    if (memo) {
+        Require(check(), "unchanged guest memory did not match before a host write was registered over it");
+        openWritePhase.store(1);
+        GuestArena::GuestArenaSetOpenWriteHook_nid_no_patch(&PauseOpenWrite);
+        std::thread writer([&] {
+            const GuestArena::HostWrite write(byte, 1);
+            *byte ^= std::byte{0x01};
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (openWritePhase.load() == 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const bool paused = openWritePhase.load() == 2;
+        before = GuestMemory::DigestMemoCounted();
+        const bool registered = check();
+        after = GuestMemory::DigestMemoCounted();
+        openWritePhase.store(3);
+        writer.join();
+        GuestArena::GuestArenaSetOpenWriteHook_nid_no_patch(nullptr);
+        Require(paused, "the host write never stopped between its registration and its write record");
+        Require(registered, "unchanged guest memory did not match while a host write was registered over it");
+        Require(after.hits == before.hits && after.openWrites - before.openWrites == 1, "a check while a host write was registered over the range but not yet logged was answered from the memo");
+        Require(!check(), "a host write registered during a check was hidden after it closed");
+        *byte ^= std::byte{0x01};
+        Require(check(), "guest memory changed back after a host write registered during a check did not match");
+    }
 
     flushTarget = reinterpret_cast<std::uintptr_t>(byte);
     flushArmed = true;
