@@ -3114,6 +3114,7 @@ std::atomic<std::uint64_t> orderedFlushSkips{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
+std::atomic<bool> storeFailureForTest{false};
 
 }
 
@@ -6113,7 +6114,7 @@ bool& GpuOrderedSkipped() {
 }
 
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
-    if (!FlushDepthPlanes(address, bytes).empty()) waitForIdlePublish(reason);
+    if (!FlushDepthPlanes(address, bytes, DepthPlaneScope::Overlapped, scope).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
     const auto nothingToStore = [&] {
         auto& pending = Pending();
@@ -6311,6 +6312,11 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     const auto* noting = Recorder::Active();
     const auto firstNote = noting != nullptr ? noting->WriteNoteCount() : 0;
     std::exception_ptr failure;
+    std::vector<const StorageTexture*> trapped;
+    std::vector<const StorageTexture*> failed;
+    for (const auto& texture : flush) {
+        if (texture->readTrapped.load(std::memory_order_acquire)) trapped.push_back(texture.get());
+    }
     const auto previousReason = std::exchange(flushReason, reason);
     for (const auto& texture : flush) {
         try {
@@ -6319,9 +6325,21 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             texture->writeBack(address, bytes);
         } catch (...) {
             if (!failure) failure = std::current_exception();
+            if (std::find(trapped.begin(), trapped.end(), texture.get()) != trapped.end()) failed.push_back(texture.get());
         }
     }
     flushReason = previousReason;
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!failed.empty()) {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (const auto* texture : failed) {
+            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) continue;
+            texture->readTrapped.store(true, std::memory_order_release);
+            texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
+        }
+    }
+#endif
     if (failure) std::rethrow_exception(failure);
     // The stores above went into the unit shadows where slabs took them: the consumer reads the
     // import, so they are published under the same hold, after every store.
@@ -7683,6 +7701,10 @@ void StorageTexture::SetFlushFailureForTest(bool fail) {
 
 int StorageTexture::TakeFlushFailureForTest() {
     return flushFailureFiredForTest.exchange(0, std::memory_order_acq_rel);
+}
+
+void StorageTexture::SetStoreFailureForTest(bool fail) {
+    storeFailureForTest.store(fail, std::memory_order_release);
 }
 
 bool StorageTexture::OrderedFlushArmedForTest() {
@@ -9090,8 +9112,12 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (lastStored <= firstStored) return;
     struct ReleaseReadTrap {
         StorageTexture& texture;
-        ~ReleaseReadTrap() { texture.releaseReadTraps(false); }
+        int exceptions = std::uncaught_exceptions();
+        ~ReleaseReadTrap() {
+            if (std::uncaught_exceptions() == exceptions) texture.releaseReadTraps(false);
+        }
     } releaseReadTrap{*this};
+    if (storeFailureForTest.exchange(false, std::memory_order_acq_rel)) throw std::runtime_error("StorageTexture::storeLayers: injected failure for a test");
     constexpr std::uint64_t block = 65536;
     const auto spanBegin = firstStored & ~(block - 1);
     const auto spanBlocks = static_cast<std::size_t>((lastStored - spanBegin + block - 1) / block);

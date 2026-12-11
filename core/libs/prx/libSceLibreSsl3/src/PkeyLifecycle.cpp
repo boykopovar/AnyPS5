@@ -303,8 +303,11 @@ constexpr int MissingParameters = 103;
 constexpr int CommandNotSupported = 147;
 constexpr int OperationNotSupported = 150;
 constexpr int UnsupportedAlgorithm = 156;
+constexpr int NoneType = 0;
 constexpr int RsaType = 6;
+constexpr int Rsa2Type = 19;
 constexpr int EcType = 408;
+constexpr int RsaPssType = 912;
 constexpr int NoKeyType = -1;
 constexpr int DhType = 28;
 constexpr int DsaType = 116;
@@ -463,6 +466,7 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(LibreSsl3EvpPke
         LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, DifferentKeyTypes);
         return 0;
     }
+    if (toCopy.type == NoneType || toCopy.type == RsaType || toCopy.type == Rsa2Type || toCopy.type == RsaPssType) return 0;
     if (toCopy.type != EcType) NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters for non-EC key types");
     const auto* sourceKey = static_cast<const EcKey*>(fromCopy.key);
     auto* destinationKey = static_cast<EcKey*>(toCopy.key);
