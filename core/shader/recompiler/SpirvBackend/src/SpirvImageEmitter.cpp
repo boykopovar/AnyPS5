@@ -4249,7 +4249,8 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const auto& samplers = state.program.Info().samplers;
     const bool tableSampler = imageInfo.needsSampler && memory.sampler < samplers.size() && samplers[memory.sampler].table != NoTable;
     const bool tables = base.table != NoTable || tableSampler;
-    const auto modes = base.table != NoTable ? state.program.Info().runtimeImageModes.at(memory.resource) : ResourceMaterializer::RuntimeImageModes(base);
+    const auto directModes = base.table == NoTable ? ResourceMaterializer::RuntimeImageModes(base) : std::vector<ImageResource>{};
+    const std::span<const ImageResource> modes = base.table == NoTable ? std::span<const ImageResource>(directModes) : std::span<const ImageResource>(state.program.Info().runtimeImageModes.at(memory.resource));
     std::uint32_t tableSelector = 0u;
     std::uint32_t samplerGuard = 0u;
     std::uint32_t quadValid = 0u;

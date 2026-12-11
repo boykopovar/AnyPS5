@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_GUESTBUFFERMEMORY_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <algorithm>
@@ -202,6 +203,7 @@ bool HostImportOverlaps(const Context& context, std::uint64_t address, std::size
 bool HostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes);
 bool HostImportSegmentsCover(const Context& context, std::uint64_t address, std::size_t bytes);
 bool ReadTrappableHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes, std::uint64_t page);
+std::vector<std::pair<std::uint64_t, std::uint64_t>> HostImportsRefusedOverReadTraps();
 bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes);
 std::uint64_t HostImportSetGeneration();
 struct RegisteredPiece {
@@ -444,7 +446,10 @@ public:
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
     void AllowAddressStores() { addressStores = true; }
-    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages);
+    void AllowShadowOverlay() { shadowOverlayAllowed = true; }
+    bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
+    void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;
+    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation = 0, bool complete = true);
     struct StoreSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
@@ -575,6 +580,7 @@ public:
     };
     std::optional<SplitReads> SplitInPlaceReads() const;
     bool InPlaceReadsOverlap(std::uint64_t address, std::size_t bytes) const;
+    bool DescriptorRangesOverlap(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> superseded = {}) const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> DeviceReads() const;
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
     void AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
@@ -711,6 +717,8 @@ private:
     bool addressStaging = true;
     bool adjustedRegions = false;
     bool addressStores = false;
+    bool shadowOverlayAllowed = false;
+    std::vector<ShadowBdaOverlay> shadowOverlays;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
     std::vector<StorePage> storePageEntries;
