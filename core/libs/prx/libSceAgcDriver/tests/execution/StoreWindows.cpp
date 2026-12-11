@@ -450,16 +450,17 @@ void RereadKey(const GuestBlock& table, const GuestBlock& output, const GuestBlo
     RequireEscapePending(HolderDispatch(RereadCode, 0u, table, output, beside), beside, "a key read again after the shader wrote it");
 }
 
-void FormattedExtent(const GuestBlock& table, const GuestBlock& output, const GuestBlock& beside, bool whole) {
+void FormattedExtent(const GuestBlock& table, const GuestBlock& output, const GuestBlock& beside, bool whole, std::uint32_t mode) {
+    const auto name = "OOB_SELECT " + std::to_string(mode);
     std::memset(table.Bytes(0), 0, BlockBytes);
     std::memset(beside.Bytes(0), 0, OutputBytes);
     std::memset(output.Bytes(0), 0xff, OutputBytes);
     const auto raw = RawDescriptor(output.At(0), OutputBytes);
-    for (std::uint32_t record = 0; record < TableRecords; ++record) WriteRecord(table, TableOffset + record * 16u, {raw[0], raw[1], 1u, 0x1104bfacu});
+    for (std::uint32_t record = 0; record < TableRecords; ++record) WriteRecord(table, TableOffset + record * 16u, {raw[0], raw[1], 1u, (0x1104bfacu & ~(3u << 28u)) | (mode << 28u)});
     const auto pending = HeldDispatch(FormatCode, {static_cast<std::uint32_t>(table.At(0)), static_cast<std::uint32_t>(table.At(0) >> 32u)}, table, output, beside);
-    if (*output.Words(FormatBytes - sizeof(std::uint32_t)) != 0u) throw std::runtime_error("store windows: the formatted store did not write its format's last component");
-    if (!pending.formatTail) throw std::runtime_error("store windows: a formatted store left its format's later components unpending");
-    if (!whole) RequireUnreachedUnpending(pending, "the formatted store");
+    if (*output.Words(FormatBytes - sizeof(std::uint32_t)) != 0u) throw std::runtime_error("store windows: the " + name + " formatted store did not write its format's last component");
+    if (!pending.formatTail) throw std::runtime_error("store windows: an " + name + " formatted store left its format's later components unpending");
+    if (!whole) RequireUnreachedUnpending(pending, ("the " + name + " formatted store").c_str());
 }
 
 std::array<std::uint32_t, 4> ModeDescriptor(std::uint64_t address, std::uint32_t stride, std::uint32_t records, std::uint32_t mode) {
@@ -562,7 +563,7 @@ int main(int argc, char** argv) {
         EscapingRecord(AddendCode, WrappedAddKey, 0u, besideRaw, table, output, beside, "a key offset whose addend wraps");
         EscapingRecord(ScaleCode, WrappedScaleKey, WrappedScaleOffset, besideRaw, table, output, beside, "a key offset whose scale wraps");
         EscapingRecord(UnalignedCode, 0u, CutOffset, besideFormatHigh, table, output, beside, "an unaligned table offset");
-        FormattedExtent(table, output, beside, whole);
+        for (const std::uint32_t mode : {1u, 2u}) FormattedExtent(table, output, beside, whole, mode);
         BoundsModes(table, output, beside, whole);
         EscapingRecord(FindBitCode, 0u, FindBitOffset, besideRaw, table, output, beside, "a find-bit key of a zero word");
         EscapingRecord(InactiveCode, InactiveKey, InactiveKey * 16u, besideRaw, table, output, beside, "a key read under an empty mask");
