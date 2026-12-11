@@ -1015,6 +1015,7 @@ set(ICU_RECOVERED_SOURCES
     NumberFormat.cpp
     NumberFormatBackend.cpp
     NumberFormatter.cpp
+    NumberFormatterBackend.cpp
     NumberingSystem.cpp
     PluralRules.cpp
     PluralRulesBackend.cpp
