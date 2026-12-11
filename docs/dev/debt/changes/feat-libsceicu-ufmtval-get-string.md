@@ -1,0 +1,5 @@
+# libSceIcu
+
+## change [ICU formatted value exports]
+
+- [ICU formatted value exports](../../../core/libs/prx/libSceIcu/FormattedValue.cpp) follow ICU 68.2 ([formattedvalue.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/i18n/formattedvalue.cpp): `ufmtval_getString` 196-213, `ufmtval_nextPosition` 216-227). A failing `UErrorCode` (above zero) returns early with the status untouched and a null value sets `U_ILLEGAL_ARGUMENT_ERROR`. `ufmtval_getString` sets `U_INVALID_FORMAT_ERROR` for a value whose first word is not the `UFormattedValue` magic and returns the text of a value from `ulistfmt_resultAsValue`, the only source of values so far; other values with the magic, unreadable guest memory and an unwritable length fault. `ufmtval_nextPosition` throws `NotImplemented_nid_no_patch` after its argument checks, and a null `UErrorCode` throws it in both. Unverified on a console. Closes when: `ufmtval_nextPosition` is implemented and both are compared with the console.

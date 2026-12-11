@@ -1008,6 +1008,7 @@ set(ICU_RECOVERED_SOURCES
     DateTimePatternGenerator.cpp
     FieldPositionIterator.cpp
     FormattedValue.cpp
+    FormattedValueBackend.cpp
     Idna.cpp
     ListFormatter.cpp
     ListFormatterBackend.cpp
@@ -1058,6 +1059,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_recovered_signatures PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_recovered_signatures PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_formatted_value_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/FormattedValueBehavior.cpp)
+    target_include_directories(guest_icu_formatted_value_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_formatted_value_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_formatted_value_behavior_tests)
+    add_test(NAME guest_icu_formatted_value_behavior COMMAND guest_icu_formatted_value_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata")
+    set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_number_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatBehavior.cpp)
