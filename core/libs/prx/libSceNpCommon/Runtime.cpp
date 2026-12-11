@@ -372,8 +372,8 @@ void* const NpSemaphoreVtable[] = {
     reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD1Ev), reinterpret_cast<void*>(&_ZN3sce2np9SemaphoreD0Ev),
 };
 
-void RequireSemaphoreInit(const NpSemaphoreObject* self, const char* message) {
-    if (self->state == 0) throw std::invalid_argument(message);
+void RequireSemaphoreInit(const NpSemaphoreObject* self) {
+    if (self->state == 0) sceNpPanic();
 }
 
 void ReleaseSemaphore(NpSemaphoreObject* self) {
@@ -1073,18 +1073,28 @@ void APS5_VABI _sceNpHeapFree_nid_postfix(NpHeap* heap, void* pointer) {
 
 char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
     if (heap->mspace == nullptr) return nullptr;
-    const std::size_t size = std::strlen(text) + 1;
-    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(heap->mspace, size));
-    if (copy != nullptr) std::memcpy(copy, text, size);
+    std::size_t length = 0;
+    if (!GuestTextLength(text, SIZE_MAX - 1, length)) return nullptr;
+    auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(heap->mspace, length + 1));
+    if (copy == nullptr) return nullptr;
+    if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
+        sceLibcMspaceFree_nid_postfix(heap->mspace, copy);
+        return nullptr;
+    }
+    copy[length] = '\0';
     return copy;
 }
 
 char* APS5_VABI _sceNpHeapStrndup(NpHeap* heap, const char* text, std::size_t maxLength) {
     if (heap->mspace == nullptr) return nullptr;
-    const std::size_t length = strnlen(text, maxLength);
+    std::size_t length = 0;
+    if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
     auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(heap->mspace, length + 1));
     if (copy == nullptr) return nullptr;
-    std::memcpy(copy, text, length);
+    if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
+        sceLibcMspaceFree_nid_postfix(heap->mspace, copy);
+        return nullptr;
+    }
     copy[length] = '\0';
     return copy;
 }
@@ -1102,17 +1112,27 @@ void APS5_VABI _sceNpAllocatorFree(NpAllocator* allocator, void* pointer) {
 }
 
 char* APS5_VABI _sceNpAllocatorStrdup(NpAllocator* allocator, const char* text) {
-    const std::size_t size = std::strlen(text) + 1;
-    auto* copy = static_cast<char*>(allocator->allocate(size, allocator->context));
-    if (copy != nullptr) std::memcpy(copy, text, size);
+    std::size_t length = 0;
+    if (!GuestTextLength(text, SIZE_MAX - 1, length)) return nullptr;
+    auto* copy = static_cast<char*>(allocator->allocate(length + 1, allocator->context));
+    if (copy == nullptr) return nullptr;
+    if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
+        allocator->release(copy, allocator->context);
+        return nullptr;
+    }
+    copy[length] = '\0';
     return copy;
 }
 
 char* APS5_VABI _sceNpAllocatorStrndup(NpAllocator* allocator, const char* text, std::size_t maxLength) {
-    const std::size_t length = strnlen(text, maxLength);
+    std::size_t length = 0;
+    if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
     auto* copy = static_cast<char*>(allocator->allocate(length + 1, allocator->context));
     if (copy == nullptr) return nullptr;
-    std::memcpy(copy, text, length);
+    if (!GuestCopyIn_nid_no_patch(copy, text, length)) {
+        allocator->release(copy, allocator->context);
+        return nullptr;
+    }
     copy[length] = '\0';
     return copy;
 }
@@ -1724,13 +1744,13 @@ void APS5_VABI _ZN3sce2np9Semaphore7DestroyEv(NpSemaphoreObject* self) {
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore4WaitEj(NpSemaphoreObject* self, std::uint32_t usec) {
-    RequireSemaphoreInit(self, "sce::np::Semaphore::Wait: the semaphore is not initialized");
+    RequireSemaphoreInit(self);
     KernelUseconds timeout = usec;
     return NpResult(sceNpWaitSema(self->sema, usec != 0 ? &timeout : nullptr));
 }
 
 int APS5_VABI _ZN3sce2np9Semaphore6SignalEv(NpSemaphoreObject* self) {
-    RequireSemaphoreInit(self, "sce::np::Semaphore::Signal: the semaphore is not initialized");
+    RequireSemaphoreInit(self);
     return NpResult(sceNpSignalSema(self->sema));
 }
 void APS5_VABI _ZN3sce2np5MutexC1Ev(NpMutexObject* self) {

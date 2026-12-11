@@ -656,6 +656,7 @@ class ReleasePackageTests(unittest.TestCase):
         self.output = self.root / "output"
         (self.source / "core/libs/prx/libc").mkdir(parents=True)
         (self.source / "core/libs/prx/libc/Export.cpp").write_text("", encoding="utf-8")
+        (self.source / "LICENSE").write_bytes(b"project license")
         libraries = self.build / "core/libs/libs"
         libraries.mkdir(parents=True)
         self.library = libraries / "libc.prx"
@@ -665,6 +666,11 @@ class ReleasePackageTests(unittest.TestCase):
         self.allocator_license = self.source / "3rdparty/mimalloc/LICENSE"
         self.allocator_license.parent.mkdir(parents=True)
         self.allocator_license.write_bytes(b"allocator license")
+        self.compression_license = self.source / "3rdparty/zstd/LICENSE"
+        self.compression_license.parent.mkdir(parents=True)
+        self.compression_license.write_bytes(b"compression license")
+        self.winpthreads_notice = self.source / "core/libs/Winpthreads-COPYING.txt"
+        self.winpthreads_notice.write_bytes(b"winpthreads notice\n")
         (libraries / "unpatched").mkdir()
         self.unpatched = libraries / "unpatched/libc.prx"
         self.unpatched.write_bytes(b"original exports")
@@ -699,10 +705,10 @@ class ReleasePackageTests(unittest.TestCase):
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (self.library, self.unpatched, self.implib)}
         package_release.package("linux", self.build, self.output, "v1")
         with zipfile.ZipFile(self.output / "prx-linux-unpatched-v1.zip") as archive:
-            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
+            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.read("libs/libc.prx"), b"original exports")
         with tarfile.open(self.output / "prx-linux-unpatched-v1.tar.gz") as archive:
-            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
+            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.extractfile("libs/libc.prx").read(), b"original exports")
         for path, (content, timestamp) in before.items():
             self.assertEqual(path.read_bytes(), content)
@@ -793,6 +799,32 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [published])
         self.assertEqual(published.read_bytes(), b"previous release")
 
+    def test_curl_http2_and_ssl_archives_keep_their_notices(self):
+        for module, notices in (
+            ("libcurl", (("curl", "COPYING"), ("nghttp2", "COPYING"), ("mbedtls", "LICENSE"))),
+            ("libSceHttp2", (("nghttp2", "COPYING"),)),
+            ("libSceSsl", (("mbedtls", "LICENSE"),)),
+        ):
+            with self.subTest(module=module):
+                source = self.source / "core/libs/prx" / module
+                source.mkdir()
+                (self.library.parent / (module + ".prx")).write_bytes(b"patched library")
+                (self.unpatched.parent / (module + ".prx")).write_bytes(b"original library")
+                expected = {}
+                for name, file in notices:
+                    notice = self.source / "3rdparty" / name / file
+                    notice.parent.mkdir(parents=True, exist_ok=True)
+                    content = (name + " copyright notice\n").encode("utf-8")
+                    notice.write_bytes(content)
+                    expected["libs/licenses/" + name + ".txt"] = content
+                package_release.package("linux", self.build, self.output, "v1")
+                for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    with zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                        self.assertEqual({name: archive.read(name) for name in expected}, expected)
+                    with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                        self.assertEqual({name: archive.extractfile(name).read() for name in expected}, expected)
+            source.rmdir()
+
     def test_quickjs_license_in_webkit_archives(self):
         (self.source / "core/libs/prx/libSceNKWebKit").mkdir()
         (self.library.parent / "libSceNKWebKit.prx").write_bytes(b"patched WebKit library")
@@ -810,6 +842,63 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertIn(member, archive.getnames())
                 self.assertEqual(archive.extractfile(member).read(), license_file.read_bytes())
 
+    def test_jxrlib_license_in_jxr_archives(self):
+        (self.source / "core/libs/prx/libSceJxr").mkdir()
+        (self.library.parent / "libSceJxr.prx").write_bytes(b"patched JPEG XR library")
+        (self.unpatched.parent / "libSceJxr.prx").write_bytes(b"unpatched JPEG XR library")
+        license_file = self.source / "3rdparty/jxrlib/LICENSE"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"jxrlib license\n")
+        package_release.package("linux", self.build, self.output, "v1")
+        member = "libs/licenses/jxrlib.txt"
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertIn(member, archive.namelist())
+                self.assertEqual(archive.read(member), license_file.read_bytes())
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertIn(member, archive.getnames())
+                self.assertEqual(archive.extractfile(member).read(), license_file.read_bytes())
+
+    def test_webkit_requirements_notices_in_native_archives(self):
+        (self.source / "core/libs/prx/libSceNKWebKitRequirements").mkdir()
+        for directory in (self.library.parent, self.unpatched.parent):
+            (directory / "libSceNKWebKitRequirements.prx").write_bytes(b"WebKit requirements library")
+        notices = {
+            "sqlite/LICENSE.md": "sqlite.txt",
+            "libwpe/COPYING": "libwpe.txt",
+            "libjpeg-turbo/LICENSE.md": "libjpeg-turbo/LICENSE.md",
+            "libjpeg-turbo/README.ijg": "libjpeg-turbo/README.ijg",
+            "libpsl/COPYING": "libpsl/COPYING",
+            "libpsl/src/LICENSE.chromium": "libpsl/LICENSE.chromium",
+            "libpsl/list/LICENSE": "libpsl/list/LICENSE",
+            "libpsl/list/public_suffix_list.dat": "libpsl/list/public_suffix_list.dat",
+            "libxml2/Copyright": "libxml2/Copyright",
+        }
+        expected = {}
+        for original, member in notices.items():
+            source = self.source / "3rdparty" / original
+            source.parent.mkdir(parents=True, exist_ok=True)
+            data = (original + "\n").encode("utf-8")
+            source.write_bytes(data)
+            expected["libs/licenses/" + member] = data
+        supplemental = self.source / "core/libs/prx/libSceNKWebKitRequirements/libxml2-NOTICES.txt"
+        supplemental.write_bytes(b"Supplemental libxml2 notices\n")
+        expected["libs/licenses/libxml2/NOTICES.txt"] = supplemental.read_bytes()
+        expected["libs/licenses/libjpeg-turbo/attribution.txt"] = (
+            b"This software is based in part on the work of the Independent JPEG Group.\n"
+        )
+        package_release.package("linux", self.build, self.output, "v1")
+        self.assertFalse((self.output / "jpeg-attribution.txt").exists())
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                for name, content in expected.items():
+                    self.assertIn(name, archive.namelist())
+                    self.assertEqual(archive.read(name), content)
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                for name, content in expected.items():
+                    self.assertIn(name, archive.getnames())
+                    self.assertEqual(archive.extractfile(name).read(), content)
+
     def test_mimalloc_license_in_archives(self):
         package_release.package("linux", self.build, self.output, "v1")
         for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
@@ -817,6 +906,14 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertEqual(archive.read("libs/licenses/mimalloc.txt"), b"allocator license")
             with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
                 self.assertEqual(archive.extractfile("libs/licenses/mimalloc.txt").read(), b"allocator license")
+
+    def test_zstd_license_in_archives(self):
+        package_release.package("linux", self.build, self.output, "v1")
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/licenses/zstd.txt"), b"compression license")
+            with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/licenses/zstd.txt").read(), b"compression license")
 
     def test_package_without_mimalloc_license_preserves_existing_outputs(self):
         self.allocator_license.unlink()
@@ -847,6 +944,22 @@ class ReleasePackageTests(unittest.TestCase):
                 self.assertIn("libs/licenses/" + name, archive.getnames())
                 self.assertEqual(archive.extractfile("libs/licenses/" + name).read(), content)
 
+    def test_icu_notice_in_patched_and_unpatched_archives(self):
+        (self.source / "core/libs/prx/libSceIcu").mkdir()
+        (self.library.parent / "libSceIcu.prx").write_bytes(b"patched ICU library")
+        (self.unpatched.parent / "libSceIcu.prx").write_bytes(b"unpatched ICU library")
+        license_file = self.source / "3rdparty/icu/LICENSE"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"ICU license and third-party notices\n")
+
+        package_release.package("linux", self.build, self.output, "v1")
+
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/licenses/icu.txt"), license_file.read_bytes())
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/licenses/icu.txt").read(), license_file.read_bytes())
+
     def test_ajm_vibration_decoder_license_in_archives(self):
         (self.source / "core/libs/prx/libSceAjm.native").mkdir()
         (self.unpatched.parent / "libSceAjm.native.prx").write_bytes(b"unpatched library")
@@ -854,11 +967,66 @@ class ReleasePackageTests(unittest.TestCase):
         license_file = self.source / "3rdparty/vgmstream/COPYING"
         license_file.parent.mkdir(parents=True)
         license_file.write_bytes(b"decoder license")
+        atrac9_license = self.source / "3rdparty/LibAtrac9/LICENSE"
+        atrac9_license.parent.mkdir(parents=True)
+        atrac9_license.write_bytes(b"ATRAC9 license")
         package_release.package("linux", self.build, self.output, "v1")
         with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
             self.assertEqual(archive.read("libs/licenses/vgmstream.txt"), b"decoder license")
         with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
             self.assertEqual(archive.extractfile("libs/licenses/vgmstream.txt").read(), b"decoder license")
+
+    def test_atrac9_decoder_license_in_archives(self):
+        license_file = self.source / "3rdparty/LibAtrac9/LICENSE"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"ATRAC9 license")
+        vgmstream_license = self.source / "3rdparty/vgmstream/COPYING"
+        vgmstream_license.parent.mkdir(parents=True)
+        vgmstream_license.write_bytes(b"decoder license")
+        for module in ("libSceAjm", "libSceAjm.native", "libSceAudiodec", "libSceAudiodec.native"):
+            with self.subTest(module=module):
+                source = self.source / "core/libs/prx" / module
+                source.mkdir()
+                (self.unpatched.parent / (module + ".prx")).write_bytes(b"unpatched decoder")
+                (self.build / "core/libs/libs" / (module + ".prx")).write_bytes(b"decoder")
+                package_release.package("linux", self.build, self.output, "v1")
+                for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    with zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                        self.assertEqual(archive.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
+                    with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                        self.assertEqual(archive.extractfile("libs/licenses/libatrac9.txt").read(), b"ATRAC9 license")
+            source.rmdir()
+
+    def test_jemspace_allocator_license_in_archives(self):
+        (self.source / "core/libs/prx/libSceJemspace").mkdir()
+        (self.unpatched.parent / "libSceJemspace.prx").write_bytes(b"unpatched allocator")
+        (self.build / "core/libs/libs/libSceJemspace.prx").write_bytes(b"allocator")
+        license_file = self.source / "3rdparty/jemalloc/COPYING"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"allocator license")
+        package_release.package("linux", self.build, self.output, "v1")
+        with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
+            self.assertEqual(archive.read("libs/licenses/jemalloc.txt"), b"allocator license")
+        with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("libs/licenses/jemalloc.txt").read(), b"allocator license")
+
+    def test_glslang_license_in_agc_driver_archives(self):
+        (self.source / "core/libs/prx/libSceAgcDriver").mkdir()
+        (self.unpatched.parent / "libSceAgcDriver.prx").write_bytes(b"unpatched graphics driver")
+        (self.build / "core/libs/libs/libSceAgcDriver.prx").write_bytes(b"graphics driver")
+        for name in ("LICENSE.md", "README.ijg"):
+            notice = self.source / "3rdparty/libjpeg-turbo" / name
+            notice.parent.mkdir(parents=True, exist_ok=True)
+            notice.write_bytes(b"libjpeg-turbo notice")
+        license_file = self.source / "3rdparty/glslang/LICENSE.txt"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"glslang license")
+        package_release.package("linux", self.build, self.output, "v1")
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/licenses/glslang.txt"), b"glslang license")
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/licenses/glslang.txt").read(), b"glslang license")
 
     def test_vorbis_decoder_licenses_in_archives(self):
         (self.source / "core/libs/prx/libSceVorbisDec").mkdir()
@@ -969,19 +1137,25 @@ class ReleasePackageTests(unittest.TestCase):
         (self.build / "CMakeCache.txt").write_text("CMAKE_CXX_COMPILER:STRING=" + compiler.as_posix() + "\n", encoding="utf-8")
         (self.build / "core/relinker/relinker.exe").write_bytes(b"Windows executable")
         package_release.package("windows", self.build, self.output, "v1")
+        notice = "libs/licenses/winpthreads.txt"
         with zipfile.ZipFile(self.output / "prx-windows-v1.zip") as archive:
-            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/licenses/mimalloc.txt", *("libs/" + name for name in names + allocator)})
+            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice, *("libs/" + name for name in names + allocator)})
+            self.assertEqual(archive.read(notice), self.winpthreads_notice.read_bytes())
             for name in names + allocator:
                 self.assertEqual(archive.read("libs/" + name), name.encode())
         with tarfile.open(self.output / "prx-windows-v1.tar.gz") as archive:
+            self.assertEqual(archive.extractfile(notice).read(), self.winpthreads_notice.read_bytes())
             for name in names + allocator:
                 self.assertEqual(archive.extractfile("libs/" + name).read(), name.encode())
         self.assertEqual((self.output / "relinker-v1.exe").read_bytes(), b"Windows executable")
+        self.assertEqual((self.output / "relinker-v1.exe.winpthreads-license.txt").read_bytes(), self.winpthreads_notice.read_bytes())
         with zipfile.ZipFile(self.output / "prx-windows-unpatched-v1.zip") as archive:
             self.assertEqual(archive.read("libs/libc.prx"), b"original exports")
             self.assertEqual(archive.read("libs/implib/libc.dll.a"), b"import archive")
-            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/implib/libc.dll.a", "libs/licenses/mimalloc.txt", *("libs/" + name for name in names + allocator)})
+            self.assertEqual(set(archive.namelist()), {"libs/libc.prx", "libs/implib/libc.dll.a", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice, *("libs/" + name for name in names + allocator)})
+            self.assertEqual(archive.read(notice), self.winpthreads_notice.read_bytes())
         with tarfile.open(self.output / "prx-windows-unpatched-v1.tar.gz") as archive:
+            self.assertEqual(archive.extractfile(notice).read(), self.winpthreads_notice.read_bytes())
             self.assertEqual(archive.extractfile("libs/libc.prx").read(), b"original exports")
             self.assertEqual(archive.extractfile("libs/implib/libc.dll.a").read(), b"import archive")
 
@@ -1188,12 +1362,13 @@ class ReleasePackageTests(unittest.TestCase):
                 client = directory / name
                 client.write_bytes(platform.encode() + b" Tracy client")
                 cache = "APS5_ENABLE_TRACY:BOOL=ON\n"
-                expected = {"libs/libc.prx", "libs/" + name, "libs/licenses/mimalloc.txt"}
+                expected = {"libs/libc.prx", "libs/" + name, "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"}
                 if platform == "linux":
                     expected.add("libs/libmimalloc.so")
                 if platform == "windows":
                     runtime = self.root / "toolchain"
                     runtime.mkdir()
+                    expected.add("libs/licenses/winpthreads.txt")
                     for runtime_name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"):
                         (runtime / runtime_name).write_bytes(runtime_name.encode())
                         expected.add("libs/" + runtime_name)
@@ -1220,15 +1395,36 @@ class ReleasePackageTests(unittest.TestCase):
                 output = self.output / str(index)
                 package_release.package("linux", self.build, output, "v1")
                 with zipfile.ZipFile(output / "prx-linux-v1.zip") as archive:
-                    self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
+                    self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
 
-    def test_linux_sanitizer_packages_omit_stale_allocator_runtimes(self):
+    def test_linux_sanitizer_packages_match_the_configured_library_set(self):
+        guest_sanitizer = "libSceAddressSanitizer.prx"
+        (self.source / "core/libs/prx/libSceAddressSanitizer").mkdir()
+        with self.assertRaisesRegex(RuntimeError, r"Missing patched libraries: libSceAddressSanitizer\.prx"):
+            package_release.package("linux", self.build, self.output, "v1")
+
+        patched = b"patched guest sanitizer"
+        unpatched = b"unpatched guest sanitizer"
+        (self.library.parent / guest_sanitizer).write_bytes(patched)
+        (self.unpatched.parent / guest_sanitizer).write_bytes(unpatched)
+        package_release.package("linux", self.build, self.output, "v1")
+        for name, content in (("prx-linux-v1", patched), ("prx-linux-unpatched-v1", unpatched)):
+            member = f"libs/{guest_sanitizer}"
+            with zipfile.ZipFile(self.output / (name + ".zip")) as archive:
+                self.assertEqual(archive.read(member), content)
+            with tarfile.open(self.output / (name + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile(member).read(), content)
+
         for option in ("ANYPS5_ENABLE_ASAN", "ANYPS5_ENABLE_TSAN"):
             with self.subTest(option=option):
                 (self.build / "CMakeCache.txt").write_text(f"{option}:BOOL=ON\n", encoding="utf-8")
                 package_release.package("linux", self.build, self.output, "v1")
-                with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
-                    self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/licenses/mimalloc.txt"])
+                for name in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    expected = ["libs/libc.prx", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"]
+                    with zipfile.ZipFile(self.output / (name + ".zip")) as archive:
+                        self.assertEqual(archive.namelist(), expected)
+                    with tarfile.open(self.output / (name + ".tar.gz")) as archive:
+                        self.assertEqual(archive.getnames(), expected)
 
     def test_missing_or_ambiguous_tracy_client_preserves_existing_assets(self):
         (self.build / "CMakeCache.txt").write_text("APS5_ENABLE_TRACY:BOOL=ON\n", encoding="utf-8")
@@ -1303,17 +1499,17 @@ class ReleasePackageTests(unittest.TestCase):
         with working_directory(self.source):
             package_release.package("linux", self.build, self.output, "v1.0")
         with zipfile.ZipFile(self.output / "prx-linux-v1.0.zip") as archive:
-            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
+            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
 
     def test_removed_libraries_are_not_packaged_from_a_reused_build(self):
         stale = self.library.with_name("libRemoved.prx")
         stale.write_bytes(b"obsolete library")
         package_release.package("linux", self.build, self.output, "v1.0")
         with zipfile.ZipFile(self.output / "prx-linux-v1.0.zip") as archive:
-            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
+            self.assertEqual(archive.namelist(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.read("libs/libc.prx"), b"library bytes")
         with tarfile.open(self.output / "prx-linux-v1.0.tar.gz") as archive:
-            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt"])
+            self.assertEqual(archive.getnames(), ["libs/libc.prx", "libs/libmimalloc.so", "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"])
             self.assertEqual(archive.extractfile("libs/libc.prx").read(), b"library bytes")
         self.assertEqual(stale.read_bytes(), b"obsolete library")
 
@@ -1700,7 +1896,9 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertEqual(json.loads(archive.read("web-release.json")), {"tag": "v1", "revision": revision})
             for entry in archive.infolist():
                 self.assertEqual(entry.date_time, time.gmtime(epoch - 1)[:6])
-                if entry.filename != "web-release.json":
+                if entry.filename == "LICENSE":
+                    self.assertEqual(archive.read(entry), b"project license")
+                elif entry.filename != "web-release.json":
                     self.assertEqual(archive.read(entry), entry.filename.encode())
 
     def test_invalid_reproducible_epoch_leaves_existing_assets_alone(self):
@@ -1977,6 +2175,8 @@ class ReleaseAssetsTests(unittest.TestCase):
             (source / "core/libs/prx/libc").mkdir(parents=True)
             (source / "3rdparty/mimalloc").mkdir(parents=True)
             (source / "3rdparty/mimalloc/LICENSE").write_bytes(b"allocator license")
+            (source / "3rdparty/zstd").mkdir(parents=True)
+            (source / "3rdparty/zstd/LICENSE").write_bytes(b"compression license")
             build = root / "build"
             (build / "core/libs/libs").mkdir(parents=True)
             (build / "core/libs/libs/libc.prx").write_bytes(b"new library")
@@ -2411,6 +2611,90 @@ class ReleaseMainTests(unittest.TestCase):
             result = package_release.main(["--docs", str(docs), "--output", str(output)])
             self.assertEqual(result, 0)
             self.assertEqual((output / "guide.md").read_text(encoding="utf-8"), "# Guide")
+
+    def test_release_docs_link_to_published_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs/user"
+            docs.mkdir(parents=True)
+            (root / "core").mkdir()
+            (root / "README.md").write_text("# Project", encoding="utf-8")
+            (root / ".gitmodules").write_text(
+                '[submodule "vendor.example"]\n'
+                'path = "3rdparty/example" # release submodule path\n'
+                'url = "https://github.com/vendor/example.git" ; upstream repository\n',
+                encoding="utf-8",
+            )
+            pinned = "a" * 40
+            (docs / "guide.md").write_text(
+                "[English](../../README.md) [Usage](usage.md#run) [Source](../../core)\n"
+                "[Vendor](../../3rdparty/example)\n"
+                "[Vendor file](../../3rdparty/example/README.md?plain=1#usage)\n"
+                '[Nested](../../notes(v1(test)).md#usage "Release notes")\n'
+                "[Bare]( usage.md#run ) [Angle]( \t<usage.md#run> )\n"
+                "[Wrapped](\n\tusage.md#run)\n"
+                "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n"
+                "[Literal](`code` usage.md)\n"
+                "[Blank line](\n\nusage.md)\n",
+                encoding="utf-8",
+            )
+            (docs / "usage.md").write_text("# Run", encoding="utf-8")
+            (root / "core/entry.txt").touch()
+            (root / "notes(v1(test)).md").touch()
+            output = root / "out"
+            git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            subprocess.run([*git, "init", "--quiet"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{pinned},3rdparty/example"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "release"], check=True)
+            revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run([*git, "sparse-checkout", "set", "--cone", "docs/user"], check=True)
+            self.assertFalse((root / "core").exists())
+            with patch.object(package_release, "ROOT", root.resolve()), patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/fork"}):
+                self.assertEqual(package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision]), 0)
+            github = f"https://github.com/owner/fork"
+            expected = [
+                f"[English]({github}/blob/{revision}/README.md) "
+                f"[Usage]({github}/blob/{revision}/docs/user/usage.md#run) "
+                f"[Source]({github}/tree/{revision}/core)\n",
+                f"[Vendor](https://github.com/vendor/example/tree/{pinned})\n",
+                f"[Vendor file](https://github.com/vendor/example/tree/{pinned}/README.md?plain=1#usage)\n",
+                f'[Nested]({github}/blob/{revision}/notes%28v1%28test%29%29.md#usage "Release notes")\n',
+                f"[Bare]( {github}/blob/{revision}/docs/user/usage.md#run ) "
+                f"[Angle]( \t<{github}/blob/{revision}/docs/user/usage.md#run> )\n",
+                "[Wrapped](\n",
+                f"\t{github}/blob/{revision}/docs/user/usage.md#run)\n",
+                "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n",
+                "[Literal](`code` usage.md)\n",
+                "[Blank line](\n",
+                "\n",
+                "usage.md)\n",
+            ]
+            actual = (output / "guide.md").read_text(encoding="utf-8").splitlines(keepends=True)
+            self.assertEqual(actual, expected)
+
+    def test_release_docs_rejects_revision_from_another_checkout_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            docs = root / "docs"
+            docs.mkdir()
+            (docs / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            subprocess.run([*git, "init", "--quiet"], check=True)
+            subprocess.run([*git, "add", "docs"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "original guide"], check=True)
+            revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            (docs / "guide.md").write_text("[Usage](usage.md)\n", encoding="utf-8")
+            (docs / "usage.md").write_text("# Usage\n", encoding="utf-8")
+            subprocess.run([*git, "add", "docs"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "link to usage"], check=True)
+            output = root / "out"
+            stderr = io.StringIO()
+            with patch.object(package_release, "ROOT", root), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("must match the checkout's HEAD", stderr.getvalue())
+            self.assertFalse(output.exists())
 
     def test_main_reports_packaging_error_via_parser_error(self):
         with tempfile.TemporaryDirectory() as tmp:
