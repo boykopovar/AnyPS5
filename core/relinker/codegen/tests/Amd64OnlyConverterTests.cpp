@@ -2971,6 +2971,23 @@ void scannerUnwindRanges() {
     require(Codegen::MakeInstructionScanner()->ScanCodeSection(crossing, 0, crossing.size()).front().Length == 5, "Without unwind ranges the crossing instruction must decode whole");
 }
 
+void converterUnwindRanges() {
+    const Bytes text{
+        0xC3,
+        0x48, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xF3, 0x0F, 0x2B, 0x07, 0xC3
+    };
+    Bytes file(0x200, 0);
+    file.insert(file.end(), text.begin(), text.end());
+    const auto header = segmentHeader(text.size());
+    const auto converter = Codegen::MakeAmd64OnlyConverter();
+    const auto result = converter->Convert(file, {header}, {}, {{0x1000, 0x1001}, {0x1011, 0x1016}});
+    require(result.ReplacedCount == 1 && result.Reports.size() == 1 && result.Reports[0].InstructionName == "MOVNTSS" && result.Reports[0].Offset == 0x211, "Converter must skip undecodable inter-function gap bytes and lower instructions inside unwind ranges");
+    require(result.Bytes[0x213] == 0x11, "Converter did not lower MOVNTSS after an undecodable gap");
+    requireFailure([&] { (void)converter->Convert(file, {header}, {}, {{0x1000, 0x1016}}); }, "Converter must still fail on undecodable bytes inside an unwind range");
+    requireFailure([&] { (void)converter->Convert(file, {header}); }, "Converter must still fail on undecodable bytes when no unwind ranges are given");
+}
+
 constexpr std::array<std::uint8_t, 8> kWideStoreScaffoldHead{0x48, 0x8D, 0x64, 0x24, 0x80, 0x9C, 0x50, 0x51};
 constexpr std::array<std::uint8_t, 11> kWideStoreScaffoldTail{0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00};
 
@@ -3297,6 +3314,7 @@ int main() {
         linuxStackSynthesis();
         scannerZeroTail();
         scannerUnwindRanges();
+        converterUnwindRanges();
         std::cout << "AMD64-only converter tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
