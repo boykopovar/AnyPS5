@@ -47,7 +47,7 @@ static void TestForwardTransformExecution() {
         Require(std::abs(spectrum[2 * bin + 1] - (bin == 0 ? 1.0f : 0.0f)) <= 1e-6f);
     }
     Require(spectrum[512] == -9.0f);
-#ifdef __linux__
+#ifndef _WIN32
     const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     auto* const writeOnly = static_cast<std::byte*>(mmap(nullptr, pageSize, PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Require(writeOnly != MAP_FAILED);
