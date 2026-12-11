@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -121,20 +122,17 @@ private:
     };
 
     Command read() const {
-        std::FILE* file = Detail::OpenInputCommandFile(path);
-        if (file == nullptr) return {};
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(Detail::OpenInputCommandFile(path), std::fclose);
+        if (!file) return {};
         std::string contents;
         char chunk[2048];
         std::size_t got = 0;
-        while ((got = std::fread(chunk, 1, sizeof(chunk), file)) != 0) {
-            if (contents.size() + got > 64 * 1024) {
-                std::fclose(file);
-                return {};
-            }
+        while ((got = std::fread(chunk, 1, sizeof(chunk), file.get())) != 0) {
+            if (contents.size() + got > 64 * 1024) return {};
             contents.append(chunk, got);
         }
-        const bool failed = std::ferror(file) != 0;
-        std::fclose(file);
+        const bool failed = std::ferror(file.get()) != 0;
+        file.reset();
 #ifdef _WIN32
         const auto endOfText = contents.find('\x1a');
         if (endOfText != std::string::npos) contents.resize(endOfText);

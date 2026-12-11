@@ -23,23 +23,6 @@ bool APS5_VABI CatchTypeInfo(const std::type_info* self, const std::type_info* t
     return Match(self, thrown, *object);
 }
 
-bool APS5_VABI UpcastTypeInfo(const std::type_info* self, const ClassTypeInfo* base, void** object) {
-    if (!self || !base || !object) throw std::invalid_argument("invalid RTTI upcast arguments");
-    Search search {base};
-    Bases(self, *object, search);
-    if (search.count != 1) return false;
-    *object = search.found;
-    return true;
-}
-
-bool APS5_VABI UpcastTypeInfoResult(const ClassTypeInfo*, const ClassTypeInfo*, const void*, ClassTypeInfo::__upcast_result&) {
-    throw std::runtime_error("RTTI __upcast_result is not supported");
-}
-
-bool APS5_VABI DynamicCastTypeInfo(const ClassTypeInfo*, std::ptrdiff_t, ClassTypeInfo::__sub_kind, const ClassTypeInfo*, const void*, const ClassTypeInfo*, const void*, ClassTypeInfo::__dyncast_result&) {
-    throw std::runtime_error("RTTI __dyncast_result is not supported");
-}
-
 ClassTypeInfo::__sub_kind APS5_VABI FindPublicTypeInfo(const ClassTypeInfo* self, std::ptrdiff_t src2dst,
                                                        const void* object, const ClassTypeInfo* sourceType,
                                                        const void* source) {
@@ -184,9 +167,19 @@ LibcException::TypeInfoVtable _ZTVN10__cxxabiv129__pointer_to_member_type_infoE_
 
 namespace {
 struct FundamentalTypeRecord { const void* vtable; const char* name; };
+struct ClassTypeRecord { const void* vtable; const char* name; };
+constinit const ClassTypeRecord SharedCountType {
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy,
+    "NSt3__114__shared_countE",
+};
 }
 
 extern "C" {
+constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
+    &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
+    "NSt3__119__shared_weak_countE",
+    0, 1, &SharedCountType, 0,
+};
 FundamentalTypeRecord _ZTIv_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "v"};
 FundamentalTypeRecord _ZTIw_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "w"};
 FundamentalTypeRecord _ZTIb_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "b"};
@@ -229,7 +222,13 @@ const std::type_info* AsTypeInfo(const FundamentalTypeRecord& record) {
 }
 }
 
+static_assert(sizeof(LibcException::ClassTypeRecord) == 2 * sizeof(void*));
+
 extern "C" {
+constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix {
+    static_cast<const void*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy),
+    "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE",
+};
 LibcException::SiTypeRecord _ZTISt9type_info_nid_postfix {ClassVtable(), "St9type_info", nullptr};
 LibcException::SiTypeRecord _ZTIN10__cxxabiv116__shim_type_infoE_nid_postfix {SingleVtable(), "N10__cxxabiv116__shim_type_infoE", AsTypeInfo(_ZTISt9type_info_nid_postfix)};
 LibcException::SiTypeRecord _ZTIN10__cxxabiv116__enum_type_infoE_nid_postfix {SingleVtable(), "N10__cxxabiv116__enum_type_infoE", AsTypeInfo(_ZTIN10__cxxabiv116__shim_type_infoE_nid_postfix)};

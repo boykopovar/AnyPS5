@@ -1,9 +1,11 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -11,7 +13,14 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -188,6 +197,61 @@ void SignatureSet() {
     ECDSA_SIG_free_nid_postfix(signature);
     Require(allocations.empty());
     ECDSA_SIG_free_nid_postfix(nullptr);
+
+    auto* badSig = reinterpret_cast<LibreSsl3EcdsaSig*>(0x10);
+    Bignum* keepR = OwnedBignum();
+    Bignum* keepS = OwnedBignum();
+    threw = false;
+    errno = 71;
+    try {
+        ECDSA_SIG_set0_nid_postfix(badSig, keepR, keepS);
+    } catch (const std::invalid_argument&) {
+        threw = errno == 71;
+    }
+    Require(threw);
+    threw = false;
+    errno = 71;
+    try {
+        ECDSA_SIG_free_nid_postfix(badSig);
+    } catch (const std::invalid_argument&) {
+        threw = errno == 71;
+    }
+    Require(threw);
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* roPage = static_cast<LibreSsl3EcdsaSig*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(roPage != nullptr);
+    *roPage = {keepR, keepS};
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long hostPage = sysconf(_SC_PAGESIZE);
+    Require(hostPage > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(hostPage);
+    auto* roPage = static_cast<LibreSsl3EcdsaSig*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roPage != MAP_FAILED);
+    *roPage = {keepR, keepS};
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0);
+#endif
+    threw = false;
+    errno = 71;
+    try {
+        ECDSA_SIG_set0_nid_postfix(roPage, keepR, keepS);
+    } catch (const std::invalid_argument&) {
+        threw = errno == 71;
+    }
+    Require(threw && roPage->r == keepR && roPage->s == keepS);
+#ifdef _WIN32
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#else
+    munmap(roPage, pageSize);
+#endif
+    BN_free_nid_postfix(keepR);
+    BN_free_nid_postfix(keepS);
+    Require(allocations.empty());
 }
 
 void TypeFree() {
@@ -247,6 +311,76 @@ void TypeFree() {
     Require(allocations.empty());
 
     ASN1_TYPE_free_nid_postfix(nullptr);
+
+    bool faulted = false;
+    try {
+        ASN1_TYPE_free_nid_postfix(reinterpret_cast<Asn1Type*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted);
+    Require(allocations.empty());
+}
+
+void Pkcs7ObjectFree() {
+    auto* shortName = static_cast<char*>(Allocate_nid_no_patch(3));
+    std::memcpy(shortName, "sn", 3);
+    auto* longName = static_cast<char*>(Allocate_nid_no_patch(3));
+    std::memcpy(longName, "ln", 3);
+    auto* oidData = static_cast<unsigned char*>(Allocate_nid_no_patch(2));
+    oidData[0] = 0x2a;
+    oidData[1] = 0x86;
+    zeroed.emplace(oidData, 2);
+    auto* pkcs7Type = static_cast<Asn1Object_nid_no_patch*>(Allocate_nid_no_patch(sizeof(Asn1Object_nid_no_patch)));
+    *pkcs7Type = {shortName, longName, 0, 2, oidData, 0x01 | 0x04 | 0x08};
+
+    auto* innerShortName = static_cast<char*>(Allocate_nid_no_patch(3));
+    std::memcpy(innerShortName, "is", 3);
+    auto* innerLongName = static_cast<char*>(Allocate_nid_no_patch(3));
+    std::memcpy(innerLongName, "il", 3);
+    auto* innerOidData = static_cast<unsigned char*>(Allocate_nid_no_patch(2));
+    innerOidData[0] = 0x2b;
+    innerOidData[1] = 0x0e;
+    zeroed.emplace(innerOidData, 2);
+    auto* innerObject = static_cast<Asn1Object_nid_no_patch*>(Allocate_nid_no_patch(sizeof(Asn1Object_nid_no_patch)));
+    *innerObject = {innerShortName, innerLongName, 0, 2, innerOidData, 0x01 | 0x04 | 0x08};
+
+    auto* asn1Value = static_cast<LibreSsl3Asn1Type*>(Allocate_nid_no_patch(sizeof(LibreSsl3Asn1Type)));
+    *asn1Value = {6, innerObject};
+
+    auto* pkcs7 = static_cast<LibreSsl3Pkcs7*>(Allocate_nid_no_patch(sizeof(LibreSsl3Pkcs7)));
+    *pkcs7 = {};
+    pkcs7->type = pkcs7Type;
+    pkcs7->d = asn1Value;
+
+    PKCS7_free_nid_postfix(pkcs7);
+    Require(allocations.empty() && zeroed.empty());
+
+    auto* stackOidData = static_cast<unsigned char*>(Allocate_nid_no_patch(2));
+    stackOidData[0] = 0x55;
+    stackOidData[1] = 0x04;
+    zeroed.emplace(stackOidData, 2);
+    Asn1Object_nid_no_patch stackObj{nullptr, nullptr, 0, 2, stackOidData, 0x08};
+    auto* stackPkcs7 = static_cast<LibreSsl3Pkcs7*>(Allocate_nid_no_patch(sizeof(LibreSsl3Pkcs7)));
+    *stackPkcs7 = {};
+    stackPkcs7->type = &stackObj;
+
+    PKCS7_free_nid_postfix(stackPkcs7);
+    Require(stackObj.data == nullptr && stackObj.length == 0);
+    Require(allocations.empty() && zeroed.empty());
+
+    auto* stackShortName = static_cast<char*>(Allocate_nid_no_patch(3));
+    std::memcpy(stackShortName, "ss", 3);
+    auto* stackLongName = static_cast<char*>(Allocate_nid_no_patch(3));
+    std::memcpy(stackLongName, "sl", 3);
+    Asn1Object_nid_no_patch stackNamesObj{stackShortName, stackLongName, 0, 0, nullptr, 0x04};
+    auto* stackNamesPkcs7 = static_cast<LibreSsl3Pkcs7*>(Allocate_nid_no_patch(sizeof(LibreSsl3Pkcs7)));
+    *stackNamesPkcs7 = {};
+    stackNamesPkcs7->type = &stackNamesObj;
+
+    PKCS7_free_nid_postfix(stackNamesPkcs7);
+    Require(stackNamesObj.shortName == nullptr && stackNamesObj.longName == nullptr);
+    Require(allocations.empty() && zeroed.empty());
 }
 
 }
@@ -261,6 +395,7 @@ int main() {
     SignatureNew();
     SignatureSet();
     TypeFree();
-    Require(allocations.empty());
+    Pkcs7ObjectFree();
+    Require(allocations.empty() && zeroed.empty());
     std::puts("libSceLibreSsl3 ECDSA and ASN.1 type tests passed");
 }

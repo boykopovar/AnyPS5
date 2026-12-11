@@ -91,6 +91,8 @@ results = run(body, rows, wave64=True, ieee=0, dx10_clamp=1,
 Usual workflow: run the instruction on rows that separate the candidate models (edge values, NaN payloads, rounding
 ties), write a model that matches every row, implement it, and put measured rows in the execution test.
 
+`--validate-only` checks the input rows and reports the padded row count and the number of dispatches without assembling or running the kernel, so it runs without an AMD GPU; with `--json` the report is JSON. `--coarse` places the input and output in coarse-grained GPU memory instead of the default fine-grained memory.
+
 ## Curated probe catalog
 
 [`probe_catalog.py`](../../tools/hw-oracle/probe_catalog.py) provides a small checked-in set of explicit, reviewable
@@ -182,7 +184,9 @@ HW_ORACLE_RUNTIME=vulkan HW_ORACLE_VULKAN_RUNNER="$RUNNER" \
 python3 tools/hw-oracle/compare_results.py hardware.json recompiler.json
 ```
 
-The report's `runtime` field says which side produced it.
+The report's `runtime` field says which side produced it. Pass `--max-differences N` to print at most N differing words,
+or zero for counts only. The comparison still checks every word. Exit status 1 means a difference was found,
+and 2 means the reports were invalid or incompatible.
 
 - Compute only.
 - Whole waves: Python pads the rows with zeros to the wave size, so cross-lane instructions see the padded lanes.

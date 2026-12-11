@@ -22,8 +22,8 @@ void RejectsRuntime(TCall call, std::source_location location = std::source_loca
     bool rejected = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        rejected = errno == 71;
+    } catch (const std::runtime_error& error) {
+        rejected = errno == 71 && std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     Require(rejected, location);
 }

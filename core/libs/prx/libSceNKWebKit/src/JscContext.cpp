@@ -1,7 +1,11 @@
 #include "Jsc.hpp"
 #include "prx/libSceNKWebKit/include/JscExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -153,17 +157,59 @@ JSScriptRef CreateScriptInternal(OpaqueJSContextGroup* group, JSStringRef url, i
     return script;
 }
 
+enum class AsciiSource { Copied, NonAscii, Unreadable };
+
+AsciiSource CopyAsciiSource(const char* source, std::size_t length, std::string& destination) {
+    char chunk[4096];
+    auto current = reinterpret_cast<std::uintptr_t>(source);
+    for (std::size_t offset = 0; offset < length;) {
+        std::size_t count = std::min<std::size_t>(sizeof(chunk) - current % sizeof(chunk), length - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), count)) return AsciiSource::Unreadable;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (static_cast<unsigned char>(chunk[i]) & 0x80u) return AsciiSource::NonAscii;
+        }
+        destination.append(chunk, count);
+        offset += count;
+        current += count;
+    }
+    return AsciiSource::Copied;
+}
+
 }  // namespace
 
 std::string JsStringToUtf8(const GuestJSString* str) {
     if (!str || str->nullString) return {};
-    const std::size_t maxLen = JSStringGetMaximumUTF8CStringSize_nid_postfix(str);
-    if (maxLen == 0) return {};
-    std::string buffer(maxLen, '\0');
-    const std::size_t written = JSStringGetUTF8CString_nid_postfix(str, buffer.data(), buffer.size());
-    if (written == 0) return {};
-    buffer.resize(written - 1);
-    return buffer;
+    const std::size_t count = str->characters.size() - 1;
+    std::string utf8;
+    utf8.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        std::uint32_t codepoint = str->characters[index];
+        if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
+            if (index + 1 == count) break;
+            const std::uint32_t low = str->characters[index + 1];
+            if (low < 0xDC00 || low > 0xDFFF) break;
+            codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00);
+            ++index;
+        } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) {
+            break;
+        }
+        if (codepoint < 0x80) {
+            utf8.push_back(static_cast<char>(codepoint));
+        } else if (codepoint < 0x800) {
+            utf8.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+            utf8.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        } else if (codepoint < 0x10000) {
+            utf8.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+            utf8.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            utf8.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        } else {
+            utf8.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
+            utf8.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
+            utf8.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            utf8.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        }
+    }
+    return utf8;
 }
 
 GuestJSString* Utf8ToJsString(const std::string& utf8) {
@@ -287,6 +333,9 @@ OpaqueJSContextGroup::OpaqueJSContextGroup() {
 
 OpaqueJSContextGroup::~OpaqueJSContextGroup() {
     shuttingDown = true;
+    const auto destroyedMaps = weakMaps;
+    weakMaps.clear();
+    for (auto* map : destroyedMaps) delete map;
     for (auto& [ptr, data] : callbackDataByPtr) {
         if (data) RunClassFinalize(data);
     }
@@ -569,8 +618,7 @@ void OpaqueJSContextGroup::UpdateStackLimit() {
     constexpr std::size_t maxPerThreadStackUsage = 5 * 1024 * 1024;
     constexpr std::size_t softReservedZoneSize = 128 * 1024;
     JS_UpdateStackTop(rt);
-    const char marker = 0;
-    const auto start = reinterpret_cast<std::uintptr_t>(&marker);
+    const auto start = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
     std::uintptr_t bound = 0;
     try {
         bound = reinterpret_cast<std::uintptr_t>(_ZN3WTF11StackBounds32currentThreadStackBoundsInternalEv().m_bound);
@@ -602,7 +650,9 @@ OpaqueJSContext::OpaqueJSContext(OpaqueJSContextGroup* grp, OpaqueJSClass* globa
     : group(grp), remoteInspectionEnabled(g_remoteInspectionEnabledByDefault) {
     group->refCount.fetch_add(1, std::memory_order_relaxed);
     qctx = JS_NewContext(group->rt);
+    InstallDateConstructor(group, qctx);
     JS_SetContextOpaque(qctx, this);
+    InstallRegExpLegacyProperties(qctx);
     group->contexts.push_back(this);
     for (auto& [ptr, data] : group->callbackDataByPtr) {
         if (data && !data->ctx) data->ctx = this;
@@ -747,6 +797,16 @@ OpaqueJSWeakObjectMap::~OpaqueJSWeakObjectMap() {
             group->weakMaps.erase(it);
         }
     }
+}
+
+OpaqueJSWeakObjectMap* CreateWeakObjectMap(OpaqueJSContext* ctx, void* privateData, JSWeakMapDestroyedCallback callback) {
+    if (!ctx || !ctx->group) throw std::invalid_argument("JSWeakObjectMapCreate: null context");
+    auto* map = new OpaqueJSWeakObjectMap();
+    map->group = ctx->group;
+    map->privateData = privateData;
+    map->destroyedCallback = callback;
+    ctx->group->weakMaps.push_back(map);
+    return map;
 }
 
 }  // namespace NKWebKit
@@ -982,8 +1042,18 @@ void APS5_VABI JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef c
     if (!ctx) return;
     if (!IsObjectCallable(ctx, function)) {
         if (exception) {
+            {
+                const int savedErrno = errno;
+                const GuestArena::HostWrite guard(exception, sizeof(JSValueRef));
+                const bool writable = guard.Open() && GuestWritable_nid_no_patch(exception, sizeof(JSValueRef));
+                errno = savedErrno;
+                if (!writable)
+                    NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            }
             JSValue err = JS_NewTypeError(ctx->qctx, "Unhandled rejection callback must be a function");
-            *exception = ctx->group->ToHandle(ctx, err);
+            JSValueRef handle = ctx->group->ToHandle(ctx, err);
+            if (!GuestCopyOut_nid_no_patch(exception, &handle, sizeof(handle)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         }
         return;
     }
@@ -1054,12 +1124,16 @@ bool APS5_VABI JSCheckScriptSyntax(JSContextRef ctx, JSStringRef script, JSStrin
 
 JSScriptRef APS5_VABI JSScriptCreateReferencingImmortalASCIIText(JSContextGroupRef group, JSStringRef url, int startingLineNumber, const char* source, std::size_t length, JSStringRef* errorMessage, int* errorLine) {
     if (!group || (!source && length > 0)) return nullptr;
-    for (std::size_t i = 0; i < length; ++i) {
-        if (static_cast<unsigned char>(source[i]) & 0x80u) {
-            return nullptr;
-        }
+    std::string text;
+    switch (CopyAsciiSource(source, length, text)) {
+    case AsciiSource::NonAscii:
+        return nullptr;
+    case AsciiSource::Unreadable:
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    case AsciiSource::Copied:
+        break;
     }
-    return CreateScriptInternal(const_cast<OpaqueJSContextGroup*>(group), url, startingLineNumber, source, length, errorMessage, errorLine);
+    return CreateScriptInternal(const_cast<OpaqueJSContextGroup*>(group), url, startingLineNumber, text.data(), text.size(), errorMessage, errorLine);
 }
 
 JSScriptRef APS5_VABI JSScriptCreateFromString(JSContextGroupRef group, JSStringRef url, int startingLineNumber, JSStringRef source, JSStringRef* errorMessage, int* errorLine) {

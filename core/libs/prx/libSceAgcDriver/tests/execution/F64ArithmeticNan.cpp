@@ -261,15 +261,26 @@ void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& t
     device.WaitIdle();
 }
 
-void Check(const std::uint32_t (&expected)[Threads][Results], const std::string& mode, std::uint32_t results) {
+std::uint64_t Pack(std::uint32_t low, std::uint32_t high) {
+    return low | (static_cast<std::uint64_t>(high) << 32u);
+}
+
+std::uint32_t Check(const std::uint32_t (&expected)[Threads][Results], const std::string& mode, std::uint32_t results, bool flushed) {
+    std::uint32_t skipped = 0;
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t index = 0; index < results; index += 2u) {
             const std::uint32_t* actual = &Output[tid * Results + index];
             const std::uint32_t* wanted = &expected[tid][index];
-            Require(actual[0] == wanted[0] && actual[1] == wanted[1], "f64 arithmetic nan: " + mode + " lane " + std::to_string(tid) + " " + Names[index / 2u] + " of " +
-                Hex(Rows[tid][1], Rows[tid][0]) + " and " + Hex(Rows[tid][3], Rows[tid][2]) + " is " + Hex(actual[1], actual[0]) + ", expected " + Hex(wanted[1], wanted[0]));
+            if (actual[0] == wanted[0] && actual[1] == wanted[1]) continue;
+            const std::string message = "f64 arithmetic nan: " + mode + " lane " + std::to_string(tid) + " " + Names[index / 2u] + " of " +
+                Hex(Rows[tid][1], Rows[tid][0]) + " and " + Hex(Rows[tid][3], Rows[tid][2]) + " is " + Hex(actual[1], actual[0]) + ", expected " + Hex(wanted[1], wanted[0]);
+            const bool denormal = IsF64Denormal(Pack(Rows[tid][0], Rows[tid][1])) || IsF64Denormal(Pack(Rows[tid][2], Rows[tid][3])) || IsF64Denormal(Pack(wanted[0], wanted[1]));
+            Require(flushed && denormal && !IsF64Nan(Pack(wanted[0], wanted[1])), message);
+            std::printf("skipped %s, the device flushes f64 denormals without DenormPreserve support\n", message.c_str());
+            ++skipped;
         }
     }
+    return skipped;
 }
 
 }
@@ -278,17 +289,19 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        std::uint32_t skipped = 0;
         if (TargetHasCapability(device->Target(), spv::CapabilityFloat64)) {
+            const bool flushed = F64DenormalsFlushed(*device);
             Run(*device, device->Target(), Code, std::nullopt);
-            Check(ExpectedIeee0, "no float mode", Results);
+            skipped += Check(ExpectedIeee0, "no float mode", Results, flushed);
             Run(*device, device->Target(), Code, ShaderRecompiler::ShaderFloatMode{0xf0u, true, false, false});
-            Check(ExpectedIeee0, "IEEE=0", Results);
+            skipped += Check(ExpectedIeee0, "IEEE=0", Results, flushed);
             Run(*device, device->Target(), Code, ShaderRecompiler::ShaderFloatMode{0x30u, true, false, false});
-            Check(ExpectedIeee0Flushed, "IEEE=0, f64 denormals flushed", Results);
+            skipped += Check(ExpectedIeee0Flushed, "IEEE=0, f64 denormals flushed", Results, flushed);
             Run(*device, device->Target(), Code, ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false});
-            Check(ExpectedIeee1, "IEEE=1", Results);
+            skipped += Check(ExpectedIeee1, "IEEE=1", Results, flushed);
             Run(*device, device->Target(), Code, ShaderRecompiler::ShaderFloatMode{0x30u, true, true, false});
-            Check(ExpectedIeee1Flushed, "IEEE=1, f64 denormals flushed", Results);
+            skipped += Check(ExpectedIeee1Flushed, "IEEE=1, f64 denormals flushed", Results, flushed);
         } else {
             std::puts("f64 arithmetic nan: the device has no shaderFloat64, so only the integer path runs");
         }
@@ -297,11 +310,15 @@ int main() {
         std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityFloat64));
         target.supportedCapabilities = capabilities;
         Run(*device, target, IntegerCode, std::nullopt);
-        Check(ExpectedIeee0, "integer f64, no float mode", IntegerResults);
+        Check(ExpectedIeee0, "integer f64, no float mode", IntegerResults, false);
         Run(*device, target, IntegerCode, ShaderRecompiler::ShaderFloatMode{0xf0u, true, false, false});
-        Check(ExpectedIeee0, "integer f64, IEEE=0", IntegerResults);
+        Check(ExpectedIeee0, "integer f64, IEEE=0", IntegerResults, false);
         Run(*device, target, IntegerCode, ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false});
-        Check(ExpectedIeee1, "integer f64, IEEE=1", IntegerResults);
+        Check(ExpectedIeee1, "integer f64, IEEE=1", IntegerResults, false);
+        if (skipped != 0u) {
+            std::printf("skipped, the device flushes f64 denormals without DenormPreserve support, %u results not checked\n", skipped);
+            return VulkanTestSkipped;
+        }
         std::puts("f64 arithmetic nan tests passed");
         return 0;
     } catch (const std::exception& error) {
