@@ -143,6 +143,11 @@ struct RegisteredInput {
     std::size_t bytes;
 };
 
+struct CapturedSource {
+    std::weak_ptr<const ShaderRecompiler::RecompileResult> source;
+    std::weak_ptr<const ShaderRecompiler::RecompileResult> recorded;
+};
+
 struct InputStoreStamp {
     std::optional<std::filesystem::file_time_type> modified;
     std::uint64_t size = 0;
@@ -172,6 +177,7 @@ struct RecordedGraphicsInputs {
 struct StageInputs {
     std::mutex mutex;
     std::unordered_map<const ShaderRecompiler::RecompileResult*, RegisteredInput> entries;
+    std::unordered_map<const ShaderRecompiler::RecompileResult*, CapturedSource> sources;
     std::size_t pruneAt = 4096;
     std::map<std::weak_ptr<Pipeline>, RecordedGraphicsInputs, std::owner_less<>> graphics;
     std::chrono::steady_clock::time_point nextStoreCheck;
@@ -468,20 +474,29 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
         auto input = materializedInput(translated, memory, identity, capture);
         auto& registered = registeredInputs();
         std::lock_guard lock(registered.mutex);
-        const auto found = registered.entries.find(result.get());
-        const auto previous = found == registered.entries.end() ? nullptr : found->second.object.lock();
-        if (previous) {
+        const auto same = [&](const ShaderRecompiler::RecompileResult* object) -> std::shared_ptr<const ShaderRecompiler::RecompileResult> {
+            const auto found = registered.entries.find(object);
+            const auto previous = found == registered.entries.end() ? nullptr : found->second.object.lock();
+            if (!previous) return nullptr;
             const auto request = found->second.request.lock();
-            if (request && request->id == input.id && request->sourceVersion == input.sourceVersion && request->output == input.output) return previous;
+            return request && request->id == input.id && request->sourceVersion == input.sourceVersion && request->output == input.output ? previous : nullptr;
+        };
+        if (auto previous = same(result.get())) return previous;
+        if (const auto source = registered.sources.find(result.get()); source != registered.sources.end() && source->second.source.lock() == result) {
+            if (const auto copy = source->second.recorded.lock()) {
+                if (auto previous = same(copy.get())) return previous;
+            }
         }
         const auto bytes = requestBytes(input);
         const auto owner = std::make_shared<const CapturedStage>(*result, std::make_shared<const PipelineInputRequest>(std::move(input)));
         const std::shared_ptr<const ShaderRecompiler::RecompileResult> recorded(owner, &owner->object);
         if (registered.entries.size() >= registered.pruneAt) {
             std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
-            registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
+            std::erase_if(registered.sources, [](const auto& entry) { return entry.second.source.expired() || entry.second.recorded.expired(); });
+            registered.pruneAt = std::max<std::size_t>(4096u, std::max(registered.entries.size(), registered.sources.size()) * 2u);
         }
         registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, owner->request, bytes});
+        registered.sources.insert_or_assign(result.get(), CapturedSource{result, recorded});
         return recorded;
     } catch (const std::exception& error) {
         reportFailure(error.what());
