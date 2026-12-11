@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
@@ -11,13 +12,13 @@
 #include <deque>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libSceRtc/libSceRtc.hpp"
@@ -109,7 +110,53 @@ struct CacheControl {
     bool isPublic = false;
 };
 
-using StoreKey = std::tuple<std::int32_t, std::string, std::string>;
+struct StoreKey {
+    std::int32_t user = 0;
+    std::string url;
+    std::string userAgent;
+
+    bool operator==(const StoreKey&) const = default;
+};
+
+struct StoreKeyView {
+    std::int32_t user = 0;
+    std::string_view url;
+    std::string_view userAgent;
+};
+
+struct StoreKeyHash {
+    using is_transparent = void;
+
+    std::size_t operator()(const StoreKeyView& key) const noexcept {
+        std::size_t h = std::hash<std::int32_t>{}(key.user);
+        h ^= std::hash<std::string_view>{}(key.url) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string_view>{}(key.userAgent) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+
+    std::size_t operator()(const StoreKey& key) const noexcept {
+        return (*this)(StoreKeyView{key.user, key.url, key.userAgent});
+    }
+};
+
+struct StoreKeyEqual {
+    using is_transparent = void;
+
+    static StoreKeyView AsView(const StoreKey& key) noexcept {
+        return StoreKeyView{key.user, key.url, key.userAgent};
+    }
+
+    static StoreKeyView AsView(const StoreKeyView& key) noexcept {
+        return key;
+    }
+
+    template <typename TLeft, typename TRight>
+    bool operator()(const TLeft& left, const TRight& right) const noexcept {
+        const auto a = AsView(left);
+        const auto b = AsView(right);
+        return a.user == b.user && a.url == b.url && a.userAgent == b.userAgent;
+    }
+};
 
 struct Entry {
     std::uint32_t status = 0;
@@ -152,12 +199,12 @@ struct Request {
 
 struct Cache {
     std::uint32_t nextRequest = 1;
-    std::map<std::int32_t, Request> requests;
+    std::unordered_map<std::int32_t, Request> requests;
 };
 
 std::mutex Mutex;
-std::map<std::int32_t, Cache> Caches;
-std::map<StoreKey, Entry> Store;
+std::unordered_map<std::int32_t, Cache> Caches;
+std::unordered_map<StoreKey, Entry, StoreKeyHash, StoreKeyEqual> Store;
 std::int32_t LastCacheId = 0;
 bool UserServiceStarted = false;
 std::uint8_t CacheSharing = 1;
@@ -231,21 +278,20 @@ std::uint64_t Resolution() {
     return static_cast<std::uint32_t>(sceRtcGetTickResolution());
 }
 
+inline char AsciiLower(char value) {
+    return value >= 'A' && value <= 'Z' ? static_cast<char>(value - 'A' + 'a') : value;
+}
+
 bool EqualsIgnoreCase(std::string_view first, std::string_view second) {
     if (first.size() != second.size()) return false;
     for (std::size_t i = 0; i < first.size(); ++i) {
-        const auto lower = [](char value) { return value >= 'A' && value <= 'Z' ? static_cast<char>(value - 'A' + 'a') : value; };
-        if (lower(first[i]) != lower(second[i])) return false;
+        if (AsciiLower(first[i]) != AsciiLower(second[i])) return false;
     }
     return true;
 }
 
-std::string Lower(std::string_view text) {
-    std::string result(text);
-    for (auto& value : result) {
-        if (value >= 'A' && value <= 'Z') value = static_cast<char>(value - 'A' + 'a');
-    }
-    return result;
+bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix) {
+    return text.size() >= prefix.size() && EqualsIgnoreCase(text.substr(0, prefix.size()), prefix);
 }
 
 Headers::const_iterator Find(const Headers& headers, std::string_view name) {
@@ -259,9 +305,13 @@ bool Has(const Headers& headers, std::string_view name) {
     return Find(headers, name) != headers.end();
 }
 
-std::string FirstValue(const Headers& headers, std::string_view name) {
+std::string_view FirstValueView(const Headers& headers, std::string_view name) {
     const auto found = Find(headers, name);
-    return found == headers.end() ? std::string() : found->value;
+    return found == headers.end() ? std::string_view{} : std::string_view{found->value};
+}
+
+std::string FirstValue(const Headers& headers, std::string_view name) {
+    return std::string(FirstValueView(headers, name));
 }
 
 std::string JoinedValues(const Headers& headers, std::string_view name) {
@@ -283,7 +333,7 @@ void Append(Headers& headers, std::string_view name, std::string_view value) {
 bool SetExisting(Headers& headers, std::string_view name, std::string_view value) {
     for (auto& header : headers) {
         if (EqualsIgnoreCase(header.name, name)) {
-            header.value = std::string(value);
+            header.value.assign(value);
             return true;
         }
     }
@@ -292,6 +342,13 @@ bool SetExisting(Headers& headers, std::string_view name, std::string_view value
 
 void SetOrAppend(Headers& headers, std::string_view name, std::string_view value) {
     if (!SetExisting(headers, name, value)) Append(headers, name, value);
+}
+
+void SetAgeHeader(Headers& headers, std::uint64_t seconds) {
+    std::array<char, 32> buf;
+    const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), seconds);
+    static_cast<void>(ec);
+    SetOrAppend(headers, "Age", std::string_view(buf.data(), static_cast<std::size_t>(ptr - buf.data())));
 }
 
 void AppendUnlessSame(Headers& headers, std::string_view name, std::string_view value) {
@@ -309,85 +366,119 @@ void RemoveFirst(Headers& headers, std::string_view name) {
     }
 }
 
-std::vector<std::string> Split(std::string_view text, char delimiter) {
-    std::vector<std::string> parts;
-    std::size_t start = 0;
-    while (start < text.size()) {
-        std::size_t end = text.find(delimiter, start);
-        if (end == std::string_view::npos) end = text.size();
-        parts.emplace_back(text.substr(start, end - start));
-        start = end == text.size() ? end : end + 1;
-    }
-    return parts;
-}
-
-std::string Trim(std::string_view text) {
+std::string_view TrimView(std::string_view text) {
     constexpr std::string_view spaces = " \t\v\r\n";
     const auto first = text.find_first_not_of(spaces);
     if (first == std::string_view::npos) return {};
     const auto last = text.find_last_not_of(spaces);
-    return std::string(text.substr(first, last - first + 1));
+    return text.substr(first, last - first + 1);
 }
 
-std::uint64_t ParseUnsigned(const std::string& text) {
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
-    if (end == text.c_str() || errno == ERANGE) NotImplemented_nid_no_patch("sceHttpCache header number that the firmware's stoul rejects");
-    return value;
+template <std::size_t StackCap, typename Callback>
+auto WithCString(std::string_view text, Callback&& fn) {
+    std::array<char, StackCap> stackBuf;
+    std::string heapBuf;
+    const char* ptr = nullptr;
+    if (text.size() < stackBuf.size()) {
+        std::memcpy(stackBuf.data(), text.data(), text.size());
+        stackBuf[text.size()] = '\0';
+        ptr = stackBuf.data();
+    } else {
+        heapBuf.assign(text);
+        ptr = heapBuf.c_str();
+    }
+    return fn(ptr);
 }
 
-std::int64_t ParseSigned(const std::string& text) {
-    errno = 0;
-    char* end = nullptr;
-    const long long value = std::strtoll(text.c_str(), &end, 10);
-    if (end == text.c_str() || errno == ERANGE) NotImplemented_nid_no_patch("sceHttpCache header number that the firmware's stol rejects");
-    return value;
+std::uint64_t ParseUnsignedView(std::string_view text) {
+    return WithCString<64>(text, [](const char* ptr) {
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long value = std::strtoull(ptr, &end, 10);
+        if (end == ptr || errno == ERANGE) NotImplemented_nid_no_patch("sceHttpCache header number that the firmware's stoul rejects");
+        return value;
+    });
 }
 
-bool ParseDate(const std::string& text, std::uint64_t& tick) {
+std::int64_t ParseSignedView(std::string_view text) {
+    return WithCString<64>(text, [](const char* ptr) {
+        errno = 0;
+        char* end = nullptr;
+        const long long value = std::strtoll(ptr, &end, 10);
+        if (end == ptr || errno == ERANGE) NotImplemented_nid_no_patch("sceHttpCache header number that the firmware's stol rejects");
+        return value;
+    });
+}
+
+bool ParseDate(std::string_view text, std::uint64_t& tick) {
     if (text.empty()) return false;
-    RtcTick parsed{};
-    if (sceRtcParseDateTime(&parsed, text.c_str()) != 0) return false;
-    tick = parsed.tick;
-    return true;
+    return WithCString<128>(text, [&](const char* ptr) {
+        RtcTick parsed{};
+        if (sceRtcParseDateTime(&parsed, ptr) != 0) return false;
+        tick = parsed.tick;
+        return true;
+    });
 }
 
 CacheControl ParseCacheControl(const Headers& headers) {
     CacheControl control;
-    const auto tokens = Split(FirstValue(headers, "Cache-Control"), ',');
-    if (tokens.empty()) return control;
+    const std::string_view raw = FirstValueView(headers, "Cache-Control");
+    if (raw.empty()) return control;
     control.present = true;
     const std::uint64_t resolution = Resolution();
-    for (const auto& token : tokens) {
-        std::string unquoted;
-        for (const char value : token) {
-            if (value != '"') unquoted += value;
+    std::array<char, 256> quoteStack;
+    std::string quoteHeap;
+    std::size_t start = 0;
+    while (start < raw.size()) {
+        std::size_t end = raw.find(',', start);
+        if (end == std::string_view::npos) end = raw.size();
+        std::string_view token = raw.substr(start, end - start);
+        start = end == raw.size() ? end : end + 1;
+        std::string_view unquotedView = token;
+        if (token.find('"') != std::string_view::npos) {
+            if (token.size() <= quoteStack.size()) {
+                std::size_t len = 0;
+                for (const char ch : token) {
+                    if (ch != '"') quoteStack[len++] = ch;
+                }
+                unquotedView = std::string_view(quoteStack.data(), len);
+            } else {
+                quoteHeap.clear();
+                for (const char ch : token) {
+                    if (ch != '"') quoteHeap += ch;
+                }
+                unquotedView = quoteHeap;
+            }
         }
-        const auto parts = Split(Trim(unquoted), '=');
-        std::string name;
-        std::string value;
-        if (parts.size() == 1) {
-            name = parts[0];
-        } else if (parts.size() == 2) {
-            name = parts[0];
-            value = parts[1];
+        const std::string_view trimmed = TrimView(unquotedView);
+        std::string_view name;
+        std::string_view value;
+        if (!trimmed.empty()) {
+            const std::size_t eq = trimmed.find('=');
+            if (eq == std::string_view::npos) {
+                name = trimmed;
+            } else if (eq + 1 == trimmed.size()) {
+                name = trimmed.substr(0, eq);
+            } else if (trimmed.find('=', eq + 1) == std::string_view::npos) {
+                name = trimmed.substr(0, eq);
+                value = trimmed.substr(eq + 1);
+            }
         }
         if (!value.empty()) {
             if (EqualsIgnoreCase(name, "max-age")) {
                 if (!control.maxAge) {
-                    control.maxAgeTicks = ParseUnsigned(value) * resolution;
+                    control.maxAgeTicks = ParseUnsignedView(value) * resolution;
                     control.maxAge = true;
                 }
             } else if (EqualsIgnoreCase(name, "s-maxage")) {
                 if (!control.sMaxage) {
-                    control.sMaxageTicks = ParseUnsigned(value) * resolution;
+                    control.sMaxageTicks = ParseUnsignedView(value) * resolution;
                     control.sMaxage = true;
                 }
             } else if (EqualsIgnoreCase(name, "max-stale")) {
                 if (!control.maxStale) {
                     control.maxStale = true;
-                    const std::int64_t seconds = ParseSigned(value);
+                    const std::int64_t seconds = ParseSignedView(value);
                     if (seconds < 0) {
                         control.maxStale = false;
                     } else {
@@ -397,12 +488,12 @@ CacheControl ParseCacheControl(const Headers& headers) {
                 }
             } else if (EqualsIgnoreCase(name, "stale-while-revalidate")) {
                 if (!control.staleWhileRevalidate) {
-                    control.staleWhileRevalidateTicks = ParseUnsigned(value) * resolution;
+                    control.staleWhileRevalidateTicks = ParseUnsignedView(value) * resolution;
                     control.staleWhileRevalidate = true;
                 }
             } else if (EqualsIgnoreCase(name, "stale-if-error")) {
                 if (!control.staleIfError) {
-                    control.staleIfErrorTicks = ParseUnsigned(value) * resolution;
+                    control.staleIfErrorTicks = ParseUnsignedView(value) * resolution;
                     control.staleIfError = true;
                 }
             }
@@ -445,16 +536,15 @@ std::uint64_t Lifetime(const ResponseData& response) {
     if (control.present && control.maxAge) return control.maxAgeTicks;
     if (control.present && control.sMaxage) return control.sMaxageTicks;
     std::uint64_t date = response.time;
-    ParseDate(FirstValue(response.headers, "Date"), date);
+    ParseDate(FirstValueView(response.headers, "Date"), date);
     std::uint64_t expires = 0;
-    if (ParseDate(FirstValue(response.headers, "Expires"), expires)) return expires - date;
+    if (ParseDate(FirstValueView(response.headers, "Expires"), expires)) return expires - date;
     std::uint64_t lastModified = 0;
-    if (ParseDate(FirstValue(response.headers, "Last-Modified"), lastModified)) return (date - lastModified) / 10;
+    if (ParseDate(FirstValueView(response.headers, "Last-Modified"), lastModified)) return (date - lastModified) / 10;
     return 0;
 }
 
-bool Heuristic(const Headers& headers) {
-    const CacheControl control = ParseCacheControl(headers);
+bool Heuristic(const Headers& headers, const CacheControl& control) {
     if (control.present && (control.sMaxage || control.maxAge)) return false;
     return !Has(headers, "Expires");
 }
@@ -463,9 +553,9 @@ std::uint64_t CurrentAge(const Entry& entry) {
     const std::uint64_t now = Now();
     std::uint64_t date = 0;
     std::uint64_t apparentAge = 0;
-    if (ParseDate(FirstValue(entry.headers, "Date"), date)) apparentAge = entry.responseTime > date ? entry.responseTime - date : 0;
-    const std::string ageText = FirstValue(entry.headers, "Age");
-    const std::uint64_t ageValue = ageText.empty() ? 0 : ParseUnsigned(ageText) * Resolution();
+    if (ParseDate(FirstValueView(entry.headers, "Date"), date)) apparentAge = entry.responseTime > date ? entry.responseTime - date : 0;
+    const std::string_view ageText = FirstValueView(entry.headers, "Age");
+    const std::uint64_t ageValue = ageText.empty() ? 0 : ParseUnsignedView(ageText) * Resolution();
     const std::uint64_t correctedAge = apparentAge > ageValue ? apparentAge : ageValue;
     const std::uint64_t residentTime = now > entry.responseTime ? now - entry.responseTime : 0;
     return correctedAge + residentTime;
@@ -473,7 +563,7 @@ std::uint64_t CurrentAge(const Entry& entry) {
 
 bool VaryMatches(const Headers& vary, const Headers& requestHeaders) {
     for (const auto& header : vary) {
-        if (FirstValue(requestHeaders, header.name) != header.value) return false;
+        if (FirstValueView(requestHeaders, header.name) != header.value) return false;
     }
     return true;
 }
@@ -482,16 +572,21 @@ Headers SelectVary(const Headers& requestHeaders, const Headers& responseHeaders
     Headers vary;
     const std::string names = JoinedValues(responseHeaders, "Vary");
     if (names.empty()) return vary;
-    for (const auto& name : Split(names, ',')) {
-        const std::string trimmed = Trim(name);
-        Append(vary, trimmed, FirstValue(requestHeaders, trimmed));
+    std::size_t start = 0;
+    const std::string_view namesView(names);
+    while (start < namesView.size()) {
+        std::size_t end = namesView.find(',', start);
+        if (end == std::string_view::npos) end = namesView.size();
+        const std::string_view trimmed = TrimView(namesView.substr(start, end - start));
+        Append(vary, trimmed, FirstValueView(requestHeaders, trimmed));
+        start = end == namesView.size() ? end : end + 1;
     }
     return vary;
 }
 
 bool AddValidators(const Headers& entryHeaders, Headers& headers) {
-    const std::string lastModified = FirstValue(entryHeaders, "Last-Modified");
-    const std::string etag = FirstValue(entryHeaders, "ETag");
+    const std::string_view lastModified = FirstValueView(entryHeaders, "Last-Modified");
+    const std::string_view etag = FirstValueView(entryHeaders, "ETag");
     if (!lastModified.empty()) Append(headers, "If-Modified-Since", lastModified);
     if (!etag.empty()) Append(headers, "If-None-Match", etag);
     return !lastModified.empty() || !etag.empty();
@@ -530,12 +625,12 @@ Decision Validate(const Headers& requestHeaders, Entry& entry) {
     };
     const CacheControl requestControl = ParseCacheControl(requestHeaders);
     if (requestControl.present && requestControl.noCache) return revalidate();
-    if (EqualsIgnoreCase(FirstValue(requestHeaders, "Pragma"), "no-cache")) return revalidate();
+    if (EqualsIgnoreCase(FirstValueView(requestHeaders, "Pragma"), "no-cache")) return revalidate();
     const CacheControl responseControl = ParseCacheControl(entry.headers);
     if (responseControl.present && (responseControl.noCache || responseControl.mustRevalidate || responseControl.proxyRevalidate)) return revalidate();
     const std::uint64_t lifetime = entry.lifetime;
     const std::uint64_t age = CurrentAge(entry);
-    if (Heuristic(entry.headers) && age >= HeuristicWarningSeconds * Resolution()) Append(entry.headers, "Warning", HeuristicWarning);
+    if (Heuristic(entry.headers, responseControl) && age >= HeuristicWarningSeconds * Resolution()) Append(entry.headers, "Warning", HeuristicWarning);
     if (age < lifetime) {
         decision.result = ResultHit;
         return decision;
@@ -548,13 +643,14 @@ Decision Validate(const Headers& requestHeaders, Entry& entry) {
     revalidate();
     if (decision.result == ResultRevalidate && responseControl.staleWhileRevalidate && responseControl.staleWhileRevalidateTicks + lifetime > age) {
         AppendUnlessSame(entry.headers, "Warning", StaleWarning);
-        SetOrAppend(entry.headers, "Age", std::to_string(age / Resolution()));
+        SetAgeHeader(entry.headers, age / Resolution());
     }
     return decision;
 }
 
 int ConvertHeaders(std::size_t count, const HttpCacheHeader* source, Headers& headers) {
     if (source == nullptr) return count != 0 ? ErrorInvalidValue : 0;
+    headers.reserve(headers.size() + std::min<std::size_t>(count, 256));
     for (std::size_t i = 0; i < count; ++i) {
         if (source[i].name == nullptr || source[i].value == nullptr) return ErrorInvalidValue;
         Append(headers, source[i].name, source[i].value);
@@ -562,14 +658,18 @@ int ConvertHeaders(std::size_t count, const HttpCacheHeader* source, Headers& he
     return 0;
 }
 
-StoreKey KeyFor(const Request& request) {
-    return StoreKey{request.storeUser, request.current->url, FirstValue(request.current->headers, "User-Agent")};
+StoreKeyView KeyViewFor(const Request& request) {
+    return StoreKeyView{request.storeUser, request.current->url, FirstValueView(request.current->headers, "User-Agent")};
 }
 
-void RejectSharedEntry(const Request& request) {
-    if (request.storeUser == SharedUser) return;
-    const auto& key = KeyFor(request);
-    if (Store.count(StoreKey{SharedUser, std::get<1>(key), std::get<2>(key)}) != 0) {
+StoreKey KeyFor(const Request& request) {
+    const auto view = KeyViewFor(request);
+    return StoreKey{view.user, std::string(view.url), std::string(view.userAgent)};
+}
+
+void RejectSharedEntry(std::int32_t storeUser, const StoreKeyView& key) {
+    if (storeUser == SharedUser) return;
+    if (Store.count(StoreKeyView{SharedUser, key.url, key.userAgent}) != 0) {
         NotImplemented_nid_no_patch("sceHttpCache lookup by a user of an entry kept for all users");
     }
 }
@@ -581,12 +681,17 @@ void ApplySharing(Request& request, Entry& entry) {
 }
 
 void RemoveStored(const Request& request) {
-    if (request.hasStore && request.current) Store.erase(KeyFor(request));
+    if (request.hasStore && request.current) {
+        const auto view = KeyViewFor(request);
+        const auto it = Store.find(view);
+        if (it != Store.end()) Store.erase(it);
+    }
 }
 
 std::shared_ptr<Entry> LookupStored(const Request& request) {
-    RejectSharedEntry(request);
-    const auto found = Store.find(KeyFor(request));
+    const auto view = KeyViewFor(request);
+    RejectSharedEntry(request.storeUser, view);
+    const auto found = Store.find(view);
     if (found == Store.end()) return nullptr;
     auto entry = std::make_shared<Entry>(found->second);
     entry->pending = false;
@@ -608,6 +713,7 @@ void FillEntry(Request& request, Entry& entry, const ResponseData& response) {
 const HttpCacheHeader* ExportHeaders(Request& request, const Headers& headers) {
     if (headers.empty()) NotImplemented_nid_no_patch("sceHttpCache returning an empty header list");
     auto& array = request.headerArrays.emplace_back();
+    array.reserve(headers.size());
     for (const auto& header : headers) {
         const char* name = request.strings.emplace_back(header.name).c_str();
         const char* value = request.strings.emplace_back(header.value).c_str();
@@ -621,23 +727,13 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
-bool CopyIn(void* dst, const void* src, std::size_t size) {
-    const ErrnoGuard guard;
-    return GuestCopyIn_nid_no_patch(dst, src, size);
-}
-
-bool CopyOut(void* dst, const void* src, std::size_t size) {
-    const ErrnoGuard guard;
-    return GuestCopyOut_nid_no_patch(dst, src, size);
-}
-
 bool FillResponse(Request& request, const Entry& entry, HttpCacheResponse* response) {
     HttpCacheResponse localResponse{};
     localResponse.statusCode = entry.status;
     localResponse.headerCount = entry.headers.size();
     localResponse.headers = ExportHeaders(request, entry.headers);
     localResponse.contentLength = entry.pending ? 0 : entry.body.size();
-    return CopyOut(response, &localResponse, sizeof(localResponse));
+    return GuestCopyOut_nid_no_patch(response, &localResponse, sizeof(localResponse));
 }
 
 bool FillNextRequest(Request& request, const RequestData& next, HttpCacheRequest* nextRequest) {
@@ -646,7 +742,7 @@ bool FillNextRequest(Request& request, const RequestData& next, HttpCacheRequest
     localNext.headerCount = next.headers.size();
     localNext.headers = ExportHeaders(request, next.headers);
     localNext.url = request.strings.emplace_back(next.url).c_str();
-    return CopyOut(nextRequest, &localNext, sizeof(localNext));
+    return GuestCopyOut_nid_no_patch(nextRequest, &localNext, sizeof(localNext));
 }
 
 int RetrieveFor(Request& request, RequestData data, std::shared_ptr<Entry>& found, const RequestData*& next) {
@@ -690,18 +786,17 @@ int RetrieveFor(Request& request, RequestData data, std::shared_ptr<Entry>& foun
 bool HeadersUnchanged(const Headers& stored, const Headers& received) {
     if (stored.size() != received.size()) return false;
     for (const auto& header : received) {
-        if (!EqualsIgnoreCase(FirstValue(stored, header.name), header.value)) return false;
+        if (!EqualsIgnoreCase(FirstValueView(stored, header.name), header.value)) return false;
     }
     return true;
 }
 
 bool MergedHeader(std::string_view name) {
-    const std::string lower = Lower(name);
     for (const auto excluded : UnmergedHeaders) {
-        if (lower == excluded) return false;
+        if (EqualsIgnoreCase(name, excluded)) return false;
     }
     for (const auto excluded : UnmergedHeaderNames) {
-        if (lower == excluded) return false;
+        if (StartsWithIgnoreCase(name, excluded)) return false;
     }
     return true;
 }
@@ -713,7 +808,7 @@ bool Revalidated(const ResponseData& response, Entry& entry) {
         const std::uint64_t age = CurrentAge(entry);
         if (control.staleIfErrorTicks + entry.lifetime <= age) return false;
         AppendUnlessSame(entry.headers, "Warning", StaleWarning);
-        SetOrAppend(entry.headers, "Age", std::to_string(age / Resolution()));
+        SetAgeHeader(entry.headers, age / Resolution());
         return true;
     }
     if (response.status != 304) return false;
@@ -771,7 +866,7 @@ int Revalidate(Request& request, const ResponseData& response, std::shared_ptr<E
 
 int MakeResponse(const HttpCacheResponseHeader* header, ResponseData& response) {
     HttpCacheResponseHeader localHeader{};
-    if (!CopyIn(&localHeader, header, sizeof(localHeader))) return ErrorInvalidValue;
+    if (!GuestCopyIn_nid_no_patch(&localHeader, header, sizeof(localHeader))) return ErrorInvalidValue;
     response.status = localHeader.statusCode;
     if (const int status = ConvertHeaders(localHeader.headerCount, localHeader.headers, response.headers); status != 0) return status;
     response.time = Now();
@@ -825,7 +920,7 @@ int APS5_VABI sceHttpCacheClear(std::int32_t cacheId, std::int32_t userId, const
     if (FindCache(cacheId) == nullptr) return ErrorNotFound;
     if (SystemUser(userId) || !RegisteredUser(userId)) return 0;
     for (auto it = Store.begin(); it != Store.end();) {
-        const bool matched = std::get<0>(it->first) == userId && it->second.tag == copiedTag;
+        const bool matched = it->first.user == userId && it->second.tag == copiedTag;
         it = matched ? Store.erase(it) : std::next(it);
     }
     return 0;
@@ -836,12 +931,12 @@ int APS5_VABI sceHttpCacheClearAll(std::int32_t cacheId, std::int32_t userId) {
     if (FindCache(cacheId) == nullptr) return ErrorNotFound;
     if (SystemUser(userId) || !RegisteredUser(userId)) return 0;
     for (const auto& stored : Store) {
-        if (std::get<0>(stored.first) == SharedUser && userId != SharedUser) {
+        if (stored.first.user == SharedUser && userId != SharedUser) {
             NotImplemented_nid_no_patch("sceHttpCacheClearAll for a user while entries kept for all users exist");
         }
     }
     for (auto it = Store.begin(); it != Store.end();) {
-        it = std::get<0>(it->first) == userId ? Store.erase(it) : std::next(it);
+        it = it->first.user == userId ? Store.erase(it) : std::next(it);
     }
     return 0;
 }
@@ -924,7 +1019,7 @@ int APS5_VABI sceHttpCacheReadData(std::int32_t requestId, std::size_t size, voi
     if (entry.pending) return 0;
     const std::size_t remaining = entry.body.size() - entry.readOffset;
     const std::size_t count = std::min({size, remaining, static_cast<std::size_t>(std::numeric_limits<int>::max())});
-    if (count != 0 && !CopyOut(data, entry.body.data() + entry.readOffset, count)) return ErrorInvalidValue;
+    if (count != 0 && !GuestCopyOut_nid_no_patch(data, entry.body.data() + entry.readOffset, count)) return ErrorInvalidValue;
     entry.readOffset += count;
     return static_cast<int>(count);
 }
@@ -932,7 +1027,7 @@ int APS5_VABI sceHttpCacheReadData(std::int32_t requestId, std::size_t size, voi
 int APS5_VABI sceHttpCacheRetrieve(std::int32_t requestId, const HttpCacheRequest* request, HttpCacheResponse* response, HttpCacheRequest* nextRequest, std::int32_t* result) {
     if (request == nullptr || result == nullptr) return ErrorInvalidValue;
     HttpCacheRequest localRequest{};
-    if (!CopyIn(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
+    if (!GuestCopyIn_nid_no_patch(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
     std::lock_guard lock(Mutex);
     Request* state = FindRequest(requestId);
     if (state == nullptr) return ErrorNotFound;
@@ -944,7 +1039,7 @@ int APS5_VABI sceHttpCacheRetrieve(std::int32_t requestId, const HttpCacheReques
     std::shared_ptr<Entry> found;
     const RequestData* next = nullptr;
     const std::int32_t retrieveResult = RetrieveFor(*state, std::move(data), found, next);
-    if (!CopyOut(result, &retrieveResult, sizeof(retrieveResult))) return snapshot.Rollback();
+    if (!GuestCopyOut_nid_no_patch(result, &retrieveResult, sizeof(retrieveResult))) return snapshot.Rollback();
     if (retrieveResult == ResultHit) {
         if (response == nullptr || !FillResponse(*state, *found, response)) return snapshot.Rollback();
         return 0;
@@ -970,7 +1065,7 @@ int APS5_VABI sceHttpCacheRetrieveWithMemoryPool(std::int32_t requestId, const H
         NotImplemented_nid_no_patch("sceHttpCacheRetrieveWithMemoryPool without a request");
     }
     HttpCacheRequest localRequest{};
-    if (!CopyIn(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
+    if (!GuestCopyIn_nid_no_patch(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
     RequestData data;
     if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieveWithMemoryPool with a null URL"); status != 0) return status;
     if (result == nullptr) return ErrorInvalidValue;
@@ -980,7 +1075,7 @@ int APS5_VABI sceHttpCacheRetrieveWithMemoryPool(std::int32_t requestId, const H
     std::shared_ptr<Entry> found;
     const RequestData* next = nullptr;
     const std::int32_t retrieveResult = RetrieveFor(*state, std::move(data), found, next);
-    if (!CopyOut(result, &retrieveResult, sizeof(retrieveResult))) return snapshot.Rollback();
+    if (!GuestCopyOut_nid_no_patch(result, &retrieveResult, sizeof(retrieveResult))) return snapshot.Rollback();
     if (retrieveResult != ResultHit && retrieveResult != ResultRevalidate) return 0;
     if (pool != nullptr && response == nullptr) return ErrorInvalidValue;
     NotImplemented_nid_no_patch("sceHttpCacheRetrieveWithMemoryPool sizing or filling a pool");
@@ -999,7 +1094,7 @@ int APS5_VABI sceHttpCacheRevalidate(std::int32_t requestId, const HttpCacheResp
     RollbackSnapshot snapshot(*state, std::move(storeKey));
     std::shared_ptr<Entry> found;
     const std::int32_t revalidateResult = Revalidate(*state, received, found);
-    if (!CopyOut(result, &revalidateResult, sizeof(revalidateResult))) return snapshot.Rollback();
+    if (!GuestCopyOut_nid_no_patch(result, &revalidateResult, sizeof(revalidateResult))) return snapshot.Rollback();
     if (!found) return 0;
     if (response == nullptr || !FillResponse(*state, *found, response)) return snapshot.Rollback();
     return 0;
@@ -1023,7 +1118,7 @@ int APS5_VABI sceHttpCacheRevalidateWithMemoryPool(std::int32_t requestId, const
     RollbackSnapshot snapshot(*state, std::move(storeKey));
     std::shared_ptr<Entry> found;
     const std::int32_t revalidateResult = Revalidate(*state, received, found);
-    if (!CopyOut(result, &revalidateResult, sizeof(revalidateResult))) return snapshot.Rollback();
+    if (!GuestCopyOut_nid_no_patch(result, &revalidateResult, sizeof(revalidateResult))) return snapshot.Rollback();
     if (!found) return 0;
     if (pool != nullptr && response == nullptr) return ErrorInvalidValue;
     NotImplemented_nid_no_patch("sceHttpCacheRevalidateWithMemoryPool sizing or filling a pool");
@@ -1045,9 +1140,15 @@ int APS5_VABI sceHttpCacheSetData(std::int32_t requestId, const void* data, std:
     }
     constexpr std::size_t MaxDataChunkSize = 64 * 1024 * 1024;
     if (size > MaxDataChunkSize) return ErrorInvalidValue;
-    std::string localData(size, '\0');
-    if (size != 0 && !CopyIn(localData.data(), data, size)) return ErrorInvalidValue;
-    request->entry->body.append(localData);
+    if (size != 0) {
+        std::string& body = request->entry->body;
+        const std::size_t oldSize = body.size();
+        body.resize(oldSize + size);
+        if (!GuestCopyIn_nid_no_patch(body.data() + oldSize, data, size)) {
+            body.resize(oldSize);
+            return ErrorInvalidValue;
+        }
+    }
     return 0;
 }
 
@@ -1058,15 +1159,15 @@ int APS5_VABI sceHttpCacheSetQuota(std::int32_t cacheId, const HttpCacheQuota* q
     }
     if (quota == nullptr) return ErrorInvalidValue;
     HttpCacheQuota localQuota{};
-    if (!CopyIn(&localQuota, quota, sizeof(localQuota))) return ErrorInvalidValue;
+    if (!GuestCopyIn_nid_no_patch(&localQuota, quota, sizeof(localQuota))) return ErrorInvalidValue;
     if (localQuota.count != 0) {
         constexpr std::size_t MaxQuotaEntries = 4096;
         if (localQuota.entries == nullptr || localQuota.count > MaxQuotaEntries) return ErrorInvalidValue;
         std::vector<HttpCacheQuotaEntry> entries(localQuota.count);
-        if (!CopyIn(entries.data(), localQuota.entries, entries.size() * sizeof(HttpCacheQuotaEntry))) return ErrorInvalidValue;
+        if (!GuestCopyIn_nid_no_patch(entries.data(), localQuota.entries, entries.size() * sizeof(HttpCacheQuotaEntry))) return ErrorInvalidValue;
         for (const auto& entry : entries) {
             char first = 0;
-            if (entry.name == nullptr || !CopyIn(&first, entry.name, 1) || first == '\0') return ErrorInvalidValue;
+            if (entry.name == nullptr || !GuestCopyIn_nid_no_patch(&first, entry.name, 1) || first == '\0') return ErrorInvalidValue;
         }
     }
     NotImplemented_nid_no_patch(__func__);
@@ -1132,9 +1233,7 @@ int APS5_VABI sceHttpCacheClearAllUserTags(std::int32_t cacheId, const std::int3
     if (count > 20 || (userIds == nullptr && count != 0)) return ErrorInvalidValue;
     std::array<std::int32_t, 20> users{};
     if (count != 0) {
-        const int savedErrno = errno;
         const bool copied = GuestCopyIn_nid_no_patch(users.data(), userIds, count * sizeof(std::int32_t));
-        errno = savedErrno;
         if (!copied) return ErrorInvalidValue;
     }
     std::lock_guard lock(Mutex);
@@ -1143,7 +1242,7 @@ int APS5_VABI sceHttpCacheClearAllUserTags(std::int32_t cacheId, const std::int3
         return std::find(users.begin(), users.begin() + static_cast<std::ptrdiff_t>(count), userId) != users.begin() + static_cast<std::ptrdiff_t>(count);
     };
     for (auto it = Store.begin(); it != Store.end();) {
-        const bool matched = listed(std::get<0>(it->first)) && !it->second.tag.empty();
+        const bool matched = listed(it->first.user) && !it->second.tag.empty();
         it = matched ? Store.erase(it) : std::next(it);
     }
     return 0;

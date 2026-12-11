@@ -6,6 +6,10 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#ifdef APS5_MQUEUE_TESTING
+using RealtimeClockHookForTesting = int (*)(KernelTimespec*);
+#endif
+
 extern "C" {
 
     std::uint64_t APS5_VABI sceKernelGetProcessTime();
@@ -20,10 +24,26 @@ extern "C" {
     int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res);
 #ifdef _WIN32
     int APS5_VABI ClockTimeWin32ErrorToGuestErrno_nid_no_patch(std::uint32_t error);
+    bool HostThreadCpuNanos_nid_no_patch(void* thread, std::uint64_t* nanos);
+#elif defined(__APPLE__)
+    bool HostMachThreadCpuNanos_nid_no_patch(unsigned int thread, std::uint64_t* nanos);
 #endif
     int APS5_VABI gettimeofday_nid_postfix(KernelTimeval* tv, KernelTimezone* tz);
     void SetGuestTimezone_nid_no_patch(std::int32_t minutesWest, std::int32_t daylightTime);
     void ResetGuestTimezone_nid_no_patch();
+#ifdef APS5_MQUEUE_TESTING
+    void SetRealtimeClockHookForTesting(RealtimeClockHookForTesting hook);
+#endif
+#ifdef APS5_SLEEP_HOLD_TESTING
+    std::uint64_t HeldGuestSleepsForTesting();
+    std::uint64_t HoldingGuestSleepsForTesting();
+    std::uint64_t ChainHoldingGuestSleepsForTesting();
+#endif
+
+    void KernelPauseGuestClock_nid_no_patch();
+    void KernelResumeGuestClock_nid_no_patch();
+    std::uint64_t KernelBeginHostStall_nid_no_patch();
+    void KernelEndHostStall_nid_no_patch(std::uint64_t stall);
 
     // Debug aid: APS5_TRACE_WAITS=1 aggregates blocking waits (event flags, semaphores, condition
     // variables, event queues) per guest call site and prints the sites that wait longest every 3 s,

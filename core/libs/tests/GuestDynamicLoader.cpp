@@ -30,6 +30,7 @@ static void Require(bool value, const std::source_location& location = std::sour
     std::abort();
 }
 extern "C" int APS5_VABI GuestDefaultScopeOnly(int a, int b) { return a * b; }
+extern "C" int GetModuleInfoExByHandle_nid_no_patch(KernelModule handle, ModuleInfoEx* info);
 template<typename TFunction>
 static bool ThrowsRuntimeError(TFunction function) {
     try {
@@ -126,6 +127,51 @@ static bool CheckGlobalVisibility(const char* path, bool globalFirst) {
     return visible;
 }
 #endif
+static void RegisterModuleImage(const void* code) {
+#ifdef _WIN32
+    HMODULE image = nullptr;
+    Require(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(code), &image) != 0);
+    GuestAllocations::Mutation mutation;
+    mutation.RegisterImage(image);
+    Require(mutation.Overlaps(code, 1));
+#elif defined(__linux__)
+    Dl_info info{};
+    link_map* map = nullptr;
+    Require(::dladdr1(code, &info, reinterpret_cast<void**>(&map), RTLD_DL_LINKMAP) != 0 && map != nullptr);
+    GuestAllocations::Mutation mutation;
+    mutation.RegisterImage(reinterpret_cast<const void*>(map->l_addr));
+    Require(mutation.Overlaps(code, 1));
+#endif
+}
+static void CheckNoLoadAndNoDelete(const char* path) {
+    using Add = int (APS5_VABI *)(int, int);
+    void* loaded = dlopen_nid_postfix(path, 2);
+    Require(loaded != nullptr);
+    auto add = reinterpret_cast<Add>(dlsym_nid_postfix(loaded, "GuestModuleAdd"));
+    Require(add && add(19, 23) == 42);
+    void* found = dlopen_nid_postfix(path, 0x2000 | 0x100 | 2);
+    Require(found != nullptr && found != loaded);
+    Require(dlsym_nid_postfix(found, "GuestModuleAdd") == reinterpret_cast<void*>(add));
+    Require(dlsym_nid_postfix(nullptr, "GuestModuleAdd") == reinterpret_cast<void*>(add));
+    Require(dlclose_nid_postfix(loaded) == 0);
+    Require(dlsym_nid_postfix(found, "GuestModuleAdd") == reinterpret_cast<void*>(add));
+    Require(add(20, 22) == 42);
+    Require(dlclose_nid_postfix(found) == 0);
+    void* resident = dlopen_nid_postfix(path, 0x1000 | 1);
+    Require(resident != nullptr);
+    add = reinterpret_cast<Add>(dlsym_nid_postfix(resident, "GuestModuleAdd"));
+    Require(add && add(21, 21) == 42);
+    RegisterModuleImage(reinterpret_cast<const void*>(add));
+    const bool registered = GuestAllocations::Mutation().Overlaps(reinterpret_cast<const void*>(add), 1);
+    void* plain = dlopen_nid_postfix(path, 2);
+    Require(plain != nullptr && dlclose_nid_postfix(resident) == 0 && dlclose_nid_postfix(plain) == 0);
+    Require(add(30, 12) == 42);
+    Require(GuestAllocations::Mutation().Overlaps(reinterpret_cast<const void*>(add), 1) == registered);
+    void* again = dlopen_nid_postfix(path, 0x2000 | 2);
+    Require(again != nullptr && dlsym_nid_postfix(again, "GuestModuleAdd") == reinterpret_cast<void*>(add));
+    Require(dlclose_nid_postfix(again) == 0);
+    Require(add(40, 2) == 42);
+}
 #ifdef __linux__
 static int FirstLoadedImage(dl_phdr_info* info, std::size_t, void* data) {
     *static_cast<std::uintptr_t*>(data) = info->dlpi_addr;
@@ -157,6 +203,17 @@ int main(int argc, char** argv) {
     Require(dlopen_nid_postfix(argv[1], 0x2000) == nullptr);
     Require(dlerror_nid_postfix() != nullptr);
     Require(dlerror_nid_postfix() == nullptr);
+    for (const int flags : {0x2000 | 2, 0x2000 | 0x1000 | 1, 0x2000 | 2}) {
+        Require(dlopen_nid_postfix(argv[1], flags) == nullptr);
+        Require(dlerror_nid_postfix() == nullptr);
+    }
+    Require(dlopen_nid_postfix("anyps5-missing-module-for-test.prx", 0x2000 | 2) == nullptr);
+    const char* notFound = dlerror_nid_postfix();
+    Require(notFound != nullptr && std::strstr(notFound, "was not found") != nullptr);
+    for (const int flags : {0x2000 | 3, 0x200 | 2, 0x4000 | 2}) {
+        Require(dlopen_nid_postfix(argv[1], flags) == nullptr);
+        Require(dlerror_nid_postfix() != nullptr);
+    }
     Require(dlopen_nid_postfix("anyps5-missing-module-for-test.prx", 2) == nullptr);
     const char* missing = dlerror_nid_postfix();
     Require(missing != nullptr && std::strstr(missing, "--module-dir") == nullptr);
@@ -199,6 +256,11 @@ int main(int argc, char** argv) {
     other.join();
     Require(dlerror_nid_postfix() != nullptr);
     Require(dlerror_nid_postfix() == nullptr);
+    Require(dlsym_nid_postfix(module, reinterpret_cast<const char*>(0x10)) == nullptr);
+    const char* unreadable = dlerror_nid_postfix();
+    Require(unreadable != nullptr && std::strstr(unreadable, "unreadable") != nullptr);
+    Require(dlsym_nid_postfix(module, "") == nullptr);
+    Require(dlerror_nid_postfix() != nullptr);
     void* second = dlopen_nid_postfix(argv[1], 1);
     Require(second && second != module);
     Require(dlclose_nid_postfix(module) == 0);
@@ -244,6 +306,19 @@ int main(int argc, char** argv) {
         Require(sceKernelLoadStartModule(path, 0, nullptr, 0, &loadOpt, &started) == static_cast<int>(0x80020016u) && started == -1);
         const int system = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &started);
         Require(system > 0 && started == 0);
+        const int reloaded = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
+        Require(reloaded > 0 && reloaded != system);
+        for (const int handle : {system, reloaded}) {
+            ModuleInfo info{};
+            info.st_size = sizeof(ModuleInfo);
+            Require(sceKernelGetModuleInfo(handle, &info) == 0);
+            Require(std::strstr(info.name, "anyps5-system-module-for-test") != nullptr);
+            ModuleInfoEx extended{};
+            extended.st_size = sizeof(ModuleInfoEx);
+            Require(GetModuleInfoExByHandle_nid_no_patch(handle, &extended) == 0 && extended.id == handle);
+            Require(std::strstr(extended.name, "anyps5-system-module-for-test") != nullptr);
+        }
+        Require(sceKernelStopUnloadModule(reloaded, 0, nullptr, 0, nullptr, nullptr) == 0);
         KernelUnloadModuleOpt unloadOpt{};
         int stopped = -1;
         Require(sceKernelStopUnloadModule(system, 0, nullptr, 1, nullptr, &stopped) == static_cast<int>(0x80020016u) && stopped == -1);
@@ -256,6 +331,11 @@ int main(int argc, char** argv) {
         auto* const unwritable = reinterpret_cast<int*>(0x10);
         errno = 71;
         Require(sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, unwritable) == static_cast<int>(0x8002000eu) && errno == 71);
+        dlerror_nid_postfix();
+        Require(sceKernelLoadStartModule(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10)), 0, nullptr, 0, nullptr, nullptr) == static_cast<int>(0x8002000eu));
+        std::array<char, 1024> unterminated;
+        unterminated.fill('a');
+        Require(sceKernelLoadStartModule(unterminated.data(), 0, nullptr, 0, nullptr, nullptr) == static_cast<int>(0x8002000eu));
         Require(sceKernelStopUnloadModule(system, 0, nullptr, 0, nullptr, unwritable) == static_cast<int>(0x8002000eu) && errno == 71);
         add = reinterpret_cast<Add>(dlsym_nid_postfix(reinterpret_cast<void*>(static_cast<std::intptr_t>(system)), "GuestModuleAdd"));
         Require(add && add(30, 12) == 42);
@@ -376,5 +456,6 @@ int main(int argc, char** argv) {
     Require(dlsym_nid_postfix(nullptr, "malloc") == nullptr);
     Require(::dlclose(host) == 0);
 #endif
+    CheckNoLoadAndNoDelete(argv[1]);
     std::puts("guest_dynamic_loader: all checks passed");
 }

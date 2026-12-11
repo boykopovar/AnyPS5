@@ -10,18 +10,6 @@
 extern "C" {
 
 
-int APS5_VABI UCNV_FROM_U_CALLBACK_ESCAPE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI UCNV_FROM_U_CALLBACK_SUBSTITUTE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI UCNV_TO_U_CALLBACK_ESCAPE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN6icu_6813BreakIterator23createCharacterInstanceERKNS_6LocaleER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -35,10 +23,6 @@ int APS5_VABI _ZN6icu_6813BreakIterator18createLineInstanceERKNS_6LocaleER10UErr
 }
 
 int APS5_VABI _ZN6icu_6813BreakIterator22createSentenceInstanceERKNS_6LocaleER10UErrorCode_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI UCNV_TO_U_CALLBACK_SUBSTITUTE_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -91,14 +75,6 @@ int APS5_VABI u_charName_nid_postfix() {
 }
 
 int APS5_VABI u_enumCharNames_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI u_getDefaultConverter_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI u_releaseDefaultConverter_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -163,10 +139,6 @@ int APS5_VABI ubrk_setUText() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_cbFromUWriteBytes() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ucnv_close() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -176,10 +148,6 @@ int APS5_VABI ucnv_convertEx() {
 }
 
 int APS5_VABI ucnv_fromUnicode() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucnv_getCanonicalName() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -199,15 +167,7 @@ int APS5_VABI ucnv_setFallback() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_setFromUCallBack() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ucnv_setSubstChars() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucnv_setToUCallBack() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -224,34 +184,6 @@ int APS5_VABI ucurr_getName() {
 }
 
 int APS5_VABI ucurr_openISOCurrencies() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI udata_setCommonData() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI udata_setFileAccess() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_addLikelySubtags() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_countAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_getAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_getCharacterOrientation() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI uloc_minimizeSubtags() {
     NotImplemented_nid_no_patch(__func__);
 }
 
