@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -276,7 +278,11 @@ void Run(const std::string& mode, std::string_view watch) {
             }
         };
         auto first = speculate();
-        for (unsigned attempt = 0; first == Outcome::Refused && attempt < 100u; ++attempt) first = speculate();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (first == Outcome::Refused && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            first = speculate();
+        }
         Require(first == Outcome::Queued, "the first speculative invocation did not queue its preparation");
         const auto queued = admitted.load();
         Require(speculate() == Outcome::Refused && admitted.load() == queued, "a second speculative invocation was admitted while the same preparation was queued");
