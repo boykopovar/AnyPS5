@@ -606,6 +606,11 @@ struct ProtectedRange {
     int prot;
 };
 
+struct ReservationRange {
+    std::uintptr_t end;
+    std::uint64_t mappingSerial;
+};
+
 struct DirectMemoryState {
 #if defined(__linux__)
     std::vector<bool> physicalUsed = std::vector<bool>(DIRECT_MEMORY_SIZE / PS5_PAGE_SIZE);
@@ -620,7 +625,7 @@ struct DirectMemoryState {
     std::mutex protectionLock;
     std::map<std::uintptr_t, ProtectedRange> protections;
     std::mutex reservationLock;
-    std::map<std::uintptr_t, std::uintptr_t> reservations;
+    std::map<std::uintptr_t, ReservationRange> reservations;
 };
 
 DirectMemoryState& MemoryState() {
@@ -1154,7 +1159,7 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
             }
             if (!unwatched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
 #if defined(__linux__)
-            if (t_mapFlexible && !zero) BackFlexibleMapping(addr, len, prot);
+            if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(addr, len, prot);
 #endif
 #endif
         }
@@ -1334,21 +1339,58 @@ void EraseReservations(const void* addr, size_t len) {
     const auto end = start + len;
     std::lock_guard lock(g_reservationLock);
     auto it = g_reservations.lower_bound(start);
-    if (it != g_reservations.begin() && std::prev(it)->second > start) --it;
+    if (it != g_reservations.begin() && std::prev(it)->second.end > start) --it;
     while (it != g_reservations.end() && it->first < end) {
         const auto rangeStart = it->first;
-        const auto rangeEnd = it->second;
+        const auto range = it->second;
         it = g_reservations.erase(it);
-        if (rangeStart < start) g_reservations.emplace(rangeStart, start);
-        if (rangeEnd > end) it = g_reservations.emplace(end, rangeEnd).first;
+        if (rangeStart < start) g_reservations.emplace(rangeStart, ReservationRange{start, range.mappingSerial});
+        if (range.end > end) it = g_reservations.emplace(end, range).first;
     }
 }
 
-void RecordReservation(const void* addr, size_t len) {
-    EraseReservations(addr, len);
+static std::uint64_t ReservationMappingSerial([[maybe_unused]] const GuestAllocations::Mutation& mutation,
+                                               [[maybe_unused]] const void* addr, [[maybe_unused]] size_t len) {
+#ifdef _WIN32
+    return 0;
+#else
+    auto cursor = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = cursor + len;
+    std::uint64_t serial = 0;
+    while (cursor < end) {
+        const auto range = mutation.Lookup(cursor);
+        if (!range || !range->releasable || range->mappingSerial == 0 || range->HostReadable() || range->HostWritable()) return 0;
+        serial = std::max(serial, range->mappingSerial);
+        cursor = range->address + range->bytes;
+    }
+    return serial;
+#endif
+}
+
+void RecordReservation(const void* addr, size_t len, std::uint64_t mappingSerial) {
     const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
     std::lock_guard lock(g_reservationLock);
-    g_reservations.emplace(start, start + len);
+    auto first = g_reservations.lower_bound(start);
+    if (first != g_reservations.begin() && std::prev(first)->second.end > start) --first;
+    const auto last = g_reservations.lower_bound(end);
+
+    std::map<std::uintptr_t, ReservationRange> replacement;
+    if (first != last && first->first < start)
+        replacement.emplace(first->first, ReservationRange{start, first->second.mappingSerial});
+    replacement.emplace(start, ReservationRange{end, mappingSerial});
+    if (first != last && std::prev(last)->second.end > end) replacement.emplace(end, std::prev(last)->second);
+    g_reservations.erase(first, last);
+    g_reservations.merge(replacement);
+}
+
+std::optional<std::pair<std::uintptr_t, ReservationRange>> FindReservation(std::uintptr_t addr) {
+    std::lock_guard lock(g_reservationLock);
+    const auto next = g_reservations.upper_bound(addr);
+    if (next == g_reservations.begin()) return std::nullopt;
+    const auto containing = std::prev(next);
+    if (addr >= containing->second.end) return std::nullopt;
+    return *containing;
 }
 
 int ReportedProtection(int prot) {
@@ -1390,7 +1432,7 @@ bool Reserved(const void* addr, size_t len) {
     if (it == g_reservations.begin()) return false;
     auto cursor = start;
     for (--it; it != g_reservations.end() && it->first <= cursor; ++it) {
-        cursor = std::max(cursor, it->second);
+        cursor = std::max(cursor, it->second.end);
         if (cursor >= end) return true;
     }
     return false;
@@ -1452,6 +1494,10 @@ bool FixedNoOverwriteConflict(const GuestAllocations::Mutation& mutation, void* 
     return mutation.Overlaps(addr, len);
 }
 
+bool FixedInSystemReserved(void* addr, size_t len, int flags) {
+    return addr != nullptr && (flags & GuestMapFixedFlag) != 0 && GuestArena::GuestArenaOverlapsSystemReserved_nid_no_patch(reinterpret_cast<std::uintptr_t>(addr), len);
+}
+
 int PlaceHintInReservation(void** addr, size_t len, int flags, size_t alignment) {
     if (*addr == nullptr || (flags & GuestMapFixedFlag) != 0) return flags;
     alignment = ValidateAlignment(alignment);
@@ -1485,6 +1531,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         *addr = placed;
         return 0;
     }
+    if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ReplaceFixedOverlap(mutation, placed, len, flags);
     RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len);
     std::lock_guard lock(g_directLock);
@@ -1517,6 +1564,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         *addr = placed;
         return 0;
     }
+    if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ReplaceFixedOverlap(mutation, placed, len, flags);
 #ifdef _WIN32
     void* mapped = MapAligned(placed, len, zero ? PROT_NONE : LinuxProtFromSce(prot), flags, alignment);
@@ -1528,7 +1576,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         if (zero) GuestArena::GuestArenaMapZero_nid_postfix(mapped, len);
 #endif
 #if defined(__linux__)
-        if (t_mapFlexible && !zero) BackFlexibleMapping(mapped, len, prot);
+        if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(mapped, len, prot);
 #endif
         const bool gpu = RegistersGpu(prot, zero);
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
@@ -1634,7 +1682,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     const int placementFlags = flags & (GuestMapFixedFlag | 0x80 | 0x400000);
     void* placed = *addr;
     flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
-    if (FixedNoOverwriteConflict(mutation, placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ReplaceFixedOverlap(mutation, placed, len, flags);
     void* mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len);
@@ -1709,7 +1757,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     void* mapped = nullptr;
     try {
         flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
-        if (FixedNoOverwriteConflict(mutation, placed, len, flags)) {
+        if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) {
             closeSection();
             return SCE_KERNEL_ERROR_ENOMEM;
         }
@@ -1995,7 +2043,30 @@ static bool ArenaUsedOutsideRegistered(const GuestAllocations::Mutation& mutatio
     return used;
 }
 
-int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
+static bool IsUnbackedReservationRange([[maybe_unused]] const GuestAllocations::Mutation& mutation,
+                                       const void* addr, size_t len, [[maybe_unused]] std::uint64_t reservedSerial) {
+#ifdef _WIN32
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    for (auto cursor = start; cursor < end;) {
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) ||
+            memory.State != MEM_RESERVE)
+            return false;
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        if (regionEnd <= cursor) return false;
+        cursor = regionEnd;
+    }
+    return true;
+#else
+    const auto serial = ReservationMappingSerial(mutation, addr, len);
+    return serial != 0 && serial <= reservedSerial;
+#endif
+}
+
+int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool* refinedReservation) {
+    constexpr int GuestMapNoOverwrite = 0x80;
+    constexpr int GuestMapNoCoalesce = 0x400000;
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
     GuestAllocations::Mutation mutation;
@@ -2006,12 +2077,35 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
             GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(*addr, len);
         }
         if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
-        if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+        if (GuestArena::GuestArenaOverlapsSystemReserved_nid_no_patch(reinterpret_cast<std::uintptr_t>(*addr), len)) return SCE_KERNEL_ERROR_ENOMEM;
+        if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) {
+            constexpr int SeparateReservation = GuestMapNoOverwrite | GuestMapNoCoalesce;
+            if (refinedReservation == nullptr || (flags & SeparateReservation) != SeparateReservation ||
+                !mutation.Covers(*addr, len))
+                return SCE_KERNEL_ERROR_ENOMEM;
+            const auto start = reinterpret_cast<std::uintptr_t>(*addr);
+            const auto parent = FindReservation(start);
+            if (!parent || len > parent->second.end - start) return SCE_KERNEL_ERROR_ENOMEM;
+            try {
+                ValidateRange(*addr, len, ValidateAlignment(alignment));
+            } catch (const std::invalid_argument&) {
+                return SCE_KERNEL_ERROR_EINVAL;
+            }
+            if (!IsUnbackedReservationRange(mutation, *addr, len, parent->second.mappingSerial))
+                return SCE_KERNEL_ERROR_ENOMEM;
+            try {
+                RecordReservation(*addr, len, parent->second.mappingSerial);
+            } catch (const std::bad_alloc&) {
+                return SCE_KERNEL_ERROR_ENOMEM;
+            }
+            *refinedReservation = true;
+            Trace("reserve within existing reservation %p+0x%zx flags=0x%x align=0x%zx", *addr, len, flags, alignment);
+            return 0;
+        }
         if (mutation.Covers(*addr, len)) {
-            constexpr int GuestMapNoOverwrite = 0x80;
             if ((flags & GuestMapNoOverwrite) == 0 && RemapFixedIntoRegistered(mutation, *addr, len, 0, GuestMapFixedFlag)) {
                 RecordProtection(*addr, len, -1);
-                RecordReservation(*addr, len);
+                RecordReservation(*addr, len, ReservationMappingSerial(mutation, *addr, len));
                 return 0;
             }
         }
@@ -2026,7 +2120,6 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
         }
         ReplaceFixedOverlap(mutation, *addr, len, flags);
     }
-    constexpr int GuestMapNoCoalesce = 0x400000;
     void* mapped = nullptr;
     if (fixed) {
         try {
@@ -2044,7 +2137,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
         throw;
     }
     *addr = mapped;
-    RecordReservation(mapped, len);
+    RecordReservation(mapped, len, ReservationMappingSerial(mutation, mapped, len));
     Trace("reserve %p+0x%zx flags=0x%x align=0x%zx", mapped, len, flags, alignment);
     return 0;
 }
@@ -2078,13 +2171,10 @@ void ForgetDirectMemory(int64_t start, size_t len) {
 }
 
 bool GuestReservation(std::uintptr_t addr, std::uintptr_t* start, std::uintptr_t* end) {
-    std::lock_guard lock(g_reservationLock);
-    const auto next = g_reservations.upper_bound(addr);
-    if (next == g_reservations.begin()) return false;
-    const auto containing = std::prev(next);
-    if (addr >= containing->second) return false;
+    const auto containing = FindReservation(addr);
+    if (!containing) return false;
     *start = containing->first;
-    *end = containing->second;
+    *end = containing->second.end;
     return true;
 }
 

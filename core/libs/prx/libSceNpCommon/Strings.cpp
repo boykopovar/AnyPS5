@@ -153,6 +153,20 @@ struct JidParts {
     std::string_view resource;
 };
 
+bool ReadJidText(const char* text, std::string& host) {
+    constexpr std::uintptr_t Page = 4096;
+    auto address = reinterpret_cast<std::uintptr_t>(text);
+    char chunk[Page];
+    for (;;) {
+        const std::size_t size = Page - address % Page;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), size)) return false;
+        const auto* end = static_cast<const char*>(std::memchr(chunk, '\0', size));
+        host.append(chunk, end ? static_cast<std::size_t>(end - chunk) : size);
+        if (end) return true;
+        address += size;
+    }
+}
+
 JidParts SplitJid(std::string_view text) {
     JidParts parts;
     std::size_t user = 0;
@@ -479,6 +493,43 @@ bool ReadGuestBytes(const char* src, std::size_t length, std::string& host) {
         }
         if (!GuestCopyIn_nid_no_patch(host.data() + done, src + done, step)) return false;
         done += step;
+    }
+    return true;
+}
+
+bool ReadGuestText(const char* text, std::string& host) {
+    host.clear();
+    if (text == nullptr) return false;
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, count)) return false;
+        const void* end = std::memchr(chunk, 0, count);
+        const std::size_t used = end != nullptr ? static_cast<std::size_t>(static_cast<const char*>(end) - chunk) : count;
+        try {
+            host.append(chunk, used);
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (end != nullptr) return true;
+        offset += count;
+    }
+}
+
+bool HostUtf8StringValid(const char* text, std::size_t size) {
+    const char* const end = text + size;
+    for (const char* p = text; p < end;) {
+        const auto lead = static_cast<unsigned char>(*p);
+        std::size_t length = 1;
+        if (lead >= 0x80) {
+            length = Utf8SequenceLength(lead);
+            if (length == 0 || p + length > end) return false;
+            for (std::size_t i = 1; i < length; ++i) {
+                if (!IsContinuation(p[i])) return false;
+            }
+        }
+        p += length;
     }
     return true;
 }
@@ -1181,38 +1232,38 @@ int APS5_VABI sceNpUtilGetNthChar(std::size_t index, const char* text, const cha
 int APS5_VABI sceNpUtilParseJid(NpJid* jid, const char* text, char* buffer, std::size_t bufferSize, std::size_t* required) {
     if (text == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     const bool fill = jid != nullptr && buffer != nullptr;
-    if (fill) {
-        *jid = {};
-    } else if (required == nullptr) {
-        return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    }
-    const std::string_view whole(text);
+    if (!fill && required == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    const int savedErrno = errno;
+    const auto finish = [savedErrno](int result) {
+        errno = savedErrno;
+        return result;
+    };
+    const NpJid cleared{};
+    if (fill && !GuestCopyOut_nid_no_patch(jid, &cleared, sizeof(cleared))) return finish(NP_UTIL_ERROR_INVALID_ARGUMENT);
+    std::string whole;
+    if (!ReadJidText(text, whole)) return finish(NP_UTIL_ERROR_INVALID_ARGUMENT);
     const std::size_t start = whole.find_first_not_of(' ');
-    if (start == std::string_view::npos) return NP_UTIL_ERROR_INVALID_JID;
-    const JidParts parts = SplitJid(whole.substr(start));
+    if (start == std::string::npos) return finish(NP_UTIL_ERROR_INVALID_JID);
+    const JidParts parts = SplitJid(std::string_view(whole).substr(start));
     const std::string_view pieces[] = {parts.user, parts.domain, parts.resource};
-    const char* copies[3] = {};
+    NpJid parsed{};
+    const char** fields[] = {&parsed.user, &parsed.domain, &parsed.resource};
+    std::string packed;
     std::size_t used = 0;
     for (std::size_t i = 0; i < 3; ++i) {
         const std::size_t size = pieces[i].size() + 1;
         if (fill) {
-            if (bufferSize - used < size) {
-                *jid = {};
-                return NP_UTIL_ERROR_BUFFER_TOO_SMALL;
-            }
-            std::copy(pieces[i].begin(), pieces[i].end(), buffer + used);
-            buffer[used + pieces[i].size()] = '\0';
-            copies[i] = buffer + used;
+            if (bufferSize - used < size) return finish(NP_UTIL_ERROR_BUFFER_TOO_SMALL);
+            packed.append(pieces[i]);
+            packed.push_back('\0');
+            *fields[i] = buffer + used;
         }
         used += size;
     }
-    if (fill) {
-        jid->user = copies[0];
-        jid->domain = copies[1];
-        jid->resource = copies[2];
-    }
-    if (required != nullptr) *required = used;
-    return 0;
+    if (fill && (!GuestCopyOut_nid_no_patch(buffer, packed.data(), packed.size()) || !GuestCopyOut_nid_no_patch(jid, &parsed, sizeof(parsed))))
+        return finish(NP_UTIL_ERROR_INVALID_ARGUMENT);
+    if (required != nullptr && !GuestCopyOut_nid_no_patch(required, &used, sizeof(used))) return finish(NP_UTIL_ERROR_INVALID_ARGUMENT);
+    return finish(0);
 }
 
 int APS5_VABI sceNpUtilJidToNpId(NpIdFull* npId, const NpJid* jid) {
@@ -1297,24 +1348,15 @@ int APS5_VABI sceNpUtilHttpUrlEncode(char* dst, std::size_t dstSize, const char*
 }
 
 bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8StringWithSize(const char* text, std::size_t size) {
-    const char* const end = text + size;
-    for (const char* p = text; p < end;) {
-        const auto lead = static_cast<unsigned char>(*p);
-        std::size_t length = 1;
-        if (lead >= 0x80) {
-            length = Utf8SequenceLength(lead);
-            if (length == 0 || p + length > end) return false;
-            for (std::size_t i = 1; i < length; ++i) {
-                if (!IsContinuation(p[i])) return false;
-            }
-        }
-        p += length;
-    }
-    return true;
+    std::string host;
+    if (!ReadGuestBytes(text, size, host)) return false;
+    return HostUtf8StringValid(host.data(), host.size());
 }
 
 bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8String(const char* text) {
-    return _sceNpMsgPackStrUtilIsValidUtf8StringWithSize(text, std::strlen(text));
+    std::string host;
+    if (!ReadGuestText(text, host)) return false;
+    return HostUtf8StringValid(host.data(), host.size());
 }
 
 int APS5_VABI sceNpUtilNumChars(const char* text) {
@@ -1340,7 +1382,8 @@ int APS5_VABI sceNpUtilNumChars(const char* text) {
 
 int APS5_VABI sceNpJwsHs256GetEncodeSize(std::uint32_t payloadSize, std::uint32_t* encodeSize) {
     if (encodeSize == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    *encodeSize = ((payloadSize + 2) / 3) * 4 + 0x5E;
+    const std::uint32_t size = ((payloadSize + 2) / 3) * 4 + 0x5E;
+    if (!GuestCopyOut_nid_no_patch(encodeSize, &size, sizeof(size))) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 

@@ -24,6 +24,7 @@ int APS5_VABI sceKernelClose(int d);
 std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes);
 std::int64_t APS5_VABI sceKernelWrite(int d, const void* buf, std::size_t nbytes);
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence);
+std::int64_t LseekDescriptorError_nid_no_patch(int d);
 int PosixStatfs_nid_no_patch(const char* path, KernelStatfs* buf);
 int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTimeval* times);
 int APS5_VABI sceKernelStat(const char* path, FileStat* sb);

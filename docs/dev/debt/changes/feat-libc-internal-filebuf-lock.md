@@ -6,4 +6,4 @@
 
 ## add Functional
 
-- [basic_filebuf<char>::_Lock and basic_filebuf<wchar_t>::_Lock](../../../core/libs/prx/libSceLibcInternal/Filebuf.cpp) are not measured on a console or verified beyond SDK 10.00. SDK 10.00 `libc.prx` at `0x84560` and `0xb4ae0` reads the file pointer at object offset `0xa8`, returns for a null file, and otherwise calls `_Lockfilelock` at `0x35f0`; `target/include/fstream:304-307` gives the void member signature. The guest file backend provides the recursive lock. Unreadable or wrapping object addresses throw instead of reproducing the SDK native memory fault.
+- [basic_filebuf<char>::_Lock and basic_filebuf<wchar_t>::_Lock](../../../core/libs/prx/libSceLibcInternal/Filebuf.cpp) are not measured on a console or verified beyond SDK 10.00. SDK 10.00 `libc.prx` at `0x84560` and `0xb4ae0` reads the file pointer at object offset `0xa8`, returns for a null file, and otherwise calls `_Lockfilelock` at `0x35f0`; `target/include/fstream:304-307` gives the void member signature. The guest file backend provides the recursive lock. Unreadable or wrapping object addresses are guest faults, because the SDK reads the field directly.
