@@ -8327,6 +8327,16 @@ void dispatchMoveTests() {
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == address(nearEnd) && moved->front().size == 4096 && proof.bytes == 4096, "a moved V# with a stride overhang was snapshotted past the allocation end");
         proveAgainst(overhang, strided(nearEnd, 24, 100), proof, moved);
         Require(moved.has_value() && moved->size() == 1 && moved->front().size == 2400, "a moved V# inside the allocation was not listed at its own size");
+        {
+            auto vertex = oversized;
+            vertex.bindings[0].bufferReadBound = {8196};
+            ShaderRecompiler::RecompileResult fragment;
+            const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+            ShaderResources drawn(context, vertex, fragment, color, 0, 0);
+            const std::array<CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            const auto movedDraw = drawn.MovedReadOnlyBuffers(stages, recorder, &color);
+            Require(movedDraw.has_value() && movedDraw->empty(), "an unchanged V# the build cut to its allocation end was taken as moved by a draw whose read bound lies past that end");
+        }
         recorder.Sync();
         {
             auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
@@ -8494,6 +8504,7 @@ void resourceTests() {
     expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {false}; }), "a read-only strided V# whose last record runs 8 bytes into the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {true}; }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); }), "aliases the render target");
+    expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; binding.bufferReadBound = {64}; }), "aliases the render target");
     {
         mock = MockVulkan{};
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
@@ -8517,6 +8528,12 @@ void resourceTests() {
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == state.color.address - 236u && moved->front().size == 236, "a strided buffer that moved to run 4 bytes into the render target was not listed at its size up to the target (" + listed(moved) + ")");
         moved = movedFor(60);
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == state.color.address - 180u && moved->front().size == 240, "a strided buffer that moved to run a whole stride into the render target was cut (" + listed(moved) + ")");
+        auto bounded = vertex;
+        bounded.bindings[0].bufferReadBound = {236};
+        AgcDriver::Graphics::ShaderResources boundedResources(context, bounded, fragment, state.color, 0, 0);
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> boundedStages{{{ShaderRecompiler::ShaderStage::Vertex, &bounded, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        moved = boundedResources.MovedReadOnlyBuffers(boundedStages, recorder, &state.color);
+        Require(moved.has_value() && moved->empty(), "a cached build whose strided buffer is read 4 bytes into the render target took it as moved for the same words and target (" + listed(moved) + ")");
         recorder.Sync();
     }
     Require(mock.live == 0, "the strided buffer's moved check leaked Vulkan objects");

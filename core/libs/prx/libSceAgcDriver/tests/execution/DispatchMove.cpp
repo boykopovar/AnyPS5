@@ -284,6 +284,37 @@ void ProbeOldInput(AgcDriver::VulkanDevice& device, GuestBlock& guest, Preparati
     Require(after.moved == start.moved && after.refused + after.filtered == start.refused + start.filtered + 1, "old-input probe: the moved dispatch was not refused once");
 }
 
+void ProbeBoundedOldInput(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
+    constexpr std::uint32_t declared = Bytes + 64u;
+    Fill(guest.InputA(), 0x5000u);
+    Reset(guest.OutputO());
+    auto compiled = Compile(device, guest.InputA(), declared, guest.OutputO());
+    for (auto& binding : compiled.bindings) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+        binding.bufferReadBound.assign(binding.count, 0u);
+        for (std::uint32_t element = 0; element < binding.count && element < binding.bufferWritten.size(); ++element) {
+            if (!binding.bufferWritten[element]) binding.bufferReadBound[element] = Bytes;
+        }
+    }
+    Run(device, compiled, guest.InputA(), declared, guest.OutputO(), true);
+    Expect(guest.InputA(), guest.OutputO(), Constant, "bounded old-input warmup");
+    StoreOldInput(device, guest.InputA());
+    const auto address = reinterpret_cast<std::uintptr_t>(guest.InputA());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + Bytes}}};
+    Require(AgcDriver::Graphics::StorageTexture::AnyPendingOverlaps(range), "bounded old-input probe has no pending storage result");
+    const auto before = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    Run(device, compiled, guest.InputA(), declared, guest.OutputO(), true);
+    const auto after = AgcDriver::VulkanDevice::DispatchMoveCounts();
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        Require(guest.OutputO()[tid] == tid + Constant, "bounded old-input probe read stale image values");
+    }
+    std::printf("bounded old-input probe: checked=%llu refused=%llu filtered=%llu\n",
+        static_cast<unsigned long long>(after.checked - before.checked),
+        static_cast<unsigned long long>(after.refused - before.refused),
+        static_cast<unsigned long long>(after.filtered - before.filtered));
+    Require(after.refused == before.refused && after.filtered == before.filtered, "bounded old-input probe: an input bound up to its read bound at its own address was refused as moved");
+}
+
 void ProbeRegionNeighbour(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
     auto* const input = guest.OutputP();
     auto* const output = input + Threads;
@@ -472,6 +503,7 @@ int main(int argc, char** argv) {
         ProbeOldInput(*device, guest, Preparation::BeforeStore);
         ProbeOldInput(*device, guest, Preparation::AfterStore);
         ProbeRegionNeighbour(*device, guest);
+        ProbeBoundedOldInput(*device, guest);
         std::puts("dispatch move tests passed");
         return 0;
     } catch (const std::exception& error) {
