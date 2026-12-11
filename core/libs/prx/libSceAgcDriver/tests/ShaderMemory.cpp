@@ -5452,11 +5452,13 @@ void verifySharedImageTableResolutionInputs() {
     other.images[0].overwrite.fullGroups = 3u;
     other.images[1].overwrite.axes[0].tile = 8u;
     for (auto& modes : other.runtimeImageModes) {
-        for (auto& mode : modes) {
+        auto list = modes.Modes();
+        for (auto& mode : list) {
             mode.source += 5u;
             mode.firstUsePc += 0x100u;
             mode.overwrite.ranges[0].bits = 4u;
         }
+        modes = std::move(list);
     }
     const auto shared = resolve(other, snapshot, resolutions);
     require(resolutions == 0u && shared == held, "shared image table inputs: another program with the same table inputs resolved the tables again");
@@ -5495,9 +5497,10 @@ void verifySharedImageTableResolutionInputs() {
     reducing.samplers[0].dwords[0] |= 1u << 29u;
     changed("reducing sampler", base, reducing);
     auto modes = base;
-    auto& rotated = modes.runtimeImageModes[0];
+    auto rotated = modes.runtimeImageModes[0].Modes();
     require(rotated.size() > 1u, "shared image table inputs: the image has a single runtime mode");
     std::rotate(rotated.begin(), rotated.begin() + 1, rotated.end());
+    modes.runtimeImageModes[0] = std::move(rotated);
     changed("runtime image mode", modes, snapshot);
     auto operation = base;
     operation.images[0].tableOperation = TableOperation::Unsupported;
@@ -13456,6 +13459,49 @@ public:
     ~GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(false); }
 };
 
+void verifySharedRuntimeImageModes() {
+    using namespace ShaderRecompiler;
+    ImageResource sampled;
+    sampled.resourceClass = ImageResourceClass::Sampled;
+    sampled.dimension = RdnaImageDimension::Dim2D;
+    sampled.read = true;
+    sampled.table = 0u;
+    auto storage = sampled;
+    storage.source = 1u;
+    storage.resourceClass = ImageResourceClass::Storage;
+    storage.written = true;
+    const auto sampledModes = ResourceMaterializer::RuntimeImageModes(sampled);
+    const auto storageModes = ResourceMaterializer::RuntimeImageModes(storage);
+    require(sampledModes.size() > 1u && !storageModes.empty() && sampledModes != storageModes, "shared image modes: the probe images lack distinct runtime modes");
+    constexpr std::size_t Infos = 64u;
+    std::vector<ShaderInfo> infos(Infos);
+    std::set<const ImageResource*> storages;
+    for (auto& info : infos) {
+        info.images = {sampled, storage, sampled};
+        ResourceMaterializer::PrepareImageModes(info);
+        require(info.runtimeImageModes.size() == 3u && std::ranges::equal(info.runtimeImageModes[0], sampledModes) && std::ranges::equal(info.runtimeImageModes[1], storageModes) && std::ranges::equal(info.runtimeImageModes[2], sampledModes), "shared image modes: prepared modes differ from the image's runtime modes");
+        for (const auto& modes : info.runtimeImageModes) storages.insert(modes.data());
+    }
+    require(storages.size() == 2u, "shared image modes: ShaderInfos with identical images hold their own copies of the runtime modes");
+    const auto heldSampled = infos.front().runtimeImageModes[0];
+    {
+        const auto copy = infos.front();
+        require(copy == infos.back() && copy.runtimeImageModes[0].data() == heldSampled.data(), "shared image modes: a copied ShaderInfo duplicated its runtime modes");
+    }
+    infos.clear();
+    ShaderInfo again;
+    again.images = {storage};
+    ResourceMaterializer::PrepareImageModes(again);
+    require(std::ranges::equal(again.runtimeImageModes[0], storageModes), "shared image modes: modes prepared after the first holders went away are wrong");
+    {
+        GcnGuestShaderScope gcn;
+        ShaderInfo guest;
+        guest.images = {sampled};
+        ResourceMaterializer::PrepareImageModes(guest);
+        require(std::ranges::equal(guest.runtimeImageModes[0], ResourceMaterializer::RuntimeImageModes(sampled)) && guest.runtimeImageModes[0].data() != heldSampled.data(), "shared image modes: GCN guest modes reused the RDNA modes");
+    }
+}
+
 constexpr std::array<std::uint32_t, 8> GcnVolumeDescriptor{0x00001000u, 0x00a00000u, 0x0003c00fu, 0xa0800facu, 0x0001e00fu, 0u, 0u, 0u};
 constexpr std::uint32_t GcnType1D = 8u;
 constexpr std::uint32_t GcnType2D = 9u;
@@ -15173,6 +15219,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--empty-table-resolution") {
             verifyEmptyImageTableResolution();
             std::cout << "Empty image table resolutions preserve errors and survive their resolving threads\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-runtime-image-modes") {
+            verifySharedRuntimeImageModes();
+            std::cout << "ShaderInfos with identical images share one copy of each image's runtime modes\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--quad-mask-no-demote") {
