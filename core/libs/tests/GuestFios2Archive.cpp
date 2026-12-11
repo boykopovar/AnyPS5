@@ -126,6 +126,21 @@ void WriteFile(const std::filesystem::path& path, const std::vector<std::uint8_t
     REQUIRE(stream.good());
 }
 
+struct ArchiveCallbackContext {
+    const char* path = nullptr;
+    SceFiosSize size = 0;
+};
+
+int APS5_VABI NestedArchiveSizeCallback(void* ctx, SceFiosOp, SceFiosOpEvent event, int error) {
+    if (event == SCE_FIOS_OPEVENT_COMPLETE && error == SCE_FIOS_OK) {
+        auto* state = static_cast<ArchiveCallbackContext*>(ctx);
+        SceFiosSize nested = 0;
+        const SceFiosSize res = sceFiosArchiveGetMountBufferSizeSync(nullptr, state->path, &nested);
+        if (res == nested) state->size = nested;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -308,20 +323,9 @@ int main() {
     REQUIRE(std::find(mixNames.begin(), mixNames.end(), "onlyhost.txt") != mixNames.end());
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, hostMixArchive) == SCE_FIOS_OK);
 
-    struct CallbackContext {
-        const char* path = nullptr;
-        SceFiosSize size = 0;
-    } callbackContext{psarc1.c_str(), 0};
+    ArchiveCallbackContext callbackContext{psarc1.c_str(), 0};
     SceFiosOpAttr callbackAttr{};
-    callbackAttr.pCallback = +[](void* ctx, SceFiosOp, SceFiosOpEvent event, int error) -> int {
-        if (event == SCE_FIOS_OPEVENT_COMPLETE && error == SCE_FIOS_OK) {
-            auto* state = static_cast<CallbackContext*>(ctx);
-            SceFiosSize nested = 0;
-            const SceFiosSize res = sceFiosArchiveGetMountBufferSizeSync(nullptr, state->path, &nested);
-            if (res == nested) state->size = nested;
-        }
-        return 0;
-    };
+    callbackAttr.pCallback = NestedArchiveSizeCallback;
     callbackAttr.pCallbackContext = &callbackContext;
     SceFiosSize outerSize = 0;
     const SceFiosOp callbackOp = sceFiosArchiveGetMountBufferSize(&callbackAttr, psarc1.c_str(), &outerSize);
