@@ -1,9 +1,11 @@
 #include "prx/libSceFreeType/include/MemoryAllocation.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
@@ -19,7 +21,11 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, const cha
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
-    if (!GuestWritable_nid_no_patch(destination, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    const int saved = errno;
+    const GuestArena::HostWrite guard(destination, bytes);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    errno = saved;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 FreeType::GuestMemoryRec Record(FreeType::GuestMemoryRec* memory, const char* caller) {

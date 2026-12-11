@@ -1,8 +1,14 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
+#include <cstdlib>
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#include <SDL_vulkan.h>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -80,14 +86,68 @@ void WaitDone(const Slot& slot, const char* what) {
     }
 }
 
+int CachedAfterWindowAttach() {
+    SDL_SetMainReady();
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        Require(std::getenv("ANYPS5_REQUIRE_DISPLAY") == nullptr, SDL_GetError());
+        std::cout << "skipped, no display: " << SDL_GetError() << '\n';
+        return VulkanTestSkipped;
+    }
+    AgcDriverLockVulkanLoader_nid_postfix();
+    auto* window = SDL_CreateWindow("Compute pipeline", 0, 0, 128, 128, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+    AgcDriverUnlockVulkanLoader_nid_postfix();
+    if (!window) {
+        Require(std::getenv("ANYPS5_REQUIRE_DISPLAY") == nullptr, SDL_GetError());
+        std::cout << "skipped, no Vulkan window: " << SDL_GetError() << '\n';
+        SDL_Quit();
+        return VulkanTestSkipped;
+    }
+    unsigned count = 0;
+    Require(SDL_Vulkan_GetInstanceExtensions(window, &count, nullptr) == SDL_TRUE, SDL_GetError());
+    std::vector<const char*> extensions(count);
+    Require(SDL_Vulkan_GetInstanceExtensions(window, &count, extensions.data()) == SDL_TRUE, SDL_GetError());
+    const AgcDriver::PresentationWindow target{window, extensions, [](void* context, VkInstance instance) {
+        VkSurfaceKHR surface{};
+        Require(SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(context), instance, &surface) == SDL_TRUE, SDL_GetError());
+        return surface;
+    }, [](void* context, std::uint32_t* width, std::uint32_t* height) {
+        int w = 0, h = 0;
+        SDL_Vulkan_GetDrawableSize(static_cast<SDL_Window*>(context), &w, &h);
+        *width = static_cast<std::uint32_t>(w);
+        *height = static_cast<std::uint32_t>(h);
+    }, 128, 128, {}};
+
+    auto& slot = Slots[0];
+    Submit(0x20, slot, ReaderCode.data(), 0x1234u);
+    AgcDriverWaitIdle_nid_postfix();
+    Require(slot.done == 1 && slot.output[0] == 0x1234u, "the headless dispatch did not finish");
+    AgcDriverAttachWindow_nid_postfix(target);
+    slot.done = 0;
+    slot.output[0] = 0;
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    AgcDriverSetAheadAdoptHook_nid_postfix(&AgcDriver::DriverDetail::AwaitLibraryPrebuilds);
+    Submit(0x20, slot, ReaderCode.data(), 0x1234u);
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriverSetAheadAdoptHook_nid_postfix(nullptr);
+    const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    AgcDriverReleaseWindow_nid_postfix(window);
+    AgcDriverShutdown_nid_postfix();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    Require(slot.done == 1 && slot.output[0] == 0x1234u, "the cached dispatch did not finish on the replacement device");
+    Require(after.created == before.created + 1 && after.ahead == before.ahead + 1, "the cached dispatch's pipeline was not built ahead on the replacement device");
+    return 0;
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
     using AgcDriver::VulkanDevice;
     try {
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device.reset();
+        if (argc == 2 && std::string(argv[1]) == "--cached-after-attach") return CachedAfterWindowAttach();
         Submit(0x28, Slots[0], ReaderCode.data(), 0x1234u);
         WaitDone(Slots[0], "the first dispatch did not finish");
         Require(Slots[0].output[0] == 0x1234u, "the first dispatch stored " + std::to_string(Slots[0].output[0]));

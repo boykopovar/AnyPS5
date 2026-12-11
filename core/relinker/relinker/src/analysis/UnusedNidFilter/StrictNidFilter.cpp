@@ -31,11 +31,13 @@ public:
                 if (hasSceDynlibData) throw RelinkerException("Strict filter: multiple PT_SCE_DYNLIBDATA segments", segment.Offset);
                 hasSceDynlibData = true;
                 sceTableBase = segment.Offset;
+                sceTableSize = segment.FileSize;
             }
             if (segment.Type == 1 && segment.FileSize > segment.MemorySize)
                 throw RelinkerException("Strict filter: invalid load segment size", segment.Offset);
             if (segment.Type != 2) continue;
-            if (!tags.empty()) throw RelinkerException("Strict filter: multiple dynamic segments");
+            if (hasDynamic) throw RelinkerException("Strict filter: multiple dynamic segments");
+            hasDynamic = true;
             bool terminated = false;
             for (std::uint64_t offset = 0; segment.FileSize - offset >= 16; offset += 16) {
                 const auto tag = read<std::int64_t>(segment.Offset + offset);
@@ -54,7 +56,7 @@ public:
         }
     }
 
-    UnusedNidFilter::StrictReachabilityInput Build(const std::vector<NidReference>& references, const std::vector<std::uint8_t>& text, VirtualAddress textVaddr) const {
+    UnusedNidFilter::StrictReachabilityInput Build(const std::vector<NidReference>& references, const std::vector<std::uint8_t>& text, VirtualAddress textVaddr, const std::map<VirtualAddress, VirtualAddress>& extraPointers = {}) const {
         UnusedNidFilter::StrictReachabilityInput input{text, textVaddr, {reader.ReadHeader().EntryPoint}, {}, {}, {}, {}};
         std::size_t codeSegments = 0;
         for (const auto& segment : headers) {
@@ -74,23 +76,29 @@ public:
                 throw RelinkerException("Strict filter: duplicate imported slot", reference.RelocationAddress);
         }
 
-        const auto rela = table(7, 0x6100002F);
+        const auto relaAddress = value(7, 0x6100002F);
         const auto relaSize = value(8, 0x61000031);
-        if (rela.has_value() != relaSize.has_value()) throw RelinkerException("Strict filter: incomplete relocation table metadata");
+        if (relaAddress.has_value() != relaSize.has_value()) throw RelinkerException("Strict filter: incomplete relocation table metadata");
         if (const auto entrySize = value(9, 0x61000033); entrySize && *entrySize != 24)
             throw RelinkerException("Strict filter: invalid RELA entry size");
-        if (rela) {
+        if (relaAddress) {
             if (value(9, 0x61000033) != 24 || *relaSize % 24 != 0)
                 throw RelinkerException("Strict filter: invalid RELA entry size");
-            requireRange(*rela, *relaSize);
+            const auto rela = table(7, 0x6100002F, *relaSize);
             for (std::uint64_t offset = 0; offset < *relaSize; offset += 24) {
                 const auto slot = read<std::uint64_t>(*rela + offset);
                 const auto info = read<std::uint64_t>(*rela + offset + 8);
                 if (static_cast<std::uint32_t>(info) != 8) continue;
                 if (const auto symbol = info >> 32; symbol != 0) {
-                    const auto symbols = table(6, 0x61000039);
                     const auto size = tags.find(0x6100003F);
-                    if (!symbols || size == tags.end() || symbol >= size->second / 24 || (read<std::uint8_t>(*symbols + symbol * 24 + 4) & 15) != 3 || read<std::uint64_t>(*symbols + symbol * 24 + 8) != 0)
+                    if (size == tags.end())
+                        throw RelinkerException("Strict filter: relative relocation has a symbol", slot);
+                    if (size->second % 24 != 0)
+                        throw RelinkerException("Strict filter: invalid symbol table size");
+                    if (size->second / 24 > bytes.size() / 24)
+                        throw RelinkerException("Strict filter: symbol count exceeds image size");
+                    const auto symbols = table(6, 0x61000039, size->second);
+                    if (!symbols || symbol >= size->second / 24 || (read<std::uint8_t>(*symbols + symbol * 24 + 4) & 15) != 3 || read<std::uint64_t>(*symbols + symbol * 24 + 8) != 0)
                         throw RelinkerException("Strict filter: relative relocation has a symbol", slot);
                 }
                 const auto target = read<std::uint64_t>(*rela + offset + 16);
@@ -101,6 +109,13 @@ public:
                     throw RelinkerException("Strict filter: overlapping pointer relocations", slot);
 
             }
+        }
+        for (const auto& [slot, target] : extraPointers) {
+            if (slot > std::numeric_limits<VirtualAddress>::max() - 8)
+                throw RelinkerException("Strict filter: pointer slot address overflow", slot);
+            const auto [recorded, inserted] = input.Pointers.emplace(slot, target);
+            if (input.ImportSlots.contains(slot) || (!inserted && recorded->second != target))
+                throw RelinkerException("Strict filter: overlapping pointer relocations", slot);
         }
 
         for (const auto tag : {12, 13}) {
@@ -122,10 +137,11 @@ public:
             }
         }
 
-        const auto symbols = table(6, 0x61000039);
-        if (symbols) {
+        const auto symbolsAddress = value(6, 0x61000039);
+        if (symbolsAddress) {
             if (value(11, 0x6100003B) != 24) throw RelinkerException("Strict filter: invalid symbol entry size");
             std::uint64_t count = 0;
+            std::optional<MappedRange> symbolsMapping;
             if (const auto size = tags.find(0x6100003F); size != tags.end()) {
                 if (size->second % 24 != 0) throw RelinkerException("Strict filter: invalid symbol table size");
                 count = size->second / 24;
@@ -189,15 +205,33 @@ public:
                         if (chain & 1) break;
                     }
                 } else {
-                    count = reader.ReadDynamicSymbolCount(*symbols, firstSymbol);
+                    if (firstSymbol > bytes.size() / 24)
+                        throw RelinkerException("Strict filter: symbol count exceeds image size");
+                    symbolsMapping = tableRange(6, 0x61000039, static_cast<std::uint64_t>(firstSymbol) * 24);
+                    count = reader.ReadDynamicSymbolCount(symbolsMapping->Offset, firstSymbol);
                 }
             } else {
                 throw RelinkerException("Strict filter: cannot establish dynamic symbol table bounds");
             }
             if (count > bytes.size() / 24) throw RelinkerException("Strict filter: symbol count exceeds image size");
-            requireRange(*symbols, count * 24);
+            const auto symbolsSize = count * 24;
+            std::uint64_t symbols = 0;
+            if (symbolsMapping) {
+                if (symbolsSize > symbolsMapping->Available) {
+                    if (tags.contains(0x61000039)) {
+                        if (hasSceDynlibData)
+                            throw RelinkerException("Strict filter: SCE table is outside PT_SCE_DYNLIBDATA", symbolsMapping->Offset);
+                        throw RelinkerException("Strict filter: file range out of bounds", symbolsMapping->Offset);
+                    }
+                    throw RelinkerException("Strict filter: virtual range is not file-backed", *symbolsAddress);
+                }
+                requireRange(symbolsMapping->Offset, symbolsSize);
+                symbols = symbolsMapping->Offset;
+            } else {
+                symbols = *table(6, 0x61000039, symbolsSize);
+            }
             for (std::uint64_t index = 0; index < count; ++index) {
-                const auto position = *symbols + index * 24;
+                const auto position = symbols + index * 24;
                 const auto section = read<std::uint16_t>(position + 6);
                 const auto info = read<std::uint8_t>(position + 4);
                 const auto type = info & 15;
@@ -220,7 +254,9 @@ private:
     std::vector<ProgramHeader> headers;
     std::map<std::int64_t, std::uint64_t> tags;
     std::uint64_t sceTableBase = 0;
+    std::uint64_t sceTableSize = 0;
     bool hasSceDynlibData = false;
+    bool hasDynamic = false;
 
     void requireRange(std::uint64_t offset, std::uint64_t size) const {
         if (offset > bytes.size() || size > bytes.size() - offset) throw RelinkerException("Strict filter: file range out of bounds", offset);
@@ -234,11 +270,22 @@ private:
         return result;
     }
 
-    std::uint64_t fileOffset(VirtualAddress address, std::uint64_t size) const {
+    struct MappedRange {
+        std::uint64_t Offset = 0;
+        std::uint64_t Available = 0;
+    };
+
+    MappedRange fileRange(VirtualAddress address, std::uint64_t size) const {
         for (const auto& segment : headers)
-            if (segment.Type == 1 && address >= segment.MappedAddress && address - segment.MappedAddress <= segment.FileSize && size <= segment.FileSize - (address - segment.MappedAddress))
-                return segment.Offset + address - segment.MappedAddress;
+            if (segment.Type == 1 && address >= segment.MappedAddress && address - segment.MappedAddress <= segment.FileSize && size <= segment.FileSize - (address - segment.MappedAddress)) {
+                const auto offsetInSegment = address - segment.MappedAddress;
+                return {segment.Offset + offsetInSegment, segment.FileSize - offsetInSegment};
+            }
         throw RelinkerException("Strict filter: virtual range is not file-backed", address);
+    }
+
+    std::uint64_t fileOffset(VirtualAddress address, std::uint64_t size) const {
+        return fileRange(address, size).Offset;
     }
 
     std::optional<std::uint64_t> value(std::int64_t standardTag, std::int64_t osTag) const {
@@ -250,13 +297,22 @@ private:
         return std::nullopt;
     }
 
-    std::optional<std::uint64_t> table(std::int64_t standardTag, std::int64_t osTag) const {
+    std::optional<MappedRange> tableRange(std::int64_t standardTag, std::int64_t osTag, std::uint64_t size) const {
         const auto address = value(standardTag, osTag);
         if (!address) return std::nullopt;
-        if (!tags.contains(osTag)) return fileOffset(*address, 0);
+        if (!tags.contains(osTag)) return fileRange(*address, size);
         if (*address > std::numeric_limits<std::uint64_t>::max() - sceTableBase)
             throw RelinkerException("Strict filter: SCE table file offset overflow", *address);
-        return sceTableBase + *address;
+        if (hasSceDynlibData && (*address > sceTableSize || size > sceTableSize - *address))
+            throw RelinkerException("Strict filter: SCE table is outside PT_SCE_DYNLIBDATA", sceTableBase + *address);
+        const auto offset = sceTableBase + *address;
+        requireRange(offset, size);
+        return MappedRange{offset, hasSceDynlibData ? sceTableSize - *address : bytes.size() - offset};
+    }
+
+    std::optional<std::uint64_t> table(std::int64_t standardTag, std::int64_t osTag, std::uint64_t size) const {
+        const auto range = tableRange(standardTag, osTag, size);
+        return range ? std::optional<std::uint64_t>{range->Offset} : std::nullopt;
     }
 };
 
@@ -265,15 +321,16 @@ class StrictNidFilter : public IUnusedNidFilter {
 
 public:
     explicit StrictNidFilter(Domain::IProgress& progress) : progress(progress) {}
-    std::vector<NidReference> Filter(const std::vector<NidReference>& nidRefs, const std::vector<std::uint8_t>& elfBytes, const std::vector<std::uint8_t>& textSection, VirtualAddress textVAddr, const std::vector<VirtualAddress>&) override {
+    std::vector<NidReference> Filter(const std::vector<NidReference>& nidRefs, const std::vector<std::uint8_t>& elfBytes, const std::vector<std::uint8_t>& textSection, VirtualAddress textVAddr, const std::vector<VirtualAddress>&, const std::map<VirtualAddress, VirtualAddress>& extraPointers) override {
         const StrictImage image(elfBytes);
-        const auto input = image.Build(nidRefs, textSection, textVAddr);
+        const auto input = image.Build(nidRefs, textSection, textVAddr, extraPointers);
         const auto analysis = UnusedNidFilter::AnalyzeStrictReachability(input);
         std::vector<NidReference> result;
+        result.reserve(nidRefs.size());
         for (const auto& reference : nidRefs) {
             if (analysis.ImportSlots.contains(reference.RelocationAddress)) result.push_back(reference);
         }
-        { std::ostringstream message; message << "Strict reachability: " << analysis.Instructions.size() << " instructions; conservative indirect transfers=" << analysis.IndirectTransfers << "\n"; progress.Message(message.str()); }
+        { std::ostringstream message; message << "Strict reachability: " << analysis.InstructionCount << " instructions; conservative indirect transfers=" << analysis.IndirectTransfers << "\n"; progress.Message(message.str()); }
         { std::ostringstream message; message << "Function graph: " << analysis.LiveRegions << "/" << analysis.TotalRegions << " live regions; address-taken roots=" << analysis.AddressTakenRoots << "; unwind functions=" << input.Functions.size() << "\n"; progress.Message(message.str()); }
         return result;
     }

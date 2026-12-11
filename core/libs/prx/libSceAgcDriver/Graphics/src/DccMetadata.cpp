@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -8,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -539,9 +541,15 @@ DccKeys readDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized
 
 DccKeys currentDccKeys(std::uint64_t metaAddress, std::size_t count, bool& memoized);
 
-DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized) {
+DccKeys htileSampleKeys(HtileSample htile) {
+    if (htile == HtileSample::Stored) return DccKeys::Uncompressed;
+    return htile == HtileSample::ClearOne ? DccKeys::Clear1111 : DccKeys::Clear0000;
+}
+
+DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, bool& memoized, HtileSample htile) {
     memoized = false;
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
+    if (htile != HtileSample::Unknown) return htileSampleKeys(htile);
     DccKeys keys;
     if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
     else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
@@ -711,7 +719,9 @@ bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std:
     }
     const bool color = keys == DccKeys::Clear1110 || keys == DccKeys::Clear1111;
     const bool alpha = keys == DccKeys::Clear0001 || keys == DccKeys::Clear1111;
-    const int alphaChannel = layout.channels == 3 ? -1 : alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;
+    const bool singleComponentColor = layout.channels == 1 && !alphaOnMsb && !ShaderRecompiler::GcnGuestShaders();
+    int alphaChannel = -1;
+    if (layout.channels != 3 && !singleComponentColor) alphaChannel = alphaOnMsb ? static_cast<int>(layout.channels) - 1 : 0;
     std::uint32_t elementBits = 0;
     for (std::uint32_t channel = 0; channel < layout.channels; ++channel) elementBits += layout.bits[channel];
     std::vector<std::byte> element(elementBits / 8u);
@@ -750,7 +760,7 @@ DccKeys ScannedDccKeys(std::uint64_t metaAddress, std::size_t keyCount) {
 
 DccKeys TextureClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
     bool memoized = false;
-    return textureClearKeys(resource, guestBytes, memoized);
+    return textureClearKeys(resource, guestBytes, memoized, SampledHtileClear(resource));
 }
 
 bool KeyFastPath() {
@@ -761,9 +771,14 @@ bool KeyFastPath() {
 DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t guestBytes, DccKeyProof& proof) {
     if (resource.dccAddress == 0) return DccKeys::Uncompressed;
     auto& counters = Proofs();
+    if (const auto htile = SampledHtileClear(resource); htile != HtileSample::Unknown) {
+        counters.scanned.fetch_add(1, std::memory_order_relaxed);
+        return htileSampleKeys(htile);
+    }
     if (!KeyFastPath()) {
         counters.scanned.fetch_add(1, std::memory_order_relaxed);
-        return TextureClearKeys(resource, guestBytes);
+        bool unused = false;
+        return textureClearKeys(resource, guestBytes, unused, HtileSample::Unknown);
     }
     const auto count = static_cast<std::size_t>(guestBytes / KeyBytes);
     // The collect precedes the scan: a write landing between them is stamped above `collected`, so
@@ -774,7 +789,7 @@ DccKeys ProvedClearKeys(const GuestTextureResource& resource, std::uint64_t gues
         return proof.keys;
     }
     bool memoized = false;
-    const auto keys = textureClearKeys(resource, guestBytes, memoized);
+    const auto keys = textureClearKeys(resource, guestBytes, memoized, HtileSample::Unknown);
     bool stable = collected != 0 && !memoized;
     if (stable) {
         // After the scan: a write noted since the collect is stamped above it anyway; one noted

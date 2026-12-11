@@ -59,6 +59,7 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <limits>
@@ -105,17 +106,25 @@ int APS5_VABI sk_push_nid_postfix(LibreSslStack* stack, void* element) {
         if (!grown) return 0;
         guestStack.data = grown;
         guestStack.numAlloc *= 2;
-    } else {
-        if (!guestStack.data) throw std::invalid_argument("sk_push: null element array");
-        const auto base = reinterpret_cast<std::uintptr_t>(guestStack.data);
-        const auto offset = static_cast<std::size_t>(guestStack.num) * sizeof(char*);
-        if (base > std::numeric_limits<std::uintptr_t>::max() - offset - sizeof(char*) ||
-            !GuestWritable_nid_no_patch(reinterpret_cast<void*>(base + offset), sizeof(char*))) {
-            throw std::invalid_argument("sk_push: unwritable element array");
-        }
     }
     if (!guestStack.data) throw std::invalid_argument("sk_push: null element array");
-    guestStack.data[guestStack.num] = static_cast<char*>(element);
+    const auto base = reinterpret_cast<std::uintptr_t>(guestStack.data);
+    const auto offset = static_cast<std::size_t>(guestStack.num) * sizeof(char*);
+    if (base > std::numeric_limits<std::uintptr_t>::max() - offset - sizeof(char*)) {
+        throw std::invalid_argument("sk_push: unwritable element array");
+    }
+    auto* const slot = reinterpret_cast<void*>(base + offset);
+    {
+        struct ErrnoRestore {
+            int saved = errno;
+            ~ErrnoRestore() { errno = saved; }
+        } const restoreErrno;
+        const GuestArena::HostWrite slotWrite(slot, sizeof(char*));
+        if (!slotWrite.Open() || !GuestWritable_nid_no_patch(slot, sizeof(char*))) {
+            throw std::invalid_argument("sk_push: unwritable element array");
+        }
+        guestStack.data[guestStack.num] = static_cast<char*>(element);
+    }
     ++guestStack.num;
     guestStack.sorted = 0;
     if (!GuestCopyOut_nid_no_patch(stack, &guestStack, sizeof(guestStack))) {

@@ -1674,6 +1674,9 @@ static void* SizeFailingAlloc(FT_Memory memory, long bytes) {
 static void SizeObjects(const std::vector<unsigned char>& font) {
     Require(FT_New_Size_nid_postfix(nullptr, nullptr) == FT_New_Size(nullptr, nullptr));
     Require(FT_Done_Size_nid_postfix(nullptr) == FT_Done_Size(nullptr));
+    errno = 222;
+    Require(FT_Done_Size_nid_postfix(reinterpret_cast<GuestSizeRec*>(0x10)) == FT_Err_Invalid_Size_Handle);
+    Require(errno == 222);
     Require(FT_Activate_Size_nid_postfix(nullptr) == FT_Activate_Size(nullptr));
     errno = 222;
     Require(FT_Activate_Size_nid_postfix(reinterpret_cast<GuestSizeRec*>(0x10)) == FT_Err_Invalid_Size_Handle);
