@@ -31,6 +31,7 @@
 #else
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1650,6 +1651,8 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
         const std::string first = argc > 1 ? argv[1] : "";
         if (first == "--child" && argc > 2) {
+            const rlimit noCore{1, 1};
+            setrlimit(RLIMIT_CORE, &noCore);
             const std::string mode = argv[2];
             if (mode == "exit") LibcExit_nid_no_patch(7);
             if (mode == "library-path") {
