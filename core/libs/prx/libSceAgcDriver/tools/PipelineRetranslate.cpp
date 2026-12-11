@@ -226,7 +226,7 @@ void RestoreRequests(std::map<RecordedRequestKey, TranslatedRequest>& translatio
             continue;
         }
         try {
-            if (!std::ranges::is_permutation(translation.input->switches, Graphics::PipelineInputCurrentSwitches())) {
+            if (!std::ranges::is_permutation(translation.input->switches, Graphics::CurrentPipelineInputSwitches())) {
                 throw std::invalid_argument("the recorded translation switches differ from the current switches");
             }
             const auto decoded = DecodePipelineInput(LoadRequest(sourcePath, *translation.input));
@@ -245,6 +245,7 @@ void RestoreRequests(std::map<RecordedRequestKey, TranslatedRequest>& translatio
     }
 
     for (const auto& [key, entries] : byCode) {
+        if (entries.empty()) continue;
         const auto gcn = entries.front()->gcnGuestShaders;
         const auto address = entries.front()->codeAddress;
         const bool mixedModes = std::ranges::any_of(entries, [&](const auto* entry) { return entry->gcnGuestShaders != gcn; });
@@ -364,7 +365,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     if (!source.headerValid) throw std::runtime_error("the source pipeline input store is incompatible");
     if (!device.BindPipelineJournal()) throw std::runtime_error("the target pipeline journal could not be bound");
     const auto outputPath = Graphics::PipelineInputsPath();
-    const auto existing = Graphics::ReadPipelineInputs(outputPath, {}, Graphics::PipelineInputReadMode::Metadata);
+    const auto existing = Graphics::ReadPipelineInputs(outputPath, {}, {}, Graphics::PipelineInputReadMode::Metadata);
     if (!TargetStoreRecoverable(existing)) throw std::runtime_error("the target pipeline input store is incomplete or incompatible");
 
     std::set<RecordedRequestKey> needed;
