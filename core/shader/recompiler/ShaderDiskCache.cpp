@@ -1,4 +1,5 @@
 #include "ShaderDiskCache.hpp"
+#include <vector>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
@@ -94,13 +95,13 @@ static_assert(sizeof(ShaderInvocation) == 240, "ShaderInvocation changed: update
 #if defined(__cpp_lib_atomic_shared_ptr)
 static_assert(sizeof(RecompileResult) == 608, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 944, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 968, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
 static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
-static_assert(sizeof(BufferResource) == 32, "BufferResource changed: update the info encoder");
+static_assert(sizeof(BufferResource) == 36, "BufferResource changed: update the info encoder");
 static_assert(sizeof(ImageResource) == 248, "ImageResource changed: update the info encoder");
 static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update the info encoder");
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
@@ -146,7 +147,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 12, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 14, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 55, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
@@ -529,6 +530,7 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Values(std::span<const std::uint64_t>(binding.imageSamplers));
     writer.Flags(binding.bufferRead);
     writer.Values(std::span<const std::uint32_t>(binding.bufferExtent));
+    writer.Values(std::span<const std::uint32_t>(binding.bufferReadBound));
     writer.List(binding.imageOverwrites, [](Writer& out, const ImageOverwrite& proof) { encodeOverwrite(out, proof); });
 }
 
@@ -560,6 +562,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Values(binding.imageSamplers);
     reader.Flags(binding.bufferRead);
     reader.Values(binding.bufferExtent);
+    reader.Values(binding.bufferReadBound);
     reader.List(binding.imageOverwrites, 133, [](Reader& in, ImageOverwrite& proof) { decodeOverwrite(in, proof); });
 }
 
@@ -859,6 +862,8 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.formattedReadMask);
         out.Value(buffer.scalar);
         out.Value(buffer.typedAlignment);
+        out.Value(buffer.dynamicAccess);
+        out.Value(buffer.staticReadExtent);
     });
     writer.List(info.images, [](Writer& out, const ImageResource& image) {
         out.Value(image.source);
@@ -968,7 +973,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 27, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 32, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -981,6 +986,8 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.formattedReadMask);
         in.Value(buffer.scalar);
         in.Value(buffer.typedAlignment);
+        in.Value(buffer.dynamicAccess);
+        in.Value(buffer.staticReadExtent);
     });
     reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
         in.Value(image.source);
@@ -1688,6 +1695,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
     "APS5_SHADER_CACHE_NO_PRUNE",
+    "APS5_SHADER_CACHE_MAX_MB",
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_KEEP_SPECIALIZED_MIB",
@@ -2104,6 +2112,42 @@ private:
 #endif
     }
 
+    static constexpr std::size_t KeptOtherVersions = 1;
+
+    static std::uint64_t CacheCapBytes() {
+        constexpr std::uint64_t DefaultMiB = 10 * 1024;
+        const char* value = std::getenv("APS5_SHADER_CACHE_MAX_MB");
+        if (value == nullptr || *value == '\0') return DefaultMiB << 20;
+        char* end = nullptr;
+        const auto mib = std::strtoull(value, &end, 10);
+        if (end == value || *end != '\0') return DefaultMiB << 20;
+        return mib > (UINT64_MAX >> 20) ? UINT64_MAX : mib << 20;
+    }
+
+    static std::uint64_t TreeBytes(const std::filesystem::path& folder) {
+        std::uint64_t bytes = 0;
+        std::error_code error;
+#ifdef _WIN32
+        File::ForEachDirectoryEntry(folder, error, [&](const std::filesystem::path& entry) {
+            WIN32_FILE_ATTRIBUTE_DATA data{};
+            if (!GetFileAttributesExW(entry.c_str(), GetFileExInfoStandard, &data)) return;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) bytes += TreeBytes(entry);
+            else bytes += (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        });
+#else
+        for (std::filesystem::recursive_directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, error), end;
+             !error && it != end; it.increment(error)) {
+            std::error_code statusError;
+            const auto status = it->symlink_status(statusError);
+            if (statusError || !std::filesystem::is_regular_file(status)) continue;
+            const auto size = it->file_size(statusError);
+            if (!statusError) bytes += size;
+        }
+#endif
+        return bytes;
+    }
+
     void housekeeping() {
         std::error_code error;
 #ifdef _WIN32
@@ -2124,17 +2168,39 @@ private:
         const auto now = std::chrono::system_clock::now();
         if (const char* noPrune = std::getenv("APS5_SHADER_CACHE_NO_PRUNE"); noPrune == nullptr || *noPrune == '\0' || std::strcmp(noPrune, "0") == 0) {
             const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+            struct OtherVersion {
+                std::filesystem::path path;
+                std::chrono::system_clock::time_point used;
+                bool stamped;
+            };
+            std::vector<OtherVersion> others;
             File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
                 const auto name = entry.filename().native();
                 std::error_code entryError;
                 if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
                     !std::filesystem::is_directory(entry, entryError)) return;
                 auto used = lastWriteTime(entry / "last-used");
+                const bool stamped = used.has_value();
                 if (!used) used = lastWriteTime(entry);
-                if (used && now - *used > std::chrono::hours(24 * 14)) {
-                    RemoveTree(entry, entryError);
-                }
+                if (used) others.push_back({entry, *used, stamped});
             });
+            std::ranges::sort(others, [](const OtherVersion& left, const OtherVersion& right) { return left.stamped != right.stamped ? left.stamped : left.used > right.used; });
+            std::vector<OtherVersion> kept;
+            for (const auto& version : others) {
+                std::error_code entryError;
+                if (kept.size() < KeptOtherVersions && now - version.used <= std::chrono::hours(24 * 14)) kept.push_back(version);
+                else RemoveTree(version.path, entryError);
+            }
+            if (const auto cap = CacheCapBytes(); cap != 0 && !kept.empty()) {
+                std::vector<std::uint64_t> sizes;
+                auto total = TreeBytes(active);
+                for (const auto& version : kept) total += sizes.emplace_back(TreeBytes(version.path));
+                for (std::size_t index = kept.size(); index-- > 0 && total > cap;) {
+                    std::error_code entryError;
+                    RemoveTree(kept[index].path, entryError);
+                    total -= sizes[index];
+                }
+            }
         }
         const auto temporaryMarker = std::filesystem::path(".tmp.").native();
         File::ForEachDirectoryEntry(active, error, [&](const auto& entry) {
