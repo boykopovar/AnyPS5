@@ -64,13 +64,13 @@
 #endif
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include <sys/mman.h>
 #endif
 #endif
 
@@ -1016,6 +1016,25 @@ MapsScan mappingAbove(std::uintptr_t cursor, HostRun& run) {
 }
 #endif
 
+#if defined(__linux__)
+bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end, bool writable) {
+    for (auto cursor = begin; cursor < end;) {
+        std::uintptr_t runEnd = end;
+        const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, end, &runEnd);
+        if (logical < 0 || (logical & PROT_READ) == 0 || (writable && (logical & PROT_WRITE) == 0)) return false;
+        cursor = runEnd > cursor && runEnd < end ? runEnd : end;
+    }
+    return true;
+}
+
+bool readTrapped(std::uintptr_t cursor, std::uintptr_t& next) {
+    std::uintptr_t runEnd = next;
+    const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, next, &runEnd);
+    if (runEnd > cursor && runEnd < next) next = runEnd;
+    return logical >= 0;
+}
+#endif
+
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
 // order, stopping early when it returns false. Returns false when the address space cannot be queried.
 template <class Emit>
@@ -1093,8 +1112,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 }
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
                 const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
-                const auto next = std::min<std::uintptr_t>(end, query.vma_end);
+                auto next = std::min<std::uintptr_t>(end, query.vma_end);
+#if defined(__linux__)
+                if (readable || !readTrapped(cursor, next)) recordRun(next, readable, writable);
+#else
                 recordRun(next, readable, writable);
+#endif
                 if (!emit(PageRun{cursor, next, readable, writable})) return true;
                 cursor = next;
                 continue;
@@ -1154,8 +1177,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             cursor = gapEnd;
             continue;
         }
-        const auto next = std::min(end, run.last);
+        auto next = std::min(end, run.last);
+#if defined(__linux__)
+        if (run.readable || !readTrapped(cursor, next)) recordRun(next, run.readable, run.writable);
+#else
         recordRun(next, run.readable, run.writable);
+#endif
         if (!emit(PageRun{cursor, next, run.readable, run.writable})) return true;
         cursor = next;
 #endif
@@ -1220,7 +1247,7 @@ bool readableWithoutQuery(std::uintptr_t address, std::size_t bytes) {
 
 // Checks that [address, address + bytes) is mapped with read (and, if asked, write) access. Returns
 // an empty string when it is, otherwise why it is not.
-bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason) {
+bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason, bool readTraps = false) {
     const TimedAccess timed(CounterVerify, bytes);
     if (onOwnLiveStack(address, bytes)) return true;
 #ifdef __linux__
@@ -1228,6 +1255,9 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 #endif
     bool accessible = true;
     const bool queried = describePages(address, bytes, [&](const PageRun& run) {
+#if defined(__linux__)
+        if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end, writable)) return true;
+#endif
         if (!run.readable) {
             accessible = false;
             if (reason != nullptr) {
@@ -1250,7 +1280,7 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 
 std::string verify(std::uintptr_t address, std::size_t bytes, bool writable) {
     std::string reason;
-    checkAccess(address, bytes, writable, &reason);
+    checkAccess(address, bytes, writable, &reason, true);
     return reason;
 }
 
@@ -1771,7 +1801,7 @@ struct WriteTracker {
             const auto first = std::max(address, blockBegin(block));
             const auto stop = std::min<std::uint64_t>(end, blockBegin(block) + WriteBlockBytes);
             if (!blockPartWatched(first, stop)) continue;
-            stamp(block, stampGeneration, StampKind::Driver);
+            if (stampOf(block) != stampGeneration) stamp(block, stampGeneration, StampKind::Driver);
             noteDriverStore(block, address, end, stampGeneration, complete);
         }
     }
@@ -3309,24 +3339,32 @@ private:
     std::size_t bytes;
 };
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true) {
+using OwnStoreRange = std::pair<std::uint64_t, std::uint64_t>;
+using OwnStoreRanges = std::span<const OwnStoreRange>;
+
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
     if (bytes == 0) return 0;
     const auto pinned = pinStoreRanges(address, bytes);
     BreakProofs();
     const BreakWhenStored breakStored;
-    const auto stampStored = [complete](WriteTracker& tracker, std::pair<std::uint64_t, std::uint64_t> stored) -> std::uint64_t {
-        if (stored.second <= stored.first) return 0;
+    const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
+        if (std::none_of(stored.begin(), stored.end(), [](const auto& range) { return range.second > range.first; })) return 0;
         ++tracker.generation;
-        if (!tracker.watched || !tracker.covers(stored.first, static_cast<std::size_t>(stored.second - stored.first))) {
-            tracker.noteUnstampedStore(stored.first, stored.second);
-            if (tracker.watched) tracker.stampWatchedPart(stored.first, stored.second, tracker.generation, complete);
-            return 0;
+        bool watched = true;
+        for (const auto& range : stored) {
+            if (range.second <= range.first) continue;
+            for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
+                tracker.noteDriverStore(block, range.first, range.second, tracker.generation, complete);
+            if (!tracker.watched || !tracker.covers(range.first, static_cast<std::size_t>(range.second - range.first))) {
+                tracker.noteUnstampedStore(range.first, range.second);
+                if (tracker.watched) tracker.stampWatchedPart(range.first, range.second, tracker.generation, complete);
+                watched = false;
+                continue;
+            }
+            for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
+                if (tracker.stampOf(block) != tracker.generation) tracker.stamp(block, tracker.generation, StampKind::Driver);
         }
-        for (auto block = tracker.blockOf(stored.first); block <= tracker.blockOf(stored.second - 1); ++block) {
-            tracker.stamp(block, tracker.generation, StampKind::Driver);
-            tracker.noteDriverStore(block, stored.first, stored.second, tracker.generation, complete);
-        }
-        return tracker.generation;
+        return watched ? tracker.generation.load(std::memory_order_relaxed) : 0;
     };
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
@@ -3355,16 +3393,18 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store) {
+    const OwnStoreRange stored{address, address + bytes};
     return storeOwn(address, bytes, false, [&](std::span<std::byte>) {
         store();
-        return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
+        return OwnStoreRanges{&stored, 1};
     });
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store) {
+    const OwnStoreRange stored{address, address + bytes};
     return storeOwn(address, bytes, true, [&](std::span<std::byte> image) {
         store(image);
-        return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
+        return OwnStoreRanges{&stored, 1};
     });
 }
 
@@ -3491,6 +3531,24 @@ bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::
     return true;
 }
 
+bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    const auto end = address + bytes;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
+        const auto found = tracker.driverPieces.find(block);
+        if (found == tracker.driverPieces.end()) return false;
+        if (found->second.whole > generation) continue;
+        const auto start = tracker.blockBegin(block);
+        const auto from = static_cast<std::uint32_t>(std::max(address, start) - start);
+        const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, start + WriteBlockBytes) - start);
+        if (!found->second.covers(from, to, generation)) return false;
+    }
+    return true;
+}
+
 std::uint64_t TrackerGeneration() {
     auto& tracker = Tracker();
     // Under the mutex: a collect bumps the generation before its walk, and a walk still running
@@ -3594,6 +3652,15 @@ bool UnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::ui
     tracker.initialize();
     if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
     return tracker.cpuUnchanged(address, bytes, generation) && tracker.rangeUnchanged(address, bytes, generation, false);
+}
+
+bool CpuUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
+    return tracker.cpuUnchanged(address, bytes, generation);
 }
 
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
@@ -4029,11 +4096,30 @@ unsigned long long CodeOffset(const void* address) {
 namespace {
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushHook{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> readGuard{nullptr};
+std::atomic<bool (*)(std::uint64_t, std::size_t)> queuedWriteRecorder{nullptr};
+std::atomic<void (*)()> queuedWriteSubmitter{nullptr};
 
 void PrepareHostRead(std::uintptr_t address, std::size_t bytes) {
     if (const auto guard = readGuard.load(std::memory_order_acquire)) guard(address, bytes);
     FlushGpuWrites(address, bytes);
 }
+}
+
+void SetQueuedWriteRecorder(bool (*recorder)(std::uint64_t, std::size_t)) {
+    queuedWriteRecorder.store(recorder, std::memory_order_release);
+}
+
+bool RecordQueuedWrites(std::uint64_t address, std::size_t bytes) {
+    const auto recorder = queuedWriteRecorder.load(std::memory_order_acquire);
+    return recorder != nullptr && recorder(address, bytes);
+}
+
+void SetQueuedWriteSubmitter(void (*submitter)()) {
+    queuedWriteSubmitter.store(submitter, std::memory_order_release);
+}
+
+void SubmitQueuedWrites() {
+    if (const auto submitter = queuedWriteSubmitter.load(std::memory_order_acquire)) submitter();
 }
 
 void SetFlushHook(void (*hook)(std::uint64_t, std::size_t)) {
@@ -4459,6 +4545,43 @@ bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
     return EqualsCommittedUnsynced(address, bytes);
 }
 
+bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element) {
+    if (count == 0 || element.empty()) return true;
+    if (stride == 0 || count == 1) {
+        count = 1;
+        stride = element.size();
+    }
+    constexpr auto Limit = std::numeric_limits<std::uint64_t>::max();
+    require(count - 1 <= (Limit - element.size()) / stride, "repeated guest range overflows");
+    const auto span = static_cast<std::size_t>(stride * (count - 1) + element.size());
+    require(address <= Limit - span, "repeated guest range wraps the address space");
+    GuardRead(address, span);
+    FlushGpuWrites(address, span);
+    const TimedAccess timed(CounterCompare, span);
+#ifndef _WIN32
+    if (Accessible(reinterpret_cast<const void*>(address), span)) {
+        for (std::size_t index = 0; index < count; ++index) {
+            if (std::memcmp(reinterpret_cast<const void*>(address + index * stride), element.data(), element.size()) != 0) return false;
+        }
+        return true;
+    }
+#endif
+    constexpr std::size_t ChunkBytes = std::size_t{1} << 20;
+    struct RepeatChunkStorage {};
+    auto& chunk = HostThreadLocal<std::vector<std::byte>, RepeatChunkStorage>();
+    const auto perChunk = std::max<std::size_t>(1, ChunkBytes / stride);
+    for (std::size_t first = 0; first < count; first += perChunk) {
+        const auto blocks = std::min(perChunk, count - first);
+        const auto bytes = static_cast<std::size_t>(stride * (blocks - 1) + element.size());
+        if (chunk.size() < bytes) chunk.resize(bytes);
+        copyCommitted(address + first * stride, std::span(chunk).first(bytes));
+        for (std::size_t index = 0; index < blocks; ++index) {
+            if (std::memcmp(chunk.data() + index * stride, element.data(), element.size()) != 0) return false;
+        }
+    }
+    return true;
+}
+
 bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return true;
     const TimedAccess timed(CounterCompare, bytes.size());
@@ -4670,10 +4793,9 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
     auto* destination = reinterpret_cast<std::byte*>(address);
     const auto size = current.size();
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
+    std::vector<OwnStoreRange> exactStored;
     storeOwn(address, size, true, [&](std::span<std::byte> image) {
         CheckRange(destination, size, 1, true);
-        std::size_t firstChanged = size;
-        std::size_t lastChanged = 0;
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         bool masked = false;
@@ -4695,13 +4817,10 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
                     destination[index] = current[index];
                 }
             }
-            firstChanged = std::min(firstChanged, at + static_cast<std::size_t>(std::countr_zero(changed)));
-            lastChanged = std::max(lastChanged, at + 32 - static_cast<std::size_t>(std::countl_zero(changed)));
-            if (stored == nullptr) continue;
             for (auto bits = changed; bits != 0;) {
                 const auto first = static_cast<std::uint32_t>(std::countr_zero(bits));
                 const auto length = static_cast<std::uint32_t>(std::countr_one(bits >> first));
-                appendStored(*stored, address + at + first, address + at + first + length);
+                appendStored(exactStored, address + at + first, address + at + first + length);
                 bits &= ~(((1u << length) - 1u) << first);
             }
         }
@@ -4710,15 +4829,14 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
         for (; at < size; ++at) {
             if (current[at] == original[at] || (keepGuest && destination[at] != original[at])) continue;
             destination[at] = current[at];
-            if (stored != nullptr) appendStored(*stored, address + at, address + at + 1);
-            firstChanged = std::min(firstChanged, at);
-            lastChanged = std::max(lastChanged, at + 1);
+            appendStored(exactStored, address + at, address + at + 1);
         }
         for (std::size_t index = 0; index < image.size(); ++index) {
             image[index] = current[index] != original[index] && !(keepGuest && image[index] != original[index]) ? current[index] : image[index];
         }
-        return firstChanged < lastChanged ? std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged} : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        return OwnStoreRanges{exactStored};
     });
+    if (stored != nullptr) for (const auto& range : exactStored) appendStored(*stored, range.first, range.second);
 }
 
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit) {
@@ -4741,13 +4859,14 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
     auto* destination = reinterpret_cast<std::uint8_t*>(address);
     const auto size = current.size();
     std::size_t lost = 0;
+    OwnStoreRange stored{};
     storeOwn(address, size, false, [&](std::span<std::byte>) {
         CheckRange(destination, size, 1, true);
         if (unchangedSince != 0u) {
             auto& tracker = Tracker();
             if (!tracker.cpuUnchanged(address, size, unchangedSince) || tracker.refusedSince(address, address + size, unchangedSince)) {
                 lost = size;
-                return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                return OwnStoreRanges{};
             }
         }
         std::size_t firstChanged = size;
@@ -4772,7 +4891,9 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
             for (std::size_t index = at; index < at + 8; ++index) exchange(index);
         }
         for (; at < size && lost == 0; ++at) exchange(at);
-        return firstChanged < lastChanged ? std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged} : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        if (firstChanged >= lastChanged) return OwnStoreRanges{};
+        stored = {address + firstChanged, address + lastChanged};
+        return OwnStoreRanges{&stored, 1};
     }, false);
     return lost;
 }
