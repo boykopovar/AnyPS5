@@ -86,7 +86,12 @@ std::string CleanPath(std::string_view input) {
     while (start < temp.size()) {
         const std::size_t end = std::min(temp.find('/', start), temp.size());
         const std::string_view part = std::string_view(temp).substr(start, end - start);
-        if (!part.empty() && part != ".") parts.push_back(part);
+        if (part == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else if (!absolute) parts.push_back(part);
+        } else if (!part.empty() && part != ".") {
+            parts.push_back(part);
+        }
         start = end + 1;
     }
     std::string out = absolute ? "/" : "";
@@ -160,7 +165,7 @@ struct MountedArchive {
     std::uint32_t blockSize = 0;
     std::vector<PsarcEntry> entries;
     std::vector<std::uint32_t> blockSizes;
-    std::vector<std::uint64_t> blockOffsets;
+    std::vector<std::uint64_t> cumulativeBlockSizes;
     std::unordered_map<std::string, std::size_t> pathToEntry;
     std::unordered_map<std::string, DirectoryListing> directories;
     std::set<std::string> directorySet;
@@ -192,7 +197,9 @@ struct MountedArchive {
         const std::uint64_t firstBlock = offset / blockSize;
         const std::uint64_t lastBlock = (offset + toRead - 1) / blockSize;
 
-        std::uint64_t diskOffset = blockOffsets[entry.blockListStart + static_cast<std::size_t>(firstBlock)];
+        const std::uint64_t startOffset = cumulativeBlockSizes[entry.blockListStart];
+        const std::uint64_t firstOffset = cumulativeBlockSizes[entry.blockListStart + static_cast<std::size_t>(firstBlock)];
+        std::uint64_t diskOffset = entry.dataOffset + (firstOffset - startOffset);
 
         std::vector<std::uint8_t> compressed;
         std::vector<std::uint8_t> blockBuffer;
@@ -354,15 +361,21 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
     const std::size_t blockTableBytes = header.tocLength - blockTableOffset;
     const std::size_t blockCount = blockTableBytes / blockWidth;
     archive->blockSizes.resize(blockCount);
+    archive->cumulativeBlockSizes.resize(blockCount + 1, 0);
     for (std::size_t i = 0; i < blockCount; ++i) {
         const std::uint8_t* p = toc.data() + blockTableOffset + i * blockWidth;
         if (blockWidth == 1) archive->blockSizes[i] = p[0];
         else if (blockWidth == 2) archive->blockSizes[i] = ReadBe16(p);
         else if (blockWidth == 3) archive->blockSizes[i] = ReadBe24(p);
         else archive->blockSizes[i] = ReadBe32(p);
+        const std::uint32_t stored = archive->blockSizes[i];
+        const std::uint64_t step = stored == 0 ? header.blockSize : stored;
+        if (step > std::numeric_limits<std::uint64_t>::max() - archive->cumulativeBlockSizes[i]) {
+            return SCE_FIOS_ERROR_BAD_ARCHIVE;
+        }
+        archive->cumulativeBlockSizes[i + 1] = archive->cumulativeBlockSizes[i] + step;
     }
 
-    archive->blockOffsets.resize(archive->blockSizes.size());
     for (const PsarcEntry& entry : archive->entries) {
         if (entry.uncompressedSize == 0) continue;
         const std::uint64_t totalBlocks = (entry.uncompressedSize - 1) / header.blockSize + 1;
@@ -372,16 +385,10 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
         if (entry.uncompressedSize > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             return SCE_FIOS_ERROR_BAD_ARCHIVE;
         }
-        std::uint64_t runningOffset = entry.dataOffset;
-        for (std::uint64_t b = 0; b < totalBlocks; ++b) {
-            const std::size_t idx = entry.blockListStart + static_cast<std::size_t>(b);
-            archive->blockOffsets[idx] = runningOffset;
-            const std::uint32_t stored = archive->blockSizes[idx];
-            const std::uint64_t step = stored == 0 ? header.blockSize : stored;
-            if (step > std::numeric_limits<std::uint64_t>::max() - runningOffset) {
-                return SCE_FIOS_ERROR_BAD_ARCHIVE;
-            }
-            runningOffset += step;
+        const std::uint64_t span = archive->cumulativeBlockSizes[entry.blockListStart + static_cast<std::size_t>(totalBlocks)] -
+                                   archive->cumulativeBlockSizes[entry.blockListStart];
+        if (span > std::numeric_limits<std::uint64_t>::max() - entry.dataOffset) {
+            return SCE_FIOS_ERROR_BAD_ARCHIVE;
         }
     }
     if (archive->entries[0].uncompressedSize > MaxManifestBytes) {
@@ -393,6 +400,7 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
         return SCE_FIOS_ERROR_BAD_ARCHIVE;
     }
 
+    archive->directorySet.insert(archive->KeyFor(""));
     const std::string_view manifest(reinterpret_cast<const char*>(manifestBytes.data()), manifestBytes.size());
     std::size_t entryIndex = 1;
     std::size_t pos = 0;
@@ -402,6 +410,9 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
         std::string_view line = manifest.substr(pos, end - pos);
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         const std::string clean = CleanRelative(line);
+        if (clean.size() > SCE_FIOS_PATH_MAX || clean == ".." || clean.rfind("../", 0) == 0) {
+            return SCE_FIOS_ERROR_BAD_ARCHIVE;
+        }
         if (!clean.empty()) {
             archive->pathToEntry[archive->KeyFor(clean)] = entryIndex;
             RegisterDirectoryHierarchy(*archive, clean);

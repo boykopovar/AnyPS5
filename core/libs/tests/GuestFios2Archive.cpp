@@ -329,7 +329,7 @@ int main() {
     callbackAttr.pCallbackContext = &callbackContext;
     SceFiosSize outerSize = 0;
     const SceFiosOp callbackOp = sceFiosArchiveGetMountBufferSize(&callbackAttr, psarc1.c_str(), &outerSize);
-    REQUIRE(callbackOp > 0 && sceFiosOpSyncWait(callbackOp) == SCE_FIOS_OK);
+    REQUIRE(callbackOp > 0 && sceFiosOpSyncWait(callbackOp) == mountSize);
     REQUIRE(outerSize == mountSize && callbackContext.size == mountSize);
 
     const std::string corrupt = corruptPath.generic_string();
