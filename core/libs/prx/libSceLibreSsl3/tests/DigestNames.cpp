@@ -519,8 +519,10 @@ void CheckPkeyGet1Rsa() {
 void CheckPkeySet1EcKeyAtomic() {
     LibreSsl3EvpPkey pkey{};
     pkey.references = 1;
-    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&pkey, nullptr) == 0);
-    Require(pkey.type == 0 && pkey.key == nullptr);
+    LibreSsl3EvpPkey nullPkey{};
+    nullPkey.references = 1;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&nullPkey, nullptr) == 0);
+    Require(nullPkey.type == 408 && nullPkey.key == nullptr);
 
     LibreSsl3EcKey overflowEc{};
     overflowEc.references = std::numeric_limits<std::int32_t>::max();
