@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -79,6 +80,7 @@ struct DrawEntry {
     std::uint64_t touched = 0;
     std::list<std::uint64_t>::iterator order;
     std::uint64_t shape = 0;
+    std::optional<std::uint64_t> chargedRecipeBytes;
     std::shared_ptr<DrawEntry> donor;
 };
 
@@ -94,6 +96,7 @@ enum class DrawMiss : std::size_t { FrontDiffering, FragmentDiffering, OtherDiff
 struct DrawEntryCounters {
     std::uint64_t lookups = 0, absent = 0, hits = 0, stageValidations = 0, stageEqual = 0, variantsCompared = 0, inserts = 0, shapeUpdates = 0, variantsInserted = 0, variantsEvicted = 0, present = 0, unstable = 0, touches = 0, verifyHits = 0, verifyMismatches = 0;
     std::array<std::uint64_t, static_cast<std::size_t>(DrawMiss::Count)> misses{};
+    std::array<std::uint64_t, static_cast<std::size_t>(EntryOutcome::Count)> validationMisses{};
     std::array<std::uint64_t, MaxDispatchVariants> variantHitsByRank{};
     double validateUs = 0;
 
@@ -121,7 +124,13 @@ private:
     std::size_t bucketMask = 0;
 };
 
-enum class DrawVerdict { Drawn, Nothing, Rejected };
+enum class DrawVerdict { Drawn, Nothing, Rejected, Split };
+
+struct DrawSplit {
+    std::uint32_t targets = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
 
 struct StageCapture {
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiled;
@@ -154,6 +163,7 @@ struct DrawUserPatch {
 
 struct DrawRelocationPending {
     std::uint64_t key = 0, alias = 0, identity = 0;
+    std::weak_ptr<const DrawEntry> donor;
 };
 
 struct DrawRelocationTrial {

@@ -9,12 +9,43 @@
 #include <filesystem>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace Pad {
+namespace Detail {
+
+inline std::FILE* OpenInputCommandFile(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto handle = ::CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return nullptr;
+    const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
+    if (descriptor == -1) {
+        ::CloseHandle(handle);
+        return nullptr;
+    }
+    std::FILE* file = ::_fdopen(descriptor, "rb");
+    if (file == nullptr) ::_close(descriptor);
+    return file;
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
+}
+
 class InputCommandFile {
 public:
     struct Input {
@@ -91,24 +122,17 @@ private:
     };
 
     Command read() const {
-#ifdef _WIN32
-        std::FILE* file = _wfopen(path.c_str(), L"rb");
-#else
-        std::FILE* file = std::fopen(path.c_str(), "rb");
-#endif
-        if (file == nullptr) return {};
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(Detail::OpenInputCommandFile(path), std::fclose);
+        if (!file) return {};
         std::string contents;
         char chunk[2048];
         std::size_t got = 0;
-        while ((got = std::fread(chunk, 1, sizeof(chunk), file)) != 0) {
-            if (contents.size() + got > 64 * 1024) {
-                std::fclose(file);
-                return {};
-            }
+        while ((got = std::fread(chunk, 1, sizeof(chunk), file.get())) != 0) {
+            if (contents.size() + got > 64 * 1024) return {};
             contents.append(chunk, got);
         }
-        const bool failed = std::ferror(file) != 0;
-        std::fclose(file);
+        const bool failed = std::ferror(file.get()) != 0;
+        file.reset();
 #ifdef _WIN32
         const auto endOfText = contents.find('\x1a');
         if (endOfText != std::string::npos) contents.resize(endOfText);

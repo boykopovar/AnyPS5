@@ -450,7 +450,7 @@ void GuestMetadataWrites() {
     }
 }
 
-void CheckProjectionWrites(Decoder& decoder);
+void CheckProjectionWrites(Decoder& decoder, bool expectUnsupported = false);
 
 void CheckCommon(const Videodec2Hevc::PictureInfo& info, unsigned bitDepth) {
     Require(info.width == 64 && info.height == 40, "coded luma dimensions");
@@ -641,7 +641,7 @@ std::vector<std::uint8_t> Replacement(unsigned wanted) {
     return {};
 }
 
-void CheckProjectionWrites(Decoder& decoder) {
+void CheckProjectionWrites(Decoder& decoder, bool expectUnsupported) {
     Videodec2Hevc::PictureInfo info;
     std::memset(&info, 0x6b, sizeof(info));
     info.thisSize = sizeof(info);
@@ -649,6 +649,7 @@ void CheckProjectionWrites(Decoder& decoder) {
     std::memcpy(before.data(), &info, sizeof(info));
     std::memset(before.data() + 8, 0, 4);
     const bool completed = TryProjection([&] { sceVideodec2GetHevcPictureInfo_nid_postfix(&decoder.output, &info); });
+    if (expectUnsupported) Require(!completed, "expected unsupported metadata projection");
     if (!completed) Require(std::memcmp(before.data(), &info, sizeof(info)) == 0, "ambiguous replacement query changed more than validity word");
 }
 
@@ -743,19 +744,21 @@ void MalformedParameterHistory() {
     decoder.Decode(original, 70);
     Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "initial malformed-history picture");
     Require(decoder.Query().attachedData == 3070, "initial malformed-history metadata");
-    std::vector<std::uint8_t> malformed{0, 0, 1, 0x44, 1, 0x80};
-    malformed.insert(malformed.end(), original.begin(), original.end());
+    Require(original.size() >= 7 && ((original[4] >> 1) & 63) == 35, "HevcMain10Stream must start with AUD");
+    const std::array<std::uint8_t, 6> truncatedPps{0, 0, 1, 0x44, 1, 0x80};
+    std::vector<std::uint8_t> malformed = original;
+    malformed.insert(malformed.begin() + 7, truncatedPps.begin(), truncatedPps.end());
     bool failed = false;
     try { decoder.Decode(malformed, 71); }
     catch (const std::runtime_error&) { failed = true; }
     if (!failed) {
         Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "malformed parameter output");
-        CheckProjectionWrites(decoder);
+        CheckProjectionWrites(decoder, true);
     }
     Require(sceVideodec2Reset_nid_postfix(decoder.handle) == 0, "reset malformed parameter state");
     decoder.Decode(original, 72);
     Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0 && decoder.output.isValid, "clean decode after malformed parameter reset");
-    CheckProjectionWrites(decoder);
+    CheckProjectionWrites(decoder, true);
 }
 
 void TransferAssociation() {
@@ -796,6 +799,241 @@ void TransferAssociation() {
     }
 }
 
+void InvalidSeiAndSliceSyntax() {
+    struct SliceSpan {
+        std::size_t header;
+        std::size_t end;
+    };
+    const auto findSlice = [](const std::vector<std::uint8_t>& stream) -> SliceSpan {
+        std::vector<std::size_t> starts;
+        for (std::size_t index = 0; index + 2 < stream.size(); ++index)
+            if (stream[index] == 0 && stream[index + 1] == 0 && stream[index + 2] == 1) starts.push_back(index + 3);
+        for (std::size_t index = 0; index < starts.size(); ++index) {
+            const auto header = starts[index];
+            if (((stream[header] >> 1) & 63) < 32) {
+                const auto end = index + 1 == starts.size() ? stream.size() : starts[index + 1] - 3;
+                return {header, end};
+            }
+        }
+        Require(false, "rich fixture VCL slice not found");
+        return {0, 0};
+    };
+    for (const std::uint8_t nalHeader : {std::uint8_t{0x50}, std::uint8_t{0x4e}}) {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        bytes.insert(bytes.end(), {0, 0, 1, nalHeader, 1, 147, 1, 16, 0x80});
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "misplaced alternative-transfer SEI was accepted");
+        Require(!state.transferUnsupported.empty() && !state.preferredTransfer.has_value(), "misplaced alternative-transfer SEI poisoned CLVS transfer state");
+        const auto followUp = Videodec2Hevc::Parse_nid_no_patch(state, std::array<std::uint8_t, 6>{0, 0, 1, 0x02, 0x01, 0xc0});
+        Require(!followUp.unsupported.empty(), "CLVS transfer error must persist across non-IRAP picture");
+    }
+    for (const std::uint8_t payloadType : {std::uint8_t{0}, std::uint8_t{45}}) {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        bytes.insert(bytes.end(), {0, 0, 1, 0x50, 1, payloadType, 1, 0, 0x80});
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "prefix-only SEI in suffix NAL after slices was accepted");
+    }
+    {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        bytes.insert(bytes.end(), {0, 0, 1, 0x4e, 1, 4, 1, 0, 0x80});
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "prefix SEI after slices was accepted");
+    }
+    {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        const std::array<std::uint8_t, 9> hashSei{0, 0, 1, 0x4e, 1, 132, 1, 0, 0x80};
+        bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header - 3), hashSei.begin(), hashSei.end());
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "suffix-only decoded-picture-hash SEI in prefix NAL before slices was accepted");
+    }
+    {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        const std::array<std::uint8_t, 9> suffixBefore{0, 0, 1, 0x50, 1, 4, 1, 0, 0x80};
+        bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header - 3), suffixBefore.begin(), suffixBefore.end());
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "suffix SEI before slices was accepted");
+    }
+    for (const std::uint8_t reservedType : {std::uint8_t{10}, std::uint8_t{22}}) {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        const std::array<std::uint8_t, 3> replacement{static_cast<std::uint8_t>(reservedType << 1), 1, 0xe0};
+        bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header), bytes.begin() + static_cast<std::ptrdiff_t>(slice.end));
+        bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header), replacement.begin(), replacement.end());
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "reserved VCL NAL type was accepted");
+    }
+    {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        Require(slice.end - slice.header >= 3, "rich fixture slice payload");
+        bytes[slice.header + 2] &= 0x7fu;
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "picture starting without first_slice_segment_in_pic_flag was accepted");
+    }
+    {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        const unsigned sliceType = (bytes[slice.header] >> 1) & 63u;
+        const std::array<std::uint8_t, 6> pps1{0, 0, 1, 0x44, 1, 0x58};
+        bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header - 3), pps1.begin(), pps1.end());
+        const std::uint8_t secondSliceByte = (sliceType >= 16 && sliceType <= 21) ? 0x14 : 0x28;
+        bytes.insert(bytes.end(), {0, 0, 1, static_cast<std::uint8_t>(sliceType << 1), 1, secondSliceByte});
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(!metadata.unsupported.empty(), "different PPS IDs within one picture were accepted");
+    }
+    {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        const std::array<std::uint8_t, 9> transferSei{0, 0, 1, 0x4e, 1, 147, 1, 16, 0x80};
+        bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header - 3), transferSei.begin(), transferSei.end());
+        bytes.insert(bytes.end(), {0, 0, 1, 0x50, 1, 132, 1, 0, 0x80});
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(metadata.unsupported.empty() && metadata.info.alternativeTransferPresent == 1 && metadata.info.preferredTransfer == 16, "valid prefix 147 and suffix 132 SEI positive control");
+    }
+    for (const std::uint8_t payloadType : {std::uint8_t{4}, std::uint8_t{5}}) {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        std::vector<std::uint8_t> secondSlice(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header), bytes.begin() + static_cast<std::ptrdiff_t>(slice.end));
+        Require(secondSlice.size() >= 3, "second slice payload");
+        secondSlice[2] &= 0x7fu;
+        bytes.insert(bytes.end(), {0, 0, 1, 0x4e, 1, payloadType, 1, 0, 0x80});
+        bytes.insert(bytes.end(), {0, 0, 1});
+        bytes.insert(bytes.end(), secondSlice.begin(), secondSlice.end());
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(metadata.unsupported.empty(), "prefix user-data SEI between two slices was rejected");
+    }
+    {
+        std::vector<std::uint8_t> bytes(HevcMetadataFixture::Rich.begin(), HevcMetadataFixture::Rich.end());
+        const auto slice = findSlice(bytes);
+        std::vector<std::uint8_t> secondSlice(bytes.begin() + static_cast<std::ptrdiff_t>(slice.header), bytes.begin() + static_cast<std::ptrdiff_t>(slice.end));
+        Require(secondSlice.size() >= 3, "second slice payload for suffix check");
+        secondSlice[2] &= 0x7fu;
+        bytes.insert(bytes.end(), {0, 0, 1, 0x50, 1, 4, 1, 0, 0x80});
+        bytes.insert(bytes.end(), {0, 0, 1});
+        bytes.insert(bytes.end(), secondSlice.begin(), secondSlice.end());
+        Videodec2Hevc::State state;
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, bytes);
+        Require(metadata.unsupported.empty(), "suffix SEI between two slices was rejected");
+    }
+    for (const std::uint8_t reservedType : {std::uint8_t{10}, std::uint8_t{22}}) {
+        Videodec2Hevc::State state;
+        const auto firstPicture = Videodec2Hevc::Parse_nid_no_patch(state, HevcMetadataFixture::Rich);
+        Require(firstPicture.unsupported.empty(), "rich fixture baseline picture failed");
+        const std::array<std::uint8_t, 6> reservedUnit{0, 0, 1, static_cast<std::uint8_t>(reservedType << 1), 1, 0xe0};
+        const auto metadata = Videodec2Hevc::Parse_nid_no_patch(state, reservedUnit);
+        Require(metadata.unsupported.find("reserved") != std::string::npos, "reserved VCL NAL type after a picture was not rejected as reserved");
+    }
+}
+
+void InvalidNalOrder() {
+    const auto splitUnits = [](std::span<const std::uint8_t> stream) {
+        std::vector<std::size_t> starts;
+        for (std::size_t index = 0; index + 2 < stream.size(); ++index) {
+            if (stream[index] == 0 && stream[index + 1] == 0 && stream[index + 2] == 1) {
+                starts.push_back(index + 3);
+                index += 2;
+            }
+        }
+        std::vector<std::vector<std::uint8_t>> units;
+        for (std::size_t index = 0; index < starts.size(); ++index) {
+            const auto start = starts[index];
+            auto end = index + 1 == starts.size() ? stream.size() : starts[index + 1] - 3;
+            while (end > start && stream[end - 1] == 0) --end;
+            std::vector<std::uint8_t> unit{0, 0, 1};
+            unit.insert(unit.end(), stream.begin() + static_cast<std::ptrdiff_t>(start), stream.begin() + static_cast<std::ptrdiff_t>(end));
+            units.push_back(std::move(unit));
+        }
+        return units;
+    };
+    const auto joinUnits = [](const std::vector<std::span<const std::uint8_t>>& parts) {
+        std::vector<std::uint8_t> combined;
+        for (const auto part : parts) combined.insert(combined.end(), part.begin(), part.end());
+        return combined;
+    };
+    const auto rich = splitUnits(HevcMetadataFixture::Rich);
+    const auto main10 = splitUnits(HevcFixture::HevcMain10Stream);
+    Require(rich.size() == 5 && main10.size() == 5, "fixture NAL unit split");
+    auto secondSlice = rich[4];
+    Require(secondSlice.size() >= 6, "rich second slice payload");
+    secondSlice[5] &= 0x7fu;
+    const std::array<std::uint8_t, 6> aud{0, 0, 1, 0x46, 0x01, 0x10};
+    const std::array<std::uint8_t, 5> eos{0, 0, 1, 0x48, 0x01};
+    const std::array<std::uint8_t, 5> eob{0, 0, 1, 0x4a, 0x01};
+    const std::array<std::uint8_t, 6> filler{0, 0, 1, 0x4c, 0x01, 0x80};
+    const std::array<std::uint8_t, 6> trailSlice{0, 0, 1, 0x02, 0x01, 0xc0};
+    const auto expectRejectedPreservesState = [&](std::span<const std::uint8_t> invalidUnit, const char* message) {
+        Videodec2Hevc::State state;
+        const auto baseline = Videodec2Hevc::Parse_nid_no_patch(state, HevcMetadataFixture::Rich);
+        Require(baseline.unsupported.empty() && state.vps[0] && state.sps[0] && state.pps[0], "baseline rich picture");
+        const auto vpsBefore = state.vps[0]->bytes;
+        const auto spsBefore = state.sps[0]->bytes;
+        const auto ppsBefore = state.pps[0]->bytes;
+        const auto rejected = Videodec2Hevc::Parse_nid_no_patch(state, invalidUnit);
+        Require(!rejected.unsupported.empty(), message);
+        Require(state.vps[0] && state.vps[0]->bytes == vpsBefore && state.vps[0]->unsupported.empty(), "rejected access unit corrupted VPS state");
+        Require(state.sps[0] && state.sps[0]->bytes == spsBefore && state.sps[0]->unsupported.empty(), "rejected access unit corrupted SPS state");
+        Require(state.pps[0] && state.pps[0]->bytes == ppsBefore && state.pps[0]->unsupported.empty(), "rejected access unit corrupted PPS state");
+        Require(!state.afterEnd && state.hadPicture && state.unsupported.empty(), "rejected access unit corrupted sequence state");
+        const auto followUp = Videodec2Hevc::Parse_nid_no_patch(state, trailSlice);
+        Require(followUp.unsupported.empty() && !followUp.info.irap && followUp.info.width == 64 && followUp.info.height == 48, "valid non-IRAP picture failed after rejected out-of-order access unit");
+    };
+    for (const std::size_t paramIndex : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+        const auto afterSlice = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], main10[paramIndex]});
+        expectRejectedPreservesState(afterSlice, "parameter set after slice was accepted");
+        const auto betweenSlices = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], main10[paramIndex], secondSlice});
+        expectRejectedPreservesState(betweenSlices, "parameter set between slices was accepted");
+    }
+    expectRejectedPreservesState(joinUnits({aud, aud, main10[1], main10[2], main10[3], main10[4]}), "duplicate AUD was accepted");
+    expectRejectedPreservesState(joinUnits({main10[1], aud, main10[2], main10[3], main10[4]}), "non-leading AUD was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], aud}), "trailing AUD after slice was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], eos, main10[4]}), "EOS before slice was accepted");
+    expectRejectedPreservesState(joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eos, secondSlice}), "EOS before last slice was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], eob, main10[4]}), "EOB before slice was accepted");
+    expectRejectedPreservesState(joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eob, secondSlice}), "EOB before last slice was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eob, eos}), "EOB before EOS was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eos, eos}), "duplicate EOS was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eob, eob}), "duplicate EOB was accepted");
+    expectRejectedPreservesState(joinUnits({main10[0], main10[1], main10[2], main10[3], main10[4], eos, filler}), "NAL unit after EOS other than EOB was accepted");
+    expectRejectedPreservesState(eos, "pictureless EOS was accepted");
+    expectRejectedPreservesState(eob, "pictureless EOB was accepted");
+    {
+        Videodec2Hevc::State state;
+        const auto withEos = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eos});
+        const auto metaEos = Videodec2Hevc::Parse_nid_no_patch(state, withEos);
+        Require(metaEos.unsupported.empty() && metaEos.info.endSequencePresent == 1 && metaEos.info.endStreamPresent == 0 && state.afterEnd, "valid trailing EOS positive control");
+        Require(!Videodec2Hevc::Parse_nid_no_patch(state, trailSlice).unsupported.empty(), "non-IRAP after valid EOS must be rejected");
+        const auto withBoth = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eos, eob});
+        const auto metaBoth = Videodec2Hevc::Parse_nid_no_patch(state, withBoth);
+        Require(metaBoth.unsupported.empty() && metaBoth.info.endSequencePresent == 1 && metaBoth.info.endStreamPresent == 1 && state.afterEnd, "valid trailing EOS+EOB positive control");
+        const auto withEob = joinUnits({rich[0], rich[1], rich[2], rich[3], rich[4], eob});
+        const auto metaEob = Videodec2Hevc::Parse_nid_no_patch(state, withEob);
+        Require(metaEob.unsupported.empty() && metaEob.info.endSequencePresent == 0 && metaEob.info.endStreamPresent == 1 && state.afterEnd, "valid trailing EOB positive control");
+    }
+    const std::array<std::uint8_t, 6> pps1RefSps1{0, 0, 1, 0x44, 0x01, 0x4a};
+    const std::array<std::uint8_t, 6> sliceRefPps1{0, 0, 1, 0x02, 0x01, 0xa8};
+    for (const auto& endNal : {eos, eob}) {
+        Videodec2Hevc::State state;
+        const auto baseline = Videodec2Hevc::Parse_nid_no_patch(state, HevcMetadataFixture::Rich);
+        Require(baseline.unsupported.empty() && !state.afterEnd, "baseline picture before unavailable-SPS end unit");
+        const auto missingSpsWithEnd = Videodec2Hevc::Parse_nid_no_patch(state, joinUnits({pps1RefSps1, sliceRefPps1, endNal}));
+        Require(!missingSpsWithEnd.unsupported.empty() && state.afterEnd, "slice with unavailable SPS and EOS/EOB must advance afterEnd");
+        const auto followUp = Videodec2Hevc::Parse_nid_no_patch(state, trailSlice);
+        Require(!followUp.unsupported.empty(), "non-IRAP after unavailable-SPS slice with EOS/EOB must be rejected");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -816,4 +1054,6 @@ int main(int argc, char** argv) {
     PictureTimingAssociation();
     MalformedParameterHistory();
     TransferAssociation();
+    InvalidSeiAndSliceSyntax();
+    InvalidNalOrder();
 }

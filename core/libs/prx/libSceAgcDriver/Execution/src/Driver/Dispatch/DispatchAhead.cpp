@@ -19,6 +19,11 @@ std::map<std::size_t, Driver::ResolvedDispatch>& Driver::resolvedAhead() {
     return ShaderRecompiler::ThreadOwned(resolved);
 }
 
+std::size_t& Driver::skippedEmptyIndirectEnd() {
+    static thread_local std::size_t end = 0;
+    return end;
+}
+
 Driver::GroupCaptureStats& Driver::groupCaptureStats() {
     static thread_local GroupCaptureStats stats;
     return stats;
@@ -62,6 +67,7 @@ std::size_t& PreviewedUntil() {
 
 void Driver::clearResolvedAhead() {
     PreviewedUntil() = 0;
+    skippedEmptyIndirectEnd() = 0;
     auto& resolved = resolvedAhead();
     if (resolved.empty()) return;
     groupCaptureStats().stale += resolved.size();
@@ -122,8 +128,8 @@ bool OverlapsLabel(std::span<const ShaderRecompiler::MemoryRegion> regions, cons
 
 void Driver::resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from) {
     static const bool allQueues = std::getenv("APS5_GROUP_CAPTURE_ALL_QUEUES") != nullptr;
-    if (!allQueues && submission.queue == 0) return;
-    if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu);
+    if ((!allQueues && submission.queue == 0) || from < skippedEmptyIndirectEnd()) return;
+    if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu, "group_ahead");
     auto& resolved = resolvedAhead();
     const auto localDevice = device.Load();
     if (resolved.contains(from) || localDevice == nullptr) return;
@@ -231,9 +237,9 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     }
                     Pm4::NoteDispatchRegisters(packet, preview);
                 } else if (Pm4::IndirectRegisterOpcode(opcode)) {
-                    const auto found = submission.registerLists.find(scan);
-                    if (count != 5 || found == submission.registerLists.end() || found->second.size() != static_cast<std::size_t>(packet[4]) * 2 || !Pm4::IndirectRegistersValid(found->second)) break;
-                    Pm4::ExecuteIndirectRegisters(packet, found->second, preview);
+                    const auto* found = submission.registerLists.find(scan);
+                    if (count != 5 || found == nullptr || found->size() != static_cast<std::size_t>(packet[4]) * 2 || !Pm4::IndirectRegistersValid(*found)) break;
+                    Pm4::ExecuteIndirectRegisters(packet, *found, preview);
                 } else if (!Pm4::AccessesMemory(header) && opcode != 0x3c && opcode != 0x93 && opcode != 0x37 && opcode != 0x42 && opcode != 0x46 && opcode != 0x49 && opcode != 0x58) {
                     try {
                         Pm4::Execute(packet, preview);
@@ -281,9 +287,15 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
             }
             currentPacketOffset() = cursor;
             try {
+                bool skippedEmpty = false;
                 if (opcode == 0x15) dispatch(scratch, packet, submission);
-                else dispatchIndirect(scratch, packet, submission);
+                else skippedEmpty = dispatchIndirect(scratch, packet, submission) == IndirectDispatchResult::SkippedEmpty;
                 Pm4::NoteDispatchRegisters(packet, scratch);
+                if (skippedEmpty) {
+                    skippedEmptyIndirectEnd() = next;
+                    cursor = next;
+                    continue;
+                }
             } catch (const std::exception&) {
                 ++stats.failures;
                 break;
@@ -309,7 +321,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     const auto& snapshot = *found->second.registeredShader;
                     std::vector<ShaderRecompiler::MemoryRegion> memory{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}};
                     if (!snapshot.header.empty()) memory.push_back({snapshot.headerAddress, snapshot.header});
-                    auto lap = std::chrono::steady_clock::now();
+                    auto lap = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     std::array<double, DriverPhaseCount> phaseMs{};
                     auto phaseLap = lap;
                     DispatchPhaseTiming phaseTiming{profile, lap, phaseMs, phaseLap};
