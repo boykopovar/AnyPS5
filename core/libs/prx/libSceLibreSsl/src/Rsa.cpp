@@ -58,8 +58,10 @@
  */
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/ObjectTable.hpp"
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -1386,12 +1388,109 @@ const LibreSslRsaMethod DefaultMethod {
     nullptr,
 };
 
-int ByteCount(const LibreSslBignum* number, const char* function) {
-    if (!number) throw std::invalid_argument(std::string(function) + ": null modulus");
-    if (number->top == 0) return 0;
-    if (number->top < 0) throw std::invalid_argument(std::string(function) + ": negative modulus word count");
-    if (!number->d) throw std::invalid_argument(std::string(function) + ": null modulus words");
-    const std::int64_t bits = static_cast<std::int64_t>(number->top - 1) * 64 + std::bit_width(number->d[number->top - 1]);
+template <typename T>
+T CopyGuestRecord(const T* source, const char* function, const char* what) {
+    T value {};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable " + what);
+    return value;
+}
+
+LibreSslRsaMethod CopyGuestMethod(const LibreSslRsa* rsa, const char* function) {
+    if (!rsa) GuestFault_nid_no_patch(function);
+    const auto* method = CopyGuestRecord(rsa, function, "RSA").meth;
+    if (!method) GuestFault_nid_no_patch(function);
+    return CopyGuestRecord(method, function, "RSA method");
+}
+
+void AppendGuestBytes(std::vector<unsigned char>& destination, const unsigned char* source, std::size_t length, const char* function, const char* what) {
+    unsigned char chunk[4096];
+    for (std::size_t offset = 0; offset < length;) {
+        const std::size_t count = std::min(sizeof(chunk), length - offset);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, source + offset, count);
+        errno = savedErrno;
+        if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable " + what);
+        destination.insert(destination.end(), chunk, chunk + count);
+        offset += count;
+    }
+}
+
+bool CopyGuestDerObject(const unsigned char* source, std::int64_t available, std::vector<unsigned char>& destination, const char* function) {
+    constexpr std::uint64_t MaxPublicKeyDerBytes = 1024 * 1024;
+    if (available <= 0) return false;
+    std::int64_t remaining = available;
+    std::size_t offset = 0;
+    const auto readByte = [&]() {
+        const unsigned char byte = CopyGuestRecord(source + offset, function, "DER input");
+        destination.push_back(byte);
+        ++offset;
+        return byte;
+    };
+    const unsigned char first = readByte();
+    const bool constructed = (first & 0x20) != 0;
+    const int tagClass = first & 0xC0;
+    int tag = first & 0x1F;
+    if (tagClass != 0 || !constructed) return false;
+    if (tag == 0x1F) {
+        if (--remaining == 0) return false;
+        long value = 0;
+        unsigned char byte = readByte();
+        while (byte & 0x80) {
+            value = value << 7 | (byte & 0x7F);
+            if (--remaining == 0) return false;
+            if (value > (INT_MAX >> 7)) return false;
+            byte = readByte();
+        }
+        value = value << 7 | (byte & 0x7F);
+        tag = static_cast<int>(value);
+        if (--remaining == 0) return false;
+    } else {
+        if (--remaining == 0) return false;
+    }
+    if (tag != 16) return false;
+    int lengthBytes = static_cast<int>(remaining);
+    if (lengthBytes-- < 1) return false;
+    const unsigned char lengthFirst = readByte();
+    if (lengthFirst == 0x80) {
+        return true;
+    }
+    std::uint64_t contentLength = 0;
+    if (lengthFirst & 0x80) {
+        unsigned count = lengthFirst & 0x7F;
+        if (lengthBytes < static_cast<int>(count)) return false;
+        unsigned char byte = 0;
+        while (count) {
+            byte = readByte();
+            --count;
+            if (byte) {
+                contentLength = byte;
+                break;
+            }
+        }
+        if (count >= sizeof(std::uint64_t)) return false;
+        while (count-- > 0) contentLength = (contentLength << 8) | readByte();
+    } else {
+        contentLength = lengthFirst;
+    }
+    if (contentLength > static_cast<std::uint64_t>(INT64_MAX)) return false;
+    const auto header = static_cast<std::int64_t>(offset);
+    if (contentLength > static_cast<std::uint64_t>(available - header)) return false;
+    if (contentLength > MaxPublicKeyDerBytes) NotImplemented_nid_no_patch(function);
+    AppendGuestBytes(destination, source + offset, static_cast<std::size_t>(contentLength), function, "DER input");
+    return true;
+}
+
+int ByteCount(const LibreSslBignum* guestNumber, const char* function) {
+    if (!guestNumber) GuestFault_nid_no_patch(function);
+    const LibreSslBignum number = CopyGuestRecord(guestNumber, function, "modulus");
+    if (number.top == 0) return 0;
+    if (number.top < 0) throw std::invalid_argument(std::string(function) + ": negative modulus word count");
+    if (!number.d) GuestFault_nid_no_patch(function);
+    const std::uint64_t topWord = CopyGuestRecord(number.d + (number.top - 1), function, "modulus words");
+    const std::int64_t bits = static_cast<std::int64_t>(number.top - 1) * 64 + std::bit_width(topWord);
     if (bits > INT_MAX - 7) throw std::invalid_argument(std::string(function) + ": modulus bit count overflows int");
     return static_cast<int>((bits + 7) / 8);
 }
@@ -1402,8 +1501,7 @@ extern "C" {
 
 int LibreSslRsaFlags_nid_no_patch(const LibreSslRsa* rsa) {
     if (!rsa) return 0;
-    if (!rsa->meth) throw std::invalid_argument("RSA_flags_nid_postfix: null method");
-    return rsa->meth->flags;
+    return CopyGuestMethod(rsa, "RSA_flags_nid_postfix").flags;
 }
 
 int APS5_VABI RSA_flags_nid_postfix(const LibreSslRsa* rsa) {
@@ -1411,8 +1509,8 @@ int APS5_VABI RSA_flags_nid_postfix(const LibreSslRsa* rsa) {
 }
 
 int LibreSslRsaSize_nid_no_patch(const LibreSslRsa* rsa) {
-    if (!rsa) throw std::invalid_argument("RSA_size_nid_postfix: null key");
-    return ByteCount(static_cast<const LibreSslBignum*>(rsa->n), "RSA_size_nid_postfix");
+    if (!rsa) GuestFault_nid_no_patch("RSA_size_nid_postfix");
+    return ByteCount(static_cast<const LibreSslBignum*>(CopyGuestRecord(rsa, "RSA_size_nid_postfix", "RSA").n), "RSA_size_nid_postfix");
 }
 
 int APS5_VABI RSA_size_nid_postfix(const LibreSslRsa* rsa) {
@@ -1443,7 +1541,7 @@ LibreSslRsa* APS5_VABI RSA_new_nid_postfix(void) {
 void LibreSslRsaFree_nid_no_patch(LibreSslRsa* rsa) {
     if (!rsa) return;
     if (std::atomic_ref<int>(rsa->references).fetch_sub(1) - 1 > 0) return;
-    if (!rsa->meth) throw std::invalid_argument("RSA_free_nid_postfix: null method");
+    if (!rsa->meth) GuestFault_nid_no_patch("RSA_free_nid_postfix");
     if (rsa->engine) NotImplemented_nid_no_patch("RSA_free: releasing an ENGINE");
     if (rsa->exData) NotImplemented_nid_no_patch("RSA_free: freeing ex_data");
     if (rsa->blinding || rsa->mtBlinding) NotImplemented_nid_no_patch("RSA_free: freeing blinding");
@@ -1458,9 +1556,9 @@ void APS5_VABI RSA_free_nid_postfix(LibreSslRsa* rsa) {
 }
 
 int LibreSslRsaPublicEncrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) throw std::invalid_argument("RSA_public_encrypt_nid_postfix: null key or method");
+    if (!rsa || !rsa->meth) GuestFault_nid_no_patch("RSA_public_encrypt_nid_postfix");
     const auto encrypt = Operation<RsaCrypt>(*rsa->meth, OperationPublicEncrypt);
-    if (!encrypt) throw std::invalid_argument("RSA_public_encrypt_nid_postfix: method without rsa_pub_enc");
+    if (!encrypt) GuestFault_nid_no_patch("RSA_public_encrypt_nid_postfix");
     return encrypt(length, from, to, rsa, padding);
 }
 
@@ -1469,9 +1567,9 @@ int APS5_VABI RSA_public_encrypt_nid_postfix(int length, const unsigned char* fr
 }
 
 int LibreSslRsaPublicDecrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) throw std::invalid_argument("RSA_public_decrypt_nid_postfix: null key or method");
+    if (!rsa || !rsa->meth) GuestFault_nid_no_patch("RSA_public_decrypt_nid_postfix");
     const auto decrypt = Operation<RsaCrypt>(*rsa->meth, OperationPublicDecrypt);
-    if (!decrypt) throw std::invalid_argument("RSA_public_decrypt_nid_postfix: method without rsa_pub_dec");
+    if (!decrypt) GuestFault_nid_no_patch("RSA_public_decrypt_nid_postfix");
     return decrypt(length, from, to, rsa, padding);
 }
 
@@ -1480,9 +1578,8 @@ int APS5_VABI RSA_public_decrypt_nid_postfix(int length, const unsigned char* fr
 }
 
 int LibreSslRsaPrivateEncrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) throw std::invalid_argument("RSA_private_encrypt_nid_postfix: null key or method");
-    const auto encrypt = Operation<RsaCrypt>(*rsa->meth, OperationPrivateEncrypt);
-    if (!encrypt) throw std::invalid_argument("RSA_private_encrypt_nid_postfix: method without rsa_priv_enc");
+    const auto encrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_private_encrypt_nid_postfix"), OperationPrivateEncrypt);
+    if (!encrypt) GuestFault_nid_no_patch("RSA_private_encrypt_nid_postfix");
     return encrypt(length, from, to, rsa, padding);
 }
 
@@ -1491,9 +1588,8 @@ int APS5_VABI RSA_private_encrypt_nid_postfix(int length, const unsigned char* f
 }
 
 int LibreSslRsaPrivateDecrypt_nid_no_patch(int length, const unsigned char* from, unsigned char* to, LibreSslRsa* rsa, int padding) {
-    if (!rsa || !rsa->meth) throw std::invalid_argument("RSA_private_decrypt_nid_postfix: null key or method");
-    const auto decrypt = Operation<RsaCrypt>(*rsa->meth, OperationPrivateDecrypt);
-    if (!decrypt) throw std::invalid_argument("RSA_private_decrypt_nid_postfix: method without rsa_priv_dec");
+    const auto decrypt = Operation<RsaCrypt>(CopyGuestMethod(rsa, "RSA_private_decrypt_nid_postfix"), OperationPrivateDecrypt);
+    if (!decrypt) GuestFault_nid_no_patch("RSA_private_decrypt_nid_postfix");
     return decrypt(length, from, to, rsa, padding);
 }
 
@@ -1502,10 +1598,10 @@ int APS5_VABI RSA_private_decrypt_nid_postfix(int length, const unsigned char* f
 }
 
 int LibreSslRsaSign_nid_no_patch(int type, const unsigned char* digest, unsigned int digestLength, unsigned char* signature, unsigned int* signatureLength, LibreSslRsa* rsa) {
-    if (!rsa) throw std::invalid_argument("RSA_sign_nid_postfix: null key");
-    if (rsa->flags & RsaFlagSignVerify) {
-        if (!rsa->meth) throw std::invalid_argument("RSA_sign_nid_postfix: null method");
-        if (rsa->meth->sign) return reinterpret_cast<RsaSign>(rsa->meth->sign)(type, digest, digestLength, signature, signatureLength, rsa);
+    if (!rsa) GuestFault_nid_no_patch("RSA_sign_nid_postfix");
+    if (CopyGuestRecord(rsa, "RSA_sign_nid_postfix", "RSA").flags & RsaFlagSignVerify) {
+        if (const auto sign = CopyGuestMethod(rsa, "RSA_sign_nid_postfix").sign)
+            return reinterpret_cast<RsaSign>(sign)(type, digest, digestLength, signature, signatureLength, rsa);
     }
     const DigestObject* object = nullptr;
     std::uint64_t algorithmLength = 0;
@@ -1536,7 +1632,6 @@ int LibreSslRsaSign_nid_no_patch(int type, const unsigned char* digest, unsigned
     std::vector<unsigned char> encoded;
     const unsigned char* data = digest;
     if (object) {
-        encoded.reserve(static_cast<std::size_t>(length));
         AppendDerHeader(encoded, 0x30, contentLength);
         AppendDerHeader(encoded, 0x30, algorithmLength);
         AppendDerHeader(encoded, 0x06, static_cast<std::uint64_t>(object->length));
@@ -1545,13 +1640,17 @@ int LibreSslRsaSign_nid_no_patch(int type, const unsigned char* digest, unsigned
         encoded.push_back(0x00);
         AppendDerHeader(encoded, 0x04, digestLength);
         RequireBuffer(digest, digestLength, "RSA_sign_nid_postfix", "digest");
-        if (digestLength) encoded.insert(encoded.end(), digest, digest + digestLength);
+        AppendGuestBytes(encoded, digest, digestLength, "RSA_sign_nid_postfix", "digest");
         data = encoded.data();
     }
     const int result = RSA_private_encrypt_nid_postfix(static_cast<int>(length), data, signature, rsa, PaddingPkcs1);
     if (result <= 0) return 0;
-    if (!signatureLength) throw std::invalid_argument("RSA_sign_nid_postfix: null signature length");
-    *signatureLength = static_cast<unsigned int>(result);
+    if (!signatureLength) GuestFault_nid_no_patch("RSA_sign_nid_postfix");
+    const auto written = static_cast<unsigned int>(result);
+    const int savedErrno = errno;
+    const bool stored = GuestCopyOut_nid_no_patch(signatureLength, &written, sizeof(written));
+    errno = savedErrno;
+    if (!stored) throw std::invalid_argument("RSA_sign_nid_postfix: unwritable signature length");
     return 1;
 }
 
@@ -1560,9 +1659,9 @@ int APS5_VABI RSA_sign_nid_postfix(int type, const unsigned char* digest, unsign
 }
 
 int LibreSslRsaVerify_nid_no_patch(int type, const unsigned char* digest, unsigned int digestLength, const unsigned char* signature, unsigned int signatureLength, LibreSslRsa* rsa) {
-    if (!rsa) throw std::invalid_argument("RSA_verify_nid_postfix: null key");
+    if (!rsa) GuestFault_nid_no_patch("RSA_verify_nid_postfix");
     if (rsa->flags & RsaFlagSignVerify) {
-        if (!rsa->meth) throw std::invalid_argument("RSA_verify_nid_postfix: null method");
+        if (!rsa->meth) GuestFault_nid_no_patch("RSA_verify_nid_postfix");
         if (rsa->meth->verify) return reinterpret_cast<RsaVerify>(rsa->meth->verify)(type, digest, digestLength, signature, signatureLength, rsa);
     }
     if (signatureLength != static_cast<unsigned int>(RSA_size_nid_postfix(rsa))) {
@@ -1593,11 +1692,13 @@ int APS5_VABI RSA_verify_nid_postfix(int type, const unsigned char* digest, unsi
 
 LibreSslRsa* APS5_VABI d2i_RSA_PUBKEY_nid_postfix(LibreSslRsa** out, const unsigned char** input, std::int64_t length) {
     if (!input) throw std::invalid_argument(std::string(__func__) + ": null input pointer");
-    const unsigned char* data = *input;
+    const unsigned char* data = CopyGuestRecord(input, __func__, "input pointer");
     if (length <= 0) return nullptr;
     if (!data) throw std::invalid_argument(std::string(__func__) + ": null input");
+    std::vector<unsigned char> der;
+    if (!CopyGuestDerObject(data, length, der, __func__)) return nullptr;
     Element publicKey;
-    if (!ReadTop(data, length, 16, publicKey) || !publicKey.constructed) return nullptr;
+    if (!ReadTop(der.data(), static_cast<std::int64_t>(der.size()), 16, publicKey) || !publicKey.constructed) return nullptr;
     if (publicKey.indefinite) UnsupportedEncoding(__func__, "indefinite-length SEQUENCE");
     Cursor fields {publicKey.content, publicKey.length};
     Algorithm algorithm;
@@ -1613,10 +1714,50 @@ LibreSslRsa* APS5_VABI d2i_RSA_PUBKEY_nid_postfix(LibreSslRsa** out, const unsig
     }
     auto* rsa = DecodeRsaPublicKey(key.data(), static_cast<long>(key.size()), __func__);
     if (!rsa) return nullptr;
-    *input = publicKey.end;
+    const unsigned char* next = data + (publicKey.end - der.data());
+    LibreSslRsa* previous = nullptr;
     if (out) {
-        RSA_free_nid_postfix(*out);
-        *out = rsa;
+        try {
+            previous = CopyGuestRecord(out, __func__, "output pointer");
+        } catch (...) {
+            RSA_free_nid_postfix(rsa);
+            throw;
+        }
+    }
+    const int savedErrno = errno;
+    if (out) {
+        const bool wroteOut = GuestCopyOut_nid_no_patch(out, &rsa, sizeof(rsa));
+        if (!wroteOut) {
+            errno = savedErrno;
+            RSA_free_nid_postfix(rsa);
+            throw std::invalid_argument(std::string(__func__) + ": unwritable output pointer");
+        }
+        if (!GuestCopyOut_nid_no_patch(input, &next, sizeof(next))) {
+            GuestCopyOut_nid_no_patch(out, &previous, sizeof(previous));
+            errno = savedErrno;
+            RSA_free_nid_postfix(rsa);
+            throw std::invalid_argument(std::string(__func__) + ": unwritable input pointer");
+        }
+        errno = savedErrno;
+        if (previous) {
+            try {
+                RSA_free_nid_postfix(previous);
+            } catch (...) {
+                const int rollbackErrno = errno;
+                GuestCopyOut_nid_no_patch(out, &previous, sizeof(previous));
+                GuestCopyOut_nid_no_patch(input, &data, sizeof(data));
+                errno = rollbackErrno;
+                RSA_free_nid_postfix(rsa);
+                throw;
+            }
+        }
+        return rsa;
+    }
+    const bool wroteInput = GuestCopyOut_nid_no_patch(input, &next, sizeof(next));
+    errno = savedErrno;
+    if (!wroteInput) {
+        RSA_free_nid_postfix(rsa);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable input pointer");
     }
     return rsa;
 }

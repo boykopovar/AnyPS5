@@ -236,6 +236,12 @@ void TestRwlockInitAndDestroyLifecycle() {
     Require(ThrowsRuntimeError([] { return pthread_rwlock_unlock_nid_postfix(nullptr); }));
     Require(ThrowsRuntimeError([] { return scePthreadRwlockInit(nullptr, nullptr, nullptr); }));
     Require(ThrowsRuntimeError([] { return scePthreadRwlockDestroy(nullptr); }));
+
+    auto* const unreadable = reinterpret_cast<PthreadRwlock*>(std::uintptr_t{0x10});
+    Require(pthread_rwlock_destroy_nid_postfix(unreadable) == PosixEfault);
+    Require(scePthreadRwlockDestroy(unreadable) == SceKernelErrorEfault);
+    PthreadRwlock unset = nullptr;
+    Require(pthread_rwlock_destroy_nid_postfix(&unset) == 0 && unset == nullptr);
 }
 
 void TestRwlockSetNameBounds() {

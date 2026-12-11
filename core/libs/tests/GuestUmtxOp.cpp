@@ -35,12 +35,19 @@ static constexpr int UMTX_OP_SEM_WAIT = 19;
 static constexpr int UMTX_OP_SEM_WAKE = 20;
 static constexpr int UMTX_OP_NWAKE_PRIVATE = 21;
 static constexpr int UMTX_OP_SEM2_WAIT = 23;
+static constexpr int UMTX_OP_SHM = 25;
+static constexpr std::uint64_t UMTX_SHM_CREAT = 0x0001;
+static constexpr std::uint64_t UMTX_SHM_LOOKUP = 0x0002;
+static constexpr std::uint64_t UMTX_SHM_DESTROY = 0x0004;
+static constexpr std::uint64_t UMTX_SHM_ALIVE = 0x0008;
 static constexpr int UMTX_OP_MEASURED_NOOP = 27;
 static constexpr int UMTX_OP_MAX = 27;
 static constexpr std::uint32_t UMTX_ABSTIME = 1;
 static constexpr int CLOCK_MONOTONIC_ID = 4;
 
 static constexpr int GUEST_EPERM = 1;
+static constexpr int GUEST_ESRCH = 3;
+static constexpr int GUEST_ENOTTY = 25;
 static constexpr int GUEST_EFAULT = 14;
 static constexpr int GUEST_EBUSY = 16;
 static constexpr int GUEST_EINVAL = 22;
@@ -62,7 +69,6 @@ static constexpr std::uint32_t READ_WAITERS = 0x20000000u;
 static constexpr std::uint32_t PREFER_READER = 0x2;
 static constexpr int UMTX_OP_MUTEX_WAKE2 = 22;
 static constexpr int UMTX_OP_SEM2_WAKE = 24;
-static constexpr int UMTX_OP_SHM = 25;
 static constexpr std::uint32_t USEM_HAS_WAITERS = 0x80000000u;
 
 struct Umutex {
@@ -489,6 +495,15 @@ static void Sem2WakeReleasesOneWaiterAndClearsTheBitAfterTheLast() {
     Require(Umtx(&sem, UMTX_OP_SEM2_WAKE, 0) == 0 && sem.count == USEM_HAS_WAITERS);
 }
 
+static void SemRejectsABadPointer() {
+    Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM_WAIT, 0), GUEST_EFAULT));
+    Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM_WAKE, 0), GUEST_EFAULT));
+    auto* unmapped = reinterpret_cast<GuestSemaphore*>(std::uintptr_t{0x10});
+    KernelTimespec failsafe = FailsafeTimeout();
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe), GUEST_EFAULT));
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_SEM_WAKE, 0), GUEST_EFAULT));
+}
+
 static void Sem2RejectsABadPointer() {
     Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM2_WAIT, 0), GUEST_EFAULT));
     Require(FailsWith(Umtx(nullptr, UMTX_OP_SEM2_WAKE, 0), GUEST_EFAULT));
@@ -518,10 +533,6 @@ static void RejectsBadObjectsAndOperations() {
     }
 
     Require(FailsWith(Umtx(&value, 7, 0), GUEST_EINVAL));
-    bool threw = false;
-    try { Umtx(&value, UMTX_OP_SHM, 0); }
-    catch (const std::runtime_error&) { threw = true; }
-    Require(threw);
 }
 
 static std::uint32_t Self() { return static_cast<std::uint32_t>(scePthreadGetthreadid()); }
@@ -566,6 +577,53 @@ static void MutexOwnershipFollowsTheConsole() {
     Require(FailsWith(Umtx(nullptr, UMTX_OP_MUTEX_TRYLOCK, 0), GUEST_EFAULT));
 }
 
+static void PriorityProtectedUnlockChecksTheProtocolThenTheOwner() {
+    Umutex protect;
+    protect.flags = PRIO_PROTECT;
+    Require(FailsWith(Umtx(&protect, UMTX_OP_MUTEX_UNLOCK, 0), GUEST_EPERM) && protect.owner == 0);
+    protect.owner = 12345;
+    Require(FailsWith(Umtx(&protect, UMTX_OP_MUTEX_UNLOCK, 0), GUEST_EPERM) && protect.owner == 12345);
+    protect.owner = CONTESTED | 12345;
+    Require(FailsWith(Umtx(&protect, UMTX_OP_MUTEX_UNLOCK, 0), GUEST_EPERM) && protect.owner == (CONTESTED | 12345));
+    protect.owner = Self();
+    bool threw = false;
+    try { Umtx(&protect, UMTX_OP_MUTEX_UNLOCK, 0); }
+    catch (const std::runtime_error&) { threw = true; }
+    Require(threw && protect.owner == Self());
+
+    for (const std::uint32_t flags : {PRIO_INHERIT | PRIO_PROTECT, ROBUST | PRIO_INHERIT | PRIO_PROTECT}) {
+        Umutex both;
+        both.flags = flags;
+        for (const std::uint32_t owner : {0u, 12345u, Self()}) {
+            both.owner = owner;
+            Require(FailsWith(Umtx(&both, UMTX_OP_MUTEX_UNLOCK, 0), GUEST_EINVAL) && both.owner == owner);
+        }
+    }
+
+    Umutex robustProtect;
+    robustProtect.flags = ROBUST | PRIO_PROTECT;
+    Require(FailsWith(Umtx(&robustProtect, UMTX_OP_MUTEX_TRYLOCK, 0), GUEST_EINVAL) && robustProtect.owner == 0);
+    Require(FailsWith(Umtx(&robustProtect, UMTX_OP_MUTEX_LOCK, 0), GUEST_EINVAL) && robustProtect.owner == 0);
+    robustProtect.owner = RB_OWNERDEAD;
+    Require(FailsWith(Umtx(&robustProtect, UMTX_OP_MUTEX_TRYLOCK, 0), GUEST_EINVAL) && robustProtect.owner == RB_OWNERDEAD);
+    Require(FailsWith(Umtx(&robustProtect, UMTX_OP_MUTEX_LOCK, 0), GUEST_EINVAL) && robustProtect.owner == RB_OWNERDEAD);
+    Require(FailsWith(Umtx(&robustProtect, UMTX_OP_MUTEX_UNLOCK, 0), GUEST_EPERM) && robustProtect.owner == RB_OWNERDEAD);
+}
+
+static void PriorityInheritingMutexWaitTakesTheMutexWithoutBlocking() {
+    Umutex inherit;
+    inherit.flags = PRIO_INHERIT;
+    Require(Umtx(&inherit, UMTX_OP_MUTEX_WAIT, 0) == 0 && inherit.owner == Self());
+    Require(Umtx(&inherit, UMTX_OP_MUTEX_UNLOCK, 0) == 0 && inherit.owner == 0);
+    inherit.owner = 12345;
+    UmtxTime timeout = ShortTimeout();
+    Require(FailsWith(Umtx(&inherit, UMTX_OP_MUTEX_WAIT, 0, SizeOf(sizeof(timeout)), &timeout), GUEST_EBUSY) && inherit.owner == 12345);
+    Require(FailsWith(Umtx(&inherit, UMTX_OP_MUTEX_WAIT, 0), GUEST_EBUSY) && inherit.owner == 12345);
+    inherit.owner = CONTESTED;
+    Require(Umtx(&inherit, UMTX_OP_MUTEX_WAIT, 0) == 0 && inherit.owner == (CONTESTED | Self()));
+    Require(Umtx(&inherit, UMTX_OP_MUTEX_UNLOCK, 0) == 0 && inherit.owner == 0);
+}
+
 static void MutexLockWaitsForTheOwnerToUnlock() {
     Umutex mutex;
     Require(Umtx(&mutex, UMTX_OP_MUTEX_LOCK, 0) == 0);
@@ -594,14 +652,19 @@ static void MutexWake2LeavesAnUnwaitedMutexAlone() {
     Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, PRIO_PROTECT) == 0 && mutex.owner == CONTESTED);
     Require(Umtx(nullptr, UMTX_OP_MUTEX_WAKE2, 0) == 0);
     Require(FailsWith(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, PRIO_INHERIT | PRIO_PROTECT), GUEST_EINVAL) && mutex.owner == CONTESTED);
-    bool threw = false;
-    try { Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, ROBUST); }
-    catch (const std::runtime_error&) { threw = true; }
-    Require(threw);
+    mutex.flags = ROBUST;
+    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, ROBUST) == 0 && mutex.owner == CONTESTED);
+    for (const std::uint32_t flags : {ROBUST | PRIO_INHERIT, ROBUST | PRIO_PROTECT}) {
+        bool threw = false;
+        try { Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, flags); }
+        catch (const std::runtime_error&) { threw = true; }
+        Require(threw);
+    }
 }
 
-static void MutexWake2RepairsTheContestedBitAndWakesOneWaiter() {
+static void MutexWake2RepairsTheContestedBitAndWakesOneWaiter(std::uint32_t flags) {
     Umutex mutex;
+    mutex.flags = flags;
     mutex.owner = 12345;
     std::atomic<int> started{0};
     std::atomic<int> slot{0};
@@ -626,12 +689,12 @@ static void MutexWake2RepairsTheContestedBitAndWakesOneWaiter() {
     Require(owner.load() == (CONTESTED | 12345));
 
     owner.store(12345);
-    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, 0) == 0 && owner.load() == (CONTESTED | 12345));
+    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, flags) == 0 && owner.load() == (CONTESTED | 12345));
     std::this_thread::sleep_for(SETTLE);
     Require(acquired.load() == 0);
 
     owner.store(0);
-    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, 0) == 0);
+    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, flags) == 0);
     AwaitCount(acquired, 1);
     std::this_thread::sleep_for(SETTLE);
     Require(acquired.load() == 1 && (owners[0] & CONTESTED) != 0 && (owners[0] & ~CONTESTED) != 0);
@@ -653,11 +716,11 @@ static void MutexWake2RepairsTheContestedBitAndWakesOneWaiter() {
     AwaitCount(lastStarted, 1);
     std::this_thread::sleep_for(SETTLE);
     owner.store(12345);
-    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, 0) == 0 && owner.load() == (CONTESTED | 12345));
+    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, flags) == 0 && owner.load() == (CONTESTED | 12345));
     std::this_thread::sleep_for(SETTLE);
     Require(lastWoken.load() == 0);
     owner.store(0);
-    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, 0) == 0);
+    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, flags) == 0);
     AwaitCount(lastWoken, 1);
     last.join();
     Require(mutex.owner == 0);
@@ -805,21 +868,156 @@ static void RwlockDoesNotLoseAWakeupUnderContention() {
     Require(rwlock.state == 0 && rwlock.blockedReaders == 0 && rwlock.blockedWriters == 0);
 }
 
-static void ConditionWaitRejectsAPriorityProtectedMutexWithoutLeakingAWaiter() {
+static void ConditionWaitRejectsPriorityProtectedMutexesWithoutLeakingAWaiter() {
     Ucond condition;
     Umutex protect;
     protect.flags = PRIO_PROTECT;
     KernelTimespec timeout{0, 1000000};
-    try {
-        Umtx(&condition, UMTX_OP_CV_WAIT, 0, &protect, &timeout);
-    } catch (const std::runtime_error&) {
-    }
+    Require(FailsWith(Umtx(&condition, UMTX_OP_CV_WAIT, 0, &protect, &timeout), GUEST_EPERM) && protect.owner == 0);
     Require(condition.hasWaiters == 0);
+    protect.owner = CONTESTED | 12345;
+    Require(FailsWith(Umtx(&condition, UMTX_OP_CV_WAIT, 0, &protect, &timeout), GUEST_EPERM) && protect.owner == (CONTESTED | 12345));
+    Require(condition.hasWaiters == 0);
+    protect.owner = Self();
+    KernelTimespec invalid{0, 1000000000};
+    Require(FailsWith(Umtx(&condition, UMTX_OP_CV_WAIT, 0, &protect, &invalid), GUEST_EINVAL) && protect.owner == Self());
+    Require(condition.hasWaiters == 0);
+    bool threw = false;
+    try { Umtx(&condition, UMTX_OP_CV_WAIT, 0, &protect, &timeout); }
+    catch (const std::runtime_error&) { threw = true; }
+    Require(threw && condition.hasWaiters == 0 && protect.owner == Self());
+
+    Umutex both;
+    both.flags = PRIO_INHERIT | PRIO_PROTECT;
+    for (const std::uint32_t owner : {0u, 12345u, Self()}) {
+        both.owner = owner;
+        Require(FailsWith(Umtx(&condition, UMTX_OP_CV_WAIT, 0, &both, &timeout), GUEST_EINVAL) && both.owner == owner);
+        Require(condition.hasWaiters == 0);
+    }
 
     Umutex mutex;
     Require(Umtx(&mutex, UMTX_OP_MUTEX_TRYLOCK, 0) == 0);
     Require(FailsWith(Umtx(&condition, UMTX_OP_CV_WAIT, 0, &mutex, &timeout), GUEST_ETIMEDOUT));
     Require(condition.hasWaiters == 0);
+}
+
+static constexpr std::size_t SHM_BYTES = 0x4000;
+
+static int Shm(void* key, std::uint64_t flags) {
+    return Umtx(nullptr, UMTX_OP_SHM, flags, key);
+}
+
+static unsigned char* MapShared(int descriptor) {
+    void* mapped = mmap_nid_postfix(nullptr, SHM_BYTES, 0x1 | 0x2, 0x1, descriptor, 0);
+    Require(mapped != reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
+    return static_cast<unsigned char*>(mapped);
+}
+
+static bool SameObject(int first, int second) {
+    FileStat a{};
+    FileStat b{};
+    return _fstat_nid_postfix(first, &a) == 0 && _fstat_nid_postfix(second, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+static bool AliveIs(void* address, int error) {
+    try {
+        const int result = Shm(address, UMTX_SHM_ALIVE);
+        return error == 0 ? result == 0 : FailsWith(result, error);
+    } catch (const std::runtime_error&) {
+#ifdef _WIN32
+        return true;
+#else
+        return false;
+#endif
+    }
+}
+
+static void ShmSharesAPageBetweenDescriptorsOfOneKey() {
+    std::uint32_t key = 0;
+    std::uint32_t other = 0;
+    Require(FailsWith(Shm(&key, UMTX_SHM_LOOKUP), GUEST_ESRCH));
+    Require(FailsWith(Shm(&key, UMTX_SHM_DESTROY), GUEST_ESRCH));
+
+    const int created = Shm(&key, UMTX_SHM_CREAT);
+    Require(created >= 0);
+    FileStat status{};
+    Require(_fstat_nid_postfix(created, &status) == 0 && status.st_size == static_cast<std::int64_t>(SHM_BYTES));
+    Require(fcntl_nid_postfix(created, 1) == 1);
+
+    unsigned char* first = MapShared(created);
+    unsigned char* second = MapShared(created);
+    Require(first != second && first[0] == 0 && first[SHM_BYTES - 1] == 0);
+    first[7] = 0x5a;
+    Require(second[7] == 0x5a);
+    second[SHM_BYTES - 1] = 0xa5;
+    Require(first[SHM_BYTES - 1] == 0xa5);
+
+    const int looked = Shm(&key, UMTX_SHM_LOOKUP | 0x100);
+    Require(looked >= 0 && looked != created && SameObject(created, looked));
+    Require(fcntl_nid_postfix(looked, 1) == 1);
+    unsigned char* third = MapShared(looked);
+    Require(third[7] == 0x5a);
+
+    const int again = Shm(&key, UMTX_SHM_CREAT);
+    Require(again >= 0 && again != created && again != looked && SameObject(created, again));
+    Require(FailsWith(Shm(&other, UMTX_SHM_LOOKUP), GUEST_ESRCH));
+    const int separate = Shm(&other, UMTX_SHM_CREAT);
+    Require(separate >= 0 && !SameObject(created, separate));
+
+    Require(close_nid_postfix(created) == 0 && close_nid_postfix(again) == 0);
+    const int reopened = Shm(&key, UMTX_SHM_LOOKUP);
+    Require(reopened >= 0 && SameObject(looked, reopened));
+    Require(close_nid_postfix(reopened) == 0);
+
+    Require(Shm(&key, UMTX_SHM_ALIVE) == 0);
+    Require(Shm(first, UMTX_SHM_ALIVE) == 0);
+    Require(Shm(&key, UMTX_SHM_DESTROY) == 0);
+    Require(FailsWith(Shm(&key, UMTX_SHM_LOOKUP), GUEST_ESRCH));
+    Require(FailsWith(Shm(&key, UMTX_SHM_DESTROY), GUEST_ESRCH));
+    Require(third[7] == 0x5a && first[SHM_BYTES - 1] == 0xa5);
+    Require(AliveIs(first, GUEST_ENOTTY) && AliveIs(third, GUEST_ENOTTY));
+    unsigned char* live = MapShared(separate);
+    Require(AliveIs(live, 0) && AliveIs(&key, 0));
+
+    const int recreated = Shm(&key, UMTX_SHM_CREAT);
+    Require(recreated >= 0 && !SameObject(looked, recreated));
+    unsigned char* fresh = MapShared(recreated);
+    Require(fresh[7] == 0 && AliveIs(fresh, 0) && AliveIs(second, GUEST_ENOTTY));
+
+    for (unsigned char* mapping : {first, second, third, live, fresh}) Require(munmap_nid_postfix(mapping, SHM_BYTES) == 0);
+    Require(Shm(&key, UMTX_SHM_DESTROY) == 0 && Shm(&other, UMTX_SHM_DESTROY) == 0);
+    for (const int descriptor : {looked, separate, recreated}) Require(close_nid_postfix(descriptor) == 0);
+}
+
+static void ShmDestroyLeavesAReusedDescriptorOpen() {
+    std::uint32_t scratchKey = 0;
+    std::uint32_t key = 0;
+    const int scratch = Shm(&scratchKey, UMTX_SHM_CREAT);
+    Require(scratch >= 0);
+    const int lowest = fcntl_nid_postfix(scratch, 0, 0);
+    Require(lowest >= 0 && close_nid_postfix(lowest) == 0);
+    const int created = Shm(&key, UMTX_SHM_CREAT);
+    Require(created >= 0 && created != lowest);
+    Require(close_nid_postfix(lowest) == 0);
+    const int reused = fcntl_nid_postfix(scratch, 0, lowest);
+    Require(reused == lowest && SameObject(reused, scratch));
+    Require(Shm(&key, UMTX_SHM_DESTROY) == 0);
+    Require(fcntl_nid_postfix(reused, 1) >= 0 && SameObject(reused, scratch));
+    Require(close_nid_postfix(reused) == 0 && close_nid_postfix(created) == 0);
+    Require(Shm(&scratchKey, UMTX_SHM_DESTROY) == 0 && close_nid_postfix(scratch) == 0);
+}
+
+static void ShmTakesExactlyOneOperation() {
+    std::uint32_t key = 0;
+    for (const std::uint64_t flags : {std::uint64_t{0}, std::uint64_t{0x10}, UMTX_SHM_CREAT | UMTX_SHM_LOOKUP, UMTX_SHM_LOOKUP | UMTX_SHM_DESTROY,
+                                      UMTX_SHM_CREAT | UMTX_SHM_ALIVE, std::uint64_t{0xf}, std::uint64_t{1} << 32}) {
+        Require(FailsWith(Shm(&key, flags), GUEST_EINVAL));
+    }
+    Require(FailsWith(Shm(&key, UMTX_SHM_LOOKUP), GUEST_ESRCH));
+    Require(FailsWith(Shm(nullptr, UMTX_SHM_CREAT), GUEST_EFAULT));
+    Require(FailsWith(Shm(nullptr, UMTX_SHM_LOOKUP), GUEST_EFAULT));
+    Require(FailsWith(Shm(nullptr, UMTX_SHM_DESTROY), GUEST_EFAULT));
+    Require(FailsWith(Shm(nullptr, UMTX_SHM_ALIVE), GUEST_EFAULT));
 }
 
 struct RobustOwner {
@@ -904,6 +1102,39 @@ static void RobustMutexOfAnExitedOwnerIsRecoverable() {
 
     Require(FailsWith(Umtx(&inactive, UMTX_OP_MUTEX_LOCK, 0), GUEST_EOWNERDEAD) && inactive.owner == (CONTESTED | Self()));
     Require(Umtx(&inactive, UMTX_OP_MUTEX_UNLOCK, 0) == 0 && inactive.owner == 0);
+}
+
+static void RobustPriorityInheritingMutexOfAnExitedOwnerIsRecoverable() {
+    Umutex first;
+    first.flags = ROBUST | PRIO_INHERIT;
+    Umutex second;
+    second.flags = ROBUST | PRIO_INHERIT;
+    Umutex third;
+    third.flags = ROBUST | PRIO_INHERIT;
+    RobustOwner owner;
+    owner.linked[0] = &first;
+    owner.linked[1] = &third;
+    owner.inactive = &second;
+    RunRobustOwner(owner);
+    Require(owner.id != Self());
+    Require(first.owner == RB_OWNERDEAD && second.owner == RB_OWNERDEAD && third.owner == RB_OWNERDEAD);
+
+    Require(FailsWith(Umtx(&first, UMTX_OP_MUTEX_WAIT, 0), GUEST_EOWNERDEAD) && first.owner == (CONTESTED | Self()));
+    Require(Umtx(&first, UMTX_OP_MUTEX_UNLOCK, 0) == 0 && first.owner == 0);
+    Require(Umtx(&first, UMTX_OP_MUTEX_TRYLOCK, 0) == 0 && first.owner == Self());
+    Require(Umtx(&first, UMTX_OP_MUTEX_UNLOCK, 0) == 0 && first.owner == 0);
+
+    Require(FailsWith(Umtx(&third, UMTX_OP_MUTEX_LOCK, 0), GUEST_EOWNERDEAD) && third.owner == (CONTESTED | Self()));
+    Require(Umtx(&third, UMTX_OP_MUTEX_UNLOCK, 0) == 0 && third.owner == 0);
+
+    Require(FailsWith(Umtx(&second, UMTX_OP_MUTEX_TRYLOCK, 0), GUEST_EOWNERDEAD) && second.owner == (CONTESTED | Self()));
+    second.flags |= NONCONSISTENT;
+    Require(Umtx(&second, UMTX_OP_MUTEX_UNLOCK, 0) == 0 && second.owner == RB_NOTRECOV);
+    Require(FailsWith(Umtx(&second, UMTX_OP_MUTEX_LOCK, 0), GUEST_ENOTRECOVERABLE) && second.owner == RB_NOTRECOV);
+    Require(FailsWith(Umtx(&second, UMTX_OP_MUTEX_TRYLOCK, 0), GUEST_ENOTRECOVERABLE) && second.owner == RB_NOTRECOV);
+    Require(FailsWith(Umtx(&second, UMTX_OP_MUTEX_WAIT, 0), GUEST_ENOTRECOVERABLE) && second.owner == RB_NOTRECOV);
+    Require(FailsWith(Umtx(&second, UMTX_OP_MUTEX_UNLOCK, 0), GUEST_EPERM) && second.owner == RB_NOTRECOV);
+    Require(Umtx(&second, UMTX_OP_MUTEX_WAKE, 0) == 0 && second.owner == RB_NOTRECOV);
 }
 
 static void RobustMutexWaiterGetsOwnerDeadWhenTheOwnerExits() {
@@ -1021,21 +1252,29 @@ int main() {
     Sem2WaitReturnsAtOnceWhileTheCountIsNonzero();
     Sem2WaitSetsTheWaitersBitAndTimesOut();
     Sem2WakeReleasesOneWaiterAndClearsTheBitAfterTheLast();
+    SemRejectsABadPointer();
     Sem2RejectsABadPointer();
     RejectsBadObjectsAndOperations();
     MutexOwnershipFollowsTheConsole();
+    PriorityProtectedUnlockChecksTheProtocolThenTheOwner();
+    PriorityInheritingMutexWaitTakesTheMutexWithoutBlocking();
     MutexLockWaitsForTheOwnerToUnlock();
     MutexWake2LeavesAnUnwaitedMutexAlone();
-    MutexWake2RepairsTheContestedBitAndWakesOneWaiter();
+    MutexWake2RepairsTheContestedBitAndWakesOneWaiter(0);
+    MutexWake2RepairsTheContestedBitAndWakesOneWaiter(ROBUST);
     MutexLockAndWaitDoNotLoseAWakeupToAUserlandUnlock();
     ConditionWaitReleasesTheMutexAndWakes();
     RwlockStateFollowsTheConsole();
     RwlockUnlockWakesTheBlockedWriter();
     RwlockReaderPreferenceFollowsTheConsole();
     RwlockDoesNotLoseAWakeupUnderContention();
-    ConditionWaitRejectsAPriorityProtectedMutexWithoutLeakingAWaiter();
+    ConditionWaitRejectsPriorityProtectedMutexesWithoutLeakingAWaiter();
+    ShmTakesExactlyOneOperation();
+    ShmSharesAPageBetweenDescriptorsOfOneKey();
+    ShmDestroyLeavesAReusedDescriptorOpen();
     RobustListsRejectsAnOversizedParameterBlock();
     RobustMutexOfAnExitedOwnerIsRecoverable();
+    RobustPriorityInheritingMutexOfAnExitedOwnerIsRecoverable();
     RobustMutexWaiterGetsOwnerDeadWhenTheOwnerExits();
     MutexWakeReleasesAWaiterOnAnOwnerDeadMutex();
     ExitDoesNotReleaseANonRobustMutex();
