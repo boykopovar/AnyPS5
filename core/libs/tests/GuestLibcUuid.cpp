@@ -1,12 +1,12 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -151,6 +151,24 @@ static void RequireGuestAccessGuards() {
     ReleasePage(unreadable);
 }
 
+static int mockUuidgenCalls = 0;
+static int mockUuidgenLastCount = 0;
+
+static int APS5_VABI MockUuidgen(GuestUuid* destination, int count) {
+    ++mockUuidgenCalls;
+    mockUuidgenLastCount = count;
+    if (count != 1) {
+        *__error_nid_postfix() = 22;
+        return -1;
+    }
+    const GuestUuid stub{0x11223344u, 0x5566u, 0x1777u, 0x89u, 0xabu, {0x02u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u}};
+    if (!GuestCopyOut_nid_no_patch(destination, &stub, sizeof(stub))) {
+        *__error_nid_postfix() = 14;
+        return -1;
+    }
+    return 0;
+}
+
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     const GuestUuid sample = Parse(Sample, 0);
@@ -231,5 +249,72 @@ int main() {
     Require(uuid_equal_nid_postfix(&sample, &later, nullptr) == 0);
     RequireGuestAccessGuards();
     RequireFaultAtPageBoundary();
+
+    {
+        struct HookGuard {
+            ~HookGuard() { RegisterUuidgen_nid_no_patch(nullptr); }
+        } guard;
+
+        GuestUuid created = sample;
+        status = 77;
+        *__error_nid_postfix() = 19;
+        bool unregisteredThrew = false;
+        try {
+            uuid_create_nid_postfix(&created, &status);
+        } catch (const std::runtime_error&) {
+            unregisteredThrew = true;
+        }
+        Require(unregisteredThrew);
+        Require(status == 77);
+        Require(uuid_equal_nid_postfix(&created, &sample, nullptr) == 1);
+        Require(*__error_nid_postfix() == 19);
+
+        mockUuidgenCalls = 0;
+        mockUuidgenLastCount = 0;
+        RegisterUuidgen_nid_no_patch(&MockUuidgen);
+
+        status = 99;
+        *__error_nid_postfix() = 123;
+        uuid_create_nid_postfix(&created, &status);
+        Require(mockUuidgenCalls == 1 && mockUuidgenLastCount == 1);
+        Require(status == 0);
+        Require(*__error_nid_postfix() == 123);
+        Require(created.time_low == 0x11223344u && created.time_mid == 0x5566u && created.time_hi_and_version == 0x1777u);
+        Require(created.clock_seq_hi_and_reserved == 0x89u && created.clock_seq_low == 0xabu);
+
+        created = sample;
+        *__error_nid_postfix() = 45;
+        uuid_create_nid_postfix(&created, nullptr);
+        Require(mockUuidgenCalls == 2 && mockUuidgenLastCount == 1);
+        Require(*__error_nid_postfix() == 45);
+        Require(created.time_low == 0x11223344u);
+
+        created = sample;
+        *__error_nid_postfix() = 31;
+        bool faultThrew = false;
+        try {
+            uuid_create_nid_postfix(&created, reinterpret_cast<std::uint32_t*>(0x10));
+        } catch (const std::runtime_error&) {
+            faultThrew = true;
+        }
+        Require(faultThrew);
+        Require(mockUuidgenCalls == 2);
+        Require(*__error_nid_postfix() == 31);
+        Require(uuid_equal_nid_postfix(&created, &sample, nullptr) == 1);
+
+        status = 55;
+        *__error_nid_postfix() = 0;
+        uuid_create_nid_postfix(nullptr, &status);
+        Require(mockUuidgenCalls == 3 && mockUuidgenLastCount == 1);
+        Require(status == 0);
+        Require(*__error_nid_postfix() == 14);
+
+        status = 66;
+        *__error_nid_postfix() = 0;
+        uuid_create_nid_postfix(reinterpret_cast<GuestUuid*>(0x10), &status);
+        Require(mockUuidgenCalls == 4 && mockUuidgenLastCount == 1);
+        Require(status == 0);
+        Require(*__error_nid_postfix() == 14);
+    }
     return 0;
 }
