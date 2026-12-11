@@ -5718,11 +5718,11 @@ void verifySharedDecodeMemo() {
 
         ShaderInfo firstModesInfo;
         firstModesInfo.images.push_back(base);
-        firstModesInfo.runtimeImageModes.push_back({floatMode, uintMode});
+        firstModesInfo.runtimeImageModes.push_back(std::vector<ImageResource>{floatMode, uintMode});
 
         ShaderInfo secondModesInfo;
         secondModesInfo.images.push_back(base);
-        secondModesInfo.runtimeImageModes.push_back({uintMode, floatMode});
+        secondModesInfo.runtimeImageModes.push_back(std::vector<ImageResource>{uintMode, floatMode});
 
         const auto before = ResourceMaterializer::TableReuse();
         const auto firstResolved = ResourceMaterializer::ResolveImageTables(firstModesInfo, snapshot, 0x6465636f64650041ull);
