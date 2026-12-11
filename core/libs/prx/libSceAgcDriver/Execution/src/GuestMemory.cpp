@@ -4798,6 +4798,13 @@ bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, Digest
     const auto aliases = candidate && written == GuestArena::NotWritten ? aliasWritePending(address, bytes, writePendingOver, stamp.aliases, reuseAliases, counters.aliasesListed) : AliasWrites::None;
     if (aliases == AliasWrites::Pending) gpuWritePending = true;
     if (candidate && written == GuestArena::NotWritten && aliases == AliasWrites::None) {
+        if (GuestArena::GuestArenaWriteOpenOver_nid_no_patch(static_cast<std::uintptr_t>(address), end)) {
+            counters.openWrites.fetch_add(1, std::memory_order_relaxed);
+            stamp = {};
+            const bool equal = EqualsCommittedDigestsUnsynced(address, bytes, digests);
+            if (!equal) counters.unequal.fetch_add(1, std::memory_order_relaxed);
+            return equal;
+        }
         stamp.writes = now.writes;
         counters.hits.fetch_add(1, std::memory_order_relaxed);
         if (mode != DigestMemoMode::Verify) return true;
