@@ -1252,6 +1252,12 @@ void TestCrlId() {
         FreeCrlId(partial);
         Require(allocations.empty());
     }
+    auto* collected = static_cast<CrlIdValue*>(DecodeValue(367, FromHex("300aa0083603160161160162")));
+    Require(collected != nullptr);
+    RequireQueue({});
+    RequireString(collected->url, 22, {'a', 'b'});
+    FreeCrlId(collected);
+    Require(allocations.empty());
     const std::vector<int> wrongInteger = TopLevelQueue(88, FromHex("040107"));
     const std::vector<int> badTime = TopLevelQueue(142, FromHex("18023132"));
     RequireMalformed(367, {

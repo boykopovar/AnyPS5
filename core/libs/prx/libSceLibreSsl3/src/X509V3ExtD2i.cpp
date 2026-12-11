@@ -1016,7 +1016,7 @@ bool ReadCrlIdField(std::span<const unsigned char>& body, std::uint32_t tag, boo
         PutNestedErrors(2);
         return false;
     }
-    if (rest.size() != inner.length) {
+    if (!inner.constructed && rest.size() != inner.length) {
         PutError(SequenceLengthMismatch);
         return false;
     }
