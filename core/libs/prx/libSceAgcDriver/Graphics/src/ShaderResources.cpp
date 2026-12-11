@@ -599,8 +599,10 @@ struct TextureCounters {
 constexpr std::size_t SnapshotCompareBytes = 256u << 10u;
 constexpr std::size_t SnapshotDigestMinBytes = 4u * GuestMemory::DigestPageBytes;
 
-bool snapshotDigested(DccKeys keys, std::uint64_t generation, bool slabbed, std::size_t snapshotSize) {
-    return !RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest) && keys == DccKeys::Uncompressed && generation == 0 && !slabbed && snapshotSize >= SnapshotDigestMinBytes;
+bool snapshotDigested(DccKeys keys, std::uint64_t generation, bool slabbed, std::uint64_t address, std::size_t snapshotSize) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest) || keys != DccKeys::Uncompressed || slabbed) return false;
+    if (generation == 0) return snapshotSize >= SnapshotDigestMinBytes;
+    return snapshotSize <= SnapshotCompareBytes && GuestMemory::DigestPages(address, snapshotSize) * sizeof(std::uint64_t) < snapshotSize;
 }
 
 TextureCounters& TextureCounts() {
@@ -1501,7 +1503,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         if (profile) LookupOutcomes::Add(source != nullptr ? LookupOutcomes::SampledMadeView : LookupOutcomes::SampledMadeSnapshot, start);
         return texture;
     }
-    if (!entry.bytes.empty() && snapshotDigested(*keys, entry.generation, entry.slabs.has_value(), entry.bytes.size())) {
+    if (!entry.bytes.empty() && snapshotDigested(*keys, entry.generation, entry.slabs.has_value(), address, entry.bytes.size())) {
         GuestMemory::PageDigests(address, entry.bytes, entry.digests);
         if (entry.bytes.size() > SnapshotCompareBytes) parkSnapshot(cache, entry.bytes);
         else entry.bytes = std::vector<std::byte>{};
