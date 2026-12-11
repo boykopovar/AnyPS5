@@ -137,6 +137,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
+    add_test_executable(guest_video_out_flip_status_errors_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutFlipStatusErrors.cpp)
+    target_include_directories(guest_video_out_flip_status_errors_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_flip_status_errors_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    configure_windows_unwind(guest_video_out_flip_status_errors_tests)
+    add_test(NAME guest_video_out_flip_status_errors COMMAND guest_video_out_flip_status_errors_tests)
+    set_tests_properties(guest_video_out_flip_status_errors PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
+    if(WIN32)
+        set_tests_properties(guest_video_out_flip_status_errors PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
     add_test_executable(guest_video_out_global_alpha_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutGlobalAlpha.cpp)
     target_include_directories(guest_video_out_global_alpha_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_video_out_global_alpha_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
@@ -145,6 +156,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_video_out_global_alpha PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
     if(WIN32)
         set_tests_properties(guest_video_out_global_alpha PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
+    add_test_executable(guest_video_out_output_status_errors_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutOutputStatusErrors.cpp)
+    target_include_directories(guest_video_out_output_status_errors_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_output_status_errors_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    configure_windows_unwind(guest_video_out_output_status_errors_tests)
+    add_test(NAME guest_video_out_output_status_errors COMMAND guest_video_out_output_status_errors_tests)
+    set_tests_properties(guest_video_out_output_status_errors PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
+    if(WIN32)
+        set_tests_properties(guest_video_out_output_status_errors PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
