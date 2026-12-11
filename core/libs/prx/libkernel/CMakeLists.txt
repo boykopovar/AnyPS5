@@ -2013,7 +2013,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     configure_windows_unwind(guest_getlogin_tests)
     add_test(NAME guest_getlogin COMMAND guest_getlogin_tests)
     set_tests_properties(guest_getlogin PROPERTIES TIMEOUT 20)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_test_executable(guest_getlogin_no_session_tests
             ${LIBS_INCLUDE_DIR}/tests/GuestGetloginNoSession.cpp
             System/src/Login.cpp)
