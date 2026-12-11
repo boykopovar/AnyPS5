@@ -485,7 +485,7 @@ static bool SparseLevelsSupported(const Context& context, const VkImageCreateInf
     return !disabled && context.imageViewMinLod && SparseImageSupported(context, info, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
-std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel, VkImageAspectFlags aspect) {
+std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel, VkImageAspectFlags aspect, std::uint32_t imageLayers) {
     const VkSparseImageMemoryRequirements* color = nullptr;
     for (const auto& entry : requirements) {
         const auto aspects = entry.formatProperties.aspectMask;
@@ -514,7 +514,7 @@ std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_
     for (const auto& entry : requirements) {
         if (entry.formatProperties.aspectMask != VK_IMAGE_ASPECT_METADATA_BIT) continue;
         const bool single = (entry.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0;
-        for (std::uint32_t layer = 0; layer < (single ? 1u : arrayLayers); ++layer) {
+        for (std::uint32_t layer = 0; layer < (single ? 1u : std::max(arrayLayers, imageLayers)); ++layer) {
             plan.tails.push_back({entry.imageMipTailOffset + static_cast<VkDeviceSize>(layer) * entry.imageMipTailStride, entry.imageMipTailSize, VK_NULL_HANDLE, plan.bytes, VK_SPARSE_MEMORY_BIND_METADATA_BIT});
             plan.bytes += aligned(entry.imageMipTailSize);
         }

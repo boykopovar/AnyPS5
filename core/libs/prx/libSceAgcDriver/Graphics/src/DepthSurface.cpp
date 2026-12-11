@@ -3069,7 +3069,7 @@ public:
                 context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
                 const auto sparse = SparseRequirements(context, image);
                 std::optional<SparseLevelBinds> plan;
-                if (!SparseLayersShareTail(sparse, info.mipLevels, aspect())) plan = PlanSparseLevels(info.extent, info.mipLevels, std::max(backed, 1u), requirements.alignment, sparse, 0u, aspect());
+                if (!SparseLayersShareTail(sparse, info.mipLevels, aspect())) plan = PlanSparseLevels(info.extent, info.mipLevels, std::max(backed, 1u), requirements.alignment, sparse, 0u, aspect(), layers);
                 if (plan) {
                     imageBytes = BindSparseLevels(context, *owned, *plan, requirements);
                     memory = owned->memory;
@@ -5774,7 +5774,15 @@ std::size_t DepthPlaneCopyCount() {
 }
 
 bool DepthPlaneCopyCanBeSparse(const Context& context, VkExtent2D extent, VkFormat format, std::uint32_t layers) {
-    return DepthPlaneCopy::PlaneCopyCanBeSparse(context, DepthPlaneCopy::PlaneCopyInfo(extent, format, layers));
+    auto info = DepthPlaneCopy::PlaneCopyInfo(extent, format, layers);
+    if (!DepthPlaneCopy::PlaneCopyCanBeSparse(context, info)) return false;
+    info.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    VkImage image = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage sparse depth plane copy query");
+    const auto sparse = SparseRequirements(context, image);
+    context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
+    const auto aspect = format == VK_FORMAT_R16_UINT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    return !SparseLayersShareTail(sparse, info.mipLevels, aspect);
 }
 
 VkDeviceSize DepthPlaneCopyBytes() {
