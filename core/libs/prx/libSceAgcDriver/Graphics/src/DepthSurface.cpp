@@ -5619,34 +5619,34 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
             }
             case Op::VAndB32: {
                 const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a == HiZSymbol{HiZValue::Constant, 15u} && b.kind == HiZValue::Loaded; });
-                if (count != 2u || !pair || !write(instruction.destination, {HiZValue::LowBits, pair->second.value}, false)) return std::nullopt;
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !write(instruction.destination, {HiZValue::LowBits, pair->second.value}, false)) return std::nullopt;
                 break;
             }
             case Op::VBfiB32: {
                 const auto source = read(instruction.source1);
-                if (count != 3u || read(instruction.source0) != HiZSymbol{HiZValue::Constant, 0xfffu} || source.kind != HiZValue::Loaded || read(instruction.source2) != HiZSymbol{HiZValue::UserData, ValueWord}) return std::nullopt;
+                if (count != 3u || exec.kind != HiZValue::AllLanes || read(instruction.source0) != HiZSymbol{HiZValue::Constant, 0xfffu} || source.kind != HiZValue::Loaded || read(instruction.source2) != HiZSymbol{HiZValue::UserData, ValueWord}) return std::nullopt;
                 if (!write(instruction.destination, {HiZValue::Inserted, source.value}, false)) return std::nullopt;
                 break;
             }
             case Op::VMovB32: {
-                if (count != 1u || !write(instruction.destination, read(instruction.source0), false)) return std::nullopt;
+                if (count != 1u || exec.kind != HiZValue::AllLanes || !write(instruction.destination, read(instruction.source0), false)) return std::nullopt;
                 break;
             }
             case Op::VCmpEqU32: {
                 const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a == HiZSymbol{HiZValue::Constant, 0u} && b.kind == HiZValue::LowBits; });
-                if (count != 2u || !pair || !write(instruction.destination, {HiZValue::Cleared, pair->second.value}, false)) return std::nullopt;
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !write(instruction.destination, {HiZValue::Cleared, pair->second.value}, false)) return std::nullopt;
                 break;
             }
             case Op::VCmpNeU32: {
                 const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a.kind == HiZValue::Patched && b == HiZSymbol{HiZValue::Loaded, a.value}; });
-                if (count != 2u || !pair || !write(instruction.destination, {HiZValue::Changed, 1u << pair->first.value, pair->first.form}, false)) return std::nullopt;
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !write(instruction.destination, {HiZValue::Changed, 1u << pair->first.value, pair->first.form}, false)) return std::nullopt;
                 break;
             }
             case Op::VCndmaskB32: {
                 const auto kept = read(instruction.source0);
                 const auto chosen = read(instruction.source1);
                 const auto lanes = count > 2u ? read(instruction.source2) : vcc;
-                if (count < 2u || kept.kind != HiZValue::Loaded || lanes != HiZSymbol{HiZValue::Cleared, kept.value}) return std::nullopt;
+                if (count < 2u || exec.kind != HiZValue::AllLanes || kept.kind != HiZValue::Loaded || lanes != HiZSymbol{HiZValue::Cleared, kept.value}) return std::nullopt;
                 std::uint32_t form = 0;
                 if (chosen == HiZSymbol{HiZValue::UserData, ValueWord}) form = Whole;
                 else if (chosen == HiZSymbol{HiZValue::Inserted, kept.value}) form = KeepLow12;

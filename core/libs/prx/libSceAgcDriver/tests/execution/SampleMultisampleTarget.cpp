@@ -1542,6 +1542,10 @@ void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
         Require(!MatchHtileClearedHiZPatch(altered, userData, compute, packet, 0u), std::string("a kernel that ") + what[change] + " was recognized as the HTILE Hi-Z patch");
     }
     Require(!MatchHtileClearedHiZPatch(std::span(HtileHiZWholeWordCode).first(37u), userData, compute, packet, 0u), "a whole-word HTILE Hi-Z patch with no store was recognized");
+    std::vector<std::uint32_t> narrowed(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+    narrowed[35] = 0x88fe6a7eu;
+    narrowed.insert(narrowed.begin() + 27, 0xbe8e2404u);
+    Require(!MatchHtileClearedHiZPatch(narrowed, userData, compute, packet, 0u), "a kernel that compares words after narrowing exec to the lanes where one word changed was recognized as the HTILE Hi-Z patch");
     std::puts("the whole-word HTILE Hi-Z patch kernel replaces cleared tiles only and is recognized by what it stores, not by its registers");
 }
 
