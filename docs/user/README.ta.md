@@ -1,4 +1,3 @@
-
 [English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | **தமிழ்** | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
 
 # அறிமுகம்
@@ -8,8 +7,6 @@ Linux மற்றும் Windows இயங்குதளங்களுக�
 relinker-only build, Apple Silicon உட்பட macOS-லும் இயங்கும்.
 
 [**Web Converter**](https://boykopovar.github.io/AnyPS5/) - உங்கள் கோப்புகள் உங்கள் சாதனத்தை விட்டு வெளியே செல்லாது.
-
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
 
 இந்தத் திட்டத்தில், Executable கோப்புகளை இலக்கு கணினியின் Native வடிவத்திற்கு மாற்றும் [relinker](../../core/relinker) மற்றும் Dynamic Linking-க்குத் தேவையான [System PRX Libraries](../../core/libs/prx)-இன் செயலாக்கங்கள் ஆகியவை இடம்பெற்றுள்ளன.
 
