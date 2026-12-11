@@ -174,6 +174,8 @@ void EmitProgram(SpirvEmitterState& state);
 void DefineGetBdaPointer(SpirvEmitterState& state);
 void DefineDot2F32F16Function(SpirvEmitterState& state);
 void DefineIntegerFloat64Functions(SpirvEmitterState& state);
+void DefineTranscendentalFunctions(SpirvEmitterState& state);
+std::uint32_t HardwareTranscendental32(SpirvEmitterState& state, IrOpcode opcode, std::uint32_t value);
 bool ExactReciprocal();
 std::uint32_t HardwareReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);
 std::uint32_t HardwareRootReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback);

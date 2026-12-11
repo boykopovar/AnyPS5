@@ -1627,6 +1627,7 @@ std::uint32_t EmitFPSqrt(SpirvEmitterState& state, std::uint32_t arg0) {
 }
 
 std::uint32_t EmitFPExp2(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPExp2, arg0);
     return EmitExt(state, TypeF32(state), GLSLstd450Exp2, {arg0});
 }
 
@@ -1640,6 +1641,7 @@ std::uint32_t Log2SeriesNearOne(SpirvEmitterState& state, std::uint32_t differen
 }
 
 std::uint32_t EmitFPLog2(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPLog2, arg0);
     const auto value = EmitExt(state, TypeF32(state), GLSLstd450Log2, {arg0});
     const auto difference = ExactSub(state, arg0, ConstantF32(state, 0x3f800000u));
     const auto near = Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), EmitExt(state, TypeF32(state), GLSLstd450FAbs, {difference}), ConstantF32(state, 0x3e000000u));
@@ -1686,6 +1688,7 @@ std::uint32_t TrigLinearNearZero(SpirvEmitterState& state, std::uint32_t value, 
 }
 
 std::uint32_t EmitFPSin(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPSin, arg0);
     const auto cycle = EmitTrigCycleF32(state, arg0, true);
     const auto absolute = EmitExt(state, TypeF32(state), GLSLstd450FAbs, {cycle});
     const auto signBits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), Unary(state, spv::OpBitcast, TypeU32(state), cycle), ConstantU32(state, 0x80000000u));
@@ -1716,6 +1719,7 @@ std::uint32_t EmitFPSin(SpirvEmitterState& state, std::uint32_t arg0) {
 }
 
 std::uint32_t EmitFPCos(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (ExactReciprocal()) return HardwareTranscendental32(state, IrOpcode::FPCos, arg0);
     const auto cycle = EmitTrigCycleF32(state, arg0, false);
     const auto absolute = EmitExt(state, TypeF32(state), GLSLstd450FAbs, {cycle});
     const auto distance = ExactSub(state, ConstantF32(state, 0x3e800000u), absolute);
