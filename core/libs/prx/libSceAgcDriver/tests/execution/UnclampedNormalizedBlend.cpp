@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -665,6 +666,10 @@ std::size_t KeyedMipChainTests(AgcDriver::VulkanDevice& device) {
     const ColorTargetLayout layout0(ChainWidth, ChainHeight, ColorTileMode::RenderTarget, 4);
     const ColorTargetLayout layout1(Width, Height, ColorTileMode::RenderTarget, 4);
     Require(mip0.mip == 0u && mip1.mip == 1u && mip1.mipCount == ChainLevels && !mip1.mipTail && mip1.extent.width == Width && mip1.extent.height == Height && mip1.bytes == layout1.Bytes() && mip0.bytes == layout0.Bytes() && mip1.format == VK_FORMAT_R8G8B8A8_UNORM, "mips 0 and 1 of the DCC 8_8_8_8 UNORM chain did not decode as two views of one surface");
+    if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoDccMipFastClear)) {
+        Require(mip0.chainDccAddress == keys.Address() && mip1.chainDccAddress == keys.Address() && mip0.dccAddress == 0u && mip1.dccAddress == 0u, "with APS5_NO_DCC_MIP_FAST_CLEAR, mips 0 and 1 of the DCC chain decoded with a key range");
+        return 0;
+    }
     Require(mip0.chainDccAddress == keys.Address() && mip1.chainDccAddress == keys.Address() && mip1.dccPipeAligned && mip1.dccAlphaOnMsb && mip0.dccAddress != 0u && mip1.dccAddress != 0u && mip0.dccAddress != mip1.dccAddress, "mips 0 and 1 of the DCC chain did not decode with the chain's keys and a key range each");
     Require(AgcDriver::Graphics::SurfaceGuestBytes(AgcDriver::Graphics::SurfaceForTarget(mip1)) <= ChainBytes, "the mip chain does not fit the test surface");
     const std::size_t mip0Offset = mip0.address - block.Address();
