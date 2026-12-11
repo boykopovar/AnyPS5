@@ -5230,6 +5230,32 @@ void resourceReadTests(const Device& device, Recorder& recorder) {
         Require(!recorder.PendingReadOverlaps(element, 16), "the build's read refuses after its batch ran");
         recorder.Sync();
     }
+    for (const std::size_t oddBytes : {std::size_t{1}, std::size_t{5}, ShaderResources::DrawUploadLimit() + 6}) {
+        const auto odd = address + 16384;
+        const auto whole = (oddBytes + 3) & ~std::size_t{3};
+        auto* guest = reinterpret_cast<std::uint8_t*>(odd);
+        for (std::size_t index = 0; index < whole; ++index) guest[index] = static_cast<std::uint8_t>(0x41 + index % 59);
+        AgcDriver::GuestMemory::MarkWritten(odd, whole);
+        ShaderRecompiler::RecompileResult oddProgram;
+        auto oddBinding = binding;
+        oddBinding.guestDescriptor = {static_cast<std::uint32_t>(odd), static_cast<std::uint32_t>(odd >> 32u) & 0xffffu, static_cast<std::uint32_t>(oddBytes), 0x31000000u};
+        oddProgram.bindings.push_back(oddBinding);
+        const CompiledShader oddCompute{ShaderRecompiler::ShaderStage::Compute, &oddProgram, 0};
+        auto snapshotContext = context;
+        DescriptorCache cache(snapshotContext);
+        snapshotContext.descriptorCache = &cache;
+        Recorder snapshotRecorder(snapshotContext);
+        snapshotRecorder.Activate();
+        ShaderResources resources(snapshotContext, oddCompute);
+        const auto bindings = resources.PrepareDrawBindings(snapshotRecorder);
+        Require(bindings != nullptr && bindings->snapshots.size() == 1 && bindings->snapshots[0].buffer != nullptr && bindings->snapshots[0].bytes == oddBytes, "a read-only input whose size is not a multiple of four was not snapshotted");
+        const auto& snapshot = bindings->snapshots[0];
+        Require(snapshot.buffer->Bytes().size() >= snapshot.offset + whole, "a draw snapshot ends inside the last DWORD of its buffer");
+        Require(std::memcmp(snapshot.buffer->Bytes().data() + snapshot.offset, guest, whole) == 0, "a draw snapshot left the rest of its last DWORD without the guest's bytes");
+        snapshotRecorder.Sync();
+        std::memset(guest, 0x11, whole);
+        AgcDriver::GuestMemory::MarkWritten(odd, whole);
+    }
     std::weak_ptr<ShaderResources::DrawBindings> snapshotLifetime;
     {
         auto snapshotContext = context;
