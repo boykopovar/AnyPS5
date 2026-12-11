@@ -112,6 +112,22 @@ bool IsFormLengthOption(CURLformoption option) {
     return option == CURLFORM_NAMELENGTH || option == CURLFORM_CONTENTSLENGTH || option == CURLFORM_BUFFERLENGTH;
 }
 
+bool IsParseTimeStringOption(CURLformoption option) {
+    return option == CURLFORM_FILECONTENT || option == CURLFORM_FILE || option == CURLFORM_CONTENTTYPE ||
+           option == CURLFORM_FILENAME || option == CURLFORM_BUFFER;
+}
+
+bool GuestStringReadable(const char* text) {
+    constexpr std::uintptr_t Page = 4096;
+    auto address = reinterpret_cast<std::uintptr_t>(text);
+    for (;;) {
+        const std::size_t span = Page - address % Page;
+        if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(address), span)) return false;
+        if (std::memchr(reinterpret_cast<const void*>(address), 0, span)) return true;
+        address += span;
+    }
+}
+
 bool IsFormPointerOption(CURLformoption option) {
     switch (option) {
     case CURLFORM_COPYNAME:
@@ -1219,11 +1235,19 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         }
     }
     CURL_ARGS_END();
+    std::size_t faultingOption = options.size();
+    for (std::size_t index = 0; index < options.size(); ++index) {
+        if (!IsParseTimeStringOption(options[index].option) || !options[index].value) continue;
+        if (GuestStringReadable(options[index].value)) continue;
+        faultingOption = index;
+        break;
+    }
     options.push_back({CURLFORM_END, nullptr});
-    if (unreadableArray) {
+    if (unreadableArray || faultingOption + 1 < options.size()) {
         static char placeholder[] = "x";
         static curl_slist placeholderList{placeholder, nullptr};
-        std::vector<curl_forms> checked(options);
+        std::vector<curl_forms> checked(options.begin(), options.begin() + static_cast<std::ptrdiff_t>(std::min(faultingOption + 1, options.size() - 1)));
+        checked.push_back({CURLFORM_END, nullptr});
         for (curl_forms& entry : checked) {
             if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
                 entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
