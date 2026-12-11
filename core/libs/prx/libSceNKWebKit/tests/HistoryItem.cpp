@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -579,6 +580,32 @@ static void TestSetDocumentState() {
     item.documentState = {};
 }
 
+static void TestCrossPageDocumentState() {
+    constexpr std::size_t page = 4096;
+    alignas(page) static unsigned char storage[page * 2];
+    constexpr std::size_t itemOffset = page - offsetof(HistoryItem, documentState) - sizeof(HistoryItemVectorStorage) / 2;
+    auto* item = new (storage + itemOffset) HistoryItem{};
+    auto a = Make("a");
+    a.refCount = 4;
+    String elements[1] = {String(&a)};
+    HistoryItemVectorStorage source{elements, 1, 1};
+
+    _ZN7WebCore11HistoryItem16setDocumentStateERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(item, &source);
+    Require(item->documentState.size == 1 && item->documentState.capacity == 1 && item->documentState.buffer != nullptr);
+    Require(static_cast<const String*>(item->documentState.buffer)[0].impl == &a);
+    Require(a.refCount == 6);
+
+    HistoryItemVectorStorage emptySource{};
+    _ZN7WebCore11HistoryItem16setDocumentStateERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(item, &emptySource);
+    Require(item->documentState.size == 0 && item->documentState.capacity == 1 && item->documentState.buffer != nullptr);
+    Require(a.refCount == 4);
+
+    _ZN3WTF8fastFreeEPv(item->documentState.buffer);
+    item->documentState = {};
+    elements[0].impl = nullptr;
+    item->~HistoryItem();
+}
+
 static void TestAddChildItem() {
     static int hookCalls = 0;
     ScopedChangedHook guard(+[](HistoryItem*) { ++hookCalls; });
@@ -837,6 +864,7 @@ int main() {
     TestConstructors();
     TestStateObjectAndFormData();
     TestSetDocumentState();
+    TestCrossPageDocumentState();
     TestAddChildItem();
     TestGuestPointers();
     return 0;

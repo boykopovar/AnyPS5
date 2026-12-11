@@ -105,12 +105,6 @@ HistoryItem* RequireNonNullHistoryItem(HistoryItem* self) {
     return self;
 }
 
-bool WithinOneHostPage(const void* pointer, std::size_t bytes) {
-    constexpr std::uintptr_t page = 4096u;
-    const auto first = reinterpret_cast<std::uintptr_t>(pointer);
-    return bytes != 0 && first / page == (first + bytes - 1u) / page;
-}
-
 struct WritableHistoryItem {
     HistoryItem* item{nullptr};
     GuestArena::HostWrite writeGuard;
@@ -332,8 +326,6 @@ void AssignDocumentState(HistoryItem* self, const HistoryItemVectorStorage* stat
     for (StringImpl* impl : targetImpls) PlanRelease(impl, function, planned, stringWrites);
 
     auto* const header = reinterpret_cast<unsigned char*>(self) + offsetof(HistoryItem, documentState);
-    if (!WithinOneHostPage(header, sizeof(HistoryItemVectorStorage)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     void* newBuffer = nullptr;
     const unsigned newCapacity = std::max(source.size, target.capacity);
     if (source.size > 0) {
@@ -350,6 +342,9 @@ void AssignDocumentState(HistoryItem* self, const HistoryItemVectorStorage* stat
     }
     const HistoryItemVectorStorage updated = newBuffer ? HistoryItemVectorStorage{newBuffer, newCapacity, source.size} : HistoryItemVectorStorage{target.buffer, target.capacity, 0u};
     if (!GuestCopyOut_nid_no_patch(header, &updated, sizeof(updated))) {
+        static_cast<void>(GuestCopyOut_nid_no_patch(header, &target, sizeof(target)));
+        const auto current = ReadGuestField<HistoryItemVectorStorage>(self, offsetof(HistoryItem, documentState), function);
+        if (std::memcmp(&current, &target, sizeof(current)) != 0) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
         RollbackRetains(retained);
         if (newBuffer) _ZN3WTF8fastFreeEPv(newBuffer);
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
