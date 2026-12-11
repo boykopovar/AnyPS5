@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libSceIcu/UnicodeSetObject.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/uchar.h"
 #include "unicode/uniset.h"
@@ -42,8 +43,17 @@ void WriteError(std::int32_t* error, std::int32_t value, const char* caller) {
 }
 
 const USet* Icu::NativeSet(const USet* set) {
+    if (const auto* object = Icu::UnicodeSetObject(set)) return object;
     const auto& guest = Check(set);
     return guest.borrowed ? guest.borrowed : guest.owned.toUSet();
+}
+
+bool Icu::ReleaseNativeSet(USet* set) {
+    auto& target = Check(set);
+    if (target.borrowed) return false;
+    target.magic = 0;
+    delete &target;
+    return true;
 }
 
 extern "C" {
@@ -80,6 +90,10 @@ USet* APS5_VABI uset_openEmpty_nid_postfix() {
 
 void APS5_VABI uset_close_nid_postfix(USet* set) {
     if (!set) return;
+    if (Icu::UnicodeSetObject(set)) {
+        _ZN6icu_6810UnicodeSetD0Ev_nid_postfix(set);
+        return;
+    }
     auto& target = Check(set);
     if (target.borrowed) NotImplemented_nid_no_patch(__func__);
     target.magic = 0;
@@ -87,16 +101,28 @@ void APS5_VABI uset_close_nid_postfix(USet* set) {
 }
 
 void APS5_VABI uset_add_nid_postfix(USet* set, std::int32_t codePoint) {
+    if (Icu::UnicodeSetObject(set)) {
+        _ZN6icu_6810UnicodeSet3addEi_nid_postfix(set, codePoint);
+        return;
+    }
     auto& target = Check(set);
     if (!target.borrowed) target.owned.add(codePoint);
 }
 
 void APS5_VABI uset_addRange_nid_postfix(USet* set, std::int32_t start, std::int32_t end) {
+    if (Icu::UnicodeSetObject(set)) {
+        _ZN6icu_6810UnicodeSet3addEii_nid_postfix(set, start, end);
+        return;
+    }
     auto& target = Check(set);
     if (!target.borrowed) target.owned.add(start, end);
 }
 
 void APS5_VABI uset_addAll_nid_postfix(USet* set, const USet* additionalSet) {
+    if (Icu::UnicodeSetObject(set)) {
+        _ZN6icu_6810UnicodeSet6addAllERKS0__nid_postfix(set, additionalSet);
+        return;
+    }
     auto& target = Check(set);
     if (!target.borrowed && set != additionalSet) target.owned.addAll(*icu::UnicodeSet::fromUSet(Icu::NativeSet(additionalSet)));
 }
