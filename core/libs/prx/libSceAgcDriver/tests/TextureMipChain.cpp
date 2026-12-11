@@ -1021,12 +1021,18 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     };
     for (const auto& item : cases) {
         const auto descriptor = DecodeTextureResource(item.words.dwords);
-        static_cast<void>(upload(context, detiler, descriptor, item.what));
+        const auto info = upload(context, detiler, descriptor, item.what);
         const auto& view = mock.views.front().second;
         const auto guestLevels = descriptor.lastLevel - descriptor.baseLevel + 1u;
         const auto past = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(image, item.words);
         Require(past.levels == item.past && guestLevels - view.levelCount == item.past, std::string(item.what) + ": the shader adds " + std::to_string(past.levels) + " levels to the view's " + std::to_string(view.levelCount) + ", the T# names " + std::to_string(guestLevels));
-        Require(past.base == item.base && (view.baseMipLevel != descriptor.baseLevel) == item.base, std::string(item.what) + ": the shader and the view disagree on whether the base level lies past the chain");
+        const bool trimmed = (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray) && std::getenv("APS5_NO_BASE_LEVEL_TRIM") == nullptr;
+        const auto chainLevels = fullChain(VkExtent3D{descriptor.width, descriptor.height, 1u});
+        const auto physicalLast = std::min({descriptor.lastLevel, descriptor.mipCount - 1u, chainLevels - 1u});
+        const auto firstLevel = trimmed ? std::min(descriptor.baseLevel, physicalLast) : 0u;
+        const auto viewGuestBase = view.baseMipLevel + firstLevel;
+        Require(info.extent.width == std::max(descriptor.width >> firstLevel, 1u) && info.extent.height == std::max(descriptor.height >> firstLevel, 1u), std::string(item.what) + ": the image extent does not match the trimmed base level");
+        Require(past.base == item.base && (viewGuestBase != descriptor.baseLevel) == item.base, std::string(item.what) + ": the shader and the view disagree on whether the base level lies past the chain");
     }
 
     ShaderRecompiler::ShaderInfo info;
