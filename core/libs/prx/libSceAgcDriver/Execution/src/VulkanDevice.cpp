@@ -104,6 +104,7 @@ extern char** environ;
 #include <condition_variable>
 #include <future>
 #include <fstream>
+#include <iterator>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -141,6 +142,90 @@ extern char** environ;
 #endif
 
 namespace AgcDriver {
+
+namespace {
+
+std::uint64_t InstalledHostMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) != 0 ? static_cast<std::uint64_t>(status.ullTotalPhys) : 0u;
+#else
+    const auto pages = ::sysconf(_SC_PHYS_PAGES);
+    const auto pageSize = ::sysconf(_SC_PAGESIZE);
+    return pages > 0 && pageSize > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(pageSize) : 0u;
+#endif
+}
+
+#ifndef _WIN32
+std::optional<std::uint64_t> ReadNumberAfter(const std::string& path, std::string_view label) {
+    std::ifstream file(path);
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.starts_with(label)) continue;
+        const auto value = line.find_first_of("0123456789", label.size());
+        if (value == std::string::npos) return std::nullopt;
+        return std::strtoull(line.c_str() + value, nullptr, 10);
+    }
+    return std::nullopt;
+}
+
+struct CgroupRoom {
+    bool hidden = false;
+    std::optional<std::uint64_t> room;
+};
+
+CgroupRoom CgroupHeadroom() {
+    const auto cgroup = [] {
+        std::ifstream file("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(file, line)) if (line.starts_with("0::")) return std::optional<std::string>{line.substr(3)};
+        return std::optional<std::string>{};
+    }();
+    if (!cgroup.has_value()) return {};
+    auto mounts = [] {
+        std::ifstream file("/proc/self/mountinfo");
+        const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        return Cgroup2MountsIn(text);
+    }();
+    if (mounts.empty()) mounts.push_back(CgroupMount{"/sys/fs/cgroup", "/"});
+    const auto mount = Cgroup2MountFor(mounts, *cgroup);
+    if (!mount.has_value()) return {true, std::nullopt};
+    return {false, CgroupHeadroomUnder(mount->mountPoint, *CgroupPathUnderMount(*cgroup, mount->root), [](const std::string& path) -> std::optional<std::string> {
+        std::ifstream file(path);
+        std::string text;
+        if (!(file >> text)) return std::nullopt;
+        return text;
+    })};
+}
+#endif
+
+std::optional<std::uint64_t> BackgroundCompileHeadroom() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) == 0) return std::nullopt;
+    return std::min(static_cast<std::uint64_t>(status.ullAvailPageFile), static_cast<std::uint64_t>(status.ullAvailPhys));
+#else
+    auto headroom = ReadNumberAfter("/proc/meminfo", "MemAvailable:");
+    if (headroom.has_value()) *headroom *= 1024u;
+    const auto cgroup = CgroupHeadroom();
+    if (cgroup.hidden) return std::nullopt;
+    if (cgroup.room.has_value()) headroom = headroom.has_value() ? std::min(*headroom, *cgroup.room) : *cgroup.room;
+    return headroom;
+#endif
+}
+
+}
+
+CompileBudget& BackgroundCompileBudget(VkDriverId driver) {
+    static BackgroundCompileBudgets budgets(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), [] {
+        auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), InstalledHostMemory());
+        memory.headroom = BackgroundCompileHeadroom;
+        return memory;
+    }());
+    return budgets.For(driver);
+}
 
 std::string SoftwareFallbackWarning(VkPhysicalDeviceType selectedType, std::string_view selectedName, std::string_view hardwareName, PresentationRejection rejection, bool requested) {
     if (requested || selectedType != VK_PHYSICAL_DEVICE_TYPE_CPU || hardwareName.empty() || rejection == PresentationRejection::None) return {};
@@ -1449,7 +1534,7 @@ struct VulkanDevice::State {
             Graphics::ClearSnapshotCopies(device);
             Graphics::ClearUploadCopies(device);
             Graphics::ClearImageMirrors(device);
-            Graphics::ClearHostImports(device);
+            Graphics::ClearHostImports(device, true);
             patternBuffers.clear();
             repeatedFills.clear();
             workgroupMemory.reset();
@@ -3295,7 +3380,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
     }
-    const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+    const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
@@ -3391,7 +3476,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(false);
             return;
         }
-        const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+        const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
         if (HasComputePipeline(shader)) {
             settle(false);
             return;
@@ -3541,7 +3626,7 @@ bool LabelMappingSettled(const GuestAllocations::Range& range) {
     const auto flip = Graphics::StorageTexture::FlipSerial();
     std::lock_guard lock(mutex);
     if (labelled.size() >= 4096) labelled.clear();
-    const auto [entry, inserted] = labelled.try_emplace(range.allocationAddress, FirstLabel{range.backingSerial, flip});
+    const auto [entry, inserted] = labelled.try_emplace(range.address, FirstLabel{range.backingSerial, flip});
     if (inserted || entry->second.serial != range.backingSerial) {
         entry->second = FirstLabel{range.backingSerial, flip};
         return false;
@@ -5500,6 +5585,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.spannedUnreachableStays = std::getenv("APS5_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.spannedUnreachableVerify = std::getenv("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS") != nullptr;
     target.twoLaneSpanReadInline = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_TWO_LANE_SPAN_READ_INLINE") == nullptr;
+    target.allowBdaLookupUnroll = state->driverId == VK_DRIVER_ID_MESA_LLVMPIPE;
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
