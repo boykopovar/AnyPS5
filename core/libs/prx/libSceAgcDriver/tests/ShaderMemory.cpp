@@ -5359,6 +5359,64 @@ struct GuestShaderMode {
     bool previous;
 };
 
+void verifyTableDecodeReasons() {
+    using namespace ShaderRecompiler;
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Float;
+    image.read = true;
+    image.table = 0u;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo info;
+    info.images.push_back(image);
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+    const auto& modes = info.runtimeImageModes[0];
+    std::size_t rejected = 0;
+    std::size_t described = 0;
+    std::uint64_t memoKey = 0x7265617330000000ull;
+    for (const auto format : {TableFormat32UInt, TableFormat32SInt, TableFormat16SInt, TableFormat32_32UInt, TableFormat11_11_10UInt, TableFormat16Float, TableFormat8888UNorm, TableFormat16UNorm}) {
+        constexpr std::uint32_t type1D = 8u;
+        constexpr std::uint32_t typeCube = 11u;
+        constexpr std::uint32_t type1DArray = 12u;
+        constexpr std::uint32_t type2DArray = 13u;
+        constexpr std::uint32_t type2DMsaa = 14u;
+        constexpr std::uint32_t type2DMsaaArray = 15u;
+        for (const auto type : {TableType2D, TableType3D, type1D, typeCube, type1DArray, type2DArray, type2DMsaa, type2DMsaaArray}) {
+            const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), format, type), 8u, 0xffu};
+            const auto match = ResourceMaterializer::TryRuntimeImageMode(image, words, modes);
+            ImageTableColumnSnapshot column;
+            column.base = 0x200000u;
+            column.size = 32u;
+            column.records = 1u;
+            column.keys = 1u;
+            column.codes = SharedValues<std::uint32_t>({0u});
+            column.words = SharedValues<DescriptorValue>({words});
+            ResourceSnapshot snapshot;
+            snapshot.tables.tables.push_back(column);
+            ++memoKey;
+            for (const auto key : {std::uint64_t{0}, memoKey, memoKey}) {
+                const auto resolved = ResourceMaterializer::ResolveImageTables(info, snapshot, key);
+                std::vector<ImageTableAbi::PoisonReason> entry;
+                for (const auto& record : resolved.poison) {
+                    if (record.words == words.dwords) entry.push_back(record.reason);
+                }
+                if (match.mode.has_value()) {
+                    require(entry.empty(), "table decode reasons: a table entry the image mode check accepts was poisoned");
+                    continue;
+                }
+                require(entry.size() == 1u && entry[0] == match.reason, "table decode reasons: a table entry recorded another poison reason than the image mode check");
+            }
+            if (match.mode.has_value()) continue;
+            ++rejected;
+            require(!match.detail.empty(), "table decode reasons: the image mode check lost its failure description");
+            if (match.detail.starts_with("image descriptor is incompatible with the static runtime image interface")) ++described;
+        }
+    }
+    require(rejected != 0u && described != 0u, "table decode reasons: no descriptor reached the incompatible-interface rejection");
+    std::cout << "table decode reasons passed (" << rejected << " rejected, " << described << " through the full description)\n";
+}
+
 void verifyTableDecodeMemoGuestMode() {
     using namespace ShaderRecompiler;
     const GuestShaderMode rdna(false);
@@ -15087,6 +15145,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
             verifyTableDecodeMemoGuestMode();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-decode-reasons") {
+            verifyTableDecodeReasons();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {
