@@ -34,16 +34,6 @@ static bool Faults(Call call) {
     return false;
 }
 
-template <typename Call>
-static bool InvalidArgument(Call call) {
-    try {
-        call();
-    } catch (const std::invalid_argument&) {
-        return true;
-    }
-    return false;
-}
-
 static std::size_t PageBytes() {
 #ifdef _WIN32
     SYSTEM_INFO info{};
@@ -109,8 +99,9 @@ int main(int argc, char** argv) {
     Require(_Mtx_timedlock_nid_postfix(&mutex, &target) == 0);
     Require(_Mtx_unlock_nid_postfix(&mutex) == 0);
 
-    Require(InvalidArgument([&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); }));
-    Require(InvalidArgument([&] { _Mtx_destroy_nid_postfix(nullptr); }));
+    if (selected(4)) Require(Faults([&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); }));
+    if (selected(5)) Require(Faults([&] { _Mtx_destroy_nid_postfix(nullptr); }));
+    if (selected(6)) Require(Faults([&] { _Mtx_timedlock_nid_postfix(nullptr, &target); }));
 
     _Mtx_destroy_nid_postfix(&mutex);
     Require(mutex != original);

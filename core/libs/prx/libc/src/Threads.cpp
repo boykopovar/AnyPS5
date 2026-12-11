@@ -267,7 +267,7 @@ int APS5_VABI _Mtx_init_with_default_name_override_nid_postfix(void** handle, in
 
 void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
     if (!handle)
-        throw std::invalid_argument("_Mtx_destroy: null mutex handle pointer");
+        GuestFault_nid_no_patch(__func__);
     void* slot = nullptr;
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&slot, handle, sizeof(slot));
@@ -347,8 +347,8 @@ int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
-    if (!target)
-        APS5_INVALID_ARG_EX;
+    if (!handle || !target)
+        GuestFault_nid_no_patch(__func__);
     Xtime wanted{};
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&wanted, target, sizeof(wanted));
