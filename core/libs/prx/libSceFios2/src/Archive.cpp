@@ -13,6 +13,7 @@
 #include <set>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Fios {
 
@@ -143,6 +144,11 @@ bool HasZlibHeader(const std::uint8_t* data, std::size_t size) {
 
 } // namespace
 
+struct DirectoryListing {
+    std::vector<std::string> names;
+    std::unordered_set<std::string> seenKeys;
+};
+
 struct MountedArchive {
     SceFiosFH handle = 0;
     std::uint32_t order = 0;
@@ -154,8 +160,9 @@ struct MountedArchive {
     std::uint32_t blockSize = 0;
     std::vector<PsarcEntry> entries;
     std::vector<std::uint32_t> blockSizes;
+    std::vector<std::uint64_t> blockOffsets;
     std::unordered_map<std::string, std::size_t> pathToEntry;
-    std::unordered_map<std::string, std::vector<std::string>> directories;
+    std::unordered_map<std::string, DirectoryListing> directories;
     std::set<std::string> directorySet;
 
     ~MountedArchive() {
@@ -185,11 +192,7 @@ struct MountedArchive {
         const std::uint64_t firstBlock = offset / blockSize;
         const std::uint64_t lastBlock = (offset + toRead - 1) / blockSize;
 
-        std::uint64_t diskOffset = entry.dataOffset;
-        for (std::uint64_t b = 0; b < firstBlock; ++b) {
-            const std::uint32_t stored = blockSizes[entry.blockListStart + static_cast<std::size_t>(b)];
-            diskOffset += stored == 0 ? blockSize : stored;
-        }
+        std::uint64_t diskOffset = blockOffsets[entry.blockListStart + static_cast<std::size_t>(firstBlock)];
 
         std::vector<std::uint8_t> compressed;
         std::vector<std::uint8_t> blockBuffer;
@@ -259,6 +262,11 @@ bool MatchMountPrefix(const std::string& mountPath, const std::string& path, std
     return true;
 }
 
+void RegisterDirectoryEntry(MountedArchive& archive, const std::string& parentKey, const std::string& name) {
+    auto& listing = archive.directories[parentKey];
+    if (listing.seenKeys.insert(archive.KeyFor(name)).second) listing.names.push_back(name);
+}
+
 void RegisterDirectoryHierarchy(MountedArchive& archive, const std::string& cleanEntryPath) {
     archive.directorySet.insert(archive.KeyFor(""));
     std::string current;
@@ -267,14 +275,11 @@ void RegisterDirectoryHierarchy(MountedArchive& archive, const std::string& clea
         const std::size_t slash = cleanEntryPath.find('/', start);
         const std::string parentKey = archive.KeyFor(current);
         if (slash == std::string::npos) {
-            const std::string fileName = cleanEntryPath.substr(start);
-            auto& list = archive.directories[parentKey];
-            if (std::find(list.begin(), list.end(), fileName) == list.end()) list.push_back(fileName);
+            RegisterDirectoryEntry(archive, parentKey, cleanEntryPath.substr(start));
             break;
         }
         const std::string dirName = cleanEntryPath.substr(start, slash - start);
-        auto& list = archive.directories[parentKey];
-        if (std::find(list.begin(), list.end(), dirName) == list.end()) list.push_back(dirName);
+        RegisterDirectoryEntry(archive, parentKey, dirName);
         if (!current.empty()) current += '/';
         current += dirName;
         archive.directorySet.insert(archive.KeyFor(current));
@@ -357,6 +362,7 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
         else archive->blockSizes[i] = ReadBe32(p);
     }
 
+    archive->blockOffsets.resize(archive->blockSizes.size());
     for (const PsarcEntry& entry : archive->entries) {
         if (entry.uncompressedSize == 0) continue;
         const std::uint64_t totalBlocks = (entry.uncompressedSize - 1) / header.blockSize + 1;
@@ -365,6 +371,17 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
         }
         if (entry.uncompressedSize > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             return SCE_FIOS_ERROR_BAD_ARCHIVE;
+        }
+        std::uint64_t runningOffset = entry.dataOffset;
+        for (std::uint64_t b = 0; b < totalBlocks; ++b) {
+            const std::size_t idx = entry.blockListStart + static_cast<std::size_t>(b);
+            archive->blockOffsets[idx] = runningOffset;
+            const std::uint32_t stored = archive->blockSizes[idx];
+            const std::uint64_t step = stored == 0 ? header.blockSize : stored;
+            if (step > std::numeric_limits<std::uint64_t>::max() - runningOffset) {
+                return SCE_FIOS_ERROR_BAD_ARCHIVE;
+            }
+            runningOffset += step;
         }
     }
     if (archive->entries[0].uncompressedSize > MaxManifestBytes) {
@@ -462,18 +479,25 @@ bool ArchiveStatPath(const std::string& path, SceFiosStat& outStat) {
     return false;
 }
 
-std::shared_ptr<ArchiveFile> ArchiveOpenFile(const std::string& path) {
+std::shared_ptr<ArchiveFile> ArchiveOpenFile(const std::string& path, bool* outIsDirectory) {
+    if (outIsDirectory != nullptr) *outIsDirectory = false;
     const std::string clean = CleanPath(path);
     for (const auto& archive : SnapshotArchives()) {
         std::string rel;
         if (!MatchMountPrefix(archive->mountPath, clean, rel)) continue;
-        const auto found = archive->pathToEntry.find(archive->KeyFor(rel));
-        if (found == archive->pathToEntry.end()) continue;
-        auto file = std::make_shared<ArchiveFile>();
-        file->archive = archive;
-        file->entryIndex = found->second;
-        file->uncompressedSize = archive->entries[found->second].uncompressedSize;
-        return file;
+        const std::string key = archive->KeyFor(rel);
+        const auto found = archive->pathToEntry.find(key);
+        if (found != archive->pathToEntry.end()) {
+            auto file = std::make_shared<ArchiveFile>();
+            file->archive = archive;
+            file->entryIndex = found->second;
+            file->uncompressedSize = archive->entries[found->second].uncompressedSize;
+            return file;
+        }
+        if (archive->directorySet.count(key) != 0) {
+            if (outIsDirectory != nullptr) *outIsDirectory = true;
+            return nullptr;
+        }
     }
     return nullptr;
 }
@@ -493,17 +517,32 @@ std::int64_t ArchiveReadFile(const ArchiveFile& file, void* destination, std::ui
 
 bool ArchiveListDirectory(const std::string& path, std::vector<std::string>& outNames) {
     const std::string clean = CleanPath(path);
+    const auto archives = SnapshotArchives();
     bool matched = false;
-    for (const auto& archive : SnapshotArchives()) {
+    std::unordered_set<std::string> seenNames;
+    for (const std::string& existing : outNames) seenNames.insert(existing);
+    for (std::size_t i = 0; i < archives.size(); ++i) {
+        const auto& archive = archives[i];
         std::string rel;
         if (!MatchMountPrefix(archive->mountPath, clean, rel)) continue;
         const std::string key = archive->KeyFor(rel);
+        if (archive->pathToEntry.count(key) != 0) break;
         if (archive->directorySet.count(key) == 0) continue;
         matched = true;
         const auto it = archive->directories.find(key);
         if (it == archive->directories.end()) continue;
-        for (const std::string& name : it->second) {
-            if (std::find(outNames.begin(), outNames.end(), name) == outNames.end()) {
+        for (const std::string& name : it->second.names) {
+            bool shadowed = false;
+            for (std::size_t j = 0; j < i; ++j) {
+                std::string earlierRel;
+                if (!MatchMountPrefix(archives[j]->mountPath, clean, earlierRel)) continue;
+                const std::string earlierChildKey = archives[j]->KeyFor(earlierRel.empty() ? name : (earlierRel + "/" + name));
+                if (archives[j]->pathToEntry.count(earlierChildKey) != 0 || archives[j]->directorySet.count(earlierChildKey) != 0) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (!shadowed && seenNames.insert(name).second) {
                 outNames.push_back(name);
             }
         }

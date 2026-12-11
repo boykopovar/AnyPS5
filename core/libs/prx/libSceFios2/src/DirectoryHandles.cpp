@@ -8,6 +8,7 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -80,8 +81,11 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
         } else {
             std::vector<std::string> hostNames;
             if (ListNames(resolved, hostNames) == SCE_FIOS_OK) {
+                std::unordered_set<std::string> seen(directory->names.begin(), directory->names.end());
                 for (const std::string& name : hostNames) {
-                    if (std::find(directory->names.begin(), directory->names.end(), name) == directory->names.end()) {
+                    const std::string childPath = resolved.empty() || resolved == "/" ? ("/" + name) : (resolved + "/" + name);
+                    SceFiosStat archiveEntry{};
+                    if (!Fios::ArchiveStatPath(childPath, archiveEntry) && seen.insert(name).second) {
                         directory->names.push_back(name);
                     }
                 }

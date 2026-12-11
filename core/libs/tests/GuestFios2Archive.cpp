@@ -129,7 +129,7 @@ void WriteFile(const std::filesystem::path& path, const std::vector<std::uint8_t
 } // namespace
 
 int main() {
-    const auto tempRoot = std::filesystem::temp_directory_path() / "anyps5_fios2_archive_test";
+    const std::filesystem::path tempRoot = "anyps5_fios2_archive_test";
     std::filesystem::remove_all(tempRoot);
     std::filesystem::create_directories(tempRoot);
 
@@ -161,8 +161,8 @@ int main() {
     corruptBytes[32 + 20] = 0x10u;
     WriteFile(corruptPath, corruptBytes);
 
-    const std::string psarc1 = psarc1Path.string();
-    const std::string psarc2 = psarc2Path.string();
+    const std::string psarc1 = psarc1Path.generic_string();
+    const std::string psarc2 = psarc2Path.generic_string();
 
     SceFiosSize mountSize = 0;
     const SceFiosSize returnedSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, psarc1.c_str(), &mountSize);
@@ -241,7 +241,7 @@ int main() {
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive1) == SCE_FIOS_OK);
     REQUIRE(!sceFiosExistsSync(nullptr, "/pak/hello.txt"));
 
-    const std::string psarcAbs = psarcAbsPath.string();
+    const std::string psarcAbs = psarcAbsPath.generic_string();
     const SceFiosSize absSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, psarcAbs.c_str(), nullptr);
     REQUIRE(absSize > 32);
     std::vector<std::uint8_t> absBuf(static_cast<std::size_t>(absSize));
@@ -251,13 +251,91 @@ int main() {
     REQUIRE(!sceFiosFileExistsSync(nullptr, "/abs/casefile.txt"));
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, absArchive) == SCE_FIOS_OK);
 
-    const std::string corrupt = corruptPath.string();
+    const auto shadowLowPath = tempRoot / "shadow_low.psarc";
+    WriteFile(shadowLowPath, BuildPsarc({
+        {"item", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
+    }, 4096u, 1u));
+    const auto shadowHighPath = tempRoot / "shadow_high.psarc";
+    WriteFile(shadowHighPath, BuildPsarc({
+        {"item/child.txt", std::vector<std::uint8_t>(overrideText.begin(), overrideText.end()), false},
+    }, 4096u, 1u));
+    const std::string shadowLow = shadowLowPath.generic_string();
+    const std::string shadowHigh = shadowHighPath.generic_string();
+    const SceFiosSize shadowLowSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, shadowLow.c_str(), nullptr);
+    const SceFiosSize shadowHighSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, shadowHigh.c_str(), nullptr);
+    REQUIRE(shadowLowSize > 32 && shadowHighSize > 32);
+    std::vector<std::uint8_t> shadowLowBuf(static_cast<std::size_t>(shadowLowSize));
+    std::vector<std::uint8_t> shadowHighBuf(static_cast<std::size_t>(shadowHighSize));
+    SceFiosFH shadowLowFh = 0;
+    SceFiosFH shadowHighFh = 0;
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &shadowLowFh, shadowLow.c_str(), "/shadow", shadowLowBuf.data(), shadowLowBuf.size(), nullptr, 5) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &shadowHighFh, shadowHigh.c_str(), "/shadow", shadowHighBuf.data(), shadowHighBuf.size(), nullptr, 1) == SCE_FIOS_OK);
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, "/shadow/item"));
+    REQUIRE(!sceFiosFileExistsSync(nullptr, "/shadow/item"));
+    SceFiosFH shadowedFile = 0;
+    REQUIRE(sceFiosFHOpenSync(nullptr, &shadowedFile, "/shadow/item", nullptr) == SCE_FIOS_ERROR_NOT_A_FILE);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, shadowHighFh) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, shadowLowFh) == SCE_FIOS_OK);
+
+    const auto hostMixDir = tempRoot / "hostmix";
+    std::filesystem::create_directories(hostMixDir);
+    WriteFile(hostMixDir / "hello.txt", {'h', 'o', 's', 't'});
+    WriteFile(hostMixDir / "onlyhost.txt", {'o', 'n', 'l', 'y'});
+    const auto hostMixPsarcPath = tempRoot / "hostmix.psarc";
+    WriteFile(hostMixPsarcPath, BuildPsarc({
+        {"Hello.txt", {'p', 'a', 'k'}, false},
+    }, 4096u, 1u));
+    const std::string hostMixPsarc = hostMixPsarcPath.generic_string();
+    const std::string hostMixMount = hostMixDir.generic_string();
+    const SceFiosSize hostMixSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, hostMixPsarc.c_str(), nullptr);
+    REQUIRE(hostMixSize > 32);
+    std::vector<std::uint8_t> hostMixBuf(static_cast<std::size_t>(hostMixSize));
+    SceFiosFH hostMixArchive = 0;
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &hostMixArchive, hostMixPsarc.c_str(), hostMixMount.c_str(), hostMixBuf.data(), hostMixBuf.size(), nullptr, 0) == SCE_FIOS_OK);
+    SceFiosDH mixDh = 0;
+    REQUIRE(sceFiosDHOpenSync(nullptr, &mixDh, hostMixMount.c_str(), fiosBuf) == SCE_FIOS_OK);
+    std::vector<std::string> mixNames;
+    for (;;) {
+        SceFiosDirEntry entry{};
+        const int r = sceFiosDHReadSync(nullptr, mixDh, &entry);
+        if (r == SCE_FIOS_ERROR_EOF) break;
+        REQUIRE(r == SCE_FIOS_OK);
+        mixNames.emplace_back(entry.fullPath + entry.offsetToName, entry.nameLength);
+    }
+    REQUIRE(sceFiosDHCloseSync(nullptr, mixDh) == SCE_FIOS_OK);
+    REQUIRE(mixNames.size() == 2);
+    REQUIRE(std::find(mixNames.begin(), mixNames.end(), "Hello.txt") != mixNames.end());
+    REQUIRE(std::find(mixNames.begin(), mixNames.end(), "onlyhost.txt") != mixNames.end());
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, hostMixArchive) == SCE_FIOS_OK);
+
+    struct CallbackContext {
+        const char* path = nullptr;
+        SceFiosSize size = 0;
+    } callbackContext{psarc1.c_str(), 0};
+    SceFiosOpAttr callbackAttr{};
+    callbackAttr.pCallback = +[](void* ctx, SceFiosOp, SceFiosOpEvent event, int error) -> int {
+        if (event == SCE_FIOS_OPEVENT_COMPLETE && error == SCE_FIOS_OK) {
+            auto* state = static_cast<CallbackContext*>(ctx);
+            SceFiosSize nested = 0;
+            const SceFiosSize res = sceFiosArchiveGetMountBufferSizeSync(nullptr, state->path, &nested);
+            if (res == nested) state->size = nested;
+        }
+        return 0;
+    };
+    callbackAttr.pCallbackContext = &callbackContext;
+    SceFiosSize outerSize = 0;
+    const SceFiosOp callbackOp = sceFiosArchiveGetMountBufferSize(&callbackAttr, psarc1.c_str(), &outerSize);
+    REQUIRE(callbackOp > 0 && sceFiosOpSyncWait(callbackOp) == SCE_FIOS_OK);
+    REQUIRE(outerSize == mountSize && callbackContext.size == mountSize);
+
+    const std::string corrupt = corruptPath.generic_string();
     const SceFiosSize corruptSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, corrupt.c_str(), nullptr);
     REQUIRE(corruptSize > 32);
     std::vector<std::uint8_t> corruptBuf(static_cast<std::size_t>(corruptSize));
     SceFiosFH corruptArchive = 0;
     REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &corruptArchive, corrupt.c_str(), "/bad", corruptBuf.data(), corruptBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
 
+    sceFiosTerminate();
     std::filesystem::remove_all(tempRoot);
     return 0;
 }

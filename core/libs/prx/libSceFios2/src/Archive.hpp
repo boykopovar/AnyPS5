@@ -20,7 +20,7 @@ std::int32_t ArchiveUnmount(SceFiosFH handle);
 void ArchiveUnmountAll();
 
 bool ArchiveStatPath(const std::string& path, SceFiosStat& outStat);
-std::shared_ptr<ArchiveFile> ArchiveOpenFile(const std::string& path);
+std::shared_ptr<ArchiveFile> ArchiveOpenFile(const std::string& path, bool* outIsDirectory = nullptr);
 std::int64_t ArchiveReadFile(const ArchiveFile& file, void* destination, std::uint64_t length, std::int64_t offset);
 bool ArchiveListDirectory(const std::string& path, std::vector<std::string>& outNames);
 

@@ -197,30 +197,9 @@ void ClearIOFilters() {
     const std::lock_guard cacheLock(g_cacheFiltersMutex);
     g_cacheFilters.clear();
 }
-}
-
-namespace Fios {
-std::string ResolveOverlay(const std::string& path, std::int32_t flag) {
-    auto target = OverlayTarget(path, flag);
-    return target ? std::move(*target) : path;
-}
-}
-
-extern "C" {
-
-int APS5_VABI sceFiosArchiveGetDecompressorThreadCount() {
-    return g_decompressorThreads.load(std::memory_order_relaxed);
-}
-
-int APS5_VABI sceFiosArchiveSetDecompressorThreadCount(std::uint8_t count) {
-    const std::uint8_t updated = count == 0 ? 1 : std::min(g_decompressorLimit.load(std::memory_order_relaxed), count);
-    g_decompressorThreads.store(updated, std::memory_order_relaxed);
-    return updated;
-}
-
-SceFiosOp APS5_VABI sceFiosArchiveGetMountBufferSize(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize) {
+SceFiosOp StartArchiveGetMountBufferSize(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize, Fios::ExecutionPolicy policy) {
     Fios::OpInfo info;
-    if (const std::int32_t error = Fios::CopyPath(path, info.path)) return Fios::SubmitFailed(attr, std::move(info), error);
+    if (const std::int32_t error = Fios::CopyPath(path, info.path)) return Fios::SubmitFailed(attr, std::move(info), error, policy);
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target, outSize](Fios::Completion& completion) {
         std::int64_t size = 0;
@@ -231,14 +210,10 @@ SceFiosOp APS5_VABI sceFiosArchiveGetMountBufferSize(const SceFiosOpAttr* attr, 
         }
         completion.result = size;
         if (outSize != nullptr && !Fios::CopyOut(outSize, &size, sizeof(size))) completion.error = SCE_FIOS_ERROR_BAD_PTR;
-    });
+    }, policy);
 }
 
-SceFiosSize APS5_VABI sceFiosArchiveGetMountBufferSizeSync(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize) {
-    return Fios::SyncCount(sceFiosArchiveGetMountBufferSize(attr, path, outSize));
-}
-
-SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order) {
+SceFiosOp StartArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order, Fios::ExecutionPolicy policy) {
     if (mountParams != nullptr) NotImplemented_nid_no_patch(__func__);
     Fios::OpInfo info;
     info.buffer = const_cast<void*>(buffer);
@@ -266,11 +241,51 @@ SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr* attr, SceF
             return;
         }
         completion.result = handle;
-    });
+    }, policy);
+}
+
+SceFiosOp StartArchiveUnmount(const SceFiosOpAttr* attr, SceFiosFH archive, Fios::ExecutionPolicy policy) {
+    Fios::OpInfo info;
+    if (const auto file = Fios::FindFile(archive)) info.path = file->path;
+    return Fios::Submit(attr, std::move(info), [archive](Fios::Completion& completion) {
+        completion.error = Fios::ArchiveUnmount(archive);
+    }, policy);
+}
+}
+
+namespace Fios {
+std::string ResolveOverlay(const std::string& path, std::int32_t flag) {
+    auto target = OverlayTarget(path, flag);
+    return target ? std::move(*target) : path;
+}
+}
+
+extern "C" {
+
+int APS5_VABI sceFiosArchiveGetDecompressorThreadCount() {
+    return g_decompressorThreads.load(std::memory_order_relaxed);
+}
+
+int APS5_VABI sceFiosArchiveSetDecompressorThreadCount(std::uint8_t count) {
+    const std::uint8_t updated = count == 0 ? 1 : std::min(g_decompressorLimit.load(std::memory_order_relaxed), count);
+    g_decompressorThreads.store(updated, std::memory_order_relaxed);
+    return updated;
+}
+
+SceFiosOp APS5_VABI sceFiosArchiveGetMountBufferSize(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize) {
+    return StartArchiveGetMountBufferSize(attr, path, outSize, Fios::Async);
+}
+
+SceFiosSize APS5_VABI sceFiosArchiveGetMountBufferSizeSync(const SceFiosOpAttr* attr, const char* path, SceFiosSize* outSize) {
+    return Fios::SyncCount(StartArchiveGetMountBufferSize(attr, path, outSize, Fios::Inline));
+}
+
+SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order) {
+    return StartArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, order, Fios::Async);
 }
 
 int APS5_VABI sceFiosArchiveMountWithOrderSync(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order) {
-    return Fios::SyncStatus(sceFiosArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, order));
+    return Fios::SyncStatus(StartArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, order, Fios::Inline));
 }
 
 SceFiosOp APS5_VABI sceFiosArchiveMount(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams) {
@@ -278,19 +293,15 @@ SceFiosOp APS5_VABI sceFiosArchiveMount(const SceFiosOpAttr* attr, SceFiosFH* ou
 }
 
 int APS5_VABI sceFiosArchiveMountSync(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams) {
-    return Fios::SyncStatus(sceFiosArchiveMount(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams));
+    return Fios::SyncStatus(StartArchiveMountWithOrder(attr, outArchive, archivePath, mountPath, buffer, bufferSize, mountParams, 0, Fios::Inline));
 }
 
 SceFiosOp APS5_VABI sceFiosArchiveUnmount(const SceFiosOpAttr* attr, SceFiosFH archive) {
-    Fios::OpInfo info;
-    if (const auto file = Fios::FindFile(archive)) info.path = file->path;
-    return Fios::Submit(attr, std::move(info), [archive](Fios::Completion& completion) {
-        completion.error = Fios::ArchiveUnmount(archive);
-    });
+    return StartArchiveUnmount(attr, archive, Fios::Async);
 }
 
 int APS5_VABI sceFiosArchiveUnmountSync(const SceFiosOpAttr* attr, SceFiosFH archive) {
-    return Fios::SyncStatus(sceFiosArchiveUnmount(attr, archive));
+    return Fios::SyncStatus(StartArchiveUnmount(attr, archive, Fios::Inline));
 }
 
 int APS5_VABI sceFiosIOFilterAdd(std::int32_t index, SceFiosIOFilterCallback callback, void* context) {

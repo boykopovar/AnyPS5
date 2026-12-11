@@ -97,10 +97,15 @@ SceFiosOp StartFileRead(const SceFiosOpAttr* attr, const char* path, void* buffe
             completion.error = invalid;
             return;
         }
-        if (const auto archiveFile = Fios::ArchiveOpenFile(target)) {
+        bool archiveDirectory = false;
+        if (const auto archiveFile = Fios::ArchiveOpenFile(target, &archiveDirectory)) {
             const std::int64_t count = Fios::ArchiveReadFile(*archiveFile, buffer, static_cast<std::uint64_t>(length), offset);
             if (count < 0) completion.error = static_cast<std::int32_t>(count);
             else completion.result = count;
+            return;
+        }
+        if (archiveDirectory) {
+            completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
             return;
         }
         const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_RDONLY, 0);

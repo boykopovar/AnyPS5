@@ -174,7 +174,8 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosFH* outFH, const char* pat
         const std::uint16_t mode = nativeMode == DefaultNativeMode ? CreateMode : static_cast<std::uint16_t>(nativeMode);
         const std::int32_t intent = (flags & (SCE_FIOS_O_WRITE | SCE_FIOS_O_CREAT | SCE_FIOS_O_TRUNC | SCE_FIOS_O_APPEND)) != 0 ? 1 : 0;
         const std::string resolved = Fios::ResolveOverlay(target, intent);
-        if (auto archiveFile = Fios::ArchiveOpenFile(resolved)) {
+        bool archiveDirectory = false;
+        if (auto archiveFile = Fios::ArchiveOpenFile(resolved, &archiveDirectory)) {
             if (intent != 0) {
                 completion.error = SCE_FIOS_ERROR_READ_ONLY;
                 return;
@@ -193,6 +194,10 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosFH* outFH, const char* pat
                 Fios::RemoveFile(handle);
                 completion.error = SCE_FIOS_ERROR_BAD_PTR;
             }
+            return;
+        }
+        if (archiveDirectory) {
+            completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
             return;
         }
         const int descriptor = sceKernelOpen(resolved.c_str(), native, (flags & SCE_FIOS_O_CREAT) != 0 ? mode : 0);
