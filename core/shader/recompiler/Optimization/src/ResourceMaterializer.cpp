@@ -571,6 +571,7 @@ struct ColumnContents {
     std::uint32_t poisoned = 0;
     std::uint32_t unmapped = 0;
     std::uint32_t carried = 0;
+    bool unsignedPacked32 = false;
 };
 
 struct ColumnRecords {
@@ -1132,6 +1133,10 @@ private:
             }
             contents.poisoned++;
         }
+        contents.unsignedPacked32 = std::ranges::any_of(records.distinct, [](const DescriptorValue& raw) {
+            const auto value = gcnTableImageWords(raw, GcnGuestShaders());
+            return value.dwordCount == 8u && (value.availableDwordMask & 0xau) == 0xau && IsUnsignedPacked32TextureFormat(rawImageFormat(value));
+        });
         contents.codes = SharedValues<std::uint32_t>(std::move(codes));
         contents.words = SharedValues<DescriptorValue>(std::move(records.distinct));
         contents.readRanges = SharedValues<std::pair<std::uint64_t, std::uint64_t>>(std::move(records.readRanges));
@@ -1654,6 +1659,7 @@ private:
         out.codes = records.contents.codes;
         out.words = records.contents.words;
         out.readRanges = records.contents.readRanges;
+        out.unsignedPacked32 = records.contents.unsignedPacked32;
         out.addresses = records.addresses;
         auto& counters = tableCounters();
         if (records.fault != 0u) counters.poison[records.fault & ~ImageTableAbi::PoisonFlag].fetch_add(1, std::memory_order_relaxed);
@@ -2009,6 +2015,18 @@ bool disabledBufferAccesses(const IrResourcePlan& plan, std::uint32_t index, con
     return accessed;
 }
 
+bool unsignedPacked32Candidate(const ImageResource& image) {
+    return image.table != NoTable && image.tableOperation == TableOperation::Supported && !image.unsignedPacked32Modes && !image.packed && !image.atomic && image.byElements == 0u && !image.depthCompare;
+}
+
+bool tableHoldsUnsignedPacked32(const ImageTableSnapshot& tables, std::uint32_t table) {
+    if (table >= tables.tables.size()) return false;
+    const auto& column = tables.tables[table];
+    if (column.unsignedPacked32) return true;
+    if (!column.nested) return false;
+    return std::ranges::any_of(column.codes.Span(), [&](std::uint32_t code) { return (code & ImageTableAbi::PoisonFlag) == 0u && code < tables.nested.size() && tables.nested[code].unsignedPacked32; });
+}
+
 bool narrowAtomic64Image(const ImageResource& image, const DescriptorValue& descriptor) {
     if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return false;
     const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
@@ -2052,7 +2070,10 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     if (snapshot.flattenedSrt.size() != plan.srtReads.size()) throw std::runtime_error("runtime SRT size differs from the static interface");
     for (std::uint32_t i = 0u; i < plan.info.images.size(); ++i) {
         const auto& image = plan.info.images[i];
-        if (image.table != NoTable) continue;
+        if (image.table != NoTable) {
+            if (unsignedPacked32Candidate(image) && tableHoldsUnsignedPacked32(snapshot.tables, image.table)) throw UnsignedPacked32ModesRequired("selects a packed 32-bit unsigned image from a table through a shader prepared without packed-mode records");
+            continue;
+        }
         if (narrowAtomic64Image(image, snapshot.images.at(i))) {
             traceNullAtomic64(plan, i, snapshot.images.at(i));
             std::fill(snapshot.images.at(i).dwords.begin(), snapshot.images.at(i).dwords.begin() + 8, 0u);
@@ -2740,7 +2761,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 55, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 56, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -2772,7 +2793,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
-    mix(image.narrowAtomicCompatible ? 1u : 0u);
+    mix((image.narrowAtomicCompatible ? 1u : 0u) | (image.unsignedPacked32Modes ? 2u : 0u));
     mix(image.srgbDecodeFormats);
     mix(image.maxArrayLayers);
     mix(image.byElements);
@@ -3131,11 +3152,16 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         if (!image.depthCompare) {
             append(IrTextureNumericClass::Uint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
             if (!storage) append(IrTextureNumericClass::Sint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
+            const bool packed32 = !table || image.unsignedPacked32Modes;
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10UInt, IrBufferFormat::Invalid, false, false);
-            append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11UInt, IrBufferFormat::Invalid, false, false);
-            append(IrTextureNumericClass::Uint, IrBufferFormat::Format2_10_10_10UInt, IrBufferFormat::Invalid, false, false);
+            if (packed32) {
+                append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11UInt, IrBufferFormat::Invalid, false, false);
+                append(IrTextureNumericClass::Uint, IrBufferFormat::Format2_10_10_10UInt, IrBufferFormat::Invalid, false, false);
+            }
             if (image.srgbDecodeCompatible || (image.convertedSamples && convertedSampleCompatible(image))) {
-                for (const auto format : {IrBufferFormat::Format11_11_10UNorm, IrBufferFormat::Format10_11_11UNorm, IrBufferFormat::Format2_10_10_10UNorm}) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+                for (const auto format : {IrBufferFormat::Format11_11_10UNorm, IrBufferFormat::Format10_11_11UNorm, IrBufferFormat::Format2_10_10_10UNorm}) {
+                    if (packed32 || !IsUnsignedPacked32TextureFormat(format)) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+                }
             }
             if (image.srgbDecodeCompatible) {
                 append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10Float, IrBufferFormat::Invalid, false, false);
@@ -3796,6 +3822,8 @@ void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtR
                 completed = true;
                 break;
             } catch (const ConvertedSampleRequired&) {
+                throw;
+            } catch (const UnsignedPacked32ModesRequired&) {
                 throw;
             } catch (const std::runtime_error&) {
                 if (attempt == 2u) throw;

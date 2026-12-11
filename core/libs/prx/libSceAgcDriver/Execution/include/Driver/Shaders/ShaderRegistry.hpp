@@ -194,6 +194,7 @@ struct PreparedShaders : PreparedShaderState {
     bool pending = false;
     bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
+    std::vector<std::size_t> unsignedPacked32Modes;
     std::vector<std::size_t> layerRowSamples;
 };
 
