@@ -266,7 +266,7 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
 int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex) {
     auto* current = resolveMutex(mutex, true);
     return acquireMutex(current, [current](auto& native) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         return TimedWait::ParkAcquire(current, [&] { return native.try_lock(); }, nullptr);
 #else
         static_cast<void>(current);
@@ -294,7 +294,7 @@ int APS5_VABI scePthreadMutexUnlock(PthreadMutex* mutex) {
         current->_owner.store(std::thread::id{}, std::memory_order_release);
         current->_mtx.unlock();
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (released) TimedWait::Unpark(current);
 #else
     static_cast<void>(released);

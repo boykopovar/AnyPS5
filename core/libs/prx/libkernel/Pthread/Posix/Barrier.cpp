@@ -86,12 +86,12 @@ int APS5_VABI pthread_barrier_wait_nid_postfix(PthreadBarrierPrivate** barrier) 
     if (++value->arrived == value->count) {
         value->arrived = 0;
         ++value->generation;
-        value->changed.notify_all();
+        value->changed.NotifyAll();
         --value->active;
         return -1;
     }
-    value->changed.wait(lock, [&] { return value->generation != generation; });
-    if (--value->active == 0) value->changed.notify_all();
+    value->changed.Wait(lock, [&] { return value->generation != generation; });
+    if (--value->active == 0) value->changed.NotifyAll();
     return 0;
 }
 
@@ -102,7 +102,7 @@ int APS5_VABI pthread_barrier_destroy_nid_postfix(PthreadBarrierPrivate** barrie
     {
         std::unique_lock lock(value->mutex);
         if (value->arrived != 0) return 16;
-        value->changed.wait(lock, [&] { return value->active == 0; });
+        value->changed.Wait(lock, [&] { return value->active == 0; });
     }
     PthreadBarrierPrivate* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(barrier, &cleared, sizeof(cleared))) return 14;

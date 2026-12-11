@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "Common.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <atomic>
 #include <new>
 #include <stdexcept>
@@ -67,6 +68,9 @@ int APS5_VABI pthread_spin_lock_nid_postfix(PthreadSpinlockPrivate** lock) {
         while (spinlock->owner.load(std::memory_order_relaxed) != std::thread::id{}) {
             if (--count <= 0) {
                 count = SPIN_COUNT;
+#ifdef __linux__
+                const TimedWait::DeliveryAllowance allowance;
+#endif
                 std::this_thread::yield();
             }
         }

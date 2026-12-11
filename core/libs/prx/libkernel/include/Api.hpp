@@ -4,6 +4,7 @@
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include "prx/libkernel/File/include/KernelStatfs.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "SceTypes.hpp"
 #include <mutex>
@@ -117,7 +118,7 @@ struct GuestStack {
 
 struct PthreadBarrierPrivate {
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     unsigned count;
     unsigned arrived = 0;
     unsigned active = 0;

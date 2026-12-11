@@ -24,10 +24,6 @@
 
 - [sceKernelCreateEqueue and sceKernelGetKqueueFromEqueue](../../../core/libs/prx/libkernel/Equeue/Equeue.cpp) (libkernel) - an equeue wraps a kqueue fd as in FW 13.42 `libkernel_sys.sprx` (creates kqueue + named object, returns `(id << 32) | fd`, waits via `kevent`, deletes the named object before closing the fd; disassembly, unrun on console). Here `id` is a counter, not a named object; pinning rejects mismatched ids so stale recycled-fd handles return `EBADF` across event/wait/delete/file calls, as on the console, where a stale handle cannot match a live queue. `kevent` on an equeue fd uses the `sceKernel*Equeue` loop while `sceKernelWaitEqueue` on a `kqueue` fd uses the kevent loop, whereas console has one queue (cross-caller behavior unknown). Null `eq` returns `EINVAL` (module writes through it). PS5 FW 11.60 payload (2026-11-07) rejected names >= 32 chars with `ENAMETOOLONG` leaving output unset and accepted 0/9/31 chars, as here; title process unmeasured.
 
-## change [sceKernelRaiseException](../../../core/libs/prx/libkernel/System/src/Exception.cpp) on Linux and macOS sends the host SIGUSR1
-
-- [sceKernelRaiseException](../../../core/libs/prx/libkernel/System/src/Exception.cpp) on Linux/macOS sends host `SIGUSR1` to the target thread, running the handler wherever interrupted (including emulator code). On console, kernel objects are syscalls and libthr defers signals under internal locks; here a handler needing a lock held by interrupted code deadlocks, and a stalling handler holds host locks. Threads holding the address-wait lock (`sceKernelSyncOnAddressWait`, `sceKernelSyncOnAddressWake`, `_umtx_op`) defer the signal until unlock or wait; other emulator locks are not deferred. Host waits resume afterward, except Linux non-restarted calls: non-retrying sleeps return early, and `sceNetEpollWait` poll / timed socket calls return `EINTR` to the guest.
-
 # shader
 
 ## change [Color comparison descriptor forms]
