@@ -13,6 +13,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "Recompiler.hpp"
+#include "BdaAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "VulkanTestDevice.hpp"
@@ -2901,7 +2902,16 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape, boo
         const auto again = run();
         Keys[3] = 0u;
         Require(!Faulted(again) && again.words == taken.words, name + ": a second read of the same record's high word changed the result:\n" + again.log);
-        std::puts((name + ": a T# through a record pointer whose high word is larger than the table checked").c_str());
+        const auto kept = Table;
+        for (std::uint32_t record = 0; record < 3u; ++record) {
+            Table[record * 4u + pointerWord] = 0xfffffff0u;
+            Table[record * 4u + pointerWord + 1u] = 0xffffffffu;
+        }
+        const auto wrapped = run();
+        Table = kept;
+        Require(Faulted(wrapped), name + ": a record pointer whose descriptor address wraps past the top of the address space did not fault:\n" + wrapped.log);
+        if (BindlessHeap()) Require(wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::Overflow))) != std::string::npos, name + ": the heap did not report the wrapped descriptor address as an overflow:\n" + wrapped.log);
+        std::puts((name + ": a T# through a record pointer whose high word is larger than the table checked, and a pointer whose descriptor address wraps faults").c_str());
         return;
     }
     const bool recordsBelow4GiB = (reinterpret_cast<std::uintptr_t>(records.data()) >> 32u) == 0u;
