@@ -168,6 +168,8 @@ def package(platform, build, output, version):
     licenses = []
     if "libSceJemspace.prx" in expected:
         licenses.append((ROOT / "3rdparty/jemalloc/COPYING", "libs/licenses/jemalloc.txt"))
+    if "libSceAgcDriver.prx" in expected:
+        licenses.append((ROOT / "3rdparty/glslang/LICENSE.txt", "libs/licenses/glslang.txt"))
     if "libcurl.prx" in expected:
         licenses.append((ROOT / "3rdparty/curl/COPYING", "libs/licenses/curl.txt"))
     if expected & {"libcurl.prx", "libSceHttp2.prx"}:
