@@ -1424,17 +1424,29 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
     const auto access = PrepareMemoryResourceAccess(state, mem);
     const auto index = EmitMemoryElementIndex(state, access, rawIndex);
     const auto exec = ctx.Arg(inst, 1);
-    const bool maskFaulted = state.bdaFaultMasksWrites && !state.endedWavesStay;
+    const bool maskCollective = state.bdaFaultMasksWrites || state.endedWavesStay;
     std::uint32_t ballot = 0;
-    if (!maskFaulted) {
+    if (!maskCollective) {
         ballot = ctx.Ballot(inst.Argument(1));
     } else {
+        std::uint32_t ended = 0;
+        if (state.endedWavesStay) {
+            ended = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeBool(state), ended, state.endedWaveVariable);
+        }
         const auto healthy = [&](std::uint32_t predicate, std::uint32_t half) {
-            const auto savedHalf = state.laneHalf;
-            state.laneHalf = half;
-            const auto faulted = BdaInvocationFaulted(state);
-            state.laneHalf = savedHalf;
-            return Binary(state, spv::OpLogicalAnd, TypeBool(state), predicate, Unary(state, spv::OpLogicalNot, TypeBool(state), faulted));
+            auto result = predicate;
+            if (state.bdaFaultMasksWrites) {
+                const auto savedHalf = state.laneHalf;
+                state.laneHalf = half;
+                const auto faulted = BdaInvocationFaulted(state);
+                state.laneHalf = savedHalf;
+                result = Binary(state, spv::OpLogicalAnd, TypeBool(state), result, Unary(state, spv::OpLogicalNot, TypeBool(state), faulted));
+            }
+            if (state.endedWavesStay) {
+                result = Binary(state, spv::OpLogicalAnd, TypeBool(state), result, Unary(state, spv::OpLogicalNot, TypeBool(state), ended));
+            }
+            return result;
         };
         const auto low = state.module.AllocateId();
         EmitSubgroupBallot(state, low, healthy(ctx.Arg(inst, 1), 0u));
@@ -1463,7 +1475,7 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
     const auto isFirst = Binary(state, spv::OpIEqual, TypeBool(state), EmitSubgroupLocalInvocationId(state), sourceLane);
     const auto storageBounds = EmitMemoryElementInBounds(state, access, index);
     const auto bounds = m0Address ? AndCondition(state, storageBounds, m0Bounds) : storageBounds;
-    const auto lanesActive = (wave64 || maskFaulted) ? Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0u)) : exec;
+    const auto lanesActive = (wave64 || maskCollective) ? Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0u)) : exec;
     const auto condition = AndCondition(state, isFirst, AndCondition(state, lanesActive, bounds));
     const auto atomic = EmitValueOrZeroIfCondition(state, condition, [&]() {
         if (InFunctionStorage(state, mem.kind)) {
