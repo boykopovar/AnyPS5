@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -7,12 +8,14 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <utility>
+#include <vector>
 
 namespace AgcDriver::DriverDetail {
 
@@ -103,8 +106,8 @@ void Driver::wakeQueueZeroForCompletions() {
 
 void Driver::WakeDormantQueue0() {
     std::lock_guard lock(mutex);
-    if (!queue0Dormant.load(std::memory_order_relaxed)) return;
     idleEpoch.fetch_add(1, std::memory_order_release);
+    if (!queue0Dormant.load(std::memory_order_relaxed)) return;
     changed.notify_all();
 }
 
@@ -171,6 +174,7 @@ void Driver::reapCompletionLabels() {
 
 void Driver::run(std::uint32_t id) noexcept {
     onWorkerThread() = true;
+    HostStall::MarkGuestBlockingThread();
     epochQueue() = id;
     char role[32];
     std::snprintf(role, sizeof role, "queue worker 0x%x", id);
@@ -263,9 +267,13 @@ void Driver::run(std::uint32_t id) noexcept {
                         }
                         lock.unlock();
                         bool storeYielded = false;
+                        std::uint64_t guestGenerationAtStoreStart = 0;
                         if (storeIdleResults) {
                             const auto queueBusy = [&] { return worker.queued.load(std::memory_order_acquire) != 0 || runningWorkers.load(std::memory_order_acquire) != 0; };
-                            if (const auto localDevice = device.Load()) storeYielded = !localDevice->StoreIdleResults(true, queueBusy);
+                            if (const auto localDevice = device.Load()) {
+                                guestGenerationAtStoreStart = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                                storeYielded = !localDevice->StoreIdleResults(true, queueBusy);
+                            }
                         }
                         lock.lock();
                         if (storeYielded) {
@@ -273,6 +281,59 @@ void Driver::run(std::uint32_t id) noexcept {
                                 return ready() || completionsPending() || idleEpoch.load(std::memory_order_acquire) != idleEpochAtCheck || GuestMemory::GpuMutex().Waiters() == 0;
                             };
                             while (!handedOff()) poll(handedOff);
+
+                            if (!ready() && !completionsPending()
+                                && idleEpoch.load(std::memory_order_acquire) == idleEpochAtCheck
+                                && id == 0 && allQueuesIdle()) {
+                                auto observedGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                                std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
+                                std::uint64_t currentGeneration = observedGeneration;
+                                bool registryStable = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(observedGeneration, changes, currentGeneration);
+                                const bool registryChurned = observedGeneration != guestGenerationAtStoreStart || !registryStable || currentGeneration != observedGeneration;
+                                if (registryChurned) {
+                                    observedGeneration = currentGeneration;
+                                    auto stableSince = std::chrono::steady_clock::time_point{};
+                                    bool hasStableSince = registryStable;
+                                    if (hasStableSince) stableSince = std::chrono::steady_clock::now();
+                                    queue0Dormant.store(true, std::memory_order_relaxed);
+                                    const auto interrupted = [&] {
+                                        return ready() || completionsPending()
+                                            || idleEpoch.load(std::memory_order_acquire) != idleEpochAtCheck
+                                            || !allQueuesIdle();
+                                    };
+                                    while (!interrupted()) {
+                                        const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                                        if (generation != observedGeneration) {
+                                            observedGeneration = generation;
+                                            hasStableSince = false;
+                                        }
+                                        changes.clear();
+                                        registryStable = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(observedGeneration, changes, currentGeneration);
+                                        if (!registryStable) {
+                                            observedGeneration = currentGeneration;
+                                            hasStableSince = false;
+                                        } else if (currentGeneration != observedGeneration) {
+                                            observedGeneration = currentGeneration;
+                                            hasStableSince = false;
+                                        } else if (!hasStableSince) {
+                                            stableSince = std::chrono::steady_clock::now();
+                                            hasStableSince = true;
+                                        }
+
+                                        const auto now = std::chrono::steady_clock::now();
+                                        if (hasStableSince && now - stableSince >= IdleResultsQuietPeriod) {
+                                            const auto finalGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                                            changes.clear();
+                                            const bool finalStable = GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(finalGeneration, changes, currentGeneration);
+                                            if (finalStable && currentGeneration == finalGeneration && finalGeneration == observedGeneration) break;
+                                            observedGeneration = currentGeneration;
+                                            hasStableSince = false;
+                                        }
+                                        poll(interrupted);
+                                    }
+                                    queue0Dormant.store(false, std::memory_order_relaxed);
+                                }
+                            }
                         }
                         if (ready()) break;
                         const bool epochMoved = idleEpoch.load(std::memory_order_acquire) != idleEpochAtCheck;
@@ -300,6 +361,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 submission = std::move(pending.front());
                 pending.pop_front();
                 worker.executingPacket.store(0, std::memory_order_relaxed);
+                if (QueueCensusEnabled()) worker.census = censusSegment(submission);
                 if (APS5_ENABLE_TIMING_LOG) submission.dequeuedAt = std::chrono::steady_clock::now();
                 if (id == 0) queue0Executing = submission.suspend ? 0 : submission.received;
                 struct OrderHold {
@@ -354,6 +416,7 @@ void Driver::run(std::uint32_t id) noexcept {
                     forgetUnfinishedWrites(workers.at(id), submission);
                 }
                 if (id == 0) queue0Executing = 0;
+                if (QueueCensusEnabled()) workers.at(id).census = {};
                 if (id != 0) {
                     workers.at(id).executingWaitFree = 0;
                     workers.at(id).executingWaits = false;

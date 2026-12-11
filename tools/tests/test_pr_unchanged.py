@@ -275,6 +275,58 @@ class MainTests(unittest.TestCase):
         self.assertEqual([pr["number"] for pr in prs], [1, 2])
         self.assertEqual(head, MAIN)
 
+    def test_main_change_restarts_listing_before_writing(self):
+        api = Api([])
+        api.pages = [page([node()], True, "next"), page([node(number=8)]),
+                     page([node(number=9, base=OLD)], True, "next"), page([node(number=10, base=OLD)])]
+        for data in api.pages[1:]:
+            data["data"]["repository"]["defaultBranchRef"]["target"]["oid"] = OLD
+        queries = []
+
+        def fake(*args):
+            if args[:2] == ("api", "graphql"):
+                queries.append(next((part for part in args if part.startswith("after=")), None))
+            elif args[:2] == ("pr", "edit") or args[:3] == ("api", "-X", "POST"):
+                self.assertEqual(api.pages, [])
+            return api(*args)
+
+        code, out, err = self.run_main(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(queries, [None, "after=next", None, "after=next"])
+        self.assertEqual([call[2] for call in api.calls if call[:2] == ("pr", "edit")], ["9", "10"])
+        self.assertIn("changed #9: +already in main", out)
+        self.assertIn("retrying once", err)
+
+    def test_repeated_main_changes_fail_without_writing(self):
+        api = Api([])
+        api.pages = [page([node()], True, "next"), page([node(number=8)]),
+                     page([node(number=9)], True, "next"), page([node(number=10)])]
+        for index in (1, 3):
+            api.pages[index]["data"]["repository"]["defaultBranchRef"]["target"]["oid"] = OLD
+        code, out, err = self.run_main(api)
+        self.assertEqual(code, 2)
+        self.assertEqual(api.pages, [])
+        self.assertEqual(api.calls, [])
+        self.assertEqual(out, "")
+        self.assertEqual(err.count("retrying once"), 1)
+        self.assertIn("cannot read pull requests: main changed", err)
+
+    def test_invalid_pagination_is_not_retried(self):
+        cases = [([page([node()], True)], "no cursor"),
+                 ([page([node()], True, "next"), page([node()])], "appeared more than once"),
+                 ([page([node()], True, "next"), page([node(number=8)], True, "next")], "did not advance")]
+        for pages, message in cases:
+            with self.subTest(message=message):
+                api = Api([])
+                api.pages = pages + [page([])]
+                code, out, err = self.run_main(api)
+                self.assertEqual(code, 2)
+                self.assertEqual(len(api.pages), 1)
+                self.assertEqual(api.calls, [])
+                self.assertEqual(out, "")
+                self.assertIn(message, err)
+                self.assertNotIn("retrying", err)
+
 
 class PaginationTests(unittest.TestCase):
     def test_fetch_rejects_inconsistent_pages_before_returning_candidates(self):
