@@ -36,6 +36,7 @@ constexpr int InvalidBitStringBitsLeft = 220;
 constexpr int TypeNotPrimitive = 231;
 constexpr int TypeNotConstructed = 156;
 constexpr int NullIsWrongLength = 144;
+constexpr int FieldMissing = 121;
 
 constexpr std::uint32_t IntegerTag = 2;
 constexpr std::uint32_t BitStringTag = 3;
@@ -74,6 +75,7 @@ enum class Decoder {
     OcspNonce,
     AuthorityKeyId,
     GeneralNames,
+    NameConstraints,
     Null,
 };
 
@@ -116,7 +118,7 @@ constexpr Method Methods[] = {
     {398, Decoder::Unsupported},
     {401, Decoder::Unsupported},
     {430, Decoder::Object},
-    {666, Decoder::Unsupported},
+    {666, Decoder::NameConstraints},
     {747, Decoder::Unsupported},
     {748, Decoder::Integer},
     {770, Decoder::Unsupported},
@@ -964,6 +966,174 @@ void* NewUsagePeriod(std::span<const unsigned char> value) {
     return period.release();
 }
 
+struct GeneralSubtreeValue {
+    LibreSslGeneralName* base;
+    Asn1String* minimum;
+    Asn1String* maximum;
+};
+
+static_assert(sizeof(GeneralSubtreeValue) == 24 && offsetof(GeneralSubtreeValue, maximum) == 16);
+
+struct NameConstraintsValue {
+    LibreSslStack* permitted;
+    LibreSslStack* excluded;
+};
+
+static_assert(sizeof(NameConstraintsValue) == 16 && offsetof(NameConstraintsValue, excluded) == 8);
+
+void FreeGeneralSubtree(GeneralSubtreeValue* subtree) {
+    GENERAL_NAME_free_nid_postfix(subtree->base);
+    ASN1_INTEGER_free_nid_postfix(subtree->minimum);
+    ASN1_INTEGER_free_nid_postfix(subtree->maximum);
+    free_nid_postfix(subtree);
+}
+
+void FreeGeneralSubtrees(LibreSslStack* subtrees) {
+    if (!subtrees) return;
+    for (int index = 0; index < subtrees->num; ++index)
+        FreeGeneralSubtree(reinterpret_cast<GeneralSubtreeValue*>(subtrees->data[index]));
+    sk_free_nid_postfix(subtrees);
+}
+
+void FreeNameConstraints(NameConstraintsValue* constraints) {
+    FreeGeneralSubtrees(constraints->permitted);
+    FreeGeneralSubtrees(constraints->excluded);
+    free_nid_postfix(constraints);
+}
+
+bool ReadSubtreeBound(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& bound) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(3);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutError(TypeNotPrimitive);
+        PutNestedErrors(2);
+        return false;
+    }
+    bound = NewImplicitInteger(body.first(header.length));
+    if (!bound) {
+        PutNestedErrors(2);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+GeneralSubtreeValue* NewGeneralSubtree(std::span<const unsigned char>& input) {
+    Header header;
+    if (CheckTag(input, SequenceTag, 0, false, header) != TagCheck::Present) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("GENERAL_SUBTREE indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<GeneralSubtreeValue*>(calloc_nid_postfix(1, sizeof(GeneralSubtreeValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    std::unique_ptr<GeneralSubtreeValue, void (*)(GeneralSubtreeValue*)> subtree(allocated, FreeGeneralSubtree);
+    if (EndsDefiniteContent(body)) {
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (body.empty()) {
+        PutError(FieldMissing);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    subtree->base = NewGeneralName(body);
+    if (!subtree->base) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    Asn1String** const bounds[] = {&subtree->minimum, &subtree->maximum};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) {
+            PutNestedErrors(1);
+            return nullptr;
+        }
+        if (body.empty()) return subtree.release();
+        if (!ReadSubtreeBound(body, tag, tag == 0, *bounds[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    return subtree.release();
+}
+
+bool ReadGeneralSubtrees(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, LibreSslStack*& subtrees) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("NAME_CONSTRAINTS indefinite subtrees");
+    std::span<const unsigned char> content = body.first(header.length);
+    body = body.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return false;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> list(allocated, FreeGeneralSubtrees);
+    while (!content.empty()) {
+        if (EndsDefiniteContent(content)) return false;
+        std::unique_ptr<GeneralSubtreeValue, void (*)(GeneralSubtreeValue*)> subtree(NewGeneralSubtree(content), FreeGeneralSubtree);
+        if (!subtree) return false;
+        if (sk_push_nid_postfix(list.get(), subtree.get()) == 0) {
+            PutError(MallocFailure);
+            return false;
+        }
+        subtree.release();
+    }
+    subtrees = list.release();
+    return true;
+}
+
+void* NewNameConstraints(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "NAME_CONSTRAINTS indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<NameConstraintsValue*>(calloc_nid_postfix(1, sizeof(NameConstraintsValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<NameConstraintsValue, void (*)(NameConstraintsValue*)> constraints(allocated, FreeNameConstraints);
+    LibreSslStack** const lists[] = {&constraints->permitted, &constraints->excluded};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return constraints.release();
+        if (!ReadGeneralSubtrees(body, tag, tag == 0, *lists[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return constraints.release();
+}
+
 void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     const auto* encoded = static_cast<const Asn1String*>(extension.value);
     if (!encoded) throw std::invalid_argument(std::string(__func__) + ": null extension value");
@@ -1005,6 +1175,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewAuthorityKeyId(value);
     case Decoder::GeneralNames:
         return NewGeneralNamesExtension(value);
+    case Decoder::NameConstraints:
+        return NewNameConstraints(value);
     case Decoder::Null:
         return NewNull(value);
     case Decoder::Unsupported:
