@@ -1429,6 +1429,7 @@ void TeardownCheckpointMarkers() noexcept {
 }
 
 void SetDeviceLostHook(std::function<void()> hook) {
+    const std::lock_guard lock(DeviceLostMutex());
     DeviceLostHook() = std::move(hook);
 }
 

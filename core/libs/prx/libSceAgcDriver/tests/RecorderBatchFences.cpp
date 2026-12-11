@@ -697,20 +697,35 @@ void WatcherReportsDeviceLoss() {
     const auto mode = Mode::Fenceless;
     Begin(mode);
     mock.watcherResult = VK_ERROR_DEVICE_LOST;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> finish{false};
+    std::atomic<bool> removed{false};
     std::atomic<int> reports{0};
-    SetDeviceLostHook([&reports] { reports.fetch_add(1); });
+    SetDeviceLostHook([&] {
+        entered.store(true);
+        while (!finish.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        reports.fetch_add(1);
+    });
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     {
         auto recorder = Make(mode);
         Batch(*recorder, 0);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (reports.load() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        Expect(mode, reports.load() == 1, "a device loss seen only by the progress watcher was not reported");
+        while (!entered.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Expect(mode, entered.load(), "a device loss seen only by the progress watcher was not reported");
+        std::thread remover([&removed] {
+            SetDeviceLostHook({});
+            removed.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Expect(mode, !removed.load(), "the device-lost hook was removed while the watcher was running it");
+        finish.store(true);
+        remover.join();
+        Expect(mode, reports.load() == 1, "the report the watcher started did not run once to its end");
         CompleteAll();
         recorder->Sync();
         Expect(mode, recorder->Idle(), "the sync after the watcher stopped left a batch in flight");
     }
-    SetDeviceLostHook({});
     ExpectNoLeaks(mode);
 }
 

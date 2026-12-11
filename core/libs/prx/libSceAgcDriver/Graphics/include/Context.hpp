@@ -68,6 +68,11 @@ inline std::function<void()>& DeviceLostHook() {
     return hook;
 }
 
+inline std::mutex& DeviceLostMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 void SetDeviceLostHook(std::function<void()> hook);
 
 inline const void*& DeviceLostOwner() {
@@ -77,7 +82,9 @@ inline const void*& DeviceLostOwner() {
 
 inline void ReportDeviceLost() {
     static std::atomic<bool> reported{false};
-    if (DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
+    if (reported.load()) return;
+    const std::unique_lock lock(DeviceLostMutex(), std::try_to_lock);
+    if (lock && DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
 
 inline void Check(VkResult result, const char* operation) {
