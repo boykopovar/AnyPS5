@@ -59,20 +59,6 @@ struct ErrnoGuard {
     ~ErrnoGuard() { errno = saved; }
 };
 
-bool copyIn(void* dst, const void* src, std::size_t size) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(dst, src, size);
-    errno = savedErrno;
-    return copied;
-}
-
-bool copyOut(void* dst, const void* src, std::size_t size) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(dst, src, size);
-    errno = savedErrno;
-    return copied;
-}
-
 bool canCopyOut(void* dst, std::size_t size) {
     if (size == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(dst);
@@ -87,7 +73,7 @@ bool canCopyOut(void* dst, std::size_t size) {
 std::int32_t validateCreateParam(const JpegEncCreateParam* param, JpegEncCreateParam* outParam = nullptr) {
     if (!param) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     JpegEncCreateParam local{};
-    if (!copyIn(&local, param, sizeof(local))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
+    if (!GuestCopyIn_nid_no_patch(&local, param, sizeof(local))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     if (local.size != sizeof(JpegEncCreateParam)) return SCE_JPEG_ENC_ERROR_INVALID_SIZE;
     if (local.attr != ATTRIBUTE_NONE) return SCE_JPEG_ENC_ERROR_INVALID_PARAM;
     if (outParam) *outParam = local;
@@ -99,14 +85,14 @@ Encoder* toEncoder(void* handle) {
     if (address == 0 || address % HANDLE_ALIGNMENT != 0) return nullptr;
     auto* encoder = reinterpret_cast<Encoder*>(handle);
     Encoder selfCheck{};
-    if (!copyIn(&selfCheck, encoder, sizeof(selfCheck))) return nullptr;
+    if (!GuestCopyIn_nid_no_patch(&selfCheck, encoder, sizeof(selfCheck))) return nullptr;
     return selfCheck.self == encoder ? encoder : nullptr;
 }
 
 std::int32_t validateEncodeParam(const JpegEncEncodeParam* param, JpegEncEncodeParam* outParam = nullptr) {
     if (!param) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     JpegEncEncodeParam local{};
-    if (!copyIn(&local, param, sizeof(local))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
+    if (!GuestCopyIn_nid_no_patch(&local, param, sizeof(local))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     const bool grayscaleInput = local.pixel_format == PIXEL_FORMAT_Y8;
     if (!local.image) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     if (!grayscaleInput && reinterpret_cast<std::uintptr_t>(local.image) % 4 != 0) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
@@ -156,7 +142,7 @@ std::optional<std::vector<std::uint8_t>> toPackedPixels(const JpegEncEncodeParam
     std::vector<std::uint8_t> pixels(width * param.image_height * channels);
     for (std::size_t y = 0; y < param.image_height; ++y) {
         const std::uint8_t* rowAddr = image + y * param.image_pitch;
-        if (!copyIn(rowBuffer.data(), rowAddr, rowBytes)) return std::nullopt;
+        if (!GuestCopyIn_nid_no_patch(rowBuffer.data(), rowAddr, rowBytes)) return std::nullopt;
         const std::uint8_t* row = rowBuffer.data();
         std::uint8_t* out = pixels.data() + y * width * channels;
         for (std::size_t x = 0; x < width; ++x) {
@@ -209,7 +195,7 @@ std::optional<std::vector<std::uint8_t>> encodeYuyv(const JpegEncEncodeParam& pa
     const auto row = std::make_unique_for_overwrite<std::uint8_t[]>(rowBytes);
     const auto* image = static_cast<const std::uint8_t*>(param.image);
     for (std::size_t y = 0; y < height; ++y) {
-        if (!copyIn(row.get(), image + y * param.image_pitch, rowBytes)) return std::nullopt;
+        if (!GuestCopyIn_nid_no_patch(row.get(), image + y * param.image_pitch, rowBytes)) return std::nullopt;
         auto* luma = planes.get() + y * lumaStride;
         auto* cb = planes.get() + lumaSize + (halfChromaHeight ? y / 2 : y) * chromaStride;
         auto* cr = cb + chromaSize;
@@ -247,6 +233,41 @@ std::optional<std::vector<std::uint8_t>> encodePixels(const JpegEncEncodeParam& 
                                  sampling, restartBlocks, restartRows);
 }
 
+void writeMjpegHeaders(std::vector<std::uint8_t>& jpeg) {
+    constexpr std::uint8_t jfifHeader[] = {0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0};
+    constexpr std::uint8_t avi1Payload[14] = {'A', 'V', 'I', '1'};
+    constexpr std::size_t app0PayloadOffset = 6;
+    constexpr std::size_t app0End = app0PayloadOffset + sizeof(avi1Payload);
+    constexpr std::uint8_t defineHuffmanTable = 0xC4;
+    constexpr std::uint8_t startOfScan = 0xDA;
+    if (jpeg.size() < app0End || std::memcmp(jpeg.data(), jfifHeader, sizeof(jfifHeader)) != 0) {
+        throw std::runtime_error("sceJpegEncEncode: missing JFIF header in JPEG encoder output");
+    }
+    std::memcpy(jpeg.data() + app0PayloadOffset, avi1Payload, sizeof(avi1Payload));
+
+    std::size_t output = app0End;
+    for (std::size_t input = app0End; jpeg.size() - input >= 4 && jpeg[input] == 0xFF;) {
+        const auto marker = jpeg[input + 1];
+        const std::size_t length = (static_cast<std::size_t>(jpeg[input + 2]) << 8) | jpeg[input + 3];
+        if (length < 2 || length > jpeg.size() - input - 2) break;
+        if (marker == startOfScan) {
+            const auto scanSize = jpeg.size() - input;
+            if (output != input) {
+                std::memmove(jpeg.data() + output, jpeg.data() + input, scanSize);
+                jpeg.resize(output + scanSize);
+            }
+            return;
+        }
+        const auto segmentSize = 2 + length;
+        if (marker != defineHuffmanTable) {
+            if (output != input) std::memmove(jpeg.data() + output, jpeg.data() + input, segmentSize);
+            output += segmentSize;
+        }
+        input += segmentSize;
+    }
+    throw std::runtime_error("sceJpegEncEncode: invalid marker sequence in JPEG encoder output");
+}
+
 }  // namespace
 
 extern "C" {
@@ -266,13 +287,13 @@ int32_t APS5_VABI sceJpegEncCreate(const JpegEncCreateParam* param, void* memory
     }
     Encoder localEncoder{};
     localEncoder.self = reinterpret_cast<Encoder*>(aligned);
-    if (!copyOut(reinterpret_cast<void*>(aligned), &localEncoder, sizeof(localEncoder))) {
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &localEncoder, sizeof(localEncoder))) {
         return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     }
     auto* encoder = reinterpret_cast<Encoder*>(aligned);
-    if (!copyOut(handle, &encoder, sizeof(encoder))) {
+    if (!GuestCopyOut_nid_no_patch(handle, &encoder, sizeof(encoder))) {
         Encoder cleared{};
-        copyOut(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
+        GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
         return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     }
     return 0;
@@ -283,7 +304,7 @@ int32_t APS5_VABI sceJpegEncDelete(void* handle) {
     Encoder* encoder = toEncoder(handle);
     if (!encoder) return SCE_JPEG_ENC_ERROR_INVALID_HANDLE;
     Encoder cleared{};
-    if (!copyOut(encoder, &cleared, sizeof(cleared))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
+    if (!GuestCopyOut_nid_no_patch(encoder, &cleared, sizeof(cleared))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     return 0;
 }
 
@@ -293,21 +314,20 @@ int32_t APS5_VABI sceJpegEncEncode(void* handle, const JpegEncEncodeParam* param
     JpegEncEncodeParam localParam{};
     const std::int32_t result = validateEncodeParam(param, &localParam);
     if (result != 0) return result;
-    if (localParam.encode_mode == ENCODE_MODE_MJPEG) throw std::runtime_error("sceJpegEncEncode: MJPEG encode mode is not implemented");
-
-    const auto encoded = encodePixels(localParam);
+    auto encoded = encodePixels(localParam);
     if (!encoded) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
-    const auto& jpeg = *encoded;
+    auto& jpeg = *encoded;
+    if (localParam.encode_mode == ENCODE_MODE_MJPEG) writeMjpegHeaders(jpeg);
     if (jpeg.size() > localParam.jpeg_size) return SCE_JPEG_ENC_ERROR_INVALID_SIZE;
 
     if (!canCopyOut(localParam.jpeg, jpeg.size())) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     if (outputInfo != nullptr && !canCopyOut(outputInfo, sizeof(*outputInfo))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
-    if (!copyOut(localParam.jpeg, jpeg.data(), jpeg.size())) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
+    if (!GuestCopyOut_nid_no_patch(localParam.jpeg, jpeg.data(), jpeg.size())) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     if (outputInfo) {
         JpegEncOutputInfo localOutput{};
         localOutput.size = static_cast<std::uint32_t>(jpeg.size());
         localOutput.height = localParam.image_height;
-        if (!copyOut(outputInfo, &localOutput, sizeof(localOutput))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
+        if (!GuestCopyOut_nid_no_patch(outputInfo, &localOutput, sizeof(localOutput))) return SCE_JPEG_ENC_ERROR_INVALID_ADDR;
     }
     return static_cast<std::int32_t>(jpeg.size());
 }

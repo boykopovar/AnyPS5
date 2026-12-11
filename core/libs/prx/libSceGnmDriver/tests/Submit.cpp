@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -34,6 +36,8 @@ std::string ExpectFailure(TAction action) {
 }
 
 constexpr std::uint32_t OpNop = 0x10;
+constexpr std::uint32_t OpIndirectBuffer = 0x3f;
+constexpr std::uint32_t OpRewind = 0x59;
 constexpr std::uint32_t Type2Filler = 0x80000000u;
 constexpr std::uint32_t Type1Header = 0x40000000u;
 
@@ -54,6 +58,8 @@ void TestPackets() {
     Require(message.find("type 1") != std::string::npos && message.find("0x40000000") != std::string::npos && message.find("dword 2 of 4") != std::string::npos, "a type-1 packet did not throw with its header and position: " + message);
     const std::vector<std::uint32_t> truncated{Type3(OpNop, 3), 0u};
     Require(ExpectFailure([&] { MergeEngines(truncated, {}); }).find("truncated") != std::string::npos, "a truncated type-3 packet did not throw");
+    const std::vector<std::uint32_t> rewind{Type3(OpNop, 1), 0u, Type3(OpRewind, 1), 0u, Type3(OpNop, 1), 0u};
+    Require(ExpectFailure([&] { MergeEngines(rewind, {}); }).find("a REWIND packet in a submitted draw command buffer") != std::string::npos, "a REWIND packet in a submitted draw command buffer did not throw");
 }
 
 constexpr std::size_t BlockBytes = 65536;
@@ -62,6 +68,9 @@ struct Labels {
     alignas(256) volatile std::uint32_t gate = 0;
     alignas(256) volatile std::uint32_t first = 0;
     alignas(256) volatile std::uint32_t second = 0;
+    alignas(256) volatile std::uint32_t workload = 0;
+    alignas(256) std::uint32_t ring[16]{};
+    alignas(256) std::uint32_t readOffset = 0;
 };
 
 class GuestBlock {
@@ -90,6 +99,7 @@ public:
     GuestBlock& operator=(const GuestBlock&) = delete;
 
     Labels& Data() { return *reinterpret_cast<Labels*>(block); }
+    std::uint32_t* Words(std::size_t offset) { return reinterpret_cast<std::uint32_t*>(block + offset); }
 
 private:
     std::uint8_t* block = nullptr;
@@ -138,12 +148,83 @@ void TestFrameBoundaryWait() {
     Require(labels.second == 1, "the second submission did not run");
 }
 
+void TestWorkloadSubmit() {
+    constexpr int InvalidArgument = static_cast<int>(0x80d11000u);
+    GuestBlock block;
+    auto& labels = block.Data();
+    std::uint32_t stream = 0;
+    std::uint64_t workload = 0;
+    Require(sceGnmCreateWorkloadStream_nid_disambig1(0x6b726f77u, &stream) == 0 && sceGnmBeginWorkload_nid_disambig1(stream, &workload) == 0, "a workload could not be begun");
+    std::vector<std::uint32_t> words;
+    WriteData(words, &labels.workload, 7);
+    std::uint32_t* const buffers[1] = {words.data()};
+    const std::uint32_t bytes[1] = {static_cast<std::uint32_t>(words.size() * sizeof(std::uint32_t))};
+    Require(sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(workload, 1, buffers, bytes, nullptr, nullptr) == 0, "sceGnmSubmitCommandBuffersForWorkload failed");
+    Require(sceGnmEndWorkload_nid_disambig1(workload) == 0, "the workload could not be ended");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(labels.workload == 7, "the command buffer submitted for a workload did not run");
+    const std::uint32_t empty[1] = {0u};
+    Require(sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(workload, 1, nullptr, bytes, nullptr, nullptr) == sceGnmSubmitCommandBuffers(1, nullptr, bytes, nullptr, nullptr), "a workload submission without draw buffers did not fail as sceGnmSubmitCommandBuffers fails");
+    Require(sceGnmSubmitCommandBuffersForWorkload_nid_disambig1(workload, 1, buffers, empty, nullptr, nullptr) == sceGnmSubmitCommandBuffers(1, buffers, empty, nullptr, nullptr), "a workload submission of an empty draw buffer did not fail as sceGnmSubmitCommandBuffers fails");
+    Require(sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(workload, 1, nullptr, bytes, nullptr, nullptr, 1, 0, 0, 0) == InvalidArgument, "a workload flip submission without draw buffers did not fail with the invalid-argument error");
+    Require(sceGnmSubmitAndFlipCommandBuffersForWorkload_nid_disambig1(workload, 1, buffers, empty, nullptr, nullptr, 1, 0, 0, 0) == sceGnmSubmitAndFlipCommandBuffers(1, buffers, empty, nullptr, nullptr, 1, 0, 0, 0), "a workload flip submission of an empty draw buffer did not fail as sceGnmSubmitAndFlipCommandBuffers fails");
+    Require(labels.workload == 7, "a refused workload submission ran");
+}
+
+void TestParkedComputeQueueWait() {
+    GuestBlock block;
+    auto& labels = block.Data();
+    std::vector<std::uint32_t> initWords;
+    WriteData(initWords, &labels.second, 1);
+    Require(Submit(initWords) == 0, "Submit init failed");
+    AgcDriverWaitIdle_nid_postfix();
+    const int queue = sceGnmMapComputeQueue(0, 0, labels.ring, 16, &labels.readOffset);
+    Require(queue > 0, "sceGnmMapComputeQueue failed");
+    std::vector<std::uint32_t> computeWords;
+    WaitEqual(computeWords, &labels.gate, 1);
+    WriteData(computeWords, &labels.first, 1);
+    for (std::size_t i = 0; i < computeWords.size(); ++i) labels.ring[i] = computeWords[i];
+    Require(sceGnmDingDong(queue, static_cast<std::uint32_t>(computeWords.size())) == 0, "sceGnmDingDong failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<std::uint32_t> drawWords;
+    WriteData(drawWords, &labels.second, 2);
+    auto pending = std::async(std::launch::async, [&] { return Submit(drawWords); });
+    const bool ready = pending.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    labels.gate = 1;
+    Require(ready, "Submit hung while compute queue was parked on title");
+    Require(pending.get() == 0, "Submit failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(labels.first == 1, "compute queue did not finish");
+    Require(labels.second == 2, "submitted draw did not finish");
+    Require(sceGnmUnmapComputeQueue(queue) == 0, "sceGnmUnmapComputeQueue failed");
+}
+
 void EnableSubmitWaitIdle() {
 #ifdef _WIN32
     _putenv_s("APS5_GNM_SUBMIT_WAIT_IDLE", "1");
 #else
     setenv("APS5_GNM_SUBMIT_WAIT_IDLE", "1", 1);
 #endif
+}
+
+void TestCalledRewind() {
+    GuestBlock block;
+    auto& labels = block.Data();
+    std::uint32_t* called = block.Words(0x2000);
+    std::vector<std::uint32_t> after;
+    WriteData(after, &labels.first, 1);
+    called[0] = Type3(OpRewind, 1);
+    called[1] = 0u;
+    std::memcpy(called + 2, after.data(), after.size() * sizeof(std::uint32_t));
+    std::vector<std::uint32_t> draw{Type3(OpIndirectBuffer, 3), Low(called) & ~3u, High(called) & 0xffffu, static_cast<std::uint32_t>(2u + after.size())};
+    Require(Submit(draw) == 0, "the submission that calls a buffer with a REWIND failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(labels.first == 0, "the packets after a REWIND in a called buffer ran before the REWIND was released");
+    std::atomic_ref<std::uint32_t>(called[1]).store(0x80000000u, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (labels.first == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Require(labels.first == 1, "the packets after a released REWIND in a called buffer did not run");
+    AgcDriverWaitIdle_nid_postfix();
 }
 
 }
@@ -159,8 +240,11 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         device.reset();
         EnableSubmitWaitIdle();
+        TestCalledRewind();
         TestFrameBoundaryWait();
-        std::puts("GnmDriver submission wait tests passed");
+        TestWorkloadSubmit();
+        TestParkedComputeQueueWait();
+        std::puts("GnmDriver submission wait and workload submission tests passed");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
