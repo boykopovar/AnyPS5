@@ -1156,7 +1156,7 @@ int main(int argc, char** argv) {
     ColorblindPaletteChangesOnlyGraphAndAccent();
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
-        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu"), "unknown performance-overlay test mode");
+        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu" || mode == "cost"), "unknown performance-overlay test mode");
         if (mode == "device-selection-cpu") {
             deviceSelectionTests();
             return 0;
@@ -1176,6 +1176,15 @@ int main(int argc, char** argv) {
         device->VerifySelection();
         if (mode == "device-selection") return 0;
         const auto& context = device->GetContext();
+        if (mode == "cost") {
+            {
+                PerformanceOverlay overlay(context, 1);
+                costReport(*device, overlay);
+            }
+            presentCostReport(*device);
+            std::cout << "performance overlay cost report done\n";
+            return 0;
+        }
         {
             PerformanceOverlay keyboard(context, 1);
             PerformanceOverlay overlay(context, 1);
@@ -1191,12 +1200,10 @@ int main(int argc, char** argv) {
             cornerTest(context, overlay);
             fullPanelTest(*device, overlay);
             pageTwoTest(context, overlay);
-            costReport(*device, overlay);
         }
         notePresentTest(*device);
         pageCycleTest(*device);
         pageTwoSamplerTest(*device);
-        presentCostReport(*device);
         disabledIsUnchangedTest(context);
         keyboardPresentTest(context);
         std::cout << "performance overlay tests passed\n";
