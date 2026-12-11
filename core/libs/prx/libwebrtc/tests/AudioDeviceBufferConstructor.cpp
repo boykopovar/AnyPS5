@@ -381,6 +381,39 @@ struct ScopedHostWriteHook {
     ScopedHostWriteHook& operator=(const ScopedHostWriteHook&) = delete;
 };
 
+struct ThrowingWrite {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    bool anyAddress = false;
+    bool armed = false;
+    bool fired = false;
+};
+
+ThrowingWrite throwingWrite;
+
+void ThrowingHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (!throwingWrite.armed || throwingWrite.fired)
+        return;
+    const bool match = throwingWrite.anyAddress ? bytes == throwingWrite.bytes : address == throwingWrite.address && bytes == throwingWrite.bytes;
+    if (!match)
+        return;
+    throwingWrite.fired = true;
+    throw std::runtime_error("host write hook");
+}
+
+struct ScopedThrowingHook {
+    explicit ScopedThrowingHook(const ThrowingWrite& write) {
+        throwingWrite = write;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingHostWriteHook);
+    }
+    ~ScopedThrowingHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        throwingWrite.armed = false;
+    }
+    ScopedThrowingHook(const ScopedThrowingHook&) = delete;
+    ScopedThrowingHook& operator=(const ScopedThrowingHook&) = delete;
+};
+
 std::int32_t APS5_VABI DeprecatedRecorded(WebRtcAudioTransport*, const void*, std::size_t, std::size_t, std::size_t, std::uint32_t,
                                           std::uint32_t, std::int32_t, std::uint32_t, bool, std::uint32_t*) {
     Require(false);
@@ -1068,6 +1101,52 @@ void TestEstimationFollowsAligner() {
     Require(live.empty());
 }
 
+void TestGrownBlockFreedWhenWriteThrows() {
+    Storage storage;
+    Constructed(storage);
+    Configure(storage);
+    WebRtcAudioDeviceBuffer* buffer = Buffer(storage);
+    const auto setRecorded = SlotOf<SetRecordedFunction>(storage, 2);
+    const auto request = SlotOf<RequestFunction>(storage, 6);
+    std::array<std::int16_t, 2048> samples{};
+
+    Require(setRecorded(buffer, samples.data(), 480) == 0);
+    const std::int16_t* const recFirst = buffer->recBuffer.data;
+    Require(recFirst != nullptr && buffer->recBuffer.capacity == 960);
+    const std::size_t recLive = live.size();
+
+    {
+        const ScopedThrowingHook hook(ThrowingWrite{0, 2000, true, true, false});
+        RequireThrows<std::runtime_error>([&] { setRecorded(buffer, samples.data(), 500); });
+        Require(throwingWrite.fired);
+    }
+    Require(buffer->recBuffer.data == recFirst && buffer->recBuffer.size == 960 && buffer->recBuffer.capacity == 960);
+    Require(live.size() == recLive);
+
+    {
+        const ScopedThrowingHook hook(ThrowingWrite{reinterpret_cast<std::uintptr_t>(&buffer->recBuffer.data), sizeof(buffer->recBuffer.data), false, true, false});
+        RequireThrows<std::runtime_error>([&] { setRecorded(buffer, samples.data(), 500); });
+        Require(throwingWrite.fired);
+    }
+    Require(buffer->recBuffer.data == recFirst && buffer->recBuffer.size == 960 && buffer->recBuffer.capacity == 960);
+    Require(live.size() == recLive);
+
+    Require(request(buffer, 480) == 0);
+    const std::int16_t* const playFirst = buffer->playBuffer.data;
+    Require(playFirst != nullptr && buffer->playBuffer.capacity == 960);
+    const std::size_t playLive = live.size();
+    {
+        const ScopedThrowingHook hook(ThrowingWrite{reinterpret_cast<std::uintptr_t>(&buffer->playBuffer.data), sizeof(buffer->playBuffer.data), false, true, false});
+        RequireThrows<std::runtime_error>([&] { request(buffer, 500); });
+        Require(throwingWrite.fired);
+    }
+    Require(buffer->playBuffer.data == playFirst && buffer->playBuffer.size == 960 && buffer->playBuffer.capacity == 960);
+    Require(live.size() == playLive);
+
+    DestroyThroughVtable(storage);
+    Require(live.empty());
+}
+
 void TestFactoryProtectingObjectLeavesItUntouched() {
     TwoPages pages;
     unsigned char* const object = pages.Boundary() - 256;
@@ -1183,6 +1262,7 @@ int main() {
     TestSamplesDescriptorNeverTorn();
     TestSamplesCapacityStoreFailure();
     TestEstimationFollowsAligner();
+    TestGrownBlockFreedWhenWriteThrows();
     TestFactoryProtectingObjectLeavesItUntouched();
     TestInvalid();
 #ifdef _WIN32
