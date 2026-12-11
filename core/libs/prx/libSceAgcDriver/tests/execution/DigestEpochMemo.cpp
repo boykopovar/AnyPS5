@@ -329,6 +329,21 @@ void Run(std::string_view mode) {
     Require(check(), "unchanged guest memory did not match after the write log overflowed");
     after = GuestMemory::DigestMemoCounted();
     if (memo) Require(after.hostWritesAnywhere - before.hostWritesAnywhere == 1 && after.hits == before.hits, "a write log overflow did not end the match");
+#ifndef _WIN32
+    pendingBegin = fixture.Address();
+    pendingEnd = pendingBegin + Bytes;
+    const auto checkUnlisted = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false, &PendingOver); };
+    Require(checkUnlisted(), "unchanged guest memory did not match while a GPU write was pending through aliases that cannot be listed");
+    before = GuestMemory::DigestMemoCounted();
+    Require(checkUnlisted(), "unchanged guest memory did not match on a second check while a GPU write was pending through aliases that cannot be listed");
+    after = GuestMemory::DigestMemoCounted();
+    Require(after.hits == before.hits && !state.HasMatch(), "a check whose aliases could not be listed was answered from the memo or kept its match");
+    if (memo) Require(after.unlisted - before.unlisted == 1, "a check whose aliases could not be listed was not counted as unlisted");
+    *byte ^= std::byte{0x01};
+    Require(!checkUnlisted(), "a store after checks whose aliases could not be listed was hidden");
+    *byte ^= std::byte{0x01};
+    pendingBegin = pendingEnd = 0;
+#endif
     std::printf("%s", GuestMemory::DigestMemoReport().c_str());
 }
 
@@ -472,6 +487,15 @@ void RunAliases(std::string_view mode) {
     Require(check(), "the first view did not match after a host write needing more than four ranges");
     after = GuestMemory::DigestMemoCounted();
     if (memo) Require(after.hostWritesAnywhere - before.hostWritesAnywhere == 1 && after.hits == before.hits, "a host write over five views of one backing was not recorded as a write anywhere");
+    pendingBegin = reinterpret_cast<std::uintptr_t>(memory + 4 * Bytes + offset);
+    pendingEnd = pendingBegin + length;
+    Require(checkPending(), "the first view did not match while a GPU write was pending through one of five views");
+    before = GuestMemory::DigestMemoCounted();
+    Require(checkPending(), "the first view did not match on a second check while a GPU write was pending through one of five views");
+    after = GuestMemory::DigestMemoCounted();
+    pendingBegin = pendingEnd = 0;
+    Require(after.hits == before.hits && !state.HasMatch(), "a check whose five views could not be listed was answered from the memo or kept its match");
+    if (memo) Require(after.unlisted - before.unlisted == 1, "a check whose five views could not be listed was not counted as unlisted");
 
     {
         GuestAllocations::Mutation mutation;
