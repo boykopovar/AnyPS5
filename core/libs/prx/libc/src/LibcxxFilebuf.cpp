@@ -5,6 +5,7 @@
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -428,7 +429,11 @@ int SyncInput(Filebuf* buffer, const Filebuf& state) {
         !GuestWritable_nid_no_patch(&buffer->currentMode, sizeof(buffer->currentMode)) ||
         (updateConversion && !GuestWritable_nid_no_patch(&buffer->conversion, sizeof(ConversionState))))
         throw std::invalid_argument("libc++ filebuf: unwritable input state");
-    if (rewind != 0 && fseeko_nid_postfix(state.file, -rewind, SEEK_CUR) != 0) return -1;
+    const int savedErrno = errno;
+    if (fseeko_nid_postfix(state.file, -rewind, SEEK_CUR) != 0) {
+        if (rewind != 0 || errno != 29) return -1;
+        errno = savedErrno;
+    }
     if (updateConversion) Write(&buffer->conversion, conversion);
     Write(&buffer->externalWindow, BufferWindow{state.external, state.external});
     Write(&buffer->get, BufferArea{});
