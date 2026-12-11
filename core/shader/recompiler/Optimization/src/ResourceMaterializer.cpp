@@ -3604,14 +3604,25 @@ void buildCompactPlan(IrResourcePlan& plan) {
     const auto idOf = [&](const IrValue* value, std::uint32_t& id) {
         if (value == nullptr) return false;
         const auto* resolved = value->Resolve();
+        if (resolved != value) return false;
         id = resolved->Id();
         return id < plan.valueStorage.Size() && &plan.valueStorage[id] == resolved;
     };
     try {
+        std::unordered_map<const IrBlock*, std::uint32_t> blockIndices;
+        blockIndices.reserve(plan.blockStorage.size());
+        compact.phiBlockIds.reserve(plan.blockStorage.size());
+        for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) {
+            if (plan.blockStorage[index] == nullptr) return;
+            blockIndices.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
+            compact.phiBlockIds.push_back(plan.blockStorage[index]->Id());
+        }
         compact.values.reserve(plan.valueStorage.Size());
-        for (const auto& stored : plan.valueStorage) {
-            const auto* value = &stored;
-            if (value->ArgumentCount() > 0xffu) return;
+        for (std::size_t valueIndex = 0; valueIndex < plan.valueStorage.Size(); ++valueIndex) {
+            const auto* value = &plan.valueStorage[valueIndex];
+            if (value->Id() != valueIndex || value->IsIdentity() || value->ArgumentCount() > 0xffu) return;
+            const auto bank = static_cast<std::uint32_t>(value->Register().bank);
+            if (bank > 0xfu) return;
             CompactPlanValue entry;
             entry.immediate = value->ImmediateU64();
             entry.flags = value->Flags<std::uint64_t>();
@@ -3620,11 +3631,21 @@ void buildCompactPlan(IrResourcePlan& plan) {
             entry.type = value->Type();
             entry.opcode = value->Opcode();
             entry.argumentCount = static_cast<std::uint8_t>(value->ArgumentCount());
+            entry.registerBank = static_cast<std::uint8_t>(bank);
             entry.hasImmediate = value->HasImmediate();
             for (std::size_t index = 0; index < value->ArgumentCount(); index++) {
                 std::uint32_t id = 0;
                 if (!idOf(value->Argument(index), id)) return;
                 compact.arguments.push_back(id);
+            }
+            if (value->IsPhi()) {
+                if (value->PhiBlockCount() != value->ArgumentCount()) return;
+                entry.firstPhiBlock = static_cast<std::uint32_t>(compact.phiBlocks.size());
+                for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+                    const auto found = blockIndices.find(value->PhiBlock(index));
+                    if (found == blockIndices.end()) return;
+                    compact.phiBlocks.push_back(found->second);
+                }
             }
             compact.values.push_back(entry);
         }
@@ -3643,6 +3664,10 @@ void buildCompactPlan(IrResourcePlan& plan) {
         compact.conditions.assign(plan.controlFlow.size(), CompactResourcePlan::NoValue);
         for (std::size_t block = 0; block < plan.controlFlow.size(); block++) {
             if (plan.controlFlow[block].condition != nullptr && !idOf(plan.controlFlow[block].condition, compact.conditions[block])) return;
+        }
+        compact.uniformFillValues.fill(CompactResourcePlan::NoValue);
+        for (std::size_t index = 0; index < plan.uniformFill.values.size(); ++index) {
+            if (plan.uniformFill.values[index] != nullptr && !idOf(plan.uniformFill.values[index], compact.uniformFillValues[index])) return;
         }
     } catch (const std::exception&) {
         return;
@@ -3713,6 +3738,17 @@ IrResourcePlan ResourceMaterializer::ExtractPlan(const IrProgram& program) const
 void ResourceMaterializer::CompactPlan(IrResourcePlan& plan) {
     plan.compact = {};
     buildCompactPlan(plan);
+}
+
+void ResourceMaterializer::DropIrStorage(IrResourcePlan& plan) {
+    if (plan.compact.values.empty()) return;
+    for (auto& source : plan.descriptorSources) source.dwords.fill(nullptr);
+    for (auto& block : plan.controlFlow) block.condition = nullptr;
+    for (auto& read : plan.srtReads) read.value = nullptr;
+    plan.uniformFill.values.fill(nullptr);
+    plan.valueStorage = {};
+    plan.blockStorage.clear();
+    plan.blockStorage.shrink_to_fit();
 }
 
 void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const {

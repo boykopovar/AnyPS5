@@ -111,7 +111,7 @@ static_assert(sizeof(IrDescriptorBinding) == 32, "IrDescriptorBinding changed: u
 static_assert(sizeof(BindingAllocationResult) == 184, "BindingAllocationResult changed: update the allocation encoder");
 static_assert(sizeof(CompiledBindingLayout) == 88, "CompiledBindingLayout changed: update the allocation encoder");
 static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildKey");
-static_assert(sizeof(IrResourcePlan) == 728, "IrResourcePlan changed: update EncodePlan and DecodePlan");
+static_assert(sizeof(IrResourcePlan) == 792, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
 static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
@@ -1199,15 +1199,21 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
 }
 
 bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
-    if (std::ranges::any_of(plan.blockStorage, [](const auto& block) { return block == nullptr; })) return false;
+    const bool fromCompact = plan.valueStorage.Size() == 0 && !plan.compact.values.empty();
+    const auto& compact = plan.compact;
     std::unordered_map<const IrValue*, std::uint32_t> values;
     std::unordered_map<const IrBlock*, std::uint32_t> blocks;
-    values.reserve(plan.valueStorage.Size());
-    blocks.reserve(plan.blockStorage.size());
-    for (std::size_t index = 0; index < plan.valueStorage.Size(); ++index) values.emplace(&plan.valueStorage[index], static_cast<std::uint32_t>(index));
-    for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) blocks.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
-    bool owned = values.size() == plan.valueStorage.Size() && blocks.size() == plan.blockStorage.size();
-    std::uint32_t current = 0;
+    bool owned = true;
+    if (fromCompact) {
+        if (compact.sourceDwords.size() != plan.descriptorSources.size() * 8u || compact.conditions.size() != plan.controlFlow.size() || compact.srtReads.size() != plan.srtReads.size()) return false;
+    } else {
+        if (std::ranges::any_of(plan.blockStorage, [](const auto& block) { return block == nullptr; })) return false;
+        values.reserve(plan.valueStorage.Size());
+        blocks.reserve(plan.blockStorage.size());
+        for (std::size_t index = 0; index < plan.valueStorage.Size(); ++index) values.emplace(&plan.valueStorage[index], static_cast<std::uint32_t>(index));
+        for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) blocks.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
+        owned = values.size() == plan.valueStorage.Size() && blocks.size() == plan.blockStorage.size();
+    }
     const auto valueIndex = [&](const IrValue* value) {
         if (value == nullptr) return NoPlanIndex;
         const auto found = values.find(value);
@@ -1223,35 +1229,76 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
     writer.Value(plan.userDataCount);
     writer.Value(plan.srgbDecodeFormats);
     writer.Value(plan.maxImageArrayLayers);
-    writer.List(plan.blockStorage, [](Writer& out, const std::unique_ptr<IrBlock>& block) { out.Value(block->Id()); });
-    writer.Value<std::uint64_t>(plan.valueStorage.Size());
-    for (const auto& stored : plan.valueStorage) {
-        const auto* value = &stored;
-        const auto bank = static_cast<std::uint32_t>(value->Register().bank);
-        if (bank > 0xfu) owned = false;
-        writer.Compact(static_cast<std::uint32_t>(value->Opcode()));
-        writer.Compact(static_cast<std::uint32_t>(value->Type()));
-        writer.Compact(value->Id());
-        writer.Compact(value->Flags<std::uint64_t>());
-        writer.Compact((static_cast<std::uint64_t>(value->Register().index) << 4u) | (bank & 0xfu));
-        writer.Compact((static_cast<std::uint64_t>(value->ArgumentCount()) << 1u) | (value->HasImmediate() ? 1u : 0u));
-        if (value->HasImmediate()) writer.Compact(value->ImmediateU64());
-        for (const auto* argument : value->Arguments()) {
-            const auto index = valueIndex(argument);
-            const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
-            writer.Compact(argument == nullptr ? 0u : ((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
+    if (fromCompact) {
+        writer.Values(std::span<const std::uint32_t>(compact.phiBlockIds));
+        writer.Value<std::uint64_t>(compact.values.size());
+        for (std::size_t current = 0; current < compact.values.size(); ++current) {
+            const auto& value = compact.values[current];
+            if (value.registerBank > 0xfu) return false;
+            writer.Compact(static_cast<std::uint32_t>(value.opcode));
+            writer.Compact(static_cast<std::uint32_t>(value.type));
+            writer.Compact(static_cast<std::uint32_t>(current));
+            writer.Compact(value.flags);
+            writer.Compact((static_cast<std::uint64_t>(value.registerIndex) << 4u) | (static_cast<std::uint64_t>(value.registerBank) & 0xfu));
+            writer.Compact((static_cast<std::uint64_t>(value.argumentCount) << 1u) | (value.hasImmediate ? 1u : 0u));
+            if (value.hasImmediate) writer.Compact(value.immediate);
+            if (static_cast<std::size_t>(value.firstArgument) + value.argumentCount > compact.arguments.size()) return false;
+            for (std::size_t operand = 0; operand < value.argumentCount; ++operand) {
+                const auto index = compact.arguments[value.firstArgument + operand];
+                if (index == NoPlanIndex) {
+                    writer.Compact(0u);
+                    continue;
+                }
+                const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
+                writer.Compact(((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
+            }
+            if (value.opcode == IrOpcode::Phi) {
+                if (value.firstPhiBlock == CompactResourcePlan::NoValue || static_cast<std::size_t>(value.firstPhiBlock) + value.argumentCount > compact.phiBlocks.size()) return false;
+                for (std::size_t operand = 0; operand < value.argumentCount; ++operand) {
+                    const auto block = compact.phiBlocks[value.firstPhiBlock + operand];
+                    if (block >= compact.phiBlockIds.size()) return false;
+                    writer.Compact(block);
+                }
+            }
         }
-        if (value->IsPhi() && value->PhiBlockCount() != value->ArgumentCount()) owned = false;
-        for (std::size_t operand = 0; value->IsPhi() && operand < value->ArgumentCount(); ++operand) {
-            const auto found = operand < value->PhiBlockCount() ? blocks.find(value->PhiBlock(operand)) : blocks.end();
-            if (found == blocks.end()) owned = false;
-            writer.Compact(found != blocks.end() ? found->second : 0u);
+    } else {
+        writer.List(plan.blockStorage, [](Writer& out, const std::unique_ptr<IrBlock>& block) { out.Value(block->Id()); });
+        writer.Value<std::uint64_t>(plan.valueStorage.Size());
+        std::uint32_t current = 0;
+        for (const auto& stored : plan.valueStorage) {
+            const auto* value = &stored;
+            const auto bank = static_cast<std::uint32_t>(value->Register().bank);
+            if (bank > 0xfu) owned = false;
+            writer.Compact(static_cast<std::uint32_t>(value->Opcode()));
+            writer.Compact(static_cast<std::uint32_t>(value->Type()));
+            writer.Compact(value->Id());
+            writer.Compact(value->Flags<std::uint64_t>());
+            writer.Compact((static_cast<std::uint64_t>(value->Register().index) << 4u) | (bank & 0xfu));
+            writer.Compact((static_cast<std::uint64_t>(value->ArgumentCount()) << 1u) | (value->HasImmediate() ? 1u : 0u));
+            if (value->HasImmediate()) writer.Compact(value->ImmediateU64());
+            for (const auto* argument : value->Arguments()) {
+                const auto index = valueIndex(argument);
+                const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
+                writer.Compact(argument == nullptr ? 0u : ((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
+            }
+            if (value->IsPhi() && value->PhiBlockCount() != value->ArgumentCount()) owned = false;
+            for (std::size_t operand = 0; value->IsPhi() && operand < value->ArgumentCount(); ++operand) {
+                const auto found = operand < value->PhiBlockCount() ? blocks.find(value->PhiBlock(operand)) : blocks.end();
+                if (found == blocks.end()) owned = false;
+                writer.Compact(found != blocks.end() ? found->second : 0u);
+            }
+            ++current;
         }
-        ++current;
     }
     writer.List(plan.memoryInfo, encodeMemoryInfo);
+    std::size_t sourceIndex = 0;
     writer.List(plan.descriptorSources, [&](Writer& out, const DescriptorSource& source) {
-        for (const auto* dword : source.dwords) out.Value(valueIndex(dword));
+        if (fromCompact) {
+            for (std::size_t dword = 0; dword < source.dwords.size(); ++dword) out.Value(compact.sourceDwords[sourceIndex * 8u + dword]);
+            ++sourceIndex;
+        } else {
+            for (const auto* dword : source.dwords) out.Value(valueIndex(dword));
+        }
         out.Value(source.dwordCount);
         const auto column = source.tableColumn.value_or(TableColumn{});
         out.Value(source.tableColumn.has_value());
@@ -1300,16 +1347,18 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
         out.Value(column.dynamic);
         out.Values(std::span<const std::uint32_t>(source.requiredBlocks));
     });
+    std::size_t blockIndex = 0;
     writer.List(plan.controlFlow, [&](Writer& out, const ResourceBlock& block) {
-        out.Value(valueIndex(block.condition));
+        out.Value(fromCompact ? compact.conditions[blockIndex++] : valueIndex(block.condition));
         out.Values(std::span<const std::uint32_t>(block.successors));
         out.Values(std::span<const std::uint32_t>(block.sources));
         out.Values(std::span<const std::uint32_t>(block.images));
         out.Values(std::span<const std::uint32_t>(block.flatSlots));
     });
     writer.Values(std::span<const std::uint32_t>(plan.materializationSources));
+    std::size_t slotIndex = 0;
     writer.List(plan.srtReads, [&](Writer& out, const SrtRead& read) {
-        out.Value(valueIndex(read.value));
+        out.Value(fromCompact ? compact.srtReads[slotIndex++] : valueIndex(read.value));
         out.Value(read.flatOffset);
     });
     writer.Values(std::span<const std::uint32_t>(plan.guardedSrtSlots));
@@ -1327,7 +1376,11 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
     for (const auto stride : fill.groupStride) writer.Value(stride);
     writer.Value(fill.words);
     writer.Value(fill.value);
-    for (const auto* value : plan.uniformFill.values) writer.Value(valueIndex(value));
+    if (fromCompact) {
+        for (const auto index : compact.uniformFillValues) writer.Value(index);
+    } else {
+        for (const auto* value : plan.uniformFill.values) writer.Value(valueIndex(value));
+    }
     return owned;
 }
 
@@ -1401,39 +1454,21 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         ++current;
     });
     if (!reader.Ok()) return false;
-    plan.blockStorage.reserve(blockIds.size());
-    for (const auto id : blockIds) plan.blockStorage.push_back(std::make_unique<IrBlock>(id));
-    plan.valueStorage.Reserve(records.size());
-    for (const auto& record : records) {
-        auto* value = plan.valueStorage.Create(record.opcode, record.type, record.id);
-        value->SetFlags(record.flags);
-        if (record.hasImmediate) value->SetImmediateU64(record.immediate);
-        value->SetRegister(record.registerValue);
-    }
     bool valid = true;
-    const auto valueAt = [&](std::uint32_t index) -> IrValue* {
-        if (index == NoPlanIndex) return nullptr;
-        if (index >= plan.valueStorage.Size()) {
+    const auto checkIndex = [&](std::uint32_t index) -> std::uint32_t {
+        if (index == NoPlanIndex) return NoPlanIndex;
+        if (index >= records.size()) {
             valid = false;
-            return nullptr;
+            return NoPlanIndex;
         }
-        return &plan.valueStorage[index];
+        return index;
     };
-    for (std::size_t index = 0; index < records.size(); ++index) {
-        const auto& record = records[index];
-        auto& value = plan.valueStorage[index];
-        std::vector<IrValue*> arguments;
-        std::vector<IrBlock*> phiBlocks;
-        arguments.reserve(record.arguments.size());
-        for (std::size_t operand = 0; operand < record.arguments.size(); ++operand) {
-            arguments.push_back(valueAt(record.arguments[operand]));
-            if (value.IsPhi()) phiBlocks.push_back(plan.blockStorage[record.phiBlocks[operand]].get());
-        }
-        value.SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
-    }
     reader.List(plan.memoryInfo, 79, decodeMemoryInfo);
+    std::vector<std::array<std::uint32_t, 8>> sourceDwordIds;
     reader.List(plan.descriptorSources, 82, [&](Reader& in, DescriptorSource& source) {
-        for (auto& dword : source.dwords) dword = valueAt(in.Get<std::uint32_t>());
+        std::array<std::uint32_t, 8> dwords{};
+        for (auto& dword : dwords) dword = checkIndex(in.Get<std::uint32_t>());
+        sourceDwordIds.push_back(dwords);
         in.Value(source.dwordCount);
         const bool table = in.Get<bool>();
         TableColumn column;
@@ -1483,16 +1518,18 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         source.tableColumn = table ? std::optional(std::move(column)) : std::nullopt;
         in.Values(source.requiredBlocks);
     });
+    std::vector<std::uint32_t> conditionIds;
     reader.List(plan.controlFlow, 36, [&](Reader& in, ResourceBlock& block) {
-        block.condition = valueAt(in.Get<std::uint32_t>());
+        conditionIds.push_back(checkIndex(in.Get<std::uint32_t>()));
         in.Values(block.successors);
         in.Values(block.sources);
         in.Values(block.images);
         in.Values(block.flatSlots);
     });
     reader.Values(plan.materializationSources);
+    std::vector<std::uint32_t> srtReadIds;
     reader.List(plan.srtReads, 8, [&](Reader& in, SrtRead& read) {
-        read.value = valueAt(in.Get<std::uint32_t>());
+        srtReadIds.push_back(checkIndex(in.Get<std::uint32_t>()));
         in.Value(read.flatOffset);
     });
     reader.Values(plan.guardedSrtSlots);
@@ -1510,7 +1547,8 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
     for (auto& stride : fill.groupStride) reader.Value(stride);
     reader.Value(fill.words);
     reader.Value(fill.value);
-    for (auto& value : plan.uniformFill.values) value = valueAt(reader.Get<std::uint32_t>());
+    std::array<std::uint32_t, 4> uniformFillIds{};
+    for (auto& value : uniformFillIds) value = checkIndex(reader.Get<std::uint32_t>());
     if (!valid || !reader.Done() || fill.words > plan.uniformFill.values.size()) return false;
     const auto knownSource = [&](std::uint32_t source) { return source < plan.descriptorSources.size(); };
     if (!std::ranges::all_of(plan.descriptorSources, [&](const DescriptorSource& source) { return std::ranges::all_of(source.requiredBlocks, [&](std::uint32_t block) { return block < plan.controlFlow.size(); }); })) return false;
@@ -1531,14 +1569,118 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
     if (!std::ranges::all_of(plan.info.buffers, [&](const BufferResource& buffer) { return knownSource(buffer.source); })) return false;
     if (!std::ranges::all_of(plan.info.images, [&](const ImageResource& image) { return knownSource(image.source); })) return false;
     if (!std::ranges::all_of(plan.info.samplers, [&](const SamplerResource& sampler) { return knownSource(sampler.source); })) return false;
-    const bool blocksValid = std::ranges::all_of(plan.controlFlow, [&](const ResourceBlock& block) {
-        return (block.condition == nullptr || block.successors.size() == 2u) &&
-               std::ranges::all_of(block.successors, [&](std::uint32_t successor) { return successor < plan.controlFlow.size(); }) &&
-               std::ranges::all_of(block.sources, knownSource) &&
-               std::ranges::all_of(block.images, [&](std::uint32_t image) { return image < plan.info.images.size(); }) &&
-               std::ranges::all_of(block.flatSlots, [&](std::uint32_t slot) { return slot < plan.srtReads.size(); });
-    });
+    bool blocksValid = true;
+    for (std::size_t index = 0; index < plan.controlFlow.size(); ++index) {
+        const auto& block = plan.controlFlow[index];
+        if ((conditionIds[index] != NoPlanIndex && block.successors.size() != 2u) ||
+            !std::ranges::all_of(block.successors, [&](std::uint32_t successor) { return successor < plan.controlFlow.size(); }) ||
+            !std::ranges::all_of(block.sources, knownSource) ||
+            !std::ranges::all_of(block.images, [&](std::uint32_t image) { return image < plan.info.images.size(); }) ||
+            !std::ranges::all_of(block.flatSlots, [&](std::uint32_t slot) { return slot < plan.srtReads.size(); })) {
+            blocksValid = false;
+            break;
+        }
+    }
     if (!blocksValid) return false;
+    const bool keepIr = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
+    bool recordsDense = true;
+    bool hasIdentity = false;
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (records[index].id != index) recordsDense = false;
+        if (records[index].opcode == IrOpcode::Identity) hasIdentity = true;
+    }
+    if (plan.denseValueIds && !recordsDense) plan.denseValueIds = false;
+    bool directCompact = !keepIr && plan.denseValueIds && !hasIdentity && !records.empty() && records.size() < CompactResourcePlan::NoValue;
+    if (directCompact) {
+        for (const auto& record : records) {
+            if (record.arguments.size() > 0xffu || std::ranges::any_of(record.arguments, [](std::uint32_t arg) { return arg == NoPlanIndex; })) {
+                directCompact = false;
+                break;
+            }
+        }
+    }
+    if (directCompact) {
+        for (std::size_t source = 0; source < plan.descriptorSources.size(); ++source) {
+            for (std::uint32_t dword = 0; dword < plan.descriptorSources[source].dwordCount; ++dword) {
+                if (sourceDwordIds[source][dword] == NoPlanIndex) {
+                    directCompact = false;
+                    break;
+                }
+            }
+            if (!directCompact) break;
+        }
+    }
+    if (directCompact && std::ranges::any_of(srtReadIds, [](std::uint32_t id) { return id == NoPlanIndex; })) directCompact = false;
+    if (directCompact) {
+        CompactResourcePlan compact;
+        compact.phiBlockIds = std::move(blockIds);
+        compact.values.reserve(records.size());
+        std::size_t totalArgs = 0;
+        std::size_t totalPhiBlocks = 0;
+        for (const auto& record : records) {
+            totalArgs += record.arguments.size();
+            if (record.opcode == IrOpcode::Phi) totalPhiBlocks += record.phiBlocks.size();
+        }
+        compact.arguments.reserve(totalArgs);
+        compact.phiBlocks.reserve(totalPhiBlocks);
+        for (const auto& record : records) {
+            CompactPlanValue entry;
+            entry.immediate = record.immediate;
+            entry.flags = record.flags;
+            entry.firstArgument = static_cast<std::uint32_t>(compact.arguments.size());
+            entry.registerIndex = record.registerValue.index;
+            entry.type = record.type;
+            entry.opcode = record.opcode;
+            entry.argumentCount = static_cast<std::uint8_t>(record.arguments.size());
+            entry.registerBank = static_cast<std::uint8_t>(record.registerValue.bank);
+            entry.hasImmediate = record.hasImmediate;
+            compact.arguments.insert(compact.arguments.end(), record.arguments.begin(), record.arguments.end());
+            if (record.opcode == IrOpcode::Phi) {
+                entry.firstPhiBlock = static_cast<std::uint32_t>(compact.phiBlocks.size());
+                compact.phiBlocks.insert(compact.phiBlocks.end(), record.phiBlocks.begin(), record.phiBlocks.end());
+            }
+            compact.values.push_back(entry);
+        }
+        compact.sourceDwords.resize(plan.descriptorSources.size() * 8u, CompactResourcePlan::NoValue);
+        for (std::size_t source = 0; source < plan.descriptorSources.size(); ++source) {
+            for (std::size_t dword = 0; dword < 8u; ++dword) compact.sourceDwords[source * 8u + dword] = sourceDwordIds[source][dword];
+        }
+        compact.srtReads = std::move(srtReadIds);
+        compact.conditions = std::move(conditionIds);
+        compact.uniformFillValues = uniformFillIds;
+        plan.compact = std::move(compact);
+        return true;
+    }
+    plan.blockStorage.reserve(blockIds.size());
+    for (const auto id : blockIds) plan.blockStorage.push_back(std::make_unique<IrBlock>(id));
+    plan.valueStorage.Reserve(records.size());
+    for (const auto& record : records) {
+        auto* value = plan.valueStorage.Create(record.opcode, record.type, record.id);
+        value->SetFlags(record.flags);
+        if (record.hasImmediate) value->SetImmediateU64(record.immediate);
+        value->SetRegister(record.registerValue);
+    }
+    const auto valueAt = [&](std::uint32_t index) -> IrValue* {
+        return index == NoPlanIndex ? nullptr : &plan.valueStorage[index];
+    };
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        const auto& record = records[index];
+        auto& value = plan.valueStorage[index];
+        std::vector<IrValue*> arguments;
+        std::vector<IrBlock*> phiBlocks;
+        arguments.reserve(record.arguments.size());
+        for (std::size_t operand = 0; operand < record.arguments.size(); ++operand) {
+            arguments.push_back(valueAt(record.arguments[operand]));
+            if (value.IsPhi()) phiBlocks.push_back(plan.blockStorage[record.phiBlocks[operand]].get());
+        }
+        value.SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
+    }
+    for (std::size_t source = 0; source < plan.descriptorSources.size(); ++source) {
+        for (std::size_t dword = 0; dword < 8u; ++dword) plan.descriptorSources[source].dwords[dword] = valueAt(sourceDwordIds[source][dword]);
+    }
+    for (std::size_t index = 0; index < plan.controlFlow.size(); ++index) plan.controlFlow[index].condition = valueAt(conditionIds[index]);
+    for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) plan.srtReads[slot].value = valueAt(srtReadIds[slot]);
+    for (std::size_t index = 0; index < plan.uniformFill.values.size(); ++index) plan.uniformFill.values[index] = valueAt(uniformFillIds[index]);
     ResourceMaterializer::CompactPlan(plan);
     return true;
 }
