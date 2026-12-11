@@ -1254,7 +1254,7 @@ LibreSslStack* LibreSslCreateCipherList_nid_no_patch(LibreSslStack** cipherList,
 }
 
 int APS5_VABI SSL_CTX_set_cipher_list_nid_postfix(LibreSslCtx* ctx, const char* rules) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     auto* const internal = LoadGuestField<LibreSslCtxInternal*>(ctx, offsetof(LibreSslCtx, internal), __func__);
     if (!internal) throw std::invalid_argument(std::string(__func__) + ": null internal state");
     auto* cipherList = LoadGuestField<LibreSslStack*>(ctx, offsetof(LibreSslCtx, cipherList), __func__);
