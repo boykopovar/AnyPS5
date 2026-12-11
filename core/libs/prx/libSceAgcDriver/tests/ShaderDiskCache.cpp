@@ -2214,7 +2214,7 @@ std::vector<PlanFixture> planFixtures() {
     return fixtures;
 }
 
-IrResourcePlan handBuiltPlan() {
+IrResourcePlan handBuiltPlan(bool completeDescriptors = false) {
     IrResourcePlan plan;
     plan.valueStorage.Reserve(64);
     std::uint32_t ids = 0;
@@ -2318,6 +2318,14 @@ IrResourcePlan handBuiltPlan() {
     wide.SetImmediateU64(0x8000000000000001ull);
     material.dwords[3] = &wide;
     plan.descriptorSources = {buffer, table, heap, material};
+    if (completeDescriptors) {
+        auto& zero = constant(0u);
+        for (auto& source : plan.descriptorSources) {
+            for (std::uint32_t index = 0; index < source.dwordCount; ++index) {
+                if (source.dwords[index] == nullptr) source.dwords[index] = &zero;
+            }
+        }
+    }
     plan.controlFlow = {{&condition, {1u, 2u}, {0u}, {}, {1u}}, {nullptr, {2u}, {3u}, {0u}, {0u, 1u}}, {nullptr, {}, {}, {}, {}}};
     plan.materializationSources = {0u, 2u};
     plan.srtReads = {{&readConst(4), 2u}, {&pointer, 1u}};
@@ -2348,65 +2356,21 @@ std::vector<std::byte> encodedPlan(const IrResourcePlan& plan) {
 }
 
 bool samePlan(const IrResourcePlan& left, const IrResourcePlan& right) {
-    if (left.valueStorage.Size() != right.valueStorage.Size() || left.blockStorage.size() != right.blockStorage.size()) return false;
-    std::map<const IrValue*, std::size_t> leftValues;
-    std::map<const IrValue*, std::size_t> rightValues;
-    std::map<const IrBlock*, std::size_t> leftBlocks;
-    std::map<const IrBlock*, std::size_t> rightBlocks;
-    for (std::size_t index = 0; index < left.valueStorage.Size(); ++index) {
-        leftValues.emplace(&left.valueStorage[index], index);
-        rightValues.emplace(&right.valueStorage[index], index);
-    }
-    for (std::size_t index = 0; index < left.blockStorage.size(); ++index) {
-        leftBlocks.emplace(left.blockStorage[index].get(), index);
-        rightBlocks.emplace(right.blockStorage[index].get(), index);
-    }
-    const auto sameValue = [&](const IrValue* a, const IrValue* b) {
-        if (a == nullptr || b == nullptr) return a == b;
-        const auto foundA = leftValues.find(a);
-        const auto foundB = rightValues.find(b);
-        return foundA != leftValues.end() && foundB != rightValues.end() && foundA->second == foundB->second;
-    };
-    const auto sameBlock = [&](const IrBlock* a, const IrBlock* b) {
-        const auto foundA = leftBlocks.find(a);
-        const auto foundB = rightBlocks.find(b);
-        return foundA != leftBlocks.end() && foundB != rightBlocks.end() && foundA->second == foundB->second;
-    };
-    for (std::size_t index = 0; index < left.blockStorage.size(); ++index) {
-        if (left.blockStorage[index]->Id() != right.blockStorage[index]->Id()) return false;
-    }
-    for (std::size_t index = 0; index < left.valueStorage.Size(); ++index) {
-        const auto& a = left.valueStorage[index];
-        const auto& b = right.valueStorage[index];
-        if (a.Opcode() != b.Opcode() || a.Type() != b.Type() || a.Id() != b.Id() || a.Flags<std::uint64_t>() != b.Flags<std::uint64_t>() || !(a.Register() == b.Register()) || a.HasImmediate() != b.HasImmediate() || (a.HasImmediate() && a.ImmediateU64() != b.ImmediateU64())) return false;
-        if (a.ArgumentCount() != b.ArgumentCount() || a.IsPhi() != b.IsPhi() || a.PhiBlockCount() != b.PhiBlockCount()) return false;
-        for (std::size_t operand = 0; operand < a.ArgumentCount(); ++operand) {
-            if (!sameValue(a.Argument(operand), b.Argument(operand))) return false;
-        }
-        for (std::size_t operand = 0; operand < a.PhiBlockCount(); ++operand) {
-            if (!sameBlock(a.PhiBlock(operand), b.PhiBlock(operand))) return false;
-        }
-    }
+    if (encodedPlan(left) != encodedPlan(right)) return false;
     if (left.stage != right.stage || left.shaderHash != right.shaderHash || left.userDataBase != right.userDataBase || left.userDataCount != right.userDataCount || left.srgbDecodeFormats != right.srgbDecodeFormats) return false;
     if (left.memoryInfo != right.memoryInfo || left.descriptorSources.size() != right.descriptorSources.size() || left.controlFlow.size() != right.controlFlow.size() || left.srtReads.size() != right.srtReads.size()) return false;
     for (std::size_t index = 0; index < left.descriptorSources.size(); ++index) {
         const auto& a = left.descriptorSources[index];
         const auto& b = right.descriptorSources[index];
         if (a.dwordCount != b.dwordCount || a.tableColumn != b.tableColumn || a.requiredBlocks != b.requiredBlocks || (a.tableColumn.has_value() && (a.tableColumn->keyDomains != b.tableColumn->keyDomains || a.tableColumn->unkeyed != b.tableColumn->unkeyed || a.tableColumn->maxKey != b.tableColumn->maxKey))) return false;
-        for (std::size_t dword = 0; dword < a.dwords.size(); ++dword) {
-            if (!sameValue(a.dwords[dword], b.dwords[dword])) return false;
-        }
     }
     for (std::size_t index = 0; index < left.controlFlow.size(); ++index) {
         const auto& a = left.controlFlow[index];
         const auto& b = right.controlFlow[index];
-        if (!sameValue(a.condition, b.condition) || a.successors != b.successors || a.sources != b.sources || a.images != b.images || a.flatSlots != b.flatSlots) return false;
+        if (a.successors != b.successors || a.sources != b.sources || a.images != b.images || a.flatSlots != b.flatSlots) return false;
     }
     for (std::size_t index = 0; index < left.srtReads.size(); ++index) {
-        if (!sameValue(left.srtReads[index].value, right.srtReads[index].value) || left.srtReads[index].flatOffset != right.srtReads[index].flatOffset) return false;
-    }
-    for (std::size_t index = 0; index < left.uniformFill.values.size(); ++index) {
-        if (!sameValue(left.uniformFill.values[index], right.uniformFill.values[index])) return false;
+        if (left.srtReads[index].flatOffset != right.srtReads[index].flatOffset) return false;
     }
     return left.materializationSources == right.materializationSources && left.guardedSrtSlots == right.guardedSrtSlots && left.srtGuardOffset == right.srtGuardOffset && left.cleanFlatSlots == right.cleanFlatSlots && left.pureFlatSlots == right.pureFlatSlots &&
            left.requiresSpecializationMemory == right.requiresSpecializationMemory && left.srtPlanComplete == right.srtPlanComplete && left.resourceTrackingComplete == right.resourceTrackingComplete && left.info == right.info && left.uniformFill.fill == right.uniformFill.fill;
@@ -2429,7 +2393,11 @@ MaterializedPlan materializePlan(const IrResourcePlan& plan, SrtRuntime runtime)
     } catch (const std::exception& error) {
         outcome.error = error.what();
     }
-    outcome.leaf = static_cast<std::size_t>(std::find_if(plan.valueStorage.begin(), plan.valueStorage.end(), [&](const auto& value) { return &value == outcome.trace.leaf; }) - plan.valueStorage.begin());
+    if (!plan.compact.values.empty()) {
+        outcome.leaf = static_cast<std::size_t>(std::find_if(plan.compact.values.begin(), plan.compact.values.end(), [&](const auto& value) { return static_cast<const void*>(&value) == outcome.trace.leaf; }) - plan.compact.values.begin());
+    } else {
+        outcome.leaf = static_cast<std::size_t>(std::find_if(plan.valueStorage.begin(), plan.valueStorage.end(), [&](const auto& value) { return static_cast<const void*>(&value) == outcome.trace.leaf; }) - plan.valueStorage.begin());
+    }
     return outcome;
 }
 
@@ -2673,7 +2641,63 @@ void verifySharedPlans() {
     require(again != nullptr && samePlan(*again, expected), "a released shared plan did not load again");
 }
 
+void verifyLegacyIdentityAndNonDensePlans() {
+    {
+        IrResourcePlan plan;
+        plan.denseValueIds = true;
+        plan.srtPlanComplete = true;
+        plan.resourceTrackingComplete = true;
+        plan.valueStorage.Reserve(2u);
+        auto* constant = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 0u);
+        constant->SetImmediateU32(42u);
+        auto* alias = plan.valueStorage.Create(IrOpcode::Identity, IrType::U32, 1u);
+        alias->SetDetachedOperands({constant}, {});
+        DescriptorSource source{};
+        source.dwordCount = 1u;
+        source.dwords[0] = alias;
+        plan.descriptorSources.push_back(source);
+        const auto bytes = encodedPlan(plan);
+        ResourceMaterializer::CompactPlan(plan);
+        ResourceMaterializer::DropIrStorage(plan);
+        require(plan.compact.values.empty() && plan.valueStorage.Size() == 2u, "an identity-aliased plan dropped IR storage instead of preserving expanded storage");
+        require(encodedPlan(plan) == bytes, "an identity-aliased plan changed bytes after CompactPlan");
+        IrResourcePlan decoded;
+        require(ShaderDiskCache::DecodePlan(bytes, decoded), "an identity-aliased legacy plan failed to decode");
+        require(decoded.compact.values.empty() && decoded.valueStorage.Size() == 2u, "an identity-aliased legacy plan did not fall back to expanded IR storage");
+        require(encodedPlan(decoded) == bytes, "an identity-aliased legacy plan changed bytes in a round trip");
+        DescriptorValue value;
+        SrtWalker{}.EvaluateDescriptorSource(decoded, 0u, SrtRuntime{}, value);
+        require(value.dwordCount == 1u && value.dwords[0] == 42u, "an identity-aliased legacy plan did not evaluate to its constant");
+    }
+    {
+        IrResourcePlan plan;
+        plan.denseValueIds = true;
+        plan.srtPlanComplete = true;
+        plan.resourceTrackingComplete = true;
+        plan.valueStorage.Reserve(3u);
+        auto* first = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 5u);
+        first->SetImmediateU32(0x1111u);
+        auto* second = plan.valueStorage.Create(IrOpcode::Void, IrType::U32, 9u);
+        second->SetImmediateU32(0x2222u);
+        auto* sum = plan.valueStorage.Create(IrOpcode::IAdd32, IrType::U32, 17u);
+        sum->SetDetachedOperands({first, second}, {});
+        DescriptorSource source{};
+        source.dwordCount = 2u;
+        source.dwords[0] = first;
+        source.dwords[1] = sum;
+        plan.descriptorSources.push_back(source);
+        const auto bytes = encodedPlan(plan);
+        IrResourcePlan decoded;
+        require(ShaderDiskCache::DecodePlan(bytes, decoded), "a non-dense plan with denseValueIds set failed to decode");
+        require(!decoded.denseValueIds && decoded.compact.values.empty() && decoded.valueStorage.Size() == 3u, "a non-dense plan kept denseValueIds or built compact storage");
+        DescriptorValue value;
+        SrtWalker{}.EvaluateDescriptorSource(decoded, 0u, SrtRuntime{}, value);
+        require(value.dwordCount == 2u && value.dwords[0] == 0x1111u && value.dwords[1] == 0x3333u, "a non-dense plan did not evaluate safely through the fallback cache");
+    }
+}
+
 void verifyPlanRoundTrip() {
+    verifyLegacyIdentityAndNonDensePlans();
     const auto handBuilt = handBuiltPlan();
     const auto handBytes = encodedPlan(handBuilt);
     IrResourcePlan handDecoded;
@@ -2719,6 +2743,19 @@ void verifyPlanRoundTrip() {
     place(handSrt, 0, bufferWords(PlanOutputAddress, 0u, 16u));
     handFixture.regions = {{PlanSrtAddress, handSrt}, {PlanPayloadAddress, {0x3f800000u}}};
     static_cast<void>(verifyRoundTripRuntimes(handBuilt, handDecoded, handFixture, 7u, "hand-built plan"));
+    const auto denseHand = handBuiltPlan(true);
+    auto compactHand = handBuiltPlan(true);
+    compactHand.denseValueIds = true;
+    const auto expandedBytes = encodedPlan(compactHand);
+    ResourceMaterializer::CompactPlan(compactHand);
+    require(!compactHand.compact.values.empty(), "the dense hand-built plan did not compact");
+    require(encodedPlan(compactHand) == expandedBytes, "compact and expanded encoders disagree for Phi, guarded SRT and uniform fill");
+    ResourceMaterializer::DropIrStorage(compactHand);
+    require(compactHand.valueStorage.Size() == 0u && encodedPlan(compactHand) == expandedBytes, "dropping IR changed the serialized plan");
+    IrResourcePlan compactDecoded;
+    require(ShaderDiskCache::DecodePlan(expandedBytes, compactDecoded), "the expanded dense fixture did not decode");
+    static_cast<void>(verifyRoundTripRuntimes(denseHand, compactHand, handFixture, 7u, "compact hand-built plan"));
+    static_cast<void>(verifyRoundTripRuntimes(denseHand, compactDecoded, handFixture, 7u, "decoded dense hand-built plan"));
     verifyPlanPayloadDamage(handBuilt, "hand-built plan");
     verifyMalformedPlans();
 
@@ -2734,13 +2771,15 @@ void verifyPlanRoundTrip() {
         require(ShaderDiskCache::DecodePlan(bytes, decoded), fixture.name + ": the plan does not decode");
         require(encodedPlan(decoded) == bytes, fixture.name + ": the plan changed in a round trip");
         require(samePlan(*plan, decoded), fixture.name + ": the decoded plan differs from the plan in a field or a value");
-        require(decoded.valueStorage.Size() == plan->valueStorage.Size() && decoded.blockStorage.size() == plan->blockStorage.size(), fixture.name + ": the decoded plan holds another graph");
+        const bool keepIr = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
+        const bool storageOk = keepIr ? (decoded.valueStorage.Size() == plan->valueStorage.Size() && decoded.blockStorage.size() == plan->blockStorage.size() && (plan->compact.values.empty() || decoded.valueStorage.Size() != 0u)) : (decoded.valueStorage.Size() == 0u && decoded.blockStorage.empty());
+        require(storageOk && decoded.compact.values.size() == plan->compact.values.size() && decoded.compact.phiBlockIds.size() == plan->compact.phiBlockIds.size(), fixture.name + ": the decoded plan holds another graph");
         const auto succeeded = verifyRoundTripRuntimes(*plan, decoded, fixture, 0x5eedu + static_cast<std::uint32_t>(index), fixture.name);
         require(succeeded != 0u, fixture.name + ": no runtime materialized");
         std::vector<std::byte> key;
         ShaderDiskCache::BuildPlanKey(request, 32u, key);
         if (index % 4u == 0u) verifyPlanEntryDamage(key, *plan, fixture.name);
-        std::cout << "plan round trip: " << fixture.name << ", " << plan->valueStorage.Size() << " values, " << ShaderDiskCache::EncodePlanEntry(key, *plan).size() << " bytes per entry, " << succeeded << " of 1000 runtimes materialized\n";
+        std::cout << "plan round trip: " << fixture.name << ", " << plan->compact.values.size() << " values, " << ShaderDiskCache::EncodePlanEntry(key, *plan).size() << " bytes per entry, " << succeeded << " of 1000 runtimes materialized\n";
         ++index;
     }
     auto releaseFixture = fixtures.front();
@@ -2813,8 +2852,8 @@ void verifyPlanRoundTrip() {
     require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.descriptorSources.begin(), plan.descriptorSources.end(), [](const DescriptorSource& source) { return source.tableColumn.has_value() && !source.tableColumn->keyDomains.empty(); }); }), "no fixture plans an image table with a key domain");
     require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.descriptorSources.begin(), plan.descriptorSources.end(), [](const DescriptorSource& source) { return source.tableColumn.has_value() && source.tableColumn->address; }); }), "no fixture plans an image table through a pointer");
     require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.descriptorSources.begin(), plan.descriptorSources.end(), [](const DescriptorSource& source) { return source.tableColumn.has_value() && source.tableColumn->selected; }); }), "no fixture plans a selected image table record");
-    require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.controlFlow.begin(), plan.controlFlow.end(), [](const ResourceBlock& block) { return block.condition != nullptr; }); }), "no fixture plans a control-flow condition");
-    require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.valueStorage.begin(), plan.valueStorage.end(), [](const auto& value) { return value.IsPhi(); }); }), "no fixture plans a phi");
+    require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.compact.conditions.begin(), plan.compact.conditions.end(), [](std::uint32_t condition) { return condition != CompactResourcePlan::NoValue; }); }), "no fixture plans a control-flow condition");
+    require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.compact.values.begin(), plan.compact.values.end(), [](const CompactPlanValue& value) { return value.opcode == IrOpcode::Phi; }); }), "no fixture plans a phi");
     require(covers([](const IrResourcePlan& plan) { return !plan.guardedSrtSlots.empty(); }), "no fixture plans a guarded SRT read");
     require(covers([](const IrResourcePlan& plan) { return std::any_of(plan.pureFlatSlots.begin(), plan.pureFlatSlots.end(), [](std::uint8_t pure) { return pure != 0u; }); }), "no fixture plans a pure flat slot");
 }
@@ -2838,7 +2877,9 @@ void verifyPlanBudget() {
         const auto before = ResourcePlanTotals();
         const auto plan = planOf(index);
         const auto after = ResourcePlanTotals();
-        require(after.heldPlans == before.heldPlans + 1u && after.heldBytes > before.heldBytes + plan->valueStorage.Size() * sizeof(IrValue), "plan budget: a loaded plan was not accounted with its values");
+        const bool keepIr = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
+        const bool storageOk = keepIr ? (plan->compact.values.empty() || plan->valueStorage.Size() != 0u) : (plan->valueStorage.Size() == 0u && plan->blockStorage.empty());
+        require(after.heldPlans == before.heldPlans + 1u && storageOk && after.heldBytes > before.heldBytes + plan->compact.values.size() * sizeof(CompactPlanValue), "plan budget: a loaded plan was not accounted with its compact values");
         sizes.push_back(after.heldBytes - before.heldBytes);
         encoded.push_back(encodedPlan(*plan));
     }
