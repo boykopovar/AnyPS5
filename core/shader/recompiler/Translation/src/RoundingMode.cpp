@@ -167,7 +167,7 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::VCvtF32F64:
         return {round32 | denorm32Out | denorm1664In, RoundingUseKind::Directed32};
     case RdnaOpcode::VDivFmasF64:
-        return {round1664 | denorm1664Out, RoundingUseKind::Unmodelled};
+        return {round1664 | denorm1664Out, RoundingUseKind::Directed16};
     case RdnaOpcode::VCmpLtF64:
     case RdnaOpcode::VCmpEqF64:
     case RdnaOpcode::VCmpLeF64:

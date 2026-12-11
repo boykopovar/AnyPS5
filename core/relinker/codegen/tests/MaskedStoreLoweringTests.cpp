@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -111,6 +112,38 @@ void body() {
     require(std::search(segmentBody.begin(), segmentBody.end(), lea.begin(), lea.end()) == segmentBody.begin() + 8, "RSP-based masked store address does not skip the spill frame");
     const Bytes probe{0x64, 0xF0, 0x80, 0x48, 0x1F, 0x00};
     require(std::search(segmentBody.begin(), segmentBody.end(), probe.begin(), probe.end()) != segmentBody.end(), "Masked store probes lost the segment prefix");
+    const Bytes wrappedProbe{0x67, 0xF0, 0x80, 0x48};
+    const auto address32 = maskedStore(kForms[0], true, 1, 2, 0, {0x03}, {0x67});
+    Codegen::StubBodyBuilder address32Builder;
+    Codegen::EmitMaskedStore(address32Builder, *Codegen::DecodeMaskedStore(address32.data(), address32.size()));
+    const auto address32Lowered = address32Builder.Finish();
+    const Bytes address32Body(address32Lowered.Bytes.begin(), address32Lowered.Bytes.begin() + static_cast<std::ptrdiff_t>(address32Lowered.ReturnBranchOffset));
+    const Bytes lea32{0x67, 0x48, 0x8D, 0x03};
+    require(std::search(address32Body.begin(), address32Body.end(), lea32.begin(), lea32.end()) == address32Body.begin() + 8, "32-bit masked store address calculation lost the 0x67 prefix");
+    const Bytes probe32{0xF6, 0xC1, 0x10, 0x74, 0x0A, 0xF0, 0x80, 0x48, 0x10, 0x00, 0xF0, 0x80, 0x48, 0x13, 0x00};
+    require(std::search(address32Body.begin(), address32Body.end(), probe32.begin(), probe32.end()) != address32Body.end(), "32-bit masked store probes did not use 64-bit addressing");
+    require(std::search(address32Body.begin(), address32Body.end(), wrappedProbe.begin(), wrappedProbe.end()) == address32Body.end(), "32-bit masked store probes kept the 0x67 address-size prefix");
+    require(address32Body.size() >= address32.size() && std::equal(address32.begin(), address32.end(), address32Body.end() - static_cast<std::ptrdiff_t>(address32.size())), "32-bit masked store stub altered the final store instruction");
+    const auto segmentAndAddress32 = maskedStore(kForms[0], true, 9, 2, 0, {0x44, 0x24, 0x08}, {0x64, 0x67});
+    Codegen::StubBodyBuilder segmentAndAddress32Builder;
+    Codegen::EmitMaskedStore(segmentAndAddress32Builder, *Codegen::DecodeMaskedStore(segmentAndAddress32.data(), segmentAndAddress32.size()));
+    const auto segmentAndAddress32Lowered = segmentAndAddress32Builder.Finish();
+    const Bytes segmentAndAddress32Body(segmentAndAddress32Lowered.Bytes.begin(), segmentAndAddress32Lowered.Bytes.begin() + static_cast<std::ptrdiff_t>(segmentAndAddress32Lowered.ReturnBranchOffset));
+    const Bytes leaSeg32{0x64, 0x67, 0x48, 0x8D, 0x84, 0x24, 0xA0, 0x00, 0x00, 0x00};
+    require(std::search(segmentAndAddress32Body.begin(), segmentAndAddress32Body.end(), leaSeg32.begin(), leaSeg32.end()) == segmentAndAddress32Body.begin() + 8, "Segmented 32-bit masked store address calculation lost a prefix or stack displacement");
+    const Bytes probeSeg{0xF6, 0xC1, 0x80, 0x74, 0x0C, 0x64, 0xF0, 0x80, 0x48, 0x1C, 0x00, 0x64, 0xF0, 0x80, 0x48, 0x1F, 0x00};
+    require(std::search(segmentAndAddress32Body.begin(), segmentAndAddress32Body.end(), probeSeg.begin(), probeSeg.end()) != segmentAndAddress32Body.end(), "Segmented 32-bit masked store probes did not preserve the segment prefix without 0x67");
+    require(std::search(segmentAndAddress32Body.begin(), segmentAndAddress32Body.end(), wrappedProbe.begin(), wrappedProbe.end()) == segmentAndAddress32Body.end(), "Segmented 32-bit masked store probes kept the 0x67 address-size prefix");
+    require(segmentAndAddress32Body.size() >= segmentAndAddress32.size() && std::equal(segmentAndAddress32.begin(), segmentAndAddress32.end(), segmentAndAddress32Body.end() - static_cast<std::ptrdiff_t>(segmentAndAddress32.size())), "Segmented 32-bit masked store stub altered the final store instruction");
+    const auto rip32 = maskedStore(kForms[1], false, 1, 2, 0, {0x05, 0x10, 0x00, 0x00, 0x00}, {0x67});
+    Codegen::StubBodyBuilder rip32Builder;
+    Codegen::EmitMaskedStore(rip32Builder, *Codegen::DecodeMaskedStore(rip32.data(), rip32.size()));
+    const auto rip32Lowered = rip32Builder.Finish();
+    const Bytes rip32Body(rip32Lowered.Bytes.begin(), rip32Lowered.Bytes.begin() + static_cast<std::ptrdiff_t>(rip32Lowered.ReturnBranchOffset));
+    const Bytes probeRip32{0xF6, 0xC1, 0x02, 0x74, 0x0A, 0xF0, 0x80, 0x48, 0x08, 0x00, 0xF0, 0x80, 0x48, 0x0F, 0x00};
+    require(rip32Lowered.Relocations.size() == 2 && rip32Lowered.Relocations[0].AddressSize32 && rip32Lowered.Relocations[1].AddressSize32, "32-bit EIP-relative masked store lost an AddressSize32 relocation");
+    require(std::search(rip32Body.begin(), rip32Body.end(), probeRip32.begin(), probeRip32.end()) != rip32Body.end(), "32-bit EIP-relative masked store probes did not use 64-bit addressing");
+    require(std::search(rip32Body.begin(), rip32Body.end(), wrappedProbe.begin(), wrappedProbe.end()) == rip32Body.end(), "32-bit EIP-relative masked store probes kept the 0x67 address-size prefix");
     const auto overflow = maskedStore(kForms[0], false, 1, 2, 0, {0x84, 0x24, 0xFF, 0xFF, 0xFF, 0x7F});
     bool thrown = false;
     try {
@@ -147,8 +180,13 @@ constexpr std::uint8_t kSentinel = 0x5A;
 std::uint8_t* protectedPage = nullptr;
 volatile sig_atomic_t faults = 0;
 
+sigjmp_buf boundaryReturn;
+volatile sig_atomic_t checkingBoundary = 0;
+
 void onFault(int number, siginfo_t* info, void*) {
     const auto* address = static_cast<const std::uint8_t*>(info->si_addr);
+    const auto offset = reinterpret_cast<std::uintptr_t>(address);
+    if (checkingBoundary && offset < 32u) siglongjmp(boundaryReturn, static_cast<int>(offset) + 1);
     if (address < protectedPage || address >= protectedPage + kPage) {
         signal(number, SIG_DFL);
         return;
@@ -233,6 +271,16 @@ void run(Machine& machine) {
           "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "cc");
 }
 
+int runBoundary(Machine& machine) {
+    const int fault = sigsetjmp(boundaryReturn, 1);
+    if (fault == 0) {
+        checkingBoundary = 1;
+        run(machine);
+    }
+    checkingBoundary = 0;
+    return fault;
+}
+
 struct Addressing {
     Bytes Memory;
     std::uint8_t RexIndexBase;
@@ -251,7 +299,173 @@ const std::array kAddressings{
     Addressing{{0x05, 0x00, 0x00, 0x00, 0x00}, 0, 6, 11},
 };
 
+sigjmp_buf wrapProbe;
+
+void onWrapProbeFault(int, siginfo_t*, void*) {
+    siglongjmp(wrapProbe, 1);
+}
+
+bool hostWraps32BitAddresses(std::uint8_t* boundary, std::uint8_t* code, std::uint8_t* stack) {
+    if (!LoweringExecution::HostExecutes(maskedStore(kForms[0], true, 1, 2, 0, {0x07})))
+        return false;
+    auto site = maskedStore(kForms[0], true, 1, 2, 0, {0x03}, {0x67});
+    site.push_back(0xC3);
+    std::memcpy(code, site.data(), site.size());
+    Machine machine{};
+    std::memset(machine.Ymm[1], 0xFF, sizeof(machine.Ymm[1]));
+    std::memset(machine.Ymm[2], kSentinel, sizeof(machine.Ymm[2]));
+    machine.Gpr[Rbx] = 0xFFFFFFFFFFFFFFF0ull;
+    machine.Flags = 0x002;
+    machine.Stack = reinterpret_cast<std::uint64_t>(stack);
+    machine.Code = reinterpret_cast<std::uint64_t>(code);
+    auto* const upper = boundary + 0x10000;
+    std::memset(upper, kFill, 16);
+    struct sigaction action {};
+    action.sa_sigaction = onWrapProbeFault;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    struct sigaction previousSegv {};
+    struct sigaction previousBus {};
+    sigaction(SIGSEGV, &action, &previousSegv);
+    sigaction(SIGBUS, &action, &previousBus);
+    volatile bool wraps = true;
+    if (sigsetjmp(wrapProbe, 1) == 0) {
+        run(machine);
+        wraps = std::memcmp(upper, machine.Ymm[2] + 16, 16) != 0;
+    }
+    sigaction(SIGSEGV, &previousSegv, nullptr);
+    sigaction(SIGBUS, &previousBus, nullptr);
+    return wraps;
+}
+
+void boundaryExecution() {
+    constexpr std::uintptr_t kBoundaryBase = 0xFFFF0000;
+    constexpr std::size_t kBoundaryBytes = 0x20000;
+#if defined(MAP_FIXED_NOREPLACE)
+    constexpr int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+#else
+    constexpr int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
+    void* const mapped = mmap(reinterpret_cast<void*>(kBoundaryBase), kBoundaryBytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (mapped == MAP_FAILED) {
+        std::cout << "skipped: 4 GiB boundary masked store execution, the 4 GiB boundary page is not available\n";
+        return;
+    }
+    if (reinterpret_cast<std::uintptr_t>(mapped) != kBoundaryBase) {
+        munmap(mapped, kBoundaryBytes);
+        std::cout << "skipped: 4 GiB boundary masked store execution, the 4 GiB boundary page is not available\n";
+        return;
+    }
+    auto* const boundary = static_cast<std::uint8_t*>(mapped);
+    auto* const code = static_cast<std::uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    require(code != MAP_FAILED, "Cannot map boundary masked store code page");
+    auto* const stack = code + 2 * kPage - 128;
+    if (hostWraps32BitAddresses(boundary, code, stack)) {
+        munmap(code, 2 * kPage);
+        munmap(boundary, kBoundaryBytes);
+        std::cout << "skipped: 4 GiB boundary masked store execution, the host wraps 32-bit addresses\n";
+        return;
+    }
+    protectedPage = boundary + 0x10000;
+    struct sigaction action {};
+    action.sa_sigaction = onFault;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    struct sigaction previousSegv {};
+    struct sigaction previousBus {};
+    sigaction(SIGSEGV, &action, &previousSegv);
+    sigaction(SIGBUS, &action, &previousBus);
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    std::uint64_t runs = 0;
+    for (const auto& form : {kForms[0], kForms[1]}) {
+        if (!LoweringExecution::HostExecutes(maskedStore(form, true, 1, 2, 0, {0x07}))) {
+            std::cout << "skipped: 4 GiB boundary 256-bit " << form.Name << " execution, the host does not execute it\n";
+            continue;
+        }
+        const auto elements = 32u / form.ElementSize;
+        const auto site = maskedStore(form, true, 1, 2, 0, {0x03}, {0x67});
+        const auto match = matcher->Match(site.data(), site.size());
+        require(match && match->Lowering == Codegen::Amd64OnlyLowering::Trampoline, "32-bit masked store stub was not produced");
+        auto body = match->StubBody;
+        body.at(match->ReturnBranchOffset) = 0xC3;
+        require(body.size() <= kPage, "32-bit masked store stub exceeds its code page");
+        std::memcpy(code, body.data(), body.size());
+        auto* const native = code + kPage;
+        std::memcpy(native, site.data(), site.size());
+        native[site.size()] = 0xC3;
+        const auto halfMask = static_cast<std::uint8_t>((1u << (elements / 2)) - 1u);
+        const auto firstUpper = static_cast<std::uint8_t>(1u << (elements / 2));
+        const auto allMask = static_cast<std::uint8_t>((1u << elements) - 1u);
+        for (const auto pattern : {std::uint8_t{0x00}, halfMask, firstUpper, allMask}) {
+            auto* const target = protectedPage - 16;
+            Machine machine{};
+            for (unsigned reg = 0; reg < 16; ++reg)
+                for (unsigned byte = 0; byte < 32; ++byte)
+                    machine.Ymm[reg][byte] = static_cast<std::uint8_t>(reg * 37 + byte * 11 + 1);
+            for (unsigned element = 0; element < elements; ++element) {
+                const bool active = ((pattern >> element) & 1) != 0;
+                auto* lane = machine.Ymm[1] + element * form.ElementSize;
+                std::memset(lane, active ? 0x00 : 0xFF, form.ElementSize);
+                lane[0] = 0x01;
+                lane[form.ElementSize - 1] = active ? 0x80 : 0x7F;
+            }
+            machine.Gpr[Rax] = 0x1111111111111111ull;
+            machine.Gpr[Rcx] = 0x2222222222222222ull;
+            machine.Gpr[Rbx] = 0xFFFFFFFFFFFFFFF0ull;
+            machine.Gpr[Rsi] = 0x3333333333333333ull;
+            machine.Gpr[Rdi] = 0x4444444444444444ull;
+            machine.Gpr[R9] = 0x5555555555555555ull;
+            machine.Gpr[R10] = 0x6666666666666666ull;
+            machine.Flags = (runs & 1) != 0 ? 0x8D7 : 0x002;
+            machine.Stack = reinterpret_cast<std::uint64_t>(stack);
+            machine.Code = reinterpret_cast<std::uint64_t>(code);
+            const auto input = machine;
+            require(mprotect(protectedPage, kPage, PROT_READ | PROT_WRITE) == 0, "Cannot unprotect the 4 GiB boundary page");
+            auto reference = input;
+            reference.Code = reinterpret_cast<std::uint64_t>(native);
+            const int nativeFault = runBoundary(reference);
+            std::memset(target - 16, kFill, 64);
+            std::memset(stack - 8 - 128, kSentinel, 128);
+            require(mprotect(protectedPage, kPage, PROT_READ) == 0, "Cannot protect the 4 GiB boundary page");
+            faults = 0;
+            const int loweredFault = runBoundary(machine);
+            ++runs;
+            require(loweredFault == nativeFault, "4 GiB boundary masked store fault differs from the native instruction");
+            if (nativeFault != 0) {
+                require(faults == 1, "Masked store did not probe the upper page before the native address wrapped");
+                continue;
+            }
+            bool touchesProtected = false;
+            for (unsigned element = 0; element < elements; ++element) {
+                const bool active = ((pattern >> element) & 1) != 0;
+                for (unsigned byte = 0; byte < form.ElementSize; ++byte) {
+                    const auto at = element * form.ElementSize + byte;
+                    require(target[at] == (active ? input.Ymm[2][at] : kFill), "4 GiB boundary masked store wrote an inactive element or lost an active one");
+                    touchesProtected = touchesProtected || (active && target + at >= protectedPage);
+                }
+            }
+            for (int at = -16; at < 0; ++at)
+                require(target[at] == kFill, "4 GiB boundary masked store wrote before its operand");
+            for (unsigned at = 32; at < 48; ++at)
+                require(target[at] == kFill, "4 GiB boundary masked store wrote past its operand");
+            require(faults == (touchesProtected ? 1 : 0), "4 GiB boundary masked store stub did not fault exactly once on the 4 GiB page");
+            for (unsigned at = 0; at < 128; ++at)
+                require(stack[-8 - 128 + static_cast<int>(at)] == kSentinel, "4 GiB boundary masked store stub wrote into the red zone");
+            require(std::memcmp(machine.Ymm, input.Ymm, sizeof(input.Ymm)) == 0, "4 GiB boundary masked store stub changed a vector register");
+            require(std::memcmp(machine.Gpr, input.Gpr, sizeof(input.Gpr)) == 0, "4 GiB boundary masked store stub changed a general register");
+            require((machine.Flags & 0x8D5) == (input.Flags & 0x8D5), "4 GiB boundary masked store stub changed the flags");
+            require(machine.Stack == input.Stack, "4 GiB boundary masked store stub did not restore RSP");
+        }
+    }
+    sigaction(SIGSEGV, &previousSegv, nullptr);
+    sigaction(SIGBUS, &previousBus, nullptr);
+    munmap(code, 2 * kPage);
+    munmap(boundary, kBoundaryBytes);
+    std::cout << runs << " 4 GiB boundary masked store executions\n";
+}
+
 void execution() {
+    boundaryExecution();
     const auto region = static_cast<std::uint8_t*>(mmap(nullptr, (kDataPages + 2) * kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     require(region != MAP_FAILED, "Cannot map masked store test pages");
     auto* const code = region;
