@@ -68,6 +68,26 @@ int NoCarryOffsets() {
         rejected("different index source", {0x4a0a0c10u});
         rejected("non-user scalar", {0x4a0a0a1fu});
         rejected("subtraction", {0x4c0a0a10u});
+        const auto prefixed = [&](std::initializer_list<std::uint32_t> prefix) {
+            std::vector<std::uint32_t> words(prefix);
+            words.insert(words.end(), code.begin(), code.end());
+            return analyze(RdnaInstructionDecoder{}.Decode(words));
+        };
+        const auto reloaded = prefixed({0xf40c0401u, 0xfa000000u});
+        if (reloaded.vertexOffsetSgpr != -1 || reloaded.instanceOffsetSgpr != -1) {
+            std::fprintf(stderr, "wave%u: offsets added from registers an earlier s_load_dwordx8 reloaded were admitted: vertex=%d instance=%d\n", wave, reloaded.vertexOffsetSgpr, reloaded.instanceOffsetSgpr);
+            ++failures;
+        }
+        const auto overwritten = prefixed({0xbe900380u});
+        if (overwritten.vertexOffsetSgpr != -1 || overwritten.instanceOffsetSgpr != 17) {
+            std::fprintf(stderr, "wave%u: an offset register an earlier s_mov_b32 overwrote: vertex=%d instance=%d\n", wave, overwritten.vertexOffsetSgpr, overwritten.instanceOffsetSgpr);
+            ++failures;
+        }
+        const auto unrelated = prefixed({0xbe920380u});
+        if (unrelated.vertexOffsetSgpr != 16 || unrelated.instanceOffsetSgpr != 17) {
+            std::fprintf(stderr, "wave%u: an earlier write to another user register dropped the offsets: vertex=%d instance=%d\n", wave, unrelated.vertexOffsetSgpr, unrelated.instanceOffsetSgpr);
+            ++failures;
+        }
         auto sharedCode = std::vector<std::uint32_t>(code.begin(), code.end());
         sharedCode.insert(sharedCode.end() - 1, 0x7e080210u);
         const auto shared = analyze(RdnaInstructionDecoder{}.Decode(sharedCode));

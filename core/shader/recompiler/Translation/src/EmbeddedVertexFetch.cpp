@@ -467,7 +467,7 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
               tryConstantOperand(sgprs, inst.source1, sadZero) && sadZero == 0u));
         if (plan.loads.empty() && indexOffsetAdd) {
             const auto reg = scalarSlot(inst.source0);
-            if (reg >= userDataBaseRegister && reg - userDataBaseRegister < userDataCount) {
+            if (reg >= userDataBaseRegister && reg - userDataBaseRegister < userDataCount && std::none_of(program.instructions.data(), &inst, [&](const RdnaInstruction& earlier) { return killsSgpr(earlier, reg); })) {
                 auto& candidate = vertexIndexAccumulator ? vertexOffsetCandidate : instanceOffsetCandidate;
                 auto& conflict = vertexIndexAccumulator ? vertexOffsetConflict : instanceOffsetConflict;
                 if (candidate >= 0 && candidate != static_cast<std::int32_t>(reg)) {
