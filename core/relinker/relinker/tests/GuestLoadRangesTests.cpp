@@ -60,7 +60,7 @@ int main() {
         run(std::string(order) + "-alignment", [&] {
             auto bytes = Fixture(0, first);
             Write<std::uint64_t>(bytes, empty + 48, 3);
-            Reject(bytes, "Invalid load segment alignment");
+            Reject(bytes, "PT_LOAD alignment is not a power of two");
         });
         run(std::string(order) + "-alignment-congruence", [&] {
             auto bytes = Fixture(1, first);
@@ -76,7 +76,7 @@ int main() {
         run(std::string(order) + "-address-overflow", [&] {
             auto bytes = Fixture(std::numeric_limits<std::uint64_t>::max(), first);
             Write<std::uint64_t>(bytes, empty + 40, 1);
-            Reject(bytes, "Invalid load segment");
+            Reject(bytes, "PT_LOAD address range overflow");
         });
         for (const std::uint64_t address : {0ull, 1ull, 0xfffull})
             run(std::string(order) + "-overlap-" + std::to_string(address), [&] {

@@ -1,3 +1,8 @@
 if(BUILD_TESTING)
     agc_add_draw_pipeline_test(agc_driver_unimported_label_order)
+    add_test(NAME agc_driver_unimported_label_order_no_host_import COMMAND agc_driver_unimported_label_order_tests)
+    set_tests_properties(agc_driver_unimported_label_order_no_host_import PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_HOST_IMPORT=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_unimported_label_order_no_host_import PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
