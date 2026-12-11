@@ -6,6 +6,7 @@ struct USet;
 
 namespace Icu {
 const USet* NativeSet(const USet* set);
+bool ReleaseNativeSet(USet* set);
 }
 
 extern "C" {
