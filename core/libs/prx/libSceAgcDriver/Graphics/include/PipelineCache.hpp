@@ -75,6 +75,7 @@ private:
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
+    bool settledUnloadable = false;
     std::uint64_t putOffInARow = 0;
     std::mutex mutex;
     std::condition_variable wake;

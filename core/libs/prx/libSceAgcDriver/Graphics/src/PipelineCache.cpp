@@ -352,14 +352,15 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const auto onDisk = readHeader();
-    if (!final && !waitForPipelines && liveBytes == settledBytes && onDisk == settledFile) return;
+    if ((settledUnloadable || (!final && !waitForPipelines)) && liveBytes == settledBytes && onDisk == settledFile) return;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
-    const auto settle = [&](const std::optional<FileHeader>& file, bool includesFile = false) {
+    const auto settle = [&](const std::optional<FileHeader>& file, bool includesFile = false, bool unloadable = false) {
         settledBytes = liveBytes;
         settledFile = file;
         holdsFile = includesFile;
+        settledUnloadable = unloadable;
     };
     auto disk = fileUnchanged ? File{} : readFile(path);
     if (disk.state == FileState::Unreadable) {
@@ -476,7 +477,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     destroyMerged.Reset();
     if (const auto problem = payloadProblem(std::span<const std::byte>(contents + sizeof(FileHeader), size), properties); problem != nullptr) {
         std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver returned %zu bytes that a later run would ignore (%s)\n", path.string().c_str(), size, problem);
-        settle(onDisk);
+        settle(onDisk, false, true);
         return;
     }
     if (size < floor) {

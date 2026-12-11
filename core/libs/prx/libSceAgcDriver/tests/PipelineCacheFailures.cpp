@@ -611,15 +611,18 @@ int main(int argc, char** argv) {
             return false;
         };
         truncateData = true;
+        unsigned beforeTeardown = 0;
         {
             PipelineCache cache(context, properties);
             cache.SaveNow();
             Check(!saved(), "a save wrote pipeline cache data shorter than its Vulkan header");
             const auto filled = fills.load();
-            cache.SaveUnlessBusy();
+            cache.SaveNow();
             Check(fills == filled, "a save filled the cache data again although neither the cache nor the file changed since the driver returned too little");
+            beforeTeardown = fills.load();
         }
         Check(!saved(), "the teardown save wrote pipeline cache data shorter than its Vulkan header");
+        Check(fills == beforeTeardown, "the teardown save filled the cache data again although neither the cache nor the file changed since the driver returned too little");
         truncateData = false;
         {
             PipelineCache cache(context, properties);
