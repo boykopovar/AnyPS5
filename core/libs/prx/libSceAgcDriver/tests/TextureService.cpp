@@ -526,8 +526,10 @@ public:
             return false;
         }
         if (rejectedPresentSpan != 0u) ++retriedPresentCollections;
+        if (failedPresentSurface != 0u && address <= failedPresentSurface && failedPresentSurface - address < bytes) return false;
         return Collect(address, bytes) != 0u;
     }
+    std::uint64_t failedPresentSurface = 0u;
     std::size_t rejectedPresentSpan = 0u;
     std::size_t rejectedPresentCollections = 0u;
     std::size_t retriedPresentCollections = 0u;
@@ -894,6 +896,31 @@ void serviceTests(const Device& device) {
     const auto usingImage = [&](std::uint32_t image) {
         return static_cast<std::uint64_t>(std::count_if(fixture.records.begin(), fixture.records.end(), [&](const Record& item) { return item.present && item.image == image && item.mode != RefusedMode && item.mode != PermanentMode; }));
     };
+    {
+        constexpr std::uint32_t Delayed = 20u;
+        constexpr std::uint32_t Failed = 21u;
+        constexpr std::uint32_t Neighbor = 22u;
+        const auto before = service.Totals();
+        const auto neighbor = service.Find(fixture.Key(Neighbor));
+        fixture.memory->rejectedPresentSpan = TextureService::PageBytes;
+        fixture.memory->delayedSurface = fixture.resolver->Surface(Delayed);
+        fixture.memory->failedPresentSurface = fixture.resolver->Surface(Failed);
+        fixture.resolver->reused.insert(Delayed);
+        fixture.resolver->reused.insert(Failed);
+        service.Revalidate(recorder);
+        fixture.memory->rejectedPresentSpan = 0u;
+        fixture.memory->failedPresentSurface = 0u;
+        const auto after = service.Totals();
+        Require(fixture.memory->delayedSurface == 0u, "the write that only an individual present collection sees was not collected");
+        Require(after.stale - before.stale == usingImage(Delayed) + usingImage(Failed), "a failed merged present collection did not re-resolve exactly the entries of the surface written during the retry and of the surface whose retry failed: " + std::to_string(after.stale - before.stale));
+        Require(neighbor.has_value() && service.Find(fixture.Key(Neighbor)) == neighbor, "an unchanged surface collected by the retry was re-resolved");
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, 0x410u);
+        recorder.Submit();
+        recorder.Sync();
+        Require(fixture.Check("individual present collections", all) == 0u, "the dispatch after the individual present collections did not sample the re-resolved textures");
+        std::cout << "present collection retry: the surface written during the retry and the surface whose retry failed re-resolved, the neighbor kept\n";
+    }
     {
         const auto before = service.Totals();
         fixture.memory->Touch(fixture.resolver->Surface(7u), TextureService::PageBytes);
