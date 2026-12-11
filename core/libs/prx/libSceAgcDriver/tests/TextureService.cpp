@@ -1418,9 +1418,9 @@ void oneDimensionalArrayTests(const Device& device) {
     Require(value.has_value(), "the 1D-array record was not primed");
     Require(value->fault == 0u, "a 1D read of a 1D-array T# was refused: " + service.Rejection(value->fault).value_or(""));
     Require(value->slot != 0u && service.Owner(key) != nullptr, "a 1D read of a 1D-array T# did not get a texture slot");
-    const auto resolved = resolver->Commit(resolver->Prepare(key));
-    const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(resolved.owner);
-    Require(resolved.view == texture->FirstLayerView() && resolved.view != texture->View(), "the oversized 1D-array descriptor did not select its first-layer view");
+    const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(service.Owner(key));
+    const auto installed = service.ImageSlotView(value->slot);
+    Require(texture != nullptr && installed == texture->FirstLayerView() && installed != texture->View(), "the texture service did not install the first-layer view of the oversized 1D-array descriptor in its slot");
     recorder.Submit();
     recorder.Sync();
     std::cout << "1D array: a 1D read of a 1D-array T# is served from its first layer\n";
