@@ -1,0 +1,5 @@
+# libkernel
+
+## change [write to a pipe without a reader]
+
+- [write to a pipe without a reader](../../../core/libs/prx/libkernel/File/src/Open.cpp) (libkernel) - on Windows, where the host reports `ERROR_NO_DATA`, the call raises guest signal 13 with `SI_KERNEL` before returning, so a handler runs and an ignored one is dropped, but a blocked one pends on the process-wide set `raise` uses and the default action does not end the process, where a payload process on firmware 12.40 kept a blocked one pending on the writing thread. `write`, `sceKernelWrite`, `writev` and `sceKernelWritev` fail with `EPIPE` once the read end is closed and send `SIGPIPE` to the writing thread, as FreeBSD 11.4's [`pipe_write`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/sys_pipe.c#L1062-L1069) and [`dofilewrite`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/kern/sys_generic.c#L597-L601) do and as that console did (`0x80020020` from the SCE forms, `SI_KERNEL`); on Linux the host raises its own `SIGPIPE`, guest signal 13.

@@ -339,6 +339,12 @@ void Check(const Row& row, const std::vector<std::uint32_t>& output) {
         if (row.atomic) {
             const auto init = InitValue(lane);
             const auto old = output[lane * 8u];
+            if (row.target == Target::Shared && row.offset % 4u != 0u) {
+                Require(old == 0u, name + ": lane " + std::to_string(lane) + " returned " + Hex(old) + " from an unaligned atomic, expected 0");
+                const auto left = output[lane * 8u + 1u];
+                Require(left == init, name + ": lane " + std::to_string(lane) + " left " + Hex(left) + " after an unaligned atomic, expected " + Hex(init));
+                continue;
+            }
             Require(old == init, name + ": lane " + std::to_string(lane) + " returned " + Hex(old) + ", expected " + Hex(init));
             const auto expected = Apply(row.op, init, a, CmpValue(lane));
             const auto left = output[lane * 8u + 1u];
@@ -447,6 +453,12 @@ std::vector<Row> Rows() {
     for (const Target target : single) {
         for (std::uint32_t op = 0; op < Atomic32Ops; ++op) {
             rows.push_back(Row{target, true, static_cast<AtomicOp>(op), 32u, 0u, 32u});
+        }
+    }
+    for (const auto op : {AtomicOp::Swap, AtomicOp::Cmpswap, AtomicOp::Add, AtomicOp::Inc}) {
+        for (const std::uint32_t offset : {1u, 2u, 3u, 6u}) {
+            rows.push_back(Row{Target::Shared, true, op, 32u, offset, 32u});
+            rows.push_back(Row{Target::Shared, true, op, 32u, offset, 64u});
         }
     }
     for (const Target target : single) {

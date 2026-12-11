@@ -7,9 +7,6 @@ agcbuild_AcbCopyData_c	diff	the recording passes six of the export's nine argume
 agcbuild_AcbDmaData_a	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded
 agcbuild_AcbDmaData_b	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded
 agcbuild_AcbDmaData_c	diff	the recording passes six of the export's ten arguments; the console's source address and byte count are not recorded
-agcbuild_AcbMemSemaphore_a	throw	the operation argument changes the control word; not modelled
-agcbuild_AcbMemSemaphore_b	throw	the operation argument changes the control word; not modelled
-agcbuild_AcbMemSemaphore_c	throw	the operation argument changes the control word; not modelled
 agcbuild_AcbResetQueue_b	throw	the console returns a packet for instance 2; only the two bundled compatibility-module context descriptors are modelled, and retail instance bounds and state are unknown
 agcbuild_CbBranch_a	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_CbBranch_b	diff	more than six arguments; the console's stack arguments are not known
@@ -39,9 +36,6 @@ agcbuild_DcbDrawIndexIndirect_b	diff	modifier bit 1 adds fields to the second an
 agcbuild_DcbGetLodStats_a	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_DcbGetLodStats_b	diff	more than six arguments; the console's stack arguments are not known
 agcbuild_DcbGetLodStats_c	diff	more than six arguments; the console's stack arguments are not known
-agcbuild_DcbMemSemaphore_a	throw	the operation argument changes the control word; not modelled
-agcbuild_DcbMemSemaphore_b	throw	the operation argument changes the control word; not modelled
-agcbuild_DcbMemSemaphore_c	throw	the operation argument changes the control word; not modelled
 agcbuild_DcbResetQueue_b	diff	the packet differs from the console's; not yet analysed
 agcbuild_DcbWaitRegMem_b	skip	the ninth argument, pollCycles, comes from the caller's stack, which neither the replay nor the measurement sets
 kx_attr_getstack_default	diff	a 1 MiB default stack on purpose, see docs/dev/debt/libkernel.md

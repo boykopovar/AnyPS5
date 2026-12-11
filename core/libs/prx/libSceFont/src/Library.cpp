@@ -467,6 +467,7 @@ int APS5_VABI sceFontDettachDeviceCacheBuffer(FontLibrary library, void** buffer
         lib->iface->dealloc(lib->alloc_ctx, current);
         result = SCE_FONT_OK;
     }
+    lib->flags &= ~1u;
     ReleaseDeviceCache(lib, nullptr);
     ReleaseLibraryLock(lib, previous);
     return result;

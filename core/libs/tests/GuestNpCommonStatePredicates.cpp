@@ -76,11 +76,15 @@ void CheckPartiallyAccessibleTitleSecret() {
     Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previousProtection) != 0,
             "Windows page protection");
     _ZN3sce2np13NpTitleSecret5ClearEv(pages + pageSize - 0x48);
-    for (std::size_t i = 0; i < pageSize; ++i)
-        Require(pages[i] == std::byte{0x5a}, "Windows failed clear preserves accessible page");
+    for (std::size_t i = 0; i < pageSize - 0x40; ++i)
+        Require(pages[i] == std::byte{0x5a}, "Windows failed clear preserves bytes before the target");
+    for (std::size_t i = pageSize - 0x40; i < pageSize; ++i)
+        Require(pages[i] == std::byte{0}, "Windows failed clear writes the accessible prefix");
     DWORD restoredProtection = 0;
     Require(VirtualProtect(pages + pageSize, pageSize, PAGE_READWRITE, &restoredProtection) != 0,
             "Windows page protection restore");
+    for (std::size_t i = 0; i < pageSize; ++i)
+        Require(pages[pageSize + i] == std::byte{0x5a}, "Windows failed clear does not modify protected page");
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0, "Windows page release");
 #elif defined(__linux__)
     const long configuredPageSize = sysconf(_SC_PAGESIZE);
