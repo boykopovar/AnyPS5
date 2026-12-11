@@ -593,6 +593,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--dma-copy-order") {
+            if (AgcDriver::DriverDetail::DrawPipeline::Depth() == 0) {
+                std::puts("skipped HTILE DMA copy order: draws are not pipelined, so no sample can be queued before the copy");
+                return VulkanTestSkipped;
+            }
             ImmediateDmaCopyWaitsForQueuedSample(*device);
             LibcRunShutdown_nid_postfix();
             std::puts("HTILE DMA copy order tests passed");
