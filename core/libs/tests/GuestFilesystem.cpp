@@ -2508,6 +2508,24 @@ int main() {
             Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0);
             Require(fwide_nid_postfix(stream, 0) < 0);
         }
+        {
+            char* line = nullptr;
+            std::size_t capacity = 0;
+            bool wideRejected = false;
+            bool lineRejected = false;
+            try {
+                fgetwc_nid_postfix(stream);
+            } catch (const std::runtime_error&) {
+                wideRejected = true;
+            }
+            try {
+                getdelim_nid_postfix(&line, &capacity, '\n', stream);
+            } catch (const std::runtime_error&) {
+                lineRejected = true;
+            }
+            Require(wideRejected && lineRejected && line == nullptr && capacity == 0);
+            Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0);
+        }
         Require(fclose_nid_postfix(stream) == 0);
         for (const char* mode : {"wb", "ab", "r+b"}) {
             bool rejected = false;
