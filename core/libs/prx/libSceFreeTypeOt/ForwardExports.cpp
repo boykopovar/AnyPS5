@@ -1,4 +1,5 @@
 #include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libSceFreeTypeOt/include/Library.hpp"
 #include "prx/libc/include/general/ExportMacros.hpp"
 
 #if defined(_WIN32)
@@ -54,6 +55,11 @@ int APS5_VABI FT_Done_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary* libra
     return FT_Done_FreeType_nid_postfix(library);
 }
 APS5_EXPORT("dH02CpEEcYk", FT_Done_FreeTypeForward_nid_no_patch);
+
+int APS5_VABI FT_Done_LibraryForward_nid_no_patch(FreeType::GuestLibrary* library) {
+    return FT_Done_Library_nid_postfix(library);
+}
+APS5_EXPORT("1XCz6Gk0Lt4", FT_Done_LibraryForward_nid_no_patch);
 
 void APS5_VABI FT_Done_GlyphForward_nid_no_patch(FreeType::GuestGlyphRec* glyph) {
     return FT_Done_Glyph_nid_postfix(glyph);
