@@ -396,15 +396,21 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     EmitModuleHeader(state, bindings);
     EmitProgram(state);
     state.module.EmitEntryPoint(ExecutionModelForStage(state.program.Resources().stage), state.mainFunc, "main", state.interfaceVariables);
+    std::vector<std::uint32_t> outlined;
+    state.module.ApplyFunctionReplacements();
+    for (const auto& [body, region] : state.outlinedRegions) {
+        if (region.function != 0u) outlined.push_back(region.function);
+    }
+    state.module.AllowInliningSingleCalls(outlined);
     auto words = state.module.Finalize();
     if (info != nullptr) info->keptPastUnreachable.clear();
     if (state.spannedWave) {
         static const bool snapshotLoads = SpannedSnapshotLoadsEnabled(std::getenv("APS5_NO_SPANNED_SNAPSHOT_LOADS"));
         const std::uint32_t snapshotVariables[] = {state.flattenedSrtVariable};
         const auto snapshots = snapshotLoads && state.flattenedSrtVariable != 0u ? std::span<const std::uint32_t>(snapshotVariables) : std::span<const std::uint32_t>();
-        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays)) throw SpannedWaveUnsupported(*reason);
+        if (auto reason = SpannedBarrierInDivergentFlow(words, snapshots, !target.spannedUnreachableStays, outlined)) throw SpannedWaveUnsupported(*reason);
         if (target.spannedUnreachableStays) {
-            if (auto exits = SpannedBarrierInDivergentFlow(words, snapshots)) {
+            if (auto exits = SpannedBarrierInDivergentFlow(words, snapshots, true, outlined)) {
                 if (target.spannedUnreachableVerify) {
                     if (auto stray = SpannedUnreachableOutsideSpecializedSwitch(words)) throw std::runtime_error("APS5_VERIFY_SPANNED_UNREACHABLE_STAYS: a spanned wave kept past an OpUnreachable, but " + *stray);
                 }
