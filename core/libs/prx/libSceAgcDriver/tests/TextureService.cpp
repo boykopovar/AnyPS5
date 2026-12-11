@@ -1113,11 +1113,15 @@ void backingDiscardTests(const Device& device) {
     Require(service.Owner(fixture.Key(0u)) != nullptr, "the test did not create the sampled owner");
     const std::weak_ptr<void> backing = fixture.resolver->FixtureBacking(0u);
     const auto owner = fixture.resolver->ReleaseFixtureOwner(0u);
+    const auto tableBytes = static_cast<std::uint64_t>(fixture.table->Totals().buckets) * Table::BucketBytes;
+    const auto published = fixture.table->Totals().uploads * tableBytes;
     Advance(recorder);
-    Require(recorder.InFlightKeptBytes() == 0u && service.Totals().pinnedBytes == TextureService::PageBytes, "the live entry did not hold its backing charge in the service");
+    Require(recorder.InFlightKeptBytes() == published && service.Totals().pinnedBytes == TextureService::PageBytes, "the live entry did not hold its backing charge in the service");
+    const auto uploadsBefore = fixture.table->Totals().uploads;
     fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
     service.Revalidate(recorder);
-    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == TextureService::PageBytes && recorder.InFlightKeptBytes() == 0u, "retiring the owner used by a batch in flight did not charge the backing once to the open batch");
+    const auto retiring = (fixture.table->Totals().uploads - uploadsBefore) * tableBytes;
+    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == TextureService::PageBytes + retiring && recorder.InFlightKeptBytes() == published, "retiring the owner used by a batch in flight did not charge the backing once to the open batch");
     Recorder::FailNextSubmitsForTest(1u);
     bool failed = false;
     try {
@@ -1127,7 +1131,7 @@ void backingDiscardTests(const Device& device) {
     }
     Recorder::FailNextSubmitsForTest(0u);
     Require(failed, "the injected submit failure did not discard the batch that retired the owner");
-    Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == TextureService::PageBytes, "discarding the retiring batch dropped the backing charge while the batch in flight still holds the backing");
+    Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == published + TextureService::PageBytes, "discarding the retiring batch dropped the backing charge while the batch in flight still holds the backing");
     Require(!owner.expired() && !backing.expired(), "the batch in flight did not keep the retired owner and its backing");
     recorder.Sync();
     recorder.FlushDeferredReleases();
@@ -1151,14 +1155,17 @@ void backingReattachTests(const Device& device) {
     service.Serve(first, recorder);
     recorder.Sync();
     Require(service.Owner(fixture.Key(0u)) != nullptr && service.Totals().pinnedBytes == TextureService::PageBytes, "the first owner did not hold the shared backing charge");
+    const auto tableBytes = static_cast<std::uint64_t>(fixture.table->Totals().buckets) * Table::BucketBytes;
+    const auto uploadsBefore = fixture.table->Totals().uploads;
+    const auto uploaded = [&] { return (fixture.table->Totals().uploads - uploadsBefore) * tableBytes; };
     fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
     service.Revalidate(recorder);
     recorder.Submit();
-    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == TextureService::PageBytes, "retiring the first owner did not move the backing charge to the submitted batch");
+    Require(service.Totals().pinnedBytes == 0u && recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == TextureService::PageBytes + uploaded(), "retiring the first owner did not move the backing charge to the submitted batch");
     const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(1u, 1u))};
     service.Serve(second, recorder);
     Require(service.Owner(fixture.Key(1u)) != nullptr, "the second key did not install its owner");
-    const auto combined = service.Totals().pinnedBytes + recorder.OpenKeptBytes() + recorder.InFlightKeptBytes();
+    const auto combined = service.Totals().pinnedBytes + recorder.OpenKeptBytes() + recorder.InFlightKeptBytes() - uploaded();
     Require(combined == TextureService::PageBytes && service.Totals().pinnedBytes == TextureService::PageBytes, "a backing reattached while its retiring batch is in flight was charged " + std::to_string(combined) + " bytes");
     recorder.Sync();
     recorder.FlushDeferredReleases();
