@@ -68,6 +68,21 @@ alignas(256) constexpr std::array<std::uint32_t, 12> DirectCode{
     0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 18> PairCode{
+    Vop2(0x1au, 1u, 0x82u, 0u),
+    0xf4080100u, 0xfa000000u,
+    0xf4080200u, 0xfa000010u,
+    0xf4080300u, 0xfa000020u,
+    0xbf8cc07fu,
+    0xe0301000u, MubufOperands(2u, 1u),
+    0xe0301000u, MubufOperands(3u, 2u),
+    0xbf8c3f70u,
+    Vop2(0x25u, 2u, 0x103u, 2u),
+    0xe0701000u, MubufOperands(2u, 3u),
+    0xbf810000u,
+    0xbf810000u,
+};
+
 std::uint32_t* Tables = nullptr;
 std::uint32_t* Data = nullptr;
 
@@ -153,6 +168,34 @@ void DirectRound(const std::uint32_t* first, const std::uint32_t* second, const 
     }
 }
 
+void PairRound(std::size_t slot, const std::uint32_t* first, const std::uint32_t* second, const std::string& what) {
+    auto* table = Tables + slot * 64u;
+    std::size_t at = 0;
+    for (const auto& descriptor : {BufferDescriptor(first, BufferBytes), BufferDescriptor(second, BufferBytes), BufferDescriptor(Output(), BufferBytes)}) {
+        std::memcpy(table + at, descriptor.data(), sizeof(descriptor));
+        at += descriptor.size();
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(table), 64u);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) Output()[lane] = Unwritten;
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output()), BufferBytes);
+    const auto codeAddress = reinterpret_cast<std::uintptr_t>(PairCode.data());
+    const auto address = reinterpret_cast<std::uintptr_t>(table);
+    std::vector<std::uint32_t> words{
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(codeAddress >> 8u), static_cast<std::uint32_t>(codeAddress >> 40u),
+        0xc0037600u, 0x207u, Lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 2u << 1u,
+        0xc0027600u, 0x240u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u),
+        0xc0031500u, 1u, 1u, 1u, 0x8041u,
+    };
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitAcb(ComputeQueue, &packet) == 0, what + ": submission failed");
+    Await(what);
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const auto expected = first[lane] + second[lane];
+        check(Output()[lane] == expected, what + ": lane " + std::to_string(lane) + " is " + std::to_string(Output()[lane]) + ", expected " + std::to_string(expected));
+    }
+}
+
 void Round(const std::uint32_t* table, const std::uint32_t* input, const std::string& what) {
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Output()[lane] = Unwritten;
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output()), BufferBytes);
@@ -186,6 +229,10 @@ int main() {
         direct.shader_size = sizeof(DirectCode);
         direct.code = DirectCode.data();
         AgcDriverRegisterShader_nid_postfix(&direct);
+        Shader pair = shader;
+        pair.shader_size = sizeof(PairCode);
+        pair.code = PairCode.data();
+        AgcDriverRegisterShader_nid_postfix(&pair);
 
         Tables = NewBlock();
         Data = NewBlock();
@@ -217,6 +264,14 @@ int main() {
         check(together == shared + 1, "two user-data inputs moved together were not served by a relocated entry");
         DirectRound(InputA(), InputC(), "one user-data input kept and the other moved");
         check(AgcDriver::DriverDetail::DispatchRelocationsMade() == together, "inputs that shared a buffer in every earlier dispatch were relocated onto two buffers");
+
+        PairRound(4, InputA(), InputA(), "both table inputs on one buffer");
+        const auto tableShared = AgcDriver::DriverDetail::DispatchRelocationsMade();
+        PairRound(5, InputB(), InputB(), "the table moved with both inputs moved to one other buffer");
+        const auto tableTogether = AgcDriver::DriverDetail::DispatchRelocationsMade();
+        check(tableTogether == tableShared + 1, "two table inputs moved together were not served by a relocated entry");
+        PairRound(6, InputC(), InputA(), "the table moved with one input moved and the other kept");
+        check(AgcDriver::DriverDetail::DispatchRelocationsMade() == tableTogether, "table inputs that shared a buffer in every earlier dispatch were relocated onto two buffers");
 
         std::printf("dispatch relocation: %llu dispatches served by relocated entries\n", static_cast<unsigned long long>(AgcDriver::DriverDetail::DispatchRelocationsMade() - first));
         LibcRunShutdown_nid_postfix();

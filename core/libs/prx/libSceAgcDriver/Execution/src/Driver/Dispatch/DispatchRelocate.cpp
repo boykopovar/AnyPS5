@@ -94,6 +94,11 @@ bool Driver::dispatchRelocationEnabled() {
 
 void Driver::learnDispatchRelocation(std::uint64_t identity, std::uint64_t key, const DispatchVariant& variant, std::span<const std::uint32_t> userData) {
     if (variant.compiled == nullptr || variant.linking != nullptr || variant.memory != nullptr) return;
+    addDispatchDonor(identity, key, userData);
+    ++dispatchRelocationCounters.learned;
+}
+
+void Driver::addDispatchDonor(std::uint64_t identity, std::uint64_t key, std::span<const std::uint32_t> userData) {
     if (dispatchDonors.size() >= MaxDonorPrograms && !dispatchDonors.contains(identity)) {
         dispatchRelocationCounters.evicted += dispatchDonors.size();
         dispatchDonors.clear();
@@ -102,7 +107,6 @@ void Driver::learnDispatchRelocation(std::uint64_t identity, std::uint64_t key, 
     std::erase_if(donors, [&](const DispatchDonor& donor) { return donor.key == key; });
     donors.insert(donors.begin(), {key, std::vector<std::uint32_t>(userData.begin(), userData.end())});
     if (donors.size() > MaxDonorsPerProgram) donors.pop_back();
-    ++dispatchRelocationCounters.learned;
 }
 
 std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant& donor, std::span<const DispatchUserMove> moves, std::span<const DispatchDescriptorMove> userDescriptors, DispatchRelocationCounters& counters) {
@@ -204,6 +208,19 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
             continue;
         }
         if (!compare(run, shift->delta, true)) return nullptr;
+    }
+    for (std::size_t run = 0; run < copy->runs.size() && !descriptors.empty(); ++run) {
+        const auto count = static_cast<std::size_t>((donor.runs[run].second - donor.runs[run].first) / sizeof(std::uint32_t));
+        const std::span<const std::uint32_t> was(donor.words.data() + offsets[run], count);
+        const std::span<const std::uint32_t> now(copy->words.data() + offsets[run], count);
+        for (std::size_t at = 0; at + DescriptorWords <= count; ++at) {
+            const auto kept = std::any_of(descriptors.begin(), descriptors.end(), [&](const auto& pair) {
+                return std::equal(pair.first.begin(), pair.first.end(), was.begin() + static_cast<std::ptrdiff_t>(at)) && std::equal(pair.first.begin(), pair.first.end(), now.begin() + static_cast<std::ptrdiff_t>(at));
+            });
+            if (!kept) continue;
+            ++counters.descriptorSplit;
+            return nullptr;
+        }
     }
     if (!descriptors.empty() && UsesAddressTables(*donor.compiled)) {
         ++counters.descriptorChanged;
@@ -360,9 +377,7 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
     dispatchOrder.push_front(key);
     relocated->order = dispatchOrder.begin();
     dispatchCache.emplace(key, std::move(relocated));
-    auto& donors = dispatchDonors[identity];
-    donors.insert(donors.begin(), {key, std::vector<std::uint32_t>(userData.begin(), userData.end())});
-    if (donors.size() > MaxDonorsPerProgram) donors.pop_back();
+    addDispatchDonor(identity, key, userData);
     while (dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes())) {
         eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
         ++dispatchCacheEvictions;

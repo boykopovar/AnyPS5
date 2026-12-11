@@ -274,6 +274,7 @@ private:
     void reportDrawRelocation();
     static bool dispatchRelocationEnabled();
     void learnDispatchRelocation(std::uint64_t identity, std::uint64_t key, const DispatchVariant& variant, std::span<const std::uint32_t> userData);
+    void addDispatchDonor(std::uint64_t identity, std::uint64_t key, std::span<const std::uint32_t> userData);
     static std::shared_ptr<DispatchVariant> relocatedVariant(const DispatchVariant& donor, std::span<const DispatchUserMove> moves, std::span<const DispatchDescriptorMove> userDescriptors, DispatchRelocationCounters& counters);
     void relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, std::span<const std::uint32_t> userData);
     void reportDispatchRelocation();
