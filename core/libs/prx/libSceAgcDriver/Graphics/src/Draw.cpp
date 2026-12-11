@@ -1920,6 +1920,7 @@ struct DrawPlan {
     bool candidate = false;
     bool keyed = false;
     const ResourceCache::Key* contentKey = nullptr;
+    RenderOverride renderOverride;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
 
@@ -1948,9 +1949,14 @@ bool KeyForDevice(const std::vector<std::uint32_t>& key, VkDevice device) {
 void applyRenderOverride(State& state, const RenderOverride& renderOverride) {
     if (renderOverride.disableCull) state.cullMode = VK_CULL_MODE_NONE;
     if (renderOverride.disableDepthTest) state.depthTest = false;
+    if (renderOverride.forceDepthWrite) state.depthWrite = true;
     if (renderOverride.disableBlend) {
         for (auto& blend : state.blends) blend.blendEnable = VK_FALSE;
     }
+}
+
+bool sameDrawOverride(const RenderOverride& left, const RenderOverride& right) {
+    return left.disableCull == right.disableCull && left.disableDepthTest == right.disableDepthTest && left.forceDepthWrite == right.forceDepthWrite && left.disableBlend == right.disableBlend;
 }
 
 void planVertexInput(const Context& context, std::span<const CompiledShader> shaders, VertexInputLayout& built, std::shared_ptr<const VertexInputLayout>& retained) {
@@ -1962,6 +1968,7 @@ void planVertexInput(const Context& context, std::span<const CompiledShader> sha
 
 DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawRecipe* recipe, DrawOutcome& outcome, DrawTimer& timer, const std::vector<std::uint32_t>* earlyKey = nullptr, ResourceCache::Key* scratchKey = nullptr, bool deferKey = false) {
     DrawPlan plan;
+    plan.renderOverride = CurrentRenderOverride();
     APS5_LOG_OUT_DEBUG("Draw indices=%u instances=%u indexSize=%u flags=%u indexAddress=0x%llx", draw.indexCount, draw.instanceCount, draw.indexSize, draw.flags, static_cast<unsigned long long>(draw.indexAddress));
     APS5_LOG_OUT_DEBUG("State colorTarget=%u render=%ux%u colorAddress=0x%llx colorBytes=%llu colorExtent=%ux%u", state.hasColorTarget ? 1u : 0u, state.renderExtent.width, state.renderExtent.height, static_cast<unsigned long long>(state.color.address), static_cast<unsigned long long>(state.color.bytes), state.color.extent.width, state.color.extent.height);
     APS5_LOG_OUT_DEBUG("Viewport x=%f y=%f w=%f h=%f minDepth=%f maxDepth=%f", state.viewport.x, state.viewport.y, state.viewport.width, state.viewport.height, state.viewport.minDepth, state.viewport.maxDepth);
@@ -2029,9 +2036,9 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
     ValidateViewport(context, state.viewport);
     for (const auto& viewport : state.extraViewports) ValidateViewport(context, viewport);
     ValidateDepthBounds(context, state);
-    if (const auto renderOverride = CurrentRenderOverride(); renderOverride.ChangesDrawState()) {
+    if (plan.renderOverride.ChangesDrawState()) {
         auto overridden = state;
-        applyRenderOverride(overridden, renderOverride);
+        applyRenderOverride(overridden, plan.renderOverride);
         ValidateSampleMask(context, overridden, shaders);
     } else {
         ValidateSampleMask(context, state, shaders);
@@ -2124,7 +2131,7 @@ const PreparedDraw* preparedFor(const Context& context, const PreparedDraw* prep
 
 const DrawPlan& takePlan(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const PreparedDraw* prepared, std::optional<DrawPlan>& inlinePlan, DrawOutcome& outcome, DrawTimer& timer) {
     auto& counters = preparedDrawCounters();
-    if (prepared != nullptr && prepared->plan.has_value()) {
+    if (prepared != nullptr && prepared->plan.has_value() && sameDrawOverride(prepared->plan->renderOverride, CurrentRenderOverride())) {
         counters.used.Add();
         static const bool verifyKey = std::getenv("APS5_VERIFY_EARLY_DRAW_KEY") != nullptr;
         if (verifyKey && prepared->plan->contentKey != nullptr) Require(*prepared->plan->contentKey == drawContentKey(context, state, draw, shaders), "the draw resource key made before the commit differs from the commit's");
@@ -5095,7 +5102,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
         masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
     }
-    const auto renderOverride = CurrentRenderOverride();
+    const auto& renderOverride = plan.renderOverride;
     const State& baseState = masked.has_value() ? *masked : state;
     std::optional<State> overriddenState;
     const State* pipelineSource = &baseState;
