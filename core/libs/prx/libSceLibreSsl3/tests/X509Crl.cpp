@@ -4,6 +4,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -34,11 +35,19 @@ namespace {
 
 using Bytes = std::vector<unsigned char>;
 
+constexpr int NestedAsn1Error = 58;
 constexpr int MallocFailure = 65;
 constexpr int AuxError = 100;
 
 std::unordered_map<void*, std::size_t> allocations;
 int allocationsUntilFailure = -1;
+
+struct GeneralNameAllocationProbe {
+    std::vector<std::uintptr_t> matches;
+    std::size_t failAt = 0;
+};
+
+GeneralNameAllocationProbe* generalNameAllocationProbe = nullptr;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -69,10 +78,12 @@ void RequireInvalidArgument(Callable call, std::source_location location = std::
 }
 
 template <typename Callable>
-void RequireNotImplemented(Callable call, std::source_location location = std::source_location::current()) {
+void RequireNotImplemented(Callable call, std::string_view expected = {},
+    std::source_location location = std::source_location::current()) {
     try {
         call();
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        Require(expected.empty() || std::string_view(error.what()) == expected, location);
         return;
     }
     Require(false, location);
@@ -97,6 +108,11 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
 }
 
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
+    auto* const probe = count == 1 && size == sizeof(LibreSslGeneralName) ? generalNameAllocationProbe : nullptr;
+    if (probe && probe->matches.size() + 1 == probe->failAt) {
+        probe->matches.push_back(0);
+        return nullptr;
+    }
     if (allocationsUntilFailure == 0) {
         allocationsUntilFailure = -1;
         return nullptr;
@@ -105,6 +121,7 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
     void* result = std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
     Require(result != nullptr);
     allocations.emplace(result, count * size);
+    if (probe) probe->matches.push_back(reinterpret_cast<std::uintptr_t>(result));
     return result;
 }
 
@@ -1116,7 +1133,8 @@ Bytes SingleEntryCrl(const Bytes& entry) {
 void TestCertificateIssuerUnsupportedForms() {
     const Bytes dnsnameDer = SingleEntryCrl(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
         Extension({0x55, 0x1d, 0x1d}, true, Sequence({Tlv(0x82, Ascii("example.test"))}))));
-    RequireNotImplemented([&] { Parse(dnsnameDer); });
+    constexpr std::string_view UnsupportedName = "X509_CRL certificateIssuer: GeneralName form not implemented";
+    RequireNotImplemented([&] { Parse(dnsnameDer); }, UnsupportedName);
     Require(allocations.empty());
     DrainErrors();
 
@@ -1127,7 +1145,7 @@ void TestCertificateIssuerUnsupportedForms() {
             RevokedEntryWithExtensions(Bytes{0x02}, Extension({0x55, 0x1d, 0x1d}, true, Sequence({Tlv(0x82, Ascii("example.test"))}))),
         })),
     }));
-    RequireNotImplemented([&] { Parse(secondEntryDnsname); });
+    RequireNotImplemented([&] { Parse(secondEntryDnsname); }, UnsupportedName);
     Require(allocations.empty());
     DrainErrors();
 
@@ -1464,6 +1482,35 @@ void RequireAuxiliaryAllocationFailures(const Bytes& der, bool allowSilentReason
     Require(invalid);
     Require(sawMallocFailure);
     Require(auxErrors == expectedAuxErrors);
+    Require(allocations.empty());
+}
+
+void TestCertificateIssuerGeneralNameAllocationFailure() {
+    const Bytes der = SingleEntryCrl(RevokedEntryWithExtensions(Bytes{0x01}, CertificateIssuerExtension("Other CA")));
+    GeneralNameAllocationProbe successful{};
+    generalNameAllocationProbe = &successful;
+    LibreSsl3X509Crl* crl = Parse(der);
+    generalNameAllocationProbe = nullptr;
+    Require(crl != nullptr && crl->flags == 0);
+    const auto* names = RevokedEntryAt(crl, 0)->issuer;
+    Require(names != nullptr && names->num == 1 && names->data != nullptr);
+    const auto address = reinterpret_cast<std::uintptr_t>(names->data[0]);
+    const auto found = std::find(successful.matches.rbegin(), successful.matches.rend(), address);
+    Require(found != successful.matches.rend());
+    const auto failAt = static_cast<std::size_t>(successful.matches.rend() - found);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    RequireQueue({});
+
+    GeneralNameAllocationProbe failed{.failAt = failAt};
+    generalNameAllocationProbe = &failed;
+    crl = Parse(der);
+    generalNameAllocationProbe = nullptr;
+    Require(failed.matches.size() >= failAt && failed.matches[failAt - 1] == 0);
+    Require(crl != nullptr && crl->flags == 0x80);
+    Require(crl->issuers == nullptr && RevokedEntryAt(crl, 0)->issuer == nullptr);
+    RequireQueue({MallocFailure, NestedAsn1Error, NestedAsn1Error});
+    FreeCrlValue(crl);
     Require(allocations.empty());
 }
 
@@ -2462,6 +2509,7 @@ int main() {
     TestCertificateIssuerUnsupportedForms();
     TestCertificateIssuerInvalidMiddle();
     TestFiveNamesOneEntry();
+    TestCertificateIssuerGeneralNameAllocationFailure();
     TestCertificateIssuerAllocationFailures();
     TestTrailingData();
     TestMalformed();
