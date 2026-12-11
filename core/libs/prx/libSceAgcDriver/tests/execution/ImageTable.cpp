@@ -4319,6 +4319,9 @@ void RunLazyAliasWrite(AgcDriver::VulkanDevice& device) {
     Require(warm.serves > cold.serves && warm.missesResolved > cold.missesResolved && warm.created > cold.created,
         "lazy alias write: draw N did not sample a key resolved from a GPU miss");
 
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto observed = AgcDriver::GuestMemory::ThreadCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uint64_t>(first), Bytes));
     static_cast<void>(write(second, 1u));
     Require(std::memcmp(first, second, Bytes) == 0, "lazy alias write: the write did not reach the sampled guest view");
     draw();
@@ -4328,6 +4331,7 @@ void RunLazyAliasWrite(AgcDriver::VulkanDevice& device) {
             beforePresent.missesResolved == warm.missesResolved,
         "lazy alias write: draw N+1 did not reuse the warm key within the frame");
 
+    Require(AgcDriver::GuestMemory::ThreadCollectEpoch() == observed, "lazy alias write: the collection of the sampled view made before the alias write left the presenting thread's collect epoch");
     device.BindlessPresentWait();
     Require(service->Totals().stale > beforePresent.stale, "lazy alias write: present did not revalidate the changed texture");
     draw();
