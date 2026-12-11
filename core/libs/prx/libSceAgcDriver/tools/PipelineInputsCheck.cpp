@@ -1,6 +1,7 @@
 #include "PipelineInputsCheck.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include <algorithm>
@@ -8,6 +9,8 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace AgcDriver::Tools {
 
@@ -34,9 +37,28 @@ private:
 DecodedPipelineInput DecodePipelineInput(const Graphics::PipelineInputRequest& input) {
     auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
     if (decoded.request.shader.stage != input.stage) throw std::invalid_argument("the recorded shader stage differs from the serialized request");
+    const auto& current = Graphics::CurrentPipelineInputSwitches();
+    if (input.switches != current) {
+        const auto value = [](const Graphics::PipelineInputSwitches& switches, const std::string& name) {
+            const auto found = std::ranges::find(switches, name, &std::pair<std::string, std::string>::first);
+            return found == switches.end() ? std::string("unset") : "'" + found->second + "'";
+        };
+        auto names = input.switches;
+        names.insert(names.end(), current.begin(), current.end());
+        for (const auto& [name, ignored] : names) {
+            const auto recorded = value(input.switches, name);
+            const auto here = value(current, name);
+            if (recorded != here) throw std::invalid_argument("incompatible: translation switch " + name + " was " + recorded + " when the input was recorded and is " + here + " here");
+        }
+        throw std::invalid_argument("incompatible: the recorded translation switches differ from this process's");
+    }
     bool gcnGuestShaders = false;
     if (auto error = Graphics::ApplyPipelineInputTarget(input.target, decoded.request.target, gcnGuestShaders); !error.empty()) {
         throw std::invalid_argument(std::move(error));
+    }
+    if (gcnGuestShaders != ShaderRecompiler::GcnGuestShaders()) {
+        throw std::invalid_argument(std::string("incompatible: target gcnGuestShaders was ") + (gcnGuestShaders ? "1" : "0") +
+            " when the input was recorded and is " + (ShaderRecompiler::GcnGuestShaders() ? "1" : "0") + " here");
     }
     if (auto error = Graphics::ApplyPipelineInputContext(input.context, decoded.request.context); !error.empty()) {
         throw std::invalid_argument(std::move(error));
@@ -68,7 +90,7 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     std::map<Graphics::PipelineInputId, ShaderRecompiler::PipelineIdentity> computeRequests;
     const auto store = Graphics::ReadPipelineInputs(options.inputs, [&](const Graphics::PipelineInputRequest& request) {
         if (request.stage != ShaderRecompiler::ShaderStage::Compute || request.sourceVersion != journal->sourceVersion ||
-            request.output.Empty() || request.id != Graphics::PipelineRequestInputId(request)) return;
+            request.output.Empty()) return;
         try {
             auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
             bool gcnGuestShaders = false;
@@ -86,8 +108,7 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> covered;
     for (const auto& compute : store.compute) {
         const auto request = computeRequests.find(compute.request);
-        if (request != computeRequests.end() && request->second == compute.output &&
-            compute.id == Graphics::ComputePipelineInputId(compute.request)) {
+        if (request != computeRequests.end() && request->second == compute.output) {
             covered.emplace(compute.output, compute.pushConstants);
         }
     }

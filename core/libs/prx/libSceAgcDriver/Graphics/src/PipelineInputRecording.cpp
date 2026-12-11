@@ -50,7 +50,7 @@ constexpr std::array<std::string_view, 19> NeutralSwitches{
 
 }
 
-const PipelineInputSwitches& PipelineInputCurrentSwitches() {
+const PipelineInputSwitches& CurrentPipelineInputSwitches() {
     static const auto switches = [] {
         PipelineInputSwitches found;
         const auto add = [&](std::string_view name) {
@@ -90,6 +90,7 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
         std::optional<std::filesystem::file_time_type> stamp;
         std::uint64_t size = 0;
         std::uint64_t validBytes = 0;
+        const char* rejected = nullptr;
     };
     static Index& index = *new Index;
     static const auto maxBytes = std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
@@ -98,17 +99,23 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
     const bool present = std::filesystem::exists(path);
     const auto size = present ? std::filesystem::file_size(path) : 0;
     const auto stamp = present ? std::optional(std::filesystem::last_write_time(path)) : std::nullopt;
+    if (index.rejected && index.size == size && index.stamp == stamp) throw std::runtime_error(index.rejected);
     if (index.size != size || index.stamp != stamp) {
         Index current;
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
             current.requests.emplace(entry.id, entry.stage, entry.sourceVersion);
         });
+        const auto reject = [&](const char* reason) {
+            index = Index{};
+            index.size = size;
+            index.stamp = stamp;
+            index.rejected = reason;
+            throw std::runtime_error(reason);
+        };
         if (previous.present && !previous.headerValid && !previous.repairableHeader) {
-            throw std::runtime_error("could not read a compatible pipeline input store");
+            reject("could not read a compatible pipeline input store");
         }
-        if (previous.recordErrors) {
-            throw std::runtime_error("the pipeline input store contains incompatible or malformed records");
-        }
+        if (previous.recordErrors) reject("the pipeline input store contains incompatible or malformed records");
         for (const auto& entry : previous.compute) current.compute.emplace(entry.id, entry.output, entry.pushConstants);
         current.size = size;
         current.validBytes = previous.validBytes;
@@ -178,7 +185,7 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
         request.context.memory = memory;
         PipelineInputRequest input;
         input.stage = request.shader.stage;
-        input.switches = PipelineInputCurrentSwitches();
+        input.switches = CurrentPipelineInputSwitches();
         input.target = PipelineInputTargetFields(request.target);
         input.context = PipelineInputContextFields(request.context);
         if (capture) {

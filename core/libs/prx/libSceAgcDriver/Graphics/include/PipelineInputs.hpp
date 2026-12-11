@@ -99,8 +99,8 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ReadPipelineInputRequestBody(const std::filesystem::path& path, const PipelineInputRequest& request);
 
 [[nodiscard]] bool PipelineInputsEnabled();
-[[nodiscard]] const PipelineInputSwitches& PipelineInputCurrentSwitches();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();
+[[nodiscard]] const PipelineInputSwitches& CurrentPipelineInputSwitches();
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
 void FlushPipelineInputs();
