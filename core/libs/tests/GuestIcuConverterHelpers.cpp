@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "unicode/ucnv.h"
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +23,9 @@
 #endif
 
 namespace {
+
+static_assert(std::is_same_v<decltype(&ucnv_enableCleanup_nid_postfix), void (APS5_VABI*)()>);
+static_assert(std::is_same_v<decltype(&ucnv_flushCache_nid_postfix), std::int32_t (APS5_VABI*)()>);
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -89,6 +94,33 @@ UConverter* AcquireDefaultConverter() {
     auto* converter = u_getDefaultConverter_nid_postfix(&status);
     Require(converter && status <= 0, "acquire the configured default converter");
     return converter;
+}
+
+void ConverterCache() {
+    ucnv_enableCleanup_nid_postfix();
+    Require(ucnv_flushCache_nid_postfix() == 0, "empty converter cache reports no shared tables removed");
+
+    auto* checkedOut = AcquireDefaultConverter();
+    const auto expectedType = ucnv_getType(checkedOut);
+    auto* idle = AcquireDefaultConverter();
+    u_releaseDefaultConverter_nid_postfix(idle);
+    ucnv_enableCleanup_nid_postfix();
+
+    std::int32_t status = U_ILLEGAL_ARGUMENT_ERROR;
+    auto* cached = u_getDefaultConverter_nid_postfix(&status);
+    Require(cached == idle && status == U_ILLEGAL_ARGUMENT_ERROR, "cleanup registration preserves the idle converter");
+    u_releaseDefaultConverter_nid_postfix(cached);
+
+    Require(ucnv_flushCache_nid_postfix() == 0, "checked-out converter retains its shared data");
+    Require(!u_getDefaultConverter_nid_postfix(&status) && status == U_ILLEGAL_ARGUMENT_ERROR,
+            "cache flush discards the idle converter");
+    Require(ucnv_getType(checkedOut) == expectedType, "checked-out converter remains usable");
+    u_releaseDefaultConverter_nid_postfix(checkedOut);
+    auto* reopened = AcquireDefaultConverter();
+    Require(ucnv_getType(reopened) == expectedType, "default converter can be reacquired");
+    u_releaseDefaultConverter_nid_postfix(reopened);
+    ucnv_flushCache_nid_postfix();
+    Require(ucnv_flushCache_nid_postfix() == 0, "repeated flush reports an empty cache");
 }
 
 void DefaultConverterNames() {
@@ -327,13 +359,14 @@ void Signatures() {
 template<class TCall>
 void RequiresRuntimeErrorKeepingErrno(TCall call, const char* message) {
     errno = 71;
-    bool threw = false;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
     }
-    Require(threw && errno == 71, message);
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
 }
 
 void SignatureGuestPointers() {
@@ -567,6 +600,7 @@ void NameMatchingGuestPointers() {
 }
 
 int main() {
+    ConverterCache();
     DefaultConverterLifecycle();
     DefaultConverterNames();
     DefaultEncodingCopies();
