@@ -5,6 +5,7 @@
 #include "BindlessImageAbi.hpp"
 #include "PipelineSpecialization.hpp"
 #include "ImageOverwrite.hpp"
+#include "StoreWindow.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include <algorithm>
 #include <array>
@@ -990,6 +991,7 @@ struct ShaderInvocation {
     std::uint64_t imageTableShader = 0;
     std::uint32_t imageTableFaults = 0;
     std::vector<BindlessImageAbi::TableRegistration> bindlessTables;
+    StoreTablesSnapshot storeTables;
 };
 
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the

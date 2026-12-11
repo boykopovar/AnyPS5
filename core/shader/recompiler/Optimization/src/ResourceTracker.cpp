@@ -106,7 +106,21 @@ std::uint32_t possibleU32BitsDepth(const IrValue* value, std::uint32_t depth) {
             const IrValue* shift = value->Argument(1)->Resolve();
             return shift->HasImmediate() && shift->Type() == IrType::U32 ? possibleU32BitsDepth(value->Argument(0), depth - 1u) << (shift->ImmediateU32() & 31u) : std::numeric_limits<std::uint32_t>::max();
         }
+        case IrOpcode::ShiftRightLogical32:
+        case IrOpcode::IShiftRightLogical32: {
+            if (value->ArgumentCount() < 2u) return std::numeric_limits<std::uint32_t>::max();
+            const IrValue* shift = value->Argument(1)->Resolve();
+            return shift->HasImmediate() && shift->Type() == IrType::U32 ? possibleU32BitsDepth(value->Argument(0), depth - 1u) >> (shift->ImmediateU32() & 31u) : std::numeric_limits<std::uint32_t>::max();
+        }
+        case IrOpcode::BitFieldUExtract: {
+            if (value->ArgumentCount() < 3u) return std::numeric_limits<std::uint32_t>::max();
+            const IrValue* count = value->Argument(2)->Resolve();
+            if (!count->HasImmediate() || count->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
+            const auto width = count->ImmediateU32();
+            return width < 32u ? (std::uint32_t{1} << width) - 1u : std::numeric_limits<std::uint32_t>::max();
+        }
         case IrOpcode::ReadFirstLane:
+        case IrOpcode::ReadLane:
             return value->ArgumentCount() >= 1u ? possibleU32BitsDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::SelectU32:
             return value->ArgumentCount() == 3u ? (possibleU32BitsDepth(value->Argument(1), depth - 1u) | possibleU32BitsDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
@@ -119,7 +133,7 @@ std::uint32_t possibleU32Bits(const IrValue* value) {
     return possibleU32BitsDepth(value, 8u);
 }
 
-std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
+std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth, std::uint32_t findBitUpper, bool tightenJoin) {
     value = value->Resolve();
     if (value->HasImmediate()) {
         return value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max();
@@ -128,44 +142,68 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
     const auto add = [](std::uint32_t left, std::uint32_t right) {
         return left > std::numeric_limits<std::uint32_t>::max() - right ? std::numeric_limits<std::uint32_t>::max() : left + right;
     };
+    const auto join = [tightenJoin](std::uint32_t left, std::uint32_t right) {
+        return tightenJoin ? std::max(left, right) : (left | right);
+    };
     switch (value->Opcode()) {
         case IrOpcode::BitwiseAnd32:
-            return std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u, findBitUpper, tightenJoin));
         case IrOpcode::BitwiseOr32:
-            return add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u, findBitUpper, tightenJoin));
         case IrOpcode::ShiftLeftLogical32: {
             const IrValue* shift = value->Argument(1)->Resolve();
             if (!shift->HasImmediate() || shift->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
             const auto bits = shift->ImmediateU32() & 31u;
-            const auto upper = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto upper = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin);
             return bits != 0u && upper > (std::numeric_limits<std::uint32_t>::max() >> bits) ? std::numeric_limits<std::uint32_t>::max() : upper << bits;
         }
+        case IrOpcode::ShiftRightLogical32:
+        case IrOpcode::IShiftRightLogical32: {
+            if (value->ArgumentCount() < 2u) return std::numeric_limits<std::uint32_t>::max();
+            const IrValue* shift = value->Argument(1)->Resolve();
+            if (!shift->HasImmediate() || shift->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
+            return possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin) >> (shift->ImmediateU32() & 31u);
+        }
+        case IrOpcode::BitFieldUExtract: {
+            if (value->ArgumentCount() < 3u) return std::numeric_limits<std::uint32_t>::max();
+            const IrValue* count = value->Argument(2)->Resolve();
+            if (!count->HasImmediate() || count->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
+            const auto width = count->ImmediateU32();
+            return width < 32u ? (std::uint32_t{1} << width) - 1u : std::numeric_limits<std::uint32_t>::max();
+        }
         case IrOpcode::ReadFirstLane:
-            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
+        case IrOpcode::ReadLane:
+            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::SelectU32:
-            return value->ArgumentCount() == 3u ? (possibleU32UpperBoundDepth(value->Argument(1), depth - 1u) | possibleU32UpperBoundDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 3u ? join(possibleU32UpperBoundDepth(value->Argument(1), depth - 1u, findBitUpper, tightenJoin), possibleU32UpperBoundDepth(value->Argument(2), depth - 1u, findBitUpper, tightenJoin)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::UMin32:
-            return value->ArgumentCount() == 2u ? std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u, findBitUpper, tightenJoin)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::UMax32:
-            return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u, findBitUpper, tightenJoin)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::IAdd32:
-            return value->ArgumentCount() == 2u ? add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u, findBitUpper, tightenJoin), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u, findBitUpper, tightenJoin)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::Phi: {
             std::uint32_t upper = 0;
-            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
+            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper = join(upper, possibleU32UpperBoundDepth(value->Argument(index), depth - 1u, findBitUpper, tightenJoin));
             return upper;
         }
         case IrOpcode::FindILsb32:
         case IrOpcode::FindUMsb32:
-            return 31u;
+            return findBitUpper;
         default:
             return std::numeric_limits<std::uint32_t>::max();
     }
 }
 
 std::uint32_t possibleU32UpperBound(const IrValue* value) {
-    return possibleU32UpperBoundDepth(value, 8u);
+    return possibleU32UpperBoundDepth(value, 8u, 31u, false);
 }
+
+std::uint32_t storeU32UpperBound(const IrValue* value) {
+    return possibleU32UpperBoundDepth(value, 8u, StoreTableUnbounded, true);
+}
+
+constexpr std::uint32_t MaxFormatBytes = 16u;
 
 std::uint32_t byteExtent(const MemoryInfo& memory) {
     const auto bytes = std::max((memory.dataBits + 7u) / 8u, 1u);
@@ -254,6 +292,10 @@ public:
             const IrValue* inst = value->Resolve();
             return std::ranges::find(m_tablePlanningReads, inst) != m_tablePlanningReads.end();
         });
+        m_program.Resources().storesBounded = m_storeMiss == StoreTableMiss::None && !m_storeTables.empty();
+        m_program.Resources().storeMiss = m_storeMiss == StoreTableMiss::None && m_storeTables.empty() ? StoreTableMiss::NoStores : m_storeMiss;
+        m_program.Resources().storeMissPc = m_storeMissPc;
+        m_program.Resources().storeTables = std::move(m_storeTables);
         m_program.Resources().descriptorSources = std::move(m_sources);
         m_program.Resources().info = std::move(m_info);
         m_program.Resources().resourceTrackingComplete = true;
@@ -607,12 +649,12 @@ private:
         return true;
     }
 
-    bool MatchAffineOffset(IrValue* value, IrValue*& key, std::uint32_t& stride, std::uint32_t& addend) const {
+    bool MatchAffineOffset(IrValue* value, IrValue*& key, std::uint32_t& stride, std::uint32_t& addend, bool stripInactive = true) const {
         value = value->Resolve();
         if (value->Opcode() == IrOpcode::ReadFirstLane && value->ArgumentCount() == 2u) {
             const auto* activeMask = value->Argument(1)->Resolve();
             value = value->Argument(0)->Resolve();
-            while (value->Opcode() == IrOpcode::SelectU32 && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), activeMask, value->Argument(0))) {
+            while (stripInactive && value->Opcode() == IrOpcode::SelectU32 && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), activeMask, value->Argument(0))) {
                 value = value->Argument(1)->Resolve();
             }
         }
@@ -2930,12 +2972,390 @@ private:
             AddMemoryPatch(memoryIndex, resource, 0u, false);
             memory.gpuDescriptor = false;
             m_info.usesFaultBuffer = m_info.usesFaultBuffer || access == BufferAccess::Atomic;
+            if (access == BufferAccess::Atomic) {
+                StoreTable table = StoreBounds(inst, memory);
+                table.source = source;
+                table.direct = true;
+                table.maxKey = 0u;
+                AddStoreTable(table);
+            }
             return true;
         }
         memory.gpuDescriptor = true;
         m_info.usesDma = true;
         m_info.bdaWrites = m_info.bdaWrites || access == BufferAccess::Write || access == BufferAccess::Atomic;
+        if (access == BufferAccess::Write || access == BufferAccess::Atomic) {
+            StoreTableMiss miss = StoreTableMiss::None;
+            std::vector<StoreTable> tables;
+            if (MatchStoreTables(inst, memory, tables, miss)) {
+                for (const auto& table : tables) AddStoreTable(table);
+            } else {
+                NoteStoreMiss(miss, inst.Flags<MemoryFlags>().pc);
+            }
+        }
         return true;
+    }
+
+    void NoteStoreMiss(StoreTableMiss miss, std::uint32_t pc) {
+        if (m_storeMiss != StoreTableMiss::None && m_storeMissPc <= pc) return;
+        m_storeMiss = miss;
+        m_storeMissPc = pc;
+    }
+
+    StoreTable StoreBounds(const IrValue& inst, const MemoryInfo& memory) const {
+        const auto add = [](std::uint32_t left, std::uint32_t right) {
+            return left > StoreTableUnbounded - right ? StoreTableUnbounded : left + right;
+        };
+        StoreTable table;
+        table.pc = inst.Flags<MemoryFlags>().pc;
+        table.maxIndex = memory.kind == ResourceKind::Buffer && inst.ArgumentCount() > 1u ? storeU32UpperBound(inst.Argument(1)) : 0u;
+        const auto written = memory.formatted || memory.typed ? add(memory.offset, MaxFormatBytes) : byteExtent(memory);
+        table.maxOffset = inst.ArgumentCount() > 2u ? add(storeU32UpperBound(inst.Argument(2)), written) : written;
+        table.maxSoffset = inst.ArgumentCount() > 3u ? storeU32UpperBound(inst.Argument(3)) : 0u;
+        table.scalar = memory.kind == ResourceKind::ScalarBuffer;
+        return table;
+    }
+
+    void AddStoreTable(const StoreTable& table) {
+        const auto same = std::ranges::find_if(m_storeTables, [&](const StoreTable& existing) {
+            return existing.source == table.source && existing.boundSource == table.boundSource && existing.offset == table.offset && existing.stride == table.stride && existing.maxKey == table.maxKey && existing.keyList == table.keyList && existing.address == table.address && existing.bounded == table.bounded && existing.direct == table.direct && existing.scalar == table.scalar;
+        });
+        if (same == m_storeTables.end()) {
+            m_storeTables.push_back(table);
+            return;
+        }
+        same->maxIndex = std::max(same->maxIndex, table.maxIndex);
+        same->maxOffset = std::max(same->maxOffset, table.maxOffset);
+        same->maxSoffset = std::max(same->maxSoffset, table.maxSoffset);
+        same->registerAddend = std::max(same->registerAddend, table.registerAddend);
+        same->pc = std::min(same->pc, table.pc);
+    }
+
+    static bool SameValue(const IrValue* left, const IrValue* right) {
+        left = left->Resolve();
+        right = right->Resolve();
+        return left == right || (left->HasImmediate() && right->HasImmediate() && left->Type() == right->Type() && left->ImmediateU64() == right->ImmediateU64());
+    }
+
+    static bool SameHandle(const IrValue* left, const IrValue* right) {
+        if (left == right) return true;
+        if (left->Opcode() != right->Opcode() || left->ArgumentCount() != right->ArgumentCount()) return false;
+        for (std::size_t index = 0; index < left->ArgumentCount(); ++index) {
+            if (!SameValue(left->Argument(index), right->Argument(index))) return false;
+        }
+        return true;
+    }
+
+    bool KeyBelow(const IrValue* condition, bool holds, const IrValue* key, IrValue*& bound) const {
+        condition = condition->Resolve();
+        while (condition->Opcode() == IrOpcode::LogicalNot && condition->ArgumentCount() == 1u) {
+            holds = !holds;
+            condition = condition->Argument(0)->Resolve();
+        }
+        if (condition->ArgumentCount() != 2u) return false;
+        IrValue* left = condition->Argument(0)->Resolve();
+        IrValue* right = condition->Argument(1)->Resolve();
+        const auto op = condition->Opcode();
+        if (holds && op == IrOpcode::ULessThan32 && SameValue(left, key)) bound = right;
+        else if (holds && op == IrOpcode::UGreaterThan32 && SameValue(right, key)) bound = left;
+        else if (!holds && op == IrOpcode::UGreaterThanEqual32 && SameValue(left, key)) bound = right;
+        else if (!holds && op == IrOpcode::ULessThanEqual32 && SameValue(right, key)) bound = left;
+        else return false;
+        return true;
+    }
+
+    bool GuardedKeyBound(const IrValue& inst, const IrValue* key, IrValue*& bound) const {
+        const auto& order = m_program.BlockOrder();
+        const auto& info = m_program.Metadata().blockInfo;
+        const IrBlock* block = inst.Parent();
+        if (block == nullptr || order.size() != info.size()) return false;
+        std::unordered_map<std::uint32_t, const IrBlock*> byId;
+        for (std::size_t index = 0; index < order.size(); ++index) byId.emplace(info[index].id, order[index]);
+        for (std::size_t index = 0; index < order.size(); ++index) {
+            const auto& terminator = info[index].terminator;
+            const bool scalar = terminator.condition == BranchCondition::SccZero || terminator.condition == BranchCondition::SccNonZero || terminator.condition == BranchCondition::ScalarInstruction;
+            if (terminator.kind != TerminatorKind::ConditionalBranch || !scalar || info[index].condition == nullptr || terminator.trueBlock == terminator.falseBlock) continue;
+            for (const auto& [target, holds] : {std::pair{terminator.trueBlock, true}, std::pair{terminator.falseBlock, false}}) {
+                IrValue* candidate = nullptr;
+                if (!KeyBelow(info[index].condition, holds, key, candidate)) continue;
+                const auto found = byId.find(target);
+                if (found == byId.end() || found->second->Predecessors().size() != 1u || found->second->Predecessors().front() != order[index]) continue;
+                if (!BlockDominates(found->second, block)) continue;
+                bound = candidate;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool LaneActiveAt(const IrValue* mask, const IrValue* condition) {
+        mask = mask->Resolve();
+        if (SameValue(mask, condition)) return true;
+        return mask->Opcode() == IrOpcode::LogicalAnd && mask->ArgumentCount() == 2u && (LaneActiveAt(mask->Argument(0), condition) || LaneActiveAt(mask->Argument(1), condition));
+    }
+
+    bool LoopCarried(const IrValue* phi) const {
+        for (std::size_t index = 0; index < phi->ArgumentCount(); ++index) {
+            if (BlockDominates(phi->Parent(), phi->PhiBlock(index))) return true;
+        }
+        return false;
+    }
+
+    static IrValue* StoreOffsetValue(IrValue* offset, const IrValue* storeMask) {
+        if (!ReadsUnderStoreMask(offset, storeMask)) return offset;
+        IrValue* value = offset->Resolve()->Argument(0)->Resolve();
+        while (value->Opcode() == IrOpcode::SelectU32 && value->ArgumentCount() == 3u && LaneActiveAt(storeMask, value->Argument(0))) value = value->Argument(1)->Resolve();
+        return value;
+    }
+
+    std::uint32_t LaneUpperBound(const IrValue* value, const IrValue* mask, std::unordered_set<const IrValue*>& visiting, std::uint32_t depth) const {
+        value = value->Resolve();
+        if (depth == 0u || !visiting.insert(value).second) return StoreTableUnbounded;
+        std::uint32_t bound = StoreTableUnbounded;
+        if (Detail::IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3u && LaneActiveAt(mask, value->Argument(0))) {
+            bound = LaneUpperBound(value->Argument(1), mask, visiting, depth - 1u);
+        } else if (value->IsPhi() && value->ArgumentCount() != 0u && !LoopCarried(value)) {
+            bound = 0u;
+            for (std::size_t index = 0; index < value->ArgumentCount() && bound != StoreTableUnbounded; ++index) bound = std::max(bound, LaneUpperBound(value->Argument(index), mask, visiting, depth - 1u));
+        } else {
+            bound = storeU32UpperBound(value);
+        }
+        visiting.erase(value);
+        return bound;
+    }
+
+    bool LaneValues(const IrValue* value, const IrValue* mask, const IrValue* storeMask, std::vector<std::uint32_t>& values, std::unordered_set<const IrValue*>& visiting, std::uint32_t depth) const {
+        value = value->Resolve();
+        if (value->HasImmediate()) {
+            if (value->Type() != IrType::U32) return false;
+            if (std::ranges::find(values, value->ImmediateU32()) == values.end()) values.push_back(value->ImmediateU32());
+            return values.size() <= StoreTableMaxListedKeys;
+        }
+        if (depth == 0u || !visiting.insert(value).second) return false;
+        bool known = false;
+        if (Detail::IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3u) {
+            known = mask != nullptr && LaneActiveAt(mask, value->Argument(0)) ? LaneValues(value->Argument(1), mask, storeMask, values, visiting, depth - 1u) : LaneValues(value->Argument(1), mask, storeMask, values, visiting, depth - 1u) && LaneValues(value->Argument(2), mask, storeMask, values, visiting, depth - 1u);
+        } else if (value->IsPhi() && value->ArgumentCount() != 0u) {
+            if (LoopCarried(value)) mask = storeMask = nullptr;
+            known = true;
+            for (std::size_t index = 0; index < value->ArgumentCount() && known; ++index) known = LaneValues(value->Argument(index), mask, storeMask, values, visiting, depth - 1u);
+        } else if (mask == nullptr && ReadsUnderStoreMask(value, storeMask)) {
+            known = LaneValues(value->Argument(0), value->Argument(1)->Resolve(), storeMask, values, visiting, depth - 1u);
+        }
+        visiting.erase(value);
+        return known;
+    }
+
+    static bool ReadsUnderStoreMask(const IrValue* value, const IrValue* storeMask) {
+        value = value->Resolve();
+        return value->Opcode() == IrOpcode::ReadFirstLane && value->ArgumentCount() == 2u && value->Argument(1)->Resolve() == storeMask;
+    }
+
+    std::uint32_t FirstLaneUpperBound(const IrValue* key, const IrValue* storeMask) const {
+        key = key->Resolve();
+        if (!ReadsUnderStoreMask(key, storeMask)) return StoreTableUnbounded;
+        std::unordered_set<const IrValue*> visiting;
+        return LaneUpperBound(key->Argument(0), key->Argument(1)->Resolve(), visiting, 8u);
+    }
+
+    std::optional<StoreTable> MatchStoreTableDwords(const IrValue& inst, const MemoryInfo& storeMemory, const std::array<IrValue*, 4>& dwords, StoreTableMiss& miss) {
+        const auto missed = [&miss](StoreTableMiss reason) {
+            miss = reason;
+            return std::optional<StoreTable>{};
+        };
+        IrValue* heapHandle = nullptr;
+        IrValue* base = nullptr;
+        IrValue* offsetValue = nullptr;
+        std::uint32_t first = 0;
+        std::uint32_t registerAddend = 0;
+        bool address = false;
+        for (std::uint32_t dword = 0; dword < 4u; dword++) {
+            IrValue* read = dwords[dword]->Resolve();
+            if (read->IsPhi()) return missed(StoreTableMiss::NotTableRead);
+            std::uint32_t memoryIndex = 0;
+            const MemoryInfo* memory = ScalarReadMemory(*read, memoryIndex);
+            const bool addressRead = memory == nullptr && (memory = ScalarAddressMemory(*read, memoryIndex)) != nullptr;
+            if (memory == nullptr) return missed(StoreTableMiss::NotTableRead);
+            std::uint32_t readAddend = 0;
+            IrValue* readBase = SplitImmediateAddend(read->Argument(1), readAddend);
+            const auto position = static_cast<std::uint64_t>(memory->offset) + readAddend;
+            IrValue* currentHandle = read->Argument(0)->Resolve();
+            if (((memory->offset | readAddend) & 3u) != 0u) return missed(StoreTableMiss::Unaligned);
+            if (dword == 0u) {
+                if (position > 0x7fffffffu) return missed(StoreTableMiss::SplitRead);
+                heapHandle = currentHandle;
+                base = readBase;
+                offsetValue = readBase;
+                first = static_cast<std::uint32_t>(position);
+                registerAddend = readAddend;
+                address = addressRead;
+                continue;
+            }
+            if (addressRead != address || position != static_cast<std::uint64_t>(first) + dword * sizeof(std::uint32_t)) return missed(StoreTableMiss::SplitRead);
+            if (!SameValue(base, readBase) || !SameHandle(heapHandle, currentHandle)) return missed(StoreTableMiss::SplitRead);
+            registerAddend = std::max(registerAddend, readAddend);
+        }
+        IrValue* key = nullptr;
+        std::uint32_t stride = 0;
+        std::uint32_t addend = 0;
+        const IrValue* storeMask = inst.Argument(inst.ArgumentCount() - 1u)->Resolve();
+        if (offsetValue->Resolve()->Opcode() == IrOpcode::ReadFirstLane && !ReadsUnderStoreMask(offsetValue, storeMask)) return missed(StoreTableMiss::NotAffine);
+        if (!MatchAffineOffset(StoreOffsetValue(offsetValue, storeMask), key, stride, addend, false) || static_cast<std::uint64_t>(first) + addend > 0x7fffffffu) return missed(StoreTableMiss::NotAffine);
+        const auto combinedAddend = static_cast<std::uint64_t>(registerAddend) + addend;
+        if (combinedAddend > std::numeric_limits<std::uint32_t>::max()) return missed(StoreTableMiss::NotAffine);
+        if (addend % sizeof(std::uint32_t) != 0u) return missed(StoreTableMiss::Unaligned);
+        DescriptorSource heapSource;
+        std::uint32_t heapIndex = 0;
+        if (!MakeRuntimeSource(*heapHandle, address ? IrOpcode::GetAddressResource : IrOpcode::GetBufferResource, address ? 2u : 4u, heapIndex, heapSource)) return missed(StoreTableMiss::NoSource);
+        StoreTable table = StoreBounds(inst, storeMemory);
+        table.source = heapIndex;
+        table.address = address;
+        table.offset = first + addend;
+        table.stride = stride;
+        table.registerAddend = static_cast<std::uint32_t>(combinedAddend);
+        table.maxKey = std::min(storeU32UpperBound(key), FirstLaneUpperBound(key, storeMask));
+        std::vector<std::uint32_t> values;
+        std::unordered_set<const IrValue*> visiting;
+        if (LaneValues(key, nullptr, storeMask, values, visiting, 12u) && !values.empty()) {
+            std::ranges::sort(values);
+            table.maxKey = values.back();
+            table.keyList = std::move(values);
+        }
+        IrValue* bound = nullptr;
+        if (GuardedKeyBound(inst, key, bound)) {
+            std::uint32_t immediate = 0;
+            if (immediateU32(bound, immediate)) {
+                table.maxKey = std::min(table.maxKey, immediate == 0u ? 0u : immediate - 1u);
+            } else {
+                DescriptorSource limit;
+                limit.dwordCount = 1u;
+                limit.dwords[0] = bound;
+                std::uint32_t badDword = 0;
+                if (ValidateSource(limit, badDword)) {
+                    table.bounded = true;
+                    table.boundSource = InternSource(limit);
+                }
+            }
+        }
+        if (address && table.maxKey == StoreTableUnbounded && !table.bounded) return missed(StoreTableMiss::UnboundedKey);
+        return table;
+    }
+
+    bool MatchStoreTables(const IrValue& inst, const MemoryInfo& storeMemory, std::vector<StoreTable>& out, StoreTableMiss& miss) {
+        out.clear();
+        const IrValue* handle = inst.Argument(0)->Resolve();
+        if (handle->Opcode() != IrOpcode::GetBufferResource || handle->ArgumentCount() != 4u) {
+            miss = StoreTableMiss::NotHandle;
+            return false;
+        }
+        std::array<IrValue*, 4> initial{};
+        for (std::uint32_t dword = 0; dword < 4u; ++dword) initial[dword] = handle->Argument(dword)->Resolve();
+        const auto sameTuple = [](const std::array<IrValue*, 4>& a, const std::array<IrValue*, 4>& b) {
+            return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+        };
+        std::vector<std::array<IrValue*, 4>> visited;
+        std::vector<std::array<IrValue*, 4>> leaves;
+        std::vector<std::array<IrValue*, 4>> worklist{initial};
+        while (!worklist.empty()) {
+            const auto current = worklist.back();
+            worklist.pop_back();
+            if (std::ranges::any_of(visited, [&](const auto& prev) { return sameTuple(prev, current); })) continue;
+            if (visited.size() >= 32u) {
+                miss = StoreTableMiss::NotTableRead;
+                return false;
+            }
+            visited.push_back(current);
+            const IrValue* targetPhi = nullptr;
+            bool hasPhi = false;
+            for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+                if (current[dword]->IsPhi()) {
+                    hasPhi = true;
+                    break;
+                }
+            }
+            if (!hasPhi) {
+                if (!std::ranges::any_of(leaves, [&](const auto& leaf) { return sameTuple(leaf, current); })) {
+                    if (leaves.size() >= 8u) {
+                        miss = StoreTableMiss::NotTableRead;
+                        return false;
+                    }
+                    leaves.push_back(current);
+                }
+                continue;
+            }
+            for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+                if (!current[dword]->IsPhi()) continue;
+                bool dominatedByAll = true;
+                for (std::uint32_t other = 0; other < 4u; ++other) {
+                    if (!current[other]->IsPhi()) continue;
+                    if (!BlockDominates(current[other]->Parent(), current[dword]->Parent())) {
+                        dominatedByAll = false;
+                        break;
+                    }
+                }
+                if (dominatedByAll) {
+                    targetPhi = current[dword];
+                    break;
+                }
+            }
+            if (targetPhi == nullptr) {
+                miss = StoreTableMiss::NotTableRead;
+                return false;
+            }
+            const IrBlock* targetBlock = targetPhi->Parent();
+            const auto edges = targetPhi->ArgumentCount();
+            if (edges == 0u || edges > 8u) {
+                miss = StoreTableMiss::NotTableRead;
+                return false;
+            }
+            for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+                const IrValue* value = current[dword];
+                if (!value->IsPhi() || value->Parent() != targetBlock) continue;
+                if (value->ArgumentCount() != edges) {
+                    miss = StoreTableMiss::NotTableRead;
+                    return false;
+                }
+                for (std::size_t edge = 0; edge < edges; ++edge) {
+                    if (value->PhiBlock(edge) != targetPhi->PhiBlock(edge)) {
+                        miss = StoreTableMiss::NotTableRead;
+                        return false;
+                    }
+                }
+            }
+            for (std::size_t edge = 0; edge < edges; ++edge) {
+                std::array<IrValue*, 4> next{};
+                for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+                    next[dword] = (current[dword]->IsPhi() && current[dword]->Parent() == targetBlock) ? current[dword]->Argument(edge)->Resolve() : current[dword];
+                }
+                worklist.push_back(next);
+            }
+        }
+        if (leaves.empty()) {
+            miss = StoreTableMiss::NotTableRead;
+            return false;
+        }
+        for (const auto& leaf : leaves) {
+            std::array<IrValue*, 8> sourceWords{};
+            for (std::uint32_t dword = 0; dword < 4u; ++dword) sourceWords[dword] = leaf[dword];
+            DescriptorSource descriptor;
+            MakeSource(sourceWords, 4u, false, false, descriptor);
+            std::uint32_t badDword = 0;
+            if (ValidateSource(descriptor, badDword)) {
+                StoreTable table = StoreBounds(inst, storeMemory);
+                table.source = InternSource(descriptor);
+                table.direct = true;
+                table.maxKey = 0u;
+                out.push_back(std::move(table));
+                continue;
+            }
+            if (auto table = MatchStoreTableDwords(inst, storeMemory, leaf, miss); table.has_value()) {
+                out.push_back(std::move(*table));
+                continue;
+            }
+            out.clear();
+            return false;
+        }
+        return !out.empty();
     }
 
     void ValidateAddressHandle(IrValue* value) const {
@@ -3224,6 +3644,7 @@ private:
             }
             m_info.usesDma = true;
             m_info.bdaWrites = m_info.bdaWrites || addressInfo.access == AddressAccess::Write || addressInfo.access == AddressAccess::Atomic;
+            if (addressInfo.access == AddressAccess::Write || addressInfo.access == AddressAccess::Atomic) NoteStoreMiss(StoreTableMiss::AddressStore, flags.pc);
             return;
         }
 
@@ -3331,6 +3752,9 @@ private:
     std::unordered_map<const IrValue*, std::string> m_splitFailures;
     bool m_foldedWeb = false;
     std::vector<DescriptorGuard> m_descriptorGuards;
+    std::vector<StoreTable> m_storeTables;
+    StoreTableMiss m_storeMiss = StoreTableMiss::None;
+    std::uint32_t m_storeMissPc = 0;
 };
 
 }
