@@ -1,6 +1,8 @@
 #pragma once
 #include "prx/libSceIcu/include/LegacyExports.hpp"
+#include "prx/libSceIcu/include/RttiClassIds.hpp"
 #include "prx/libSceIcu/include/StringPiece.hpp"
+#include "prx/libSceIcu/HashtableObject.hpp"
 #include "prx/libSceIcu/include/StringPieceInline.hpp"
 #include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"
@@ -33,6 +35,7 @@
 #include "Unescape.hpp"
 #include "Properties.hpp"
 #include "CodePointTrie.hpp"
+#include "UTrie2.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"

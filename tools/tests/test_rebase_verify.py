@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rebase_verify
 
-REBASE_VERIFY_TEST_SHARDS = 3
+REBASE_VERIFY_TEST_SHARDS = 6
 
 
 def iter_test_cases(suite):
@@ -34,6 +34,19 @@ def rebase_verify_test_shard(shard, shard_count=REBASE_VERIFY_TEST_SHARDS):
         raise ValueError("shard index must be within the shard count")
     tests = discovered_test_cases()
     return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+@contextlib.contextmanager
+def c_locale():
+    saved = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "C"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = saved
 
 
 class TestShardTests(unittest.TestCase):
@@ -598,6 +611,34 @@ class CountHelperTests(unittest.TestCase):
 
     def test_default_onto_returns_an_explicit_name_without_asking_git(self):
         self.assertEqual(rebase_verify.default_onto(Path("."), "origin/main"), "origin/main")
+
+    def test_default_onto_prefers_branches_over_tags_of_the_same_name(self):
+        for tag, branch in (("refs/tags/main", "refs/heads/main"), ("refs/tags/origin/main", "refs/remotes/origin/main")):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                run_git(root, "init", "-q", "-b", "work")
+                run_git(root, "commit", "-q", "--allow-empty", "-m", "stale")
+                stale = run_git(root, "rev-parse", "HEAD")
+                run_git(root, "commit", "-q", "--allow-empty", "-m", "current")
+                current = run_git(root, "rev-parse", "HEAD")
+                run_git(root, "update-ref", tag, stale)
+                run_git(root, "update-ref", branch, current)
+                self.assertEqual(run_git(root, "rev-parse", rebase_verify.default_onto(root)), current)
+
+    def test_default_onto_reports_a_fatal_git_error_instead_of_a_missing_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".git").write_text("invalid gitdir\n", encoding="utf-8")
+            with c_locale(), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+                rebase_verify.default_onto(root)
+
+    def test_default_onto_names_the_onto_option_when_no_base_branch_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_git(root, "init", "-q", "-b", "work")
+            run_git(root, "commit", "-q", "--allow-empty", "-m", "base")
+            with self.assertRaisesRegex(ValueError, "no base branch found.*--onto"):
+                rebase_verify.default_onto(root)
 
     def test_people_counts_the_commits_between_two_refs(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -21,6 +21,8 @@ namespace {
 
 using LegacyFreeType::GuestStreamRec;
 
+enum class Failure { None, Fault, Unsupported };
+
 struct State {
     std::mutex mutex;
     GuestStreamRec* source = nullptr;
@@ -31,7 +33,7 @@ struct State {
     std::size_t openAllocations = 0;
     bool opening = false;
     bool fileMissing = false;
-    bool fault = false;
+    Failure failure = Failure::None;
     bool closed = false;
 };
 
@@ -42,19 +44,36 @@ State& StateOf(FT_Memory memory) {
     return *static_cast<State*>(memory->user);
 }
 
+void Fail(State& state, Failure failure) {
+    if (state.failure == Failure::None) state.failure = failure;
+}
+
+void Raise(const State& state, const char* function) {
+    if (state.failure == Failure::Fault) GuestFault_nid_no_patch(function);
+    if (state.failure == Failure::Unsupported) NotImplemented_nid_no_patch(function);
+}
+
+template <typename TCallback>
+TCallback ReadCallback(FreeType::GuestMemoryRec* guest, TCallback FreeType::GuestMemoryRec::*field) {
+    TCallback callback = nullptr;
+    if (!guest || !GuestCopyIn_nid_no_patch(&callback, &(guest->*field), sizeof(callback))) return nullptr;
+    return callback;
+}
+
 void* Allocate(FT_Memory memory, long size) {
     auto& state = StateOf(memory);
     auto* guest = state.guestMemory;
-    if (!guest || !guest->alloc) {
-        state.fault = true;
+    const auto alloc = ReadCallback(guest, &FreeType::GuestMemoryRec::alloc);
+    if (!alloc) {
+        Fail(state, Failure::Fault);
         return nullptr;
     }
-    void* block = guest->alloc(guest, size);
+    void* block = alloc(guest, size);
     if (state.opening && state.openAllocations++ == 0) {
         state.fileMissing = !block;
     } else if (state.opening && state.fileMissing && block) {
-        if (guest->free) guest->free(guest, block);
-        state.fault = true;
+        if (const auto release = ReadCallback(guest, &FreeType::GuestMemoryRec::free)) release(guest, block);
+        Fail(state, Failure::Fault);
         return nullptr;
     }
     return block;
@@ -63,21 +82,23 @@ void* Allocate(FT_Memory memory, long size) {
 void Release(FT_Memory memory, void* block) {
     auto& state = StateOf(memory);
     auto* guest = state.guestMemory;
-    if (!guest || !guest->free) {
-        state.fault = true;
+    const auto release = ReadCallback(guest, &FreeType::GuestMemoryRec::free);
+    if (!release) {
+        Fail(state, Failure::Fault);
         return;
     }
-    guest->free(guest, block);
+    release(guest, block);
 }
 
 void* Reallocate(FT_Memory memory, long current, long size, void* block) {
     auto& state = StateOf(memory);
     auto* guest = state.guestMemory;
-    if (!guest || !guest->realloc) {
-        state.fault = true;
+    const auto realloc = ReadCallback(guest, &FreeType::GuestMemoryRec::realloc);
+    if (!realloc) {
+        Fail(state, Failure::Fault);
         return nullptr;
     }
-    return guest->realloc(guest, current, size, block);
+    return realloc(guest, current, size, block);
 }
 
 void WriteSourcePos(GuestStreamRec* source, unsigned long pos) {
@@ -89,15 +110,18 @@ unsigned long SourceRead(FT_Stream stream, unsigned long offset, unsigned char* 
     auto* state = static_cast<State*>(stream->descriptor.pointer);
     WriteSourcePos(state->source, stream->pos);
     GuestStreamRec sourceRec{};
-    const bool copied = GuestCopyIn_nid_no_patch(&sourceRec, state->source, sizeof(sourceRec));
-    if (!copied || !sourceRec.read) {
-        state->fault = true;
+    if (!GuestCopyIn_nid_no_patch(&sourceRec, state->source, sizeof(sourceRec))) {
+        Fail(*state, Failure::Fault);
+        return 0;
+    }
+    if (!sourceRec.read) {
+        Fail(*state, Failure::Unsupported);
         return 0;
     }
     const auto read = sourceRec.read(state->source, offset, buffer, count);
     if (!count) return read != 0;
     if (read > count) {
-        state->fault = true;
+        Fail(*state, Failure::Unsupported);
         return 0;
     }
     return static_cast<unsigned long>(read);
@@ -114,12 +138,12 @@ std::uint64_t APS5_VABI OutputRead(GuestStreamRec* stream, std::uint64_t offset,
     if (!state) return 0;
     const std::lock_guard lock(state->mutex);
     if (state->closed) return 0;
-    if (offset > std::numeric_limits<unsigned long>::max() || count > std::numeric_limits<unsigned long>::max() ||
-        !state->output.descriptor.pointer)
+    if (!state->output.descriptor.pointer) GuestFault_nid_no_patch(__func__);
+    if (offset > std::numeric_limits<unsigned long>::max() || count > std::numeric_limits<unsigned long>::max())
         NotImplemented_nid_no_patch(__func__);
     const auto result = state->output.read(&state->output, static_cast<unsigned long>(offset), buffer, static_cast<unsigned long>(count));
     WriteSourcePos(state->source, state->input.pos);
-    if (state->fault) NotImplemented_nid_no_patch(__func__);
+    Raise(*state, __func__);
     return result;
 }
 
@@ -136,7 +160,7 @@ void APS5_VABI OutputClose(GuestStreamRec* stream) {
     if (state->closed) return;
     state->closed = true;
     if (state->output.close) state->output.close(&state->output);
-    if (state->fault) NotImplemented_nid_no_patch(__func__);
+    Raise(*state, __func__);
     GuestStreamRec cleared{};
     if (GuestCopyIn_nid_no_patch(&cleared, stream, sizeof(cleared))) {
         cleared.read = nullptr;
@@ -205,7 +229,7 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
     state->opening = true;
     const FT_Error error = open(&output, &state->input);
     state->opening = false;
-    if (state->fault) NotImplemented_nid_no_patch(function);
+    Raise(*state, function);
     if (output.descriptor.pointer == state.get()) {
         WriteSourcePos(source, state->input.pos);
         return error;

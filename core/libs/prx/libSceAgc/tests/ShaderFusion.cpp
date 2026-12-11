@@ -13,6 +13,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+
 namespace {
 
 constexpr std::uint32_t SCodeEnd = 0xbf9f0000u;
@@ -306,6 +312,87 @@ void setFrontConstants(Halves& halves, std::uint32_t seed, std::uint32_t constan
     halves.front.embedded_constant_buffer_size_dqw = constantsDqw;
 }
 
+constexpr std::size_t GuardPageSize = 4096;
+
+void* allocateGuardPage(bool readable) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, GuardPageSize, MEM_COMMIT | MEM_RESERVE, readable ? PAGE_READONLY : PAGE_NOACCESS);
+#else
+    void* page = mmap(nullptr, GuardPageSize, readable ? PROT_READ : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? nullptr : page;
+#endif
+}
+
+void freeGuardPage(void* page) {
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, GuardPageSize);
+#endif
+}
+
+void testUnusableGuestPointers() {
+    Halves halves;
+    void* readOnly = allocateGuardPage(true);
+    void* unmapped = allocateGuardPage(false);
+    check(readOnly != nullptr && unmapped != nullptr, "the guard pages could not be allocated");
+    const auto readOnlyOutput = static_cast<SizeAlign*>(readOnly);
+    const auto unreadableHalf = static_cast<const Shader*>(unmapped);
+    expectFailure([&] { sceAgcGetFusedShaderSize_0080(readOnlyOutput, &halves.front, &halves.back); });
+    expectFailure([&] { sceAgcGetFusedShaderSize(readOnlyOutput, &halves.front, &halves.back); });
+    SizeAlign size{};
+    expectFailure([&] { sceAgcGetFusedShaderSize_0080(&size, unreadableHalf, &halves.back); });
+    expectFailure([&] { sceAgcGetFusedShaderSize_0080(&size, &halves.front, unreadableHalf); });
+    expectFailure([&] { sceAgcGetFusedShaderSize(&size, unreadableHalf, &halves.back); });
+    expectFailure([&] { sceAgcGetFusedShaderSize(&size, &halves.front, unreadableHalf); });
+    check(size.m_size == 0 && size.m_align == 0, "a rejected size query wrote its output");
+    freeGuardPage(unmapped);
+    freeGuardPage(readOnly);
+}
+
+void* allocateSplitPages() {
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, 2 * GuardPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD previous = 0;
+    if (pages != nullptr && !VirtualProtect(static_cast<std::uint8_t*>(pages) + GuardPageSize, GuardPageSize, PAGE_READONLY, &previous)) {
+        VirtualFree(pages, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    return pages;
+#else
+    void* pages = mmap(nullptr, 2 * GuardPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return nullptr;
+    if (mprotect(static_cast<std::uint8_t*>(pages) + GuardPageSize, GuardPageSize, PROT_READ) != 0) {
+        munmap(pages, 2 * GuardPageSize);
+        return nullptr;
+    }
+    return pages;
+#endif
+}
+
+void freeSplitPages(void* pages) {
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 2 * GuardPageSize);
+#endif
+}
+
+void testSizeOutputAcrossPageBoundary() {
+    Halves halves;
+    void* pages = allocateSplitPages();
+    check(pages != nullptr, "the split pages could not be allocated");
+    auto* bytes = static_cast<std::uint8_t*>(pages);
+    std::memset(bytes, 0xA5, GuardPageSize);
+    const auto output = reinterpret_cast<SizeAlign*>(bytes + GuardPageSize - 8);
+    std::vector<std::uint8_t> before(bytes, bytes + GuardPageSize);
+    expectFailure([&] { sceAgcGetFusedShaderSize_0080(output, &halves.front, &halves.back); });
+    check(std::memcmp(bytes, before.data(), GuardPageSize) == 0, "the versioned size query wrote part of an output that crosses into a read-only page");
+    expectFailure([&] { sceAgcGetFusedShaderSize(output, &halves.front, &halves.back); });
+    check(std::memcmp(bytes, before.data(), GuardPageSize) == 0, "the unversioned size query wrote part of an output that crosses into a read-only page");
+    freeSplitPages(pages);
+}
+
 void testFrontConstantBuffer() {
     Halves halves;
     setFrontConstants(halves, 0x11110000u);
@@ -542,6 +629,8 @@ int main() {
         testOffchipLdsEnable();
         testResourceMerging();
         testRejections();
+        testUnusableGuestPointers();
+        testSizeOutputAcrossPageBoundary();
         testFrontConstantBuffer();
         for (const bool frontConstants : {false, true}) {
             for (const bool lastWord : {false, true}) testBackConstantBuffer(*device, frontConstants, lastWord);

@@ -1,5 +1,6 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "prx/libc/include/CallTrace.hpp"
+#include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
 #include "prx/libc/include/FailureReport.hpp"
@@ -44,6 +45,15 @@ std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
 alignas(16) unsigned char g_alternateStack[64 * 1024];
+bool g_clwbTrace = false;
+std::atomic<unsigned long long> g_clwbEmulated{0};
+std::atomic<std::uint64_t> g_clwbTraceSeen[128]{};
+std::atomic<bool> g_clwbTraceFull{false};
+
+bool IsEnvironmentSet(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' && !(value[0] == '0' && value[1] == '\0');
+}
 
 class ReportLine {
 public:
@@ -175,6 +185,50 @@ bool ReadMemory(std::uint64_t address, void* destination, std::size_t bytes) {
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(bytes);
 }
 
+void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
+    bool recorded = false;
+    for (auto& slot : g_clwbTraceSeen) {
+        std::uint64_t seen = slot.load(std::memory_order_acquire);
+        if (seen == rip) return;
+        if (seen == 0 && slot.compare_exchange_strong(seen, rip, std::memory_order_acq_rel)) {
+            recorded = true;
+            break;
+        }
+        if (seen == rip) return;
+    }
+    if (!recorded) {
+        if (!g_clwbTraceFull.exchange(true, std::memory_order_acq_rel)) {
+            ReportLine line;
+            line.Text("[clwb] trace table full; suppressing further new rips").Write();
+        }
+        return;
+    }
+    ReportLine line;
+    line.Text("[clwb] #").Decimal(count).Text(" clwb (").Decimal(size).Text(" bytes) at ").Hex(rip, 16).Write();
+}
+
+bool HandleClwb(int signal, void* context) {
+    if (signal != SIGILL || context == nullptr) return false;
+    const int savedErrno = errno;
+    auto* ucontext = static_cast<ucontext_t*>(context);
+    const auto rip = static_cast<std::uint64_t>(ucontext->uc_mcontext.gregs[REG_RIP]);
+    std::uint8_t bytes[clwb::kMaxInstructionSize];
+    std::size_t available = sizeof(bytes);
+    while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
+    std::uint64_t nextRip = rip;
+    std::size_t size = 0;
+    const bool emulated = clwb::EmulateRip(bytes, available, nextRip, &size);
+    if (!emulated) {
+        errno = savedErrno;
+        return false;
+    }
+    ucontext->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
+    const auto count = ++g_clwbEmulated;
+    if (g_clwbTrace) TraceClwb(rip, size, count);
+    errno = savedErrno;
+    return true;
+}
+
 bool ReadWord(std::uint64_t address, std::uint64_t& value) {
     return ReadMemory(address, &value, sizeof(value));
 }
@@ -245,10 +299,11 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
     DescribeAddress(line, rip);
     line.Write();
     if (signal == SIGILL) {
-        std::uint8_t bytes[8];
+        std::uint8_t bytes[clwb::kMaxInstructionSize];
         std::size_t available = sizeof(bytes);
         while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
         if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) line.Text("  ").Text(name).Text(" is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time").Write();
+        else if (clwb::InstructionLength(bytes, available) != 0) line.Text("  CLWB is a cache-line write-back instruction this CPU lacks").Write();
     }
     if (signal == SIGSEGV && info->si_code == SI_KERNEL && registers[REG_TRAPNO] == 13) {
         std::uint8_t trap[2];
@@ -293,6 +348,7 @@ void ReportCallTrace() {
 
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (GuestFaultCopy::Resume(info, context)) return;
+    if (HandleClwb(signal, context)) return;
     const int savedErrno = errno;
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
@@ -522,6 +578,7 @@ void StartHangWatchdog() {
 }
 
 const bool g_installed = [] {
+    g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     stack_t alternate{};
     if (sigaltstack(nullptr, &alternate) != 0) {
         constexpr char message[] = "[libc] crash report: cannot query alternate signal stack\n";
