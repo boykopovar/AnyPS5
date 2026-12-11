@@ -1205,6 +1205,125 @@ void TestGeneralNames() {
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
 
+struct PolicyConstraintsValue {
+    Asn1String* requireExplicitPolicy;
+    Asn1String* inhibitPolicyMapping;
+};
+
+void FreePolicyConstraints(void* value) {
+    auto* constraints = static_cast<PolicyConstraintsValue*>(value);
+    FreeInteger(constraints->requireExplicitPolicy);
+    FreeInteger(constraints->inhibitPolicyMapping);
+    free_nid_postfix(constraints);
+}
+
+void RequireSmallInteger(const Asn1String* value, unsigned char expected) {
+    Require(value && value->type == 2 && value->length == 1 && value->data[0] == expected);
+}
+
+void TestPolicyConstraints() {
+    struct Case {
+        std::string_view hex;
+        int require;
+        int inhibit;
+    };
+    for (const Case& item : {Case{"3000", -1, -1}, Case{"3003800103", 3, -1}, Case{"3003810101", -1, 1},
+             Case{"3006800100810102", 0, 2}}) {
+        auto* constraints = static_cast<PolicyConstraintsValue*>(DecodeValue(401, FromHex(item.hex)));
+        Require(constraints != nullptr);
+        RequireQueue({});
+        if (item.require < 0) Require(constraints->requireExplicitPolicy == nullptr);
+        else RequireSmallInteger(constraints->requireExplicitPolicy, static_cast<unsigned char>(item.require));
+        if (item.inhibit < 0) Require(constraints->inhibitPolicyMapping == nullptr);
+        else RequireSmallInteger(constraints->inhibitPolicyMapping, static_cast<unsigned char>(item.inhibit));
+        FreePolicyConstraints(constraints);
+        Require(allocations.empty());
+    }
+    const unsigned char emptyInteger[] = {0x02, 0x00};
+    const unsigned char* cursor = emptyInteger;
+    Require(d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, 2) == nullptr);
+    std::vector<int> emptyContent = DrainReasons();
+    Require(!emptyContent.empty());
+    emptyContent.push_back(58);
+    RequireMalformed(401, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("1000"), {149}},
+        {FromHex("30020000"), {159}},
+        {FromHex("3003820101"), {168, 58, 58}},
+        {FromHex("3003a00100"), {231, 58}},
+        {FromHex("3006800101800102"), {168, 58, 58}},
+        {FromHex("30088001018101020500"), {148}},
+        {FromHex("30058001010000"), {159}},
+        {FromHex("30028080"), {102, 58, 58}},
+        {FromHex("30028005"), {155, 58, 58}},
+        {FromHex("30028000"), emptyContent},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(401, FromHex("3006800100810102"), FreePolicyConstraints))
+        Require(!queue.empty());
+}
+
+struct PolicyMappingValue {
+    Asn1Object_nid_no_patch* issuerDomainPolicy;
+    Asn1Object_nid_no_patch* subjectDomainPolicy;
+};
+
+void FreePolicyMappings(void* value) {
+    auto* mappings = static_cast<LibreSslStack*>(value);
+    for (int index = 0; index < sk_num_nid_postfix(mappings); ++index) {
+        auto* mapping = static_cast<PolicyMappingValue*>(sk_value_nid_postfix(mappings, index));
+        ASN1_OBJECT_free_nid_postfix(mapping->issuerDomainPolicy);
+        ASN1_OBJECT_free_nid_postfix(mapping->subjectDomainPolicy);
+        free_nid_postfix(mapping);
+    }
+    sk_free_nid_postfix(mappings);
+}
+
+void RequirePolicy(const Asn1Object_nid_no_patch* policy, const Bytes& oid) {
+    Require(policy && policy->length == static_cast<std::int32_t>(oid.size()));
+    Require(std::memcmp(policy->data, oid.data(), oid.size()) == 0);
+}
+
+void TestPolicyMappings() {
+    const Bytes anyPolicy = FromHex("551d2000");
+    const Bytes first = FromHex("2a0304");
+    const Bytes second = FromHex("2a0305");
+    const Bytes mapping = Element(0x30, Joined({Element(0x06, anyPolicy), Element(0x06, first)}));
+    const Bytes swapped = Element(0x30, Joined({Element(0x06, second), Element(0x06, anyPolicy)}));
+    auto* mappings = static_cast<LibreSslStack*>(DecodeValue(747, Element(0x30, Joined({mapping, swapped}))));
+    Require(mappings != nullptr);
+    RequireQueue({});
+    Require(sk_num_nid_postfix(mappings) == 2);
+    const auto* firstMapping = static_cast<const PolicyMappingValue*>(sk_value_nid_postfix(mappings, 0));
+    RequirePolicy(firstMapping->issuerDomainPolicy, anyPolicy);
+    RequirePolicy(firstMapping->subjectDomainPolicy, first);
+    const auto* secondMapping = static_cast<const PolicyMappingValue*>(sk_value_nid_postfix(mappings, 1));
+    RequirePolicy(secondMapping->issuerDomainPolicy, second);
+    RequirePolicy(secondMapping->subjectDomainPolicy, anyPolicy);
+    FreePolicyMappings(mappings);
+    Require(allocations.empty());
+    auto* empty = static_cast<LibreSslStack*>(DecodeValue(747, FromHex("3000")));
+    Require(empty != nullptr && sk_num_nid_postfix(empty) == 0);
+    RequireQueue({});
+    FreePolicyMappings(empty);
+    Require(allocations.empty());
+    RequireMalformed(747, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("30020500"), {168, 58, 58}},
+        {FromHex("30020000"), {159}},
+        {FromHex("30021000"), {149, 58}},
+        {FromHex("30023000"), {121, 58}},
+        {Element(0x30, Element(0x30, Element(0x06, first))), {121, 58}},
+        {FromHex("30053003040100"), {168, 58, 58, 58}},
+        {Element(0x30, Element(0x30, Joined({Element(0x26, {}), Element(0x06, first)}))), {231, 58, 58}},
+        {Element(0x30, Element(0x30, Joined({Element(0x06, {0x80}), Element(0x06, first)}))), {216, 58, 58}},
+        {Element(0x30, Element(0x30, Joined({Element(0x06, first), FromHex("0500")}))), {168, 58, 58, 58}},
+        {Element(0x30, Element(0x30, Joined({Element(0x06, first), FromHex("0000")}))), {159, 58}},
+        {Element(0x30, Element(0x30, Joined({Element(0x06, first), Element(0x06, second), FromHex("0500")}))), {148, 58}},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(747, Element(0x30, mapping), FreePolicyMappings))
+        Require(!queue.empty());
+}
+
 void TestUnsupported() {
     Fixture certificatePolicies(89, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&certificatePolicies.extension); });
@@ -1410,6 +1529,8 @@ int main() {
     TestStructuredRoundTrips();
     TestNidResolution();
     TestGeneralNames();
+    TestPolicyConstraints();
+    TestPolicyMappings();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();
