@@ -2046,6 +2046,24 @@ private:
     std::size_t guard = 0;
 };
 
+void TestAtomicGuestPointers() {
+    auto* unmapped = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    Require(sceNpAtomicInc32(unmapped) == 0, "an unmapped counter is refused by the increment");
+    Require(sceNpAtomicDec32(unmapped) == 0, "an unmapped counter is refused by the decrement");
+    Require(sceNpAtomicCas32(unmapped, 1, 2) == 0, "an unmapped counter is refused by the compare-and-swap");
+    Require(sceNpAtomicInc32(nullptr) == 0, "a null counter is refused by the increment");
+
+    GuardedPage readOnly;
+    readOnly.ReadOnly();
+    auto* locked = reinterpret_cast<std::int32_t*>(readOnly.End() - sizeof(std::int32_t));
+    Require(sceNpAtomicInc32(locked) == 0 && sceNpAtomicDec32(locked) == 0 && sceNpAtomicCas32(locked, 0, 1) == 0,
+        "a read-only counter is refused");
+    Require(*locked == 0, "a read-only counter is left unchanged");
+
+    std::int32_t value = 5;
+    Require(sceNpAtomicInc32(&value) == 5 && value == 6, "a writable counter is still incremented");
+}
+
 void TestUtilGuestPointers() {
     constexpr int NullArgument = static_cast<int>(0x80550003);
     const auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
@@ -2777,6 +2795,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     TestAtomics();
+    TestAtomicGuestPointers();
     TestSemaphoresAndFlags();
     TestEventFlagClearAndCancel();
     TestSharedEventFlags();
