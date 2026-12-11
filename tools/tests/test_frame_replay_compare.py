@@ -470,13 +470,19 @@ class RunnerTests(ReplayFixture):
         self.assertEqual(runner._offline_report(self.root / "workloads")["issues"], report["issues"])
 
     def test_memory_drift_between_trial_pairs_suppresses_paired_changes(self):
+        self.assert_trial_drift_suppresses_paired_changes("system", "memory_mib", "8192", "16384")
+
+    def test_raw_driver_version_drift_suppresses_paired_changes(self):
+        self.assert_trial_drift_suppresses_paired_changes("gpu", "driver_version_raw", "1", "2")
+
+    def assert_trial_drift_suppresses_paired_changes(self, section, field, original, changed):
         self.recipe["warmups"] = 0
         original_host_report = host_report
 
         def drifting_host_report(commit):
             text = original_host_report(commit)
             if self.calls[-1]["path"].name.startswith("trial-02-"):
-                return text.replace("memory_mib: 8192", "memory_mib: 16384")
+                return text.replace(f"{field}: {original}", f"{field}: {changed}")
             return text
 
         bundle = self.root / "evidence"
@@ -484,9 +490,9 @@ class RunnerTests(ReplayFixture):
             live = self.run_comparison(bundle)
         comparison_path = bundle / "comparison.json"
         report_path = bundle / "report.json"
-        original = json.loads(comparison_path.read_text(encoding="utf-8"))
+        comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
         saved = json.loads(report_path.read_text(encoding="utf-8"))
-        runner._write_json(comparison_path, {**original, "issues": []})
+        runner._write_json(comparison_path, {**comparison, "issues": []})
         artifacts = runner.evidence.replay_tree_manifest(bundle, exclude=("report.json", "report.md"))
         runner._write_json(report_path, {**saved, "artifacts": artifacts, "issues": []})
         with mock.patch.object(runner, "execute_replay_trial", side_effect=AssertionError("offline launched a process")):
@@ -495,8 +501,8 @@ class RunnerTests(ReplayFixture):
             self.assertTrue(result["complete"])
             self.assertEqual(result["issues"], ["observed host/GPU/driver context differs between trials"])
             self.assertEqual([run["assessment"]["issues"] for run in result["runs"]], [[]] * 4)
-            self.assertEqual([run["assessment"]["host"]["system"]["memory_mib"] for run in result["runs"]],
-                             ["8192", "8192", "16384", "16384"])
+            self.assertEqual([run["assessment"]["host"][section][field] for run in result["runs"]],
+                             [original, original, changed, changed])
             for arm in runner.ARMS:
                 self.assertEqual(result["observations"][arm]["healthy_trials"], 2)
                 self.assertEqual(result["observations"][arm]["metrics"]["fps"],

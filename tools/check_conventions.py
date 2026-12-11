@@ -755,7 +755,7 @@ class Check:
             self.report("pr-title", "", 0, title)
         if not check_body:
             return
-        body = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+        body = re.sub(r"<!--.*?-->", "", (body or "").lstrip("\ufeff"), flags=re.S)
         sections = dict(zip(SECTION.findall(body), SECTION.split(body)[2::2]))
         for name in ("What", "Tested", "Checklist"):
             if name not in sections:
