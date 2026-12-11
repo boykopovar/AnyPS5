@@ -2429,9 +2429,11 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
     if (exp.kind == ExportTargetKind::Null || exp.en == 0u) {
         return;
     }
+    const bool pixelMrt = state.program.Resources().stage == IrShaderStage::Pixel && exp.kind == ExportTargetKind::Mrt;
+    const auto merges = pixelMrt ? std::span<const TargetMerge>(PixelInfo(state).merges) : std::span<const TargetMerge>{};
+    const auto merge = std::ranges::find(merges, exp.index, &TargetMerge::target);
     const bool readsHelperLanes = state.requirements.neighbourLaneReads || state.requirements.offsetBarycentricReads;
-    const bool preserveInactive = state.program.Resources().stage == IrShaderStage::Pixel && exp.kind == ExportTargetKind::Mrt && readsHelperLanes &&
-        std::ranges::none_of(PixelInfo(state).merges, [&](const auto& merge) { return merge.target == exp.index; });
+    const bool preserveInactive = pixelMrt && readsHelperLanes && merge == merges.end();
     const auto store = [&]() {
         const auto data = ctx.Arg(inst, 0);
         if (exp.kind == ExportTargetKind::Primitive) {
@@ -2478,7 +2480,7 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
             return;
         }
         const auto variable = state.program.Resources().stage == IrShaderStage::Mesh ? 0u : OutputVariableForExport(state, exp);
-        if (state.program.Resources().stage != IrShaderStage::Mesh && variable == 0u) {
+        if (state.program.Resources().stage != IrShaderStage::Mesh && variable == 0u && merge == merges.end()) {
             return;
         }
         const bool uintOutput = MrtOutputMode(state, exp) == 7u;
@@ -2509,10 +2511,10 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
                 }
             }
             const auto mode = MrtOutputMode(state, exp);
-            const auto& merges = PixelInfo(state).merges;
-            if (const auto merge = std::ranges::find(merges, exp.index, &TargetMerge::target); merge != merges.end()) {
+            if (merge != merges.end()) {
                 if (uintOutput || mode == 5u || mode == 6u) FailEmit(std::string(merge->blend.enabled ? "blending into an unclamped normalized color target" : "a partial write of a packed color target") + " cannot take an integer or 16-bit normalized export");
                 MergeColorTarget(state, static_cast<std::size_t>(merge - merges.begin()), value);
+                return;
             }
             if (!uintOutput && mode != 5u && mode != 6u) value = SelectExportPacking(state, exp.index, value, mode);
         }
