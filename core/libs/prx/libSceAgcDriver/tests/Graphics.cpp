@@ -13612,11 +13612,13 @@ void sintTargetTests() {
     const auto packings = AgcDriver::Graphics::ExportPackings(state);
     Require(packings[0] == ColorExportPacking::Sint && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the signed integer packing");
     Require(!state.blends.at(0).blendEnable && state.blends.at(0).colorWriteMask != 0, "blending into a SINT target was not dropped");
-    for (const auto exportFormat : {1u, 2u, 3u, 4u, 9u}) {
+    for (const auto exportFormat : {1u, 2u, 3u, 9u}) {
         queue.context[0x1c5] = exportFormat;
         const auto exported = AgcDriver::Graphics::DecodeState(queue);
         Require(exported.color.packing == ColorExportPacking::Sint && AgcDriver::Graphics::ExportPackings(exported)[0] == ColorExportPacking::Sint, "a raw 32-bit export into a SINT target did not get the signed integer packing");
     }
+    queue.context[0x1c5] = 4u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
     queue.context[0x1c5] = 5u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
     queue.context[0x1c5] = 7u;
