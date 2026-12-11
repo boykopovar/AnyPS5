@@ -35,6 +35,7 @@ enum class RuntimeSwitch : std::size_t {
     NoSampledLookupMemo,
     NoDccMipFastClear,
     NoTableEntryMemo,
+    NoCaptureKnownLabels,
     PassStaging,
     NoPendingWriteBlocks,
     VerifyPendingWriteBlocks,
@@ -42,6 +43,8 @@ enum class RuntimeSwitch : std::size_t {
     NoDigestAliasMemo,
     NoHashedRecordIndices,
     WindowSelects,
+    BindlessKeepRecent,
+    SplitWaveGroups,
     Count,
 };
 
