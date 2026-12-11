@@ -7,6 +7,7 @@
 #include <cstring>
 #include <atomic>
 #include <exception>
+#include <stdexcept>
 #include <memory>
 #include <thread>
 #include <array>
@@ -322,6 +323,45 @@ void RunUnmappedGapTests() {
     Require(GuestMemory::CommittedRanges(base + page, 2 * page) == std::vector<std::pair<std::uint64_t, std::uint64_t>>{{base + 2 * page, base + 3 * page}}, "the pages after a query that starts in a gap were not described");
     Require(!GuestMemory::Accessible(block, 3 * page) && GuestMemory::Accessible(block + 2 * page, page, true), "an unmapped gap in host memory is misreported");
     Require(!GuestMemory::Accessible(reinterpret_cast<const void*>(std::uintptr_t{0x18}), 4), "a near-null address counts as accessible");
+    std::vector<std::byte> expectedBytes(3 * page, std::byte{0x5a});
+    std::memset(block, 0x5a, page);
+    std::memset(block + 2 * page, 0x5a, page);
+    Require(GuestMemory::CompareMapped(base, std::span<const std::byte>(expectedBytes.data(), page)) == GuestMemory::Compare::Equal, "equal host bytes do not compare equal");
+    Require(GuestMemory::CompareMapped(base, std::span<const std::byte>(expectedBytes.data(), 3 * page)) == GuestMemory::Compare::Unmapped, "a comparison across an unmapped gap in host memory is not reported unmapped");
+    expectedBytes[page - 1] = std::byte{0};
+    Require(GuestMemory::CompareMapped(base + page - 8, std::span<const std::byte>(expectedBytes.data() + page - 8, 8)) == GuestMemory::Compare::Differs, "differing host bytes do not compare different");
+    Require(GuestMemory::CompareMapped(base, std::span<const std::byte>(expectedBytes.data(), 3 * page)) == GuestMemory::Compare::Differs, "a difference before an unmapped gap in host memory is not reported");
+    std::vector<std::byte> hostBytes(40000, std::byte{0x33});
+    std::vector<std::byte> hostCopy(hostBytes);
+    Require(GuestMemory::CompareMapped(reinterpret_cast<std::uint64_t>(hostBytes.data()), hostCopy) == GuestMemory::Compare::Equal, "equal host bytes longer than one piece do not compare equal");
+    hostCopy[30000] = std::byte{0x34};
+    Require(GuestMemory::CompareMapped(reinterpret_cast<std::uint64_t>(hostBytes.data()), hostCopy) == GuestMemory::Compare::Differs, "a difference in a later piece of host bytes is not reported");
+    const std::array<std::byte, 4> element{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    std::vector<std::byte> repeated(256 * 160, std::byte{0x77});
+    for (std::size_t at = 0; at < repeated.size(); at += 256) std::copy(element.begin(), element.end(), repeated.begin() + static_cast<std::ptrdiff_t>(at));
+    const auto repeatedAddress = reinterpret_cast<std::uint64_t>(repeated.data());
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "an element repeated at every stride is not reported");
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 0, element), "an empty repeat is not reported equal");
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 0, 3, element), "a zero stride does not compare the element once");
+    repeated[1] = std::byte{9};
+    Require(!GuestMemory::RepeatsCommitted(repeatedAddress, 0, 3, element), "a zero stride ignores a difference in the element");
+    repeated[1] = std::byte{2};
+    bool rejected = false;
+    try {
+        static_cast<void>(GuestMemory::RepeatsCommitted(repeatedAddress, std::uint64_t{1} << 63, 3, element));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "a repeated range whose extent overflows is not rejected");
+    repeated[256 * 159 + 3] = std::byte{9};
+    Require(!GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "a difference in the last repeated element is not reported");
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 159, element), "bytes after the last compared element changed the result");
+    repeated[256 * 159 + 3] = std::byte{4};
+    repeated[256 * 7 + 4] = std::byte{9};
+    Require(GuestMemory::RepeatsCommitted(repeatedAddress, 256, 160, element), "bytes between the repeated elements changed the result");
+    const std::array<std::byte, 1> filled{std::byte{0x5a}};
+    Require(GuestMemory::RepeatsCommitted(base, 256, page / 256, filled), "a repeat within mapped host pages is not reported");
+    Require(!GuestMemory::RepeatsCommitted(base, 256, 3 * page / 256, filled), "a repeat across an unmapped gap did not read the gap as zero");
     munmap(block, page);
     munmap(block + 2 * page, page);
     alignas(4096) static std::array<std::byte, 4096> imagePage{};

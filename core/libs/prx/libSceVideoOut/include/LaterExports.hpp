@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include <cstdint>
 
 extern "C" {
 
@@ -23,7 +24,7 @@ int APS5_VABI sceVideoOutDebugLatencyMeasureGetLatestLatency();
 int APS5_VABI sceVideoOutGetHandleByBus();
 int APS5_VABI sceVideoOutPostProcessorAddCallback();
 int APS5_VABI sceVideoOutPostProcessorRemoveCallback();
-int APS5_VABI sceVideoOutSetContentDynamicRange();
+int APS5_VABI sceVideoOutSetContentDynamicRange(std::uint32_t range, void* record);
 int APS5_VABI sceVideoOutSysCursorSetSize();
 int APS5_VABI sceVideoOutSysGetCursorInfo();
 int APS5_VABI sceVideoOutSysGetMonitorInfo();
@@ -40,7 +41,7 @@ int APS5_VABI libSceVideoOutUnknown_IkyDS23qu4g_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_gQwfLPPIZQ8_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch();
 
-int APS5_VABI sceVideoOutGetFlipStatusNative();
+int APS5_VABI sceVideoOutGetFlipStatusNative(int handle, void* status);
 int APS5_VABI sceVideoOutSysLatencyMeasureGetLatestLatency();
 
 }

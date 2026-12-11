@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 #ifdef _WIN32
@@ -82,8 +83,8 @@ static void Rejects(TCall callback) {
     bool rejected = false;
     try {
         callback();
-    } catch (const std::runtime_error&) {
-        rejected = errno == 71;
+    } catch (const std::runtime_error& error) {
+        rejected = errno == 71 && std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     Require(rejected);
 }
@@ -120,10 +121,12 @@ static void TestLifecycle() {
     Require(Equal(invalid, {0, 0, 0, 0}));
     cairo_region_get_rectangle(region, 1, &invalid);
     Require(Equal(invalid, {0, 0, 0, 0}));
-    cairo_region_get_rectangle(region, 0, nullptr);
+    Rejects([&] { cairo_region_get_rectangle(region, 0, nullptr); });
     Require(cairo_region_num_rectangles(nullptr) == 0);
-    Require(cairo_region_union_rectangle(nullptr, &invalid) == 7);
-    Require(cairo_region_union_rectangle(region, nullptr) == 7);
+    Rejects([&] { cairo_region_union_rectangle(nullptr, &invalid); });
+    Rejects([&] { cairo_region_get_rectangle(nullptr, 0, &invalid); });
+    Rejects([&] { cairo_region_union_rectangle(region, nullptr); });
+    Require(Equal(invalid, {0, 0, 0, 0}));
     cairo_region_destroy(region);
 }
 
@@ -244,10 +247,35 @@ static void TestGuestPointers() {
     cairo_region_destroy(region);
 }
 
+// cairo-region-private.h (Cairo 1.18.0): the int reference count, then the status.
+static void SetStatus(CairoRegion* region, int status) {
+    std::memcpy(reinterpret_cast<unsigned char*>(region) + sizeof(int), &status, sizeof(status));
+}
+
+static void TestRegionInError() {
+    constexpr int NoMemory = 1;
+    CairoRegion* region = cairo_region_create();
+    Union(region, {1, 2, 3, 4});
+    SetStatus(region, NoMemory);
+    const auto* badIn = reinterpret_cast<const CairoRectangleInt*>(0x10);
+    errno = 71;
+    Require(cairo_region_union_rectangle(region, badIn) == NoMemory);
+    Require(cairo_region_union_rectangle(region, nullptr) == NoMemory);
+    Require(errno == 71);
+    CairoRectangleInt rectangle{9, 9, 9, 9};
+    cairo_region_get_rectangle(region, 0, &rectangle);
+    Require(Equal(rectangle, {0, 0, 0, 0}));
+    Rejects([&] { cairo_region_get_rectangle(region, 0, nullptr); });
+    SetStatus(region, 0);
+    Verify(region, {{1, 2, 3, 4}});
+    cairo_region_destroy(region);
+}
+
 int main() {
     TestLifecycle();
     TestGeometry();
     TestBounds();
     TestRandomUnions();
     TestGuestPointers();
+    TestRegionInError();
 }
