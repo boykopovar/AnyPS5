@@ -285,8 +285,12 @@ PipelineBinaryStore::RestoreResult PipelineBinaryStore::restoreFile(const VkComp
     VkPipelineBinaryInfoKHR binary{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR, nullptr, static_cast<std::uint32_t>(count), binaries.handles.data()};
     auto restoredInfo = info;
     restoredInfo.pNext = &binary;
-    const auto started = std::chrono::steady_clock::now();
-    const auto result = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, VK_NULL_HANDLE, 1, &restoredInfo, nullptr, pipeline);
+    std::chrono::steady_clock::time_point started;
+    const auto result = [&] {
+        auto lock = context.LockPipelineCacheForUse();
+        started = std::chrono::steady_clock::now();
+        return context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, VK_NULL_HANDLE, 1, &restoredInfo, nullptr, pipeline);
+    }();
     if (result != VK_SUCCESS) {
         if (*pipeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, *pipeline, nullptr);
         *pipeline = VK_NULL_HANDLE;
@@ -369,8 +373,12 @@ void PipelineBinaryStore::CreateComputePipeline(const VkComputePipelineCreateInf
         auto captureInfo = info;
         VkPipelineCreateFlags2CreateInfoKHR flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, nullptr, static_cast<VkPipelineCreateFlags2KHR>(info.flags) | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR};
         captureInfo.pNext = &flags;
-        const auto started = std::chrono::steady_clock::now();
-        const auto result = create(context.device, VK_NULL_HANDLE, 1, &captureInfo, nullptr, pipeline);
+        std::chrono::steady_clock::time_point started;
+        const auto result = [&] {
+            auto lock = context.LockPipelineCacheForUse();
+            started = std::chrono::steady_clock::now();
+            return create(context.device, VK_NULL_HANDLE, 1, &captureInfo, nullptr, pipeline);
+        }();
         const auto milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         if (result == VK_SUCCESS) {
             struct Release {
@@ -398,7 +406,7 @@ void PipelineBinaryStore::CreateComputePipeline(const VkComputePipelineCreateInf
         std::fprintf(stderr, "[pipeline-binary] capture build rejected key=%016llx result=%d; rebuilding without capture\n", static_cast<unsigned long long>(ShaderRecompiler::HashBytes(key)), static_cast<int>(result));
         rememberThreshold(key, true);
     }
-    auto lock = context.pipelineCacheSynchronization != nullptr ? context.pipelineCacheSynchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
+    auto lock = context.LockPipelineCacheForUse();
     Check(create(context.device, context.pipelineCache, 1, &info, nullptr, pipeline), "vkCreateComputePipelines");
 }
 

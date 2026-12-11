@@ -39,6 +39,9 @@ unsigned otherBinaryCalls = 0;
 unsigned binaryLookups = 0;
 unsigned driverQueries = 0;
 VkDriverId queriedDriver = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+const PipelineCacheSynchronization* snapshotProbe = nullptr;
+unsigned probedCreates = 0;
+unsigned unguardedCreates = 0;
 
 void Check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -154,6 +157,12 @@ VKAPI_ATTR VkResult VKAPI_CALL Key(VkDevice device, const VkPipelineCreateInfoKH
 
 VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, VkPipelineCache cache, std::uint32_t count, const VkComputePipelineCreateInfo* info, const VkAllocationCallbacks*, VkPipeline* pipeline) {
     Check(count == 1, "expected one pipeline");
+    if (snapshotProbe != nullptr) {
+        bool snapshot = false;
+        std::thread([&] { snapshot = snapshotProbe->TryLockForSnapshot().owns_lock(); }).join();
+        ++probedCreates;
+        if (snapshot) ++unguardedCreates;
+    }
     const auto* chain = static_cast<const VkBaseInStructure*>(info->pNext);
     bool capture = false;
     bool restore = false;
@@ -557,6 +566,25 @@ int main(int argc, char** argv) try {
     PipelineBinaryStore reopenedCurrent(context, properties, driverId);
     reopenedCurrent.CreateComputePipeline(info, spirv, layout, &pipeline);
     Check(pipeline != VK_NULL_HANDLE && restored == restoredBeforeVersion && binaries.empty(), "a binary stored under key version 1 was restored");
+    PipelineCacheSynchronization synchronization;
+    context.pipelineCacheSynchronization = &synchronization;
+    snapshotProbe = &synchronization;
+    ++spirv[2];
+    const auto capturesBeforeLock = captures;
+    const auto restoredBeforeLock = restored;
+    PipelineBinaryStore guardedCapture(context, properties, driverId);
+    guardedCapture.CreateComputePipeline(info, spirv, layout, &pipeline);
+    PipelineBinaryStore guardedRestore(context, properties, driverId);
+    guardedRestore.CreateComputePipeline(info, spirv, layout, &pipeline);
+    ++spirv[2];
+    captureFailure = true;
+    guardedRestore.CreateComputePipeline(info, spirv, layout, &pipeline);
+    captureFailure = false;
+    snapshotProbe = nullptr;
+    context.pipelineCacheSynchronization = nullptr;
+    Check(pipeline != VK_NULL_HANDLE && captures == capturesBeforeLock + 2 && restored == restoredBeforeLock + 1 && binaries.empty(), "the locked capture, restore and rejected capture did not take their paths");
+    Check(probedCreates == 4 && unguardedCreates == 0, "a pipeline cache snapshot could be taken while a pipeline binary capture or restore created its pipeline");
+    Check(synchronization.TryLockForSnapshot().owns_lock(), "a pipeline creation kept the pipeline-use lock");
     std::puts("pipeline binary keys, round-trip, compatibility, corruption, rejection and fallback passed");
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
