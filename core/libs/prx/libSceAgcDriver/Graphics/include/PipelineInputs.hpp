@@ -149,7 +149,8 @@ struct PipelineInputsContents {
 [[nodiscard]] PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
-    const std::function<void(const PipelineInputRequest&)>& visitRequest = {});
+    const std::function<void(const PipelineInputRequest&)>& visitRequest = {},
+    const std::function<void(const PipelineInputGraphics&)>& visitGraphics = {});
 
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();

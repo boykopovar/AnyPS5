@@ -584,7 +584,8 @@ std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& 
 }
 
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
-    const std::function<void(const PipelineInputRequest&)>& visitRequest) {
+    const std::function<void(const PipelineInputRequest&)>& visitRequest,
+    const std::function<void(const PipelineInputGraphics&)>& visitGraphics) {
     PipelineInputsContents contents;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
@@ -646,7 +647,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 graphics.id = id;
                 if (!decodeStages(at(fields, PipelineInputField::Stages), graphics.stages)) return badRecord("unreadable: malformed graphics stages");
                 if (!readRaw(at(fields, PipelineInputField::RecipeFormat), graphics.recipeFormat)) return badRecord("unreadable: malformed graphics recipe format");
-                if (graphics.recipeFormat != PipelineInputsRecipeVersion) return badRecord("incompatible: graphics recipe format");
+                if (graphics.recipeFormat != PipelineInputsRecipeVersion) return skipped("incompatible: graphics recipe format");
                 const auto recipe = at(fields, PipelineInputField::Recipe);
                 GraphicsPipelineRecipe decoded;
                 if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) return badRecord("unreadable: malformed graphics recipe");
@@ -661,6 +662,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                     return badRecord("unreadable: graphics input id mismatch");
                 if (!seenGraphics.insert(id).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
+                if (visitGraphics) return visitGraphics(graphics);
                 contents.graphics.push_back(std::move(graphics));
             }
         });

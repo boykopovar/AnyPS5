@@ -808,9 +808,10 @@ public:
     }
 
     bool Run(std::function<void()> work, std::size_t bytes) {
-        if (!work || !Enabled()) return false;
+        if (!work || path.empty()) return false;
         {
             std::lock_guard lock(mutex);
+            if (mismatched.load(std::memory_order_relaxed)) return false;
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
             if (bytes > MaxInputBytes - queuedInputBytes) return false;
             Pending pending;
@@ -1055,10 +1056,12 @@ private:
             }
             try {
                 if (pending.input) {
-                    std::filesystem::create_directories(path.parent_path());
-                    CacheFileLock lock(lockPath);
-                    if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
-                    pending.input();
+                    if (Enabled()) {
+                        std::filesystem::create_directories(path.parent_path());
+                        CacheFileLock lock(lockPath);
+                        if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
+                        pending.input();
+                    }
                 } else {
                     write(pending);
                 }
@@ -1779,7 +1782,7 @@ bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes) {
 
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr) journal->Flush();
+    if (journal != nullptr && !journal->Path().empty()) journal->Flush();
 }
 
 void ReportPipelineJournal() {
