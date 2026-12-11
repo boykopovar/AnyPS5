@@ -22,7 +22,7 @@ namespace {
 FT_Library ReadGuestLibrary(GuestLibrary* library, const char* func) {
     if (!library) return nullptr;
     FT_Library host = nullptr;
-    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0 || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) NotImplemented_nid_no_patch(func);
+    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0 || !GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host))) GuestFault_nid_no_patch(func);
     return host;
 }
 
@@ -219,7 +219,10 @@ int APS5_VABI FreeTypeSetMMBlendCoordinates_nid_no_patch(GuestFaceRec* face, std
     GuestFace* owner = FaceOf(face);
     std::vector<FT_Fixed> host = HostCoordinates(coordinates, count, "FT_Set_MM_Blend_Coordinates_nid_postfix");
     FT_Fixed placeholder = 0;
-    const FT_Error error = FT_Set_MM_Blend_Coordinates(owner ? owner->host : nullptr, count, coordinates ? (host.empty() ? &placeholder : host.data()) : nullptr);
+    FT_Fixed* const values = coordinates ? (host.empty() ? &placeholder : host.data()) : nullptr;
+    const FT_Face native = owner ? owner->host : nullptr;
+    const auto setter = native && FT_IS_SFNT(native) ? FT_Set_Var_Blend_Coordinates : FT_Set_MM_Blend_Coordinates;
+    const FT_Error error = setter(native, count, values);
     if (owner) SyncFace(*owner);
     return error;
 }

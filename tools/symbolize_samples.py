@@ -22,6 +22,8 @@ If two loaded modules share a name, their frames stay unsymbolized because the s
 
 The sampler rewrites its files every 20 s with totals since start-up. --since takes an earlier copy of the same
 file and subtracts it, which keeps only the samples taken between the two copies (a steady-state window).
+Use complete snapshots for subtraction. Process-thread snapshots may be incomplete when a selected thread
+reaches the sampler's 40-address limit.
 
 A module with no such record is also left unsymbolized, since nothing shows which build it was; --unverified
 symbolizes it anyway against the file found.
@@ -44,6 +46,7 @@ captures, and unresolved address occurrences in address captures."""
 IMAGE_SCN_CNT_CODE = 0x20
 IMAGE_SYM_CLASS_EXTERNAL = 2
 IMAGE_SYM_CLASS_STATIC = 3
+PROCESS_THREAD_ADDRESS_LIMIT = 40
 
 
 class PeModule:
@@ -315,7 +318,7 @@ class Symbolizer:
             return symbol
         if symbol not in self.demangled:
             plain = symbol.lstrip("~")
-            result = subprocess.run(["c++filt", plain], capture_output=True, text=True)
+            result = subprocess.run(["c++filt", plain], capture_output=True, text=True, encoding="utf-8", errors="replace")
             text = result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else plain
             self.demangled[symbol] = ("~" if symbol.startswith("~") else "") + text
         return self.demangled[symbol]
@@ -325,22 +328,43 @@ def is_ascii_digits(value):
     return value.isascii() and value.isdigit()
 
 
+MODULE_HEADER_HEX = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
+MODULE_HEADER_PREFIX = re.compile(r"^[ \t]*#[ \t]+module(?=[ \t]|$)")
+MODULE_HEADER = re.compile(
+    rf"(.*\S)[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]+({MODULE_HEADER_HEX.pattern})[ \t]*", re.ASCII
+)
+SAMPLE_OFFSET = re.compile(r"0x[0-9a-fA-F]+")
+SAMPLE_ADDRESS = re.compile(rf"(.*\S)[ \t]+({SAMPLE_OFFSET.pattern})[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]*", re.ASCII)
+
+
 def is_hex(value):
-    return re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", value) is not None
+    return MODULE_HEADER_HEX.fullmatch(value) is not None
 
 
 def read_headers(lines, path=None):
     headers = {}
     for number, line in enumerate(lines, 1):
-        parts = line.split(None, 2)
-        if len(parts) < 2 or parts[:2] != ["#", "module"]:
-            continue
-        fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
-        if len(fields) != 3 or not (is_hex(fields[1]) and is_hex(fields[2])):
-            location = f"{path}:{number}" if path is not None else f"line {number}"
-            raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
-        name = fields[0].lower()
-        identity = (int(fields[1], 16), int(fields[2], 16))
+        prefix = MODULE_HEADER_PREFIX.match(line)
+        header = None
+        if prefix is not None:
+            if line.startswith("# module ") and "\t" not in line:
+                record = line[len("# module "):]
+            else:
+                record = line[prefix.end():].lstrip(" \t")
+            header = MODULE_HEADER.fullmatch(record)
+        if header is not None:
+            fields = header.groups()
+        else:
+            parts = line.split(None, 2)
+            if parts[:2] != ["#", "module"]:
+                continue
+            fields = parts[2].rsplit(None, 2) if len(parts) == 3 else []
+            if len(fields) != 3 or not all(is_hex(value) for value in fields[1:]):
+                location = f"{path}:{number}" if path is not None else f"line {number}"
+                raise ValueError(f"{location}: expected '# module <name> <size> <timestamp>'")
+        name, size, timestamp = fields
+        name = name.lower()
+        identity = (int(size, 16), int(timestamp, 16))
         headers[name] = False if name in headers else identity
     return headers
 
@@ -354,11 +378,12 @@ class Samples:
         self.inclusive = collections.Counter()
         self.total = collections.Counter()
         self.threads = set()
+        self.address_rows_by_thread = collections.Counter()
         self.unheaded_addresses = False
 
 
 def load(path, thread=None):
-    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    lines = Path(path).read_text(encoding="utf-8-sig").split("\n")
     samples = Samples()
     samples.headers = read_headers(lines, path)
     current = None
@@ -386,9 +411,17 @@ def load(path, thread=None):
             if thread is None or current == thread:
                 samples.total["threads"] += int(parts[3])
             continue
-        fields = line.strip().rsplit(None, 3)
-        if len(fields) == 4 and ((fields[2].isdigit() and fields[3].isdigit()) or re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is not None):
-            if re.fullmatch(r"0x[0-9a-fA-F]+", fields[1]) is None:
+        record = line
+        if "\t" in line or (current is not None and not line.startswith("  ")):
+            record = line.lstrip(" \t")
+        elif current is not None:
+            record = line[2:]
+        address = SAMPLE_ADDRESS.fullmatch(record)
+        fields = address.groups() if address is not None else line.strip().rsplit(None, 3)
+        address_offset = len(fields) == 4 and SAMPLE_OFFSET.fullmatch(fields[1]) is not None
+        address_counts = len(fields) == 4 and fields[2].isdigit() and fields[3].isdigit()
+        if address_offset or address_counts:
+            if not address_offset:
                 raise ValueError(f"{path}:{number}: expected a hexadecimal offset after the module name")
             if not (is_ascii_digits(fields[2]) and is_ascii_digits(fields[3])):
                 raise ValueError(f"{path}:{number}: expected 'frame;...;frame count', 'module offset self inclusive' or 'thread <id> samples <n>'")
@@ -398,6 +431,8 @@ def load(path, thread=None):
                 if thread is not None:
                     raise ValueError(f"{path}:{number}: thread filtering requires thread headings in an address capture")
             if thread is None or current == thread:
+                if current is not None:
+                    samples.address_rows_by_thread[current] += 1
                 samples.self_counts[(fields[0], fields[1])] += int(fields[2])
                 samples.inclusive[(fields[0], fields[1])] += int(fields[3])
             continue
@@ -427,6 +462,7 @@ def validate_window(later, earlier):
                 name, separator, _ = frame.partition("+0x")
                 if separator:
                     modules.add(name)
+    modules.discard("?")
     for name in sorted(modules):
         key = name.lower()
         if key not in later.headers or key not in earlier.headers:
@@ -441,7 +477,14 @@ def validate_window(later, earlier):
             raise ValueError(f"{name}: cumulative sample counters decreased between captures")
 
 
-def window(later, earlier):
+def window(later, earlier, require_matching=False):
+    for label, snapshot in (("earlier", earlier), ("later", later)):
+        for thread, count in snapshot.address_rows_by_thread.items():
+            if count >= PROCESS_THREAD_ADDRESS_LIMIT:
+                raise ValueError(f"{label} snapshot: thread {thread} reached the {PROCESS_THREAD_ADDRESS_LIMIT}-address limit; "
+                                 "use complete address or collapsed-stack snapshots with --since")
+    if require_matching:
+        validate_window(later, earlier)
     result = Samples()
     result.headers = dict(later.headers)
     result.capture_format = later.capture_format or earlier.capture_format
@@ -639,12 +682,7 @@ def symbolize(parser, args):
         earlier = load(args.since, args.thread)
         if samples.capture_format and earlier.capture_format and samples.capture_format != earlier.capture_format:
             raise ValueError(f"{args.since}: sample captures use different data formats")
-        if args.require_matching_window:
-            try:
-                validate_window(samples, earlier)
-            except ValueError as error:
-                parser.error(str(error))
-        samples = window(samples, earlier)
+        samples = window(samples, earlier, require_matching=args.require_matching_window)
     if args.out and samples.stacks:
         referenced_modules = {name.lower() for name, _ in samples.self_counts}
         referenced_modules.update(name.lower() for name, _ in samples.inclusive)
@@ -672,16 +710,17 @@ def symbolize(parser, args):
             parser.error("symbolized output must be separate from module inputs")
     symbolizer = Symbolizer(args.libs, samples.headers, args.demangle, warn=lambda text: print("warning: " + text, file=sys.stderr), unverified=args.unverified)
     if args.json:
-        print(json.dumps(json_report(symbolizer, samples, args.top), ensure_ascii=True))
+        lines = [json.dumps(json_report(symbolizer, samples, args.top), ensure_ascii=True)]
     else:
-        for line in summarize(symbolizer, samples, args.top):
-            print(line)
+        lines = summarize(symbolizer, samples, args.top)
     if args.out:
         if not samples.stacks:
             parser.error("--out needs a collapsed-stack file")
         with open(args.out, "w", encoding="utf-8") as output:
             for frames, count in samples.stacks.items():
                 output.write(";".join(symbolizer.frame(frame) for frame in frames.split(";")) + f" {count}\n")
+    for line in lines:
+        print(line)
     return 0
 
 

@@ -10,7 +10,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "prx/libc/include/general/ExportMacros.hpp"
@@ -49,22 +48,146 @@ struct RequestState {
     std::string boundary;
 };
 
+class FlatRequestMap {
+public:
+    struct Slot {
+        std::int64_t key = 0;
+        RequestState value{};
+    };
+
+    RequestState* find(std::int64_t key) {
+        if (size_ == 0 || key == 0) return nullptr;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = hashKey(key) & mask;
+        while (slots_[index].key != 0) {
+            if (slots_[index].key == key) return &slots_[index].value;
+            index = (index + 1) & mask;
+        }
+        return nullptr;
+    }
+
+    bool contains(std::int64_t key) const {
+        if (size_ == 0 || key == 0) return false;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = hashKey(key) & mask;
+        while (slots_[index].key != 0) {
+            if (slots_[index].key == key) return true;
+            index = (index + 1) & mask;
+        }
+        return false;
+    }
+
+    void emplace(std::int64_t key, RequestState&& value) {
+        if ((size_ + 1) * 10 >= slots_.size() * 7) {
+            rehash(slots_.empty() ? 16 : slots_.size() * 2);
+        }
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = hashKey(key) & mask;
+        while (slots_[index].key != 0) {
+            if (slots_[index].key == key) {
+                slots_[index].value = std::move(value);
+                return;
+            }
+            index = (index + 1) & mask;
+        }
+        slots_[index].key = key;
+        slots_[index].value = std::move(value);
+        ++size_;
+    }
+
+    bool erase(std::int64_t key) {
+        if (size_ == 0 || key == 0) return false;
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t index = hashKey(key) & mask;
+        while (slots_[index].key != 0) {
+            if (slots_[index].key == key) {
+                eraseAt(index);
+                return true;
+            }
+            index = (index + 1) & mask;
+        }
+        return false;
+    }
+
+private:
+    static std::size_t hashKey(std::int64_t key) {
+        std::uint64_t x = static_cast<std::uint64_t>(key);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccduLL;
+        x ^= x >> 33;
+        return static_cast<std::size_t>(x);
+    }
+
+    void eraseAt(std::size_t hole) {
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t cur = (hole + 1) & mask;
+        while (slots_[cur].key != 0) {
+            const std::size_t home = hashKey(slots_[cur].key) & mask;
+            if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                slots_[hole] = std::move(slots_[cur]);
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots_[hole].key = 0;
+        slots_[hole].value = {};
+        --size_;
+    }
+
+    void rehash(std::size_t capacity) {
+        std::vector<Slot> grown(capacity);
+        const std::size_t mask = capacity - 1;
+        for (auto& slot : slots_) {
+            if (slot.key == 0) continue;
+            std::size_t index = hashKey(slot.key) & mask;
+            while (grown[index].key != 0) {
+                index = (index + 1) & mask;
+            }
+            grown[index] = std::move(slot);
+        }
+        slots_ = std::move(grown);
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t size_ = 0;
+};
+
 struct UserContext {
     int userId = -1;
     std::uint32_t nextRequestSlot = 1;
-    std::unordered_map<std::int64_t, RequestState> requests;
+    FlatRequestMap requests;
 };
 
 struct LibraryContext {
     std::size_t poolSize = 0;
     std::uint16_t nextUserSlot = 1;
-    std::unordered_map<int, UserContext> userContexts;
+    std::vector<std::pair<int, UserContext>> userContexts;
 };
 
 static std::mutex g_stateMutex;
 static std::uint16_t g_nextLibContextSlot = 1;
-static std::unordered_map<int, LibraryContext> g_libraryContexts;
-static std::unordered_map<int, PushHandle> pushHandles;
+static std::vector<std::pair<int, LibraryContext>> g_libraryContexts;
+static std::vector<std::pair<int, PushHandle>> pushHandles;
+
+template <typename Value>
+static Value* FindById(std::vector<std::pair<int, Value>>& entries, int id) {
+    for (auto& entry : entries) {
+        if (entry.first == id) return &entry.second;
+    }
+    return nullptr;
+}
+
+template <typename Value>
+static bool EraseById(std::vector<std::pair<int, Value>>& entries, int id) {
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].first == id) {
+            if (i + 1 < entries.size()) entries[i] = std::move(entries.back());
+            entries.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
 
 static int UnpackLibContextIdFromUser(int userContextId) {
     return static_cast<int>(static_cast<std::uint32_t>(userContextId) >> 16);
@@ -79,28 +202,26 @@ static int UnpackUserContextIdFromRequest(std::int64_t requestId) {
 }
 
 static LibraryContext* FindLibraryContextLocked(int libCtxId) {
-    const auto it = g_libraryContexts.find(libCtxId);
-    return it != g_libraryContexts.end() ? &it->second : nullptr;
+    return FindById(g_libraryContexts, libCtxId);
 }
 
 static int FindUserContextLocked(int userContextId, UserContext*& outUserCtx) {
     LibraryContext* libCtx = FindLibraryContextLocked(UnpackLibContextIdFromUser(userContextId));
     if (!libCtx) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
-    const auto it = libCtx->userContexts.find(userContextId);
-    if (it == libCtx->userContexts.end()) return SCE_NP_WEBAPI2_ERROR_USER_CONTEXT_NOT_FOUND;
-    outUserCtx = &it->second;
+    UserContext* userCtx = FindById(libCtx->userContexts, userContextId);
+    if (!userCtx) return SCE_NP_WEBAPI2_ERROR_USER_CONTEXT_NOT_FOUND;
+    outUserCtx = userCtx;
     return 0;
 }
 
-static int FindRequestLocked(std::int64_t requestId, RequestState*& outRequest, UserContext** outUserCtx = nullptr) {
+static int FindRequestLocked(std::int64_t requestId, RequestState*& outRequest) {
     LibraryContext* libCtx = FindLibraryContextLocked(UnpackLibContextIdFromRequest(requestId));
     if (!libCtx) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
-    const auto userIt = libCtx->userContexts.find(UnpackUserContextIdFromRequest(requestId));
-    if (userIt == libCtx->userContexts.end()) return SCE_NP_WEBAPI2_ERROR_USER_CONTEXT_NOT_FOUND;
-    const auto reqIt = userIt->second.requests.find(requestId);
-    if (reqIt == userIt->second.requests.end()) return SCE_NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND;
-    if (outUserCtx) *outUserCtx = &userIt->second;
-    outRequest = &reqIt->second;
+    UserContext* userCtx = FindById(libCtx->userContexts, UnpackUserContextIdFromRequest(requestId));
+    if (!userCtx) return SCE_NP_WEBAPI2_ERROR_USER_CONTEXT_NOT_FOUND;
+    RequestState* request = userCtx->requests.find(requestId);
+    if (!request) return SCE_NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND;
+    outRequest = request;
     return 0;
 }
 
@@ -108,7 +229,7 @@ static int AllocateLibraryContextIdLocked() {
     for (std::uint32_t attempt = 0; attempt < 0x7FFFu; ++attempt) {
         const int candidate = static_cast<int>(g_nextLibContextSlot);
         g_nextLibContextSlot = g_nextLibContextSlot >= 0x7FFFu ? 1u : static_cast<std::uint16_t>(g_nextLibContextSlot + 1u);
-        if (!g_libraryContexts.contains(candidate)) return candidate;
+        if (!FindLibraryContextLocked(candidate)) return candidate;
     }
     return 0;
 }
@@ -118,7 +239,7 @@ static int AllocateUserContextIdLocked(int libCtxId, LibraryContext& libCtx) {
         const std::uint16_t slot = libCtx.nextUserSlot;
         libCtx.nextUserSlot = libCtx.nextUserSlot == 0xFFFFu ? 1u : static_cast<std::uint16_t>(libCtx.nextUserSlot + 1u);
         const int candidate = static_cast<int>((static_cast<std::uint32_t>(libCtxId) << 16) | slot);
-        if (!libCtx.userContexts.contains(candidate)) return candidate;
+        if (!FindById(libCtx.userContexts, candidate)) return candidate;
     }
     return 0;
 }
@@ -137,7 +258,7 @@ static int CreateLibraryContext(size_t poolSize) {
     std::lock_guard lock(g_stateMutex);
     const int libCtxId = AllocateLibraryContextIdLocked();
     if (libCtxId == 0) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
-    g_libraryContexts.emplace(libCtxId, LibraryContext{poolSize});
+    g_libraryContexts.emplace_back(libCtxId, LibraryContext{poolSize});
     return libCtxId;
 }
 
@@ -243,27 +364,24 @@ int APS5_VABI sceNpWebApi2CreateUserContext(int lib_ctx_id, int user_id) {
     }
     const int userCtxId = AllocateUserContextIdLocked(lib_ctx_id, *libCtx);
     if (userCtxId == 0) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
-    libCtx->userContexts.emplace(userCtxId, UserContext{user_id});
+    libCtx->userContexts.emplace_back(userCtxId, UserContext{user_id});
     return userCtxId;
 }
 
 int APS5_VABI sceNpWebApi2DeleteRequest(int64_t request_id) {
     std::lock_guard lock(g_stateMutex);
-    RequestState* request = nullptr;
-    UserContext* userCtx = nullptr;
-    const int lookupError = FindRequestLocked(request_id, request, &userCtx);
-    if (lookupError != 0) return lookupError;
-    (void)request;
-    userCtx->requests.erase(request_id);
-    return 0;
+    LibraryContext* libCtx = FindLibraryContextLocked(UnpackLibContextIdFromRequest(request_id));
+    if (!libCtx) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
+    UserContext* userCtx = FindById(libCtx->userContexts, UnpackUserContextIdFromRequest(request_id));
+    if (!userCtx) return SCE_NP_WEBAPI2_ERROR_USER_CONTEXT_NOT_FOUND;
+    return userCtx->requests.erase(request_id) ? 0 : SCE_NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND;
 }
 
 int APS5_VABI sceNpWebApi2DeleteUserContext(int user_context_id) {
     std::lock_guard lock(g_stateMutex);
     LibraryContext* libCtx = FindLibraryContextLocked(UnpackLibContextIdFromUser(user_context_id));
     if (!libCtx) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
-    if (libCtx->userContexts.erase(user_context_id) == 0) return SCE_NP_WEBAPI2_ERROR_USER_CONTEXT_NOT_FOUND;
-    return 0;
+    return EraseById(libCtx->userContexts, user_context_id) ? 0 : SCE_NP_WEBAPI2_ERROR_USER_CONTEXT_NOT_FOUND;
 }
 
 int APS5_VABI sceNpWebApi2GetHttpResponseHeaderValue(int64_t request_id, const char* field_name, char* value, size_t value_size) {
@@ -312,27 +430,27 @@ int APS5_VABI sceNpWebApi2PushEventCreateFilter(int lib_ctx_id, int handle_id, c
 
 int APS5_VABI sceNpWebApi2PushEventCreateHandle(int libraryContextId) {
     std::lock_guard lock(g_stateMutex);
-    if (!g_libraryContexts.contains(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
+    if (!FindLibraryContextLocked(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
     const int handleId = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    pushHandles.emplace(handleId, PushHandle{libraryContextId});
+    pushHandles.emplace_back(handleId, PushHandle{libraryContextId});
     return handleId;
 }
 
 int APS5_VABI sceNpWebApi2PushEventAbortHandle(int libraryContextId, int handleId) {
     std::lock_guard lock(g_stateMutex);
-    if (!g_libraryContexts.contains(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
-    const auto handle = pushHandles.find(handleId);
-    if (handle == pushHandles.end() || handle->second.libraryContextId != libraryContextId) return SCE_NP_WEBAPI2_ERROR_INVALID_HANDLE;
-    handle->second.aborted = true;
+    if (!FindLibraryContextLocked(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
+    PushHandle* handle = FindById(pushHandles, handleId);
+    if (!handle || handle->libraryContextId != libraryContextId) return SCE_NP_WEBAPI2_ERROR_INVALID_HANDLE;
+    handle->aborted = true;
     return 0;
 }
 
 int APS5_VABI sceNpWebApi2PushEventDeleteHandle(int libraryContextId, int handleId) {
     std::lock_guard lock(g_stateMutex);
-    if (!g_libraryContexts.contains(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
-    const auto handle = pushHandles.find(handleId);
-    if (handle == pushHandles.end() || handle->second.libraryContextId != libraryContextId) return SCE_NP_WEBAPI2_ERROR_INVALID_HANDLE;
-    pushHandles.erase(handle);
+    if (!FindLibraryContextLocked(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
+    PushHandle* handle = FindById(pushHandles, handleId);
+    if (!handle || handle->libraryContextId != libraryContextId) return SCE_NP_WEBAPI2_ERROR_INVALID_HANDLE;
+    EraseById(pushHandles, handleId);
     return 0;
 }
 
@@ -367,9 +485,8 @@ int APS5_VABI sceNpWebApi2SendRequest(int64_t request_id, const void* data, size
 
 int APS5_VABI sceNpWebApi2Terminate(int lib_ctx_id) {
     std::lock_guard lock(g_stateMutex);
-    if (!g_libraryContexts.contains(lib_ctx_id)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
+    if (!EraseById(g_libraryContexts, lib_ctx_id)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
     std::erase_if(pushHandles, [lib_ctx_id](const auto& item) { return item.second.libraryContextId == lib_ctx_id; });
-    g_libraryContexts.erase(lib_ctx_id);
     return 0;
 }
 
@@ -385,10 +502,10 @@ int APS5_VABI sceNpWebApi2PushEventDeleteFilter(std::int32_t libraryContextId, s
 
 int APS5_VABI sceNpWebApi2PushEventSetHandleTimeout(int libraryContextId, int handleId, std::uint32_t timeout) {
     std::lock_guard lock(g_stateMutex);
-    if (!g_libraryContexts.contains(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
-    const auto handle = pushHandles.find(handleId);
-    if (handle == pushHandles.end() || handle->second.libraryContextId != libraryContextId) return SCE_NP_WEBAPI2_ERROR_INVALID_HANDLE;
-    handle->second.timeout = timeout;
+    if (!FindLibraryContextLocked(libraryContextId)) return SCE_NP_WEBAPI2_ERROR_INVALID_CONTEXT;
+    PushHandle* handle = FindById(pushHandles, handleId);
+    if (!handle || handle->libraryContextId != libraryContextId) return SCE_NP_WEBAPI2_ERROR_INVALID_HANDLE;
+    handle->timeout = timeout;
     return 0;
 }
 

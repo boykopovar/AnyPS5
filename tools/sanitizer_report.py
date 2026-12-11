@@ -1,6 +1,8 @@
 import argparse
+import errno
 import html
 import json
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -15,6 +17,15 @@ REPORT_LINES = (
     re.compile(r"(?:ERROR|WARNING|FATAL): \w+Sanitizer: .*"),
     re.compile(r"^.*runtime error: .*", re.MULTILINE),
     re.compile(r"^\w+Sanitizer:DEADLYSIGNAL\b", re.MULTILINE),
+)
+SANITIZER_NAMES = r"(?:Address|Leak|Thread|UndefinedBehavior)Sanitizer"
+FAILURE_LINES = (
+    re.compile(rf"^(?:==\d+==[ \t]*)?SUMMARY: {SANITIZER_NAMES}: .+", re.MULTILINE),
+    re.compile(rf"^(?:==\d+==[ \t]*)?(?:ERROR|WARNING|FATAL): {SANITIZER_NAMES}: .+", re.MULTILINE),
+    re.compile(r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
+               r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )"
+               r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
+    re.compile(rf"^{SANITIZER_NAMES}:DEADLYSIGNAL\b", re.MULTILINE),
 )
 REPORT_LENGTH = 200
 
@@ -43,6 +54,8 @@ def results(path, *, root=None):
             outcome = "skipped"
         elif status in FAILED_STATUSES:
             outcome = "failed"
+        elif first_report(case_output(case), FAILURE_LINES):
+            outcome = "failed"
         else:
             outcome = "passed"
         found[name] = outcome
@@ -51,12 +64,29 @@ def results(path, *, root=None):
     return found
 
 
-def first_report(output):
-    for pattern in REPORT_LINES:
+def case_output(case):
+    return "\n".join(case.findtext(channel) or "" for channel in ("system-out", "system-err"))
+
+
+def report_excerpt(text):
+    line = " ".join(text.split())
+    return line if len(line) <= REPORT_LENGTH else line[:REPORT_LENGTH - 3] + "..."
+
+
+def first_report(output, patterns=REPORT_LINES):
+    for pattern in patterns:
         if match := pattern.search(output):
-            line = " ".join(match.group(0).split())
-            return line if len(line) <= REPORT_LENGTH else line[:REPORT_LENGTH - 3] + "..."
+            return report_excerpt(match.group(0))
     return ""
+
+
+def ctest_failure_reasons(root):
+    reasons = {}
+    for case in root.iter("testcase"):
+        for element in case:
+            if element.tag in ("failure", "error") and (message := report_excerpt(element.get("message", ""))):
+                reasons.setdefault(case.get("name"), message)
+    return reasons
 
 
 def reports(path, *, root=None):
@@ -64,11 +94,12 @@ def reports(path, *, root=None):
         root = ET.parse(path).getroot()
     found = {}
     for case in root.iter("testcase"):
-        output = [case.findtext(channel) or "" for channel in ("system-out", "system-err")]
+        output = [case_output(case)]
         for element in case:
             if element.tag in ("failure", "error"):
                 output.extend((element.text or "", element.get("message", "")))
-        if report := first_report("\n".join(output)):
+        text = "\n".join(output)
+        if report := first_report(text, FAILURE_LINES) or first_report(text):
             found[case.get("name")] = report
     return found
 
@@ -112,17 +143,20 @@ def test_name(text):
                             for character in text) + "</code>"
 
 
-def summarize(title, found, known=None, details=None):
-    known, details = known or {}, details or {}
+def summarize(title, found, known=None, details=None, *, ctest_reasons=None):
+    known, details, ctest_reasons = known or {}, details or {}, ctest_reasons or {}
     counts = {outcome: sum(1 for value in found.values() if value == outcome) for outcome in ("passed", "skipped")}
     failed = sorted(name for name, outcome in found.items() if unexpected_failure(name, outcome, known))
     expected = sorted(name for name, outcome in found.items() if outcome == "failed" and name in known)
     tally = f"{len(failed) + len(expected)} failed" + (f" ({len(expected)} known)" if expected else "")
     lines = [f"### {title}", "",
              f"{len(found)} tests: {counts['passed']} passed, {counts['skipped']} skipped, {tally}.", ""]
-    if failed and any(name in details for name in failed):
-        lines += ["| Failed test | First sanitizer report |", "| - | - |"]
-        lines += [f"| {test_name(name)} | {detail_cell(details.get(name, ''))} |" for name in failed] + [""]
+    has_ctest_reasons = any(name in ctest_reasons and name not in details for name in failed)
+    if has_ctest_reasons or any(name in details for name in failed):
+        heading = "First sanitizer report or CTest failure" if has_ctest_reasons else "First sanitizer report"
+        lines += [f"| Failed test | {heading} |", "| - | - |"]
+        lines += [f"| {test_name(name)} | {detail_cell(details.get(name, ctest_reasons.get(name, '')))} |"
+                  for name in failed] + [""]
     elif failed:
         lines += ["| Failed test |", "| - |"] + [f"| {test_name(name)} |" for name in failed] + [""]
     if expected:
@@ -165,7 +199,7 @@ def main(argv=None):
         known = load_known(args.known, args.sanitizer) if args.known else {}
         root = ET.parse(args.junit).getroot()
         found, details = results(args.junit, root=root), reports(args.junit, root=root)
-        text, failing = summarize(args.title, found, known, details)
+        text, failing = summarize(args.title, found, known, details, ctest_reasons=ctest_failure_reasons(root))
         output = text
         if args.json:
             output = json.dumps({"title": args.title, "unexpected_failure": failing,
@@ -183,7 +217,19 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError) as error:
         print(f"sanitizer_report: {error}", file=sys.stderr)
         return 2
-    sys.stdout.write(output)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 1 if failing else 0
 
 

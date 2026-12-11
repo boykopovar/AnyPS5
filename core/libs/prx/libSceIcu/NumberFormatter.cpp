@@ -1,4 +1,4 @@
-#include "prx/libSceIcu/FieldPositionIteratorRegistry.hpp"
+#include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/NumberFormatterBackend.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
@@ -242,7 +242,7 @@ void APS5_VABI unumf_resultGetAllFieldPositions_nid_postfix(const UFormattedNumb
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return;
     }
-    if (!Icu::IsRegisteredFieldPositionIterator(fpositer)) NotImplemented_nid_no_patch(__func__);
+    const auto locked = Icu::AcquireFieldPositionIterator(fpositer, __func__);
     auto local = incoming;
     Icu::NumberFormatterBackend::ResultGetAllFieldPositions(result, fpositer, &local);
     WriteStatus(status, incoming, local, __func__);

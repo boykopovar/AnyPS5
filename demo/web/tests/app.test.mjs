@@ -6,6 +6,7 @@ import { translate } from "../i18n.mjs";
 
 class Element {
   children = [];
+  dataset = {};
   listeners = new Map();
   value = "";
   checked = false;
@@ -30,7 +31,7 @@ async function setup(t, name, overrides = {}) {
   };
   const options = new Map(["disk", "zip", "memory"].map(value => [`[value="${value}"]`, new Element()]));
   get("save").querySelector = selector => options.get(selector);
-  get("folder").webkitdirectory = true;
+  if (overrides.folderSelection !== false) get("folder").webkitdirectory = true;
   const workers = [];
   class Worker {
     messages = [];
@@ -73,16 +74,27 @@ async function setup(t, name, overrides = {}) {
   return { get, workers };
 }
 
-async function inspect(worker, count) {
+async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]) {
   for (let index = 0; index < count; index++) {
     await worker.onmessage({ data: {
       type: "inspected", index,
-      summary: { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024, warnings: ["Test warning"] }
+      summary: { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024, warnings }
     } });
   }
   await worker.onmessage({ data: { type: "inspection-complete" } });
   await setImmediate();
 }
+
+test("the unavailable folder picker explains the alternative in the active language", async t => {
+  const { get } = await setup(t, "folder-picker-language", { folderSelection: false });
+  assert.equal(get("choose-folder").disabled, true);
+  assert.equal(get("choose-folder").title, translate("en", "folderUnsupported"));
+
+  get("locale").onclick();
+
+  assert.equal(get("choose-folder").disabled, true);
+  assert.equal(get("choose-folder").title, translate("de", "folderUnsupported"));
+});
 
 test("the visible inspection progress follows language changes", async t => {
   const { get, workers } = await setup(t, "locale-progress-visible");
@@ -114,6 +126,24 @@ test("progress labels translate for batches and native stages while log messages
   assert.equal(get("phase").textContent, translate("de", "appProgress", { index: 2, count: 2, phase: translate("de", "stage0") }));
   assert.equal(get("log").textContent, "second.zip: native log");
 });
+
+for (const focused of ["cancel", "theme"]) {
+  test("inspection completion handles focus from " + focused, async t => {
+    const { get, workers } = await setup(t, "inspection-focus-" + focused);
+    get("file").files = [{ name: "app.zip" }];
+    get("file").onchange();
+    assert.equal(get("cancel").hidden, false);
+    document.activeElement = get(focused);
+    get("change").focus = () => {
+      assert.equal(get("selection").hidden, false);
+      assert.equal(get("change").disabled, false);
+      document.activeElement = get("change");
+    };
+    await inspect(workers[0], 1);
+    assert.equal(get("cancel").hidden, true);
+    assert.equal(document.activeElement, get(focused === "cancel" ? "change" : "theme"));
+  });
+}
 
 test("changing language translates the initial inspection phase", async t => {
   const { get } = await setup(t, "locale-progress-start");
@@ -148,11 +178,17 @@ test("changing language translates folder cleanup without disturbing it", async 
   get("save").value = "disk";
   get("save").listeners.get("change")();
   await get("convert").onclick();
+  await currentWorker.onmessage({ data: { type: "progress", phaseKey: "phaseCompressingZip", completed: 3, total: 4, input: "previous file" } });
+  assert.equal(get("current-file").textContent, "previous file");
+  assert.equal(get("percent").textContent, "75%");
   const cancelling = get("cancel").onclick();
   await setImmediate();
   assert.equal(removed, 1);
   get("locale").onclick();
   assert.equal(get("phase").textContent, translate("de", "removingOutputFolder"));
+  assert.equal(get("current-file").textContent, "");
+  assert.equal(get("percent").textContent, "");
+  assert.equal(get("progress").value, undefined);
   await currentWorker.onmessage({ data: { type: "progress", phase: translate("en", "phaseCompressingZip"), phaseKey: "phaseCompressingZip", completed: 1, total: 2, input: "stale" } });
   assert.equal(get("phase").textContent, translate("de", "removingOutputFolder"));
   assert.notEqual(get("current-file").textContent, "stale");
@@ -228,6 +264,7 @@ for (const kind of ["zip", "batch", "folder"]) {
     assert.equal(get("warnings").hidden, false);
     assert.equal(get("app-list").children.length, first.messages[0].inputs.length);
     assert.equal(get("app-list").hidden, kind !== "batch");
+    assert.equal(get("patch-options").hidden, kind === "batch");
     get("acknowledge").checked = true;
     get("acknowledge").listeners.get("change")();
     assert.equal(get("convert").disabled, false);
@@ -236,6 +273,8 @@ for (const kind of ["zip", "batch", "folder"]) {
     assert.equal(first.terminated, true);
     assert.equal(get("file").value, "");
     assert.equal(get("folder").value, "");
+    assert.equal(get("patch").value, "");
+    assert.equal(get("patch-options").hidden, true);
     assert.equal(get("selection").hidden, true);
     assert.equal(get("warnings").hidden, true);
     assert.equal(get("app-list").hidden, true);
@@ -262,11 +301,81 @@ for (const kind of ["zip", "batch", "folder"]) {
     get("acknowledge").checked = true;
     get("acknowledge").listeners.get("change")();
     assert.equal(get("convert").disabled, false);
+    const patch = new File(["format = 1"], "patch.toml");
+    get("patch").files = [patch];
+    await get("patch").onchange();
     await get("convert").onclick();
     assert.equal(replacement.messages.at(-1).type, "convert");
+    assert.equal(await replacement.messages.at(-1).patchFile.text(), await patch.text());
     assert.equal(replacement.terminated, false);
   });
 }
+
+test("an oversized game patch is rejected before opening the ZIP destination", async t => {
+  let pickers = 0;
+  const { get, workers } = await setup(t, "oversized-patch", {
+    showSaveFilePicker: async () => {
+      pickers++;
+      return { createWritable: async () => ({}) };
+    }
+  });
+  const worker = await selected(get, workers, "app.zip");
+  const limit = 1024 * 1024;
+  get("patch").files = [new File([" ".repeat(limit + 1)], "large.toml")];
+  await get("patch").onchange();
+  await get("convert").onclick();
+  assert.equal(pickers, 0);
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, translate("en", "patchTooLarge"));
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(worker.terminated, false);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect"]);
+
+  const patch = new File([" ".repeat(limit)], "patch.toml");
+  get("patch").files = [patch];
+  await get("patch").onchange();
+  await get("convert").onclick();
+  assert.equal(pickers, 1);
+  assert.equal(get("error").hidden, true);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect", "convert"]);
+  assert.equal(await worker.messages.at(-1).patchFile.text(), await patch.text());
+});
+
+test("a patch with invalid UTF-8 keeps the input ready for a replacement", async t => {
+  let pickers = 0;
+  const { get, workers } = await setup(t, "invalid-utf8-patch", {
+    showSaveFilePicker: async () => {
+      pickers++;
+      return { createWritable: async () => ({}) };
+    }
+  });
+  const worker = await selected(get, workers, "app.zip");
+  get("patch").files = [new File([new Uint8Array([0xff, 0xfe, 0x61, 0])], "utf16.toml")];
+  await get("patch").onchange?.();
+  await get("convert").onclick();
+  assert.equal(pickers, 0);
+  assert.equal(get("error").children[0].textContent, translate("en", "patchReadError"));
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+
+  const replacement = new File(["format = 1"], "utf8.toml");
+  const readBytes = replacement.arrayBuffer.bind(replacement);
+  let reads = 0;
+  replacement.arrayBuffer = () => {
+    reads++;
+    return readBytes();
+  };
+  get("patch").files = [replacement];
+  const read = get("patch").onchange();
+  assert.equal(get("convert").disabled, true);
+  await read;
+  await get("convert").onclick();
+  assert.equal(pickers, 1);
+  assert.deepEqual(worker.messages.map(message => message.type), ["inspect", "convert"]);
+  assert.equal(await worker.messages.at(-1).patchFile.text(), "format = 1");
+  assert.equal(reads, 1);
+});
 
 function deferred() {
   let resolve;
@@ -533,7 +642,47 @@ for (const focused of ["cancel", "locale"]) {
     } });
     assert.equal(get("cancel").hidden, true);
     assert.equal(document.activeElement, get(focused === "cancel" ? "download" : "locale"));
+    assert.match(get("result-announcement").textContent, /Ready to run/u);
     get("change").onclick();
+    assert.equal(get("result-announcement").textContent, "");
+  });
+}
+
+for (const [mode, moveFocus] of [["disk", false], ["zip", false], ["zip", true]]) {
+  test(`completed ${mode} output ${moveFocus ? "preserves later focus" : "focuses the result"}`, async t => {
+    const pending = deferred();
+    const { get, workers } = await setup(t, `direct-completion-${mode}-${moveFocus}`, {
+      showSaveFilePicker: async () => ({ createWritable: async () => ({ close: () => pending.promise }) }),
+      showDirectoryPicker: async () => ({
+        async getDirectoryHandle(_name, options) {
+          if (!options?.create) throw new DOMException("Missing", "NotFoundError");
+          return {};
+        }
+      })
+    });
+    const worker = await selected(get, workers, "app.zip");
+    get("save").value = mode;
+    get("save").listeners.get("change")();
+    await get("convert").onclick();
+    assert.equal(get("cancel").hidden, false);
+    document.activeElement = get("cancel");
+    document.body = {};
+    get("completion").focus = () => {
+      assert.equal(get("done").hidden, false);
+      assert.equal(get("download").hidden, true);
+      document.activeElement = get("completion");
+    };
+    const complete = worker.onmessage({ data: {
+      type: "complete", mode, outputName: "app.elf", size: 1, apps: 1, release: "v1-test"
+    } });
+    if (mode === "zip") {
+      assert.equal(get("cancel").hidden, true);
+      document.activeElement = moveFocus ? get("locale") : document.body;
+      pending.resolve();
+    }
+    await complete;
+    assert.equal(get("done").hidden, false);
+    assert.equal(document.activeElement, get(moveFocus ? "locale" : "completion"));
   });
 }
 
@@ -668,11 +817,13 @@ for (const outcome of ["saved", "failed"]) {
     const current = await selected(get, workers, "app.zip");
     await get("convert").onclick();
     assert.equal(get("cancel").hidden, false);
+    document.activeElement = get("locale");
     const complete = current.onmessage({ data: {
       type: "complete", mode: "zip", outputName: "app.elf", size: 1, apps: 1, release: "v1-test"
     } });
     await setImmediate();
     const cancelWasHidden = get("cancel").hidden;
+    assert.equal(get("result-announcement").textContent, "");
     const cancel = get("cancel").onclick();
     if (outcome === "failed") pending.reject(new Error("Cannot commit ZIP"));
     else pending.resolve();
@@ -682,7 +833,61 @@ for (const outcome of ["saved", "failed"]) {
     assert.equal(get("error").hidden, outcome === "saved");
     if (outcome === "failed") assert.equal(get("error").children[0].textContent, "Cannot commit ZIP");
     assert.equal(cancelWasHidden, true);
+    if (outcome === "saved") {
+      assert.equal(document.activeElement, get("locale"));
+      assert.match(get("result-announcement").textContent, /Ready to run.*ZIP saved to disk/u);
+      get("locale").onclick();
+      assert.equal(document.documentElement.lang, "de");
+      assert.match(get("result-info").textContent, /ZIP auf Datenträger gespeichert/u);
+      assert.equal(document.activeElement, get("locale"));
+    }
+    assert.equal(get("result-announcement").textContent, "");
   });
+}
+
+for (const mode of ["zip", "disk"]) {
+  for (const outcome of ["success", "cancelled", "denied"]) {
+    test(`preparation progress is visible while the ${mode} picker is pending (${outcome})`, async t => {
+      const picker = deferred();
+      const { get, workers } = await setup(t, `preparation-${mode}-${outcome}`, {
+        showSaveFilePicker: () => picker.promise,
+        showDirectoryPicker: () => picker.promise
+      });
+      const current = await selected(get, workers, "first.zip");
+      get("save").value = mode;
+      get("save").listeners.get("change")();
+      assert.equal(get("status").dataset.inspectionComplete, "");
+
+      const converting = get("convert").onclick();
+      assert.equal(get("status").hidden, false);
+      assert.equal(get("status").dataset.inspectionComplete, undefined);
+      assert.equal(get("phase").textContent, translate("en", "phasePreparingConversion"));
+      assert.equal(get("progress").value, undefined);
+      assert.deepEqual(current.messages.map(message => message.type), ["inspect"]);
+
+      if (outcome === "success") {
+        picker.resolve({
+          async createWritable() { return {}; },
+          async getDirectoryHandle(name, options) {
+            if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+            return { name };
+          }
+        });
+      } else {
+        picker.reject(new DOMException(outcome, outcome === "cancelled" ? "AbortError" : "NotAllowedError"));
+      }
+      await converting;
+
+      assert.equal(get("status").hidden, outcome !== "success");
+      assert.deepEqual(current.messages.map(message => message.type),
+        outcome === "success" ? ["inspect", "convert"] : ["inspect"]);
+      if (outcome !== "success") {
+        assert.equal(get("error").hidden, outcome === "cancelled");
+        assert.equal(get("selection").hidden, false);
+        assert.equal(get("convert").disabled, false);
+      }
+    });
+  }
 }
 
 for (const stage of ["picker", "writable", "root"]) {
@@ -793,6 +998,7 @@ for (const kind of ["batch", "single", "folder"]) {
     assert.match(get("result-info").textContent, /v1-test \(0123456789abcdef0123456789abcdef01234567\)/u);
     const href = get("download").href;
     const download = get("download").download;
+    if (kind !== "folder") assert.equal(download, kind === "batch" ? "anyps5-linux-apps.zip" : "first-linux.zip");
     const note = get("result-note");
     const tag = readFileSync(new URL("../index.html", import.meta.url), "utf8").match(/<p id="result-note"[^>]*>/u)[0];
     const i18nKey = tag.match(/\bdata-i18n="([^"]+)"/u)?.[1];
@@ -824,6 +1030,18 @@ for (const kind of ["batch", "single", "folder"]) {
     assert.equal(removals, 0);
   });
 }
+
+test("long Unicode input names retain a complete stem prefix and ZIP target suffix", async t => {
+  const { get, workers } = await setup(t, "zip-name-byte-limit");
+  const stem = "倉".repeat(26) + "é";
+  const worker = await selected(get, workers, stem + "庫.zip");
+  await get("convert").onclick();
+  await worker.onmessage({ data: {
+    type: "complete", mode: "memory", blob: new Blob([new Uint8Array(5)]),
+    outputName: "main.elf", size: 5, release: "v1-test", apps: 1
+  } });
+  assert.equal(get("download").download, stem + "-linux.zip");
+});
 
 test("selected batch details follow a language switch", async t => {
   const { get, workers } = await setup(t, "locale-selected-batch");
@@ -878,6 +1096,57 @@ test("a visible error follows a language switch", async t => {
   assert.equal(get("error").children[0].textContent, "Cannot load release information (404). release.json is generated during the site build, so it is missing when serving demo/web directly.");
 });
 
+test("expanded failure details stay open across interface updates", async t => {
+  const { get } = await setup(t, "expanded-failure-details", { fetch: async () => ({ ok: false, status: 404 }) });
+  const error = get("error");
+  assert.equal(error.hidden, false);
+  const details = error.children[1];
+  const summary = details.children[0];
+  details.open = true;
+
+  get("locale").onclick();
+  assert.equal(error.children[1], details);
+  assert.equal(details.children[0], summary);
+  assert.equal(details.open, true);
+  assert.equal(summary.textContent, translate("de", "failureDetails"));
+
+  get("save").listeners.get("change")();
+  assert.equal(error.children[1], details);
+  assert.equal(details.open, true);
+
+  get("file").files = [{ name: "readme.txt" }];
+  get("file").onchange();
+  await setImmediate();
+  assert.notEqual(error.children[1], details);
+  assert.equal(Boolean(error.children[1].open), false);
+});
+
+for (const stage of ["inspection", "conversion"]) {
+  test(`failure details translate the recorded ${stage} progress`, async t => {
+    const { get, workers } = await setup(t, `locale-failure-progress-${stage}`);
+    get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+    get("file").onchange();
+    const worker = workers[0];
+    if (stage === "conversion") {
+      await inspect(worker, 2);
+      get("acknowledge").checked = true;
+      get("acknowledge").listeners.get("change")();
+      await get("convert").onclick();
+      await worker.onmessage({ data: { type: "progress", stage: 0, appCount: 2, appIndex: 1, appName: "second.zip", input: "eboot.bin" } });
+    }
+    await worker.onmessage({ data: { type: "error", message: "worker failed" } });
+    const report = get("error").children[1].children[1];
+    for (const locale of ["en", "de"]) {
+      const phase = stage === "inspection" ? translate(locale, "inspectingFiles")
+        : translate(locale, "appProgress", { index: 2, count: 2, phase: translate(locale, "stage0") });
+      const input = stage === "inspection" ? translate(locale, "inspectingBatch", { count: 2 }) : "second.zip · eboot.bin";
+      assert.ok(report.textContent.includes(translate(locale, "reportPhase", { phase })));
+      assert.ok(report.textContent.includes(translate(locale, "reportInput", { input })));
+      if (locale === "en") get("locale").onclick();
+    }
+  });
+}
+
 test("a browser that denies direct ZIP writes explains how to continue", async t => {
   const denied = Object.assign(new Error("createWritable blocked"), { name: "NotAllowedError" });
   const { get, workers } = await setup(t, "write-denied", {
@@ -900,6 +1169,33 @@ test("a browser that denies direct ZIP writes explains how to continue", async t
   assert.equal(get("error").hidden, true);
   assert.deepEqual(current.messages.map(message => message.type), ["inspect", "convert"]);
   assert.equal(current.messages.at(-1).mode, "memory");
+});
+
+test("an aborted writable reports the selected ZIP and permits retry", async t => {
+  let attempts = 0;
+  const reason = "The browser could not open this file for writing.";
+  const { get, workers } = await setup(t, "writable-aborted", {
+    showSaveFilePicker: async () => ({
+      name: "selected.zip",
+      async createWritable() {
+        if (++attempts === 1) throw new DOMException(reason, "AbortError");
+        return {};
+      }
+    })
+  });
+  const current = await selected(get, workers, "first.zip");
+  await get("convert").onclick();
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, "selected.zip: " + reason);
+  assert.equal(get("cancel").hidden, true);
+  assert.equal(get("selection").hidden, false);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(current.terminated, false);
+  assert.deepEqual(current.messages.map(message => message.type), ["inspect"]);
+
+  await get("convert").onclick();
+  assert.equal(get("error").hidden, true);
+  assert.deepEqual(current.messages.map(message => message.type), ["inspect", "convert"]);
 });
 
 test("Cancel is available while a selected ZIP destination opens", async t => {
@@ -996,6 +1292,32 @@ for (const stage of ["waiting for the lock", "creating the folder"]) {
   });
 }
 
+test("folder output accepts a ZIP name at the filesystem limit", async t => {
+  const stem = "a".repeat(233) + "\u{1F4C1}" + "b".repeat(14);
+  const encoder = new TextEncoder();
+  const created = [];
+  const parent = {
+    async getDirectoryHandle(name, options) {
+      if (encoder.encode(name).length > 255) throw new Error("File name too long");
+      if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+      created.push(name);
+      return {};
+    }
+  };
+  const { get, workers } = await setup(t, "long-folder-output", { showDirectoryPicker: async () => parent });
+  const current = await selected(get, workers, stem + ".zip");
+  get("save").value = "disk";
+  get("save").listeners.get("change")();
+
+  await get("convert").onclick();
+
+  assert.equal(get("error").hidden, true, get("error").children[0]?.textContent);
+  assert.equal(current.messages.at(-1).type, "convert");
+  assert.equal(created.length, 1);
+  assert.match(created[0], /^a.*-linux$/u);
+  assert.equal(created[0], created[0].toWellFormed());
+});
+
 test("an existing output folder permits retrying with the same inspected input", async t => {
   let pickers = 0;
   const existingParent = {
@@ -1032,6 +1354,32 @@ test("an existing output folder permits retrying with the same inspected input",
   assert.equal(current.messages.at(-1).mode, "disk");
 });
 
+for (const target of ["windows", "linux"]) {
+  test(`${target} batch ZIP results show platform-specific instructions`, async t => {
+    const { get, workers } = await setup(t, `batch-result-note-${target}`);
+    document.querySelector = () => ({ value: target });
+    get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+    get("file").onchange();
+    const worker = workers[0];
+    await inspect(worker, 2);
+    get("acknowledge").checked = true;
+    get("acknowledge").listeners.get("change")();
+    await get("convert").onclick();
+    assert.equal(worker.messages.at(-1).target, target);
+    await worker.onmessage({ data: {
+      type: "complete", mode: "memory", blob: new Blob(["zip"]),
+      outputName: "anyps5-apps", size: 3, release: "v1-test", apps: 2
+    } });
+    assert.equal(get("done").hidden, false);
+    assert.match(get("result-note").textContent, /Extract the ZIP/u);
+    assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
+
+    document.querySelector = () => ({ value: target === "linux" ? "windows" : "linux" });
+    get("locale").onclick();
+    assert.equal(get("result-note").textContent.includes("chmod +x */*.elf"), target === "linux");
+  });
+}
+
 test("failure to start conversion still aborts the prepared output", async t => {
   let aborted = 0;
   const { get, workers } = await setup(t, "failed-convert-message", {
@@ -1045,6 +1393,35 @@ test("failure to start conversion still aborts the prepared output", async t => 
   assert.equal(get("selection").hidden, true);
   assert.equal(get("cancel").hidden, true);
   assert.match(get("error").children[0].textContent, /Could not start conversion/);
+  const report = get("error").children[1].children[1].textContent;
+  assert.ok(report.includes(translate("en", "reportPhase", { phase: translate("en", "phasePreparingConversion") })));
+  assert.ok(report.includes(translate("en", "reportInput", { input: "first.zip" })));
+});
+
+test("batch conversion replaces inspection progress before the worker replies", async t => {
+  const { get, workers } = await setup(t, "conversion-initial-progress");
+  get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+  get("file").onchange();
+  const worker = workers.at(-1);
+  await worker.onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "second.zip", completed: 1, total: 1 } });
+  await inspect(worker, 2);
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+
+  await get("convert").onclick();
+
+  assert.equal(get("status").hidden, false);
+  assert.equal(get("phase").textContent, translate("en", "phasePreparingConversion"));
+  assert.equal(get("current-file").textContent, translate("en", "batchArchiveName", { count: 2 }));
+  assert.equal(get("progress").value, undefined);
+  assert.equal(get("percent").textContent, "");
+  get("locale").onclick();
+  assert.equal(get("phase").textContent, translate("de", "phasePreparingConversion"));
+  assert.equal(get("current-file").textContent, translate("de", "batchArchiveName", { count: 2 }));
+
+  await worker.onmessage({ data: { type: "progress", phaseKey: "phaseDownloadingLibraries", completed: 1, total: 2 } });
+  assert.equal(get("phase").textContent, translate("de", "phaseDownloadingLibraries"));
+  assert.equal(get("percent").textContent, "50%");
 });
 
 for (const supported of [false, true]) {
@@ -1071,4 +1448,108 @@ test("the live log and failure details keep the last 150 lines across worker mes
   await send({ type: "error", message: "conversion failed" });
   const report = get("error").children[1].children[1].textContent;
   assert.ok(report.endsWith("Conversion log (last 150 lines):\n" + expected));
+});
+
+for (const [key, otherWarnings] of [
+  ["warnIconMissing", false],
+  ["warnIconMissing", true],
+  ["warnSceSysMissing", false],
+  ["warnSceSysMissing", true]
+]) {
+  test(key + " applies only to Windows" + (otherWarnings ? " alongside other warnings" : ""), async t => {
+    const { get, workers } = await setup(t, "windows-icon-warning-" + key + "-" + otherWarnings);
+    let target = "windows";
+    document.querySelector = () => ({ value: target });
+    const setTarget = value => {
+      target = value;
+      get("target").listeners.get("change")();
+    };
+    const acknowledge = () => {
+      get("acknowledge").checked = true;
+      get("acknowledge").listeners.get("change")();
+    };
+    const warnings = [{ key }];
+    if (otherWarnings) warnings.push({ key: "warnModulesMissing" });
+    const shownWarnings = () => get("warning-list").children.map(item => item.textContent);
+    const translated = items => items.map(({ key }) => translate("en", key));
+
+    get("file").files = [{ name: "app.zip" }];
+    get("file").onchange();
+    await inspect(workers[0], 1, warnings);
+    assert.deepEqual(shownWarnings(), translated(warnings));
+    assert.equal(get("convert").disabled, true);
+
+    setTarget("linux");
+    assert.deepEqual(shownWarnings(), translated(warnings.slice(1)));
+    assert.equal(get("warnings").hidden, !otherWarnings);
+    assert.equal(get("convert").disabled, otherWarnings);
+    if (otherWarnings) acknowledge();
+    assert.equal(get("convert").disabled, false);
+
+    setTarget("windows");
+    assert.deepEqual(shownWarnings(), translated(warnings));
+    assert.equal(get("acknowledge").checked, false);
+    assert.equal(get("convert").disabled, true);
+    acknowledge();
+    assert.equal(get("convert").disabled, false);
+
+    setTarget("linux");
+    assert.deepEqual(shownWarnings(), translated(warnings.slice(1)));
+    assert.equal(get("convert").disabled, false);
+  });
+}
+
+test("inspection warnings follow the selected language without losing their app label", async t => {
+  const { get, workers } = await setup(t, "locale-inspection-warnings");
+  get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+  get("file").onchange();
+  const worker = workers[0];
+  const summary = { files: 1, totalBytes: 1024, modules: 0, selectedBytes: 1024, windowsSelectedBytes: 1024,
+    warnings: [{ key: "warnSelfModuleSkipped", values: { names: "sce_module/example.prx" } }] };
+  await worker.onmessage({ data: { type: "inspected", index: 0, summary } });
+  await worker.onmessage({ data: { type: "inspected", index: 1, summary: { ...summary, warnings: [] } } });
+  await worker.onmessage({ data: { type: "inspection-complete" } });
+  const expected = locale => translate(locale, "warningPrefixed", { name: "first.zip",
+    message: translate(locale, "warnSelfModuleSkipped", { names: "sce_module/example.prx" }) });
+  assert.equal(get("warning-list").children[0].textContent, expected("en"));
+  get("acknowledge").checked = true;
+  get("locale").onclick();
+  assert.equal(get("warning-list").children[0].textContent, expected("de"));
+  assert.equal(get("acknowledge").checked, true);
+  await get("convert").onclick();
+  await worker.onmessage({ data: { type: "complete", mode: "memory", outputName: "anyps5-apps", size: 5, release: "v1-test", apps: 2 } });
+  assert.equal(get("done").hidden, false);
+  get("locale").onclick();
+  assert.equal(get("warning-list").children[0].textContent, expected("ar"));
+});
+
+test("changing input does not let its old release request end the new inspection", async t => {
+  const old = deferred();
+  const replacement = deferred();
+  let calls = 0;
+  const { get, workers } = await setup(t, "release-change-input", { fetch: async () => {
+    calls++;
+    if (calls === 1) return validReleaseResponse();
+    return calls === 2 ? old.promise : replacement.promise;
+  } });
+  get("file").files = [{ name: "old.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 1);
+  assert.equal(get("selection").hidden, false);
+  get("change").onclick();
+  assert.equal(get("drop").hidden, false);
+  get("file").files = [{ name: "replacement.zip" }];
+  get("file").onchange();
+  const worker = workers[1];
+  old.reject(new TypeError("temporary network failure for old inspection"));
+  await setImmediate();
+  assert.equal(worker.terminated, false, "old request ended the replacement inspection");
+  assert.equal(get("error").hidden, true);
+  assert.equal(calls, 3);
+  replacement.resolve(validReleaseResponse());
+  await inspect(worker, 1);
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+  await setImmediate();
+  assert.equal(get("convert").disabled, false);
 });

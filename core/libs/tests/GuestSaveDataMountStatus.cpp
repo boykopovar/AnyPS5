@@ -127,15 +127,8 @@ void CheckUnmountedCalls() {
     SaveDataBackup validBackup{};
     validBackup.user_id = 0x10000000;
     validBackup.dir_name = &validDir;
-    Check(sceSaveDataBackup(&validBackup) == 0, "backup valid dir_name succeeds");
-    Check(sceSaveDataGetEventResult(nullptr, reinterpret_cast<SaveDataEvent*>(0x10)) == SaveDataErrorParameter, "getEventResult unwritable event is PARAMETER");
-    SaveDataEvent backupEvent{};
-    Check(sceSaveDataGetEventResult(nullptr, &backupEvent) == 0, "getEventResult retrieves backup event");
-    Check(backupEvent.type == 2, "backup event type is 2");
-    Check(backupEvent.error_code == 0, "backup event error code is 0");
-    Check(backupEvent.user_id == 0x10000000, "backup event user_id matches");
-    Check(std::strcmp(backupEvent.dir_name.data, "valid_backup") == 0, "backup event dir_name matches");
-    Check(sceSaveDataGetEventResult(nullptr, &emptyEvent) == SaveDataErrorNotFound, "event queue is empty after retrieving backup event");
+    Check(sceSaveDataBackup(&validBackup) == SaveDataErrorNotInitialized, "backup before initialize is NOT_INITIALIZED");
+    Check(sceSaveDataGetEventResult(nullptr, &emptyEvent) == SaveDataErrorNotFound, "a backup before initialize posts no event");
     SceSaveDataDirName dirName{};
     std::memcpy(dirName.data, "fresh", sizeof("fresh"));
     SaveDataCheckBackupData check{};
@@ -420,6 +413,60 @@ int RemountWithBackup(SceSaveDataDirName* dirName) {
         return SaveDataErrorNotMounted;
     }
     return UmountWithBackup(name, &mounted.mount_point);
+}
+
+void CheckExplicitBackup() {
+    SceSaveDataDirName name{};
+    std::memcpy(name.data, "explicit", sizeof("explicit"));
+    SaveDataBackup backup{};
+    backup.user_id = 7;
+    backup.dir_name = &name;
+    SaveDataEvent event{};
+    Check(sceSaveDataBackup(&backup) == 0, "a missing save backup request is accepted");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 2 && event.error_code == SaveDataErrorInternal, "a missing save fails in the backup completion");
+
+    SaveDataMountResult mounted{};
+    if (!MountSave(&name, MountReadWrite | MountCreate, &mounted)) {
+        Check(false, "the explicit backup save mounts");
+        return;
+    }
+    const auto live = std::filesystem::path("_sd") / name.data;
+    const auto data = live / "data.bin";
+    WriteText(data, "original");
+    const char title[] = "Original title";
+    Check(sceSaveDataSetParam(&mounted.mount_point, 1, title, sizeof(title)) == 0, "the explicit backup save takes a title");
+    Check(sceSaveDataBackup(&backup) == SaveDataErrorBusy, "backup of a mounted save is BUSY");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "a rejected backup posts no event");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the explicit backup save unmounts normally");
+    const auto original = Snapshot(live);
+
+    SceSaveDataTitleId otherTitle{};
+    std::memcpy(otherTitle.data, "PPSA99999", sizeof("PPSA99999"));
+    backup.title_id = &otherTitle;
+    Check(sceSaveDataBackup(&backup) == SaveDataErrorNotFound, "backup for another title is NOT_FOUND");
+    backup.title_id = reinterpret_cast<const SceSaveDataTitleId*>(0x10);
+    Check(sceSaveDataBackup(&backup) == SaveDataErrorParameter, "backup with an unmapped title pointer is PARAMETER");
+    backup.title_id = nullptr;
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "rejected title IDs post no event");
+
+    Check(sceSaveDataBackup(&backup) == 0, "backup of an unmounted save is accepted");
+    Check(sceSaveDataGetEventResult(nullptr, reinterpret_cast<SaveDataEvent*>(0x10)) == SaveDataErrorParameter, "getEventResult unwritable event is PARAMETER");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 2 && event.error_code == 0, "the backup posts a successful completion");
+    Check(event.user_id == 7 && std::strcmp(event.dir_name.data, name.data) == 0, "the backup event names the user and save");
+    Check(std::strcmp(event.title_id.data, "PPSA00000") == 0, "backup without a title ID reports the running title");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "the backup completion is polled once");
+
+    SaveDataParam param{};
+    SaveDataCheckBackupData check{};
+    check.dir_name = &name;
+    check.param = &param;
+    Check(sceSaveDataCheckBackupData(&check) == 0 && std::strcmp(param.title, title) == 0, "the explicit backup stores the save metadata");
+    WriteText(data, "modified");
+    WriteText(live / "added.bin", "added after backup");
+    SaveDataRestoreBackupData restore{};
+    restore.dir_name = &name;
+    Check(sceSaveDataRestoreBackupData(&restore) == 0, "the explicit backup can be restored");
+    Check(Snapshot(live) == original, "restoring the explicit backup restores the original files and metadata");
 }
 
 void CheckBackups() {
@@ -985,10 +1032,59 @@ void CheckMountCapacityAndLifecycle() {
     std::memcpy(names.back().data, "capacity-overflow", sizeof("capacity-overflow"));
     SaveDataMount3 overflow{};
     overflow.dir_name = &names.back();
+    for (const auto mode : {MountReadWrite | MountCreate2, MountReadWrite | MountCreate}) {
+        overflow.mount_mode = mode;
+        SaveDataMountResult rejected;
+        std::memset(&rejected, 0xCE, sizeof(rejected));
+        const auto rejectedBefore = rejected;
+        Check(sceSaveDataMount3(&overflow, &rejected) == SaveDataErrorMountFull, "mount beyond capacity is rejected with mode " + std::to_string(mode));
+        Check(std::memcmp(&rejected, &rejectedBefore, sizeof(rejected)) == 0, "mount beyond capacity preserves result with mode " + std::to_string(mode));
+    }
+    Check(sceSaveDataUmount2(0, &mounted[8].mount_point) == 0, "unmount single capacity slot succeeds");
+    SceSaveDataDirName reclaimedName{};
+    std::memcpy(reclaimedName.data, "capacity-reclaimed", sizeof("capacity-reclaimed"));
+    SaveDataMount3 reclaimedMount{};
+    reclaimedMount.dir_name = &reclaimedName;
+    reclaimedMount.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult reclaimedResult{};
+    Check(sceSaveDataMount3(&reclaimedMount, &reclaimedResult) == 0, "mount after freeing capacity slot succeeds");
     overflow.mount_mode = MountReadWrite | MountCreate2;
-    SaveDataMountResult rejected{};
-    Check(sceSaveDataMount3(&overflow, &rejected) == SaveDataErrorMountFull, "mount beyond capacity is rejected");
-    for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "capacity unmount succeeds");
+    Check(sceSaveDataMount3(&overflow, nullptr) == SaveDataErrorParameter, "mount beyond capacity with null result is parameter error");
+    SaveDataMountResult secondRejected{};
+    Check(sceSaveDataMount3(&overflow, &secondRejected) == SaveDataErrorMountFull, "mount beyond capacity after re-fill is rejected");
+    Check(sceSaveDataUmount2(0, &reclaimedResult.mount_point) == 0, "reclaimed unmount succeeds");
+    for (std::size_t index = 0; index < mounted.size(); ++index) {
+        if (index == 8) continue;
+        Check(sceSaveDataUmount2(0, &mounted[index].mount_point) == 0, "capacity unmount succeeds");
+    }
+}
+
+
+void CheckNewSaveDoesNotInheritOrphanedBlocks() {
+    std::filesystem::create_directories("_sd");
+    WriteText(std::filesystem::path("_sd") / "fresh-quota.blocks", "96\n");
+    SceSaveDataDirName directory{};
+    std::memcpy(directory.data, "fresh-quota", sizeof("fresh-quota"));
+    SaveDataMount3 request{};
+    request.dir_name = &directory;
+    request.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult result{};
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "CREATE2 with an orphaned block count succeeds");
+        return;
+    }
+    SaveDataMountInfo info{};
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "a new save created with zero blocks gets the default quota despite orphaned size metadata");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the new save");
+    request.mount_mode = MountReadWrite;
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "reopen the new save");
+        return;
+    }
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "reopening the new save retains its default quota");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the reopened save");
 }
 
 void CheckHostMountFailures() {
@@ -1045,6 +1141,31 @@ void CheckHostMountFailures() {
     Check(std::filesystem::is_regular_file("_sd/metadata.blocks/keep"), "failed size persistence preserves the blocking directory");
     std::filesystem::remove_all("_sd/metadata.blocks");
     MountAndCheck("metadata", MountReadWrite | MountCreate2, 1u, "mount after repairing host storage");
+
+    const auto refuseResult = [&](const char* name, std::uint32_t mode) {
+        SceSaveDataDirName directory{};
+        std::snprintf(directory.data, sizeof(directory.data), "%s", name);
+        SaveDataMount3 request{};
+        request.dir_name = &directory;
+        request.mount_mode = mode;
+        request.blocks = 128;
+        Check(sceSaveDataMount3(&request, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter,
+              "mount with an unwritable result returns PARAMETER");
+    };
+    refuseResult("fresh-refused", MountReadWrite | MountCreate2);
+    Check(!std::filesystem::exists("_sd/fresh-refused") && !std::filesystem::exists("_sd/fresh-refused.blocks"),
+          "refused CREATE2 does not create a save or its size metadata");
+    std::filesystem::create_directory("_sd/existing-refused");
+    refuseResult("existing-refused", MountReadWrite);
+    Check(std::filesystem::is_directory("_sd/existing-refused") && !std::filesystem::exists("_sd/existing-refused.blocks"),
+          "refused mount does not add size metadata to an existing save");
+    writeFixture("_sd/old-size.blocks", "96\n");
+    refuseResult("old-size", MountReadWrite | MountCreate2);
+    std::ifstream oldSize("_sd/old-size.blocks");
+    unsigned blocks = 0;
+    Check((oldSize >> blocks) && blocks == 96 && !std::filesystem::exists("_sd/old-size"),
+          "refused CREATE2 preserves pre-existing size metadata");
+    oldSize.close();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
 }
@@ -1071,6 +1192,7 @@ int main() {
     Check(MountedCountThrows(0x7fffffff, &mounted), "mounted count throws for a nonzero first argument");
     Check(mounted == 0x5a5a5a5a, "mounted count writes nothing before throwing");
     CheckHostMountFailures();
+    CheckNewSaveDoesNotInheritOrphanedBlocks();
     CheckMountCapacityAndLifecycle();
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 1u, "CREATE2 of a missing save");
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 0u, "CREATE2 of an existing save");
@@ -1080,6 +1202,7 @@ int main() {
     CheckEquivalentMounts();
     CheckInvalidNamesAreRejected();
     CheckBackups();
+    CheckExplicitBackup();
     CheckCorruptBackups();
     CheckStagedRestore();
     CheckBackupSwap();
