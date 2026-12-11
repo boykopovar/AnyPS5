@@ -133,9 +133,6 @@ def executable_cases(relinker, work, baseline):
         for target in TARGETS:
             if target != "linux":
                 strict, artifact = convert(relinker, work, name, target, image, roots=False)
-                # The export table is bounded by DT_HASH, so an oversized function
-                # extent is reported while the exports are validated instead of
-                # during code analysis. Either way the image must be rejected.
                 assert strict.returncode == 2 and (
                     "Code analysis:" in strict.stderr
                     or "does not fit inside an executable PT_LOAD segment" in strict.stderr), (name, target, strict.stderr)

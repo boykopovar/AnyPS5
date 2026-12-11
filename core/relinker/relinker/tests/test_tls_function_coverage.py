@@ -527,9 +527,6 @@ EXPORT_STRINGS = b"\0export\0alias\0"
 
 
 def name_exports(image, alias_name=None, alias_begin=None):
-    # The dynamic symbol table is bounded by DT_HASH, so every defined symbol is
-    # validated as an export. Keep the entries valid ELF: symbol 0 stays unnamed
-    # and the defined symbols carry distinct names.
     image[0x600:0x600 + len(EXPORT_STRINGS)] = EXPORT_STRINGS
     struct.pack_into("<Q", image, 0x410 + 8, len(EXPORT_STRINGS))
     struct.pack_into("<I", image, 0x638, 1)
@@ -593,8 +590,6 @@ def main():
                 for transfer in ("table", "register", "memory"):
                     convert(metadata + "-" + transfer, make_image(transfer, metadata))
                 convert(metadata + "-truncated", make_image("register", metadata, 0x46), "Code analysis:")
-                # The symbol table is bounded by DT_HASH, so a symbol-sized
-                # oversized function is rejected while the exports are validated.
                 convert(metadata + "-outside", make_image("register", metadata, 0x1000),
                         "does not fit inside an executable PT_LOAD segment" if metadata == "symbol"
                         else "Code analysis: function exceeds executable segment")
@@ -602,8 +597,6 @@ def main():
                 convert(f"symbol-alias-{first:x}-{second:x}",
                         add_alias(make_image("register", "symbol", first), second))
             for first, second in ((0x47, 0x1000), (0x1000, 0x47)):
-                # The alias is a named export, so the oversized extent is rejected
-                # while the exports are validated.
                 convert(f"symbol-alias-outside-{first:x}-{second:x}",
                         add_alias(make_image("register", "symbol", first), second),
                         "does not fit inside an executable PT_LOAD segment")

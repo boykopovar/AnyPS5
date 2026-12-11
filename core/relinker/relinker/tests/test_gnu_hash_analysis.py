@@ -116,8 +116,6 @@ def main():
         struct.pack_into("<I", elf, SYMBOLS + 5 * 24, 8)
         run(relinker, work, "relocation-past-symbols", elf, "Symbol table entry out of bounds")
 
-        # The export table is bounded by the GNU hash chain, so the last hashed
-        # symbol is enumerated by name even though it sits outside any PT_LOAD.
         elf = image(bucket_count=1)
         struct.pack_into("<Q", elf, SYMBOLS + 4 * 24 + 8, 0x2000)
         run(relinker, work, "last-export-is-analyzed", elf, "Executable export charlie at 0x2000")

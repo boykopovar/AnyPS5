@@ -38,7 +38,7 @@ constexpr std::int64_t kDtStrSz = 10;
 constexpr std::int64_t kDtSymEnt = 11;
 constexpr std::int64_t kDtGnuHash = 0x6ffffef5;
 
-constexpr std::uint16_t kPtSceDynlibData = 0x61000000;
+constexpr std::uint32_t kPtSceDynlibData = 0x61000000;
 constexpr std::uint16_t kStbGlobal = 1;
 constexpr std::uint8_t kSttObject = 1;
 constexpr std::uint64_t kExportValue = 0x8;
@@ -93,8 +93,11 @@ Bytes MakeImage(const Layout& layout) {
     Write<std::uint64_t>(image, kEntryPointOffset, 0);
     WriteProgramHeader(image, 0, 1, 5, kCodeOffset, 0, kCodeSize, 0x4000);
     WriteProgramHeader(image, 2, 1, 6, kCodeOffset + kDataVaddr, kDataVaddr, kDataSize, 8);
-    if (layout.Sce)
+    if (layout.Sce) {
         WriteProgramHeader(image, 3, kPtSceDynlibData, 0, kCodeOffset + kDataVaddr, kDataVaddr, kDataSize, 8);
+        require(Read<std::uint32_t>(image, 64 + 3 * 56) == std::uint32_t{0x61000000},
+                "SCE program header type was truncated");
+    }
 
     const auto tags = Tags(layout);
     for (std::size_t index = 0; index < tags.size(); ++index)
