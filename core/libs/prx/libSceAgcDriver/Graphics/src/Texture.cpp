@@ -7115,10 +7115,6 @@ std::shared_ptr<StorageTexture> StorageTexture::FindPendingSlice(std::uint64_t a
 }
 
 bool PendingStorageOverlaps(std::uint64_t address, std::size_t bytes, const StorageTexture* except) {
-    return PendingStorageOverlaps(address, bytes, std::span<const StorageTexture* const>(&except, 1));
-}
-
-bool PendingStorageOverlaps(std::uint64_t address, std::size_t bytes, std::span<const StorageTexture* const> except) {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
     if (!pending.textures.MayOverlap(address, bytes)) return false;
@@ -7126,7 +7122,23 @@ bool PendingStorageOverlaps(std::uint64_t address, std::size_t bytes, std::span<
         // A free function (declared in ShaderResources.hpp): the overlap is computed from the public
         // surface description rather than the private helper.
         const auto begin = texture->Descriptor().baseAddress;
-        if (std::ranges::find(except, texture) == except.end() && address < begin + texture->GuestBytes() && begin < address + bytes) return true;
+        if (texture != except && address < begin + texture->GuestBytes() && begin < address + bytes) return true;
+    }
+    return false;
+}
+
+bool UnstoredResultsOverTarget(std::uint64_t targetAddress, std::size_t targetBytes) {
+    const auto bound = StorageTexture::BoundTargets();
+    const auto over = [&](const StorageTexture* texture) {
+        const auto begin = texture->Descriptor().baseAddress;
+        return begin < targetAddress + targetBytes && targetAddress < begin + texture->GuestBytes();
+    };
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    if (std::ranges::any_of(pending.flushing, over)) return true;
+    if (!pending.textures.MayOverlap(targetAddress, targetBytes)) return false;
+    for (const auto* texture : pending.textures) {
+        if (std::ranges::find(bound, texture) == bound.end() && over(texture)) return true;
     }
     return false;
 }

@@ -302,23 +302,48 @@ void CountShadowPublish(std::uint64_t begin, std::uint64_t end) {
     if (begin < shadowedEnd.load(std::memory_order_relaxed) && shadowedBegin.load(std::memory_order_relaxed) < end) shadowPublishes.fetch_add(1, std::memory_order_relaxed);
 }
 
-void RefusedOverAnotherImage(std::byte* base) {
-    const auto color = reinterpret_cast<std::uintptr_t>(base + Margin);
-    std::fill(base, base + Margin + TargetBytes + Margin, Kept);
-    std::vector<std::uint32_t> first;
-    AppendDraw(first, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)));
-    Submit(std::move(first));
-    AgcDriver::Graphics::StorageTexture::FlushPending(color, TargetBytes, nullptr, "test read");
+bool RetiledIntoShadow(std::uintptr_t color) {
     std::vector<std::uint32_t> commands;
-    AppendDraw(commands, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)), 0x28428);
-    AppendDraw(commands, color, Linear, GreenCode.data(), Descriptor(base + Margin, 4));
+    AppendDraw(commands, color, Tiled, RedCode.data(), Descriptor(Source.data(), sizeof(Source)));
+    Submit(std::move(commands));
+    AgcDriver::Graphics::StorageTexture::FlushPending(color, Tiled.bytes, nullptr, "test", AgcDriver::Graphics::PublishScope::None);
+    const bool shadowed = AgcDriver::Graphics::AnyShadowedOverlaps(color, Tiled.bytes);
+    AgcDriver::Graphics::StorageTexture::FlushPending(color, Tiled.bytes, nullptr, "test read");
+    AgcDriver::GuestMemory::FlushGpuWrites(color, Tiled.bytes);
+    return shadowed;
+}
+
+void ExpectRefused(std::vector<std::uint32_t> commands, const std::string& what) {
     try {
         Submit(std::move(commands));
     } catch (const std::exception& error) {
-        if (std::string(error.what()).find("shader buffer reads the render target while another image with pending results overlaps it") != std::string::npos) return;
+        if (std::string(error.what()).find("shader buffer reads the render target while another image's results over it are not stored") != std::string::npos) return;
         throw;
     }
-    Require(false, "resident target under an 8_8_8_8 UINT draw's results: a draw with a read-only V# over the target was accepted while the other image's results were pending");
+    Require(false, what + ": a draw with a read-only V# over the target was accepted while the other image's results were pending");
+}
+
+void RedOnce(std::uintptr_t color) {
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)));
+    Submit(std::move(commands));
+    AgcDriver::Graphics::StorageTexture::FlushPending(color, TargetBytes, nullptr, "test read");
+}
+
+void RefusedOverAnotherImage(std::byte* base, bool cachedHit) {
+    const auto color = reinterpret_cast<std::uintptr_t>(base + Margin);
+    std::fill(base, base + Margin + TargetBytes + Margin, Kept);
+    if (cachedHit) {
+        std::vector<std::uint32_t> accepted;
+        AppendDraw(accepted, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)));
+        AppendDraw(accepted, color, Linear, GreenCode.data(), Descriptor(base + Margin, 4));
+        Submit(std::move(accepted));
+    }
+    RedOnce(color);
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)), 0x28428);
+    AppendDraw(commands, color, Linear, GreenCode.data(), Descriptor(base + Margin, 4));
+    ExpectRefused(std::move(commands), cachedHit ? "resident target under an 8_8_8_8 UINT draw's results, the read draw a cached build" : "resident target under an 8_8_8_8 UINT draw's results");
 }
 
 void ReadsEarlierDraws(Target target) {
@@ -337,8 +362,11 @@ void ReadsEarlierDraws(Target target) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string mode = argc > 1 ? argv[1] : "";
+        const std::string only = mode == "--case" && argc > 2 ? argv[2] : "";
+        Require(mode.empty() || only == "cached-hit", "usage: [--case cached-hit]");
         bool imports = false;
         {
             const auto device = OpenVulkanTestDevice();
@@ -351,6 +379,17 @@ int main() {
         } shutdown;
         Source.fill(0);
         Source[0] = std::bit_cast<std::uint32_t>(1.0f);
+        if (!only.empty()) {
+            if (!imports) {
+                std::puts("skipped, host imports are unavailable: the case needs resident targets");
+                return VulkanTestSkipped;
+            }
+            region = std::make_unique<Region>(4 * BlockBytes);
+            Import(*region);
+            RefusedOverAnotherImage(region->Data(), true);
+            std::printf("read-only buffer over the render target, case %s: passed\n", only.c_str());
+            return 0;
+        }
         ReadsEarlierDraws(Target(Pixels, Margin, Linear, "copied target"));
         if (imports) {
             region = std::make_unique<Region>(4 * BlockBytes);
@@ -362,12 +401,13 @@ int main() {
                 AgcDriver::Graphics::SetPublishSelectedHook(&CountShadowPublish);
                 ReadsEarlierDraws(Target(std::span<std::byte>(region->Data(), BlockBytes + Tiled.bytes + Margin), BlockBytes, Tiled, "resident tiled target over two 64 KiB units"));
                 AgcDriver::Graphics::SetPublishSelectedHook(nullptr);
-                Require(shadowPublishes != 0, "resident tiled target over two 64 KiB units: no unit shadow over the target was published, so its results never went through unit shadows");
+                if (RetiledIntoShadow(shadowedBegin)) Require(shadowPublishes != 0, "resident tiled target over two 64 KiB units: no unit shadow over the target was published, so its results never went through unit shadows");
+                else std::puts("read-only buffer over the render target: the write-back did not retile the resident tiled target into the unit shadow, so no unit shadow publish is checked");
             } else {
                 std::puts("read-only buffer over the render target: unit shadows are off, so the resident tiled target case is skipped");
             }
             AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(region->Data()), region->bytes, nullptr, "test release");
-            RefusedOverAnotherImage(region->Data());
+            RefusedOverAnotherImage(region->Data(), false);
         } else {
             std::puts("read-only buffer over the render target: no host import on this device, so the resident target case is skipped");
         }

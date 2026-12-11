@@ -1501,7 +1501,7 @@ void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarg
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
                 Require(!(written || allWritten) || !overlap(address, size, targetAddress, target.bytes), "writable shader buffer aliases the render target");
                 Require(target.samples == 1 || !overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the multisampled render target");
-                Require(!overlap(address, size, targetAddress, target.bytes) || !PendingStorageOverlaps(targetAddress, target.bytes, StorageTexture::BoundTargets()), "shader buffer reads the render target while another image with pending results overlaps it");
+                Require(!overlap(address, size, targetAddress, target.bytes) || !UnstoredResultsOverTarget(targetAddress, target.bytes), "shader buffer reads the render target while another image's results over it are not stored");
                 Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
             }
         }
@@ -3049,7 +3049,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
             std::optional<std::vector<ShaderResources::MovedBuffer>> moved;
             if (valid && recorder != nullptr) moved = cached->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
             if (moved.has_value()) {
-                if (trimKey) CheckBufferAliases(shaders, state.color, draw.indexAddress, indexBytes);
+                CheckBufferAliases(shaders, state.color, draw.indexAddress, indexBytes);
                 if (counted && verifyAddressDrawReuse()) verifyServedSpace(context, state, draw, shaders, snapshots, indexBytes, *cached);
                 static_cast<void>(heldSpace.release());
                 resolved.resources = std::move(cached);
@@ -6181,7 +6181,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         timer.phase(PhaseLookup);
         return miss(DrawRecipeMiss::Proof);
     }
-    const auto moved = WithBoundTargets(targets.Span(), resident, [&] { return resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color); });
+    const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
     if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
     if (multisampled) {
         const auto& sources = resources->MultisampleSources();
