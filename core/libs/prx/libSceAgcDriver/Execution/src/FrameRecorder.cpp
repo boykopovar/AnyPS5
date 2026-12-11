@@ -10,6 +10,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
@@ -151,7 +152,10 @@ std::uint64_t fileBackedEnd(const HostMapping::Mapping& mapping) {
 std::atomic<FrameRecorder*> activeRecorder{nullptr};
 thread_local bool holdsRecorder = false;
 thread_local bool failureDeferred = false;
-thread_local std::exception_ptr deferredFailure;
+struct DeferredFailureStorage {};
+std::exception_ptr& DeferredFailure() {
+    return HostThreadLocal<std::exception_ptr, DeferredFailureStorage>();
+}
 constexpr auto FailLockLimit = std::chrono::seconds(2);
 constexpr auto FailFinishLimit = std::chrono::seconds(5);
 
@@ -410,13 +414,13 @@ template <typename Body> void FrameRecorder::guarded(Body&& body) {
         body();
     } catch (...) {
         failureDeferred = false;
-        deferredFailure = nullptr;
+        DeferredFailure() = nullptr;
         stopAfterFailure(std::current_exception());
         throw;
     }
     if (failureDeferred) {
         failureDeferred = false;
-        stopAfterFailure(std::exchange(deferredFailure, nullptr));
+        stopAfterFailure(std::exchange(DeferredFailure(), nullptr));
     }
 }
 
@@ -425,7 +429,7 @@ void FrameRecorder::ReportCaptureFailure(std::exception_ptr error) noexcept {
     if (holdsRecorder) {
         if (!failureDeferred) {
             failureDeferred = true;
-            deferredFailure = error;
+            DeferredFailure() = error;
         }
         return;
     }
