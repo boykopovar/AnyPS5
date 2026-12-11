@@ -209,6 +209,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/GetSubOpt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxToStringFloat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambufTransfer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbufSet.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VectorAlgorithms.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Math.cpp
@@ -225,8 +226,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedMultiprecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexTanh.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexArctangent.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexInverseTrig.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPrefix.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/HostAddressWait.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostEntropy.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Backtrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareAtomics.cpp
@@ -239,6 +241,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamExtract.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilebuf.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxOstringstreamVtable.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstringstreamVtable.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxThreadState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Time.cpp
@@ -248,6 +251,8 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtmsg.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Uuid.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Getwd.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Confstr.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/StringList.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtcheck.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Ftok.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
@@ -826,7 +831,7 @@ if(BUILD_TESTING)
         add_test(NAME windows_guest_main_stack COMMAND windows_guest_main_stack_tests)
         set_tests_properties(windows_guest_main_stack PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        if(Python3_Interpreter_FOUND)
+        if(Python3_Interpreter_FOUND AND ANYPS5_RELINKER_CLI)
             add_test(NAME windows_guest_main_stack_entry COMMAND ${Python3_EXECUTABLE}
                 ${LIBS_INCLUDE_DIR}/tests/test_windows_guest_main_stack.py $<TARGET_FILE:relinker> $<TARGET_FILE_DIR:libc>)
             set(relinkerTestTemp ${CMAKE_BINARY_DIR}/core/relinker/test-temp)
@@ -1310,7 +1315,7 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(guest_random_device_seed_tests ${LIBS_INCLUDE_DIR}/tests/GuestRandomDeviceSeed.cpp src/Random.cpp)
     target_include_directories(guest_random_device_seed_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_random_device_seed_tests PRIVATE libc libSceLibcInternal)
+    target_link_libraries(guest_random_device_seed_tests PRIVATE libc)
     configure_windows_unwind(guest_random_device_seed_tests)
     add_test(NAME guest_random_device_seed COMMAND guest_random_device_seed_tests)
     if(WIN32)

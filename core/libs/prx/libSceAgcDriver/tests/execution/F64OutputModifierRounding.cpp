@@ -499,6 +499,10 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (!TargetHasCapability(device->Target(), spv::CapabilityFloat64)) {
+            std::puts("skipped, the device has no shaderFloat64");
+            return VulkanTestSkipped;
+        }
         for (std::uint32_t op = 0; op < OpCount; ++op) {
             for (std::uint32_t mode = 0; mode < ModeCount; ++mode) {
                 for (std::uint32_t omod = 0; omod < OmodCount; ++omod) {
