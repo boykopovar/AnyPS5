@@ -361,6 +361,17 @@ int main(int argc, char** argv) try {
     ++layout[0];
     Check(store.Key(info, spirv, layout) != key, "layout is absent from key");
     --layout[0];
+    const auto shaped = [&](std::uint32_t sets, bool split, bool bindless, std::array<std::uint32_t, 3> heap) {
+        std::vector<std::uint32_t> words(layout.begin(), layout.end());
+        PipelineBinaryStore::AppendLayoutShape(words, sets, split, bindless, heap);
+        return store.Key(info, spirv, words);
+    };
+    const auto plain = shaped(1, false, false, {});
+    const auto splitState = shaped(4, true, false, {});
+    const auto bindless = shaped(5, false, true, {16, 1024, 512});
+    const auto resized = shaped(5, false, true, {16, 1024, 256});
+    Check(plain != splitState && plain != bindless && plain != resized, "a split-state or bindless pipeline layout is absent from key");
+    Check(splitState != bindless && splitState != resized && bindless != resized, "the bindless heap's capacities are absent from key");
     info.flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     Check(store.Key(info, spirv, layout) != key, "flags are absent from key");
     info.flags = 0;
@@ -524,6 +535,28 @@ int main(int argc, char** argv) try {
         failuresRemembered = failuresRemembered && ordinary && loweredOrdinary;
     }
     Check(failuresRemembered, "capture failures did not retain the ordinary driver cache path");
+    ++spirv[2];
+    const auto binaryFile = [&](std::span<const std::byte> recipe) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "%016llx.bin", static_cast<unsigned long long>(ShaderRecompiler::HashBytes(recipe)));
+        return root / "driver" / "binaries" / name;
+    };
+    PipelineBinaryStore current(context, properties, driverId);
+    const auto currentKey = current.Key(info, spirv, layout);
+    current.CreateComputePipeline(info, spirv, layout, &pipeline);
+    std::vector<std::byte> stored;
+    Check(ShaderRecompiler::ReadWholeFile(binaryFile(currentKey), stored) && stored.size() > 24 && stored[16] == currentKey[0], "the capture did not store the binary under its key");
+    auto earlierKey = currentKey;
+    earlierKey[0] = std::byte{1};
+    stored[16] = std::byte{1};
+    const auto checksum = ShaderRecompiler::HashBytes(std::span<const std::byte>(stored).first(stored.size() - 8));
+    for (unsigned i = 0; i < 8; ++i) stored[stored.size() - 8 + i] = static_cast<std::byte>(checksum >> (i * 8u));
+    std::filesystem::remove(binaryFile(currentKey));
+    Check(ShaderRecompiler::WriteFileAtomically(binaryFile(earlierKey), stored), "could not write a binary under key version 1");
+    const auto restoredBeforeVersion = restored;
+    PipelineBinaryStore reopenedCurrent(context, properties, driverId);
+    reopenedCurrent.CreateComputePipeline(info, spirv, layout, &pipeline);
+    Check(pipeline != VK_NULL_HANDLE && restored == restoredBeforeVersion && binaries.empty(), "a binary stored under key version 1 was restored");
     std::puts("pipeline binary keys, round-trip, compatibility, corruption, rejection and fallback passed");
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());

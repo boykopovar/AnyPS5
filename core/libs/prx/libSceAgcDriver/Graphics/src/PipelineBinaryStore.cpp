@@ -147,6 +147,11 @@ bool PipelineBinaryStore::LayersCompatible(VkPhysicalDevice physical, PFN_vkEnum
     return false;
 }
 
+void PipelineBinaryStore::AppendLayoutShape(std::vector<std::uint32_t>& layout, std::uint32_t setCount, bool splitState, bool bindlessHeap, const std::array<std::uint32_t, 3>& heapCapacities) {
+    layout.insert(layout.end(), {setCount, splitState ? 1u : 0u, bindlessHeap ? 1u : 0u});
+    layout.insert(layout.end(), heapCapacities.begin(), heapCapacities.end());
+}
+
 PipelineBinaryStore::PipelineBinaryStore(const Context& context, const VkPhysicalDeviceProperties& properties, VkDriverId driverId) : context(context), policy(PolicyForDriver(driverId)), properties(properties) {
     ReportPolicy(policy);
     if (policy != PipelineBinaryPolicy::Enabled) return;
@@ -182,7 +187,7 @@ std::vector<std::byte> PipelineBinaryStore::Key(const VkComputePipelineCreateInf
     VkResult result = VK_SUCCESS;
     if (queryKey(getKey, context.device, &pipelineInfo, pipelineKey, result) != nullptr) return {};
     std::vector<std::byte> key;
-    number(key, 1);
+    number(key, 2);
     number(key, properties.vendorID);
     number(key, properties.deviceID);
     number(key, properties.driverVersion);

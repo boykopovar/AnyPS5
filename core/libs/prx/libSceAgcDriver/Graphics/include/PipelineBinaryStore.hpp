@@ -5,6 +5,7 @@
 #include <array>
 #include <filesystem>
 #include <span>
+#include <vector>
 
 namespace AgcDriver::Graphics {
 
@@ -21,6 +22,7 @@ public:
     static PipelineBinaryPolicy PolicyForDriver(VkDriverId driverId);
     static void ReportPolicy(PipelineBinaryPolicy policy);
     static bool LayersCompatible(VkPhysicalDevice physical, PFN_vkEnumerateDeviceLayerProperties enumerate);
+    static void AppendLayoutShape(std::vector<std::uint32_t>& layout, std::uint32_t setCount, bool splitState, bool bindlessHeap, const std::array<std::uint32_t, 3>& heapCapacities);
     PipelineBinaryStore(const Context& context, const VkPhysicalDeviceProperties& properties, VkDriverId driverId);
     PipelineBinaryPolicy PolicyStatus() const { return policy; }
     bool IsReady() const { return !directory.empty(); }
