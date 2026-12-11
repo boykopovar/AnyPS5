@@ -375,6 +375,67 @@ void FormatTests(AgcDriver::VulkanDevice& device, const TargetFormat& target, co
     TargetTests(device, target, exported, values, ColorTileMode::Linear, "linear", packing);
 }
 
+void CompressedSintInvocationTests(AgcDriver::VulkanDevice& device) {
+    const auto target = device.Target();
+    constexpr std::uint32_t waveSize = 64;
+    std::vector<std::uint32_t> vertexUserData(4, 0u);
+    const auto address = reinterpret_cast<std::uintptr_t>(Triangle.data());
+    const std::array<std::uint32_t, 4> vertexBuffer{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>(Triangle.size()), 0x01016facu};
+    std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    ShaderRecompiler::RecompileRequest vertex{
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {waveSize, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory},
+        target,
+        {0, 0, 0, 64}
+    };
+    vertex.useCache = false;
+    const auto vertexResult = ShaderRecompiler::Recompile(vertex);
+    const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::Linear, ElementBytes(R32SInt));
+    Block block((layout.Bytes() + BlockBytes - 1) / BlockBytes * BlockBytes);
+    const auto color = DecodeTarget(block, layout.Bytes(), R32SInt, LinearAttrib3, ShaderRecompiler::ColorExportPacking::Sint);
+    AgcDriver::Graphics::State state{};
+    state.colors = {color};
+    state.color = color;
+    const auto code = Program({0x3c003c00u, 0u, 0u, 0u}, true);
+    const auto codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+    const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, Export32R.format}};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{codeAddress, std::as_bytes(code)}}};
+    ShaderRecompiler::RecompileRequest fragment{
+        {ShaderStage::Fragment, codeAddress, code, 0, {}},
+        {waveSize, 0, {}, std::nullopt, AgcDriver::Graphics::DecodePixelStageInfo(context, {}), std::nullopt, pixelMemory},
+        target,
+        PixelPushLayout(vertexPush, target)
+    };
+    const auto handle = ShaderRecompiler::PrepareShader(fragment);
+    AgcDriver::DriverDetail::ShaderSnapshot snapshot{codeAddress, 0, 1, {code.begin(), code.end()}, {}};
+    snapshot.prepared->entries.push_back({0, handle});
+    fragment.shader.code = snapshot.code;
+    auto sintRequest = fragment;
+    sintRequest.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
+    sintRequest.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
+    const ShaderRecompiler::SrtRuntime runtime{};
+    const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, sintRequest);
+    const auto capture = invocation.Capture(runtime);
+    bool threw = false;
+    try {
+        static_cast<void>(invocation.Materialize(*capture));
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("signed integer") != std::string::npos;
+    }
+    Require(threw, "a compressed export materialized into an SINT target through a prepared invocation");
+    threw = false;
+    try {
+        static_cast<void>(invocation.MaterializeIfMemoized(*capture, nullptr));
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("signed integer") != std::string::npos;
+    }
+    Require(threw, "a compressed export materialized into an SINT target through the memoized invocation path");
+    const auto floatInvocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
+    Require(floatInvocation.Materialize(*floatInvocation.Capture(runtime)) != nullptr, "a compressed float export did not materialize through a prepared invocation");
+}
+
 }
 
 int main() {
@@ -427,6 +488,7 @@ int main() {
         FormatTests(*device, R32G32B32A32, ExportFp16ABGR, packed, ColorExportPacking::UintClamp10_10_10_2);
         FormatTests(*device, R32SInt, Export32R, single, ColorExportPacking::Sint);
         FormatTests(*device, R32SInt, Export32ABGR, wide, ColorExportPacking::Sint);
+        CompressedSintInvocationTests(*device);
         std::puts("UINT and SINT color target tests passed");
         return 0;
     } catch (const std::exception& error) {
