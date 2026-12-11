@@ -515,6 +515,11 @@ struct TransformOperation {
     void deref() const;
 };
 
+struct SkewTransformOperation : TransformOperation {
+    double m_angleX;
+    double m_angleY;
+};
+
 struct TranslateTransformOperation : TransformOperation {
     Length m_x;
     Length m_y;
@@ -534,6 +539,8 @@ static_assert(offsetof(TransformOperation, m_type) == 12);
 static_assert(sizeof(TranslateTransformOperation) == 40);
 static_assert(sizeof(TransformOperationRef) == 8);
 static_assert(std::is_trivially_copyable_v<TransformOperationRef>);
+static_assert(sizeof(SkewTransformOperation) == 32);
+static_assert(offsetof(SkewTransformOperation, m_angleX) == 16);
 
 class Region {
 public:
