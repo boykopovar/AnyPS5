@@ -467,6 +467,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_video_out_vblank_status PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+
+    add_test_executable(guest_video_out_vblank_status_errors_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutVblankStatusErrors.cpp)
+    target_include_directories(guest_video_out_vblank_status_errors_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_vblank_status_errors_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    configure_windows_unwind(guest_video_out_vblank_status_errors_tests)
+    add_test(NAME guest_video_out_vblank_status_errors COMMAND guest_video_out_vblank_status_errors_tests)
+    set_tests_properties(guest_video_out_vblank_status_errors PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
+    if(WIN32)
+        set_tests_properties(guest_video_out_vblank_status_errors PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
