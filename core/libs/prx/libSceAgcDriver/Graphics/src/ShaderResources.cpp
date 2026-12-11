@@ -881,6 +881,7 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
     static struct {
         AgcDriver::Mutex mutex;
         VkPhysicalDevice device{VK_NULL_HANDLE};
+        VkDevice logicalDevice{VK_NULL_HANDLE};
         std::chrono::steady_clock::time_point read{};
         std::uint64_t budget{0};
         std::uint64_t ceiling{0};
@@ -896,6 +897,7 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
         const auto read = [&] {
             reported.emplace(context.ReportedBudget());
             cached.device = context.physical;
+            cached.logicalDevice = context.device;
             cached.read = now;
             const auto budgetMemory = context.BudgetMemory();
             const auto heap = largestDeviceLocalHeap(budgetMemory);
@@ -908,7 +910,7 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
             cached.calculatedAt = std::chrono::steady_clock::now();
             cached.last = snapshot;
         };
-        if (cached.device != context.physical || now - cached.read >= std::chrono::seconds(1)) read();
+        if (cached.device != context.physical || cached.logicalDevice != context.device || now - cached.read >= std::chrono::seconds(1)) read();
         const auto needed = std::min(required, cached.ceiling);
         if (needed > cached.budget && context.bufferPool != nullptr && context.bufferPool->ReclaimIdleDevice(needed - cached.budget, now) != 0) read();
         if (evictsRecent && needed > cached.budget) {
