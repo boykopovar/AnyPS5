@@ -1174,14 +1174,14 @@ AsChoiceValue* NewAsIdentifierChoice(std::span<const unsigned char>& input, int 
             PutNestedErrors(1 + nesting);
             return nullptr;
         }
-        AsChoiceValue* entry = NewAsIdOrRange(content, 2 + nesting);
+        std::unique_ptr<AsChoiceValue, void (*)(AsChoiceValue*)> entry(NewAsIdOrRange(content, 2 + nesting), FreeAsIdOrRange);
         if (!entry) return nullptr;
-        if (sk_push_nid_postfix(entries.get(), entry) == 0) {
-            FreeAsIdOrRange(entry);
+        if (sk_push_nid_postfix(entries.get(), entry.get()) == 0) {
             PutError(MallocFailure);
             PutNestedErrors(1 + nesting);
             return nullptr;
         }
+        entry.release();
     }
     choice->value = entries.release();
     choice->type = AsRangeOrList;
