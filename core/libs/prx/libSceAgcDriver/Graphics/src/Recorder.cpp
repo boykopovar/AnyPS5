@@ -1250,7 +1250,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
 
 bool FlushForAccessMayWait(std::uint64_t address, std::size_t bytes) {
     if (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) return true;
-    return !HookSnapshotEnabled() || SnapshotOverlaps(address, bytes) || StorageTexture::AccessMayWait(address, bytes);
+    return !HookSnapshotEnabled() || StorageTexture::AccessMayWait(address, bytes) || SnapshotOverlaps(address, bytes);
 }
 
 void FlushForAccess(std::uint64_t address, std::size_t bytes) {
