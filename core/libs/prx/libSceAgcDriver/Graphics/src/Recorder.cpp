@@ -1178,14 +1178,7 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     // would reap nested in the reap in progress, landing later batches' write-backs before the
     // rest of this one's, and this queue's queued label follows every batch of its own in flight
     // anyway, so the write-back landing first is the order the hardware gives.
-    if (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) {
-        if (completionDepth() != 0 && HookCompletionGuard()) {
-            queuedLabelHookInCompletion.fetch_add(1, std::memory_order_relaxed);
-        } else if (auto* record = queuedLabelRecorder.load(std::memory_order_acquire); record != nullptr) {
-            queuedLabelHookRecords.fetch_add(1, std::memory_order_relaxed);
-            record();
-        }
-    }
+    static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
     if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return;
@@ -1490,6 +1483,7 @@ struct Recorder::ProgressWatcher {
 };
 
 Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(context), id(nextRecorderId.fetch_add(1)) {
+    static_cast<void>(ClassTimingPeriod());
     {
         std::lock_guard lock(liveRecordersMutex);
         liveRecorders.push_back(id);
@@ -1868,6 +1862,8 @@ void Recorder::Activate() {
         labelTableOwner = this;
     }
     GuestMemory::SetFlushHook(&FlushForAccess);
+    GuestMemory::SetQueuedWriteRecorder(&Recorder::RecordQueuedLabelsOver);
+    GuestMemory::SetQueuedWriteSubmitter(&Recorder::SubmitActiveBatch);
 }
 
 std::optional<Recorder::LabelHit> Recorder::LookupLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, LabelRefusal* refusal) {
@@ -1888,6 +1884,61 @@ bool Recorder::wideLabelInLocked(std::uint64_t address, std::size_t bytes) const
         if (it->second.end > address) return true;
     }
     return false;
+}
+
+bool Recorder::RecordQueuedLabelsOver(std::uint64_t address, std::size_t bytes) {
+    if (!QueuedLabelsOnThread::Get() || !QueuedLabelOverlaps(address, bytes)) return false;
+    if (completionDepth() != 0 && HookCompletionGuard()) {
+        queuedLabelHookInCompletion.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto* record = queuedLabelRecorder.load(std::memory_order_acquire);
+    if (record == nullptr) return false;
+    queuedLabelHookRecords.fetch_add(1, std::memory_order_relaxed);
+    record();
+    return true;
+}
+
+void Recorder::SubmitActiveBatch() {
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    if (auto* recorder = Active(); recorder != nullptr) recorder->Submit();
+}
+
+Recorder::OwnLabelLookup Recorder::LookupOwnLabelBytes(std::uint64_t address, std::span<std::byte> bytes, std::uint32_t queue) {
+    if (bytes.empty() || bytes.size() % 4 != 0 || address % 4 != 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes.size()) return OwnLabelLookup::NotLabels;
+    const auto end = address + bytes.size();
+    std::vector<std::byte> composed(bytes.size());
+    std::uint64_t generation = std::numeric_limits<std::uint64_t>::max();
+    {
+        std::lock_guard tableLock(labelTableMutex);
+        if (labelTableOwner == nullptr) return OwnLabelLookup::NotLabels;
+        const auto& owner = *labelTableOwner;
+        if (const auto queued = owner.queuedLabels.lower_bound(address); queued != owner.queuedLabels.end() && queued->first < end) return OwnLabelLookup::Refused;
+        for (auto it = owner.wideLabels.lower_bound(address >= owner.wideLabelBytes ? address - owner.wideLabelBytes + 1 : 0); it != owner.wideLabels.end() && it->first < end; ++it) {
+            if (it->second.end > address) return OwnLabelLookup::NotLabels;
+        }
+        bool refused = false;
+        for (std::uint64_t at = address; at < end; at += 4) {
+            const auto found = owner.labels.find(at);
+            if (found == owner.labels.end()) return OwnLabelLookup::NotLabels;
+            const auto& entry = found->second;
+            if (entry.batch == nullptr || entry.queue != queue) return OwnLabelLookup::NotLabels;
+            if (entry.batch->submitStarted.load(std::memory_order_acquire) || entry.overwritten || entry.behindCompletion || entry.overPending || entry.generation == 0) refused = true;
+            std::memcpy(composed.data() + (at - address), &entry.value, 4);
+            generation = std::min(generation, entry.generation);
+        }
+        if (refused) return OwnLabelLookup::Refused;
+    }
+    GuestMemory::CollectWrites(address, bytes.size());
+    if (!GuestMemory::UnchangedSince(address, bytes.size(), generation)) return OwnLabelLookup::Refused;
+    std::copy(composed.begin(), composed.end(), bytes.begin());
+    return OwnLabelLookup::Served;
+}
+
+std::uint64_t Recorder::HookSyncCount() {
+    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    return syncCounts[1] + syncCounts[2];
 }
 
 bool Recorder::LookupStoredBytes(std::uint64_t address, std::span<std::byte> bytes) {
@@ -2119,10 +2170,10 @@ bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> own
     return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses);
 }
 
-VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess) {
+VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy) {
     GuestMemory::AssertGpuLockHeld("Recorder::RunCommands");
     inRun = joinsRun(queueKey, std::span(&owner, 1), accesses);
-    if (!inRun) return Commands(coveredAccess);
+    if (!inRun) return Commands(closedBy, coveredAccess);
     if (coveredAccess != nullptr) *coveredAccess = 0;
     return open->commands;
 }
@@ -2139,10 +2190,10 @@ bool Recorder::CloseRunOwing(const void* owner) {
     return true;
 }
 
-VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped) {
+VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy) {
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
     overlapped = joinsRun(queueKey, owners, accesses);
-    if (!overlapped) return Commands(coveredAccess);
+    if (!overlapped) return Commands(closedBy, coveredAccess);
     if (coveredAccess != nullptr) *coveredAccess = 0;
     return open->commands;
 }
@@ -2349,7 +2400,7 @@ void Recorder::recordKeyStores(bool forWriter) {
     auto stores = std::move(open->keyStores);
     open->keyStores.clear();
     if (stores.empty()) return;
-    const auto commands = Commands();
+    const auto commands = Commands(PassBreak::Metadata);
     const auto timing = beginTiming(ClassKey(CommandClass::DccKeyStore));
     // Ordered behind every earlier recorded read or write of the ranges (the title's DCC clear or
     // decompress kernel storing keys through a V#), and visible to the work after and to the host.
@@ -2376,6 +2427,14 @@ void Recorder::recordKeyStores(bool forWriter) {
     open->coveredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
     keyStoreRuns.fetch_add(1, std::memory_order_relaxed);
     if (forWriter) keyStoreRunsForWriter.fetch_add(1, std::memory_order_relaxed);
+}
+
+namespace {
+
+std::atomic<std::uint64_t> traceBatchIds{0};
+AgcDriver::Mutex presentMarkMutex;
+std::uint64_t presentMarkBatch = 0;
+
 }
 
 VkFence Recorder::takeFence() {
@@ -2436,8 +2495,11 @@ void Recorder::ensureOpen() {
         } catch (...) {
         }
         if (PerformanceTrace::Recording()) {
-            static std::atomic<std::uint64_t> traceIds{0};
-            open->traceId = traceIds.fetch_add(1, std::memory_order_relaxed) + 1;
+            std::lock_guard lock(presentMarkMutex);
+            open->traceId = traceBatchIds.fetch_add(1, std::memory_order_relaxed) + 1;
+            open->classTimed = ClassTimingSampled();
+        } else {
+            open->classTimed = ClassTimingSampled();
         }
         TraceBatchTag = open->traceId;
         // The whole-batch range: its start stamp waits for the previous batches like any
@@ -2671,6 +2733,8 @@ void Recorder::FlushStores() {
 namespace {
 
 constexpr std::uint32_t MaxTimedRanges = 512;
+constexpr std::uint32_t MaxTimingPools = 64;
+constexpr std::uint32_t TimingHeadroom = 64;
 constexpr std::size_t CommandClasses = static_cast<std::size_t>(Recorder::CommandClass::Count);
 constexpr const char* CommandClassNames[CommandClasses] = {"dispatch-lead", "dispatch-trail", "indirect-args", "label-run", "fill", "fill-clear", "copy", "staging-in", "staging-out", "draw", "storage-upload", "storage-writeback", "dcc-clear", "dcc-keys", "present-blit", "shadow-publish", "template-refresh", "input-mirror", "mirror-publish"};
 constexpr const char* BarrierScopes[CommandClasses] = {"Graphics.Barrier.dispatch-lead", "Graphics.Barrier.dispatch-trail", "Graphics.Barrier.indirect-args", "Graphics.Barrier.label-run", "Graphics.Barrier.fill", "Graphics.Barrier.fill-clear", "Graphics.Barrier.copy", "Graphics.Barrier.staging-in", "Graphics.Barrier.staging-out", "Graphics.Barrier.draw", "Graphics.Barrier.storage-upload", "Graphics.Barrier.storage-writeback", "Graphics.Barrier.dcc-clear", "Graphics.Barrier.dcc-keys", "Graphics.Barrier.present-blit", "Graphics.Barrier.shadow-publish", "Graphics.Barrier.template-refresh", "Graphics.Barrier.input-mirror", "Graphics.Barrier.mirror-publish"};
@@ -2691,6 +2755,7 @@ std::atomic<std::int64_t> traceBarriersLeft{[] {
     return text != nullptr ? static_cast<std::int64_t>(std::strtoll(text, nullptr, 10)) : std::int64_t{0};
 }()};
 std::atomic<std::uint64_t> timingPresents{0};
+std::atomic<std::uint64_t> unsampledPresents{0};
 std::atomic<std::uint64_t> presentSerial{0};
 std::atomic<std::uint64_t> submissionSerial{0};
 std::atomic<std::uint64_t> submissionsAtPresent{0};
@@ -2704,7 +2769,7 @@ std::atomic<std::uint64_t> timingDropped{0};
 struct TimingTotals { std::uint64_t count = 0; double ms = 0; std::uint64_t bytes = 0; };
 AgcDriver::Mutex timingMutex;
 std::map<std::uint64_t, TimingTotals> timingByKey;
-double timingProgramMs = 0, timingClassMs = 0, timingUnionMs = 0, timingBatchMs = 0;
+double timingProgramMs = 0, timingClassMs = 0, timingUnionMs = 0, timingBatchMs = 0, timingUnsampledBatchMs = 0;
 std::uint64_t timingBatches = 0;
 
 void noteStampedBatch(double nanoseconds) {
@@ -2766,8 +2831,24 @@ void reportBarriers() {
 }
 
 bool Recorder::GpuTimingEnabled() {
-    static const bool enabled = std::getenv("APS5_PROFILE_GPU") != nullptr;
+    static const bool enabled = std::getenv("APS5_PROFILE_GPU") != nullptr || std::getenv("APS5_PROFILE_GPU_EVERY") != nullptr;
     return enabled;
+}
+
+std::uint64_t Recorder::ClassTimingPeriod() {
+    static const std::uint64_t period = [] {
+        const char* text = std::getenv("APS5_PROFILE_GPU_EVERY");
+        if (text == nullptr) return std::uint64_t{1};
+        char* end = nullptr;
+        const auto parsed = std::strtoull(text, &end, 10);
+        Require(*text >= '0' && *text <= '9' && *end == '\0' && parsed != 0, "APS5_PROFILE_GPU_EVERY must be a whole number above 0");
+        return static_cast<std::uint64_t>(parsed);
+    }();
+    return period;
+}
+
+bool Recorder::ClassTimingSampled() {
+    return GpuTimingEnabled() && Presents() % ClassTimingPeriod() == 0;
 }
 
 bool Recorder::BatchStampsEnabled() {
@@ -2851,8 +2932,12 @@ void Recorder::NoteAccess(CommandClass which, const Access& access) {
 }
 
 void Recorder::CountPresent() {
-    timingPresents.fetch_add(1, std::memory_order_relaxed);
-    presentSerial.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(presentMarkMutex);
+        const auto frame = presentSerial.fetch_add(1, std::memory_order_relaxed);
+        (frame % ClassTimingPeriod() == 0 ? timingPresents : unsampledPresents).fetch_add(1, std::memory_order_relaxed);
+        presentMarkBatch = traceBatchIds.load(std::memory_order_relaxed) + 1;
+    }
     submissionsAtPresent.store(submissionSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
     ReferenceStorage::Shared().ReleaseIdle();
 }
@@ -2869,6 +2954,15 @@ std::uint64_t Recorder::BatchesSincePresent() {
     const auto submitted = submissionSerial.load(std::memory_order_relaxed);
     const auto atPresent = submissionsAtPresent.load(std::memory_order_relaxed);
     return submitted > atPresent ? submitted - atPresent : 0u;
+}
+
+std::uint64_t Recorder::TimedPresents() {
+    return timingPresents.load(std::memory_order_relaxed);
+}
+
+std::pair<std::uint64_t, std::uint64_t> Recorder::PresentBatchMark() {
+    std::lock_guard lock(presentMarkMutex);
+    return {presentSerial.load(std::memory_order_relaxed), presentMarkBatch};
 }
 
 void Recorder::NoteFrameGpuBusy(double milliseconds) {
@@ -2902,7 +2996,7 @@ void Recorder::AddGpuTiming(CommandClass which, double nanoseconds, std::uint64_
 std::uint32_t Recorder::BeginGpuTiming(std::uint64_t key) {
     if (!GpuTimingEnabled()) return NoTiming;
     ensureOpen();
-    if (open->queries == VK_NULL_HANDLE && open->renderPass.open) return NoTiming;
+    if (!open->classTimed || (open->queries == VK_NULL_HANDLE && open->renderPass.open)) return NoTiming;
     return beginTiming(key);
 }
 
@@ -2939,47 +3033,71 @@ std::uint64_t Recorder::DrawStageTimingKey(std::span<const std::pair<std::uint32
 }
 
 std::uint32_t Recorder::BeginInPassGpuTiming(std::uint64_t key) {
-    if (!GpuTimingEnabled() || open == nullptr || open->queries == VK_NULL_HANDLE) return NoTiming;
-    return beginTiming(key);
+    if (open == nullptr || !open->classTimed || open->queries == VK_NULL_HANDLE) return NoTiming;
+    return beginTiming(key, true);
 }
 
-std::uint32_t Recorder::beginTiming(std::uint64_t key) {
-    const bool full = GpuTimingEnabled();
+VkQueryPool Recorder::timingPool() {
+    if (!sparePools.empty()) {
+        const auto pool = sparePools.back();
+        sparePools.pop_back();
+        return pool;
+    }
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = GpuTimingEnabled() ? MaxTimedRanges * 2 : 2;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (context.Function<PFN_vkCreateQueryPool>("vkCreateQueryPool")(context.device, &info, nullptr, &pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+    ++timingPoolsCreated;
+    return pool;
+}
+
+VkQueryPool Recorder::timingQueries(const Batch& batch, std::size_t index) {
+    if (index < MaxTimedRanges) return batch.queries;
+    const auto more = index / MaxTimedRanges - 1;
+    return more < batch.morePools.size() ? batch.morePools[more] : VK_NULL_HANDLE;
+}
+
+std::uint32_t Recorder::beginTiming(std::uint64_t key, bool insidePass) {
+    const bool full = open->classTimed;
     if (!full && !(key == BatchTimingKey && BatchStampsEnabled())) return NoTiming;
     const auto commands = open->commands;
-    const std::uint32_t queryCount = full ? MaxTimedRanges * 2 : 2;
     if (open->queries == VK_NULL_HANDLE) {
-        if (!sparePools.empty()) {
-            open->queries = sparePools.back();
-            sparePools.pop_back();
-        } else {
-            VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            info.queryCount = queryCount;
-            if (context.Function<PFN_vkCreateQueryPool>("vkCreateQueryPool")(context.device, &info, nullptr, &open->queries) != VK_SUCCESS) {
-                open->queries = VK_NULL_HANDLE;
-                return NoTiming;
-            }
-        }
-        function(cmdResetQueryPool, "vkCmdResetQueryPool")(commands, open->queries, 0, queryCount);
+        open->queries = timingPool();
+        if (open->queries == VK_NULL_HANDLE) return NoTiming;
+        function(cmdResetQueryPool, "vkCmdResetQueryPool")(commands, open->queries, 0, full ? MaxTimedRanges * 2 : 2);
     }
-    if (open->timedKeys.size() >= queryCount / 2) {
+    const auto used = open->timedKeys.size();
+    auto capacity = full ? (open->morePools.size() + 1) * MaxTimedRanges : std::size_t{1};
+    if (full && !insidePass && !open->renderPass.open && used + TimingHeadroom >= capacity && open->morePools.size() + 1 < MaxTimingPools) {
+        open->morePools.reserve(open->morePools.size() + 1);
+        open->morePools.push_back(timingPool());
+        if (open->morePools.back() == VK_NULL_HANDLE) {
+            open->morePools.pop_back();
+        } else {
+            function(cmdResetQueryPool, "vkCmdResetQueryPool")(commands, open->morePools.back(), 0, MaxTimedRanges * 2);
+            capacity += MaxTimedRanges;
+        }
+    }
+    if (used >= capacity) {
         timingDropped.fetch_add(1, std::memory_order_relaxed);
         return NoTiming;
     }
-    const auto index = static_cast<std::uint32_t>(open->timedKeys.size());
+    const auto index = static_cast<std::uint32_t>(used);
     open->timedKeys.push_back(key);
     open->timedBytes.push_back(0);
     // Both stamps wait for everything before them to complete, so the range is the timed work alone
     // (a top-of-pipe stamp is not held back by the barrier that precedes the work).
-    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, open->queries, index * 2);
+    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timingQueries(*open, index), index % MaxTimedRanges * 2);
     return index;
 }
 
 void Recorder::EndGpuTiming(std::uint32_t index, std::uint64_t bytes) {
     if (index == NoTiming || open == nullptr || open->queries == VK_NULL_HANDLE) return;
+    const auto pool = timingQueries(*open, index);
+    if (pool == VK_NULL_HANDLE) return;
     if (index < open->timedBytes.size()) open->timedBytes[index] += bytes;
-    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(open->commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, open->queries, index * 2 + 1);
+    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(open->commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, index % MaxTimedRanges * 2 + 1);
 }
 
 namespace {
@@ -3823,8 +3941,13 @@ void Recorder::readSamples(Batch& batch) {
 void Recorder::readGpuTiming(Batch& batch) {
     if (batch.queries == VK_NULL_HANDLE || batch.timedKeys.empty()) return;
     std::vector<std::uint64_t> stamps(batch.timedKeys.size() * 2);
-    const auto result = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, batch.queries, 0, static_cast<std::uint32_t>(stamps.size()), stamps.size() * sizeof(std::uint64_t), stamps.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
-    if (result != VK_SUCCESS) return;
+    for (std::size_t first = 0; first < batch.timedKeys.size(); first += MaxTimedRanges) {
+        const auto pool = timingQueries(batch, first);
+        const auto queries = static_cast<std::uint32_t>(std::min<std::size_t>(MaxTimedRanges, batch.timedKeys.size() - first) * 2);
+        if (pool == VK_NULL_HANDLE) return;
+        const auto result = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, pool, 0, queries, queries * sizeof(std::uint64_t), stamps.data() + first * 2, sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (result != VK_SUCCESS) return;
+    }
     const auto period = context.limits.timestampPeriod;
     if (!GpuTimingEnabled()) {
         if (batch.batchTiming == 0 && stamps[1] >= stamps[0]) {
@@ -3849,7 +3972,7 @@ void Recorder::readGpuTiming(Batch& batch) {
             batch.gpuEndNs = static_cast<double>(stamps[i * 2 + 1]) * period;
             PerformanceTrace::GpuRange("batch", batch.gpuStartNs, batch.gpuEndNs, batch.traceId);
             if (stamps[i * 2 + 1] >= stamps[i * 2]) noteStampedBatch(ns);
-            timingBatchMs += ns / 1e6;
+            (batch.classTimed ? timingBatchMs : timingUnsampledBatchMs) += ns / 1e6;
             AgcDriver::PerformanceCounters::AddGpuNanoseconds(static_cast<std::uint64_t>(ns));
             continue;
         }
@@ -3870,11 +3993,14 @@ void Recorder::readGpuTiming(Batch& batch) {
         unionEnd = std::max(unionEnd, end);
     }
     timingUnionMs += static_cast<double>(coveredTicks) * period / 1e6;
-    ++timingBatches;
+    if (batch.classTimed) ++timingBatches;
     const auto now = std::chrono::steady_clock::now();
     if (now - lastReport < std::chrono::seconds(10)) return;
     lastReport = now;
     const auto presents = timingPresents.exchange(0, std::memory_order_relaxed);
+    const auto unsampled = unsampledPresents.exchange(0, std::memory_order_relaxed);
+    char sampling[160] = "";
+    if (ClassTimingPeriod() > 1) std::snprintf(sampling, sizeof(sampling), "; sampled 1 present in %llu, unsampled batch %.0f ms in %llu presents", static_cast<unsigned long long>(ClassTimingPeriod()), timingUnsampledBatchMs, static_cast<unsigned long long>(unsampled));
     const double perPresent = presents != 0 ? 1.0 / static_cast<double>(presents) : 0.0;
     std::vector<std::pair<std::uint64_t, TimingTotals>> hot;
     std::string classes;
@@ -3889,11 +4015,11 @@ void Recorder::readGpuTiming(Batch& batch) {
     }
     std::sort(hot.begin(), hot.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
     // The first field stays the program sum: the measure scripts match on it.
-    AgcDriver::ProfilePrint_nid_no_patch("[gputime] %.0f ms of GPU time in %llu batches over 10 s (batch %.0f ms first to last command; classes %.0f ms, all ranges %.0f ms, untimed %.0f ms outside every range; %llu presents; %llu ranges dropped at the %u cap); by program:", timingProgramMs, static_cast<unsigned long long>(timingBatches), timingBatchMs, timingClassMs, timingUnionMs, timingBatchMs - timingUnionMs, static_cast<unsigned long long>(presents), static_cast<unsigned long long>(timingDropped.exchange(0, std::memory_order_relaxed)), MaxTimedRanges);
+    AgcDriver::ProfilePrint_nid_no_patch("[gputime] %.0f ms of GPU time in %llu batches over 10 s (batch %.0f ms first to last command; classes %.0f ms, all ranges %.0f ms, untimed %.0f ms outside every range%s; %llu presents; %llu ranges dropped at the %u cap); by program:", timingProgramMs, static_cast<unsigned long long>(timingBatches), timingBatchMs, timingClassMs, timingUnionMs, timingBatchMs - timingUnionMs, sampling, static_cast<unsigned long long>(presents), static_cast<unsigned long long>(timingDropped.exchange(0, std::memory_order_relaxed)), MaxTimedRanges * MaxTimingPools);
     for (std::size_t i = 0; i < hot.size() && i < 12; ++i) AgcDriver::ProfilePrint_nid_no_patch(" %s x%llu %.0fms", Recorder::TimingKeyLabel(hot[i].first).c_str(), static_cast<unsigned long long>(hot[i].second.count), hot[i].second.ms);
     AgcDriver::ProfilePrint_nid_no_patch("; by class:%s\n", classes.c_str());
     timingByKey.clear();
-    timingProgramMs = timingClassMs = timingUnionMs = timingBatchMs = 0;
+    timingProgramMs = timingClassMs = timingUnionMs = timingBatchMs = timingUnsampledBatchMs = 0;
     timingBatches = 0;
     lock.unlock();
     reportBarriers();
@@ -4065,7 +4191,7 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
         if (*oldest != entry->first) dropDrawInputMirror(drawSnapshots.find(*oldest));
     }
     while (pool.bytes + bytes > DrawInputBudget && pool.recency.front() != entry->first) eraseDrawSnapshot(drawSnapshots.find(pool.recency.front()));
-    const auto commands = Commands();
+    const auto commands = Commands(PassBreak::Upload);
     const auto timing = BeginGpuTiming(CommandClass::InputMirror);
     CopyBuffer(context, commands, host->Handle(), 0, mirror->Handle(), 0, copied);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
@@ -4082,7 +4208,7 @@ Recorder::UploadSlice Recorder::DrawUpload(std::size_t bytes) {
     const VkDeviceSize alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 16);
     auto offset = (drawUploadUsed + alignment - 1) & ~(alignment - 1);
     if (drawUpload == nullptr || offset + bytes > drawUpload->Bytes().size()) {
-        drawUpload = std::make_shared<Buffer>(context, std::max(DrawUploadChunk, bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        drawUpload = std::make_shared<Buffer>(context, std::max(DrawUploadChunk, bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         offset = 0;
     }
     drawUploadUsed = offset + bytes;
@@ -5000,7 +5126,12 @@ void Recorder::noteLabelOn(Batch& batch, std::uint64_t address, std::span<const 
         std::uint32_t value = 0;
         std::memcpy(&value, bytes.data() + offset, 4);
         const auto dword = address + offset;
-        labels.insert_or_assign(dword, LabelEntry{value, queue, stamp, &batch, 0, false, behindCompletion});
+        bool overPending = false;
+        if (PendingWriteOverlaps(dword, 4)) {
+            const auto previous = labels.find(dword);
+            overPending = previous == labels.end() || previous->second.batch == nullptr || previous->second.overwritten || previous->second.overPending;
+        }
+        labels.insert_or_assign(dword, LabelEntry{value, queue, stamp, &batch, 0, false, behindCompletion, overPending});
         batch.labelDwords.push_back(dword);
         LabelGroupDwords().emplace_back(dword, stamp);
     }
@@ -6120,6 +6251,18 @@ void Recorder::release(Batch& batch) noexcept {
         if (batch.queries != VK_NULL_HANDLE) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, batch.queries, nullptr);
     }
     batch.queries = VK_NULL_HANDLE;
+    for (const auto pool : batch.morePools) {
+        bool kept = false;
+        if (sparePools.size() < 64) {
+            try {
+                sparePools.push_back(pool);
+                kept = true;
+            } catch (...) {
+            }
+        }
+        if (!kept) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
+    }
+    batch.morePools.clear();
     if (batch.samples != VK_NULL_HANDLE && batch.samplePool == nullptr) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, batch.samples, nullptr);
     batch.samples = VK_NULL_HANDLE;
     batch.samplePool.reset();

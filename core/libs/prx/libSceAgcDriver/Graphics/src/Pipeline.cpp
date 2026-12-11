@@ -551,6 +551,12 @@ bool QuantizesDepth16(const Context& context, const State& state) {
     return FallbackDepth16(context, state) && (state.depthTest || state.depthWrite);
 }
 
+RasterDepthClamp EffectiveDepthClamp(const Context& context, const State& state) {
+    if (!context.depthClamp) return RasterDepthClamp::Disabled;
+    if (state.depthClamp == RasterDepthClamp::WithClip && (!context.depthClipEnable || QuantizesDepth16(context, state))) return RasterDepthClamp::Disabled;
+    return state.depthClamp;
+}
+
 std::uint32_t QuantizeDepth16Step(float value) {
     if (!(value > 0.0f)) return 0u;
     if (value >= 1.0f) return 65535u;
@@ -918,7 +924,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     appendKey(keys.preRasterization, state.polygonMode);
     appendKey(keys.preRasterization, state.lineWidth);
     appendKey(keys.preRasterization, state.negativeOneToOne);
-    appendKey(keys.preRasterization, state.depthClamp && context.depthClamp);
+    appendKey(keys.preRasterization, EffectiveDepthClamp(context, state));
     appendKey(keys.preRasterization, state.conservativeRasterization);
     if (!narrow || !context.dynamicDepthBiasEnable) appendKey(keys.preRasterization, state.depth.has_value() && state.depthBias);
     appendKey(keys.preRasterization, state.stages.tessellation.has_value());
@@ -1232,7 +1238,13 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
                 if (!reported.exchange(true)) std::fprintf(stderr, "[HOT-RELOAD] force_wireframe ignored: fillModeNonSolid is unavailable\n");
             }
         }
-        raster.depthClampEnable = state.depthClamp && context.depthClamp ? VK_TRUE : VK_FALSE;
+        const auto clamp = EffectiveDepthClamp(context, state);
+        raster.depthClampEnable = clamp != RasterDepthClamp::Disabled;
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT primitiveClip{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
+        if (clamp == RasterDepthClamp::WithClip) {
+            primitiveClip.depthClipEnable = VK_TRUE;
+            raster.pNext = &primitiveClip;
+        }
         Require(!state.depthBiasPerFace || (depthBias && state.cullMode == VK_CULL_MODE_NONE), "per-face depth bias needs both faces rasterized");
         raster.cullMode = renderOverride.disableCull ? VK_CULL_MODE_NONE : (state.depthBiasPerFace ? VK_CULL_MODE_BACK_BIT : state.cullMode);
         raster.frontFace = state.frontFace;
@@ -1240,7 +1252,10 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         raster.lineWidth = state.lineWidth;
         VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
         conservative.conservativeRasterizationMode = state.conservativeRasterization;
-        if (state.conservativeRasterization != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) raster.pNext = &conservative;
+        if (state.conservativeRasterization != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT) {
+            conservative.pNext = raster.pNext;
+            raster.pNext = &conservative;
+        }
         VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
         provoking.provokingVertexMode = state.provokingVertexMode;
         if (context.provokingVertexLast) {
@@ -1733,7 +1748,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     append(key, state.provokingVertexMode);
     append(key, ViewportCount(state));
     append(key, state.negativeOneToOne);
-    append(key, state.depthClamp && context.depthClamp);
+    append(key, EffectiveDepthClamp(context, state));
     append(key, state.conservativeRasterization);
     append(key, state.blends.size());
     const bool dynamicColorWriteMask = context.dynamicColorWriteMask && !AvoidsInterlockEpilog(context, shaders);
