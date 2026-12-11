@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -179,9 +180,42 @@ void InUse(AgcDriver::VulkanDevice& device, std::uint64_t base, bool budget) {
 
 }
 
+void PendingRangeLog() {
+    using AgcDriver::Graphics::StorageTexture;
+    constexpr std::uint64_t Base = 0x100000;
+    constexpr std::uint64_t Size = 0x10000;
+    const auto start = StorageTexture::PendingSerial();
+    Require(StorageTexture::PendingUnchangedOver(start, Base, Size), "pending ranges: an unmoved serial did not read as unchanged");
+    StorageTexture::BumpPendingSerial(Base, Size);
+    Require(StorageTexture::PendingSerial() == start + 1u, "pending ranges: a ranged move did not advance the serial by one");
+    Require(StorageTexture::PendingUnchangedOver(start, Base + 0x100000, 0x1000), "pending ranges: a move far from the range changed it");
+    Require(StorageTexture::PendingUnchangedOver(start, Base + Size, 0x1000), "pending ranges: a move ending where the range starts changed it");
+    Require(StorageTexture::PendingUnchangedOver(start, Base - 0x1000, 0x1000), "pending ranges: a move starting where the range ends changed it");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base + 0x8000, 0x1000), "pending ranges: a move inside the range left it unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base - 0x1000, 0x2000), "pending ranges: a move overlapping the range start left it unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base + Size - 1u, 0x4000), "pending ranges: a move overlapping the range end left it unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base - 0x100000, 0x400000), "pending ranges: a move inside a larger range left it unchanged");
+    const auto afterRanged = StorageTexture::PendingSerial();
+    StorageTexture::BumpPendingSerial();
+    Require(!StorageTexture::PendingUnchangedOver(afterRanged, Base + 0x100000, 0x1000), "pending ranges: an unranged move left a range unchanged");
+    Require(!StorageTexture::PendingUnchangedOver(start, Base + 0x100000, 0x1000), "pending ranges: an unranged move was forgotten by an older reader");
+    const auto afterUnranged = StorageTexture::PendingSerial();
+    Require(StorageTexture::PendingUnchangedOver(afterUnranged, Base, Size), "pending ranges: the serial just read did not read as unchanged");
+    for (std::uint64_t move = 0; move < 5000u; ++move) StorageTexture::BumpPendingSerial(Base + 0x200000, 0x1000);
+    Require(!StorageTexture::PendingUnchangedOver(afterUnranged, Base, Size), "pending ranges: a distance past the log read as unchanged");
+    const auto recent = StorageTexture::PendingSerial() - 8u;
+    Require(StorageTexture::PendingUnchangedOver(recent, Base, Size), "pending ranges: recent moves away from the range changed it");
+    Require(!StorageTexture::PendingUnchangedOver(recent, Base + 0x200000, 0x1000), "pending ranges: recent moves inside the range left it unchanged");
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
+        if (mode == "--pending-ranges") {
+            PendingRangeLog();
+            std::puts("pending range log tests passed");
+            return 0;
+        }
         if (mode == "--working-set") return WorkingSet(true, false);
         if (mode == "--one-off") return WorkingSet(false, false);
         if (mode == "--allocation-budget") return WorkingSet(false, true);

@@ -208,8 +208,11 @@ struct ImageTableReuseCounts {
     std::uint64_t variantRejected = 0;
     std::uint64_t arrayViewsShared = 0;
     std::uint64_t entryMemoHits = 0;
+    std::uint64_t precompared = 0;
+    std::uint64_t precompareUsed = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
+void SetPrecompareHookForTest(void (*hook)());
 enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
 enum class TableVramDuplicate : std::uint8_t { StorageCopy, Extent, Layers, Levels, Swizzle, Nothing, Count };
 enum class TableVramMiss : std::uint8_t { DepthCopy, OtherCopy, CopyBesideSnapshot, DepthCompare, Dcc, MinLod, Format, Extent, Pitch, Tile, Layers, Levels, Fits, Count };
