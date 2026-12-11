@@ -5,6 +5,9 @@
 // The upstream file's notice, verbatim:
 //   © 2016 and later: Unicode, Inc. and others.
 //   License & terms of use: http://www.unicode.org/copyright.html
+//
+//   Copyright (C) 2005-2016, International Business Machines
+//   Corporation and others.  All Rights Reserved.
 
 #include "prx/libSceIcu/UTextAccess.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
@@ -166,13 +169,10 @@ std::int8_t APS5_VABI StringAccess(UText* text, std::int64_t index, std::int8_t 
     if (index < 0) {
         index = 0;
     } else if (index >= available) {
-        // The requested index is at or past the end of the input: a forward read has
-        // no unit there. A backward read at exactly the end still has the unit before
-        // it, which is the chunk contract in unicode/utext.h; a backward read past the
-        // end is out of bounds.
-        const bool atEnd = index == available;
+        // An index past the end is pinned to the end: a forward read has no unit
+        // there, a backward read still has the unit before it.
         text->chunkOffset = static_cast<std::int32_t>(available);
-        return static_cast<std::int8_t>(forward == 0 && atEnd && available > 0);
+        return static_cast<std::int8_t>(forward == 0 && available > 0);
     }
     U16_SET_CP_START(string, 0, index);
     text->chunkOffset = static_cast<std::int32_t>(index);
@@ -186,12 +186,8 @@ std::int32_t APS5_VABI StringExtract(UText* text, std::int64_t start, std::int64
         *status = Icu::IllegalArgument;
         return 0;
     }
-    if (!StringAccess(text, start, 1)) {
-        // Nothing at or after start. StringAccess has measured the string but there is
-        // no unit to copy, so return an empty extraction without reading chunkContents
-        // and without writing to the caller's buffer.
-        return 0;
-    }
+    // A start at or past the end copies nothing but still terminates the buffer.
+    StringAccess(text, start, 1);
     const auto* string = text->chunkContents;
     const std::int32_t start32 = text->chunkOffset;
     const std::int32_t stringLength = static_cast<std::int32_t>(text->a);
@@ -223,11 +219,7 @@ UText* APS5_VABI StringClone(UText* destination, const UText* source, std::int8_
     if (Failed(status)) return nullptr;
     if (deep != 0) {
         const auto* string = static_cast<const char16_t*>(source->context);
-        const std::int64_t length = source->a;
-        if (length < 0) {
-            destination = ShallowClone(destination, source, status);
-            return destination;
-        }
+        const std::int64_t length = StringAvailable(const_cast<UText*>(source));
         auto* copy = static_cast<char16_t*>(uprv_malloc_nid_postfix(
             static_cast<std::size_t>(length + 1) * sizeof(char16_t)));
         if (copy == nullptr) {

@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,7 @@ void Require(bool value, const std::string& message) {
 
 constexpr std::int32_t ZeroError = 0;
 constexpr std::int32_t NoWritePermission = 30;
+constexpr std::int32_t NotTerminated = -124;
 constexpr std::uint32_t Magic = 0x345ad82c;
 constexpr std::size_t StructSize = 144;
 constexpr char16_t SentinelUnit = 0xffff;
@@ -24,10 +26,15 @@ void RequireNothingExtracted(UText* text, std::int64_t start, std::int64_t limit
     const auto length = utext_extract_nid_postfix(text, start, limit, destination, 8, &status);
     Require(length == 0, message + " returned a length");
     Require(status == ZeroError, message + " reported a status");
-    for (std::size_t index = 0; index < 8; ++index) {
-        Require(destination[index] == SentinelUnit, message + " wrote to the destination buffer");
+    Require(destination[0] == 0, message + " did not terminate the destination buffer");
+    for (std::size_t index = 1; index < 8; ++index) {
+        Require(destination[index] == SentinelUnit, message + " wrote past the terminator");
     }
 }
+
+void* APS5_VABI Allocate(const void*, std::size_t size) { return std::malloc(size); }
+void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) { return std::realloc(memory, size); }
+void APS5_VABI Release(const void*, void* memory) { std::free(memory); }
 
 UText* Prepare(std::uint8_t* storage) {
     std::memset(storage, 0, StructSize);
@@ -40,6 +47,9 @@ UText* Prepare(std::uint8_t* storage) {
 }
 
 int main() {
+    std::int32_t memoryStatus = ZeroError;
+    u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &memoryStatus);
+    Require(memoryStatus == ZeroError, "u_setMemoryFunctions failed");
     const char16_t text[] = {0x0041, 0xd83d, 0xde00, 0x0042, 0};
     alignas(16) std::uint8_t storage[StructSize];
     alignas(16) std::uint8_t cloneStorage[StructSize];
@@ -113,9 +123,8 @@ int main() {
     Require(utext_next32_nid_postfix(terminated) == -1, "the empty string yielded a character");
     utext_close(terminated);
 
-    // A start at or past the end of a NUL-terminated string has nothing to copy.
-    // The provider must report the access unavailable and the extraction must leave
-    // the caller's buffer exactly as it found it, not filled with a stale unit.
+    // A start at or past the end of a NUL-terminated string has nothing to copy,
+    // and the extraction must still terminate the caller's buffer.
     const char16_t emptyNulText[] = {0};
     alignas(16) std::uint8_t emptyNulStorage[StructSize];
     status = ZeroError;
@@ -132,7 +141,25 @@ int main() {
     RequireNothingExtracted(shortHandle, 5, 8, "a start past the three-unit string");
     RequireNothingExtracted(shortHandle, 50, 60, "a far start past the three-unit string");
     Require(utext_nativeLength_nid_postfix(shortHandle) == 3, "the three-unit string measured the wrong length");
+    status = ZeroError;
+    Require(utext_extract_nid_postfix(shortHandle, 3, 3, nullptr, 0, &status) == 0 && status == NotTerminated,
+        "an empty extraction into no buffer did not report the missing terminator");
+    Require(utext_previous32From_nid_postfix(shortHandle, 100) == 0x0063, "a backward read past the end failed");
+    Require(utext_getNativeIndex_nid_postfix(shortHandle) == 2, "a backward read past the end left the wrong index");
     utext_close(shortHandle);
+
+    char16_t unmeasuredText[] = {0x0061, 0x0062, 0x0063, 0};
+    alignas(16) std::uint8_t unmeasuredStorage[StructSize];
+    alignas(16) std::uint8_t deepStorage[StructSize];
+    status = ZeroError;
+    UText* unmeasured = utext_openUChars_nid_postfix(Prepare(unmeasuredStorage), unmeasuredText, -1, &status);
+    UText* deep = utext_clone_nid_postfix(Prepare(deepStorage), unmeasured, 1, 0, &status);
+    Require(status == ZeroError && deep != nullptr, "a deep clone of an unmeasured string failed");
+    utext_close(unmeasured);
+    unmeasuredText[0] = SentinelUnit;
+    Require(utext_nativeLength_nid_postfix(deep) == 3 && utext_char32At_nid_postfix(deep, 0) == 0x0061,
+        "a deep clone of an unmeasured string shares the source text");
+    utext_close(deep);
 
     char16_t boundaryText[33] = {};
     for (std::int32_t unit = 0; unit < 32; ++unit) {
