@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
@@ -377,6 +378,11 @@ void CheckGuestVariantStrings() {
     status = 0;
     Require(rejectsKeepingErrno([&] { uloc_getVariant_nid_postfix("en_US_POSIX", readOnlyResult, 3, &status); }));
     Require(status == 0 && readOnlyResult[0] == 'Q');
+    buffer.fill('Q');
+    status = 0;
+    Require(uloc_getVariant_nid_postfix("en_US_POSIX", buffer.data(), std::numeric_limits<std::int32_t>::max(), &status) == 5);
+    Require(status == 0 && std::strcmp(buffer.data(), "POSIX") == 0);
+    Require(std::all_of(buffer.begin() + 6, buffer.end(), [](char value) { return value == 'Q'; }));
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
 #else
