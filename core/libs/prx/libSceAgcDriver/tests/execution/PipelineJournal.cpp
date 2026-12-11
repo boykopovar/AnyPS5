@@ -8,8 +8,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -25,16 +25,19 @@
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
+#include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <psapi.h>
+#include <io.h>
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -60,7 +63,9 @@
 #include <map>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -507,6 +512,30 @@ struct Totals {
 
 Totals Snapshot() {
     return {AgcDriver::Graphics::PipelineJournalTotals(), AgcDriver::Graphics::PipelineStoreTotals()};
+}
+
+void DeviceFingerprintTests() {
+    VkPhysicalDeviceProperties properties{};
+    properties.vendorID = 0x10deu;
+    properties.deviceID = 0x2684u;
+    properties.driverVersion = 0x12345678u;
+    properties.pipelineCacheUUID[0] = 0x12u;
+    properties.pipelineCacheUUID[VK_UUID_SIZE - 1u] = 0x9cu;
+    const auto fingerprint = AgcDriver::Graphics::PipelineJournalDeviceFingerprint(properties);
+    for (std::uint32_t byte = 0; byte < VK_UUID_SIZE; ++byte) {
+        auto otherUuid = properties;
+        otherUuid.pipelineCacheUUID[byte] ^= 0xffu;
+        Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherUuid) == fingerprint, "the journal fingerprint changed with the pipeline cache UUID");
+    }
+    auto otherVendor = properties;
+    otherVendor.vendorID ^= 1u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherVendor) != fingerprint, "the journal fingerprint did not change with the vendor ID");
+    auto otherDevice = properties;
+    otherDevice.deviceID ^= 1u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDevice) != fingerprint, "the journal fingerprint did not change with the device ID");
+    auto otherDriver = properties;
+    otherDriver.driverVersion ^= 1u;
+    Require(AgcDriver::Graphics::PipelineJournalDeviceFingerprint(otherDriver) != fingerprint, "the journal fingerprint did not change with the driver version");
 }
 
 void JournalTests() {
@@ -1490,6 +1519,57 @@ void DispatchProgram(AgcDriver::VulkanDevice& device, std::uint32_t salt, const 
     Require(std::any_of(bytes, bytes + Threads * LaneBytes, [](auto value) { return value != Fill; }), what + ": the dispatch stored nothing");
 }
 
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = TemporaryFile::Open();
+        Require(file != nullptr, "cannot open a temporary file for stderr");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        const bool redirected = saved >= 0 && _dup2(_fileno(file), _fileno(stderr)) == 0;
+        if (!redirected && saved >= 0) _close(saved);
+#else
+        saved = dup(fileno(stderr));
+        const bool redirected = saved >= 0 && dup2(fileno(file), fileno(stderr)) >= 0;
+        if (!redirected && saved >= 0) close(saved);
+#endif
+        if (!redirected) {
+            std::fclose(file);
+            finished = true;
+        }
+        Require(redirected, "cannot redirect stderr to a temporary file");
+    }
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+    ~StderrCapture() {
+        if (!finished) Finish();
+    }
+    std::string Finish() {
+        finished = true;
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        std::string text;
+        char buffer[4096];
+        for (std::size_t read = 0; (read = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, read);
+        std::fclose(file);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+    bool finished = false;
+};
+
 int PipelineCacheSwitchTests() {
     using AgcDriver::Graphics::PipelineCache;
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
@@ -1497,8 +1577,10 @@ int PipelineCacheSwitchTests() {
     constexpr std::uint16_t redTexel = 0x801f;
     constexpr std::size_t FileHeaderBytes = 24;
     constexpr std::size_t VulkanHeaderBytes = 32;
+    std::string recordingReport;
     {
-        const auto device = OpenVulkanTestDevice();
+        StderrCapture capture;
+        auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the recording device could not be opened");
         device->WaitForPipelineJournalReplay();
         DispatchProgram(*device, 0, "recording run: the dispatch");
@@ -1506,6 +1588,15 @@ int PipelineCacheSwitchTests() {
         Draw(*device, DecodeTarget(target), Program(red));
         ExpectTexel(*device, target, redTexel, "recording run: the draw");
         AgcDriver::Graphics::FlushPipelineJournal();
+        device.reset();
+        recordingReport = capture.Finish();
+    }
+    if (recordingReport.find("no Vulkan header") != std::string::npos) {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(ShaderRecompiler::ShaderCacheDirectory())) {
+            Require(!(entry.is_regular_file() && entry.path().extension() == ".bin" && entry.path().filename().string().starts_with("vk-pipelines-")), "a pipeline cache without a valid Vulkan header was persisted");
+        }
+        std::puts("pipeline cache load and save switches skipped, the device does not return a pipeline cache with a valid Vulkan header, so nothing is saved");
+        return VulkanTestSkipped;
     }
     const auto file = PipelineCacheFile();
     const auto recorded = FileBytes(file);
@@ -1570,6 +1661,11 @@ int PipelineCacheSwitchTests() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--fingerprint") {
+            DeviceFingerprintTests();
+            std::puts("pipeline journal device fingerprint passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--background-fallback") {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -1879,6 +1975,30 @@ int main(int argc, char** argv) {
                         "retranslation did not restore the request fields or disable the shader disk cache");
                 const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
                 Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
+                Require(input.switches == CurrentPipelineInputSwitches(), "the recorded translation switches differ from the recording process");
+                auto switched = input;
+                const auto optimizer = std::ranges::find(switched.switches, std::string("APS5_SPIRV_OPT"), &std::pair<std::string, std::string>::first);
+                if (optimizer == switched.switches.end()) switched.switches.emplace_back("APS5_SPIRV_OPT", "0");
+                else optimizer->second += "0";
+                std::ranges::sort(switched.switches);
+                bool refused = false;
+                try {
+                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(switched));
+                } catch (const std::invalid_argument& error) {
+                    refused = std::string_view(error.what()).find("APS5_SPIRV_OPT") != std::string_view::npos;
+                }
+                Require(refused, "an input recorded under another translation switch was restored without naming the switch");
+                auto otherProfile = input;
+                const auto gcn = std::ranges::find(otherProfile.target, std::string("gcnGuestShaders"), &std::pair<std::string, std::uint64_t>::first);
+                Require(gcn != otherProfile.target.end(), "the recorded target omitted gcnGuestShaders");
+                gcn->second ^= 1u;
+                bool profileRefused = false;
+                try {
+                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(otherProfile));
+                } catch (const std::invalid_argument& error) {
+                    profileRefused = std::string_view(error.what()).find("gcnGuestShaders") != std::string_view::npos;
+                }
+                Require(profileRefused, "an input recorded under another guest shader profile was restored without naming gcnGuestShaders");
                 const auto path = PipelineInputsPath();
                 {
                     std::ofstream torn(path, std::ios::binary | std::ios::app);

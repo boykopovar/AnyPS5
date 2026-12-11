@@ -1477,6 +1477,7 @@ void testFilledRewindTail(const std::filesystem::path& tool) {
     build(layout.secondCommands, static_cast<std::uint32_t>(called.cursor_up - layout.secondCommands));
     release(control);
     waitUntil([&] { return std::atomic_ref<std::uint32_t>(*layout.label).load() == Done; }, "the filled REWIND tail did not run");
+    AgcDriverWaitIdle_nid_postfix();
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();

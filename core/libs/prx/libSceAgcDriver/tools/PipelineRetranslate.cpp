@@ -224,7 +224,7 @@ void RestoreRequests(std::map<RecordedRequestKey, TranslatedRequest>& translatio
             continue;
         }
         try {
-            if (!std::ranges::is_permutation(translation.input->switches, Graphics::PipelineInputCurrentSwitches())) {
+            if (!std::ranges::is_permutation(translation.input->switches, Graphics::CurrentPipelineInputSwitches())) {
                 throw std::invalid_argument("the recorded translation switches differ from the current switches");
             }
             const auto decoded = DecodePipelineInput(LoadRequest(sourcePath, *translation.input));
