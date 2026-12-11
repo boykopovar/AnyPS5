@@ -773,7 +773,7 @@ static void SocketPair() {
     const std::string payload(1000, 'p');
     Require(send_nid_postfix(pair[1], payload.data(), payload.size(), 0) == static_cast<std::int64_t>(payload.size()));
     Require(Poll(space, events, 4) == 1 && events[0].filter == EvfiltWrite);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     Require(events[0].data <= idle - static_cast<std::intptr_t>(payload.size()));
 #else
     Require(events[0].data > 0 && events[0].data <= idle);
@@ -1211,7 +1211,6 @@ static void SocketShutReadReportsEof() {
     }
 }
 
-#if defined(__linux__) || defined(_WIN32)
 static void EdgeTriggeredSocketRead() {
     const int kq = kqueue_nid_postfix();
     int pair[2];
@@ -1291,7 +1290,7 @@ static void EdgeTriggeredSocketRead() {
     Require(close_nid_postfix(kq) == 0);
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static void EdgeTriggeredSocketWrite() {
     const int kq = kqueue_nid_postfix();
     int pair[2];
@@ -1315,7 +1314,9 @@ static void EdgeTriggeredSocketWrite() {
     Require(close_nid_postfix(pair[1]) == 0);
     Require(close_nid_postfix(kq) == 0);
 }
+#endif
 
+#ifdef __linux__
 static void SocketWriteLowWaterWhileFilling() {
     const int kq = kqueue_nid_postfix();
     int pair[2];
@@ -1360,15 +1361,13 @@ static void SocketWriteLowWaterWhileFilling() {
 }
 #endif
 
-#endif
-
 static void EdgeTriggeredTcpWriteLowWater() {
     const int kq = kqueue_nid_postfix();
     const int tcp = socket_nid_postfix(Inet, Stream, 0);
     Require(tcp >= 0);
     const auto writer = static_cast<std::uintptr_t>(tcp);
     RequireFailure(Apply(kq, Change(writer, EvfiltWrite, EvDelete)), GuestEnoent);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     Require(Apply(kq, Change(writer, EvfiltWrite, EvAdd | EvClear, NoteLowat, 1)) == 0);
     Require(Apply(kq, Change(writer, EvfiltWrite, EvDelete)) == 0);
     Require(Apply(kq, Change(writer, EvfiltWrite, EvAdd, NoteLowat, 2)) == 0);
@@ -1385,7 +1384,6 @@ static void EdgeTriggeredTcpWriteLowWater() {
     Require(close_nid_postfix(kq) == 0);
 }
 
-#if defined(__linux__) || defined(_WIN32)
 static void EdgeTriggeredPipeRead() {
     const int kq = kqueue_nid_postfix();
     int pipe[2];
@@ -1409,9 +1407,7 @@ static void EdgeTriggeredPipeRead() {
     Require(close_nid_postfix(kq) == 0);
 }
 
-#endif
-
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static void EdgeTriggeredDispatch() {
     const int kq = kqueue_nid_postfix();
     int pair[2];
@@ -2257,15 +2253,15 @@ int main(int argc, char** argv) {
     WatchKqueue();
     SocketPair();
     SocketShutReadReportsEof();
-#if defined(__linux__) || defined(_WIN32)
     EdgeTriggeredSocketRead();
     EdgeTriggeredPipeRead();
-#endif
     EdgeTriggeredTcpWriteLowWater();
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     EdgeTriggeredSocketWrite();
-    SocketWriteLowWaterWhileFilling();
     EdgeTriggeredDispatch();
+#endif
+#ifdef __linux__
+    SocketWriteLowWaterWhileFilling();
 #endif
     DisableAndDispatch();
     ReportedKnotesMoveToTail();

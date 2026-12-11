@@ -1741,12 +1741,40 @@ int GuestSockets::Stat(int descriptor, FileStat* status) {
 }
 
 namespace {
+#ifdef __APPLE__
+int QueryHostEvent(int descriptor, short filter, struct kevent& ready, const char* kind) {
+    const auto fail = [&](int error) {
+        throw std::runtime_error(std::string("kevent: querying ") + kind + " " + std::to_string(descriptor) + " failed, host errno " + std::to_string(error));
+    };
+    const int queue = ::kqueue();
+    if (queue < 0) fail(errno);
+    struct Queue {
+        int descriptor;
+        ~Queue() { ::close(descriptor); }
+    } query{queue};
+    if (::fcntl(queue, F_SETFD, FD_CLOEXEC) < 0) fail(errno);
+    struct kevent interest{};
+    EV_SET(&interest, static_cast<std::uintptr_t>(descriptor), filter, EV_ADD, 0, 0, nullptr);
+    const timespec timeout{};
+    int count;
+    do {
+        count = ::kevent(queue, &interest, 1, &ready, 1, &timeout);
+    } while (count < 0 && errno == EINTR);
+    if (count < 0) fail(errno);
+    if (count > 0 && (ready.flags & EV_ERROR)) fail(static_cast<int>(ready.data));
+    return count;
+}
+#endif
+
 std::int64_t ListenQueueLength(NativeSocket socket) {
 #ifdef __linux__
     tcp_info info{};
     socklen_t length = sizeof(info);
     if (getsockopt(socket, IPPROTO_TCP, TCP_INFO, &info, &length) == 0 && length >= offsetof(tcp_info, tcpi_unacked) + sizeof(info.tcpi_unacked))
         return info.tcpi_unacked;
+#elif defined(__APPLE__)
+    struct kevent ready{};
+    return QueryHostEvent(socket, EVFILT_READ, ready, "socket") > 0 ? ready.data : 0;
 #else
     (void)socket;
 #endif
@@ -1833,6 +1861,9 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
 #ifdef __linux__
         int queued = 0;
         if (*data > 0 && ::ioctl(socket->value, SIOCOUTQ, &queued) == 0) *data = std::max<std::int64_t>(0, *data - queued);
+#elif defined(__APPLE__)
+        struct kevent ready{};
+        *data = QueryHostEvent(socket->value, EVFILT_WRITE, ready, "socket") > 0 ? ready.data : 0;
 #endif
     } else if (Listening(*socket)) {
         *data = ListenQueueLength(socket->value);
@@ -1892,26 +1923,8 @@ bool GuestSockets::PipeWriteState(int descriptor, std::int64_t* data, bool* eof,
     if (::fcntl(descriptor, F_GETPATH, path) >= 0) NotImplemented_nid_no_patch(__func__);
     if (errno != EBADF)
         throw std::runtime_error("kevent: identifying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    const int queue = ::kqueue();
-    if (queue < 0)
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    struct Queue {
-        int descriptor;
-        ~Queue() { ::close(descriptor); }
-    } query{queue};
-    if (::fcntl(queue, F_SETFD, FD_CLOEXEC) < 0)
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(errno));
-    struct kevent interest{}, ready{};
-    EV_SET(&interest, static_cast<std::uintptr_t>(descriptor), EVFILT_WRITE, EV_ADD, 0, 0, nullptr);
-    const timespec timeout{};
-    int count;
-    do {
-        count = ::kevent(queue, &interest, 1, &ready, 1, &timeout);
-    } while (count < 0 && errno == EINTR);
-    if (count < 0 || (count > 0 && (ready.flags & EV_ERROR))) {
-        const int error = count < 0 ? errno : static_cast<int>(ready.data);
-        throw std::runtime_error("kevent: querying pipe descriptor " + std::to_string(descriptor) + " failed, host errno " + std::to_string(error));
-    }
+    struct kevent ready{};
+    const int count = QueryHostEvent(descriptor, EVFILT_WRITE, ready, "pipe descriptor");
     *eof = count > 0 && (ready.flags & EV_EOF) != 0;
     *writable = count > 0 && !*eof;
     *data = *writable ? ready.data : 0;

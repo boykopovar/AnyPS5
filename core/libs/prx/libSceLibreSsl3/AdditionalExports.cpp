@@ -15,10 +15,6 @@ int APS5_VABI SSL_CTX_set0_chain_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI SSL_set_accept_state_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length) {
     return TlsTransportRead_nid_no_patch(context, buffer, length);
 }
@@ -104,10 +100,6 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix() {
 void APS5_VABI SSL_CTX_set_post_handshake_auth_nid_postfix(void* ctx, int value) {
     (void)ctx;
     (void)value;
-}
-
-int APS5_VABI OBJ_obj2txt_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI EVP_MD_block_size_nid_postfix(const void* md) {
