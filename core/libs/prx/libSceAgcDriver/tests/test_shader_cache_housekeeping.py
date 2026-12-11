@@ -174,7 +174,7 @@ def cap_scenario(executable):
         extra = version_folder(others[1], 1, 100)
         run()
         assert extra.exists(), 'APS5_SHADER_CACHE_MAX_MB=0 still applied a cap'
-        shutil.rmtree(native(extra))
+        shutil.rmtree(extra)
         stamped = version_folder(others[0], 2, 100)
         leftover = version_folder(others[2], 3, 100)
         (leftover / 'last-used').unlink()
