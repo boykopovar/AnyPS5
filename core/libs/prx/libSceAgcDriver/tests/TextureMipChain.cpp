@@ -503,8 +503,8 @@ void TestLevelsPastTheFullChain(const Context& context, TextureDetiler& detiler)
 
     auto pastChain = descriptor;
     pastChain.baseLevel = 7;
-    upload(context, detiler, pastChain, "a view of levels 7-9 of a 28x1 surface");
-    Require(mock.views.front().second.baseMipLevel == 4 && mock.views.front().second.levelCount == 1, "a view of levels past the image's last one must read its last level");
+    const auto trimmed = upload(context, detiler, pastChain, "a view of levels 7-9 of a 28x1 surface");
+    Require(trimmed.extent.width == 1 && trimmed.extent.height == 1 && trimmed.mipLevels == 1 && mock.views.front().second.baseMipLevel == 0 && mock.views.front().second.levelCount == 1, "a view of levels past the image's last one must read its last level");
 
     const auto narrow = upload(context, detiler, arrayTexture(0x1021400000, FormatBc3Srgb, 4, 1, 2, 11), "4x1 BC3 with 11 levels");
     Require(narrow.mipLevels == 3, "a 4x1 texture of 11 guest levels must keep 3 levels");

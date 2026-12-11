@@ -32,11 +32,16 @@ struct TextureDetilerTestAccess {
 };
 
 void RunTextureFormatTests();
+void RunSampledFormatMessageTests();
 void RunTextureTilingTests();
 void RunGuestTextureResourceTests();
+void RunGuestTextureResourceMessageTests();
 void RunDepthSurfaceReuseTests();
 void RunTextureMipChainTests();
 void RunGuestSamplerResourceTests();
+#ifdef APS5_AGC_ALLOCATION_COUNT
+void RunSamplerBorderColorMessageTests();
+#endif
 void RunLastRecordIndicesTests();
 void RunTextureDetilerTests(const AgcDriver::Graphics::Context& context, const TextureDetilerTestAccess& access);
 
