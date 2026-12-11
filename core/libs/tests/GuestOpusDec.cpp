@@ -106,6 +106,17 @@ int main() {
     Require(sceOpusDecCreate(implicitState.data(), 48000, 0) == static_cast<int>(errorBase + 3));
     Require(sceOpusDecCreate(implicitState.data(), 48000, 2) == 0);
     Require(sceOpusDecDestroy(implicitState.data()) == 0);
+    Require(sceOpusDecCreate(implicitState.data(), 8000, 1) == 0);
+    int implicitError = OPUS_OK;
+    auto* implicitReference = opus_decoder_create(8000, 1, &implicitError);
+    Require(implicitReference && implicitError == OPUS_OK);
+    std::array<std::int16_t, 960> implicitExpected{}, implicitActual{};
+    const int implicitSamples = opus_decode(implicitReference, OPUS_NARROWBAND + 2, OPUS_NARROWBAND[0], implicitExpected.data(), 960, 0);
+    Require(implicitSamples > 0);
+    Require(sceOpusDecDecode(implicitState.data(), OPUS_NARROWBAND + 2, OPUS_NARROWBAND[0], implicitActual.data(), 1920) == implicitSamples * 2);
+    Require(implicitExpected == implicitActual);
+    opus_decoder_destroy(implicitReference);
+    Require(sceOpusDecDestroy(implicitState.data()) == 0);
     for (int rate : {8000, 12000, 16000, 24000, 48000})
         for (int channels : {1, 2}) CheckReference(rate, channels);
     std::uint32_t context = 0, otherContext = 0;
