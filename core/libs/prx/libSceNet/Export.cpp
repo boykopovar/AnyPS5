@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <unistd.h>
 #endif
+#include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <thread>
 #include <array>
@@ -2111,7 +2112,11 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
             const int effective = backlog < 0 ? 128 : backlog;
             if (pending > 3 * effective / 2) {
                 (void)connect_within(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length, connectTimeout);
+#ifdef _WIN32
+                PreciseSleepUs(static_cast<unsigned long long>(connectTimeout));
+#else
                 std::this_thread::sleep_for(std::chrono::microseconds(connectTimeout));
+#endif
                 NoteGuestListenerConnect(holder.descriptor);
                 socket.native->syntheticConnectExpiry = true;
                 socket.native->connectExpired = true;
