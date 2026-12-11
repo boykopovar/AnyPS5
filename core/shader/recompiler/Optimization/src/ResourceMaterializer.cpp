@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -357,7 +358,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         if (selector != 0u && selector != 1u && selector != 4u) return rejectImage(PoisonReason::Fmask, "FMASK destination channel selector is not implemented");
     }
     if (base.packed) {
-        if (!storage && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) {
+        if (!storage && base.byElements == 0u && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) {
             return rejectImage(PoisonReason::InvalidFormat, "packed image access requires identity swizzle when sampled");
         }
         decoded.packedFormat = format;
@@ -370,8 +371,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         const bool packedSixteen = format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8UInt || format == IrBufferFormat::Format8_8SInt;
         const bool measured = base.packed ? packedEight || (base.byElements == 2u && packedSixteen)
                                           : base.byElements == 4u ? base.byComponents == 1u && eightBit : base.byElements == 2u && (base.byComponents == 1u ? eightBit || sixteenBit : base.byComponents == 2u && eightBitPair);
-        if (!measured || (storage && table) || descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle || rawImageType(descriptor) != ImageType::Color2D) {
-            return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires an identity-swizzled 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
+        if (!measured || (storage && table) || ((!base.packed || storage) && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) || rawImageType(descriptor) != ImageType::Color2D) {
+            return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires a 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
                                                                      : "MIMG BY2/BY4 requires an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
         }
         if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
@@ -462,12 +463,18 @@ std::string hexText(std::uint64_t value) {
     return text;
 }
 
-std::uint32_t TableKeyScanLimit() {
-    static const std::uint32_t limit = [] {
+std::optional<std::uint32_t> TableKeyScanFixed() {
+    static const std::optional<std::uint32_t> fixed = []() -> std::optional<std::uint32_t> {
         const char* text = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
-        return text != nullptr ? static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0)) : 256u;
+        if (text == nullptr) return std::nullopt;
+        return static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
     }();
-    return limit;
+    return fixed;
+}
+
+std::uint32_t TableKeyScanLimit(std::uint32_t records) {
+    const auto fixed = TableKeyScanFixed();
+    return fixed ? *fixed : std::max(256u, records / 16u);
 }
 
 bool TableStrict() {
@@ -548,7 +555,7 @@ void reportTables() {
         const auto count = counters.narrowSkips[reason].exchange(0, std::memory_order_relaxed);
         if (count == 0) continue;
         skips += " " + std::string(NarrowSkipNames[reason]) + "=" + std::to_string(count);
-        if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + std::to_string(TableKeyScanLimit()) + ")";
+        if (reason == static_cast<std::size_t>(NarrowSkip::KeyScan)) skips += " (up to " + std::to_string(counters.narrowPositions.exchange(0, std::memory_order_relaxed)) + " positions, APS5_IMAGE_TABLE_KEY_SCAN " + (TableKeyScanFixed() ? std::to_string(*TableKeyScanFixed()) : std::string("unset")) + ")";
     }
     ShaderRecompiler::ProfileLine("[image-table] (10 s): %llu snapshots, %llu tables, %llu keys, %llu selected records, structural poison:%s, narrowing %llu applied / %llu skipped%s%s, reused %llu unwritten / %llu compared, %.1f ms\n",
         static_cast<unsigned long long>(snapshots), static_cast<unsigned long long>(counters.tables.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.keys.exchange(0, std::memory_order_relaxed)), static_cast<unsigned long long>(counters.selected.exchange(0, std::memory_order_relaxed)), poison.empty() ? " none" : poison.c_str(),
@@ -993,7 +1000,7 @@ private:
             const auto size = keyBuffer.GetSize();
             const std::uint64_t first = domain.offset & ~3u;
             const std::uint64_t positions = size >= first + 4u ? (size - first - 4u) / domain.stride + 1u : 0u;
-            if (positions > TableKeyScanLimit() || first > 0xffffffffull) {
+            if (positions > TableKeyScanLimit(records.keys) || first > 0xffffffffull) {
                 auto& widest = tableCounters().narrowPositions;
                 auto seen = widest.load(std::memory_order_relaxed);
                 while (seen < positions && !widest.compare_exchange_weak(seen, positions, std::memory_order_relaxed)) {}
@@ -2023,6 +2030,24 @@ bool disabledBufferAccesses(const IrResourcePlan& plan, std::uint32_t index, con
     return accessed;
 }
 
+bool narrowAtomic64Image(const ImageResource& image, const DescriptorValue& descriptor) {
+    if (!image.atomic64 || image.table != NoTable || descriptor.dwordCount != 8u || nullImageDescriptor(descriptor)) return false;
+    const auto code = (descriptor.dwords[1] >> 20u) & 0x1ffu;
+    if (code == 0u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return false;
+    const auto bytes = GetImageFormatInfo(static_cast<IrBufferFormat>(code)).byteSize;
+    return bytes != 0u && bytes < 8u;
+}
+
+void traceNullAtomic64(const IrResourcePlan& plan, std::uint32_t image, const DescriptorValue& descriptor) {
+    static std::mutex mutex;
+    static std::set<std::pair<std::uint64_t, std::uint32_t>> seen;
+    std::lock_guard lock(mutex);
+    if (!seen.insert({plan.shaderHash, image}).second) return;
+    const auto& words = descriptor.dwords;
+    std::fprintf(stderr, "[image] shader 0x%llx image %u: 64-bit atomics through a T# of format %u, %u bytes per texel, bound as null (T# %08x %08x %08x %08x)\n",
+        static_cast<unsigned long long>(plan.shaderHash), image, (words[1] >> 20u) & 0x1ffu, GetImageFormatInfo(rawImageFormat(descriptor)).byteSize, words[0], words[1], words[2], words[3]);
+}
+
 void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     for (std::uint32_t i = 0u; i < plan.info.buffers.size(); ++i) {
         const auto& buffer = plan.info.buffers[i];
@@ -2049,6 +2074,10 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     for (std::uint32_t i = 0u; i < plan.info.images.size(); ++i) {
         const auto& image = plan.info.images[i];
         if (image.table != NoTable) continue;
+        if (narrowAtomic64Image(image, snapshot.images.at(i))) {
+            traceNullAtomic64(plan, i, snapshot.images.at(i));
+            std::fill(snapshot.images.at(i).dwords.begin(), snapshot.images.at(i).dwords.begin() + 8, 0u);
+        }
         const auto& descriptor = snapshot.images.at(i);
         if (!image.convertedSamples && !image.srgbDecodeCompatible && convertedSampleCompatible(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
             if (IsConvertedUnormTextureFormat(rawImageFormat(descriptor))) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
@@ -2468,7 +2497,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                     }
                     element[1] = (element[1] & ~(0x1ffu << 20u)) | (static_cast<std::uint32_t>(viewFormat) << 20u);
                 }
-                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
+                if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
                 const auto kind = DescriptorBindingForImage(mode);
                 const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
@@ -3320,13 +3349,14 @@ std::uint32_t ResourceMaterializer::StorageReadImage(const ShaderInfo& info, std
     for (std::uint32_t index = 0u; index < info.images.size(); ++index) {
         const auto& image = info.images[index];
         if (image.resourceClass != ImageResourceClass::Storage || image.source != read.source || image.dimension != read.dimension || image.r128 != read.r128) continue;
-        if (image.written && !image.atomic && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
+        if (image.written && (!image.atomic || image.atomic64) && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
     }
     return NoTable;
 }
 
 bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled) {
     if (!plainReadFlags(storage) || !plainReadFlags(sampled) || storage.dimension != sampled.dimension) return false;
+    if (storage.atomic64) return sampled.numericClass == IrTextureNumericClass::Uint && sampled.conversionFormat == IrBufferFormat::Invalid && storage.conversionFormat == IrBufferFormat::Invalid;
     if (sampled.conversionFormat != IrBufferFormat::Invalid) return storage.conversionFormat == sampled.conversionFormat && storage.numericClass == IrTextureNumericClass::Uint && sampled.numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(sampled.conversionFormat).packedBitfield;
     if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
     if (storage.numericClass != IrTextureNumericClass::Uint) return false;

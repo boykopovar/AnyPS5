@@ -136,6 +136,8 @@ struct MeshArgumentRules {
     std::uint32_t maxInstances;
     std::uint32_t maxTotal;
     std::uint32_t firstIgnored;
+    std::uint32_t maxLayers;
+    std::uint32_t layerStride;
 };
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, std::uint32_t indexCount);
 MeshArgumentRules MeshArgumentRulesFor(const Context& context, const ShaderRecompiler::MeshConfiguration& mesh, const Pm4::DrawParameters& draw);
@@ -179,11 +181,14 @@ bool DrawRecipes();
 // draw index, the vertex ranges, the device features, APS5_NO_GPU_INDIRECT_DRAW) or under the device
 // lock in Draw (the memory state of the records). `readMs` is the CPU read's time (its sync);
 // `rewritten` counts a GPU-side draw whose records were copied and patched with a constant.
-enum class IndirectDrawPath : std::uint8_t { Gpu, NotFolded, FetchUnknown, NonVertexPath, IndxOffset, DrawIndex, VertexRange, FeatureGap, PendingImage, PendingLabelOrCopy, NotImported, Disabled, IndexRange, IndexLimitUnknown, Settled, StripPatches, QuadList, Count };
+enum class IndirectDrawPath : std::uint8_t { Gpu, NotFolded, FetchUnknown, NonVertexPath, IndxOffset, DrawIndex, VertexRange, FeatureGap, PendingImage, PendingLabelOrCopy, NotImported, Disabled, IndexRange, IndexLimitUnknown, Settled, StripPatches, StencilReplay, QuadList, Count };
 void CountIndirectDraw(IndirectDrawPath path, double readMs, bool rewritten = false);
 std::array<std::uint64_t, static_cast<std::size_t>(IndirectDrawPath::Count)> IndirectDrawCounts();
 void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu);
+bool IndirectRecordsReadOnCpu(std::uint64_t variant);
+bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes);
 
 struct DrawPassCounts {
     std::uint64_t draws = 0;
@@ -194,6 +199,12 @@ struct DrawPassCounts {
 };
 std::array<DrawPassCounts, 2> DrawPassTotals();
 std::array<std::uint64_t, PassBreakCount> DrawPassBreaks();
+
+enum class DirectCensusReason : std::uint8_t { Qualifies, Indirect, Address, Image, Writes, Fetch, QuadList, Restart, Mesh, Count };
+constexpr std::size_t DirectCensusReasonCount = static_cast<std::size_t>(DirectCensusReason::Count);
+constexpr std::array<const char*, DirectCensusReasonCount> DirectCensusScopeNames{"Graphics.DirectCensus.qualifies", "Graphics.DirectCensus.indirect", "Graphics.DirectCensus.address", "Graphics.DirectCensus.image", "Graphics.DirectCensus.writes", "Graphics.DirectCensus.fetch", "Graphics.DirectCensus.quad-list", "Graphics.DirectCensus.restart", "Graphics.DirectCensus.mesh"};
+DirectCensusReason ClassifyDirectDraw(const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool primitiveListRestart);
+void CountDirectDraw(DirectCensusReason reason);
 const char* IndirectDrawPathName(IndirectDrawPath path);
 
 // Draw packets that drew nothing, for the [draws] line: Nothing (an empty count, or no color writes
