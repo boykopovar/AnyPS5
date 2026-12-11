@@ -397,11 +397,6 @@ std::uint32_t ReciprocalCorrection(SpirvEmitterState& state, std::uint32_t manti
     return Select(state, u32, hit, delta, ConstantU32(state, 0u));
 }
 
-bool ExactReciprocal() {
-    static const bool exact = std::getenv("APS5_EXACT_RCP") != nullptr;
-    return exact;
-}
-
 std::uint32_t DeviceReciprocal(SpirvEmitterState& state, std::uint32_t value) {
     return Binary(state, spv::OpFDiv, TypeF32(state), ConstantF32(state, 0x3f800000u), value);
 }
@@ -468,6 +463,11 @@ std::uint32_t HardwareReciprocal(SpirvEmitterState& state, std::uint32_t value) 
     return Select(state, f32, Binary(state, spv::OpLogicalAnd, boolean, normalInput, normalResult), Unary(state, spv::OpBitcast, f32, exactBits), approximate);
 }
 
+}
+
+bool ExactReciprocal() {
+    static const bool exact = std::getenv("APS5_EXACT_RCP") != nullptr;
+    return exact;
 }
 
 void DefineReciprocalCorrectionFunction(SpirvEmitterState& state) {
