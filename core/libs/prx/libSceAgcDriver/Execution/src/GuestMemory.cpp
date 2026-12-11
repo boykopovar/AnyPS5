@@ -4508,6 +4508,43 @@ bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
     return EqualsCommittedUnsynced(address, bytes);
 }
 
+bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element) {
+    if (count == 0 || element.empty()) return true;
+    if (stride == 0 || count == 1) {
+        count = 1;
+        stride = element.size();
+    }
+    constexpr auto Limit = std::numeric_limits<std::uint64_t>::max();
+    require(count - 1 <= (Limit - element.size()) / stride, "repeated guest range overflows");
+    const auto span = static_cast<std::size_t>(stride * (count - 1) + element.size());
+    require(address <= Limit - span, "repeated guest range wraps the address space");
+    GuardRead(address, span);
+    FlushGpuWrites(address, span);
+    const TimedAccess timed(CounterCompare, span);
+#ifndef _WIN32
+    if (Accessible(reinterpret_cast<const void*>(address), span)) {
+        for (std::size_t index = 0; index < count; ++index) {
+            if (std::memcmp(reinterpret_cast<const void*>(address + index * stride), element.data(), element.size()) != 0) return false;
+        }
+        return true;
+    }
+#endif
+    constexpr std::size_t ChunkBytes = std::size_t{1} << 20;
+    struct RepeatChunkStorage {};
+    auto& chunk = HostThreadLocal<std::vector<std::byte>, RepeatChunkStorage>();
+    const auto perChunk = std::max<std::size_t>(1, ChunkBytes / stride);
+    for (std::size_t first = 0; first < count; first += perChunk) {
+        const auto blocks = std::min(perChunk, count - first);
+        const auto bytes = static_cast<std::size_t>(stride * (blocks - 1) + element.size());
+        if (chunk.size() < bytes) chunk.resize(bytes);
+        copyCommitted(address + first * stride, std::span(chunk).first(bytes));
+        for (std::size_t index = 0; index < blocks; ++index) {
+            if (std::memcmp(chunk.data() + index * stride, element.data(), element.size()) != 0) return false;
+        }
+    }
+    return true;
+}
+
 bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return true;
     const TimedAccess timed(CounterCompare, bytes.size());
