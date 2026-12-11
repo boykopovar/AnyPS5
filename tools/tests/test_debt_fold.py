@@ -146,6 +146,85 @@ class FoldTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no debt file for libSceMissing", error)
 
+    def test_refuses_an_operation_before_the_library_line(self):
+        entry = f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n"
+        self.fragment("a", f"## add Silent stubs\n\n{entry}")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:1: operation before a '# <library>' line", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_a_heading_that_is_neither_a_library_nor_an_operation(self):
+        self.fragment("a", "# libSceExample\n\n## note\n\n- one entry\n")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:3: expected '# <library>' or '## add|change|remove ...'", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_text_outside_an_operation(self):
+        self.fragment("a", "# libSceExample\n\nstray text\n")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:3: text outside an operation", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_the_wrong_number_of_entries_per_operation(self):
+        entry = f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n"
+        cases = [
+            ("## add Silent stubs\n", "'add' takes one or more entries"),
+            (f"## change [sceExampleA]\n\n{entry}{entry}", "'change' takes one entry"),
+            (f"## remove [sceExampleA]\n\n{entry}", "'remove' takes no entry"),
+        ]
+        for operation, expected in cases:
+            with self.subTest(operation=operation.splitlines()[0]):
+                self.fragment("a", f"# libSceExample\n\n{operation}")
+                code, _, error = self.run_fold()
+                self.assertEqual(code, 1)
+                self.assertIn("changes/a.md:3: ", error)
+                self.assertIn(expected, error)
+                self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_the_same_entry_twice_in_one_fragment(self):
+        changed = f"- [sceExampleA]({LINK}) (libSceExample) - returns 0, as the module does\n"
+        self.fragment("a", f"# libSceExample\n\n## change [sceExampleA]\n\n{changed}\n"
+                           f"## change [sceExampleA]\n\n{changed}")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:3 and docs/dev/debt/changes/a.md:7 both target the same libSceExample entry", error)
+        self.assertIn("name each entry once per fragment", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_add_creates_a_section_after_a_file_without_a_trailing_newline(self):
+        self.write(DEBT, BASE.rstrip("\n"))
+        entry = f"- [sceExampleF]({LINK}) (libSceExample) - throws\n"
+        self.fragment("a", f"# libSceExample\n\n## add Pending exports\n\n{entry}")
+        self.assertEqual(self.run_fold()[0], 0)
+        self.assertEqual(self.debt(), BASE + f"\n### Pending exports\n\n{entry}")
+
+    def test_add_keeps_an_entry_with_a_continuation_line(self):
+        entry = (f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n"
+                 "  because the module does\n")
+        later = f"- [sceExampleE]({LINK}) (libSceExample) - returns 1\n"
+        self.fragment("a", f"# libSceExample\n\n## add Silent stubs\n\n{entry}\n"
+                           f"## add Silent stubs\n\n{later}")
+        self.assertEqual(self.run_fold()[0], 0)
+        lines = self.debt().split("\n")
+        added = lines.index(f"- [sceExampleD]({LINK}) (libSceExample) - returns 0")
+        self.assertEqual(lines[added + 1], "  because the module does")
+        self.assertEqual(lines[added + 2], later.rstrip("\n"))
+
+    def test_change_replaces_an_entry_with_a_continuation_line(self):
+        replacement = (f"- [sceExampleB]({LINK}) (libSceExample) - clears the pool\n"
+                       "  and returns the previous owner\n")
+        later = f"- [sceExampleF]({LINK}) (libSceExample) - throws\n"
+        self.fragment("a", f"# libSceExample\n\n## change [sceExampleB]\n\n{replacement}\n"
+                           f"## add Silent stubs\n\n{later}")
+        self.assertEqual(self.run_fold()[0], 0)
+        lines = self.debt().split("\n")
+        changed = lines.index(f"- [sceExampleB]({LINK}) (libSceExample) - clears the pool")
+        self.assertEqual(lines[changed + 1], "  and returns the previous owner")
+        self.assertEqual(lines[changed + 2], later.rstrip("\n"))
+
     def test_check_and_show_leave_the_files(self):
         self.fragment("a", "# libSceExample\n\n## remove [sceExampleB]\n")
         self.assertEqual(self.run_fold("--check")[0], 0)
