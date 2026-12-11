@@ -303,7 +303,8 @@ Driver::Driver() {
             try {
                 const auto current = Driver::Get().device.Load();
                 if (current == nullptr || current->ImportGuestMemory(ranges, generation, false)) return;
-                std::lock_guard lock(GuestMemory::GpuMutex());
+                std::unique_lock lock(GuestMemory::GpuMutex(), std::try_to_lock);
+                if (!lock.owns_lock()) return;
                 if (Driver::Get().device.Load() == current) current->ImportGuestMemory(ranges, generation, true);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[gpu] import of GPU memory at its mapping failed: %s\n", error.what());
@@ -492,6 +493,13 @@ void Driver::WaitForPipelineJournal() {
         localDevice = device;
     }
     localDevice->WaitForPipelineJournalReplay();
+}
+
+void Driver::ResetReplayQueueState() {
+    std::lock_guard lock(mutex);
+    require(completed == accepted, "cannot reset replay queue state with submissions in flight");
+    queues.clear();
+    resetGraphics = false;
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
