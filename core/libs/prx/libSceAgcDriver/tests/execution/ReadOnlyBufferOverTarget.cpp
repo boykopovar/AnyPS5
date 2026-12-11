@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -28,6 +30,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -330,7 +333,17 @@ void RedOnce(std::uintptr_t color) {
     AgcDriver::Graphics::StorageTexture::FlushPending(color, TargetBytes, nullptr, "test read");
 }
 
-void RefusedOverAnotherImage(std::byte* base, bool cachedHit) {
+bool Imported(std::uintptr_t color) {
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "read-only buffer over the render target: no active recorder");
+    AgcDriver::Graphics::Context probe{};
+    probe.device = recorder->Device();
+    probe.hostImportAlignment = 1;
+    return AgcDriver::Graphics::HostImportCovers(probe, color, TargetBytes);
+}
+
+bool RefusedOverAnotherImage(std::byte* base, bool cachedHit) {
     const auto color = reinterpret_cast<std::uintptr_t>(base + Margin);
     std::fill(base, base + Margin + TargetBytes + Margin, Kept);
     if (cachedHit) {
@@ -339,11 +352,40 @@ void RefusedOverAnotherImage(std::byte* base, bool cachedHit) {
         AppendDraw(accepted, color, Linear, GreenCode.data(), Descriptor(base + Margin, 4));
         Submit(std::move(accepted));
     }
+    if (!Imported(color)) return false;
     RedOnce(color);
     std::vector<std::uint32_t> commands;
     AppendDraw(commands, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)), 0x28428);
     AppendDraw(commands, color, Linear, GreenCode.data(), Descriptor(base + Margin, 4));
     ExpectRefused(std::move(commands), cachedHit ? "resident target under an 8_8_8_8 UINT draw's results, the read draw a cached build" : "resident target under an 8_8_8_8 UINT draw's results");
+    return true;
+}
+
+bool AcceptedPastItsAllocation(Region& first, Region& second) {
+    auto& below = first.Data() < second.Data() ? first : second;
+    auto& above = first.Data() < second.Data() ? second : first;
+    constexpr std::uint32_t Stride = 16;
+    constexpr std::uint32_t Records = 0x10000000;
+    const auto color = reinterpret_cast<std::uintptr_t>(above.Data() + Margin);
+    if (color + TargetBytes - reinterpret_cast<std::uintptr_t>(below.Data()) > std::uint64_t{Stride} * Records) return false;
+    Import(below);
+    Import(above);
+    if (!Imported(color)) return false;
+    RedOnce(color);
+    auto descriptor = Descriptor(below.Data(), Records);
+    descriptor[1] |= Stride << 16u;
+    for (const auto* pass : {"first build", "cached build"}) {
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, color, Linear, RedCode.data(), Descriptor(Source.data(), sizeof(Source)), 0x28428);
+        AppendDraw(commands, color, Linear, GreenCode.data(), descriptor);
+        try {
+            Submit(std::move(commands));
+        } catch (const std::exception& error) {
+            Require(false, std::string("a read-only V# declaring 4 GiB from a registered allocation that ends below the target, ") + pass + ", was refused while an 8_8_8_8 UINT draw's results were pending: " + error.what());
+        }
+        AgcDriver::Graphics::StorageTexture::FlushPending(color, TargetBytes, nullptr, "test read");
+    }
+    return true;
 }
 
 void ReadsEarlierDraws(Target target) {
@@ -374,6 +416,7 @@ int main(int argc, char** argv) {
             imports = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).hostImportAlignment != 0;
         }
         std::unique_ptr<Region> region;
+        std::unique_ptr<Region> other;
         struct ShutdownGuard {
             ~ShutdownGuard() { try { AgcDriverShutdown_nid_postfix(); } catch (...) {} }
         } shutdown;
@@ -386,7 +429,12 @@ int main(int argc, char** argv) {
             }
             region = std::make_unique<Region>(4 * BlockBytes);
             Import(*region);
-            RefusedOverAnotherImage(region->Data(), true);
+            other = std::make_unique<Region>(BlockBytes);
+            if (!AcceptedPastItsAllocation(*region, *other)) std::puts("read-only buffer over the render target: the target's memory or a second allocation 4 GiB or less below it was not imported, so the V# past its allocation case is skipped");
+            if (!RefusedOverAnotherImage(region->Data(), true)) {
+                std::puts("skipped, the target's memory was not imported (it is copied): the case needs a resident target");
+                return VulkanTestSkipped;
+            }
             std::printf("read-only buffer over the render target, case %s: passed\n", only.c_str());
             return 0;
         }
@@ -407,7 +455,9 @@ int main(int argc, char** argv) {
                 std::puts("read-only buffer over the render target: unit shadows are off, so the resident tiled target case is skipped");
             }
             AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(region->Data()), region->bytes, nullptr, "test release");
-            RefusedOverAnotherImage(region->Data(), false);
+            other = std::make_unique<Region>(BlockBytes);
+            if (!AcceptedPastItsAllocation(*region, *other)) std::puts("read-only buffer over the render target: the target's memory or a second allocation 4 GiB or less below it was not imported, so the V# past its allocation case is skipped");
+            if (!RefusedOverAnotherImage(region->Data(), false)) std::puts("read-only buffer over the render target: the target's memory was not imported (it is copied), so the resident refusal case is skipped");
         } else {
             std::puts("read-only buffer over the render target: no host import on this device, so the resident target case is skipped");
         }
