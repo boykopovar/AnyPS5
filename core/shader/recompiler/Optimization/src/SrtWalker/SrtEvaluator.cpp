@@ -294,6 +294,7 @@ std::optional<std::size_t> evaluatedArguments(IrOpcode opcode) {
         case IrOpcode::BitCastF32U32:
         case IrOpcode::ConvertF32U32:
         case IrOpcode::ConvertU32F32:
+        case IrOpcode::ConvertS32F32:
         case IrOpcode::FPTrunc32:
         case IrOpcode::FPIsNan32:
         case IrOpcode::BitwiseNot32:
@@ -504,10 +505,15 @@ bool BasicEvaluator<TNode>::MayDecide(const IrResourcePlan& program, IrValue* va
     if (value == nullptr) return false;
     value = value->Resolve();
     if (const auto found = decided.find(value); found != decided.end()) return found->second;
+    decided.emplace(value, false);
     const auto decides = [&program, &decided, value](std::size_t index) { return value->Argument(index) != nullptr && MayDecide(program, value->Argument(index), decided); };
     const auto decidable = [&] {
         if (MayEvaluate(program, value)) return true;
         switch (value->Opcode()) {
+            case IrOpcode::Phi: {
+                IrValue* resolved = ResolveInvariantPhi(program, value);
+                return resolved != nullptr && MayDecide(program, resolved, decided);
+            }
             case IrOpcode::LogicalNot: return value->ArgumentCount() == 1u && decides(0);
             case IrOpcode::LogicalAnd:
             case IrOpcode::LogicalOr: return value->ArgumentCount() == 2u && (decides(0) || decides(1));
@@ -516,7 +522,7 @@ bool BasicEvaluator<TNode>::MayDecide(const IrResourcePlan& program, IrValue* va
             default: return false;
         }
     }();
-    decided.emplace(value, decidable);
+    decided[value] = decidable;
     return decidable;
 }
 
@@ -680,6 +686,16 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
                     return false;
                 }
                 result = static_cast<std::uint32_t>(value);
+                return true;
+            }
+            return false;
+        case IrOpcode::ConvertS32F32:
+            if (Arg(inst, 0, a)) {
+                const auto value = Float32(a);
+                if (!std::isfinite(value) || value < -2147483648.0f || value > 2147483520.0f) {
+                    return false;
+                }
+                result = static_cast<std::uint32_t>(static_cast<std::int32_t>(value));
                 return true;
             }
             return false;
