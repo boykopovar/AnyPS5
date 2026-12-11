@@ -3202,7 +3202,7 @@ void verifyDescriptorWebStateCap() {
     for (std::uint32_t dword = 0; dword < 8u; dword++) {
         code.push_back(0x7e000000u | ((2u + dword) << 17u) | (1u << 9u) | (8u + dword));
     }
-    for (std::uint32_t join = 0; join < 15u; join++) {
+    for (std::uint32_t join = 0; join < 24u; join++) {
         const std::uint32_t dword = join % 5u;
         code.push_back(0xbf068000u | (16u + join % 12u));
         code.push_back(0xbf850003u);
@@ -3214,7 +3214,7 @@ void verifyDescriptorWebStateCap() {
         code.push_back(0x7e000000u | ((8u + dword) << 17u) | (2u << 9u) | (0x102u + dword));
     }
     code.insert(code.end(), {0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
-    CompileDescriptorWeb(code, 0x27000u, "descriptor web state cap: a web of 1024 per-lane descriptor states over 32 descriptors was not refused", 2, true, "; descriptor web: more than 512 descriptor states");
+    CompileDescriptorWeb(code, 0x27000u, "descriptor web state cap: a web of more than 512 per-lane descriptor states over 32 descriptors was not refused", 2, true, "; descriptor web: more than 512 descriptor states");
 }
 
 void verifyOutOfRangeConstantReads() {
