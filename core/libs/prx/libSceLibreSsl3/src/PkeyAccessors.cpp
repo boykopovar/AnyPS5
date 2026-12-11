@@ -31,15 +31,11 @@ bool HasAsn1Method(int type) {
     case 113:
     case 116:
     case 408:
-    case 811:
-    case 815:
     case 855:
     case 894:
     case 912:
-    case 979:
-    case 980:
-    case 1034:
-    case 1087:
+    case 950:
+    case 952:
         return true;
     default:
         return false;

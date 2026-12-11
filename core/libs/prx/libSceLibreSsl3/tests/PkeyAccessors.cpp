@@ -208,7 +208,7 @@ void FreeKeyData() {
     Require(rejected && dhKey->type == 0 && dhKey->key == nullptr);
     EVP_PKEY_free_nid_disambig1_nid_postfix(dhKey);
 
-    for (const int type : {855, 1087}) {
+    for (const int type : {855, 950, 952}) {
         LibreSsl3EvpPkey* tableKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
         Require(tableKey != nullptr);
         rejected = false;
@@ -222,7 +222,7 @@ void FreeKeyData() {
     }
 
     while (ERR_get_error_nid_postfix() != 0) {}
-    for (const int type : {0, -1, 12345, std::numeric_limits<int>::max()}) {
+    for (const int type : {0, -1, 811, 815, 1034, 1087, 12345, std::numeric_limits<int>::max()}) {
         for (void* data : {static_cast<void*>(&guestData), static_cast<void*>(nullptr)}) {
             LibreSsl3EvpPkey* unknownKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
             Require(unknownKey != nullptr);
