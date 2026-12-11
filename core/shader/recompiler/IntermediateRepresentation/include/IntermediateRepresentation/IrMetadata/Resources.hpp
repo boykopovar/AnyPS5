@@ -128,6 +128,7 @@ struct ImageResource {
     std::uint32_t table = NoTable;
     TableOperation tableOperation = TableOperation::Supported;
     bool nestedTable = false;
+    bool laneTable = false;
     bool targetMerge = false;
     ImageOverwrite overwrite;
 

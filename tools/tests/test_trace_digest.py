@@ -444,7 +444,7 @@ class TraceDigestTests(unittest.TestCase):
         for record in ("{", '{"trace": }', "{} trailing"):
             for mode in ("capture", "intervals"):
                 with self.subTest(record=record, mode=mode):
-                    path.write_text("{}\n\n" + record + "\n", encoding="utf-8")
+                    path.write_text(json.dumps(SUMMARY) + "\n\n" + record + "\n", encoding="utf-8")
                     with self.assertRaises(ValueError) as raised:
                         if mode == "capture":
                             trace_digest.load_summary(path, self.trace)
@@ -896,7 +896,7 @@ class TraceDigestTests(unittest.TestCase):
                     trace.write_bytes(gzip.compress(data) if trace.suffix == ".gz" else data)
                     self.assertEqual(self.json_output(trace), expected)
 
-    def test_utf16_bom_plain_trace_matches_native_gzip(self):
+    def test_utf16_bom_trace_matches_native_gzip(self):
         events = [dict(event, args={"name": "worker \u03a9"}) if event["name"] == "thread_name" and event["tid"] == 1
                   else event for event in EVENTS]
         text = json.dumps({"traceEvents": events}, ensure_ascii=False)
@@ -904,9 +904,16 @@ class TraceDigestTests(unittest.TestCase):
         expected = self.json_output(self.trace)
         plain = self.trace.with_suffix("")
         for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
-            with self.subTest(encoding=encoding):
-                plain.write_bytes(bom + (text + "\r\n").encode(encoding))
-                self.assertEqual(self.json_output(plain), expected)
+            data = bom + (text + "\r\n").encode(encoding)
+            cases = (
+                ("plain", plain, data),
+                ("gzip", self.trace, gzip.compress(data)),
+                ("split-gzip", self.trace, gzip.compress(data[:1]) + gzip.compress(data[1:])),
+            )
+            for kind, path, payload in cases:
+                with self.subTest(encoding=encoding, kind=kind):
+                    path.write_bytes(payload)
+                    self.assertEqual(self.json_output(path), expected)
 
     def test_utf8_bom_summary_preserves_the_digest(self):
         expected = self.json_output(self.trace)

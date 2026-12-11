@@ -773,7 +773,7 @@ static void SocketPair() {
     const std::string payload(1000, 'p');
     Require(send_nid_postfix(pair[1], payload.data(), payload.size(), 0) == static_cast<std::int64_t>(payload.size()));
     Require(Poll(space, events, 4) == 1 && events[0].filter == EvfiltWrite);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     Require(events[0].data <= idle - static_cast<std::intptr_t>(payload.size()));
 #else
     Require(events[0].data > 0 && events[0].data <= idle);

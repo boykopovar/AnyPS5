@@ -86,6 +86,10 @@ struct KernelTimespec;
 using ClockGetresFn_nid_no_patch = int (APS5_VABI*)(std::int32_t, KernelTimespec*);
 extern "C" void RegisterClockGetres_nid_no_patch(ClockGetresFn_nid_no_patch fn);
 
+struct GuestUuid;
+using UuidgenFn_nid_no_patch = int (APS5_VABI*)(GuestUuid*, int);
+extern "C" void RegisterUuidgen_nid_no_patch(UuidgenFn_nid_no_patch fn);
+
 using PthreadCreateFn_nid_no_patch = int (APS5_VABI*)(void**, const void*, void* (APS5_VABI*)(void*), void*, const char*);
 using PthreadJoinFn_nid_no_patch = int (APS5_VABI*)(void*, void**);
 using PthreadDetachFn_nid_no_patch = int (APS5_VABI*)(void*);

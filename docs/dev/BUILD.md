@@ -285,6 +285,14 @@ The Linux HTTP URI locale regression needs an ISO-8859-1 locale. With tests enab
 
 A ThreadSanitizer build runs its tests with `TSAN_OPTIONS=suppressions=$PWD/tools/tsan-suppressions.txt`, which silences reports from Mesa's lavapipe, the LLVM it compiles shaders with, and PulseAudio: those system libraries are not instrumented, so ThreadSanitizer cannot see their locking. The driver polls labels and fences with acquire loads, but guest memory is still written with plain stores, such as copies and replay restores, as on the console, so ThreadSanitizer also reports those stores against the polls.
 
+GCC's ThreadSanitizer runtime can stop an instrumented program at start with `FATAL: ThreadSanitizer: unexpected memory mapping` when the kernel randomizes the address space with more bits than the runtime expects; with GCC 13.3 on Ubuntu 24.04 under WSL 2, whose kernel sets `vm.mmap_rnd_bits` to 32, it happens intermittently, depending on where each run is placed. Build tools compiled in the same build, such as SQLite's generators and the shader compiler, stop the same way and fail the build. Configure with `-DBUILD_TESTING=ON`, which is off by default, and run the configure step, the build and the tests under `setarch x86_64 -R`, which turns off address randomization for that command and the programs it starts:
+
+```sh
+setarch x86_64 -R cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DANYPS5_ENABLE_TSAN=ON -DBUILD_TESTING=ON
+setarch x86_64 -R ninja -C build-tsan
+TSAN_OPTIONS=suppressions=$PWD/tools/tsan-suppressions.txt setarch x86_64 -R ctest --test-dir build-tsan
+```
+
 ## Quick syntax checks
 
 After configuring a build directory, use `tools/check_compile.py` to check the given source files. The tool reads their compile commands from `compile_commands.json` or Ninja, preserving compilation options while dropping object and dependency output options. It handles `-o`, `--output`, `-MF`, `-MT`, `-MQ` and `-MJ` with separate or attached values, as well as `--write-dependencies` and `--write-user-dependencies`, so that unused output options do not write files or cause false failures under `-Werror`.

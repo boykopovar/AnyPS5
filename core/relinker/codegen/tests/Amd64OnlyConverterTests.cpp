@@ -768,6 +768,40 @@ void converterInPlaceFollower() {
     require(tail(ripSite, 8) == Bytes{0xF2, 0x0F, 0x11, 0x05, 0x00, 0x00, 0x00, 0x00} && ripSite.Relocations.size() == 1 && ripSite.Relocations[0].SiteTarget == 12 + 0x40 && ripSite.Relocations[0].InstructionEnd == ripSite.ReturnBranchOffset, "Moved MOVNTSD has the wrong bytes or relocation");
     const auto monitor = convert({0x0F, 0x01, 0xFA});
     require(monitor.Trampolines.size() == 1 && monitor.Trampolines[0].Length == 7 && tail(monitor.Trampolines[0], 3) == Bytes{0x0F, 0x1F, 0x00}, "MONITORX after a short EXTRQ was not moved into its stub as a NOP");
+    const auto intelXsaveopt = convert({0x0F, 0xAE, 0x37});
+    require(intelXsaveopt.Trampolines.size() == 1 && intelXsaveopt.Trampolines[0].Length == 7 && tail(intelXsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x37}, "XSAVEOPT after a short EXTRQ was rewritten for an Intel host");
+
+    const auto rosetta = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto rosettaKeepSegment = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta, {}, true);
+    const auto convertWith = [&](const auto& lowering, const Bytes& leading, const Bytes& following) {
+        Bytes file(0x300, 0xCC);
+        Bytes text = leading;
+        text.insert(text.end(), following.begin(), following.end());
+        text.push_back(0xC3);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return lowering->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto xsaveopt = convertWith(rosetta, {0x66, 0x0F, 0x79, 0xCA}, {0x0F, 0xAE, 0x37});
+    require(xsaveopt.Trampolines.size() == 1 && xsaveopt.Trampolines[0].Length == 7 && tail(xsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "XSAVEOPT after a short EXTRQ was not moved into its stub as XSAVE");
+    const auto ripXsaveopt = convertWith(rosetta, {0x66, 0x0F, 0x79, 0xCA}, {0x0F, 0xAE, 0x35, 0x40, 0x00, 0x00, 0x00});
+    require(ripXsaveopt.Trampolines.size() == 1 && ripXsaveopt.Trampolines[0].Length == 11, "RIP-relative XSAVEOPT after a short EXTRQ was not moved into its stub");
+    const auto& ripXsaveSite = ripXsaveopt.Trampolines[0];
+    require(tail(ripXsaveSite, 7) == Bytes{0x0F, 0xAE, 0x25, 0x00, 0x00, 0x00, 0x00} && ripXsaveSite.Relocations.size() == 1 && ripXsaveSite.Relocations[0].SiteTarget == 11 + 0x40 && ripXsaveSite.Relocations[0].InstructionEnd == ripXsaveSite.ReturnBranchOffset, "Moved RIP-relative XSAVEOPT has the wrong bytes or relocation");
+    const auto rdtscpXsaveopt = convertWith(rosetta, {0x0F, 0x01, 0xF9}, {0x0F, 0xAE, 0x37});
+    require(rdtscpXsaveopt.KeptCount == 0 && rdtscpXsaveopt.Trampolines.size() == 1 && rdtscpXsaveopt.Trampolines[0].Length == 6 && tail(rdtscpXsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "RDTSCP followed by XSAVEOPT was not lowered together in one stub");
+    const auto rdtscpXsaveoptKeepSegment = convertWith(rosettaKeepSegment, {0x0F, 0x01, 0xF9}, {0x0F, 0xAE, 0x37});
+    require(rdtscpXsaveoptKeepSegment.KeptCount == 0 && rdtscpXsaveoptKeepSegment.Trampolines.size() == 1 && rdtscpXsaveoptKeepSegment.Trampolines[0].Length == 6 && tail(rdtscpXsaveoptKeepSegment.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "Unprefixed XSAVEOPT after RDTSCP was not lowered together when segment accesses must stay in place");
+    for (const auto& [prefixed, rewritten] : {
+        std::pair{Bytes{0x65, 0x0F, 0xAE, 0x37}, Bytes{0x65, 0x0F, 0xAE, 0x27}},
+        std::pair{Bytes{0x64, 0x0F, 0xAE, 0x34, 0x25, 0x40, 0x00, 0x00, 0x00}, Bytes{0x64, 0x0F, 0xAE, 0x24, 0x25, 0x40, 0x00, 0x00, 0x00}}
+    }) {
+        const auto kept = convertWith(rosettaKeepSegment, {0x0F, 0x01, 0xF9}, prefixed);
+        require(kept.KeptCount == 1 && kept.ReplacedCount == 1 && kept.Trampolines.empty(), "RDTSCP before a segment-prefixed XSAVEOPT moved the segment access instead of falling back to in-place XSAVE");
+        require(Bytes(kept.Bytes.begin() + 0x203, kept.Bytes.begin() + 0x203 + static_cast<std::ptrdiff_t>(rewritten.size())) == rewritten, "Segment-prefixed XSAVEOPT after kept RDTSCP was not rewritten in place to XSAVE");
+        requireFailure([&] { (void)convertWith(rosettaKeepSegment, {0x66, 0x0F, 0x79, 0xCA}, prefixed); }, "Short EXTRQ moved a segment-prefixed XSAVEOPT when segment accesses must stay in place");
+        const auto moved = convertWith(rosetta, {0x0F, 0x01, 0xF9}, prefixed);
+        require(moved.KeptCount == 0 && moved.Trampolines.size() == 1 && moved.Trampolines[0].Length == 3 + prefixed.size() && tail(moved.Trampolines[0], rewritten.size()) == rewritten, "Without keepSegmentAccesses, RDTSCP followed by segment-prefixed XSAVEOPT was not lowered together in one stub");
+    }
 }
 
 void converterClzero() {
@@ -1096,6 +1130,16 @@ void converterWideStoreWindows() {
     expected.insert(expected.end(), {0x0F, 0xC7, 0xF0});
     require(withRdseed.Trampolines.size() == 1 && withRdseed.Trampolines[0].Length == 7 && body(withRdseed.Trampolines[0]) == expected && withRdseed.Reports.size() == 1, "A 256-bit store followed by an in-place site did not move its replacement into the stub");
 
+    const auto withXsaveopt = convert(withStore({}, {0x0F, 0xAE, 0x37, 0xC3}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0xAE, 0x27});
+    require(withXsaveopt.Trampolines.size() == 1 && withXsaveopt.Trampolines[0].Length == 7 && body(withXsaveopt.Trampolines[0]) == expected && withXsaveopt.Reports.size() == 1, "A 256-bit store followed by XSAVEOPT did not move its XSAVE replacement into the stub");
+
+    const auto withRipXsaveopt = convert(withStore({}, {0x0F, 0xAE, 0x35, 0x40, 0x00, 0x00, 0x00, 0xC3}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0xAE, 0x25, 0x00, 0x00, 0x00, 0x00});
+    require(withRipXsaveopt.Trampolines.size() == 1 && withRipXsaveopt.Trampolines[0].Length == 11 && body(withRipXsaveopt.Trampolines[0]) == expected && withRipXsaveopt.Trampolines[0].Relocations.size() == 1 && withRipXsaveopt.Trampolines[0].Relocations[0].SiteTarget == 0x4B && withRipXsaveopt.Trampolines[0].Relocations[0].InstructionEnd == 18, "A 256-bit store followed by a RIP-relative XSAVEOPT did not relocate its XSAVE replacement");
+
     const auto withClwb = convert(withStore({}, {0x66, 0x0F, 0xAE, 0x37, 0xC3}));
     expected = halves;
     expected.insert(expected.end(), {0x0F, 0x1F, 0x40, 0x00});
@@ -1258,6 +1302,26 @@ void converterWideStoreKeepsSegmentAccesses() {
             refused = true;
         }
         require(refused, "A 256-bit store whose only room is an FS or GS access did not fail when segment accesses must stay in place");
+    }
+    for (const auto& [prefixedXsaveopt, rewrittenXsave] : {
+        std::pair{Bytes{0x65, 0x0F, 0xAE, 0x37}, Bytes{0x65, 0x0F, 0xAE, 0x27}},
+        std::pair{Bytes{0x64, 0x0F, 0xAE, 0x34, 0x25, 0x40, 0x00, 0x00, 0x00}, Bytes{0x64, 0x0F, 0xAE, 0x24, 0x25, 0x40, 0x00, 0x00, 0x00}}
+    }) {
+        Bytes text = {0xE8, 0x00, 0x00, 0x00, 0x00};
+        text.insert(text.end(), store.begin(), store.end());
+        text.insert(text.end(), prefixedXsaveopt.begin(), prefixedXsaveopt.end());
+        for (int index = 0; index < 4; ++index)
+            text.insert(text.end(), add.begin(), add.end());
+        const auto access = 5 + store.size();
+        const auto kept = convert(converter, text);
+        require(kept.KeptCount == 0 && kept.ReplacedCount == 1 && kept.Trampolines.size() == 2, "A 256-bit store before a segment-prefixed XSAVEOPT did not use an island and rewrite XSAVEOPT in place");
+        require(!covers(kept, access, access + prefixedXsaveopt.size()), "A 256-bit store moved a segment-prefixed XSAVEOPT that must stay in place");
+        require(Bytes(kept.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(access), kept.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(access + rewrittenXsave.size())) == rewrittenXsave, "Kept segment-prefixed XSAVEOPT after a 256-bit store was not rewritten to XSAVE in place");
+        const auto moved = convert(fallback, text);
+        require(covers(moved, access, access + prefixedXsaveopt.size()), "Without keepSegmentAccesses, a 256-bit store did not fall back to a following segment-prefixed XSAVEOPT");
+        Bytes alone = store;
+        alone.insert(alone.end(), prefixedXsaveopt.begin(), prefixedXsaveopt.end());
+        requireFailure([&] { (void)convert(converter, alone); }, "A 256-bit store whose only room is a segment-prefixed XSAVEOPT did not fail when segment accesses must stay in place");
     }
 }
 
