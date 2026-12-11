@@ -726,20 +726,20 @@ extern "C" {
 
 int APS5_VABI sceNpAtomicCas32(std::int32_t* value, std::int32_t expected, std::int32_t desired) {
     const GuestArena::HostWrite guard(value, sizeof(*value));
-    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) return 0;
+    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) GuestFault_nid_no_patch(__func__);
     std::atomic_ref<std::int32_t>(*value).compare_exchange_strong(expected, desired);
     return expected;
 }
 
 int APS5_VABI sceNpAtomicInc32(std::int32_t* value) {
     const GuestArena::HostWrite guard(value, sizeof(*value));
-    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) return 0;
+    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) GuestFault_nid_no_patch(__func__);
     return std::atomic_ref<std::int32_t>(*value).fetch_add(1);
 }
 
 int APS5_VABI sceNpAtomicDec32(std::int32_t* value) {
     const GuestArena::HostWrite guard(value, sizeof(*value));
-    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) return 0;
+    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) GuestFault_nid_no_patch(__func__);
     return std::atomic_ref<std::int32_t>(*value).fetch_sub(1);
 }
 
