@@ -2,6 +2,7 @@
 #include "prx/libSceFreeType/libSceFreeType.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "FontFixture.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -9,6 +10,7 @@
 
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -39,12 +41,12 @@ static void Require(bool condition, std::source_location location = std::source_
     }
 }
 
-static auto Load(const char* path) {
+static auto Load(const std::filesystem::path& path) {
 #ifdef _WIN32
-    auto module = LoadLibraryW(std::filesystem::path(path).c_str());
+    auto module = LoadLibraryW(path.c_str());
     if (!module) std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
 #else
-    auto module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    auto module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!module) std::fprintf(stderr, "%s\n", dlerror());
 #endif
     Require(module != nullptr);
@@ -210,6 +212,8 @@ static void CheckErrors(const Api& api, FreeType::GuestLibrary* library, FT_Libr
     GuestBitmap empty{};
     GuestVector offset{5, 6};
     Require(api.blend(nullptr, &source.guest, {}, &empty, &offset, color) == FT_Err_Invalid_Argument);
+    errno = 71;
+    Require(api.blend(reinterpret_cast<FreeType::GuestLibrary*>(std::uintptr_t{0x10}), &source.guest, {}, &empty, &offset, color) == FT_Err_Invalid_Argument && errno == 71);
     Require(api.blend(library, nullptr, {}, &empty, &offset, color) == FT_Err_Invalid_Argument);
     Require(api.blend(library, &source.guest, {}, nullptr, &offset, color) == FT_Err_Invalid_Argument);
     Require(api.blend(library, &source.guest, {}, &empty, nullptr, color) == FT_Err_Invalid_Argument);
@@ -454,10 +458,10 @@ int main(int argc, char** argv) {
     Require(argc == 4);
     const bool patched = std::strcmp(argv[3], "patched") == 0;
     Require(patched || std::strcmp(argv[3], "unpatched") == 0);
-    auto module = Load(argv[1]);
-    auto base = Load(argv[2]);
+    auto module = Load(ArgumentPath(argv, 1));
+    auto base = Load(ArgumentPath(argv, 2));
 #ifdef _WIN32
-    auto kernel = Load((std::filesystem::path(argv[2]).parent_path() / "libkernel.prx").string().c_str());
+    auto kernel = Load(ArgumentPath(argv, 2).parent_path() / "libkernel.prx");
     const KernelApi kernelApi{
         Import<decltype(KernelApi::allocate)>(kernel, patched ? "rTXw65xmLIA" : "sceKernelAllocateDirectMemory"),
         Import<decltype(KernelApi::map)>(kernel, patched ? "L-Q3LEjIbgA" : "sceKernelMapDirectMemory"),

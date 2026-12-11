@@ -46,6 +46,8 @@ class Tests(unittest.TestCase):
         r=self.run_tool(a,b)
         self.assertEqual(r.returncode,2)
         self.assertEqual(r.stdout,"")
+        self.assertIn(str(b), r.stderr)
+        self.assertIn(str(b), self.run_tool(b, a).stderr)
 
     def test_value_changes_after_unicode_separators_are_reported(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
@@ -83,6 +85,46 @@ class Tests(unittest.TestCase):
             "name": "X", "before": {"value": "1", "help": "Test old help"},
             "after": {"value": "1", "help": "Test new help"},
         }])
+
+    def test_variable_probe_change_is_reported(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        for cache, value in ((baseline, "1"), (candidate, "")):
+            cache.write_text(f"//Have variable timezone\nHAVE_TIMEZONE:INTERNAL={value}\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        change, = json.loads(result.stdout)["changed"]
+        self.assertEqual((change["name"], change["before"]["value"], change["after"]["value"]),
+                         ("HAVE_TIMEZONE", "1", ""))
+
+    def test_architecture_dependent_sizes_do_not_hide_compile_result_changes(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        for cache, value in ((baseline, "TRUE"), (candidate, "FALSE")):
+            cache.write_text("//CHECK_TYPE_SIZE: sizeof(architecture_type)\nARCH_SIZE:INTERNAL=0\n"
+                             f"//Result of TRY_COMPILE\nCOMPILE_RESULT:INTERNAL={value}\n", encoding="utf-8")
+        result = self.run_tool(baseline, candidate)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "added": [], "removed": [], "changed": [{
+                "name": "COMPILE_RESULT", "before": {"value": "TRUE", "help": "Result of TRY_COMPILE"},
+                "after": {"value": "FALSE", "help": "Result of TRY_COMPILE"},
+            }],
+        })
+        self.assertEqual(self.run_tool(baseline, baseline).returncode, 0)
+
+    def test_seed_omissions_can_be_added_or_removed(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        baseline.write_text("", encoding="utf-8")
+        candidate.write_text("//CHECK_TYPE_SIZE: sizeof(architecture_type)\nARCH_SIZE:INTERNAL=0\n"
+                             "//Result of TRY_COMPILE\nHAVE_ARCH_SIZE:INTERNAL=TRUE\n", encoding="utf-8")
+        entries = [{"name": "ARCH_SIZE", "value": "0", "help": "CHECK_TYPE_SIZE: sizeof(architecture_type)"},
+                   {"name": "HAVE_ARCH_SIZE", "value": "TRUE", "help": "Result of TRY_COMPILE"}]
+        for before, after, kind in ((baseline, candidate, "added"), (candidate, baseline, "removed")):
+            with self.subTest(kind=kind):
+                result = self.run_tool(before, after)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                expected = {"added": [], "removed": [], "changed": []}
+                expected[kind] = entries
+                self.assertEqual(json.loads(result.stdout), expected)
 
     def test_added_and_removed_are_sorted_by_name(self):
         a, b = self.root / "a", self.root / "b"

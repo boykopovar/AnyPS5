@@ -1,7 +1,6 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceIdu/include/InventoryExports.hpp"
 #include "prx/libSceIdu/include/Api.hpp"
-#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <stdexcept>
@@ -13,23 +12,32 @@ namespace {
 constexpr int SCE_IDU_ERROR_INVALID_ARGUMENT = static_cast<int>(0xFFFFFF99u);
 constexpr int SCE_IDU_ERROR_NOT_INITIALIZED = static_cast<int>(0xFFFFFF9Au);
 
-bool CopyInPreservingErrno(void* destination, const void* source, std::size_t size) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, size);
-    errno = savedErrno;
-    return copied;
-}
-
 std::uint32_t ReadWord(const void* source, const char* function) {
     std::uint32_t value = 0;
-    if (!CopyInPreservingErrno(&value, source, sizeof(value))) throw std::invalid_argument(function);
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) throw std::invalid_argument(function);
     return value;
 }
 
 bool IsEmptyString(const char* text, const char* function) {
     char first = 0;
-    if (!CopyInPreservingErrno(&first, text, sizeof(first))) throw std::invalid_argument(function);
+    if (!GuestCopyIn_nid_no_patch(&first, text, sizeof(first))) throw std::invalid_argument(function);
     return first == 0;
+}
+
+const char* ReadString(const void* source, const char* function) {
+    const char* value = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) throw std::invalid_argument(function);
+    return value;
+}
+
+std::size_t StringLength(const char* text, const char* function) {
+    std::size_t length = 0;
+    for (;;) {
+        char value = 0;
+        if (!GuestCopyIn_nid_no_patch(&value, text + length, sizeof(value))) throw std::invalid_argument(function);
+        if (value == 0) return length;
+        ++length;
+    }
 }
 
 } // namespace
@@ -52,9 +60,11 @@ int APS5_VABI sceIduInstallPkg(const void* first, const void* second) {
     return SCE_IDU_ERROR_NOT_INITIALIZED;
 }
 
-int APS5_VABI sceIduIsAppInstalled() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceIduIsAppInstalled(const char* id) {
+    if (id == nullptr) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    const std::size_t length = StringLength(id, __func__);
+    if (length != 36 && length != 9) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    return SCE_IDU_ERROR_NOT_INITIALIZED;
 }
 
 int APS5_VABI sceIduIsRifInstalled(const char* name) {
@@ -71,7 +81,6 @@ int APS5_VABI sceIduReboot() {
 }
 
 int APS5_VABI sceIduTerm() {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -95,9 +104,10 @@ int APS5_VABI sceIduGetHardwareId(void* id) {
 }
 
 int APS5_VABI sceIduGetPkgInstallStatus(const char* id, void* status, std::uint32_t size) {
-    if (id == nullptr || status == nullptr || size != 0x220) return SCE_IDU_ERROR_INVALID_ARGUMENT;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (id == nullptr) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    const std::size_t length = StringLength(id, __func__);
+    if (size != 0x220 || status == nullptr || length != 36) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    return SCE_IDU_ERROR_NOT_INITIALIZED;
 }
 
 int APS5_VABI sceIduGetTitleList(void* list, std::int32_t count) {
@@ -116,8 +126,17 @@ int APS5_VABI sceIduNotificationHide(const char* id) {
     return SCE_IDU_ERROR_NOT_INITIALIZED;
 }
 
-int APS5_VABI sceIduNotificationShow() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceIduNotificationShow(const void* param) {
+    if (param == nullptr) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    const auto* block = static_cast<const unsigned char*>(param);
+    if (ReadWord(block, __func__) != 0x20) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    const char* required = ReadString(block + 0x10, __func__);
+    if (required == nullptr || IsEmptyString(required, __func__)) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    if (static_cast<std::int32_t>(ReadWord(block + 0x04, __func__)) <= 0) {
+        const char* conditional = ReadString(block + 0x08, __func__);
+        if (conditional == nullptr || IsEmptyString(conditional, __func__)) return SCE_IDU_ERROR_INVALID_ARGUMENT;
+    }
+    return SCE_IDU_ERROR_NOT_INITIALIZED;
 }
 
 int APS5_VABI sceIduStartTitle(const void* title, std::int32_t count, const void* items, const void* param) {
