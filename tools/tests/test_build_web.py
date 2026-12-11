@@ -74,6 +74,9 @@ class LibraryPublicationTests(unittest.TestCase):
             license_file = source / "3rdparty/vgmstream/COPYING"
             license_file.parent.mkdir(parents=True)
             license_file.write_bytes(b"decoder license")
+            atrac9_license = source / "3rdparty/LibAtrac9/LICENSE"
+            atrac9_license.parent.mkdir(parents=True)
+            atrac9_license.write_bytes(b"ATRAC9 license")
             allocator_license = source / "3rdparty/mimalloc/LICENSE"
             allocator_license.parent.mkdir(parents=True)
             allocator_license.write_bytes(b"allocator license")
@@ -117,6 +120,7 @@ class LibraryPublicationTests(unittest.TestCase):
                             modules,
                         )
                         self.assertEqual(packaged.read("libs/licenses/vgmstream.txt"), b"decoder license")
+                        self.assertEqual(packaged.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
                         self.assertEqual(packaged.read("libs/licenses/mimalloc.txt"), b"allocator license")
                         self.assertEqual(packaged.read("libs/licenses/zstd.txt"), b"compression license")
                         for name in ("copyright", "SOURCE.txt"):
