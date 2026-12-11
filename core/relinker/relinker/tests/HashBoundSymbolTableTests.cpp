@@ -28,6 +28,7 @@ constexpr std::uint64_t kDataSize = 0x1000;
 constexpr std::size_t kStrTab = kCodeOffset + kDataVaddr;
 constexpr std::size_t kSymTab = kStrTab + 0x100;
 constexpr std::size_t kHash = kSymTab + 0x80;
+constexpr std::size_t kGnuHash = kHash + 0x100;
 
 constexpr std::int64_t kDtNull = 0;
 constexpr std::int64_t kDtNeeded = 1;
@@ -53,6 +54,7 @@ struct Layout {
     std::vector<std::uint32_t> Buckets = {1, 0, 0, 0};
     std::vector<std::uint32_t> Chains = {1};
     bool TableFits = true;
+    bool BothHashTags = false;
 };
 
 std::vector<std::pair<std::int64_t, std::uint64_t>> Tags(const Layout& layout) {
@@ -61,7 +63,12 @@ std::vector<std::pair<std::int64_t, std::uint64_t>> Tags(const Layout& layout) {
     tags.emplace_back(kDtStrSz, 0x100);
     tags.emplace_back(kDtSymTab, kSymTab - kCodeOffset);
     tags.emplace_back(kDtSymEnt, 24);
-    tags.emplace_back(layout.HashTag, kHash - kCodeOffset);
+    if (layout.BothHashTags) {
+        tags.emplace_back(kDtHash, kHash - kCodeOffset);
+        tags.emplace_back(kDtGnuHash, kGnuHash - kCodeOffset);
+    } else {
+        tags.emplace_back(layout.HashTag, kHash - kCodeOffset);
+    }
     tags.emplace_back(kDtNeeded, 1);
     tags.emplace_back(kDtNull, 0);
     return tags;
@@ -109,7 +116,19 @@ Bytes MakeImage(const Layout& layout) {
     WriteExports(image);
 
     if (layout.TableFits) {
-        if (layout.HashTag == kDtHash) {
+        if (layout.BothHashTags) {
+            Write<std::uint32_t>(image, kHash, 1);
+            Write<std::uint32_t>(image, kHash + 4, 3);
+            Write<std::uint32_t>(image, kHash + 8, 1);
+            Write<std::uint32_t>(image, kHash + 12, 0);
+            Write<std::uint32_t>(image, kHash + 16, 0);
+            Write<std::uint32_t>(image, kHash + 20, 0);
+
+            Write<std::uint32_t>(image, kGnuHash, 0);
+            Write<std::uint32_t>(image, kGnuHash + 4, 1);
+            Write<std::uint32_t>(image, kGnuHash + 8, 1);
+            Write<std::uint32_t>(image, kGnuHash + 12, 6);
+        } else if (layout.HashTag == kDtHash) {
             Write<std::uint32_t>(image, kHash, static_cast<std::uint32_t>(layout.BucketCount));
             Write<std::uint32_t>(image, kHash + 4, 3);
             for (std::size_t index = 0; index < layout.Buckets.size(); ++index)
@@ -190,6 +209,12 @@ int main(const int argc, char** argv) {
             sysv.Sce = sce;
             sysv.HashTag = kDtHash;
             RequireAccepted(binary, logs, MakeImage(sysv), "a SysV hash table that bounds the symbol table" + suffix);
+
+            Layout both;
+            both.Sce = sce;
+            both.BothHashTags = true;
+            RequireAccepted(binary, logs, MakeImage(both),
+                            "both hash tags with DT_HASH preferred over DT_GNU_HASH" + suffix);
 
             const auto limit = [&](Layout layout, const std::string& what, const std::string& expected) {
                 layout.Sce = sce;
