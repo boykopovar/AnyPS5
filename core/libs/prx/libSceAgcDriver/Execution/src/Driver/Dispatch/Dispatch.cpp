@@ -429,6 +429,16 @@ OffsetLiftState& offsetLift() {
     return state;
 }
 
+thread_local bool offsetLiftLiteralRetry = false;
+
+struct OffsetLiftLiteralRetry {
+    bool previous = std::exchange(offsetLiftLiteralRetry, true);
+    OffsetLiftLiteralRetry() = default;
+    OffsetLiftLiteralRetry(const OffsetLiftLiteralRetry&) = delete;
+    OffsetLiftLiteralRetry& operator=(const OffsetLiftLiteralRetry&) = delete;
+    ~OffsetLiftLiteralRetry() { offsetLiftLiteralRetry = previous; }
+};
+
 void saveOffsetLiftRecord(OffsetLiftState& state) noexcept {
     try {
         if (state.path.empty() || !state.planner.Registry().TakeChanged()) return;
@@ -440,7 +450,7 @@ void saveOffsetLiftRecord(OffsetLiftState& state) noexcept {
 }
 
 std::vector<std::uint32_t> offsetLiftPlan(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address) {
-    if (!LiftOffsetTwins() || snapshot->type != 0) return {};
+    if (!LiftOffsetTwins() || snapshot->type != 0 || offsetLiftLiteralRetry) return {};
     try {
         auto& state = offsetLift();
         auto result = state.planner.Plan(address, snapshot, codeOffset, std::span(snapshot->code).subspan(codeOffset));
@@ -680,6 +690,10 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     for (const auto word : userData) mix(word);
     if (request.target.windowSelects) mix(0x57534c43u);
     if (request.target.splitWaveGroups) mix(0x53504c49u);
+    if (!request.context.liftedOffsets.empty()) {
+        mix(0x4c494654u);
+        for (const auto programCounter : request.context.liftedOffsets) mix(programCounter);
+    }
 
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {
@@ -906,6 +920,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (!request.context.liftedOffsets.empty()) {
                 refuseOffsetLift(registeredShader, codeOffset, address, error.what());
                 if (resolving) throw;
+                const OffsetLiftLiteralRetry literalRetry;
                 dispatch(queue, packet, submission, indirectArguments);
                 return;
             }
