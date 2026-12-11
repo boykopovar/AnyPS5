@@ -94,6 +94,8 @@ void settingsReject() {
     require(rejects("MouseSensitivity = 0\n"), "a zero mouse sensitivity is rejected");
     require(rejects("MouseSensitivity = 10.5\n"), "a mouse sensitivity above 10 is rejected");
     require(rejects("MouseSensitivity = fast\n"), "a non-numeric mouse sensitivity is rejected");
+    const std::string embeddedNull{"MouseSensitivity = 1\0\n", sizeof("MouseSensitivity = 1\0\n") - 1};
+    require(rejects(embeddedNull), "an embedded NUL in a mouse sensitivity is rejected");
     require(rejects("MouseSensitivity = 1\nMouseSensitivity = 2\n"), "a setting given twice is rejected");
 }
 

@@ -32,6 +32,7 @@ struct ImageTableSamplerElement {
     std::array<std::uint32_t, 4> words{};
     bool compare = false;
     bool point = false;
+    bool integerBorder = false;
 
     bool operator==(const ImageTableSamplerElement& other) const = default;
 };
@@ -64,6 +65,7 @@ struct ImageTableReuseCounts {
     std::uint64_t resolutions = 0;
     std::uint64_t resolutionsShared = 0;
     std::uint64_t resolutionCalls = 0;
+    std::uint64_t layoutShared = 0;
 };
 
 struct RuntimeImageModeMatch {
@@ -95,6 +97,7 @@ public:
     void ApplyStaticInterface(IrProgram& program, bool nativeSampleOffsets = true) const;
     static void MarkNarrowImageAtomics(IrProgram& program, bool enabled);
     static std::vector<ImageResource> RuntimeImageModes(const ImageResource& image);
+    static ImageModeList SharedRuntimeImageModes(const ImageResource& image);
     static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
     static void PrepareImageModes(ShaderInfo& info);
@@ -115,6 +118,7 @@ public:
     static std::vector<BindlessImageAbi::TableRegistration> BindlessTables(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
     [[nodiscard]] IrResourcePlan ExtractPlan(const IrProgram& program) const;
     static void CompactPlan(IrResourcePlan& plan);
+    static void DropIrStorage(IrResourcePlan& plan);
     void Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const;
     static std::uint64_t SpecializationNanoseconds();
     static ImageTableReuseCounts TableReuse();
