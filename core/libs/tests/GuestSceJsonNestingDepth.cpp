@@ -45,7 +45,7 @@ struct ParseJob {
     int result;
 };
 
-static void* APS5_VABI RunParse(void* argument) {
+static void* RunParse(void* argument) {
     auto* job = static_cast<ParseJob*>(argument);
     job->result = _ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(job->value, job->text, job->size);
     return nullptr;
@@ -66,21 +66,21 @@ static int APS5_VABI ReadCharacter(char& character, void* context) {
     return 0;
 }
 
-static void* APS5_VABI RunParseValue(void* argument) {
+static void* RunParseValue(void* argument) {
     auto* job = static_cast<InputStreamJob*>(argument);
     InputStream stream {ReadCharacter, job, -1, 0, false};
     job->result = _ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(job->value, &stream, nullptr);
     return nullptr;
 }
 
-static void* APS5_VABI RunParseArray(void* argument) {
+static void* RunParseArray(void* argument) {
     auto* job = static_cast<InputStreamJob*>(argument);
     InputStream stream {ReadCharacter, job, -1, 0, false};
     job->result = _ZN3sce4Json6Parser10parseArrayERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(job->value, &stream, nullptr);
     return nullptr;
 }
 
-static void* APS5_VABI RunParseObject(void* argument) {
+static void* RunParseObject(void* argument) {
     auto* job = static_cast<InputStreamJob*>(argument);
     InputStream stream {ReadCharacter, job, -1, 0, false};
     job->result = _ZN3sce4Json6Parser11parseObjectERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(job->value, &stream, nullptr);
