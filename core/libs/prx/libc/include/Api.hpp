@@ -156,6 +156,8 @@ struct LibcxxRegexErrorObject {
 
 struct LibcxxErrorCode { int value; int reserved; const CategoryObject* category; };
 
+namespace Libcxx { extern const CategoryObject SystemCategory; }
+
 struct LibcxxSystemErrorObject { ExceptionObject base; LibcxxErrorCode code; };
 
 struct FutureErrorObject { const void* vtable; GuestLocale::String message; ErrorCode code; };
@@ -644,6 +646,16 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode);
 int APS5_VABI chdir_nid_postfix(const char* path);
 char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size);
 char* APS5_VABI getwd_nid_postfix(char* buffer);
+std::size_t APS5_VABI confstr_nid_postfix(int name, char* buffer, std::size_t length);
+struct StringList {
+    char** sl_str;
+    std::size_t sl_max;
+    std::size_t sl_cur;
+};
+StringList* APS5_VABI sl_init_nid_postfix();
+int APS5_VABI sl_add_nid_postfix(StringList* list, char* name);
+void APS5_VABI sl_free_nid_postfix(StringList* list, int all);
+char* APS5_VABI sl_find_nid_postfix(StringList* list, const char* name);
 const char* APS5_VABI fmtcheck_nid_postfix(const char* f1, const char* f2);
 std::int64_t APS5_VABI ftok_nid_postfix(const char* path, int id);
 void* APS5_VABI valloc_nid_postfix(std::size_t size);
@@ -1319,6 +1331,7 @@ std::intmax_t APS5_VABI strtoimax_nid_postfix(const char* str, char** endptr, in
 std::uintmax_t APS5_VABI strtoumax_nid_postfix(const char* str, char** endptr, int base);
 unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix();
 unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix();
+double APS5_VABI _ZSt22_Random_device_entropyv_nid_postfix();
 void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream);
 void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream);
 void APS5_VABI flockfile_nid_postfix(FileStream* stream);
@@ -1463,6 +1476,9 @@ const char* APS5_VABI strchr_nid_postfix(const char* s, int c);
 char* APS5_VABI index_nid_postfix(const char* s, int c);
 char* APS5_VABI strrchr_nid_postfix(const char* s, int c);
 char* APS5_VABI rindex_nid_postfix(const char* s, int c);
+void APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7reserveEm_nid_postfix(
+    void* string, std::uint64_t requested);
+void APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev_nid_postfix(void* string);
 int APS5_VABI ffs_nid_postfix(int value);
 int APS5_VABI ffsl_nid_postfix(std::int64_t value);
 int APS5_VABI ffsll_nid_postfix(std::int64_t value);
@@ -1983,6 +1999,7 @@ void APS5_VABI _ZNSt11range_errorD1Ev_nid_postfix(LibcException::ExceptionObject
 void APS5_VABI _ZNSt11range_errorD2Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt11range_errorD0Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt14overflow_errorD1Ev_nid_postfix(LibcException::ExceptionObject* self);
+void APS5_VABI _ZNSt14overflow_errorC1EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message);
 void APS5_VABI _ZNSt15underflow_errorD1Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt8ios_base7failureD1Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt8ios_base7failureD2Ev_nid_postfix(LibcException::ExceptionObject* self);

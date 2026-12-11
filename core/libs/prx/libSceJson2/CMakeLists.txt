@@ -329,6 +329,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_json_value_ownership_tests PRIVATE libSceJson2 libc)
     configure_windows_unwind(guest_json_value_ownership_tests)
     add_test(NAME guest_json_value_ownership COMMAND guest_json_value_ownership_tests)
+    add_test_executable(guest_json_degenerate_sources_tests ${LIBS_INCLUDE_DIR}/tests/GuestJsonDegenerateSources.cpp)
+    target_include_directories(guest_json_degenerate_sources_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_json_degenerate_sources_tests PRIVATE libSceJson2 libc)
+    configure_windows_unwind(guest_json_degenerate_sources_tests)
+    add_test(NAME guest_json_degenerate_sources COMMAND guest_json_degenerate_sources_tests)
     add_test_executable(guest_json_special_float_tests ${LIBS_INCLUDE_DIR}/tests/GuestJsonSpecialFloat.cpp)
     target_include_directories(guest_json_special_float_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_json_special_float_tests PRIVATE libSceJson2 libc)
@@ -387,8 +392,11 @@ if(BUILD_TESTING)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(numeric_locale_dir ${CMAKE_CURRENT_BINARY_DIR}/numeric-locale)
         set(numeric_locale_data ${LIBS_INCLUDE_DIR}/tests/numeric-locale)
-        add_test(NAME guest_json_numeric_locale_setup COMMAND sh -c
-            "rm -rf '${numeric_locale_dir}' && mkdir -p '${numeric_locale_dir}' && I18NPATH='${numeric_locale_dir}' localedef -c -f '${numeric_locale_data}/comma.charmap' -i '${numeric_locale_data}/comma.locale' '${numeric_locale_dir}/xx_COMMA'; test -f '${numeric_locale_dir}/xx_COMMA/LC_NUMERIC'")
+        add_test(NAME guest_json_numeric_locale_setup COMMAND sh -c [=[
+            rm -rf "$1" && mkdir -p "$1" &&
+                I18NPATH="$1" localedef -c -f "$2/comma.charmap" -i "$2/comma.locale" "$1/xx_COMMA"
+            test -f "$1/xx_COMMA/LC_NUMERIC"
+        ]=] guest_json_numeric_locale_setup "${numeric_locale_dir}" "${numeric_locale_data}")
         set_tests_properties(guest_json_numeric_locale_setup PROPERTIES FIXTURES_SETUP json_numeric_locale)
         set_tests_properties(guest_json_numeric_locale PROPERTIES FIXTURES_REQUIRED json_numeric_locale
             ENVIRONMENT "LOCPATH=${numeric_locale_dir}")

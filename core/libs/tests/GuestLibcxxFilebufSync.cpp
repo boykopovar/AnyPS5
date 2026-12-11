@@ -722,8 +722,11 @@ void CheckSyncWithOverflow(const char* path) {
     RequireBytes(file, "ABxy");
 }
 
+const Codecvt* FailedImbueCodecvt = nullptr;
+
 int APS5_VABI FailedImbueSync(void* self) {
     auto* const buffer = static_cast<Filebuf*>(self);
+    FailedImbueCodecvt = buffer->codecvt;
     buffer->conversion.back() = std::byte{0x64};
     return -1;
 }
@@ -758,14 +761,17 @@ void CheckImbue() {
     char borrowed[16]{};
     Filebuf buffer{.methods = &methods, .external = borrowed, .externalSize = sizeof(borrowed), .noConversion = 1};
     MarkAreas(buffer, borrowed);
+    FailedImbueCodecvt = reinterpret_cast<const Codecvt*>(classicFacet);
     imbue(&buffer, classic);
-    Require(buffer.codecvt == reinterpret_cast<const Codecvt*>(classicFacet) && buffer.noConversion &&
+    Require(FailedImbueCodecvt == nullptr &&
+            buffer.codecvt == reinterpret_cast<const Codecvt*>(classicFacet) && buffer.noConversion &&
             buffer.getCurrent == borrowed + 1 && buffer.putCurrent == borrowed + 1 &&
             buffer.conversion.back() == std::byte{0x64},
             "synchronize before installing the real classic facet and preserve areas with the same conversion mode");
 
     imbue(&buffer, &converted);
-    Require(buffer.codecvt == reinterpret_cast<const Codecvt*>(&facet) && !buffer.noConversion && EmptyAreas(buffer) &&
+    Require(FailedImbueCodecvt == reinterpret_cast<const Codecvt*>(classicFacet) &&
+            buffer.codecvt == reinterpret_cast<const Codecvt*>(&facet) && !buffer.noConversion && EmptyAreas(buffer) &&
             buffer.internal == borrowed && buffer.internalSize == sizeof(borrowed) && !buffer.ownsInternal &&
             buffer.external && buffer.external != borrowed && buffer.externalSize == sizeof(borrowed) &&
             buffer.ownsExternal, "move borrowed raw storage to the internal side when conversion begins");
