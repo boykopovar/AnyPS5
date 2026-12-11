@@ -304,7 +304,7 @@ void DrawColor(AgcDriver::VulkanDevice& device, std::uint64_t address, VkExtent2
     DrawTriangle(device, extent, 0.0f, color, std::nullopt);
 }
 
-ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0) {
+ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, std::uintptr_t metadata = 0, bool useCache = false) {
     const auto& code = shaderImage2D ? Load2D : shape.type == TypeCube ? LoadCube : shape.type == Type2DArray ? LoadArray : Load2D;
     std::vector<std::uint32_t> userData(16, 0u);
     const auto out = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(output.data())), static_cast<std::uint32_t>((reinterpret_cast<std::uintptr_t>(output.data()) >> 32u) & 0xffffu), static_cast<std::uint32_t>(output.size_bytes()), 0x31016facu};
@@ -326,7 +326,7 @@ ShaderRecompiler::RecompileResult CompileLoad(AgcDriver::VulkanDevice& device, s
         device.Target(),
         {0, 0, 0, 128}
     };
-    request.useCache = false;
+    request.useCache = useCache;
     return ShaderRecompiler::Recompile(request);
 }
 
@@ -337,8 +337,8 @@ void DispatchLoad(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Recom
     device.WaitIdle();
 }
 
-void Load(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0) {
-    const auto result = CompileLoad(device, texels, shape, slice, output, shaderImage2D, row);
+void Load(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t slice, std::span<std::uint32_t> output, bool shaderImage2D = false, std::uint32_t row = 0, bool useCache = false) {
+    const auto result = CompileLoad(device, texels, shape, slice, output, shaderImage2D, row, 0, useCache);
     DispatchLoad(device, result, shape, output, shaderImage2D);
 }
 
@@ -376,10 +376,11 @@ void ReusedArrayCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     const Shape shape{Format32Float, 128, 128, Type2DArray, 2, Swizzle64KbZX};
     const auto first = CompileLoad(device, base, shape, 0, output);
     const auto second = CompileLoad(device, base, shape, 1, output);
-    const auto before = AgcDriver::Graphics::SharedResourceCache().Size();
+    auto& cache = AgcDriver::Graphics::SharedResourceCache();
+    cache.Clear();
     DispatchLoad(device, first, shape, output);
     Expect(output, Bits(DrawnDepth), "reused D32 array slice 0");
-    if (std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") == nullptr && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) Require(AgcDriver::Graphics::SharedResourceCache().Size() > before, "a dispatch over a depth plane copy did not enter the resource cache");
+    if (std::getenv("APS5_NO_PER_USE_TEXTURE_TEMPLATES") == nullptr && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) Require(cache.Size() != 0, "a dispatch over a depth plane copy did not enter the resource cache");
     DispatchLoad(device, second, shape, output);
     Expect(output, Bits(0.5f), "reused D32 array slice 1");
     DrawDepth(device, reinterpret_cast<std::uintptr_t>(base), {128, 128}, VK_FORMAT_D32_SFLOAT, 0.625f);
@@ -726,12 +727,19 @@ void FrameCopiesCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     }
     const Shape shape{Format32Float, extent.width, extent.height, Type2DArray, 2, Swizzle64KbZX};
     const auto sample = [&](std::size_t copy) {
-        Load(device, bases[copy], shape, 2, output);
+        Load(device, bases[copy], shape, 2, output, false, 0, true);
         Expect(output, Bits(expected[copy]), "D32 2D array " + std::to_string(copy) + " slice 2");
     };
     AgcDriver::Graphics::Recorder::CountPresent();
     AgcDriver::Graphics::Recorder::CountPresent();
     sample(0);
+    std::weak_ptr<AgcDriver::Graphics::Texture> evictedCopy;
+    {
+        const auto words = TextureDescriptor(bases[0], shape);
+        const auto texture = AgcDriver::Graphics::CachedSampledTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words);
+        Require(texture != nullptr && !texture->Released() && texture.use_count() >= 3, "the sampled depth plane copy is not held by both the copy cache and the resource cache");
+        evictedCopy = texture;
+    }
     sample(1);
     sample(0);
     sample(1);
@@ -739,15 +747,33 @@ void FrameCopiesCase(AgcDriver::VulkanDevice& device, GuestBlock& block, std::sp
     Require(kept == 2, std::to_string(kept) + " depth plane copies were kept after two copies over the 1 MiB budget were sampled in one present, expected both");
     const auto pair = AgcDriver::Graphics::DepthPlaneCopyBytes();
     Require(pair > budget && pair <= 2u * budget, "the two copies sampled in one present hold " + std::to_string(pair) + " bytes, the case needs more than the 1 MiB budget and no more than twice it");
+    {
+        const auto locked = evictedCopy.lock();
+        Require(locked != nullptr && !locked->Released(), "a depth plane copy still within twice the budget was marked released");
+    }
     sample(2);
     const auto capped = AgcDriver::Graphics::DepthPlaneCopyBytes();
     Require(capped <= 2u * budget, "the depth plane copies sampled in one present hold " + std::to_string(capped) + " bytes in " + std::to_string(AgcDriver::Graphics::DepthPlaneCopyCount()) + " copies, more than twice the 1 MiB budget");
     Require(AgcDriver::Graphics::DepthPlaneCopyCount() == 2, std::to_string(AgcDriver::Graphics::DepthPlaneCopyCount()) + " depth plane copies were kept after a third copy took the ones sampled in one present past twice the budget, expected the two most recently used");
+    Require(evictedCopy.expired(), "an evicted depth plane copy stayed alive in the resource cache instead of releasing its image");
+    std::weak_ptr<AgcDriver::Graphics::Texture> hitEvictedCopy;
+    {
+        const auto words = TextureDescriptor(bases[2], shape);
+        const auto texture = AgcDriver::Graphics::CachedSampledTexture(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), words);
+        Require(texture != nullptr && !texture->Released() && texture.use_count() >= 3, "the third depth plane copy is not held by both the copy cache and the resource cache");
+        hitEvictedCopy = texture;
+    }
     AgcDriver::Graphics::Recorder::CountPresent();
     AgcDriver::Graphics::Recorder::CountPresent();
+    const auto cachedBeforeHit = AgcDriver::Graphics::SharedResourceCache().Size();
+    AgcDriver::Graphics::Texture::TakeReuseLookupCounts();
     sample(1);
+    const auto hitCounts = AgcDriver::Graphics::Texture::TakeReuseLookupCounts();
+    Require(hitCounts.held == 1 && hitCounts.changed == 0, "the cache-hit depth plane eviction check did not reuse the cached resource set (" + std::to_string(hitCounts.held) + " held, " + std::to_string(hitCounts.changed) + " changed)");
     const auto left = AgcDriver::Graphics::DepthPlaneCopyCount();
     Require(left == 1, std::to_string(left) + " depth plane copies were kept two presents after the other copy was last sampled, expected only the newest");
+    Require(hitEvictedCopy.expired(), "a depth plane copy evicted during a resource cache hit stayed alive in the resource cache");
+    Require(AgcDriver::Graphics::SharedResourceCache().Size() < cachedBeforeHit, "the resource cache did not drop the entry holding the depth plane copy evicted on a cache hit");
 }
 
 void ExpectRefusal(AgcDriver::VulkanDevice& device, GuestBlock& block, std::size_t offset, const Shape& shape, std::uint32_t baseArray, const std::string& expected, const std::string& what) {
