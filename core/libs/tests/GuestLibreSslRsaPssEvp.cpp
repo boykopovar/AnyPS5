@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <stdexcept>
 #include <vector>
 
 static void Require(bool condition, std::source_location where = std::source_location::current()) {
@@ -100,6 +101,18 @@ int main() {
     Require(VerifyPss(pkey, otherMessage.data(), otherMessage.size(), kSignature, sizeof(kSignature), SaltLength) != 1);
 
     Require(VerifyPss(pkey, kMessage, sizeof(kMessage), kSignature, sizeof(kSignature), SaltLength + 1) != 1);
+
+    if constexpr (sizeof(std::size_t) > 4) {
+        Require(VerifyPss(pkey, kMessage, sizeof(kMessage), kSignature, (std::size_t{1} << 32) + sizeof(kSignature), SaltLength) != 1);
+    }
+
+    bool rejected = false;
+    try {
+        VerifyPss(pkey, kMessage, sizeof(kMessage), reinterpret_cast<const unsigned char*>(1), sizeof(kSignature), SaltLength);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    Require(rejected);
 
     TestControlValidation(pkey);
 

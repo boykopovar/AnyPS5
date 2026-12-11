@@ -311,7 +311,14 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
         if (method.padding == PaddingPss) {
             const int digestSize = EVP_MD_size_nid_postfix(&*digest);
             if (digestSize < 0 || dataLength != static_cast<std::size_t>(digestSize) || !SetupTemporaryBuffer(method, *rsa, "pkey_rsa_verify")) return -1;
-            const int recovered = RSA_public_decrypt_nid_postfix(static_cast<int>(signatureLength), signature, method.buffer, rsa, PaddingNone);
+            if (signatureLength > static_cast<std::size_t>(std::numeric_limits<int>::max())) return 0;
+            std::vector<unsigned char> signatureCopy;
+            const unsigned char* decryptSignature = signature;
+            if (modulusSize > 0 && signatureLength > 0 && signatureLength <= static_cast<std::size_t>(modulusSize)) {
+                CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_DigestVerifyFinal: unreadable signature");
+                decryptSignature = signatureCopy.data();
+            }
+            const int recovered = RSA_public_decrypt_nid_postfix(static_cast<int>(signatureLength), decryptSignature, method.buffer, rsa, PaddingNone);
             return recovered <= 0 ? 0 : RSA_verify_PKCS1_PSS_nid_postfix(rsa, data, &*digest, method.buffer, method.saltLength);
         }
         if (method.padding != PaddingX931) return -1;
