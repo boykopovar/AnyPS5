@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 
 namespace Hmd2 {
 
@@ -91,7 +92,7 @@ std::uint8_t allowPositionalReprojection = 0;
 
 std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
     std::lock_guard lock(stateMutex);
-    if (initialized) NotImplemented_nid_no_patch(name);
+    if (initialized) throw std::logic_error(std::string(name) + ": libSceHmd2 never initializes, as sceHmd2Initialize always fails");
     return answer;
 }
 
