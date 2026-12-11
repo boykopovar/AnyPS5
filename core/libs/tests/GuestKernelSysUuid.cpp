@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -25,11 +26,11 @@ int Error() {
 }
 
 std::uint64_t Timestamp(const GuestUuid& uuid) {
-    return (static_cast<std::uint64_t>(uuid.timeHiAndVersion & 0x0fff) << 48) | (static_cast<std::uint64_t>(uuid.timeMid) << 32) | uuid.timeLow;
+    return (static_cast<std::uint64_t>(uuid.time_hi_and_version & 0x0fff) << 48) | (static_cast<std::uint64_t>(uuid.time_mid) << 32) | uuid.time_low;
 }
 
 std::uint16_t Sequence(const GuestUuid& uuid) {
-    return static_cast<std::uint16_t>(((uuid.clockSeqHiAndReserved & 0x3f) << 8) | uuid.clockSeqLow);
+    return static_cast<std::uint16_t>(((uuid.clock_seq_hi_and_reserved & 0x3f) << 8) | uuid.clock_seq_low);
 }
 
 }
@@ -44,8 +45,8 @@ int main() {
     Require(uuidgen_nid_postfix(first.data(), static_cast<int>(first.size())) == 0);
     Require(uuidgen_nid_postfix(second.data(), static_cast<int>(second.size())) == 0);
     for (const auto& uuid : first) {
-        Require((uuid.timeHiAndVersion >> 12) == 1);
-        Require((uuid.clockSeqHiAndReserved & 0xc0) == 0x80);
+        Require((uuid.time_hi_and_version >> 12) == 1);
+        Require((uuid.clock_seq_hi_and_reserved & 0xc0) == 0x80);
         Require((uuid.node[0] & 0x01) == 0);
         Require(std::memcmp(uuid.node, first[0].node, sizeof(uuid.node)) == 0);
         Require(Sequence(uuid) == Sequence(first[0]));
@@ -84,4 +85,46 @@ int main() {
     Require((versionSeven[6] >> 4) == 7 && (versionSeven[8] & 0xc0) == 0x80);
     Require((otherVersionSeven[6] >> 4) == 7 && (otherVersionSeven[8] & 0xc0) == 0x80);
     Require(std::memcmp(&versionSeven[6], &otherVersionSeven[6], 10) != 0);
+
+    GuestUuid created{};
+    std::uint32_t createStatus = 99;
+    *__error_nid_postfix() = 17;
+    uuid_create_nid_postfix(&created, &createStatus);
+    Require(createStatus == 0);
+    Require(*__error_nid_postfix() == 17);
+    Require((created.time_hi_and_version >> 12) == 1);
+    Require((created.clock_seq_hi_and_reserved & 0xc0) == 0x80);
+    Require((created.node[0] & 0x01) == 0);
+    Require(std::memcmp(created.node, first[0].node, sizeof(first[0].node)) == 0);
+
+    GuestUuid createdNoStatus{};
+    uuid_create_nid_postfix(&createdNoStatus, nullptr);
+    Require((createdNoStatus.time_hi_and_version >> 12) == 1);
+    Require((createdNoStatus.clock_seq_hi_and_reserved & 0xc0) == 0x80);
+    Require(std::memcmp(createdNoStatus.node, first[0].node, sizeof(first[0].node)) == 0);
+    const bool createdLater = Timestamp(createdNoStatus) > Timestamp(created) && Sequence(createdNoStatus) == Sequence(created);
+    const bool createdBumped = Timestamp(createdNoStatus) <= Timestamp(created) && Sequence(createdNoStatus) == ((Sequence(created) + 1) & 0x3fff);
+    Require(createdLater || createdBumped);
+
+    createStatus = 88;
+    *__error_nid_postfix() = 0;
+    uuid_create_nid_postfix(nullptr, &createStatus);
+    Require(createStatus == 0);
+    Require(Error() == 14);
+
+    createStatus = 77;
+    *__error_nid_postfix() = 0;
+    uuid_create_nid_postfix(reinterpret_cast<GuestUuid*>(0x10), &createStatus);
+    Require(createStatus == 0);
+    Require(Error() == 14);
+
+    *__error_nid_postfix() = 29;
+    bool statusFaulted = false;
+    try {
+        uuid_create_nid_postfix(&created, reinterpret_cast<std::uint32_t*>(0x10));
+    } catch (const std::runtime_error&) {
+        statusFaulted = true;
+    }
+    Require(statusFaulted);
+    Require(Error() == 29);
 }

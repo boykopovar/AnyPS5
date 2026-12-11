@@ -77,6 +77,12 @@ void CheckReference(int rate, int channels) {
                 std::abort();
             }
             Require(actual.front() == 12345 && std::all_of(actual.begin() + count + 1, actual.end(), [](auto value) { return value == 12345; }));
+            std::array<std::int16_t, 11520> concealedExpected{};
+            Require(opus_decode(reference, nullptr, 0, concealedExpected.data(), samples, 0) == samples);
+            actual.fill(12345);
+            Require(sceOpusDecDecode(state.data(), nullptr, 0, actual.data() + 1, count * 2 + 1) == count * 2);
+            Require(actual.front() == 12345 && std::all_of(actual.begin() + count + 1, actual.end(), [](auto value) { return value == 12345; }));
+            Require(std::equal(concealedExpected.begin(), concealedExpected.begin() + count, actual.begin() + 1));
             offset += bytes + 2;
         }
     }
@@ -131,7 +137,7 @@ int main() {
     Require(std::all_of(pcm.begin(), pcm.end(), [](auto value) { return value == 12345; }));
     const std::uint8_t malformed[] = {0x7f};
     RequireThrows([&] { sceOpusDecDecode(state.data(), malformed, 1, pcm.data() + 1, 3840); });
-    RequireThrows([&] { sceOpusDecDecode(state.data(), nullptr, 0, pcm.data() + 1, 3840); });
+    RequireThrows([&] { sceOpusDecDecode(state.data(), nullptr, 0, pcm.data() + 1, 479); });
     Require(std::all_of(pcm.begin(), pcm.end(), [](auto value) { return value == 12345; }));
     std::size_t offset = 0;
     for (int frame = 0; frame < 3; ++frame) {
@@ -141,6 +147,39 @@ int main() {
         Require(pcm.front() == 12345 && pcm.back() == 12345);
         Require(sceOpusDecDecode(otherState.data(), packet, bytes, reference.data() + 1, 3840) == 3840);
         Require(std::equal(pcm.begin() + 1, pcm.end() - 1, reference.begin() + 1));
+        if (frame == 0) {
+            std::array<std::uint8_t, 640> plcState{};
+            Require(sceOpusDecCreateEx(&context, plcState.data(), 48000, 2) == 0);
+            Require(sceOpusDecDecode(plcState.data(), packet, bytes, pcm.data() + 1, 3840) == 3840);
+            pcm.fill(12345);
+            Require(sceOpusDecDecode(plcState.data(), nullptr, 0, pcm.data() + 1, 3841) == 3840);
+            Require(pcm.front() == 12345 && pcm.back() == 12345);
+            Require(std::any_of(pcm.begin() + 1, pcm.end() - 1, [](auto value) { return value != 12345; }));
+            Require(sceOpusDecDestroy(plcState.data()) == 0);
+            std::array<std::uint8_t, 640> widePlcState{};
+            Require(sceOpusDecCreateEx(&context, widePlcState.data(), 48000, 2) == 0);
+            std::array<std::int16_t, 11522> wide{};
+            wide.fill(12345);
+            Require(sceOpusDecDecode(widePlcState.data(), packet, bytes, wide.data() + 1, 3840) == 3840);
+            int referenceError = OPUS_OK;
+            auto* concealReference = opus_decoder_create(48000, 2, &referenceError);
+            Require(concealReference && referenceError == OPUS_OK);
+            std::array<std::int16_t, 1920> warm{}, concealedExpected{};
+            Require(opus_decode(concealReference, packet, bytes, warm.data(), 960, 0) == 960);
+            Require(opus_decode(concealReference, nullptr, 0, concealedExpected.data(), 960, 0) == 960);
+            wide.fill(12345);
+            Require(sceOpusDecDecode(widePlcState.data(), nullptr, 0, wide.data() + 1, 23040) == 3840);
+            Require(wide.front() == 12345 && std::all_of(wide.begin() + 1921, wide.end(), [](auto value) { return value == 12345; }));
+            Require(std::equal(concealedExpected.begin(), concealedExpected.end(), wide.begin() + 1));
+            wide.fill(12345);
+            Require(sceOpusDecDecode(widePlcState.data(), nullptr, 0, wide.data() + 1, 3839) == 3360);
+            Require(wide.front() == 12345 && std::all_of(wide.begin() + 1681, wide.end(), [](auto value) { return value == 12345; }));
+            std::array<std::int16_t, 1680> shortExpected{};
+            Require(opus_decode(concealReference, nullptr, 0, shortExpected.data(), 840, 0) == 840);
+            Require(std::equal(shortExpected.begin(), shortExpected.end(), wide.begin() + 1));
+            opus_decoder_destroy(concealReference);
+            Require(sceOpusDecDestroy(widePlcState.data()) == 0);
+        }
         if (frame == 1) {
             Require(sceOpusDecCreateEx(&context, unsupported.data(), 48000, 2) == 0);
             std::array<std::int16_t, 1920> fresh{};
@@ -223,26 +262,44 @@ int main() {
     std::array<std::uint8_t, 0x100> fakeState{};
     Require(sceOpusDecGetAjmContext(nullptr, &untouchedValue) == static_cast<int>(0x81740000));
     Require(sceOpusDecGetAjmContext(fakeState.data(), nullptr) == 0);
-    Require(libSceOpusDecUnknown_gMazl3u8Y40_nid_no_patch(nullptr, &untouchedValue) == static_cast<int>(0x81740000));
-    Require(libSceOpusDecUnknown_gMazl3u8Y40_nid_no_patch(fakeState.data(), nullptr) == 0);
+    Require(sceOpusMultistreamDecGetAjmContext(nullptr, &untouchedValue) == static_cast<int>(0x81740000));
+    Require(sceOpusMultistreamDecGetAjmContext(fakeState.data(), nullptr) == 0);
     Require(untouchedValue == 0x5a5a5a5a);
-    Require(libSceOpusDecUnknown_jXVNwfmd1II_nid_no_patch(nullptr) == static_cast<int>(0x8174000d));
+    Require(sceOpusMultistreamDecInitialize(nullptr) == static_cast<int>(0x8174000d));
+    errno = 71;
+    Require(sceOpusMultistreamDecInitialize(reinterpret_cast<std::uint32_t*>(0x10)) == static_cast<int>(0x8174000d));
+    Require(errno == 71);
+    std::uint32_t multistreamContext = 0x5a5a5a5a;
+    Require(sceOpusMultistreamDecInitialize(&multistreamContext) == 0);
+    Require(multistreamContext != 0x5a5a5a5a);
+    RequireThrows([&] { sceOpusMultistreamDecInitialize(&multistreamContext); });
+    Require(sceOpusMultistreamDecTerminate(&multistreamContext) == 0);
+    RequireThrows([&] { sceOpusMultistreamDecTerminate(&multistreamContext); });
+    RequireThrows([&] { sceOpusMultistreamDecTerminate(nullptr); });
+    RequireThrows([&] { sceOpusMultistreamDecTerminate(reinterpret_cast<const std::uint32_t*>(0x10)); });
+    std::uint32_t liveContext = 0;
+    Require(sceOpusDecInitialize(&liveContext) == 0);
+    std::array<std::uint8_t, 640> liveState{};
+    Require(sceOpusDecCreateEx(&liveContext, liveState.data(), 48000, 2) == 0);
+    RequireThrows([&] { sceOpusDecTerminate(&liveContext); });
+    Require(sceOpusDecDestroy(liveState.data()) == 0);
+    Require(sceOpusDecTerminate(&liveContext) == 0);
 
     constexpr int sizeArgument = static_cast<int>(0x81740003);
     constexpr int secondArgument = static_cast<int>(0x81740016);
     constexpr int thirdArgument = static_cast<int>(0x81740017);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(0, 1, 0) == sizeArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(13, 1, 0) == sizeArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(-1, 1, 0) == sizeArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(1, 0, 0) == secondArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(1, 13, 0) == secondArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(0, 0, 0) == sizeArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(2, 1, 2) == thirdArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(2, 1, -1) == thirdArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(12, 7, 6) == sizeArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(12, 12, 1) == sizeArgument);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(1, 1, 0) == 0x290);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(1, 1, 1) == 0x290);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(12, 6, 6) == 0x290);
-    Require(libSceOpusDecUnknown_ark0tPj4meI_nid_no_patch(12, 12, 0) == 0x290);
+    Require(sceOpusMultistreamDecGetSize(0, 1, 0) == sizeArgument);
+    Require(sceOpusMultistreamDecGetSize(13, 1, 0) == sizeArgument);
+    Require(sceOpusMultistreamDecGetSize(-1, 1, 0) == sizeArgument);
+    Require(sceOpusMultistreamDecGetSize(1, 0, 0) == secondArgument);
+    Require(sceOpusMultistreamDecGetSize(1, 13, 0) == secondArgument);
+    Require(sceOpusMultistreamDecGetSize(0, 0, 0) == sizeArgument);
+    Require(sceOpusMultistreamDecGetSize(2, 1, 2) == thirdArgument);
+    Require(sceOpusMultistreamDecGetSize(2, 1, -1) == thirdArgument);
+    Require(sceOpusMultistreamDecGetSize(12, 7, 6) == sizeArgument);
+    Require(sceOpusMultistreamDecGetSize(12, 12, 1) == sizeArgument);
+    Require(sceOpusMultistreamDecGetSize(1, 1, 0) == 0x290);
+    Require(sceOpusMultistreamDecGetSize(1, 1, 1) == 0x290);
+    Require(sceOpusMultistreamDecGetSize(12, 6, 6) == 0x290);
+    Require(sceOpusMultistreamDecGetSize(12, 12, 0) == 0x290);
 }

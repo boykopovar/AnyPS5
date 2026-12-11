@@ -5,8 +5,11 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 REGISTRATION_SPEC = importlib.util.spec_from_file_location("check_test_registration", Path(__file__).with_name("check_test_registration.py"))
@@ -17,32 +20,53 @@ FULL = re.compile(r"^CMakeLists\.txt$|^core/libs/CMakeLists\.txt$|^\.github/work
                   r"|^3rdparty/|^cmake/|^\.gitmodules$|^tools/select_tests\.py$")
 LOCAL = re.compile(r"(^|/)CMakeLists\.txt$|\.cmake$")
 BATCH = 20000
+CTEST_INDEX_PREFIX = "0,0,0,"
+
+
+def read_cmake_cache(path):
+    cache = {}
+    for line in (Path(path) / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
+        name, _, value = line.partition("=")
+        cache[name.partition(":")[0]] = value
+    return cache
+
+
+def ctest_program(cache):
+    configured = cache.get("CMAKE_CTEST_COMMAND")
+    return (shutil.which(configured) if configured else None) or "ctest"
 
 
 class Build:
     def __init__(self, path):
-        cache = {}
-        for line in (Path(path) / "CMakeCache.txt").read_text(encoding="utf-8-sig").splitlines():
-            name, _, value = line.partition("=")
-            cache[name.partition(":")[0]] = value
+        cache = read_cmake_cache(path)
         self.path = os.path.normpath(cache["CMAKE_CACHEFILE_DIR"])
         self.source = os.path.normpath(cache["CMAKE_HOME_DIRECTORY"])
+        try:
+            same_directory = os.path.samefile(path, self.path)
+        except FileNotFoundError:
+            same_directory = False
+        if not same_directory:
+            raise ValueError(f"CMake cache belongs to {self.path}; configure this directory first")
         self.program = cache.get("CMAKE_MAKE_PROGRAM") or "ninja"
+        self.ctest = ctest_program(cache)
         self.encoding = "utf-8"
         if sys.platform == "win32":
-            codepage = self.run("-t", "wincodepage").strip()
+            try:
+                codepage = self.run("-t", "wincodepage", errors="replace").strip()
+            except subprocess.CalledProcessError as error:
+                detail = (error.stderr or "").strip() or error
+                raise ValueError(f"{self.program} -t wincodepage failed; select_tests needs a build directory generated for Ninja 1.11 or newer: {detail}") from error
             self.encoding = {"Build file encoding: UTF-8": "utf-8", "Build file encoding: ANSI": "mbcs"}[codepage]
 
-    def run(self, *args):
+    def run(self, *args, errors="strict"):
         return subprocess.run([self.program, "-C", self.path, *args], capture_output=True, text=True,
-                              encoding=self.encoding, check=True).stdout
+                              encoding=self.encoding, errors=errors, check=True).stdout
 
     def absolute(self, path):
         absolute = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.path, path))
-        for root in (self.path, self.source):
-            real = real_path(root)
-            if inside(absolute, real) and not inside(absolute, root):
-                return root.rstrip(os.sep) + absolute[len(real.rstrip(os.sep)):]
+        for root in sorted((self.path, self.source), key=len, reverse=True):
+            if inside(absolute, root):
+                return real_path(root).rstrip(os.sep) + absolute[len(root.rstrip(os.sep)):]
         return absolute
 
     def key(self, path):
@@ -50,9 +74,12 @@ class Build:
 
     def repo(self, path):
         absolute = self.absolute(path)
-        if inside(absolute, self.path) or not inside(absolute, self.source):
+        source, build = real_path(self.source), real_path(self.path)
+        if not inside(absolute, source):
             return None
-        return relative(absolute, self.source)
+        if inside(build, source) and inside(absolute, build):
+            return None
+        return relative(absolute, source)
 
     def query(self, targets):
         found = {}
@@ -72,9 +99,10 @@ class Build:
         return found
 
     def walk(self, roots):
+        built = {line.rpartition(": ")[0] for line in self.run("-t", "targets", "all").splitlines()}
         nodes, todo = {}, list(roots)
         while todo:
-            batch = sorted({t for t in todo if t not in nodes})
+            batch = sorted({t for t in todo if t not in nodes and t in built})
             if not batch:
                 break
             nodes.update(self.query(batch))
@@ -96,8 +124,7 @@ class Build:
         return [path for path in paths if path in built]
 
     def tests(self, *arguments):
-        listing = json.loads(subprocess.run(["ctest", "--test-dir", self.path, "--show-only=json-v1", *arguments],
-                                            capture_output=True, text=True, check=True).stdout)
+        listing = ctest_listing([self.ctest, "--test-dir", self.path], *arguments)
         missing = {test["name"] for test in listing["tests"] if not test.get("command")}
         if missing:
             commands = self.test_commands(missing)
@@ -133,13 +160,40 @@ class Build:
 
     def output(self, path):
         absolute = self.absolute(path)
-        if not inside(absolute, self.path):
+        build = real_path(self.path)
+        if not inside(absolute, build):
             return None
-        return relative(absolute, self.path)
+        return relative(absolute, build)
 
     def target(self, test):
         command = test.get("command") or []
-        return self.output(command[0]) if command else None
+        if not command:
+            return None
+        if command[1:3] != ["-E", "env"] or Path(command[0]).stem.casefold() != "cmake":
+            return self.output(command[0])
+        arguments = iter(command[3:])
+        for part in arguments:
+            if part == "--":
+                executable = next(arguments, "")
+                break
+            if part == "--modify":
+                next(arguments, None)
+            elif part.startswith("--unset="):
+                continue
+            elif part.startswith("-"):
+                return None
+            elif "=" not in part:
+                executable = part
+                break
+        else:
+            return None
+        if not os.path.isabs(executable):
+            if not os.path.dirname(executable) or os.path.splitdrive(executable)[0]:
+                return None
+            directory = next((prop["value"] for prop in test.get("properties", ())
+                              if prop["name"] == "WORKING_DIRECTORY"), self.path)
+            executable = os.path.join(directory, executable)
+        return self.output(executable)
 
 
 @functools.lru_cache(maxsize=None)
@@ -169,7 +223,7 @@ def changed_paths(path):
     if b"\0" in data:
         return [name for name in data.decode("utf-8").split("\0") if name]
     text = data.decode("utf-8-sig")
-    return [line.strip() for line in text.splitlines() if line.strip()]
+    return [line for line in re.split(r"\r\n?|\n", text) if line]
 
 
 def dependency_path(data, base):
@@ -205,9 +259,18 @@ def chunks(names):
         yield batch
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate test graph JSON key {key!r}")
+        result[key] = value
+    return result
+
+
 def load_graph(path):
     try:
-        graph = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        graph = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_json_object)
     except RecursionError as error:
         raise ValueError(f"{path}: test graph is nested too deeply") from error
     if not isinstance(graph, dict) or not isinstance(graph.get("tests"), dict) or not isinstance(graph.get("closures"), dict):
@@ -286,13 +349,17 @@ def select(graph, changed, reasons=None):
     known = set().union(*closures.values(), *(t["arguments"] for t in tests.values()))
     files = set(changed)
     dirs = tuple(f.rpartition("/")[0] + "/" for f in changed if "/" in f and (LOCAL.search(f) or f not in known))
+    affected = {target for target, scope in closures.items()
+                if not files.isdisjoint(scope) or (dirs and any(path.startswith(dirs) for path in scope))}
     picked = set()
     for name, test in tests.items():
-        scope = closures.get(test["target"], set()) | set(test["arguments"])
-        if (test["target"] is None or files & set(test["registered"]) or files & scope
-                or any(f.startswith(dirs) for f in scope | set(test["registered"]))):
+        arguments, registered = set(test["arguments"]), set(test["registered"])
+        if (test["target"] is None or test["target"] in affected
+                or not files.isdisjoint(registered) or not files.isdisjoint(arguments)
+                or (dirs and any(path.startswith(dirs) for path in arguments | registered))):
             picked.add(name)
             if reasons is not None:
+                scope = closures.get(test["target"], set()) | arguments
                 reasons[name] = (["no build executable"] if test["target"] is None else [])
                 reasons[name] += ["input: " + path for path in sorted(files & scope)]
                 reasons[name] += ["registration: " + path for path in sorted(files & set(test["registered"]))]
@@ -326,25 +393,103 @@ def select(graph, changed, reasons=None):
     return picked, []
 
 
+def ctest_listing(command, *arguments):
+    return json.loads(subprocess.run([*command, "--show-only=json-v1", *arguments],
+                                     capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+
+
+@contextmanager
+def ctest_index_file(indices):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "indices.txt"
+        path.write_text(indices + "\n", encoding="utf-8")
+        yield str(path)
+
+
+def disabled(test):
+    return any(p.get("name") == "DISABLED" and p.get("value") is True for p in test.get("properties") or [])
+
+
 def plan(build, graph, picked):
     _, listed = build.tests()
-    run = [i for i, t in enumerate(listed, 1) if t["name"] in picked or t["name"] not in graph["tests"]]
-    if not run:
+    indices = [i for i, t in enumerate(listed, 1)
+               if not disabled(t) and (t["name"] in picked or t["name"] not in graph["tests"])]
+    if not indices:
         skip = {build.target(t) for t in listed} - {None}
-        return [], [t for t in build.leaves() if t not in skip], len(listed)
-    _, selected = build.tests("-I", "0,0,0," + ",".join(map(str, run)))
+        return {}, [t for t in build.leaves() if t not in skip], len(listed)
+    with ctest_index_file(CTEST_INDEX_PREFIX + ",".join(map(str, indices))) as index_file:
+        _, selected = build.tests("-I", index_file)
     names = {t["name"] for t in selected}
-    run = [i for i, t in enumerate(listed, 1) if t["name"] in names]
+    run = {i: t["name"] for i, t in enumerate(listed, 1) if t["name"] in names}
     if any(not t.get("command") for t in listed if t["name"] in names):
         return run, build.leaves(), len(listed)
-    keep = {build.output(a) for t in listed if t["name"] in names for a in paths(t.get("command") or [])}
+    kept_tests = [t for t in listed if t["name"] in names]
+    keep = {build.target(t) for t in kept_tests}
+    keep.update(build.output(a) for t in kept_tests for a in paths(t.get("command") or []))
     skip = {build.target(t) for t in listed if t["name"] not in names} - keep - {None}
     targets = [t for t in build.leaves() if t not in skip]
     return run, targets + build.outputs(sorted(keep - set(targets) - {None})), len(listed)
 
 
+def read_test_selection(path):
+    text = path.read_text(encoding="utf-8-sig")
+    if text.strip() == CTEST_INDEX_PREFIX:
+        return {}
+    selection = json.loads(text)
+    if not isinstance(selection, dict) or any(
+            not re.fullmatch("[1-9][0-9]*", index) or not isinstance(name, str)
+            for index, name in selection.items()):
+        raise ValueError("invalid test selection")
+    return selection
+
+
 def escape(name):
     return name.replace("$", "$$").replace(":", "$:").replace(" ", "$ ")
+
+
+def ctest_failed_indices(command):
+    listing = subprocess.run(
+        [*command, "--show-only=human", "--rerun-failed", "-FA", ".*"],
+        capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    indices = re.findall(r"^  Test +# *([1-9][0-9]*): ", listing, re.MULTILINE)
+    total = re.search(r"^Total Tests: *([0-9]+)\s*\Z", listing, re.MULTILINE)
+    if total is None or len(indices) != int(total[1]) or len(set(indices)) != len(indices):
+        raise ValueError("could not read test indices from the CTest rerun listing")
+    return set(indices)
+
+
+def ctest_rerun_arguments(arguments):
+    selectors = argparse.ArgumentParser(prog="select_tests.py ctest", add_help=False, allow_abbrev=False)
+    selectors.add_argument("--rerun-failed", action="store_true")
+    value_options = (
+        ("-L", "--label-regex"),
+        ("-LE", "--label-exclude"),
+        ("-R", "--tests-regex"),
+        ("-E", "--exclude-regex"),
+        ("-I", "--tests-information"),
+        ("--tests-from-file",),
+        ("--exclude-from-file",),
+    )
+    for names in value_options:
+        selectors.add_argument(*names)
+    selectors.add_argument("-U", "--union", nargs="?")
+    value_flags = {name for names in value_options for name in names}
+    tokens = iter(arguments)
+    normalized = []
+    for argument in tokens:
+        if argument in value_flags:
+            value = next(tokens, None)
+            if value is not None:
+                argument = f"{argument}={value}"
+        normalized.append(argument)
+    selectors.add_argument("--preset", action="append", default=[])
+    selectors.add_argument("-C", "--build-config", action="append", default=[])
+    settings, remaining = selectors.parse_known_args(normalized)
+    preset_args = [f"--preset={name}" for name in settings.preset]
+    config_args = [arg for config in settings.build_config for arg in ("-C", config)]
+    index_only_selection = ["-U", "1", "-R", ".*", "-E", ".*"] if preset_args else []
+    registry_args = [*preset_args, *config_args, *index_only_selection]
+    return [*remaining, *registry_args], registry_args
 
 
 def main(argv=None):
@@ -356,13 +501,16 @@ def main(argv=None):
     d = sub.add_parser("dump", help="write the test graph of a built tree")
     d.add_argument("build")
     d.add_argument("graph")
-    s = sub.add_parser("select", help="write a ninja file and a ctest index list for a configured tree")
+    s = sub.add_parser("select", help="write a ninja file and a ctest selection for a configured tree")
     s.add_argument("build")
     s.add_argument("graph")
     s.add_argument("changed", help="file with newline-separated or Git -z NUL-separated changed paths")
     e = sub.add_parser("explain", help="explain saved-graph selections without a configured build; CTest may add fixtures")
     e.add_argument("graph", type=Path)
     e.add_argument("changed", type=Path, help="file with newline-separated or Git -z NUL-separated changed paths")
+    t = sub.add_parser("targets", help="print the build outputs that the tests matching a ctest regular expression, and the fixtures ctest adds to them, run")
+    t.add_argument("build")
+    t.add_argument("regex", help="ctest -R regular expression")
     c = sub.add_parser("ctest", help="run ctest on a tree, limited to the selected tests if select wrote any")
     c.add_argument("build")
     c.add_argument("arguments", nargs=argparse.REMAINDER, help="ctest arguments")
@@ -370,10 +518,50 @@ def main(argv=None):
     if args.command == "ctest":
         selected = Path(args.build, "select.tests")
         try:
-            extra = ["-I", selected.read_text(encoding="utf-8-sig").strip()] if selected.exists() else []
-        except (OSError, UnicodeDecodeError) as error:
-            parser.error(f"{selected}: {error}")
-        return subprocess.run(["ctest", "--test-dir", args.build, *args.arguments, *extra]).returncode
+            cache = read_cmake_cache(args.build)
+        except (OSError, UnicodeDecodeError):
+            cache = {}
+        command = [ctest_program(cache), "--test-dir", args.build]
+        try:
+            selection = read_test_selection(selected)
+        except FileNotFoundError:
+            selection = None
+        except (OSError, ValueError, RecursionError) as error:
+            parser.error(f"{selected}: {error}. Run select again to regenerate the test selection")
+        if not shutil.which(command[0]):
+            parser.error(f"ctest not found: {command[0]}")
+        if selection is None:
+            return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
+        arguments = args.arguments
+        rerun_failed = "--rerun-failed" in arguments
+        registry_args = []
+        if rerun_failed:
+            arguments, registry_args = ctest_rerun_arguments(arguments)
+        indices = CTEST_INDEX_PREFIX + ",".join(selection)
+        with ctest_index_file(indices) as index_file:
+            if selection:
+                try:
+                    listing = ctest_listing(command, "-I", index_file)
+                    names = [test["name"] for test in listing["tests"]]
+                    if collections.Counter(names) != collections.Counter(selection.values()):
+                        parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
+                    if registry_args:
+                        registry = ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file)
+                        expected = [selection[index] for index in sorted(selection, key=int)]
+                        if [test["name"] for test in registry["tests"]] != expected:
+                            parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
+                    if rerun_failed:
+                        failed_indices = ctest_failed_indices(command)
+                        selection = {index: name for index, name in selection.items() if index in failed_indices}
+                except subprocess.CalledProcessError as error:
+                    parser.error(error.stderr.strip() or str(error))
+                except (ValueError, RecursionError) as error:
+                    parser.error(f"could not read the CTest test listing: {error}")
+            if rerun_failed:
+                Path(index_file).write_text(CTEST_INDEX_PREFIX + ",".join(selection) + "\n", encoding="utf-8")
+            if selection:
+                command.append("--no-tests=error")
+            return subprocess.run([*command, *arguments, "-I", index_file]).returncode
     if args.command == "explain":
         try:
             graph = load_graph(args.graph)
@@ -388,8 +576,24 @@ def main(argv=None):
         return 0
     try:
         build = Build(args.build)
-    except (OSError, KeyError) as error:
+    except (OSError, KeyError, ValueError) as error:
         parser.error(f"{args.build}: not a configured CMake build directory ({error})")
+    if args.command == "targets":
+        try:
+            _, listed = build.tests("-R", args.regex)
+        except json.JSONDecodeError as error:
+            marker = "RegularExpression::compile():"
+            _, found, tail = error.doc.partition(marker)
+            diagnostic = marker + tail.partition("\n")[0] if found else str(error)
+            parser.error(f"ctest -R {args.regex}: {diagnostic}")
+        if not listed:
+            parser.error(f"no test matches {args.regex}")
+        wanted = {build.target(test) for test in listed}
+        wanted.update(build.output(path) for test in listed for path in paths(test.get("command") or []))
+        wanted.discard(None)
+        for target in build.outputs(sorted(wanted)):
+            print(target)
+        return 0
     if args.command == "dump":
         dump(build, args.graph)
         return 0
@@ -410,7 +614,7 @@ def main(argv=None):
     run, targets, total = plan(build, graph, picked)
     Path(build.path, "select.ninja").write_text("include build.ninja\nbuild selected: phony "
                                                 + " ".join(escape(t) for t in targets) + "\n", encoding=build.encoding)
-    Path(build.path, "select.tests").write_text("0,0,0," + ",".join(map(str, run)) + "\n", encoding="utf-8")
+    Path(build.path, "select.tests").write_text(json.dumps(run) + "\n", encoding="utf-8")
     print(f"selected {len(run)}/{total} tests, {len(targets)} build targets")
     return 0
 

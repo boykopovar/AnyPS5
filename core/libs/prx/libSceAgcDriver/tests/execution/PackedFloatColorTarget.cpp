@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -31,6 +32,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -46,6 +48,7 @@ constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Float11_11_10Info = 0x4171cu;
 constexpr std::uint32_t StandardOrderInfo = Float11_11_10Info & ~0x1800u;
+constexpr std::uint32_t RoundModeBit = 0x40000u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t LinearAttrib3 = 0x09000000u;
 constexpr std::uint32_t Float32Export = 9;
@@ -59,15 +62,12 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 64> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 96> Programs{};
 std::size_t programCount = 0;
 
 std::uint32_t SmallFloat(float value, std::uint32_t mantissaBits) {
     const std::uint32_t infinity = 0x1fu << mantissaBits;
-    if (std::isnan(value)) {
-        const auto top = (std::bit_cast<std::uint32_t>(value) & 0x7fffffu) >> (23u - mantissaBits);
-        return infinity | (top == 0u ? 1u : top);
-    }
+    if (std::isnan(value)) return infinity | (1u << (mantissaBits - 1u));
     if (!(value > 0.0f)) return 0;
     if (std::isinf(value)) return infinity;
     const double magnitude = value;
@@ -172,21 +172,21 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3, bool standardOrder) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t attrib3, bool standardOrder, bool truncateBit = true, std::uint32_t sampleShift = 0) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = standardOrder ? StandardOrderInfo : Float11_11_10Info;
-    cx[0x31d] = 0;
+    cx[0x31c] = (standardOrder ? StandardOrderInfo : Float11_11_10Info) & (truncateBit ? ~0u : ~RoundModeBit);
+    cx[0x31d] = (sampleShift << 12u) | (sampleShift << 15u);
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == VK_FORMAT_R32_UINT && color.elementBytes == 4 && color.componentMapping == (standardOrder ? 0xe4u : 0xc6u) && color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 && color.bytes == block.bytes, "the 11_11_10 float target did not decode as a packed R32_UINT surface");
+    Require(color.format == VK_FORMAT_R32_UINT && color.elementBytes == 4 && color.componentMapping == (standardOrder ? 0xe4u : 0xc6u) && color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 && color.samples == 1u << sampleShift && (color.bytes << sampleShift) == block.bytes, "the 11_11_10 float target did not decode as a packed R32_UINT surface");
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, std::uint16_t sampleMask = 0xffffu) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -221,6 +221,8 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
+    state.samples = color.samples;
+    state.quadSampleMask.fill(sampleMask);
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
     const AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, exportFormat}};
@@ -279,6 +281,39 @@ void ExpectSurface(AgcDriver::VulkanDevice& device, const Block& block, const Co
     }
 }
 
+void ResolveCase(AgcDriver::VulkanDevice& device, std::uint32_t sampleShift, const std::vector<std::array<float, 3>>& samples, std::uint32_t word, const std::string& what) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 4);
+    Block source(layout.Bytes() << sampleShift);
+    Block resolved(layout.Bytes());
+    std::memset(source.data, 0, source.bytes);
+    std::memset(resolved.data, 0x5a, resolved.bytes);
+    const auto multisampled = DecodeTarget(source, TiledAttrib3, true, true, sampleShift);
+    for (std::uint32_t sample = 0; sample < (1u << sampleShift); ++sample) Draw(device, multisampled, Float32Export, Float32Program(samples[sample % samples.size()]), static_cast<std::uint16_t>(1u << sample));
+    AgcDriver::Graphics::ColorMetadataPass pass{};
+    pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+    pass.source = multisampled;
+    pass.targets = {DecodeTarget(resolved, TiledAttrib3, true)};
+    device.ColorMetadataPass(pass);
+    ExpectSurface(device, resolved, layout, std::vector<std::uint32_t>(resolved.bytes / 4u, 0u), word, what);
+    AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
+}
+
+void ResolveTests(AgcDriver::VulkanDevice& device) {
+    const float infinity = std::numeric_limits<float>::infinity();
+    const float nan = std::bit_cast<float>(0x7fa00000u);
+    ResolveCase(device, 2u, {{1.0f + 1.0f / 32.0f, 3.0f, std::ldexp(1.0f, -15)}, {1.0f + 1.0f / 16.0f, 0.5f, std::ldexp(1.0f, -16)}},
+        (SmallFloat(1.0f, 5) + 1u) | (SmallFloat(1.75f, 6) << 10u) | (24u << 21u), "a CB resolve of a four-sample 11_11_10 float target");
+    ResolveCase(device, 2u, {{infinity, infinity, nan}, {1.0f, 1.0f, 2.0f}, {nan, 1.0f, 2.0f}, {1.0f, 1.0f, 2.0f}},
+        0x3f0u | (0x7c0u << 10u) | (0x7e0u << 21u), "a CB resolve of a four-sample 11_11_10 float target with NaN and infinite samples");
+    try {
+        ResolveCase(device, 3u, {{1.0f, 7.4375f, 7.4375f}, {1.0f, 49152.0f, 49152.0f}, {1.0f, 24.5f, 24.5f}, {1.0f, 10240.0f, 10240.0f}, {1.0f, 3424.0f, 3424.0f}, {1.0f, 13440.0f, 13440.0f}, {1.0f, 0.06201171875f, 0.06201171875f}, {1.0f, 38400.0f, 38400.0f}},
+            SmallFloat(1.0f, 5) | (0x72fu << 10u) | (0x72fu << 21u), "a CB resolve of an eight-sample 11_11_10 float target whose float32 sum rounds up");
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "AGC graphics: the device cannot render color with the target's sample count") throw;
+        std::puts("eight-sample 11_11_10 float resolve skipped, the device lacks eight-sample color attachments");
+    }
+}
+
 std::vector<std::uint32_t> Fill(Block& block) {
     std::vector<std::uint32_t> words(block.bytes / 4u);
     for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::uint32_t>(index * 0x9e3779b9u);
@@ -292,14 +327,14 @@ std::string Describe(std::array<float, 3> rgb) {
     return text;
 }
 
-void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t attrib3, ColorTileMode mode, const char* kind, bool standardOrder) {
+void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t attrib3, ColorTileMode mode, const char* kind, bool standardOrder, bool truncateBit) {
     const ColorTargetLayout layout(Width, Height, mode, 4);
     Require(layout.Bytes() == block.bytes, "the test surface size disagrees with its layout");
-    const auto color = DecodeTarget(block, attrib3, standardOrder);
+    const auto color = DecodeTarget(block, attrib3, standardOrder, truncateBit);
     auto before = Fill(block);
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float infinity = std::numeric_limits<float>::infinity();
-    const std::array<std::array<float, 3>, 10> cases{{
+    const std::array<std::array<float, 3>, 12> cases{{
         {1.0f, 0.5f, 0.25f},
         {2.0f, 0.75f, 65024.0f},
         {1.0f + 1.9f / 64.0f, 1.0f + 0.9f / 64.0f, 1.0f + 1.9f / 32.0f},
@@ -310,6 +345,8 @@ void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t at
         {std::ldexp(1.0f, -21), std::ldexp(1.9f, -20), std::ldexp(1.9f, -19)},
         {std::numeric_limits<float>::min(), 0.1f, 1.0f / 3.0f},
         {3.0f, 5.0f, 7.0f},
+        {std::bit_cast<float>(0x7fa00000u), std::bit_cast<float>(0x7f800001u), std::bit_cast<float>(0x7fffffffu)},
+        {std::bit_cast<float>(0xffe00000u), std::bit_cast<float>(0x7fc00001u), std::bit_cast<float>(0xff800001u)},
     }};
     for (const auto& rgb : cases) {
         Draw(device, color, Float32Export, Float32Program(rgb));
@@ -330,9 +367,11 @@ int main() {
         Block tiled(ColorTargetLayout(Width, Height, ColorTileMode::RenderTarget, 4).Bytes());
         Block linear(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 4).Bytes());
         for (const bool standardOrder : {false, true}) {
-            TargetTests(*device, tiled, TiledAttrib3, ColorTileMode::RenderTarget, standardOrder ? "tiled standard-order" : "tiled", standardOrder);
-            TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, standardOrder ? "linear standard-order" : "linear", standardOrder);
+            TargetTests(*device, tiled, TiledAttrib3, ColorTileMode::RenderTarget, standardOrder ? "tiled standard-order" : "tiled", standardOrder, true);
+            TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, standardOrder ? "linear standard-order" : "linear", standardOrder, true);
         }
+        TargetTests(*device, tiled, TiledAttrib3, ColorTileMode::RenderTarget, "tiled ROUND_MODE 0", false, false);
+        ResolveTests(*device);
         std::puts("11_11_10 float color target tests passed");
         return 0;
     } catch (const std::exception& error) {

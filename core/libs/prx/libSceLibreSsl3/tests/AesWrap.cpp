@@ -124,6 +124,7 @@ int main() {
 
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 8) == -1);
     Require(AES_wrap_key_nid_postfix(&key, nullptr, wrapped, plain, 20) == -1);
+    for (const std::uint32_t length : {0u, 8u, 20u}) Require(AES_wrap_key_nid_postfix(nullptr, nullptr, nullptr, nullptr, length) == -1);
 
     bool threw = false;
     try {
@@ -148,7 +149,7 @@ int main() {
     Require(wrapThrows([&] { AES_wrap_key_nid_postfix(&key, nullptr, reinterpret_cast<unsigned char*>(0x10), plain, sizeof(plain)); }));
     Require(errno == 71);
     const long peakBefore = PeakKilobytes();
-    Require(wrapThrows([&] { AES_wrap_key_nid_postfix(&key, nullptr, wrapped, unreadable, 0xfffffff8u); }));
+    Require(wrapThrows([&] { AES_wrap_key_nid_postfix(&key, nullptr, wrapped, unreadable, 0x7ffffff0u); }));
     Require(errno == 71 && PeakKilobytes() - peakBefore < 64 * 1024);
     CheckRfc3394();
     CheckIv();

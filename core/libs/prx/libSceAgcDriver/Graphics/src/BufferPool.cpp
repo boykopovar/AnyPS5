@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include <algorithm>
 #include <atomic>
@@ -17,6 +19,8 @@ namespace AgcDriver::Graphics {
 namespace {
 
 thread_local std::uint64_t imageMemoryReleasedBytes = 0;
+std::atomic<std::uint64_t> imageQuarantineOverflows{0};
+std::atomic<std::uint64_t> imageQuarantineReleases{0};
 
 class MemoryAllocationError : public std::runtime_error {
 public:
@@ -58,10 +62,11 @@ BufferPool::BufferPool(const Context& context) : maxSlots(std::max<std::size_t>(
     physical = context.physical;
     memoryProperties2 = context.memoryProperties2;
     imageBudget = ImageBudget(deviceTier.budget);
+    hostImageTier.budget = HostImageBudget();
 }
 
 BufferPool::~BufferPool() {
-    for (auto* tier : {&smallTier, &largeTier, &deviceTier, &smallDeviceTier}) {
+    for (auto* tier : {&smallTier, &largeTier, &deviceTier, &smallDeviceTier, &hostImageTier}) {
         for (const auto& [key, slots] : tier->free) {
             for (const auto& slot : slots) destroy(slot.allocation, true);
         }
@@ -103,6 +108,13 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             ++attempts;
         }
     }
+    if (exhausted(result) && releaseHeldImageRanges()) {
+        if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
+        reclaimed += trim();
+        memory = VK_NULL_HANDLE;
+        result = allocateMemory(device, &allocation, nullptr, &memory);
+        ++attempts;
+    }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && hostType.has_value() && *hostType != allocation.memoryTypeIndex) {
         if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
         auto host = allocation;
@@ -128,9 +140,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     char details[1536];
     std::snprintf(details, sizeof(details), "%s: allocation=%llu memoryType=%u reclaimed=%llu released=%llu initialResult=%d attempts=%u", operation, static_cast<unsigned long long>(allocation.allocationSize), allocation.memoryTypeIndex, static_cast<unsigned long long>(reclaimed), static_cast<unsigned long long>(released), static_cast<int>(initialResult), attempts);
     if (memoryProperties2 != nullptr && physical != VK_NULL_HANDLE) {
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
-        memoryProperties2(physical, &properties);
+        const auto budget = ReadMemoryBudget(memoryProperties2, physical, memoryProperties, 0);
         auto used = std::strlen(details);
         for (std::uint32_t heap = 0; heap < memoryProperties.memoryHeapCount && heap < VK_MAX_MEMORY_HEAPS; ++heap) {
             const auto remaining = sizeof(details) - used;
@@ -149,24 +159,34 @@ VkDeviceSize BufferPool::ImageBudget(VkDeviceSize deviceBudget) {
     return deviceBudget / 4u;
 }
 
+VkDeviceSize BufferPool::HostImageBudget() {
+    static const VkDeviceSize value = [] {
+        const char* text = std::getenv("APS5_HOST_IMAGE_POOL_MIB");
+        return (text != nullptr ? static_cast<VkDeviceSize>(std::strtoull(text, nullptr, 10)) : VkDeviceSize{1024}) << 20u;
+    }();
+    return value;
+}
+
+bool BufferPool::hostImagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const {
+    return hostImageTier.budget != 0 && bytes != 0 && bytes <= hostImageTier.budget && memoryType < memoryProperties.memoryTypeCount && (memoryProperties.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0 && (memoryProperties.memoryHeaps[memoryProperties.memoryTypes[memoryType].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0;
+}
+
 bool BufferPool::imagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const {
     return imageBudget != 0 && bytes != 0 && bytes <= imageBudget && bytes <= deviceTier.budget && memoryType < memoryProperties.memoryTypeCount && DeviceTiered(memoryProperties.memoryTypes[memoryType].propertyFlags);
 }
 
-bool BufferPool::heapOverBudget() {
-    if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return false;
+bool BufferPool::heapOverBudget(std::uint32_t memoryType) {
+    if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE || memoryType >= memoryProperties.memoryTypeCount) return false;
+    const auto heapBit = 1u << memoryProperties.memoryTypes[memoryType].heapIndex;
     const auto now = std::chrono::steady_clock::now();
-    if (heapRead != std::chrono::steady_clock::time_point{} && now - heapRead < std::chrono::milliseconds(100)) return heapOver;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-    properties.pNext = &reported;
-    memoryProperties2(physical, &properties);
+    if (heapRead != std::chrono::steady_clock::time_point{} && now - heapRead < std::chrono::milliseconds(100)) return (heapOver & heapBit) != 0;
+    const auto reported = ReadMemoryBudget(memoryProperties2, physical, memoryProperties);
     heapRead = now;
-    heapOver = false;
+    heapOver = 0;
     for (std::uint32_t heap = 0; heap < memoryProperties.memoryHeapCount && heap < VK_MAX_MEMORY_HEAPS; ++heap) {
-        if ((memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && reported.heapBudget[heap] != 0 && reported.heapUsage[heap] > reported.heapBudget[heap]) heapOver = true;
+        if ((memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && reported.heapBudget[heap] != 0 && reported.heapUsage[heap] > reported.heapBudget[heap]) heapOver |= 1u << heap;
     }
-    return heapOver;
+    return (heapOver & heapBit) != 0;
 }
 
 VkDeviceMemory BufferPool::TakeImageMemory(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage) {
@@ -191,6 +211,23 @@ VkDeviceMemory BufferPool::TakeImageMemory(const VkMemoryAllocateInfo& allocatio
             return memory;
         }
         ++imageMisses;
+    } else if (hostImagePooled(allocation.allocationSize, type)) {
+        std::lock_guard lock(mutex);
+        const auto found = hostImageTier.free.find({static_cast<std::size_t>(allocation.allocationSize), 0, memoryProperties.memoryTypes[type].propertyFlags, type});
+        if (found != hostImageTier.free.end() && !found->second.empty()) {
+            auto& slots = found->second;
+            const auto memory = slots.back().allocation.memory;
+            hostImageOrder.erase(slots.back().order);
+            slots.pop_back();
+            if (slots.empty()) hostImageTier.free.erase(found);
+            --hostImageTier.slots;
+            hostImageTier.retainedBytes -= allocation.allocationSize;
+            ++hostImageTier.hits;
+            MemoryAccounting::Use(device, memory, operation);
+            if (allocatedType != nullptr) *allocatedType = type;
+            return memory;
+        }
+        ++hostImageTier.misses;
     }
     return AllocateMemory(allocation, operation, hostType, allocatedType, newImage);
 }
@@ -199,7 +236,44 @@ void BufferPool::PutImageMemory(VkDeviceMemory memory, VkDeviceSize bytes, std::
     if (memory == VK_NULL_HANDLE) return;
     imageMemoryReleasedBytes += bytes;
     if (!imagePooled(bytes, memoryType)) {
-        MemoryAccounting::Free(freeMemory, device, memory);
+        if (!hostImagePooled(bytes, memoryType)) {
+            MemoryAccounting::Free(freeMemory, device, memory);
+            return;
+        }
+        BufferAllocation retained{VK_NULL_HANDLE, memory, nullptr, 0, bytes, static_cast<std::size_t>(bytes), 0, memoryProperties.memoryTypes[memoryType].propertyFlags};
+        retained.memoryType = memoryType;
+        std::vector<BufferAllocation> evicted;
+        try {
+            std::lock_guard lock(mutex);
+            while (!hostImageOrder.empty() && hostImageTier.retainedBytes + bytes > hostImageTier.budget) {
+                const Slot* oldest = hostImageOrder.front();
+                const SlotKey key{oldest->allocation.bytes, 0, oldest->allocation.properties, oldest->allocation.memoryType};
+                const auto found = hostImageTier.free.find(key);
+                evicted.push_back(oldest->allocation);
+                hostImageOrder.pop_front();
+                hostImageTier.retainedBytes -= oldest->allocation.allocationBytes;
+                found->second.pop_front();
+                if (found->second.empty()) hostImageTier.free.erase(found);
+                --hostImageTier.slots;
+                ++hostImageTier.evictions;
+            }
+            const SlotKey key{retained.bytes, 0, retained.properties, memoryType};
+            auto& slots = hostImageTier.free[key];
+            slots.push_back({retained, ++clock, {}});
+            try {
+                slots.back().order = hostImageOrder.insert(hostImageOrder.end(), &slots.back());
+            } catch (...) {
+                slots.pop_back();
+                if (slots.empty()) hostImageTier.free.erase(key);
+                throw;
+            }
+            ++hostImageTier.slots;
+            hostImageTier.retainedBytes += bytes;
+            MemoryAccounting::Retain(device, memory, bytes);
+        } catch (...) {
+            destroy(retained);
+        }
+        for (const auto& gone : evicted) destroy(gone, true);
         return;
     }
     BufferAllocation allocation{VK_NULL_HANDLE, memory, nullptr, 0, bytes, static_cast<std::size_t>(bytes), 0, memoryProperties.memoryTypes[memoryType].propertyFlags};
@@ -207,8 +281,13 @@ void BufferPool::PutImageMemory(VkDeviceMemory memory, VkDeviceSize bytes, std::
     std::vector<BufferAllocation> evicted;
     try {
         std::lock_guard lock(mutex);
-        if (heapOverBudget() || bytes > imageBudget - std::min(imageBudget, retainedImageSlabBytes.load(std::memory_order_relaxed))) {
-            while (imageSlots != 0 && evictOldestImage(evicted)) {
+        const bool exceedsPool = bytes > imageBudget - std::min(imageBudget, retainedImageSlabBytes.load(std::memory_order_relaxed));
+        if (heapOverBudget(memoryType) || exceedsPool) {
+            const auto heap = memoryProperties.memoryTypes[memoryType].heapIndex;
+            for (auto next = imageOrder.begin(); next != imageOrder.end();) {
+                const auto order = next++;
+                const auto type = (*order)->allocation.memoryType;
+                if (exceedsPool || memoryProperties.memoryTypes[type].heapIndex == heap) evictImageSlot(order, evicted);
             }
             evicted.push_back(allocation);
         } else {
@@ -293,6 +372,7 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
     allocation.allocationSize = blockBytes;
     allocation.memoryTypeIndex = memoryType;
     block->memory = AllocateMemory(allocation, "vkAllocateMemory buffer slab");
+    PerformanceTrace::Allocated(AllocationPool::BufferPool, blockBytes);
     if ((context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
         void* mapping = nullptr;
         const auto mapped = mapMemory(device, block->memory, 0, VK_WHOLE_SIZE, 0, &mapping);
@@ -318,6 +398,7 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
 void BufferPool::freeBlock(SlabBlock& block) noexcept {
     if (block.mapping != nullptr) unmap(device, block.memory);
     MemoryAccounting::Free(freeMemory, device, block.memory);
+    PerformanceTrace::Freed(AllocationPool::BufferPool, SlabBlockBytes(block.slotBytes));
 }
 
 VkDeviceSize BufferPool::PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noexcept {
@@ -373,12 +454,9 @@ VkDeviceSize BufferPool::DeviceBudget(const VkPhysicalDeviceMemoryProperties& me
 
 VkDeviceSize BufferPool::deviceBudget(const Context& context) {
     if (!DeviceTierEnabled()) return 0;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return DeviceBudget(context.memory, nullptr, context.integratedGpu);
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-    properties.pNext = &reported;
-    context.memoryProperties2(context.physical, &properties);
-    return DeviceBudget(context.memory, &reported, context.integratedGpu);
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return DeviceBudget(context.BudgetMemory(), nullptr, context.integratedGpu);
+    const auto reported = context.ReportedBudget();
+    return DeviceBudget(context.BudgetMemory(), &reported, context.integratedGpu);
 }
 
 VkDeviceSize BufferPool::destroy(const BufferAllocation& allocation, bool retained) noexcept {
@@ -391,6 +469,7 @@ VkDeviceSize BufferPool::destroy(const BufferAllocation& allocation, bool retain
     if (allocation.mapping != nullptr) unmap(device, allocation.memory);
     if (allocation.buffer != VK_NULL_HANDLE) destroyBuffer(device, allocation.buffer, nullptr);
     MemoryAccounting::Free(freeMemory, device, allocation.memory);
+    if (allocation.buffer != VK_NULL_HANDLE) PerformanceTrace::Freed(AllocationPool::BufferPool, allocation.allocationBytes);
     return allocation.allocationBytes;
 }
 
@@ -473,13 +552,12 @@ void BufferPool::evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted)
     ++tier.evictions;
 }
 
-bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
-    if (imageOrder.empty()) return false;
-    const Slot* oldest = imageOrder.front();
+void BufferPool::evictImageSlot(std::list<Slot*>::iterator order, std::vector<BufferAllocation>& evicted) {
+    const Slot* oldest = *order;
     const SlotKey key{oldest->allocation.bytes, 0, oldest->allocation.properties, oldest->allocation.memoryType};
     const auto found = deviceTier.free.find(key);
     evicted.push_back(oldest->allocation);
-    imageOrder.pop_front();
+    imageOrder.erase(order);
     const auto bytes = oldest->allocation.allocationBytes;
     deviceTier.retainedBytes -= bytes;
     imageBytes -= bytes;
@@ -489,56 +567,118 @@ bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
     --imageSlots;
     ++deviceTier.evictions;
     ++imageEvictions;
+}
+
+bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
+    if (imageOrder.empty()) return false;
+    evictImageSlot(imageOrder.begin(), evicted);
     return true;
 }
 
 VkDeviceSize BufferPool::ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now) {
     if (bytes == 0) return 0;
-    const auto heaps = std::min<std::uint32_t>(memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
-    if (std::count_if(memoryProperties.memoryHeaps, memoryProperties.memoryHeaps + heaps, [](const auto& heap) { return (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0; }) != 1) return 0;
-    std::vector<BufferAllocation> evicted;
-    {
-        std::lock_guard lock(mutex);
-        if (!idleRead) {
-            idleRead = now;
-            idleClock = clock;
-            return 0;
-        }
-        if (now < *idleRead) return 0;
-        if (now - *idleRead >= std::chrono::seconds(1)) {
-            reclaimBefore = idleClock;
-            idleClock = clock;
-            idleRead = now;
-        }
-        if (reclaimBefore <= scannedIdleClock) return 0;
-        VkDeviceSize selected = 0;
-        while (selected < bytes) {
-            auto oldest = deviceTier.free.end();
-            for (auto it = deviceTier.free.begin(); it != deviceTier.free.end(); ++it) {
-                if (it->second.empty()) continue;
-                const auto& slot = it->second.front();
-                if (slot.allocation.buffer == VK_NULL_HANDLE || slot.allocation.slab || slot.allocation.hostPlaced || slot.lastUse > reclaimBefore) continue;
-                if (oldest == deviceTier.free.end() || slot.lastUse < oldest->second.front().lastUse) oldest = it;
-            }
-            if (oldest == deviceTier.free.end()) {
-                scannedIdleClock = reclaimBefore;
-                break;
-            }
-            if (evicted.empty()) evicted.reserve(deviceTier.slots);
-            const auto allocation = oldest->second.front().allocation;
-            evicted.push_back(allocation);
-            selected += allocation.allocationBytes;
-            deviceTier.retainedBytes -= allocation.allocationBytes;
-            oldest->second.pop_front();
-            if (oldest->second.empty()) deviceTier.free.erase(oldest);
-            --deviceTier.slots;
-            ++deviceTier.evictions;
-        }
+    std::optional<std::uint32_t> heap;
+    for (std::uint32_t index = 0; index < std::min<std::uint32_t>(memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++index) {
+        if ((memoryProperties.memoryHeaps[index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
+        if (heap) return 0;
+        heap = index;
     }
+    return heap ? reclaimIdleDevice(*heap, bytes, now, false) : 0;
+}
+
+bool BufferPool::CanReclaimIdleDeviceOnHeap(std::uint32_t heap) const {
+    return heap < std::min<std::uint32_t>(memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS) &&
+        (memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 &&
+        !systemMemoryHeap(memoryProperties, heap) && !IsDeferredMemoryFree(freeMemory);
+}
+
+bool BufferPool::idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const {
+    return allocation.buffer != VK_NULL_HANDLE && !allocation.slab && !allocation.hostPlaced &&
+        allocation.memoryType < std::min<std::uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES) &&
+        memoryProperties.memoryTypes[allocation.memoryType].heapIndex == heap;
+}
+
+VkDeviceSize BufferPool::IdleDeviceRetentionHeadroom(std::uint32_t heap) {
+    std::lock_guard lock(mutex);
+    VkDeviceSize headroom = 0;
+    for (const auto* tier : {&deviceTier, &smallDeviceTier}) {
+        auto remaining = tier->budget;
+        for (const auto& entry : tier->free) {
+            for (const auto& slot : entry.second) {
+                if (idleDeviceAllocationOnHeap(slot.allocation, heap)) remaining -= std::min(remaining, slot.allocation.allocationBytes);
+            }
+        }
+        headroom += std::min(remaining, std::numeric_limits<VkDeviceSize>::max() - headroom);
+    }
+    return headroom;
+}
+
+VkDeviceSize BufferPool::ReclaimIdleDeviceOnHeap(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now) {
+    return CanReclaimIdleDeviceOnHeap(heap) ? reclaimIdleDevice(heap, bytes, now, true) : 0;
+}
+
+VkDeviceSize BufferPool::reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall) {
+    std::unique_lock lock(mutex);
+    if (!idleRead) {
+        idleRead = now;
+        idleClock = clock;
+        return 0;
+    }
+    if (now < *idleRead) return 0;
+    if (now - *idleRead >= std::chrono::seconds(1)) {
+        reclaimBefore = idleClock;
+        idleClock = clock;
+        idleRead = now;
+    }
+    const auto cutoff = reclaimBefore;
+    auto& scanned = includeSmall ? scannedIdleClocks[heap] : scannedStorageIdleClock;
+    if (cutoff <= scanned) return 0;
+    const std::array tiers{&deviceTier, &smallDeviceTier};
     VkDeviceSize released = 0;
-    for (const auto& allocation : evicted) released += destroy(allocation);
+    constexpr VkDeviceSize maxOvershoot = 64ull << 20u;
+    const auto byteLimit = includeSmall ? bytes + std::min(maxOvershoot, std::numeric_limits<VkDeviceSize>::max() - bytes) : std::numeric_limits<VkDeviceSize>::max();
+    const auto releaseLimit = includeSmall ? std::size_t{64} : maxSlots;
+    for (std::size_t releases = 0; releases < releaseLimit && released < bytes; ++releases) {
+        Tier* selectedTier = nullptr;
+        bool skippedOversized = false;
+        decltype(deviceTier.free)::iterator selectedList;
+        std::deque<Slot>::iterator selectedSlot;
+        for (auto* tier : std::span(tiers).first(includeSmall ? tiers.size() : 1u)) {
+            for (auto list = tier->free.begin(); list != tier->free.end(); ++list) {
+                for (auto slot = list->second.begin(); slot != list->second.end() && slot->lastUse <= cutoff; ++slot) {
+                    if (selectedTier != nullptr && slot->lastUse >= selectedSlot->lastUse) break;
+                    const auto& allocation = slot->allocation;
+                    if (allocation.buffer == VK_NULL_HANDLE || allocation.slab || allocation.hostPlaced) break;
+                    if (!idleDeviceAllocationOnHeap(allocation, heap)) continue;
+                    if (allocation.allocationBytes > byteLimit - released) {
+                        skippedOversized = true;
+                        continue;
+                    }
+                    selectedTier = tier;
+                    selectedList = list;
+                    selectedSlot = slot;
+                    break;
+                }
+            }
+        }
+        if (selectedTier == nullptr) {
+            if (!skippedOversized) scanned = std::max(scanned, cutoff);
+            break;
+        }
+        const auto allocation = selectedSlot->allocation;
+        selectedTier->retainedBytes -= allocation.allocationBytes;
+        selectedList->second.erase(selectedSlot);
+        if (selectedList->second.empty()) selectedTier->free.erase(selectedList);
+        --selectedTier->slots;
+        ++selectedTier->evictions;
+        lock.unlock();
+        const auto freed = destroy(allocation);
+        released += std::min(freed, std::numeric_limits<VkDeviceSize>::max() - released);
+        lock.lock();
+    }
+    lock.unlock();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    if (profile && released != 0) AgcDriver::ProfilePrint_nid_no_patch("[bufferpool] idle device reclaim: %llu bytes released for %llu bytes of storage-cache pressure\n", static_cast<unsigned long long>(released), static_cast<unsigned long long>(bytes));
+    if (profile && released != 0) AgcDriver::ProfilePrint_nid_no_patch("[bufferpool] idle device reclaim: %llu bytes released from heap %u for %llu bytes of cache pressure\n", static_cast<unsigned long long>(released), heap, static_cast<unsigned long long>(bytes));
     return released;
 }
 
@@ -558,9 +698,10 @@ VkDeviceSize BufferPool::trim() {
     Tier retiredLarge;
     Tier retiredDevice;
     Tier retiredSmallDevice;
+    Tier retiredHostImage;
     {
         std::lock_guard lock(mutex);
-        for (const auto& [tier, retired] : {std::pair{&smallTier, &retiredSmall}, std::pair{&largeTier, &retiredLarge}, std::pair{&deviceTier, &retiredDevice}, std::pair{&smallDeviceTier, &retiredSmallDevice}}) {
+        for (const auto& [tier, retired] : {std::pair{&smallTier, &retiredSmall}, std::pair{&largeTier, &retiredLarge}, std::pair{&deviceTier, &retiredDevice}, std::pair{&smallDeviceTier, &retiredSmallDevice}, std::pair{&hostImageTier, &retiredHostImage}}) {
             tier->free.swap(retired->free);
             tier->evictions += tier->slots;
             tier->retainedBytes = 0;
@@ -570,9 +711,10 @@ VkDeviceSize BufferPool::trim() {
         imageBytes = 0;
         imageSlots = 0;
         imageOrder.clear();
+        hostImageOrder.clear();
     }
     VkDeviceSize bytes = 0;
-    for (const auto* tier : {&retiredSmall, &retiredLarge, &retiredDevice, &retiredSmallDevice}) {
+    for (const auto* tier : {&retiredSmall, &retiredLarge, &retiredDevice, &retiredSmallDevice, &retiredHostImage}) {
         for (const auto& [key, slots] : tier->free) {
             for (const auto& slot : slots) bytes += destroy(slot.allocation, true);
         }
@@ -638,6 +780,10 @@ ImageAllocation& ImageAllocation::operator=(ImageAllocation&& other) noexcept {
     slab = std::exchange(other.slab, false);
     dedicated = std::exchange(other.dedicated, false);
     return *this;
+}
+
+VkDeviceSize ImageAllocation::Footprint() const noexcept {
+    return slab ? (bytes + BufferPool::imageUnitBytes - 1u) / BufferPool::imageUnitBytes * BufferPool::imageUnitBytes : bytes;
 }
 
 void ImageAllocation::Reset() noexcept {
@@ -722,6 +868,7 @@ ImageAllocation BufferPool::takeImageRange(const std::shared_ptr<BufferPool>& po
         markImageRange(*block, *first, units, true);
         block->freeUnits -= units;
         ++block->allocations;
+        block->drained = false;
         block->hint = *first + units;
         MemoryAccounting::RetainPart(device, block->memory, static_cast<VkDeviceSize>(units) * imageUnitBytes, false);
         if (block->freeUnits == 0) unlinkImageBlock(*block);
@@ -739,6 +886,7 @@ ImageAllocation BufferPool::takeImageRange(const std::shared_ptr<BufferPool>& po
 
 ImageAllocation BufferPool::AllocateImage(const Context& context, VkImage image, const VkImageCreateInfo& imageInfo, const char* operation, bool newImage, bool budgeted) {
     Require(image != VK_NULL_HANDLE, "an image allocation requires an image");
+    collectImageQuarantine();
     constexpr auto unsupported = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_PROTECTED_BIT;
     Require((imageInfo.flags & unsupported) == 0, "sparse, disjoint and protected images require separate image memory binding");
     for (auto* next = static_cast<const VkBaseInStructure*>(imageInfo.pNext); next != nullptr; next = next->pNext) {
@@ -754,7 +902,10 @@ ImageAllocation BufferPool::AllocateImage(const Context& context, VkImage image,
     auto pool = GetBufferPool(context);
     Require(pool.get() == this, "an image allocation must use its context's buffer pool");
     const bool separate = dedicated.requiresDedicatedAllocation != VK_FALSE || dedicated.prefersDedicatedAllocation != VK_FALSE;
-    static const bool disabled = std::getenv("APS5_NO_IMAGE_SLABS") != nullptr;
+    static const bool disabled = [] {
+        const char* requested = std::getenv("APS5_IMAGE_SLABS");
+        return requested == nullptr || *requested == '\0' || std::strcmp(requested, "0") == 0 || std::getenv("APS5_NO_IMAGE_SLABS") != nullptr;
+    }();
     const bool eligible = !disabled && !separate && imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && imageInfo.pNext == nullptr && needed.size <= (VkDeviceSize{1} << 20u) && needed.alignment < imageBlockBytes;
     const auto preferredType = context.MemoryType(needed.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (eligible) {
@@ -784,9 +935,7 @@ ImageAllocation BufferPool::AllocateImage(const Context& context, VkImage image,
     if (!eligible) return standalone();
     if (auto existing = takeImageRange(pool, memoryType, needed.size, needed.alignment)) return existing;
     if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) {
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        context.memoryProperties2(context.physical, &properties);
+        const auto reported = context.ReportedBudget();
         const auto heap = memoryProperties.memoryTypes[memoryType].heapIndex;
         const auto budget = reported.heapBudget[heap];
         const auto usage = reported.heapUsage[heap];
@@ -845,36 +994,173 @@ void BufferPool::releaseImageAllocation(const ImageAllocation& allocation) noexc
         else PutImageMemory(allocation.memory, allocation.bytes, allocation.memoryType);
         return;
     }
-    std::unique_ptr<ImageBlock> released;
+    QuarantinedRange range{allocation.memory, static_cast<std::uint32_t>(allocation.offset / imageUnitBytes), static_cast<std::uint32_t>((allocation.bytes + imageUnitBytes - 1u) / imageUnitBytes), 0};
+    ImageBlock* freed = nullptr;
     {
         std::lock_guard budgetLock(mutex);
         std::lock_guard lock(imageMutex);
-        const auto found = imageBlocks.find(allocation.memory);
-        if (found == imageBlocks.end()) std::terminate();
-        auto& block = *found->second;
-        if (block.freeUnits == 0) linkImageBlock(block);
-        const auto first = static_cast<std::uint32_t>(allocation.offset / imageUnitBytes);
-        const auto units = static_cast<std::uint32_t>((allocation.bytes + imageUnitBytes - 1u) / imageUnitBytes);
-        markImageRange(block, first, units, false);
-        block.freeUnits += units;
-        block.hint = std::min(block.hint, first);
-        MemoryAccounting::RetainPart(device, block.memory, static_cast<VkDeviceSize>(units) * imageUnitBytes, true);
-        if (--block.allocations != 0) return;
-        imageMemoryReleasedBytes += imageBlockBytes;
-        if (retainedImageSlabBytes.load(std::memory_order_relaxed) == 0 && imageBudget >= imageBlockBytes && imageBytes <= imageBudget - imageBlockBytes && !heapOverBudget()) {
-            block.retained = true;
-            retainedImageSlabBytes.store(imageBlockBytes, std::memory_order_relaxed);
-            return;
+        bool quarantined = false;
+        if (attachedRecorder.load(std::memory_order_acquire) != 0) {
+            collectImageQuarantine(finishedSerial.load(std::memory_order_acquire), freed);
+            range.serial = submittedSerial.load(std::memory_order_acquire) + 1u;
+            try {
+                imageQuarantine.push_back(range);
+                quarantined = true;
+            } catch (...) {
+            }
         }
-        unlinkImageBlock(block);
-        released = std::move(found->second);
-        imageBlocks.erase(found);
+        if (quarantined) {
+            quarantinedImageBytes += static_cast<VkDeviceSize>(range.units) * imageUnitBytes;
+            if (const auto found = imageBlocks.find(range.memory); found != imageBlocks.end()) {
+                ++found->second->held;
+                noteDrained(*found->second);
+            }
+            while (quarantinedImageBytes > ImageQuarantineBytes) {
+                const auto oldest = imageQuarantine.front();
+                imageQuarantine.pop_front();
+                quarantinedImageBytes -= static_cast<VkDeviceSize>(oldest.units) * imageUnitBytes;
+                if (auto* block = releaseImageRange(oldest, true)) {
+                    block->next = freed;
+                    freed = block;
+                }
+                if (imageQuarantineOverflows.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[bufferpool] released image slab ranges are held until the GPU work submitted before their release completed; %llu MiB are held, so the oldest are reused before that\n", static_cast<unsigned long long>(ImageQuarantineBytes >> 20u));
+            }
+        } else if (auto* block = releaseImageRange(range, false)) {
+            block->next = freed;
+            freed = block;
+        }
+        quarantinedImageRanges.store(imageQuarantine.size(), std::memory_order_relaxed);
     }
-    MemoryAccounting::Free(freeMemory, device, released->memory);
+    freeImageBlocks(freed);
+}
+
+BufferPool::ImageBlock* BufferPool::releaseImageRange(const QuarantinedRange& range, bool held) noexcept {
+    const auto found = imageBlocks.find(range.memory);
+    if (found == imageBlocks.end()) std::terminate();
+    auto& block = *found->second;
+    if (held) --block.held;
+    if (block.freeUnits == 0) linkImageBlock(block);
+    markImageRange(block, range.first, range.units, false);
+    block.freeUnits += range.units;
+    block.hint = std::min(block.hint, range.first);
+    MemoryAccounting::RetainPart(device, block.memory, static_cast<VkDeviceSize>(range.units) * imageUnitBytes, true);
+    --block.allocations;
+    noteDrained(block);
+    if (block.allocations != 0) return nullptr;
+    if (retainedImageSlabBytes.load(std::memory_order_relaxed) == 0 && imageBudget >= imageBlockBytes && imageBytes <= imageBudget - imageBlockBytes && !heapOverBudget(block.memoryType)) {
+        block.retained = true;
+        retainedImageSlabBytes.store(imageBlockBytes, std::memory_order_relaxed);
+        return nullptr;
+    }
+    unlinkImageBlock(block);
+    auto* released = found->second.release();
+    imageBlocks.erase(found);
+    return released;
+}
+
+void BufferPool::noteDrained(ImageBlock& block) noexcept {
+    if (block.drained || block.held != block.allocations) return;
+    block.drained = true;
+    imageMemoryReleasedBytes += imageBlockBytes;
+}
+
+void BufferPool::collectImageQuarantine(std::uint64_t finished, ImageBlock*& freed) noexcept {
+    while (!imageQuarantine.empty() && imageQuarantine.front().serial <= finished) {
+        const auto range = imageQuarantine.front();
+        imageQuarantine.pop_front();
+        quarantinedImageBytes -= static_cast<VkDeviceSize>(range.units) * imageUnitBytes;
+        if (auto* block = releaseImageRange(range, true)) {
+            block->next = freed;
+            freed = block;
+        }
+    }
+    quarantinedImageRanges.store(imageQuarantine.size(), std::memory_order_relaxed);
+}
+
+VkDeviceSize BufferPool::collectImageQuarantine() noexcept {
+    if (quarantinedImageRanges.load(std::memory_order_relaxed) == 0) return 0;
+    ImageBlock* freed = nullptr;
+    {
+        std::lock_guard budgetLock(mutex);
+        std::lock_guard lock(imageMutex);
+        const auto finished = attachedRecorder.load(std::memory_order_acquire) != 0 ? finishedSerial.load(std::memory_order_acquire) : std::numeric_limits<std::uint64_t>::max();
+        collectImageQuarantine(finished, freed);
+    }
+    return freeImageBlocks(freed);
+}
+
+bool BufferPool::releaseHeldImageRanges() noexcept {
+    if (quarantinedImageRanges.load(std::memory_order_relaxed) == 0) return false;
+    ImageBlock* freed = nullptr;
+    bool released = false;
+    {
+        std::lock_guard budgetLock(mutex);
+        std::lock_guard lock(imageMutex);
+        released = !imageQuarantine.empty();
+        collectImageQuarantine(std::numeric_limits<std::uint64_t>::max(), freed);
+    }
+    if (released && imageQuarantineReleases.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[bufferpool] device memory is exhausted, so released image slab ranges held until the GPU work submitted before their release completed are reused before that\n");
+    freeImageBlocks(freed);
+    return released;
+}
+
+VkDeviceSize BufferPool::freeImageBlocks(ImageBlock* freed) noexcept {
+    VkDeviceSize bytes = 0;
+    while (freed != nullptr) {
+        std::unique_ptr<ImageBlock> block(freed);
+        freed = block->next;
+        MemoryAccounting::Free(freeMemory, device, block->memory);
+        bytes += imageBlockBytes;
+    }
+    return bytes;
+}
+
+void BufferPool::AttachRecorder(std::uint64_t recorder) noexcept {
+    std::lock_guard budgetLock(mutex);
+    std::lock_guard lock(imageMutex);
+    if (attachedRecorder.load(std::memory_order_relaxed) != 0) return;
+    submittedSerial.store(0, std::memory_order_relaxed);
+    finishedSerial.store(0, std::memory_order_relaxed);
+    attachedRecorder.store(recorder, std::memory_order_release);
+}
+
+void BufferPool::DetachRecorder(std::uint64_t recorder) noexcept {
+    ImageBlock* freed = nullptr;
+    {
+        std::lock_guard budgetLock(mutex);
+        std::lock_guard lock(imageMutex);
+        if (attachedRecorder.load(std::memory_order_relaxed) != recorder) return;
+        attachedRecorder.store(0, std::memory_order_release);
+        collectImageQuarantine(std::numeric_limits<std::uint64_t>::max(), freed);
+    }
+    freeImageBlocks(freed);
+}
+
+void BufferPool::NoteSubmitted(std::uint64_t recorder, std::uint64_t serial) noexcept {
+    if (attachedRecorder.load(std::memory_order_acquire) != recorder) return;
+    auto current = submittedSerial.load(std::memory_order_relaxed);
+    while (current < serial && !submittedSerial.compare_exchange_weak(current, serial, std::memory_order_acq_rel)) {
+    }
+}
+
+void BufferPool::NoteFinished(std::uint64_t recorder, std::uint64_t serial) noexcept {
+    if (attachedRecorder.load(std::memory_order_acquire) != recorder) return;
+    auto current = finishedSerial.load(std::memory_order_relaxed);
+    while (current < serial && !finishedSerial.compare_exchange_weak(current, serial, std::memory_order_acq_rel)) {
+    }
+}
+
+std::size_t BufferPool::QuarantinedImageRanges() {
+    std::lock_guard lock(imageMutex);
+    return imageQuarantine.size();
+}
+
+std::uint64_t BufferPool::ImageQuarantineOverflows() noexcept {
+    return imageQuarantineOverflows.load(std::memory_order_relaxed);
 }
 
 VkDeviceSize BufferPool::trimImageBlocks() {
-    VkDeviceSize bytes = 0;
+    VkDeviceSize bytes = collectImageQuarantine();
     for (;;) {
         std::unique_ptr<ImageBlock> released;
         {

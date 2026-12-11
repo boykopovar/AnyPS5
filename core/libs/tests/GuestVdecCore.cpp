@@ -1,5 +1,9 @@
 #include "prx/libSceVdecCore/include/Api.hpp"
 #include "prx/libSceVdecCore/include/Decoder.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "H264Fixture.hpp"
 
 #include <algorithm>
@@ -16,6 +20,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -69,6 +75,7 @@ void CheckExports() {
                              "sceVdecCoreCreateDecoder", "sceVdecCoreDeleteDecoder", "sceVdecCoreMapMemoryBlock"}) {
         Require(Resolve(name) != nullptr, name);
     }
+    Require(sceVdecCoreAnalyzeStream() == 0, "analyze stream");
 }
 
 void CheckInstanceSize() {
@@ -345,6 +352,14 @@ void CheckDecodeArguments() {
     Require(sceVdecCoreTrySyncDecodeWptr(nullptr, &count, &pointers[0], &pointers[1]) == InvalidArgument, "write-pointer try-sync without a decoder");
     Require(sceVdecCoreGetDecodeOutput(nullptr, &frameBuffer, 0, &output, nullptr) == InvalidArgument, "get output without a decoder");
     Require(sceVdecCoreGetDecodeOutput(decoder, &frameBuffer, 0, nullptr, nullptr) == InvalidArgument, "get output without output info");
+    auto* unmappedOutput = reinterpret_cast<VdecCoreOutputInfo*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, unmappedOutput, nullptr) == InvalidArgument && errno == 71,
+            "an unwritable output info is refused without changing errno");
+    auto* unmappedFrameBuffer = reinterpret_cast<VdecCoreFrameBuffer*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, unmappedFrameBuffer, 0, &output, nullptr) == InvalidArgument && errno == 71,
+            "an unreadable frame buffer description is refused without changing errno");
     Require(sceVdecCoreFlushDecodeOutput(nullptr, &count, nullptr) == InvalidArgument, "flush without a decoder");
     Require(count == 7 && pointers[0] == 7 && pointers[1] == 7, "refused calls leave their outputs alone");
 
@@ -552,9 +567,83 @@ void CheckDeleteWithQueuedInput() {
     Require(sceVdecCoreDeleteDecoder(held) == 0, "delete a decoder with held pictures");
 }
 
+std::uintptr_t g_vdecOutputHostWriteAddr = 0;
+std::size_t g_vdecOutputHostWriteHits = 0;
+
+void VdecOutputHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_vdecOutputHostWriteAddr && bytes == sizeof(VdecCoreOutputInfo)) ++g_vdecOutputHostWriteHits;
+    errno = EIO;
+}
+
+void CheckGetDecodeOutputHostWrite() {
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+    void* rwPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(rwPage != nullptr && roPage != nullptr, "allocate vdec host-write test pages");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect readonly vdec page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(rwPage != MAP_FAILED && roPage != MAP_FAILED, "allocate vdec host-write test pages");
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0, "protect readonly vdec page");
+#endif
+    void* decoder = CreateAvc(100);
+    auto* rwOutput = static_cast<VdecCoreOutputInfo*>(rwPage);
+    auto* roOutput = static_cast<VdecCoreOutputInfo*>(roPage);
+    std::memset(rwOutput, 0xab, sizeof(*rwOutput));
+
+    g_vdecOutputHostWriteAddr = reinterpret_cast<std::uintptr_t>(roOutput);
+    g_vdecOutputHostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&VdecOutputHostWriteHook);
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, roOutput, nullptr) == InvalidArgument,
+            "readonly output info is refused");
+    Require(errno == 71, "errno preserved on rejected sceVdecCoreGetDecodeOutput");
+    Require(g_vdecOutputHostWriteHits == 1, "host-write guard runs before writable check");
+
+    g_vdecOutputHostWriteAddr = reinterpret_cast<std::uintptr_t>(rwOutput);
+    g_vdecOutputHostWriteHits = 0;
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, rwOutput, nullptr) == NoPicture,
+            "writable output info succeeds on empty queue");
+    Require(errno == 71, "errno preserved on successful sceVdecCoreGetDecodeOutput");
+    Require(g_vdecOutputHostWriteHits == 2, "host-write guard runs for writable check and copy-out");
+    Require(rwOutput->frameWidth == 100 && rwOutput->pictureCount == 0, "empty queue output written");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            std::memset(rwOutput, 0xcd, sizeof(*rwOutput));
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, rwOutput, nullptr) == NoPicture,
+                    "tracked page output info succeeds");
+            Require(rwOutput->frameWidth == 100 && rwOutput->pictureCount == 0, "tracked page output written");
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+    }
+    munmap(rwPage, pageSize);
+    munmap(roPage, pageSize);
+#else
+    VirtualFree(rwPage, 0, MEM_RELEASE);
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#endif
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete host-write decoder");
+}
+
 }
 
 int main() {
+    CheckGetDecodeOutputHostWrite();
     CheckExports();
     CheckInstanceSize();
     CheckFrameBufferInfo();

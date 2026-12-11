@@ -1,5 +1,6 @@
 #include "LoadExec.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <array>
 #include <algorithm>
@@ -125,10 +126,11 @@ Handle Duplicate(HANDLE source, DWORD access) {
         environment.push_back(0);
     }
     environment.push_back(0);
+    const auto directory = HostExecutable::LaunchDirectory(target.parent_path().wstring(), "LoadExec");
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
                         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                        environment.data(), target.parent_path().c_str(), &startup.StartupInfo, &process))
+                        environment.data(), directory.c_str(), &startup.StartupInfo, &process))
         throw std::system_error(GetLastError(), std::system_category(), "LoadExec: creating the converted executable");
     Handle child(process.hProcess, CloseHandle), thread(process.hThread, CloseHandle);
     try {
