@@ -443,8 +443,6 @@ RelinkResult RelinkerPipeline::Relink() {
         if (!*dynSymTabBound) dynSymTabBoundExact = false;
     }
     if (!dynSymTabBound && (hasTag(DT_HASH) || hasTag(DT_GNU_HASH))) {
-        if (hasTag(DT_HASH) && hasTag(DT_GNU_HASH))
-            throw RelinkerException("Dynamic symbol table: both DT_HASH and DT_GNU_HASH are present");
         const auto range = MappedFileBackedRange(programHeaders, raw.size(), getTagValue(hasTag(DT_HASH) ? DT_HASH : DT_GNU_HASH));
         const auto bound = hasTag(DT_HASH)
             ? BoundFromSysvHash(raw, range.Begin, range)
