@@ -252,7 +252,7 @@ void CheckLaneGuard() {
     require(!PlanLaneGuard(true).has_value(), "first-lane T# reads whose selects a second read of the mask's value guards were looked up at the dword 0 record");
 }
 
-void CheckDeadPhiCycle() {
+void RunDescriptorPhiCycle(bool selector) {
     Fixture fixture(6u);
     auto& base = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {fixture.user[6], &fixture.builder.Constant(StrideShift)});
     std::array<IrValue*, DescriptorDwords> offsets{};
@@ -281,6 +281,7 @@ void CheckDeadPhiCycle() {
         latch[dword] = &fixture.Phi(4u, {{3u, &again}, {2u, header[dword]}});
         header[dword]->AddPhiOperand(fixture.blocks[4], latch[dword]);
     }
+    if (selector) fixture.program.Metadata().blockInfo[5].indirectTarget = header[0];
     require(fixture.Track().has_value(), "a T# carried around a loop and read again in it was not planned as a table");
     for (const IrBlock* block : fixture.program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
@@ -295,15 +296,24 @@ void CheckDeadPhiCycle() {
     }
 }
 
+void CheckDeadPhiCycle() {
+    RunDescriptorPhiCycle(false);
+}
+
+void CheckSelectorPhiCycle() {
+    RunDescriptorPhiCycle(true);
+}
+
 }
 
 int main() {
-    const std::array<std::pair<const char*, std::function<void()>>, 5> checks{{
+    const std::array<std::pair<const char*, std::function<void()>>, 6> checks{{
         {"second key on a live Phi arm", CheckLiveArmKeys},
         {"first-lane select guard", CheckSelectGuard},
         {"carried first-lane select guards", CheckCarriedSelectGuards},
         {"first-lane lane guard", CheckLaneGuard},
         {"dead descriptor Phi cycle", CheckDeadPhiCycle},
+        {"descriptor Phi read as a branch selector", CheckSelectorPhiCycle},
     }};
     int failures = 0;
     for (const auto& [name, check] : checks) {

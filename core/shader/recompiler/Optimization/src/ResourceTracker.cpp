@@ -2832,11 +2832,16 @@ private:
             }
         }
         std::unordered_map<const IrValue*, bool> tableFeeds;
+        std::unordered_set<const IrValue*> controls;
+        for (const auto& info : m_program.Metadata().blockInfo) {
+            if (info.condition != nullptr) controls.insert(info.condition->Resolve());
+            if (info.indirectTarget != nullptr) controls.insert(info.indirectTarget->Resolve());
+        }
         for (const auto& plan : m_tableColumns) {
             for (std::size_t index = 0; index < plan.reads.size(); index++) {
                 const IrValue* read = plan.reads[index];
                 std::unordered_set<const IrValue*> visited;
-                const bool onlyTables = FeedsOnlyTables(*read, visited, tableFeeds);
+                const bool onlyTables = FeedsOnlyTables(*read, visited, tableFeeds, controls);
                 if (onlyTables) {
                     for (const IrValue* phi : visited) tableFeeds.emplace(phi, true);
                 }
@@ -2915,13 +2920,14 @@ private:
         }
     }
 
-    bool FeedsOnlyTables(const IrValue& value, std::unordered_set<const IrValue*>& visited, std::unordered_map<const IrValue*, bool>& known) const {
+    bool FeedsOnlyTables(const IrValue& value, std::unordered_set<const IrValue*>& visited, std::unordered_map<const IrValue*, bool>& known, const std::unordered_set<const IrValue*>& controls) const {
+        if (controls.contains(&value)) return false;
         return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
             if (FindTableColumn(*user) != nullptr) return true;
             if (!user->IsPhi()) return false;
             if (const auto found = known.find(user); found != known.end()) return found->second;
             if (!visited.insert(user).second) return true;
-            const bool only = FeedsOnlyTables(*user, visited, known);
+            const bool only = FeedsOnlyTables(*user, visited, known, controls);
             if (!only) known.emplace(user, false);
             return only;
         });
