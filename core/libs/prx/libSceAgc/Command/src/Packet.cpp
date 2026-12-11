@@ -241,18 +241,15 @@ std::uint32_t* TryAllocateQueuePacket(CommandBuffer* buffer, std::uint32_t requi
     Require(required >= count, function, "packet exceeds its required capacity");
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
-    stripe.grown.wait(serialized, [&] {
-        const auto entry = stripe.find(buffer);
-        return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
-    });
-    if (available(*buffer, function) < required) {
+    stripe.wait(serialized, buffer);
+    if (AvailableWords(*buffer, function) < required) {
         Require(buffer->callback != nullptr, function, "command buffer exhausted");
         if (required > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return nullptr;
         {
             const GrowScope growing(stripe, serialized, buffer);
             buffer->callback(buffer, required + buffer->reserved_dw, buffer->user_data);
         }
-        if (available(*buffer, function) < required) return nullptr;
+        if (AvailableWords(*buffer, function) < required) return nullptr;
     }
     return advanceCommandCursor(buffer, count);
 }
