@@ -394,9 +394,19 @@ void Trace(const char* format, ...) {
     if (!TraceEnabled()) return;
     va_list args;
     va_start(args, format);
+#ifdef _WIN32
+    _lock_file(stderr);
+#else
+    flockfile(stderr);
+#endif
     std::fprintf(stderr, "[memory] ");
     std::vfprintf(stderr, format, args);
     std::fputc('\n', stderr);
+#ifdef _WIN32
+    _unlock_file(stderr);
+#else
+    funlockfile(stderr);
+#endif
     va_end(args);
 }
 

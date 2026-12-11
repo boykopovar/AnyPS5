@@ -134,7 +134,14 @@ struct LibreSsl3X509Crl {
     Asn1String* signature;
     int references;
     int flags;
-    unsigned char rest[112];
+    void* akid;
+    void* idp;
+    int idpFlags;
+    int idpReasons;
+    Asn1String* crlNumber;
+    Asn1String* baseCrlNumber;
+    unsigned char hash[64];
+    const LibreSsl3Stack* issuers;
 };
 
 static_assert(sizeof(LibreSsl3Revoked) == 40);
@@ -146,6 +153,12 @@ static_assert(offsetof(LibreSsl3CrlInfo, extensions) == 48);
 static_assert(sizeof(LibreSsl3X509Crl) == 144);
 static_assert(offsetof(LibreSsl3X509Crl, references) == 24);
 static_assert(offsetof(LibreSsl3X509Crl, flags) == 28);
+static_assert(offsetof(LibreSsl3X509Crl, akid) == 32);
+static_assert(offsetof(LibreSsl3X509Crl, idpReasons) == 52);
+static_assert(offsetof(LibreSsl3X509Crl, crlNumber) == 56);
+static_assert(offsetof(LibreSsl3X509Crl, baseCrlNumber) == 64);
+static_assert(offsetof(LibreSsl3X509Crl, hash) == 72);
+static_assert(offsetof(LibreSsl3X509Crl, issuers) == 136);
 
 struct LibreSsl3Dh {
     int pad;
@@ -394,6 +407,7 @@ int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSsl3SslCtx* context, Libr
 int APS5_VABI SSL_CTX_set0_chain_nid_postfix();
 std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context, std::int64_t timeout);
 int APS5_VABI SSL_CTX_set_quic_method_nid_postfix(LibreSsl3SslCtx* context, const void* quicMethod);
+int APS5_VABI SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(const LibreSsl3SslCtx* context);
 std::int64_t APS5_VABI SSL_SESSION_get_timeout_nid_postfix(const void* session);
 std::int64_t APS5_VABI SSL_SESSION_set_time_nid_postfix(void* session, std::int64_t time);
 std::uint64_t APS5_VABI SSL_SESSION_get_master_key_nid_postfix(const void* session, unsigned char* out, std::uint64_t outLength);
