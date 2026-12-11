@@ -131,6 +131,8 @@ struct ImageResource {
     TableOperation tableOperation = TableOperation::Supported;
     bool nestedTable = false;
     bool targetMerge = false;
+    bool flattened1DArray = false;
+    bool flattenAllowed = false;
     ImageOverwrite overwrite;
 
     bool operator==(const ImageResource& other) const = default;

@@ -55,6 +55,10 @@ struct DecodedImage {
     IrTextureNumericClass numericClass = IrTextureNumericClass::Unsupported;
     RdnaImageDimension dimension = RdnaImageDimension::Unknown;
     std::uint32_t mipCount = 1;
+    std::uint32_t surfaceMipCount = 1;
+    std::uint32_t arrayLayers = 1;
+    bool linear = false;
+    bool hasDcc = false;
     IrBufferFormat conversionFormat = IrBufferFormat::Invalid;
     std::uint32_t shaderSwizzle = ShaderImageIdentitySwizzle;
     bool cube = false;
@@ -322,6 +326,18 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         } else if (decoded.dimension == RdnaImageDimension::Dim1DArray) {
             decoded.dimension = RdnaImageDimension::Dim2DArray;
         }
+    }
+    const auto lastArray = descriptor.dwords[4] & 0x1fffu;
+    const auto firstArray = (descriptor.dwords[4] >> 16u) & 0x1fffu;
+    decoded.arrayLayers = lastArray >= firstArray ? lastArray - firstArray + 1u : 0u;
+    decoded.surfaceMipCount = ((descriptor.dwords[5] >> 4u) & 0xfu) + 1u;
+    if (GcnGuestShaders()) {
+        const auto tiling = GcnImageTilingIndex(descriptor.dwords[7]);
+        decoded.linear = tiling == 8u || tiling == 31u;
+    } else {
+        decoded.linear = ((descriptor.dwords[3] >> 20u) & 0x1fu) == 0u;
+        const auto metaAddress = ((static_cast<std::uint64_t>(descriptor.dwords[6]) >> 24u) & 0xffu) | (static_cast<std::uint64_t>(descriptor.dwords[7]) << 8u);
+        decoded.hasDcc = (descriptor.dwords[6] & (1u << 21u)) != 0u && metaAddress != 0u;
     }
     if (decoded.dimension == RdnaImageDimension::Dim1DArray && layerRowsCandidate(base) && viewsPastLayerLimit(descriptor, base.maxArrayLayers)) {
         decoded.dimension = RdnaImageDimension::Dim2D;
@@ -2215,7 +2231,7 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             rows.maxArrayLayers = plan.maxImageArrayLayers;
             if (inspectImageDescriptor(descriptor, rows, image.srgbDecodeFormats, GcnGuestShaders()).decoded.layerRows) throw LayerRowSamplesRequired("samples a 1D array past maxImageArrayLayers through a shader prepared without layer-row modes");
         }
-        static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, plan.info.runtimeImageModes.at(i)));
+        static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, plan.info.runtimeImageModes.at(i), plan.info.maxImageArrayLayers));
     }
 }
 
@@ -2271,16 +2287,16 @@ DecodeMemo& decodeMemo(const DecodeMemoKey& key) {
 constexpr std::uint32_t DecodeMemoEntries = (1u << 20u) / DecodeMemoShards;
 constexpr std::uint32_t DecodeFailed = 0x80000000u;
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn);
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers, bool gcn);
 
-std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t memoKey, std::uint32_t resource, bool gcn) {
+std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t memoKey, std::uint32_t resource, std::uint32_t maxImageArrayLayers, bool gcn) {
     DecodeMemoKey key{memoKey, resource, words.dwords, gcn};
     if (memoKey != 0u) {
         auto& memo = decodeMemo(key);
         std::lock_guard lock(memo.mutex);
         if (const auto found = memo.entries.find(key); found != memo.entries.end()) return found->second;
     }
-    const auto match = tryRuntimeImageMode(image, words, modes, gcn);
+    const auto match = tryRuntimeImageMode(image, words, modes, maxImageArrayLayers, gcn);
     const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
     if (memoKey != 0u) {
         auto& memo = decodeMemo(key);
@@ -2586,7 +2602,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
             out.map.insert(out.map.end(), record.begin(), record.end());
             return offset;
         }
-        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource, gcn);
+        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource, info.maxImageArrayLayers, gcn);
         if ((decoded & DecodeFailed) != 0u) {
             record[Abi::ImageRecordFlags] = poison(resource, static_cast<PoisonReason>(decoded & ~DecodeFailed), &words);
         } else {
@@ -2889,7 +2905,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 55, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -2920,7 +2936,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
-    mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
+    mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u) | (image.flattened1DArray ? 32u : 0u) | (image.flattenAllowed ? 64u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
     mix(image.srgbDecodeFormats);
     mix(image.maxArrayLayers);
@@ -3142,6 +3158,12 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
+        if (!table && image.flattenAllowed && mode.dimension == RdnaImageDimension::Dim1DArray && NarrowImageAtomicBits(mode) == 0u) {
+            auto flattened = mode;
+            flattened.dimension = RdnaImageDimension::Dim2D;
+            flattened.flattened1DArray = true;
+            modes.push_back(flattened);
+        }
         if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
             const bool declaredArray = image.dimension == RdnaImageDimension::Dim2DArray;
@@ -3405,13 +3427,13 @@ const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource
     return nullptr;
 }
 
-RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
-    return tryRuntimeImageMode(image, descriptor, modes, GcnGuestShaders());
+RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers) {
+    return tryRuntimeImageMode(image, descriptor, modes, maxImageArrayLayers, GcnGuestShaders());
 }
 
 namespace {
 
-RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn) {
+RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers, bool gcn) {
     RuntimeImageModeMatch result;
     const auto reject = [&](PoisonReason reason, std::string detail) {
         result.reason = reason;
@@ -3427,6 +3449,11 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, gcn);
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
+    const bool flattenRequired = image.flattenAllowed && decoded.dimension == RdnaImageDimension::Dim1DArray && maxImageArrayLayers != 0u && decoded.arrayLayers > maxImageArrayLayers;
+    const bool flattenSupported = flattenRequired && decoded.surfaceMipCount == 1u && decoded.linear && !decoded.hasDcc;
+    if (flattenRequired && !flattenSupported) return reject(PoisonReason::Dimension, "a 1D array past maxImageArrayLayers with mip levels, tiled storage or DCC metadata is not implemented");
+    const auto modeEligible = [&](const ImageResource& mode) { return mode.flattened1DArray ? flattenSupported : !flattenRequired; };
+    const auto dimensionMatches = [&](const ImageResource& mode) { return mode.flattened1DArray ? flattenSupported && mode.dimension == RdnaImageDimension::Dim2D : mode.dimension == decoded.dimension; };
     const auto format = rawImageFormat(descriptor);
     const bool emulated = image.depthCompare && format != IrBufferFormat::Format32Float && format != IrBufferFormat::Format16UNorm && !IsDepthBitsTexture(descriptor.dwords[1], descriptor.dwords[3]);
     if (!emulated && (image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) != 0u) return reject(PoisonReason::UnsupportedOperation, "native comparison with a nonconstant texel offset requires VK_KHR_maintenance8 and shaderImageGatherExtended");
@@ -3444,7 +3471,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (decoded.mipCount > (image.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u)) return reject(PoisonReason::InvalidFormat, "runtime storage image mip capacity exceeded");
     if ((descriptorImageSwizzle(descriptor) & 06666u) == 0u && !decoded.fmask && !decoded.depthBits && decoded.conversionFormat == IrBufferFormat::Invalid && !decoded.srgbDecode) {
         for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-            if (modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass) {
+            if (modeEligible(modes[index]) && modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass) {
                 result.mode = index;
                 return result;
             }
@@ -3455,9 +3482,10 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     }
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         const auto& mode = modes[index];
+        if (!modeEligible(mode)) continue;
         if (mode.constantSwizzle) continue;
         if (((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) != emulated) continue;
-        if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
+        if (mode.numericClass == decoded.numericClass && dimensionMatches(mode) && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
             result.mode = index;
             return result;
         }
@@ -3477,15 +3505,15 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         : decoded.srgbDecode ? PoisonReason::SrgbUnsupported
         : decoded.conversionFormat != IrBufferFormat::Invalid ? PoisonReason::Conversion
         : decoded.dimension == RdnaImageDimension::Dim2DMsaa || decoded.dimension == RdnaImageDimension::Dim2DMsaaArray ? PoisonReason::Multisampled
-        : std::none_of(modes.begin(), modes.end(), [&](const ImageResource& mode) { return mode.dimension == decoded.dimension && mode.cube == decoded.cube; }) ? PoisonReason::Dimension
+        : std::none_of(modes.begin(), modes.end(), [&](const ImageResource& mode) { return modeEligible(mode) && dimensionMatches(mode) && mode.cube == decoded.cube; }) ? PoisonReason::Dimension
         : PoisonReason::NumericClass;
     return reject(reason, message + words);
 }
 
 }
 
-std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
-    const auto match = TryRuntimeImageMode(image, descriptor, modes);
+std::uint32_t ResourceMaterializer::RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, std::uint32_t maxImageArrayLayers) {
+    const auto match = TryRuntimeImageMode(image, descriptor, modes, maxImageArrayLayers);
     if (!match.mode.has_value()) throw std::runtime_error(match.detail);
     return *match.mode;
 }
@@ -3682,6 +3710,13 @@ ImageModeList ResourceMaterializer::SharedRuntimeImageModes(const ImageResource&
 }
 
 void ResourceMaterializer::PrepareImageModes(ShaderInfo& info) {
+    std::vector<bool> sampled(info.images.size(), false);
+    for (const auto& pair : info.sampledPairs) if (pair.image < sampled.size()) sampled[pair.image] = true;
+    for (std::size_t index = 0; index < info.images.size(); ++index) {
+        auto& image = info.images[index];
+        image.flattened1DArray = false;
+        image.flattenAllowed = !sampled[index] && image.dimension == RdnaImageDimension::Dim1DArray;
+    }
     info.runtimeImageModes.clear();
     info.runtimeImageModes.reserve(info.images.size());
     for (const auto& image : info.images) info.runtimeImageModes.push_back(SharedRuntimeImageModes(image));
