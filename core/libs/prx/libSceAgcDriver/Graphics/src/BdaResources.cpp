@@ -668,8 +668,8 @@ bool LoopGuardTripped() {
     return loopGuardTripped.load(std::memory_order_relaxed);
 }
 
-void BdaResources::CheckFault() const {
-    checkFault(*this);
+void BdaResources::CheckFault(const GuestBufferMemory* memory) const {
+    checkFault(*this, memory);
 }
 
 void BdaResources::CheckUse(const BdaResources* record) const {
@@ -684,10 +684,10 @@ void BdaResources::CheckUse(const BdaResources* record) const {
     checkFault(checked);
 }
 
-void BdaResources::checkFault(const BdaResources& record) const {
+void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemory* memory) const {
     if (record.faultChunk == nullptr) return;
     record.collectStorePages();
-    if (!reportOnly) markWrittenPages(record);
+    if (!reportOnly) markWrittenPages(record, memory);
     ShaderRecompiler::BdaAbi::Fault report{};
     std::memcpy(&report, record.faultBytes().data(), sizeof(report));
     if (report.state == ShaderRecompiler::BdaAbi::FaultState::Empty) {
@@ -821,12 +821,13 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeCoarseWri
     return std::exchange(coarseWrittenPages, {});
 }
 
-void BdaResources::markWrittenPages(const BdaResources& record) const {
+void BdaResources::markWrittenPages(const BdaResources& record, const GuestBufferMemory* memory) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
     const auto bytes = record.faultBytes();
     if (bytes.size() < Abi::FaultBufferBytes) return;
     auto* words = reinterpret_cast<std::uint32_t*>(bytes.data());
     if (words[Abi::WrittenDirtyWord] == 0) return;
+    writtenPagesComplete = false;
     const auto tableBytes = TableBytes();
     Abi::Header header{};
     Require(tableBytes.size() >= sizeof(header), "BDA written-page record without a page table");
@@ -835,6 +836,18 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
     const auto wordCount = bytes.size() / sizeof(std::uint32_t);
     WriteCounts counts;
     std::vector<std::pair<std::uint64_t, std::size_t>> granted;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> collected;
+    const auto commitCollected = [&] {
+        if (collected.empty()) return;
+        if (memory != nullptr && memory->HasShadowOverlays()) memory->FilterShadowOverlayWrites(collected);
+        for (const auto& [begin, end] : collected) {
+            std::uint64_t order = 0;
+            static_cast<void>(GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order));
+            writtenPagesGeneration = std::max(writtenPagesGeneration, order);
+            writtenPages.emplace_back(begin, end);
+        }
+        collected.clear();
+    };
     const auto pagesOf = [](std::uint64_t begin, std::size_t size) { return ((begin + size - 1) >> Abi::WrittenPageShift) - (begin >> Abi::WrittenPageShift) + 1; };
     for (std::uint32_t index = 0; index < header.count; ++index) {
         Abi::Range range{};
@@ -846,14 +859,14 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
             const auto end = begin + size;
             for (const auto& [base, length] : imageTableRanges) {
                 if (length != 0 && begin < base + length && base < end) {
+                    commitCollected();
                     std::ostringstream message;
                     message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
                     if (coarse) message << " (or a page-map alias in a coarse written-page granule marks it)";
                     Require(false, message.str());
                 }
             }
-            GuestMemory::MarkPossiblyWritten(begin, size);
-            writtenPages.emplace_back(begin, end);
+            collected.emplace_back(begin, end);
             if (coarse) coarseWrittenPages.emplace_back(begin, end);
             const auto marked = pagesOf(begin, size);
             counts.pages += marked;
@@ -868,6 +881,8 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
         const auto count = Abi::WrittenBlockWords(range.begin, range.end, block.shift);
         std::memset(words + block.word, 0, static_cast<std::size_t>(count) * sizeof(std::uint32_t));
     }
+    commitCollected();
+    writtenPagesComplete = true;
     for (const auto& [begin, size] : granted) Abi::ClearWrittenPageMap(words, begin, size);
     words[Abi::WrittenDirtyWord] = 0;
     noteDispatchWrites(counts);
