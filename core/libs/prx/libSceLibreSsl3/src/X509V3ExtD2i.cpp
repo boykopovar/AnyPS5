@@ -120,7 +120,7 @@ constexpr Method Methods[] = {
     {747, Decoder::Unsupported},
     {748, Decoder::Integer},
     {770, Decoder::Unsupported},
-    {771, Decoder::Unsupported},
+    {771, Decoder::GeneralNames},
     {857, Decoder::Unsupported},
     {1018, Decoder::Unsupported},
     {1019, Decoder::Null},

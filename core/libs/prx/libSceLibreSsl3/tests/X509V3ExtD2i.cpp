@@ -1205,6 +1205,15 @@ void TestGeneralNames() {
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
 
+void TestCertificateIssuer() {
+    LibreSslStack* names = DecodeGeneralNames(771, FromHex("3003820161"));
+    Require(sk_num_nid_postfix(names) == 1);
+    RequireString(GeneralNameAt(names, 0, 2)->value, 22, {'a'});
+    FreeGeneralNames(names);
+    Require(allocations.empty());
+    RequireMalformed(771, {{FromHex("30020500"), {143, 58}}});
+}
+
 void TestUnsupported() {
     Fixture certificatePolicies(89, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&certificatePolicies.extension); });
@@ -1410,6 +1419,7 @@ int main() {
     TestStructuredRoundTrips();
     TestNidResolution();
     TestGeneralNames();
+    TestCertificateIssuer();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();
