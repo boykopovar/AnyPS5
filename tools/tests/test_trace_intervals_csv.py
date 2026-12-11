@@ -95,6 +95,17 @@ class IntervalCsvTests(unittest.TestCase):
             self.assertEqual(dropped.returncode, 2, dropped.stderr)
             self.assertEqual(dropped.stdout, b"")
 
+    def test_cli_handles_a_reader_that_closes_before_the_csv_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            path.write_bytes(b"")
+            with subprocess.Popen([sys.executable, trace_intervals_csv.__file__, str(path)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                process.stdout.close()
+                stderr = process.stderr.read()
+                self.assertEqual(process.wait(timeout=10), 0, stderr)
+                self.assertEqual(stderr, b"")
+
     def test_actual_cli_and_empty_input(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.jsonl"
