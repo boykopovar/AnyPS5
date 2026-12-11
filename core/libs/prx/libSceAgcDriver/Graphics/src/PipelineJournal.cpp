@@ -226,7 +226,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.U32(static_cast<std::uint32_t>(state.topology));
     writer.Bool(state.primitiveRestart);
     writer.Bool(state.negativeOneToOne);
-    writer.Bool(state.depthClamp);
+    writer.Raw(state.depthClamp);
     writer.U32(static_cast<std::uint32_t>(state.conservativeRasterization));
     writer.U32(state.cullMode);
     writer.U32(static_cast<std::uint32_t>(state.polygonMode));
@@ -303,7 +303,8 @@ void decodeState(Reader& reader, State& state) {
     state.topology = static_cast<VkPrimitiveTopology>(reader.U32());
     state.primitiveRestart = reader.Bool();
     state.negativeOneToOne = reader.Bool();
-    state.depthClamp = reader.Bool();
+    state.depthClamp = reader.Raw<RasterDepthClamp>();
+    if (state.depthClamp > RasterDepthClamp::WithClip) reader.Fail();
     state.conservativeRasterization = static_cast<VkConservativeRasterizationModeEXT>(reader.U32());
     state.cullMode = reader.U32();
     state.polygonMode = static_cast<VkPolygonMode>(reader.U32());
@@ -809,9 +810,10 @@ public:
     }
 
     bool Run(std::function<void()> work, std::size_t bytes) {
-        if (!work || !Enabled()) return false;
+        if (!work || path.empty()) return false;
         {
             std::lock_guard lock(mutex);
+            if (mismatched.load(std::memory_order_relaxed)) return false;
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
             if (bytes > MaxInputBytes - queuedInputBytes) return false;
             auto use = inputUse.lock();
@@ -1060,10 +1062,12 @@ private:
             }
             try {
                 if (pending.input) {
-                    std::filesystem::create_directories(path.parent_path());
-                    CacheFileLock lock(lockPath);
-                    if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
-                    pending.input();
+                    if (Enabled()) {
+                        std::filesystem::create_directories(path.parent_path());
+                        CacheFileLock lock(lockPath);
+                        if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
+                        pending.input();
+                    }
                 } else {
                     write(pending);
                 }
@@ -1868,7 +1872,7 @@ bool BindPipelineJournal(std::uint64_t deviceFingerprint) {
 
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr) journal->Flush();
+    if (journal != nullptr && !journal->Path().empty()) journal->Flush();
 }
 
 void ReportPipelineJournal() {
@@ -1881,9 +1885,7 @@ void ReportPipelineJournal() {
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
-    std::array<std::uint32_t, 7> words{properties.vendorID, properties.deviceID, properties.driverVersion, 0u, 0u, 0u, 0u};
-    static_assert(VK_UUID_SIZE == 16);
-    std::memcpy(words.data() + 3, properties.pipelineCacheUUID, VK_UUID_SIZE);
+    const std::array<std::uint32_t, 3> words{properties.vendorID, properties.deviceID, properties.driverVersion};
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 

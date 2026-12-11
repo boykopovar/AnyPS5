@@ -467,6 +467,7 @@ struct SpirvTarget {
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
     std::optional<DescriptorTargetLimits> descriptorLimits;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct BindingLayout {
@@ -804,6 +805,7 @@ struct DescriptorBinding {
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
+    std::vector<std::uint32_t> bufferReadBound;
     std::vector<ImageOverwrite> imageOverwrites;
 };
 

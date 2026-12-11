@@ -1,5 +1,9 @@
 import sys
+import contextlib
+import errno
+import io
 import json
+import os
 import argparse
 import re
 import xml.etree.ElementTree as ET
@@ -138,6 +142,26 @@ def main(argv=None):
         parser.error(f"{args.junit}: {error}")
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        status = report(args, found)
+    try:
+        sys.stdout.write(output.getvalue())
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+    return status
+
+
+def report(args, found):
     if args.list:
         for name, output in found:
             reason = next((match.group(0) for line in output.splitlines()
