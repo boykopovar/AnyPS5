@@ -1,4 +1,8 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "unicode/ucnv.h"
 #include <array>
 #include <cerrno>
@@ -126,9 +130,65 @@ void GuestPointers() {
 #endif
 }
 
+std::uintptr_t g_expectedAddress = 0;
+std::size_t g_expectedBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedAddress && bytes == g_expectedBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
+void HostWriteGuard() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(mapping != nullptr, "allocate host write page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED, "allocate host write page");
+#endif
+    auto* status = static_cast<std::int32_t*>(mapping);
+    *status = 0;
+    auto nativeStatus = static_cast<UErrorCode>(0);
+    const char* expected = ucnv_getStandard(0, &nativeStatus);
+    g_expectedAddress = reinterpret_cast<std::uintptr_t>(status);
+    g_expectedBytes = sizeof(*status);
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+    errno = 71;
+    const char* name = ucnv_getStandard_nid_postfix(0, status);
+    const int savedErrno = errno;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require((name == nullptr) == (expected == nullptr) && *status == static_cast<std::int32_t>(nativeStatus), "host write guard matches bundled ICU");
+    Require(savedErrno == 71, "host write guard preserves errno");
+    const std::size_t expectedHits = static_cast<std::int32_t>(nativeStatus) != 0 ? 2 : 1;
+    Require(g_hostWriteHits == expectedHits, "ucnv_getStandard enters HostWrite before GuestWritable");
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            *status = 0;
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            const char* watchedName = ucnv_getStandard_nid_postfix(0, status);
+            Require((watchedName == nullptr) == (expected == nullptr) && *status == static_cast<std::int32_t>(nativeStatus), "tracked arena page passes HostWrite check");
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+    }
+    munmap(mapping, pageSize);
+#else
+    VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+}
+
 }
 
 int main() {
     Parity();
     GuestPointers();
+    HostWriteGuard();
 }

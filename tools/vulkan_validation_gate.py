@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 FORCED = {"ANYPS5_REQUIRE_VULKAN": "1", "ANYPS5_NO_SHADER_CACHE": "1",
           "VK_INSTANCE_LAYERS": "VK_LAYER_KHRONOS_validation", "VK_LOADER_DEBUG": "layer"}
-PUBLIC_ENV = ("ANYPS5_GPU", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH")
+PUBLIC_ENV = ("ANYPS5_GPU", "ANYPS5_GPU_INDEX", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH")
 DIAGNOSTIC = re.compile(r"\b(VUID-[A-Za-z0-9_-]+|SYNC-HAZARD-[A-Za-z0-9_-]+)")
 VALIDATION_ID = re.compile(
     r"Validation (?:Error|(?:Performance )?Warning):\s*\[\s*([^]\r\n]+?)\s*\]"
@@ -82,7 +82,7 @@ def positive(value):
 
 def git(source, *arguments):
     return subprocess.run(["git", "-C", str(source), *arguments], capture_output=True,
-                          text=True, encoding="utf-8", check=True).stdout.strip()
+                          text=True, encoding="utf-8", check=True).stdout.removesuffix("\n")
 
 
 def identity(source, expected):

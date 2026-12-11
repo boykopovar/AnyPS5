@@ -74,7 +74,9 @@ def timeline_sequence(command, header):
 
 def previous_sequence(path):
     try:
-        with path.open("rb") as source:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"{path}: command file must be a regular file")
             contents = source.read(COMMAND_FILE_BYTES + 1)
     except FileNotFoundError:
         return 0
@@ -159,8 +161,16 @@ def main(argv=None):
         mask = button_mask(args.button)
     except argparse.ArgumentTypeError as error:
         parser.error(str(error))
+    requested_path = args.path
+    if requested_path.is_symlink():
+        try:
+            args.path = requested_path.resolve()
+        except (OSError, RuntimeError) as error:
+            parser.error(str(error))
+        if args.path.is_symlink():
+            parser.error(f"symbolic link loop: {requested_path}")
     if args.path.is_dir():
-        parser.error(f"{args.path} is a directory")
+        parser.error(f"{requested_path} is a directory")
     if not args.path.parent.is_dir():
         parser.error(f"directory does not exist: {args.path.parent}")
     if not 1 <= args.hold_ms <= 5000:
