@@ -1205,6 +1205,73 @@ void TestGeneralNames() {
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
 
+struct CrlIdValue {
+    Asn1String* url;
+    Asn1String* number;
+    Asn1String* time;
+};
+
+void FreeCrlId(void* value) {
+    auto* id = static_cast<CrlIdValue*>(value);
+    ASN1_OCTET_STRING_free_nid_postfix(id->url);
+    FreeInteger(id->number);
+    ASN1_OCTET_STRING_free_nid_postfix(id->time);
+    free_nid_postfix(id);
+}
+
+std::vector<int> TopLevelQueue(int nid, const Bytes& bytes) {
+    Require(DecodeValue(nid, bytes) == nullptr);
+    std::vector<int> queue = DrainReasons();
+    Require(!queue.empty());
+    return queue;
+}
+
+std::vector<int> Nested(std::vector<int> queue, int count) {
+    queue.insert(queue.end(), static_cast<std::size_t>(count), 58);
+    return queue;
+}
+
+void TestCrlId() {
+    const Bytes url = Element(0xa0, Element(0x16, {'u', 'r', 'l'}));
+    const Bytes number = Element(0xa1, FromHex("020107"));
+    const Bytes time = Element(0xa2, Element(0x18, {'2', '0', '2', '6', '1', '2', '1', '1', '1', '2', '0', '0', '0', '0', 'Z'}));
+    auto* full = static_cast<CrlIdValue*>(DecodeValue(367, Element(0x30, Joined({url, number, time}))));
+    Require(full != nullptr);
+    RequireQueue({});
+    RequireString(full->url, 22, {'u', 'r', 'l'});
+    Require(full->number->type == 2 && full->number->length == 1 && full->number->data[0] == 7);
+    Require(full->time->type == 24 && full->time->length == 15);
+    FreeCrlId(full);
+    Require(allocations.empty());
+    for (const Bytes& bytes : {FromHex("3000"), Element(0x30, time), Element(0x30, Joined({url, time}))}) {
+        auto* partial = static_cast<CrlIdValue*>(DecodeValue(367, bytes));
+        Require(partial != nullptr);
+        RequireQueue({});
+        Require(partial->number == nullptr);
+        Require((partial->time != nullptr) == (bytes.size() > 2));
+        FreeCrlId(partial);
+        Require(allocations.empty());
+    }
+    const std::vector<int> wrongInteger = TopLevelQueue(88, FromHex("040107"));
+    const std::vector<int> badTime = TopLevelQueue(142, FromHex("18023132"));
+    RequireMalformed(367, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("1000"), {149}},
+        {FromHex("30020000"), {159}},
+        {FromHex("300480021600"), {120}},
+        {FromHex("3004a3020500"), {168, 58}},
+        {Element(0x30, Joined({number, url})), {168, 58}},
+        {FromHex("3004a0020500"), {168, 58, 58, 58}},
+        {FromHex("3005a103040107"), Nested(wrongInteger, 2)},
+        {FromHex("3006a20418023132"), Nested(badTime, 2)},
+        {FromHex("3007a00516017505" "00"), {148}},
+        {Element(0x30, Joined({url, number, time, FromHex("0500")})), {148}},
+        {Element(0x30, Joined({url, FromHex("0000")})), {159}},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(367, Element(0x30, Joined({url, number, time})), FreeCrlId))
+        Require(!queue.empty());
+}
+
 void TestUnsupported() {
     Fixture certificatePolicies(89, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&certificatePolicies.extension); });
@@ -1410,6 +1477,7 @@ int main() {
     TestStructuredRoundTrips();
     TestNidResolution();
     TestGeneralNames();
+    TestCrlId();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();
