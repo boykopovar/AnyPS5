@@ -34,7 +34,6 @@
 #include <climits>
 #include <cmath>
 #include <limits>
-#include <numbers>
 
 namespace {
 
@@ -48,12 +47,12 @@ static_assert(std::numeric_limits<long double>::digits == 53 || std::numeric_lim
 
 template <class T> constexpr T Epsilon = std::numeric_limits<T>::epsilon();
 template <class T> constexpr int MaxExponent = std::numeric_limits<T>::max_exponent;
-template <class T> constexpr T HalfPi = std::numbers::pi_v<T> / 2;
+template <class T> constexpr T HalfPi = T(1.57079632679489661923132169163975144L);
 template <class T> constexpr T HalfPiLow = std::numeric_limits<T>::digits == 64    ? T(-2.50827880633416601178e-20L)
                                            : std::numeric_limits<T>::digits == 53 ? T(6.12323399573676588613e-17L)
                                                                                  : T(4.33590506506189051239852201302167598e-35L);
-template <class T> constexpr T Ln2 = std::numbers::ln2_v<T>;
-template <class T> constexpr T E = std::numbers::e_v<T>;
+template <class T> constexpr T Ln2 = T(0.693147180559945309417232121458176568L);
+template <class T> constexpr T E = T(2.71828182845904523536028747135266250L);
 template <class T> constexpr T RecipEpsilon = 1 / Epsilon<T>;
 template <class T> constexpr int Cutoff = std::numeric_limits<T>::digits / 2 + 1;
 template <class T> const T SqrtMin = std::sqrt(std::numeric_limits<T>::min());

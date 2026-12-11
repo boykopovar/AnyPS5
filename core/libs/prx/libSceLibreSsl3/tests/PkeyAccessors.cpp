@@ -254,6 +254,13 @@ int main() {
     other.key = &ec;
     Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&other) == nullptr);
     Require(ERR_get_error_nid_postfix() == 0x06fff07f);
+    for (const int type : {6, 912}) {
+        LibreSsl3EvpPkey empty{};
+        empty.references = 1;
+        empty.type = type;
+        Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&empty) == nullptr);
+        Require(ERR_get_error_nid_postfix() == 0);
+    }
 
     LibreSsl3EvpPkey assigned{};
     assigned.references = 1;
