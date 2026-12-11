@@ -3143,7 +3143,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             Require(map[ShaderRecompiler::ImageTableAbi::HeaderElementCount] == elements, "image table map disagrees with its image binding");
             const auto faults = map[ShaderRecompiler::ImageTableAbi::HeaderElementFaults];
             const auto samplerFaults = map[ShaderRecompiler::ImageTableAbi::HeaderSamplerFaults];
-            Require(static_cast<std::uint64_t>(faults) + elements <= map.size() && static_cast<std::uint64_t>(samplerFaults) + map[ShaderRecompiler::ImageTableAbi::HeaderSamplerCount] / 4u <= map.size(), "image table map is truncated");
+            Require(static_cast<std::uint64_t>(faults) + elements <= map.size() && static_cast<std::uint64_t>(samplerFaults) + map[ShaderRecompiler::ImageTableAbi::HeaderSamplerCount] <= map.size(), "image table map is truncated");
             if (table.images == nullptr) continue;
             table.set = splitSets && table.stage == ShaderRecompiler::ShaderStage::Fragment ? 1u : 0u;
             table.elementBase = tableElements[table.set];
@@ -6505,9 +6505,17 @@ std::optional<std::size_t> ShaderResources::shaderDataAllocation(const CompiledS
     return std::nullopt;
 }
 
-VkBuffer ShaderResources::shaderDataBuffer(const CompiledShader& shader) const {
+std::optional<ShaderResources::BoundData> ShaderResources::boundShaderData(const CompiledShader& shader, const DrawBindings* overlay) const {
     const auto allocation = shaderDataAllocation(shader);
-    return allocation.has_value() ? allocations[*allocation].buffer->Handle() : VK_NULL_HANDLE;
+    if (!allocation.has_value()) return std::nullopt;
+    if (overlay != nullptr) {
+        const auto snapshot = std::ranges::find_if(overlay->snapshots, [&](const DrawBindings::Snapshot& entry) { return entry.allocation == *allocation; });
+        if (snapshot != overlay->snapshots.end()) {
+            Require(snapshot->buffer != nullptr, "an overlay binds the shader data outside a buffer of its own");
+            return BoundData{snapshot->buffer->Handle(), snapshot->offset, &*snapshot};
+        }
+    }
+    return BoundData{allocations[*allocation].buffer->Handle(), 0, nullptr};
 }
 
 void ShaderResources::forgetShaderDataWords(const CompiledShader& shader) {
@@ -7047,23 +7055,28 @@ std::uint32_t ShaderResources::rejectTableElement(TableStage& table, std::span<c
 
 void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding& binding, VkShaderStageFlags flags, TableStage& table) {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
-    Require(binding.kind == ShaderRecompiler::DescriptorKind::Sampler && binding.guestDescriptor.size() == static_cast<std::size_t>(binding.count) * 4u && binding.samplerDepthCompare.size() == binding.count && binding.count % Abi::SamplerEntryElements == 0u, "sampler table binding is malformed");
+    Require(binding.kind == ShaderRecompiler::DescriptorKind::Sampler && binding.guestDescriptor.size() == static_cast<std::size_t>(binding.count) * 4u && binding.samplerDepthCompare.size() == binding.count && binding.samplerIntegerBorder.size() == binding.count, "sampler table binding is malformed");
     Require(context.samplerTableCapacity != 0, "sampler tables need runtimeDescriptorArray and descriptorBindingPartiallyBound, which the device lacks");
     const VkDescriptorBindingFlags samplerTableFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | (context.samplerTableUpdateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
     Binding item{{binding.binding, VK_DESCRIPTOR_TYPE_SAMPLER, context.samplerTableCapacity, flags, nullptr}, {}, {}, samplerTableFlags};
     static const bool noSamplerCache = std::getenv("APS5_NO_SAMPLER_CACHE") != nullptr;
-    for (std::uint32_t entry = 0; entry < binding.count / Abi::SamplerEntryElements; ++entry) {
-        const auto first = entry * Abi::SamplerEntryElements;
+    for (std::uint32_t first = 0; first < binding.count; ) {
+        Require(first + Abi::SamplerEntryElements <= binding.count, "sampler table binding is malformed");
+        for (std::uint32_t offset = 0; offset < Abi::SamplerEntryElements; ++offset) Require(!binding.samplerIntegerBorder.at(first + offset), "sampler table binding is malformed");
+        const bool hasIntegerBorder = first + Abi::SamplerBorderEntryElements <= binding.count && binding.samplerIntegerBorder.at(first + Abi::SamplerEntryElements);
+        const std::uint32_t entryElements = hasIntegerBorder ? Abi::SamplerBorderEntryElements : Abi::SamplerEntryElements;
         const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(first) * 4u, 4u);
         std::string rejected;
-        if (first + Abi::SamplerEntryElements > context.samplerTableCapacity) rejected = "the sampler table exceeds the device's capacity of " + std::to_string(context.samplerTableCapacity) + " samplers";
+        if (first + entryElements > context.samplerTableCapacity) rejected = "the sampler table exceeds the device's capacity of " + std::to_string(context.samplerTableCapacity) + " samplers";
         const float anisotropyLimit = context.limits.maxSamplerAnisotropy;
         const float lodBiasLimit = context.limits.maxSamplerLodBias;
         std::string verdictKey(reinterpret_cast<const char*>(&anisotropyLimit), sizeof(anisotropyLimit));
         verdictKey.append(reinterpret_cast<const char*>(&lodBiasLimit), sizeof(lodBiasLimit));
         for (const bool capability : {context.samplerAnisotropy, context.samplerFilterMinmax, context.samplerMirrorClampToEdge, context.nonSeamlessCubeMap}) verdictKey.push_back(capability ? '1' : '0');
-        verdictKey.append(reinterpret_cast<const char*>(binding.guestDescriptor.data() + static_cast<std::size_t>(first) * 4u), static_cast<std::size_t>(Abi::SamplerEntryElements) * 4u * sizeof(std::uint32_t));
-        for (std::uint32_t element = first; element < first + Abi::SamplerEntryElements; ++element) verdictKey.push_back(binding.samplerDepthCompare.at(element) ? '1' : '0');
+        verdictKey.push_back(static_cast<char>('0' + entryElements));
+        verdictKey.append(reinterpret_cast<const char*>(binding.guestDescriptor.data() + static_cast<std::size_t>(first) * 4u), static_cast<std::size_t>(entryElements) * 4u * sizeof(std::uint32_t));
+        for (std::uint32_t element = first; element < first + entryElements; ++element) verdictKey.push_back(binding.samplerDepthCompare.at(element) ? '1' : '0');
+        for (std::uint32_t element = first; element < first + entryElements; ++element) verdictKey.push_back(binding.samplerIntegerBorder.at(element) ? '1' : '0');
         static std::mutex verdictMutex;
         static std::unordered_map<std::string, std::string> verdicts;
         bool known = false;
@@ -7074,43 +7087,46 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 known = true;
             }
         }
-        for (std::uint32_t element = first; !known && rejected.empty() && element < first + Abi::SamplerEntryElements; ++element) {
+        for (std::uint32_t element = first; !known && rejected.empty() && element < first + entryElements; ++element) {
             try {
                 const auto elementWords = std::span<const std::uint32_t, 4>(binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u, 4u);
-                auto resource = DecodeSamplerResource(elementWords);
+                const bool integerBorder = binding.samplerIntegerBorder.at(element);
+                auto resource = DecodeSamplerResource(elementWords, false, false, integerBorder);
                 resource.compareEnable = binding.samplerDepthCompare.at(element);
                 Sampler::Validate(context, resource);
                 Require(!Sampler::ShaderAppliesLodBias(resource), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
                 Require(!Sampler::ReadsOpaqueBlackBorder(resource), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
-                Require(resource.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && resource.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && resource.addressModeW != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "a sampler table entry with a border needs dynamic texture numeric-class pairing, which is not implemented");
                 Require(!SingleLevelSamplerWords(elementWords, true, false).has_value(), "a sampler table entry with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
             } catch (const std::runtime_error& error) {
                 rejected = error.what();
             }
         }
-        if (!known && first + Abi::SamplerEntryElements <= context.samplerTableCapacity) {
+        if (!known && first + entryElements <= context.samplerTableCapacity) {
             std::lock_guard lock(verdictMutex);
             if (verdicts.size() >= 65536u) verdicts.clear();
             verdicts.emplace(std::move(verdictKey), rejected);
         }
         if (!rejected.empty()) {
-            table.samplerRejections.emplace_back(entry, rejectTableElement(table, words, rejected));
-            item.imageAllocations.insert(item.imageAllocations.end(), Abi::SamplerEntryElements, std::numeric_limits<std::size_t>::max());
+            table.samplerRejections.emplace_back(first, rejectTableElement(table, words, rejected));
+            item.imageAllocations.insert(item.imageAllocations.end(), entryElements, std::numeric_limits<std::size_t>::max());
+            first += entryElements;
             continue;
         }
-        for (std::uint32_t element = first; element < first + Abi::SamplerEntryElements; ++element) {
+        for (std::uint32_t element = first; element < first + entryElements; ++element) {
             const auto elementWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4u, 4u);
             const bool compareEnable = binding.samplerDepthCompare.at(element);
+            const bool integerBorder = binding.samplerIntegerBorder.at(element);
             if (context.samplerCache != nullptr && !noSamplerCache) {
-                samplers.push_back(context.samplerCache->Get(context, elementWords, compareEnable, false));
+                samplers.push_back(context.samplerCache->Get(context, elementWords, compareEnable, false, false, integerBorder));
             } else {
-                auto resource = DecodeSamplerResource(elementWords, false);
+                auto resource = DecodeSamplerResource(elementWords, false, false, integerBorder);
                 resource.compareEnable = compareEnable;
                 samplers.push_back(std::make_shared<Sampler>(context, resource));
             }
-            samplerSources.push_back({{elementWords[0], elementWords[1], elementWords[2], elementWords[3]}, compareEnable, false});
+            samplerSources.push_back({{elementWords[0], elementWords[1], elementWords[2], elementWords[3]}, compareEnable, false, integerBorder});
             item.imageAllocations.push_back(samplers.size() - 1u);
         }
+        first += entryElements;
     }
     const auto setSamplers = context.samplerTableUpdateAfterBind ? context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSamplers : context.limits.maxDescriptorSetSamplers;
     Require(samplers.size() <= setSamplers, "pipeline sampler descriptors exceed device limits");
@@ -8331,6 +8347,19 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
             if (inPlace) ++proof.inPlace;
             else proof.bytes += bytes;
         }
+    }
+    const auto told = [&](std::size_t data) {
+        return std::any_of(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.inPlace != VK_NULL_HANDLE && allocations[entry.allocation].pushByte < 0 && allocations[entry.allocation].dataAllocation == static_cast<std::int64_t>(data); });
+    };
+    for (const auto& binding : shader.program->bindings) {
+        if (!DataRole(binding.role)) continue;
+        const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
+        if (kept == bindings.end() || kept->allocations.size() != 1) continue;
+        const auto index = kept->allocations.front();
+        if (!told(index)) continue;
+        const auto& item = allocations[index];
+        if (item.guest || item.buffer == nullptr || item.size != binding.guestDescriptor.size() * sizeof(std::uint32_t)) return refuse(MoveRefusal::Shape);
+        moved.push_back({index, 0, item.size, binding.guestDescriptor});
     }
     return moved;
 }
