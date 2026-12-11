@@ -538,12 +538,16 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
 
+struct UnwritableDccKeys : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 void requireWritableDccKeys(const ColorTarget& color) {
     const auto keyBytes = colorKeyCount(color, color.bytes);
     if (keyBytes == 0 || GuestMemory::Accessible(reinterpret_cast<const void*>(color.dccAddress), keyBytes, true)) return;
     char detail[160];
     std::snprintf(detail, sizeof(detail), " (metadata 0x%llx, 0x%zx key bytes, surface 0x%llx)", static_cast<unsigned long long>(color.dccAddress), keyBytes, static_cast<unsigned long long>(color.address));
-    throw std::runtime_error(std::string("AGC graphics: expanding the DCC keys of a 4_4_4_4 unorm color target whose key range is not writable is not implemented, as its texels would change while its keys still describe the compressed form") + detail);
+    throw UnwritableDccKeys(std::string("AGC graphics: expanding the DCC keys of a 4_4_4_4 unorm color target whose key range is not writable is not implemented, as its texels would change while its keys still describe the compressed form") + detail);
 }
 
 bool clearNeedsTargetLayout(const ColorTarget& color, DccKeys keys) {
@@ -2915,6 +2919,8 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     try {
         resident = lookup();
         if (resident != nullptr) materializeRegisterClear(context, color, *resident);
+    } catch (const UnwritableDccKeys&) {
+        throw;
     } catch (const std::exception& error) {
         resident = nullptr;
         static AgcDriver::Mutex reportMutex;
@@ -6355,6 +6361,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
             continue;
         }
         Require(IsDccClear(keys), std::string("CB metadata pass over DCC keys that are ") + DccKeysName(keys) + " (per-block metadata is not modeled)");
+        if (clearNeedsTargetLayout(color, keys)) requireWritableDccKeys(color);
         const auto texel = clearTexel(color, keys);
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {
