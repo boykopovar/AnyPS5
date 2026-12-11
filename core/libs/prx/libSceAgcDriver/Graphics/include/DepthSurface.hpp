@@ -91,6 +91,28 @@ bool DepthSurfaceAt(const Context& context, std::span<const std::uint32_t> words
 std::uint64_t HtileDepthClearAddress(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads);
 std::size_t HtileDepthClearBytes_nid_no_patch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes = 0u);
+struct HtileFillNote {
+    std::uint64_t address = 0u;
+    std::uint64_t serial = 0u;
+    std::optional<std::size_t> previousBytes;
+    std::uint64_t previousSerial = 0u;
+    bool previousPending = false;
+};
+bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
+void CommitHtileFill(HtileFillNote& note);
+void DropHtileFill(HtileFillNote& note) noexcept;
+std::size_t RegisteredHtileFillCount();
+class PendingHtileFill {
+public:
+    PendingHtileFill() = default;
+    PendingHtileFill(const PendingHtileFill&) = delete;
+    PendingHtileFill& operator=(const PendingHtileFill&) = delete;
+    ~PendingHtileFill() { DropHtileFill(note); }
+    void Commit() { CommitHtileFill(note); }
+    HtileFillNote note;
+};
+enum class HtileSample { Unknown, Stored, ClearZero, ClearOne };
+HtileSample SampledHtileClear(const GuestTextureResource& resource);
 void NoteCopyDestination(std::uint64_t address, std::size_t bytes);
 void ArmHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes);
 struct HtileClearDispatch {
