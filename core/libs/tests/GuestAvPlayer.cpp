@@ -2866,10 +2866,62 @@ void TestAddSourceGuestBounds() {
     Check(sceAvPlayerClose(player) == AvPlayer::SCE_OK, "close player after AddSource bounds test");
 }
 
+void Test4kH264(const std::filesystem::path& clip) {
+    constexpr std::uint32_t width = 3840;
+    constexpr std::uint32_t height = 2160;
+    constexpr int framesExpected = 90;
+    std::filesystem::create_directories("app0");
+    std::filesystem::copy_file(clip, "app0/avplayer-h264-4k.mp4", std::filesystem::copy_options::overwrite_existing);
+
+    Events events;
+    auto init = InitData(&events);
+    const auto close = [](AvPlayerInternal* value) { sceAvPlayerClose(value); };
+    std::unique_ptr<AvPlayerInternal, decltype(close)> player(sceAvPlayerInit(&init), close);
+    Check(player != nullptr, "4K AvPlayer init failed");
+    Check(sceAvPlayerSetAvSyncMode(player.get(), 1) == 0, "4K no-sync mode rejected");
+    Check(sceAvPlayerAddSource(player.get(), "/app0/avplayer-h264-4k.mp4") == 0, "4K source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "4K source never ready");
+    Check(sceAvPlayerEnableStream(player.get(), 0) == 0, "4K video stream did not enable");
+    Check(sceAvPlayerStart(player.get()) == 0, "4K playback failed to start");
+
+    int received = 0;
+    Check(WaitFor([&] {
+        AvPlayerFrameInfoEx frame{};
+        while (sceAvPlayerGetVideoDataEx(player.get(), &frame)) {
+            const auto& picture = frame.details.video;
+            Check(received < framesExpected, "4K source produced extra frames");
+            Check(picture.width == width && picture.height == height && picture.pitch == width &&
+                  picture.luma_bit_depth == 8 && picture.chroma_bit_depth == 8,
+                  "unexpected 4K NV12 geometry");
+            Check(IsAllocation(frame.p_data, true), "4K frame missed its guest texture allocation");
+            const auto expectedTimestamp = static_cast<std::uint64_t>(received) * 1000 / 30;
+            Check(frame.timestamp + 1 >= expectedTimestamp && frame.timestamp <= expectedTimestamp + 1,
+                  "4K frame timestamp out of sequence");
+            const auto bytes = static_cast<std::size_t>(picture.pitch) * picture.height * 3 / 2;
+            const auto* pixels = static_cast<const std::uint8_t*>(frame.p_data);
+            std::uint64_t hash = 14695981039346656037ull;
+            for (std::size_t i = 0; i < bytes; ++i) {
+                hash ^= pixels[i];
+                hash *= 1099511628211ull;
+            }
+            std::printf("AVPLAYER_4K_FRAME %02d %llu %016llx\n", ++received,
+                        static_cast<unsigned long long>(frame.timestamp), static_cast<unsigned long long>(hash));
+        }
+        return received == framesExpected;
+    }, 30000), "4K playback did not deliver all 90 frames");
+    Check(sceAvPlayerClose(player.release()) == 0, "4K close failed");
+    std::puts("AvPlayer delivered 90/90 4K NV12 frames via the guest API");
+}
+
+
 }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::strcmp(argv[1], "--h264-4k") == 0) {
+            Test4kH264(argv[2]);
+            return 0;
+        }
         if (argc == 3 && std::strcmp(argv[1], "--http") == 0) {
             TestHttpSources(argv[2]);
             std::puts("AvPlayer HTTP source tests passed");

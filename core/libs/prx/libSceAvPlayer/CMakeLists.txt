@@ -24,6 +24,14 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_trick_speed TIMEOUT 30)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer)
     add_test(NAME guest_avplayer COMMAND guest_avplayer_tests)
+    if(ANYPS5_TEST_H264_PROBE_CLIP)
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_h264_4k)
+        add_test(NAME guest_avplayer_h264_4k
+            COMMAND guest_avplayer_tests --h264-4k "${ANYPS5_TEST_H264_PROBE_CLIP}")
+        set_tests_properties(guest_avplayer_h264_4k PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_h264_4k" TIMEOUT 45
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_buffer_wait_accuracy)
     add_test(NAME guest_avplayer_buffer_wait_accuracy COMMAND guest_avplayer_tests --buffer-wait-accuracy)
     set_tests_properties(guest_avplayer_buffer_wait_accuracy PROPERTIES

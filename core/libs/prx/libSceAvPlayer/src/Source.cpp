@@ -27,6 +27,10 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#ifdef ANYPS5_EXPERIMENTAL_AVPLAYER_VULKAN
+#include "H264VulkanDecoder.hpp"
+#endif
+
 namespace AvPlayer {
 
 namespace {
@@ -688,6 +692,9 @@ private:
         if (avcodec_parameters_to_context(decoder.context, stream->codecpar) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         decoder.context->pkt_timebase = stream->time_base;
         if (decoder.video) decoder.context->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+#ifdef ANYPS5_EXPERIMENTAL_AVPLAYER_VULKAN
+        if (decoder.video) TryAvPlayerVulkanDecoder(*decoder.context, *codec);
+#endif
         if (avcodec_open2(decoder.context, codec, nullptr) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         return SCE_OK;
     }
@@ -1088,16 +1095,46 @@ private:
         std::uint8_t* buffer = nullptr;
         if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;
         auto* chroma = buffer + static_cast<std::size_t>(pitch) * bufferHeight;
-        scaler = sws_getCachedContext(scaler, frame.width, frame.height, static_cast<AVPixelFormat>(frame.format), frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        std::uint8_t* planes[4] = {buffer, chroma, nullptr, nullptr};
-        const int strides[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
-        if (!scaler || sws_scale(scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) < 0) {
-            APS5_LOG_CHARS_ERR("Could not convert a video frame to NV12");
-            returnBuffer(decoder, buffer);
-            events.OnError();
-            return false;
-        }
         const auto chromaHeight = (height + 1) / 2;
+#ifdef ANYPS5_EXPERIMENTAL_AVPLAYER_VULKAN
+        if (frame.format == AV_PIX_FMT_VULKAN) {
+            const auto releaseFrame = [](AVFrame* value) { av_frame_free(&value); };
+            std::unique_ptr<AVFrame, decltype(releaseFrame)> downloaded(av_frame_alloc(), releaseFrame);
+            if (downloaded) {
+                downloaded->format = AV_PIX_FMT_NV12;
+                downloaded->width = frame.width;
+                downloaded->height = frame.height;
+                downloaded->data[0] = buffer;
+                downloaded->data[1] = chroma;
+                downloaded->linesize[0] = downloaded->linesize[1] = static_cast<int>(pitch);
+                // The synchronous transfer borrows memory owned by the AvPlayer output pool.
+                downloaded->buf[0] = av_buffer_create(buffer, decoder.bufferSize,
+                                                      [](void*, std::uint8_t*) {}, nullptr, 0);
+            }
+            if (!downloaded || !downloaded->buf[0] || av_hwframe_transfer_data(downloaded.get(), &frame, 0) < 0) {
+                APS5_LOG_CHARS_ERR("Could not read the AvPlayer Vulkan frame");
+                returnBuffer(decoder, buffer);
+                events.OnError();
+                return false;
+            }
+            static const bool logged = [] {
+                APS5_LOG_CHARS_OUT("AVPLAYER_VULKAN_FRAME delivered through the normal AvPlayer output buffer");
+                return true;
+            }();
+            (void)logged;
+        } else
+#endif
+        {
+            scaler = sws_getCachedContext(scaler, frame.width, frame.height, static_cast<AVPixelFormat>(frame.format), frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            std::uint8_t* planes[4] = {buffer, chroma, nullptr, nullptr};
+            const int strides[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
+            if (!scaler || sws_scale(scaler, frame.data, frame.linesize, 0, frame.height, planes, strides) < 0) {
+                APS5_LOG_CHARS_ERR("Could not convert a video frame to NV12");
+                returnBuffer(decoder, buffer);
+                events.OnError();
+                return false;
+            }
+        }
         for (std::uint32_t row = height; row < bufferHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
         for (std::uint32_t row = chromaHeight; row < bufferHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
         Frame output{buffer, {}, epoch, seamless};

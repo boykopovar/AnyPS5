@@ -134,6 +134,16 @@ public:
     std::uint64_t Serial() const { return serial; }
     // The Vulkan device handle (a Recipe names the device it was built on).
     VkDevice Device() const;
+    struct H264ProbeHandles {
+        PFN_vkGetInstanceProcAddr getInstanceProcAddr;
+        VkInstance instance;
+        VkPhysicalDevice physical;
+        VkDevice device;
+        VkPhysicalDeviceFeatures features;
+        std::uint32_t graphicsFamily;
+        std::uint32_t decodeFamily;
+    };
+    H264ProbeHandles H264DecodeProbeHandles() const;
     bool DmaBufImportSelected() const;
     // Drains everything under the caller's GpuMutex: recorder Sync plus vkDeviceWaitIdle. For suspend,
     // resize, device replacement, CPU fill fallback and APS5_DRAIN_ALL; the packet-loop drains use the

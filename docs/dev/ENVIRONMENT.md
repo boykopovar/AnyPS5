@@ -772,6 +772,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_WRITE_WATCH_IMPORTS` | string | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | probe | how host imports are write-tracked, not on Windows: `probe`, `watch` or `unwatch`; any other value throws |
 | `APS5_WRITTEN_SHADOW_MAX_KIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | 2048 (8192 on a discrete GPU) | upper bound in KiB of the written staging window; a set value is used as given on both device types |
 | `APS5_WRITTEN_SHADOW_MIN_KIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | 16 | lower bound in KiB of the written staging window |
+| `ANYPS5_TEST_H264_DECODE_QUEUE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` | unset | requests a Vulkan H.264 decode queue for the experimental AvPlayer backend |
 
 ### libSceAjm.native
 
@@ -795,6 +796,12 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `ANYPS5_VOLUME` | string | `core/libs/prx/libScePad/src/HostVolumeState.cpp` | 100 | initial host output volume, a whole number from 0 to 100, changed afterwards by the volume keys; 100 leaves the audio bit-identical to the title's output; any other value, including an empty one, stops the game with an error naming the variable |
 | `APS5_TRACE_AUDIOOUT` | presence | `core/libs/prx/libSceAudioOut/src/AudioOut.cpp` |  | logs each audio-out port opened with its type, sample count, frequency and format; also logs, at the first occurrence and each power of two, queued audio discarded after a stalled drain, host devices that do not reopen, and the fixed values the port state, system state, monitor info, output configuration and mastering calls return (read in AudioOut and AudioOut2Mastering) |
 | `APS5_TRACE_AUDIOOUT2` | presence | `core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp` |  | prints the title's AudioOut2 context and port parameters and stream activity; also prints, at the first occurrence and each power of two, the fixed values the system state, speaker info, mastering and 3D latency calls return |
+
+### libSceAvPlayer
+
+| Name | Kind | Source | Default | Description |
+|------|------|--------|---------|-------------|
+| `ANYPS5_TEST_AVPLAYER_VULKAN` | presence | `core/libs/prx/libSceAvPlayer/src/H264VulkanDecoder.hpp` | unset | requests H.264 hardware decoding when the experimental MinGW backend and decode queue are available |
 
 ### libSceFiber
 

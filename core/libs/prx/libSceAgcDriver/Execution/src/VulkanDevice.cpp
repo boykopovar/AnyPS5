@@ -768,6 +768,8 @@ std::uint64_t ScratchPoolTotalBytes() {
 
 struct VulkanDevice::State {
     bool compileOnly = false;
+    std::uint32_t h264ProbeFamily = VK_QUEUE_FAMILY_IGNORED;
+    VkPhysicalDeviceFeatures h264ProbeFeatures{};
     void* library = nullptr;
     PFN_vkGetInstanceProcAddr instanceProc = nullptr;
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
@@ -1791,7 +1793,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     HoldVulkanDriversResident();
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     application.pApplicationName = "AnyPS5 libSceAgcDriver";
-    application.apiVersion = VK_API_VERSION_1_1;
+    const bool videoProbe = !compileOnly && std::getenv("ANYPS5_TEST_H264_DECODE_QUEUE") != nullptr;
+    application.apiVersion = videoProbe ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
     VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     create.pApplicationInfo = &application;
     std::vector<const char*> instanceExtensions;
@@ -2555,7 +2558,33 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     const bool settleQueue = plan.settle;
     const auto settleFamily = plan.settleFamily;
     const auto settleIndex = plan.settleIndex;
-    VkDeviceQueueCreateInfo queueInfos[3]{queueInfo, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    std::uint32_t videoFamily = VK_QUEUE_FAMILY_IGNORED;
+    if (videoProbe) {
+        require(state->properties.apiVersion >= VK_API_VERSION_1_3, "H.264 queue probe needs Vulkan 1.3");
+        constexpr std::array videoExtensions{
+            VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,
+        };
+        require(std::all_of(videoExtensions.begin(), videoExtensions.end(), hasExtension), "H.264 Vulkan decode extensions unavailable");
+        const auto count = static_cast<std::uint32_t>(queues.size());
+        std::vector<VkQueueFamilyVideoPropertiesKHR> video(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR});
+        std::vector<VkQueueFamilyProperties2> properties2(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
+        for (std::uint32_t index = 0; index < count; ++index) properties2[index].pNext = &video[index];
+        auto written = count;
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>("vkGetPhysicalDeviceQueueFamilyProperties2")(selected, &written, properties2.data());
+        for (std::uint32_t index = 0; index < written; ++index) {
+            const auto flags = properties2[index].queueFamilyProperties.queueFlags;
+            if ((flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR)) != VK_QUEUE_VIDEO_DECODE_BIT_KHR) continue;
+            if ((video[index].videoCodecOperations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) == 0) continue;
+            if (index == family || (plan.settle && index == plan.settleFamily) || index == plan.sparseFamily) continue;
+            videoFamily = index;
+            break;
+        }
+        require(videoFamily != VK_QUEUE_FAMILY_IGNORED, "no dedicated H.264 queue outside the existing AGC queues");
+        deviceExtensions.insert(deviceExtensions.end(), videoExtensions.begin(), videoExtensions.end());
+    }
+    VkDeviceQueueCreateInfo queueInfos[4]{queueInfo, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
     queueInfos[0].queueCount = plan.mainCount;
     queueInfos[0].pQueuePriorities = plan.mainCount > 1 ? priorities : &priority;
     deviceInfo.queueCreateInfoCount = 1;
@@ -2574,6 +2603,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     };
     if (plan.settle && plan.settleFamily != family) addQueue(plan.settleFamily, plan.settleIndex);
     if (plan.sparseFamily != VK_QUEUE_FAMILY_IGNORED) addQueue(plan.sparseFamily, plan.sparseIndex);
+    if (videoProbe) addQueue(videoFamily, 0);
     deviceInfo.pQueueCreateInfos = queueInfos;
     state->sparseFamily = plan.sparseFamily;
     state->sparseIndex = plan.sparseIndex;
@@ -2984,6 +3014,21 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
             state->bindlessImages = true;
         }
     }
+    VkPhysicalDeviceSynchronization2Features videoSynchronization{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    VkPhysicalDeviceHostQueryResetFeatures videoQueries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES};
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures videoSampling{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+    if (videoProbe) {
+        videoSynchronization.pNext = &videoQueries;
+        videoQueries.pNext = &videoSampling;
+        VkPhysicalDeviceFeatures2 videoFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &videoSynchronization};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &videoFeatures);
+        require(videoSynchronization.synchronization2 && videoQueries.hostQueryReset &&
+                videoSampling.samplerYcbcrConversion && state->timelineSemaphores, "H.264 queue probe requires Vulkan Video features and timeline semaphores");
+        videoSampling.pNext = bdaFeatures.pNext;
+        bdaFeatures.pNext = &videoSynchronization;
+        deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
+        deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
+    }
     deviceInfo.pNext = &bdaFeatures;
     auto shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
@@ -3018,6 +3063,14 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, family, 0, &state->queue);
     state->queueFamily = family;
+    if (videoProbe) {
+        VkQueue videoQueue{};
+        state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, videoFamily, 0, &videoQueue);
+        require(videoQueue != VK_NULL_HANDLE, "could not retrieve the H.264 queue");
+        state->h264ProbeFamily = videoFamily;
+        state->h264ProbeFeatures = enabled;
+        APS5_LOG_OUT("ANYPS5_H264_DEVICE ready graphics_family=%u decode_family=%u", family, videoFamily);
+    }
     if (plan.present && std::getenv("APS5_NO_PRESENT_QUEUE") == nullptr) {
         state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, family, plan.presentIndex, &state->presentQueue);
         APS5_LOG_OUT("Presentation queue family=%u index=%u", family, plan.presentIndex);
@@ -6459,6 +6512,11 @@ struct DispatchCompletion {
 
 VkDevice VulkanDevice::Device() const {
     return state->device;
+}
+
+VulkanDevice::H264ProbeHandles VulkanDevice::H264DecodeProbeHandles() const {
+    return {state->instanceProc, state->instance, state->physical, state->device,
+            state->h264ProbeFeatures, state->queueFamily, state->h264ProbeFamily};
 }
 
 bool VulkanDevice::DmaBufImportSelected() const {
