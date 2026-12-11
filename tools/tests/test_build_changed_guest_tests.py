@@ -2,10 +2,12 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -15,6 +17,10 @@ import build_changed_guest_tests
 
 def run_result(stdout=""):
     return mock.Mock(returncode=0, stdout=stdout, stderr="")
+
+
+def runs_selected_tests(command):
+    return "-I" in command and "--show-only=json-v1" not in command
 
 
 class GuestTestTargets(unittest.TestCase):
@@ -80,9 +86,70 @@ class GuestTestTargets(unittest.TestCase):
         guest_b = self.target("guest_b_tests", source="core/libs/tests/GuestB.cpp", fragment="libc.prx")
         self.assertEqual(self.selections(self.fixture([guest_a, guest_b]), ["core/libs/tests/GuestB.cpp"]), ["guest_b_tests"])
 
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_windows_pr_selects_guest_tests_when_header_moves_out_of_core_libs(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build.yml"
+        step = workflow.read_text(encoding="utf-8").split("- name: List changed files for core/libs tests\n", 1)[1]
+        run = next(line.strip().removeprefix("run: ") for line in step.splitlines() if line.strip().startswith("run: "))
+        command = ["HEAD^" if arg == "$BASE" else arg for arg in shlex.split(run.split(" > ", 1)[0])]
+
+        root = Path(self.temporary.name)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "config", "diff.renames", "true"], cwd=root, check=True, capture_output=True)
+        old = Path("core/libs/old input.h")
+        new = Path("core/shared/new input.h")
+        for path in (old, new):
+            (root / path.parent).mkdir(parents=True, exist_ok=True)
+        (root / old).write_text("input\n", encoding="utf-8")
+        subprocess.run(["git", "add", "--", str(old)], cwd=root, check=True, capture_output=True)
+        commit = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm"]
+        subprocess.run([*commit, "before"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "mv", str(old), str(new)], cwd=root, check=True, capture_output=True)
+        subprocess.run([*commit, "after"], cwd=root, check=True, capture_output=True)
+
+        changed_file = root / "changed.txt"
+        changed_file.write_bytes(subprocess.check_output(command, cwd=root))
+        changed = build_changed_guest_tests.host_only.read_changed_paths(changed_file)
+        guest = self.target("guest_pad_tests", fragment="libc.prx")
+        self.assertEqual(self.selections(self.fixture([guest]), changed), ["guest_pad_tests"])
+
+    def test_tests_in_checkout_path_do_not_make_a_production_tool_a_guest_test(self):
+        root = Path(self.temporary.name).resolve() / "tests" / "AnyPS5"
+        guest = self.target("guest_clock_tests", fragment="libc.prx")
+        helper = self.target("helper", source="core/libs/prx/libc/Helper.cpp", fragment="libc.prx")
+        targets = {target["id"]: target for target in (guest, helper)}
+        self.assertEqual(build_changed_guest_tests.guest_test_targets(root, targets), ["guest_clock_tests"])
+
     def test_a_production_source_change_selects_no_test_but_reaches_the_run(self):
         guest = self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")
         self.assertEqual(self.selections(self.fixture([guest]), ["core/libs/prx/libc/src/FloatBuiltins.cpp"]), [])
+
+    def test_a_product_library_source_change_selects_its_guest_consumer(self):
+        guest = self.target("guest_pad_tests", source="core/libs/tests/GuestPad.cpp", fragment="libc.prx")
+        unrelated = self.target("guest_http_tests", source="core/libs/tests/GuestHttp.cpp", fragment="libc.prx")
+        product = self.target("libScePad", target_type="SHARED_LIBRARY", source="core/libs/prx/libScePad/Export.cpp")
+        guest["dependencies"] = [{"id": product["id"]}]
+        build = self.fixture([guest, unrelated, product])
+        self.assertEqual(self.selections(build, ["core/libs/prx/libScePad/Export.cpp"]), ["guest_pad_tests"])
+
+    def test_changed_static_fixture_selects_its_guest_consumer(self):
+        guest = self.target("guest_jxr_tests", source="core/libs/tests/GuestJxr.cpp", fragment="libc.prx")
+        unrelated = self.target("guest_pad_tests", fragment="libc.prx")
+        fixture_source = "core/libs/tests/JxrTileInfoFixture.c"
+        fixture = self.target("jxr_tile_info_fixture", target_type="STATIC_LIBRARY", source=fixture_source)
+        guest["dependencies"] = [{"id": fixture["id"]}]
+        build = self.fixture([guest, unrelated, fixture])
+        self.assertEqual(self.selections(build, [fixture_source]), ["guest_jxr_tests"])
+
+    def test_a_test_linked_to_a_static_product_library_without_guest_libc_is_selected(self):
+        test_source = "core/libs/prx/libSceAjm.native/tests/Atrac9Gradient.c"
+        guest = self.target("atrac9_gradient_tests", source=test_source, fragment="lib/libatrac9.a")
+        library = self.target("atrac9", target_type="STATIC_LIBRARY", source="core/libs/prx/libSceAjm.native/src/Atrac9.c")
+        library["artifacts"] = [{"path": "lib/libatrac9.a"}]
+        host = self.target("host_tests", source="core/libs/tests/Host.cpp")
+        build = self.fixture([guest, library, host])
+        self.assertEqual(self.selections(build, None), ["atrac9_gradient_tests"])
+        self.assertEqual(self.selections(build, [test_source]), ["atrac9_gradient_tests"])
 
     def test_a_header_change_selects_every_guest_test(self):
         guest_a = self.target("guest_a_tests", source="core/libs/tests/GuestA.cpp", fragment="libc.prx")
@@ -125,6 +192,84 @@ class GuestTestTargets(unittest.TestCase):
     def test_an_unrelated_change_selects_nothing(self):
         guest = self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")
         self.assertEqual(self.selections(self.fixture([guest]), ["core/relinker/codegen/src/Amd64OnlyConverter.cpp"]), [])
+
+
+class PhaseReport(unittest.TestCase):
+    def report(self, label, seconds, detail=""):
+        with mock.patch.object(build_changed_guest_tests.time, "perf_counter", return_value=10.0 + seconds):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                elapsed = build_changed_guest_tests.phase_report(label, 10.0, detail)
+        return output.getvalue(), elapsed
+
+    def test_prints_the_elapsed_seconds_with_one_decimal(self):
+        self.assertEqual(self.report("build libs", 2.5), ("[ci-timing] build libs: 2.5 s\n", 2.5))
+
+    def test_appends_the_detail_in_parentheses(self):
+        self.assertEqual(
+            self.report("build selected test targets", 123.4, "12 targets in 2 batches"),
+            ("[ci-timing] build selected test targets: 123.4 s (12 targets in 2 batches)\n", 123.4),
+        )
+
+
+    def test_start_retains_known_counts_when_the_phase_is_terminated(self):
+        script = """
+import subprocess
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import build_changed_guest_tests as helper
+
+def run(command, **kwargs):
+    phase = sys.argv[3]
+    if (phase == "ctest" and command[0] == "ctest") or (command[0] == "cmake" and command[-1] == phase):
+        Path(sys.argv[2]).touch()
+        sys.stdin.read()
+    return subprocess.CompletedProcess(command, 0)
+
+helper.subprocess.run = run
+helper.ctest_resolutions = lambda *args: {f"test_{i}": ("fixture", i) for i in range(1, 4)}
+helper.ctest_tests = lambda *args: [
+    {"name": f"test_{i}", "command": ["fixture.exe" if i <= 3 else "extra.exe"]}
+    for i in range(1, 6)
+]
+helper.registered_test_commands = lambda *args: {}
+helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
+"""
+        tools = Path(build_changed_guest_tests.__file__).parent
+        phases = (
+            ("libs", "build libs (requested_targets=1)"),
+            ("fixture", "build selected test targets (requested_targets=1, batches=1)"),
+            ("extra", "build additional test owners (requested_targets=1, batches=1)"),
+            ("ctest", "ctest (scheduled_tests=5, selected_indices=3)"),
+        )
+        for target, expected in phases:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                ready = Path(directory) / "ready"
+                with subprocess.Popen([sys.executable, "-c", script, str(tools), str(ready), target],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True) as child:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        stdout, stderr = child.communicate(timeout=10)
+                    self.assertTrue(ready.exists(), stderr)
+                self.assertEqual(stdout.splitlines()[-1:], [f"[ci-timing] starting {expected}"])
+
+
+class CompilerCacheReport(unittest.TestCase):
+    def test_runs_ccache_show_stats(self):
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run") as run:
+            build_changed_guest_tests.report_compiler_cache()
+        run.assert_called_once_with(["ccache", "--show-stats"], check=False)
+
+    def test_a_missing_ccache_is_ignored(self):
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=FileNotFoundError):
+            build_changed_guest_tests.report_compiler_cache()
 
 
 class OwnerResolution(unittest.TestCase):
@@ -218,7 +363,7 @@ class Main(unittest.TestCase):
         selections = []
         def execute(cmd, **_):
             calls.append(cmd)
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(self.listing() if "--show-only=json-v1" in cmd else "")
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
@@ -227,6 +372,8 @@ class Main(unittest.TestCase):
         run_cmd = [cmd for cmd in calls if cmd[0] == "ctest" and not any("--show-only" in part for part in cmd)][0]
         self.assertEqual(selections, ["0,0,0,1,2,3\n"])
         self.assertIn("--no-tests=error", run_cmd)
+        self.assertIn("--repeat", run_cmd)
+        self.assertEqual(run_cmd[run_cmd.index("--repeat") + 1], "until-pass:2")
 
     def test_cmake_wrapper_is_not_owned_by_its_guest_client_argument(self):
         build = self.fixture([
@@ -251,7 +398,7 @@ class Main(unittest.TestCase):
         def execute(cmd, **_):
             if cmd[0] == "cmake":
                 builds.append(cmd[cmd.index("--target") + 1:])
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(listing if "--show-only=json-v1" in cmd else "")
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
@@ -271,12 +418,22 @@ class Main(unittest.TestCase):
         ]})
         selections = []
         def execute(cmd, **_):
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(listing if "--show-only=json-v1" in cmd else "")
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
             self.assertEqual(self.main(build, ["core/libs/prx/libSceXml/include/Xml.hpp"]), 0)
         self.assertEqual(selections, ["0,0,0,1,2,3,4\n"])
+
+    def test_selects_guest_sources_in_git_nul_delimited_paths(self):
+        source = "core/libs/tests/Café.cpp"
+        build = self.fixture([self.target("guest_tests", source=source, fragment="libc.prx")])
+        changed = Path(self.temporary.name) / "changed.txt"
+        changed.write_bytes(("docs/file.md\0" + source + "\0").encode("utf-8"))
+        with mock.patch.object(build_changed_guest_tests, "run") as run:
+            self.assertEqual(build_changed_guest_tests.main([str(build), str(changed)]), 0)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[1], ["guest_tests"])
 
     def test_a_changed_list_with_a_bom_keeps_the_first_path(self):
         build = self.fixture([self.target("guest_pad_tests", fragment="libc.prx")])
@@ -289,7 +446,7 @@ class Main(unittest.TestCase):
         selections = []
 
         def execute(cmd, **_):
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(listing if "--show-only=json-v1" in cmd else "")
 
@@ -302,7 +459,7 @@ class Main(unittest.TestCase):
         listing = json.dumps({"tests": [{"name": "public_headers", "command": ["C:/python.exe", "x.py"]}]})
         selections = []
         def execute(cmd, **_):
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(listing if "--show-only=json-v1" in cmd else "")
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
@@ -327,7 +484,7 @@ class Main(unittest.TestCase):
         ]})
         selections = []
         def execute(cmd, **_):
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(listing if "--show-only=json-v1" in cmd else "")
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
@@ -347,6 +504,7 @@ class Main(unittest.TestCase):
         ]})
         testfile = build / "core" / "libs" / "CTestTestfile.cmake"
         testfile.parent.mkdir(parents=True)
+        (build / "CTestTestfile.cmake").write_text('subdirs("core/libs")\n', encoding="utf-8")
         testfile.write_text('add_test("guest_pad" "C:/b/tests/guest_pad_tests.exe")\n'
                             'add_test("nid_buffer_validation" "C:/b/tests/nid_buffer_validation_tests.exe")\n'
                             'set_tests_properties("nid_buffer_validation" PROPERTIES TIMEOUT "10")\n'
@@ -359,18 +517,77 @@ class Main(unittest.TestCase):
             self.assertEqual(self.main(build, ["core/libs/nid/src/main.cpp"]), 0)
         built = [target for cmd in commands if "--target" in cmd for target in cmd[cmd.index("--target") + 1:]]
         self.assertIn("nid_buffer_validation_tests", built)
-        ran = [index for index, cmd in enumerate(commands) if "-I" in cmd]
+        ran = [index for index, cmd in enumerate(commands) if runs_selected_tests(cmd)]
         builds = [index for index, cmd in enumerate(commands) if "--target" in cmd and "nid_buffer_validation_tests" in cmd]
         self.assertTrue(ran and builds and max(builds) < min(ran))
 
-    def test_registered_commands_come_from_every_testfile_without_a_built_executable(self):
+    def test_registered_commands_ignore_stale_testfiles(self):
         build = Path(self.temporary.name) / "tree"
         (build / "sub").mkdir(parents=True)
-        (build / "CTestTestfile.cmake").write_text('add_test("a b" "/x/a_tests" "arg \\"q\\"")\n', encoding="utf-8")
+        (build / "stale").mkdir()
+        (build / "CTestTestfile.cmake").write_text(
+            'add_test("a b" "/x/a_tests" "arg \\"q\\"")\nsubdirs("sub")\n', encoding="utf-8")
         (build / "sub" / "CTestTestfile.cmake").write_text(
             '  add_test([=[nid_one]=] "/x/nid_one_tests")\nset_tests_properties("nid_one" PROPERTIES TIMEOUT "5")\n', encoding="utf-8")
+        (build / "stale" / "CTestTestfile.cmake").write_text(
+            'add_test("nid_one" "/old/nid_one_tests")\nadd_test("removed" "/old/removed_tests")\n', encoding="utf-8")
         self.assertEqual(build_changed_guest_tests.registered_test_commands(build), {
             "a b": ["/x/a_tests", 'arg "q"'], "nid_one": ["/x/nid_one_tests"]})
+
+    def test_changed_python_wrapper_matches_its_absolute_source_path(self):
+        root = Path(self.temporary.name).resolve()
+        script = "core/libs/prx/libc/tests/GuestLibcxxVerboseAbort.py"
+        tests = [
+            {"name": "guest_libcxx", "command": ["python", (root / script).as_posix(), "/b/guest_libcxx_tests"]},
+            {"name": "same_filename", "command": ["python", (root / "other" / Path(script).name).as_posix()]},
+            {"name": "guest_pad", "command": ["/b/guest_pad_tests"]},
+        ]
+        changes = [script, "core/libs/tests/Guest.cpp", "tools/Guest.py"]
+        wrappers = build_changed_guest_tests.changed_python_wrappers(root, changes)
+        self.assertEqual(wrappers, {root / script})
+        with mock.patch.object(build_changed_guest_tests, "ctest_tests", return_value=tests):
+            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1])
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja")
+                         and (shutil.which("gcc") or shutil.which("cc")), "requires CMake, CTest, Ninja and a C compiler")
+    def test_changed_python_wrapper_runs_only_its_cases_and_builds_both_executables(self):
+        source = Path(self.temporary.name)
+        build = source / "build"
+        script = "core/libs/tests/test_timed_join_imports.py"
+        wrapper = source / script
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text(
+            "from pathlib import Path\n"
+            "import subprocess\n"
+            "import sys\n"
+            "subprocess.run([sys.argv[1]], check=True)\n"
+            "subprocess.run([sys.argv[3]], check=True)\n"
+            "Path(sys.argv[2]).touch()\n", encoding="utf-8")
+        (source / "CMakeLists.txt").write_text(
+            """cmake_minimum_required(VERSION 3.20)
+project(ChangedWrapper LANGUAGES C)
+enable_testing()
+add_custom_target(libs)
+add_executable(relinker EXCLUDE_FROM_ALL main.c)
+add_executable(guest_timed_join_tests EXCLUDE_FROM_ALL main.c)
+foreach(provider libkernel_sys libkernel_web)
+    add_test(NAME guest_timed_join_import_${provider} COMMAND "${wrapper_python}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/libs/tests/test_timed_join_imports.py"
+        $<TARGET_FILE:relinker> ${provider} $<TARGET_FILE:guest_timed_join_tests>)
+endforeach()
+add_test(NAME unrelated COMMAND "${wrapper_python}" -c "raise SystemExit(1)" $<TARGET_FILE:relinker>)
+""", encoding="utf-8")
+        (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        query = build / ".cmake" / "api" / "v1" / "query" / "codemodel-v2"
+        query.parent.mkdir(parents=True)
+        query.touch()
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", f"-Dwrapper_python={Path(sys.executable).as_posix()}"],
+                       check=True, capture_output=True, text=True)
+        self.assertEqual(self.main(build, [script]), 0)
+        for provider in ("libkernel_sys", "libkernel_web"):
+            self.assertTrue((build / provider).is_file(), provider)
 
     def test_registered_commands_preserve_empty_arguments(self):
         build = Path(self.temporary.name)
@@ -384,7 +601,7 @@ class Main(unittest.TestCase):
         listing = json.dumps({"tests": [{"name": "nid_gnu_hash", "command": ["C:/python.exe", "x.py"]}]})
         selections = []
         def execute(cmd, **_):
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(listing if "--show-only=json-v1" in cmd else "")
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
@@ -407,6 +624,15 @@ class Main(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(build_changed_guest_tests.checks_nid([path]))
 
+    def test_script_test_indices_are_one_based_sorted_and_unmatched_pattern_raises(self):
+        listing = json.dumps({"tests": [{"name": "nid_b"}, {"name": "guest"}, {"name": "public_headers"}, {"name": "nid_a"}]})
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", return_value=run_result(listing)) as run:
+            self.assertEqual(build_changed_guest_tests.script_test_indices(
+                "build", [build_changed_guest_tests.NID_TESTS, build_changed_guest_tests.PUBLIC_HEADER_TESTS]), [1, 3, 4])
+            with self.assertRaises(ValueError):
+                build_changed_guest_tests.script_test_indices("build", [build_changed_guest_tests.re.compile("^absent$")])
+        self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
+
     def test_public_header_inputs(self):
         for path in ("core/libs/prx/libSceXml/include/Xml.hpp", "core/libs/include/X.h", "core/libs/tests/test_public_headers.py",
                      "tools/nid_names.py", "core/libs/CMakeLists.txt", "3rdparty/ZArchive"):
@@ -427,7 +653,7 @@ class Main(unittest.TestCase):
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
             code = build_changed_guest_tests.main([str(build), str(changed), "--output-log", "ctest.log"])
         self.assertEqual(code, 0)
-        run_cmd = [cmd for cmd in calls if cmd[0] == "ctest" and "-I" in cmd]
+        run_cmd = [cmd for cmd in calls if runs_selected_tests(cmd)]
         self.assertEqual(len(run_cmd), 1)
         self.assertEqual(run_cmd[0][run_cmd[0].index("--output-log") + 1], "ctest.log")
 
@@ -444,7 +670,7 @@ class Main(unittest.TestCase):
             if length >= 32767:
                 raise OSError(206, "Windows command line is too long")
             calls.append(cmd)
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 content = Path(cmd[cmd.index("-I") + 1]).read_text()
                 seen_indices.extend(map(int, content.split(",")[3:]))
             return run_result(listing if "--show-only=json-v1" in cmd else "")
@@ -456,7 +682,7 @@ class Main(unittest.TestCase):
         self.assertGreater(len(builds), 2)
         self.assertEqual([name for batch in builds[1:] for name in batch], selected)
         self.assertEqual(seen_indices, list(range(2, len(tests) + 1)))
-        self.assertEqual(len([cmd for cmd in calls if "-I" in cmd]), 1)
+        self.assertEqual(len([cmd for cmd in calls if runs_selected_tests(cmd)]), 1)
 
     @unittest.skipUnless(shutil.which("ctest"), "CTest is required to run the selected tests")
     def test_ctest_index_file_runs_every_resolved_test(self):
@@ -476,6 +702,87 @@ class Main(unittest.TestCase):
             target = {"name": "python_target", "artifacts": [{"path": python}]}
             build_changed_guest_tests.run(build, ["python_target"], build_changed_guest_tests.target_artifact_names(target))
         self.assertEqual(sorted(path.name for path in build.glob("ran-*")), sorted(f"ran-{index}" for index in range(11)))
+        self.assertFalse((build / "unrelated").exists())
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest"), "CMake and CTest are required")
+    def test_changed_fixture_setup_runs_its_consumer(self):
+        build = Path(self.temporary.name)
+        python = Path(sys.executable).as_posix()
+        cmake = Path(shutil.which("cmake")).as_posix()
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test(setup "{python}" -c "open(\'fixture\', \'w\').close()")\n'
+            'set_tests_properties(setup PROPERTIES FIXTURES_SETUP artifact)\n'
+            f'add_test(consumer "{cmake}" -E false)\n'
+            'set_tests_properties(consumer PROPERTIES FIXTURES_REQUIRED artifact)\n'
+            f'add_test(unrelated "{cmake}" -E touch unrelated)\n', encoding="utf-8")
+        real_run = subprocess.run
+
+        def execute(cmd, **kwargs):
+            if cmd[0] == "cmake":
+                return run_result()
+            return real_run(cmd, **{**kwargs, "capture_output": True, "text": True})
+
+        target = {"name": "fixture_target", "artifacts": [{"path": python}]}
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                build_changed_guest_tests.run(build, ["fixture_target"],
+                                              build_changed_guest_tests.target_artifact_names(target))
+        self.assertIn("consumer", failure.exception.stdout)
+        self.assertTrue((build / "fixture").exists())
+        self.assertFalse((build / "unrelated").exists())
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja")
+                         and (shutil.which("gcc") or shutil.which("cc")), "requires CMake, CTest, Ninja and a C compiler")
+    def test_fresh_fixture_schedule_builds_required_setup_and_cleanup(self):
+        source = Path(self.temporary.name)
+        build = source / "build"
+        (source / "CMakeLists.txt").write_text(
+            """cmake_minimum_required(VERSION 3.20)
+project(FixtureSchedule LANGUAGES C)
+enable_testing()
+add_custom_target(libs)
+foreach(target producer aux_producer validator verifier cleaner unrelated)
+    add_executable(${target} EXCLUDE_FROM_ALL marker.c)
+endforeach()
+add_test(NAME produce COMMAND producer artifact)
+add_test(NAME prepare_aux COMMAND aux_producer auxiliary)
+add_test(NAME validate COMMAND validator validated artifact auxiliary)
+add_test(NAME verify COMMAND verifier verified validated)
+add_test(NAME clean COMMAND cleaner cleaned verified)
+add_test(NAME unrelated COMMAND unrelated unrelated)
+set_tests_properties(produce PROPERTIES FIXTURES_SETUP artifact)
+set_tests_properties(prepare_aux PROPERTIES FIXTURES_SETUP auxiliary)
+set_tests_properties(validate PROPERTIES FIXTURES_REQUIRED "artifact;auxiliary" FIXTURES_SETUP validated)
+set_tests_properties(verify PROPERTIES FIXTURES_REQUIRED "artifact;validated")
+set_tests_properties(clean PROPERTIES FIXTURES_CLEANUP artifact)
+""", encoding="utf-8")
+        (source / "marker.c").write_text(
+            """#include <stdio.h>
+int main(int argc, char **argv) {
+    for (int i = 2; i < argc; ++i) {
+        FILE *input = fopen(argv[i], "r");
+        if (!input) return 1;
+        fclose(input);
+    }
+    FILE *marker = fopen(argv[1], "w");
+    if (!marker) return 1;
+    return fclose(marker);
+}
+""", encoding="utf-8")
+        compiler = Path(shutil.which("gcc") or shutil.which("cc")).as_posix()
+        subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+        targets = {name: name for name in ("producer", "aux_producer", "validator", "verifier", "cleaner", "unrelated")}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            build_changed_guest_tests.run(build, ["producer"], targets)
+        report = output.getvalue()
+        self.assertIn("(owner_targets=5, additional_owner_targets=4)", report)
+        self.assertRegex(report, r"\[ci-timing\] build additional test owners: \d+\.\d s \(requested_targets=4, batches=1\)")
+        self.assertIn("(scheduled_tests=5, selected_indices=3)", report)
+        self.assertRegex(report, r"(?m)^\[ci-timing\] total: \d+\.\d s$")
+        for marker in ("artifact", "auxiliary", "validated", "verified", "cleaned"):
+            self.assertTrue((build / marker).is_file(), marker)
         self.assertFalse((build / "unrelated").exists())
 
     @unittest.skipUnless(shutil.which("ctest"), "CTest is required to run the selected tests")
@@ -510,6 +817,43 @@ class Main(unittest.TestCase):
                 self.assertFalse((build / "unrelated").exists())
         self.assertEqual(builds, [["libs"], ["host_tests"], ["libs"], ["host_tests"]])
 
+    def test_changed_shared_test_library_selects_registered_commands_and_builds_their_inputs(self):
+        source = "core/libs/tests/SharedFixture.cpp"
+        fixture = self.target("fixture", "SHARED_LIBRARY", source)
+        fixture["artifacts"] = [{"path": "modules/fixture.prx"}]
+        companion = self.target("companion", "MODULE_LIBRARY", "core/libs/tests/Companion.cpp")
+        companion["artifacts"] = [{"path": "modules/companion.prx"}]
+        runner = self.target("runner", source="core/relinker/Runner.cpp")
+        build = self.fixture([fixture, companion, runner])
+        program = (build / "tests/runner.exe").as_posix()
+        library = (build / "modules/fixture.prx").as_posix()
+        other = (build / "elsewhere/fixture.prx").as_posix()
+        dependency = (build / "modules/companion.prx").as_posix()
+        names = ["argument.one", "argument[2]", "unrelated"]
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test("argument.one" "{program}" "{library}" "{dependency}")\n'
+            f'add_test("argument[2]" "{program}" "-DLIB={library}")\n'
+            f'add_test("unrelated" "{program}" "{other}")\n', encoding="utf-8")
+        builds, selections = [], []
+
+        def execute(command, **kwargs):
+            if "--target" in command:
+                builds.append(command[command.index("--target") + 1:])
+            elif "--show-only=json-v1" in command:
+                scheduled = names[:2] if "-I" in command else names
+                return run_result(json.dumps({"tests": [{"name": name} for name in scheduled]}))
+            elif runs_selected_tests(command):
+                selections.append(Path(command[command.index("-I") + 1]).read_text())
+            return run_result()
+
+        output = io.StringIO()
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), contextlib.redirect_stdout(output):
+            self.assertEqual(self.main(build, [source]), 0)
+        self.assertEqual(selections, ["0,0,0,1,2\n"])
+        self.assertEqual(builds, [["libs"], ["companion", "fixture", "runner"]])
+        self.assertIn("additional_owner_targets=3", output.getvalue())
+        self.assertIn("selected_indices=2", output.getvalue())
+
     def test_a_production_only_change_still_builds_libs_and_runs_nothing(self):
         build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
         calls = []
@@ -528,7 +872,7 @@ class Main(unittest.TestCase):
         selections = []
         def execute(cmd, **_):
             calls.append(cmd)
-            if "-I" in cmd:
+            if runs_selected_tests(cmd):
                 selections.append(Path(cmd[cmd.index("-I") + 1]).read_text())
             return run_result(listing if "--show-only=json-v1" in cmd else "")
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
@@ -537,6 +881,24 @@ class Main(unittest.TestCase):
         commands = [cmd for cmd in calls if cmd[0] == "ctest" and "--show-only=json-v1" not in cmd]
         self.assertEqual(len(commands), 1)
         self.assertEqual(selections, ["0,0,0,1\n"])
+
+    def test_reports_every_phase_even_when_ctest_fails(self):
+        build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
+        listing = json.dumps({"tests": [{"name": "guest_pad", "command": ["C:/b/tests/guest_pad_tests.exe"]}]})
+        output = io.StringIO()
+        def execute(cmd, **_):
+            if cmd[0] == "ctest" and "--show-only=json-v1" not in cmd:
+                raise subprocess.CalledProcessError(8, cmd)
+            return run_result(listing if "--show-only=json-v1" in cmd else "")
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
+                contextlib.redirect_stdout(output):
+            code = self.main(build, ["core/libs/tests/Guest.cpp"])
+        self.assertEqual(code, 1)
+        reported = output.getvalue()
+        self.assertIn("[ci-timing] build libs:", reported)
+        self.assertIn("[ci-timing] build selected test targets: ", reported)
+        self.assertIn("[ci-timing] ctest discovery: ", reported)
+        self.assertIn("[ci-timing] ctest: ", reported)
 
     def test_an_unrelated_change_runs_nothing(self):
         build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
@@ -620,6 +982,153 @@ class ChangeClassification(unittest.TestCase):
 
     def test_test_owner_of_an_empty_command_is_none(self):
         self.assertIsNone(build_changed_guest_tests.test_owner([], {"guest": "guest"}))
+
+class CoreLibTestTargetsTests(unittest.TestCase):
+    def test_guest_and_host_only_targets_are_merged_sorted_and_deduplicated(self):
+        root, targets, changed = Path("root"), {"t": {}}, ["core/libs/x.cpp"]
+        with mock.patch.object(build_changed_guest_tests, "guest_test_targets", return_value=["beta", "Alpha", "shared"]) as guest, \
+                mock.patch.object(build_changed_guest_tests.host_only, "host_only_test_targets", return_value=["shared", "alpha2"]) as host:
+            result = build_changed_guest_tests.core_lib_test_targets(root, targets, changed)
+        self.assertEqual(result, ["Alpha", "alpha2", "beta", "shared"])
+        guest.assert_called_once_with(root, targets, changed)
+        host.assert_called_once_with(root, targets, changed)
+
+    def test_changed_paths_default_to_none(self):
+        with mock.patch.object(build_changed_guest_tests, "guest_test_targets", return_value=[]) as guest, \
+                mock.patch.object(build_changed_guest_tests.host_only, "host_only_test_targets", return_value=[]) as host:
+            self.assertEqual(build_changed_guest_tests.core_lib_test_targets(Path("root"), {}), [])
+        guest.assert_called_once_with(Path("root"), {}, None)
+        host.assert_called_once_with(Path("root"), {}, None)
+
+
+class ScheduledTestOwnersTests(unittest.TestCase):
+    TARGETS = {"alpha": "Alpha", "beta": "beta"}
+
+    def owners(self, tests, registered):
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run") as run, \
+                mock.patch.object(build_changed_guest_tests, "registered_test_commands", return_value=registered):
+            run.return_value.stdout = json.dumps({"tests": tests})
+            owners = build_changed_guest_tests.scheduled_test_owners(Path("build"), "indices.txt", self.TARGETS)
+        self.assertEqual(run.call_args.args[0], ["ctest", "--test-dir", "build", "--show-only=json-v1", "-I", "indices.txt"])
+        return owners
+
+    def test_scheduled_tests_contribute_owners(self):
+        tests = [
+            {"name": "py_beta", "command": ["python", "bin/beta.exe"]},
+            {"name": "py_alpha", "command": ["python", "bin/alpha.exe"]},
+        ]
+        self.assertEqual(self.owners(tests, {}), ({"Alpha", "beta"}, 2))
+
+    def test_registered_commands_are_used_when_the_listed_command_has_no_owner(self):
+        tests = [{"name": "py_beta", "command": ["python", "script.py"]}, {"name": "unbuilt"}]
+        tool = (Path.cwd() / "bin/alpha.exe").as_posix()
+        registered = {"py_beta": ["python", "bin/beta.exe"], "unbuilt": ["cmake", f"-DTOOL={tool}", "-P", "verify.cmake"]}
+        self.assertEqual(self.owners(tests, registered), ({"Alpha", "beta"}, 2))
+        self.assertEqual(self.owners(tests, {}), (set(), 2))
+
+    def test_owner_is_reported_once(self):
+        tests = [{"name": "py_a", "command": ["bin/alpha.exe"]}, {"name": "py_b", "command": ["bin/alpha.exe", "--x"]}]
+        self.assertEqual(self.owners(tests, {}), ({"Alpha"}, 2))
+
+
+class CtestResolutionsTests(unittest.TestCase):
+    TARGETS = {"alpha": "alpha", "beta": "beta"}
+
+    def resolve(self, tests, **kwargs):
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps({"tests": tests})
+            result = build_changed_guest_tests.ctest_resolutions(Path("build"), self.TARGETS, **kwargs)
+        self.assertEqual(run.call_args.args[0], ["ctest", "--test-dir", "build", "--show-only=json-v1"])
+        return result
+
+    def ctest_entries(self):
+        return [
+            {"name": "a1", "command": ["bin/alpha.exe"]},
+            {"name": "b1", "command": ["cmake", "-P", "x.cmake", "--", "bin/beta.exe"]},
+            {"name": "unknown", "command": ["bin/other.exe"]},
+            {"name": "c1", "command": ["bin/alpha.exe", "bin/beta.exe"]},
+        ]
+
+    def test_every_test_with_a_known_owner_is_resolved_with_its_position(self):
+        self.assertEqual(self.resolve(self.ctest_entries()), {"a1": ("alpha", 1), "b1": ("beta", 2), "c1": ("alpha", 4)})
+
+    def test_cmake_env_preserves_the_owner_before_an_application_separator(self):
+        tests = [
+            {"name": "env_application_separator", "command": [
+                "C:/Tools/cmake.exe", "-E", "env", "--modify", "MODE=set:bin/beta.exe",
+                "bin/alpha.exe", "--", "bin/beta.exe"]},
+            {"name": "env_wrapper_separator", "command": [
+                "C:/Tools/cmake.exe", "-E", "env", "--unset=MODE", "--", "bin/beta.exe", "--", "sample"]},
+        ]
+        self.assertEqual(self.resolve(tests), {"env_application_separator": ("alpha", 1), "env_wrapper_separator": ("beta", 2)})
+
+    def test_selection_matches_the_owner_or_a_referenced_target(self):
+        self.assertEqual(self.resolve(self.ctest_entries(), selected={"beta"}), {"b1": ("beta", 2), "c1": ("alpha", 4)})
+        self.assertEqual(self.resolve(self.ctest_entries(), selected=set()), {})
+
+    def test_fixture_consumers_can_set_up_fixtures(self):
+        tests = [
+            {"name": "first", "command": ["bin/alpha.exe"],
+             "properties": [{"name": "FIXTURES_SETUP", "value": ["first_artifact"]}]},
+            {"name": "second", "properties": [{"name": "FIXTURES_REQUIRED", "value": ["first_artifact"]},
+                                               {"name": "FIXTURES_SETUP", "value": ["second_artifact"]}]},
+            {"name": "third", "command": ["cmake", "-P", "verify.cmake"],
+             "properties": [{"name": "FIXTURES_REQUIRED", "value": ["second_artifact"]}]},
+            {"name": "unrelated", "command": ["cmake", "-P", "verify.cmake"]},
+        ]
+        self.assertEqual(self.resolve(tests, selected={"alpha"}),
+                         {"first": ("alpha", 1), "second": (None, 2), "third": (None, 3)})
+
+    def test_document_without_tests_resolves_nothing(self):
+        self.assertEqual(self.resolve([]), {})
+
+
+class NinjaBuildTimings(unittest.TestCase):
+    def test_only_lists_the_ten_slowest_new_commands_after_log_compaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            log = build / ".ninja_log"
+            header = b"# ninja log v7\n"
+            old = b"1\t9000\t123\told.obj\t1a\n"
+            log.write_bytes(header + old * 2)
+            previous = build_changed_guest_tests.ninja_log_entries(build)
+            rows = [f"5\t{5 + i}\t123\tstep {i}.obj\t{i:x}\n".encode() for i in range(12)]
+            log.write_bytes(header + old + b"".join(rows) + b"5\t16\t124\tsecond output.lib\tb\n"
+                            + b"99\t0\t123\tbackwards.obj\tc\n" + b"0\t99000\t123\tpartial.obj\td")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                build_changed_guest_tests.report_ninja_steps(build, previous, "libs")
+            self.assertEqual(output.getvalue().splitlines(),
+                             [f"[ci-timing] libs Ninja step: {i} ms 'step {i}.obj'" for i in range(11, 1, -1)])
+
+    def test_each_build_phase_reports_its_own_completed_commands_after_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            log = build / ".ninja_log"
+            phases = {"libs": "libs", "selected": "selected test targets", "additional": "additional test owners"}
+            for failing in phases:
+                with self.subTest(failing=failing):
+                    log.write_bytes(b"# ninja log v5\n1\t9000\t23\tprepass.obj\tff\n")
+                    expected = []
+
+                    def execute(command, **_):
+                        self.assertEqual(command[0], "cmake")
+                        target = command[-1]
+                        with log.open("ab") as stream:
+                            stream.write(f"3\t15\t23\t{target}.obj\t{len(expected):x}\n".encode())
+                        expected.append(f"[ci-timing] {phases[target]} Ninja step: 12 ms '{target}.obj'")
+                        if target == failing:
+                            raise subprocess.CalledProcessError(7, command)
+
+                    output = io.StringIO()
+                    with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
+                            mock.patch.object(build_changed_guest_tests, "ctest_resolutions", return_value={"test": ("selected", 1)}), \
+                            mock.patch.object(build_changed_guest_tests, "scheduled_test_owners", return_value=({"additional"}, 1)), \
+                            contextlib.redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError) as error:
+                        build_changed_guest_tests.run(build, ["selected"], {})
+                    self.assertEqual(error.exception.returncode, 7)
+                    self.assertEqual(error.exception.cmd[-1], failing)
+                    self.assertEqual([line for line in output.getvalue().splitlines() if "Ninja step:" in line], expected)
 
 
 if __name__ == "__main__":

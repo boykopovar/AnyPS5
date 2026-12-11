@@ -8,6 +8,8 @@
 #include "prx/libSceLibreSsl3/include/PkeyContext.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 
+struct EvpMd;
+
 struct LibreSsl3PkeyMethod {
     std::int32_t keyType;
     std::int32_t flags;
@@ -80,7 +82,7 @@ struct LibreSsl3PkeyAsn1Method {
     void* privateKeyPrint;
     int (APS5_VABI* keySize)(const LibreSsl3EvpPkey* key);
     int (APS5_VABI* keyBits)(const LibreSsl3EvpPkey* key);
-    void* keySecurityBits;
+    int (APS5_VABI* keySecurityBits)(const LibreSsl3EvpPkey* key);
     void* signatureInformation;
     void* parameterDecode;
     void* parameterEncode;
@@ -120,4 +122,9 @@ static_assert(offsetof(LibreSsl3PkeyAsn1Method, oldPrivateKeyDecode) == 200);
 static_assert(offsetof(LibreSsl3PkeyAsn1Method, getPublicKey) == 256);
 
 const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyType);
+const LibreSsl3PkeyMethod* HkdfPkeyMethod_nid_no_patch();
+int HkdfExtract_nid_no_patch(std::uint8_t* prk, std::size_t* prkLength, const EvpMd* digest, const std::uint8_t* secret,
+    std::size_t secretLength, const std::uint8_t* salt, std::size_t saltLength);
+int HkdfExpand_nid_no_patch(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const std::uint8_t* prk,
+    std::size_t prkLength, const std::uint8_t* info, std::size_t infoLength);
 const LibreSsl3PkeyAsn1Method* FindNativePkeyAsn1Method_nid_no_patch(std::int32_t keyType);

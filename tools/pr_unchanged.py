@@ -31,6 +31,10 @@ query($owner: String!, $name: String!, $after: String, $size: Int!) {
 """
 
 
+class MainChanged(ValueError):
+    pass
+
+
 def comment(base):
     return (f"{MARKER}\nMerging this pull request would not change `main`: GitHub's test merge of it into `main` at {base[:10]} "
             "has the same files as that commit, and no file it touches has changed in `main` since, including its mode and type. Its changes look merged already, "
@@ -81,17 +85,28 @@ def fetch(repo):
     owner, name = repo.split("/", 1)
     prs, after, main = [], None, None
     seen = set()
+    numbers = set()
     while True:
         variables = {"owner": owner, "name": name, "size": PAGE_SIZE}
         if after:
             variables["after"] = after
         data = graphql(QUERY, **variables)["repository"]
-        main = main or data["defaultBranchRef"]["target"]["oid"]
+        page_main = data["defaultBranchRef"]["target"]["oid"]
+        if main is not None and page_main != main:
+            raise MainChanged("main changed while reading open pull requests")
+        main = page_main
         connection = data["pullRequests"]
-        prs += [candidate(node) for node in listed(connection)]
-        if not connection["pageInfo"]["hasNextPage"]:
+        more = connection["pageInfo"]["hasNextPage"]
+        if more:
+            after = pagination_cursor(connection, seen, "open pull request")
+        for node in listed(connection):
+            pr = candidate(node)
+            if pr["number"] in numbers:
+                raise ValueError(f"open pull request #{pr['number']} appeared more than once")
+            numbers.add(pr["number"])
+            prs.append(pr)
+        if not more:
             return main, prs
-        after = pagination_cursor(connection, seen, "open pull request")
 
 
 def touched(repo, number):
@@ -150,7 +165,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         repo = pr_labels.repository()
-        head, prs = fetch(repo)
+        for attempt in range(2):
+            try:
+                head, prs = fetch(repo)
+                break
+            except MainChanged as error:
+                if attempt:
+                    raise
+                print(f"{error}; retrying once", file=sys.stderr)
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
@@ -164,10 +186,13 @@ def main(argv=None):
                 if not args.dry_run:
                     pr_labels.gh("pr", "edit", str(pr["number"]), "-R", repo, "--add-label" if hit else "--remove-label", LABEL)
                     time.sleep(WRITE_PAUSE)
-            if hit and not args.dry_run and not commented(repo, pr["number"]):
-                pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={comment(pr['base'])}")
-                print(f"commented on #{pr['number']}")
-                time.sleep(WRITE_PAUSE)
+            if hit and not commented(repo, pr["number"]):
+                if args.dry_run:
+                    print(f"would comment on #{pr['number']}")
+                else:
+                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={comment(pr['base'])}")
+                    print(f"commented on #{pr['number']}")
+                    time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:
             failed.append(pr["number"])
             print(f"cannot check #{pr['number']}: {(error.stderr or '').strip()}", file=sys.stderr)

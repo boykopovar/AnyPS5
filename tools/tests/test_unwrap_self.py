@@ -2,11 +2,13 @@ import contextlib
 import errno
 import io
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -588,7 +590,7 @@ class UnwrapTest(unittest.TestCase):
         try:
             os.chown(directory, -1, group)
             directory.chmod(0o2700)
-        except PermissionError as error:
+        except OSError as error:
             self.skipTest(str(error))
         if not directory.stat().st_mode & 0o2000:
             self.skipTest("filesystem does not retain the setgid bit")
@@ -957,6 +959,46 @@ class UnwrapTest(unittest.TestCase):
                 for header in headers:
                     self.assertLessEqual(header[2] + header[5], len(data))
 
+    def test_truncated_trailing_segment_is_refused(self):
+        for kind in (PT_DYNAMIC, PT_INTERP, SCE_COMMENT, 0x60000042):
+            for stored in (0, 8):
+                with self.subTest(kind=kind, stored=stored):
+                    segments = default_segments() + [(SCE_COMMENT, 4, 0x15A0, 0, 0x20, 0x10),
+                                                     (kind, 4, 0x15C0, 0, 0x10, 1)]
+                    records = default_records() + [(0x302804, 0xAA0, 0x20)]
+                    payloads = dict(default_payloads())
+                    payloads[0xAA0] = pattern(11, 0x20) + pattern(13, stored)
+                    result, output = self.convert(build_container(segments, records, payloads))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("segment 4 does not fit the file", result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_truncated_unrecorded_segment_is_refused(self):
+        for kind in (SCE_COMMENT, 0x60000042):
+            for stored in (0, 8):
+                with self.subTest(kind=kind, stored=stored):
+                    segments = [(PT_LOAD, 1, 0x800, 0x1000, 0x100, PAGE),
+                                (kind, 4, 0x900, 0, 0x10, 1)]
+                    payloads = {0x800: pattern(1, 0x100) + pattern(13, stored)}
+                    result, output = self.convert(build_container(segments, [], payloads))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("segment 1 does not fit the file", result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_truncated_unrecorded_note_and_version_keep_available_bytes(self):
+        for kind in (PT_NOTE, SCE_VERSION):
+            for stored in (0, 8):
+                with self.subTest(kind=kind, stored=stored):
+                    segments = [(PT_LOAD, 1, 0x800, 0x1000, 0x100, PAGE),
+                                (kind, 4, 0x900, 0, 0x10, 1)]
+                    payload = pattern(13, stored)
+                    result, output = self.convert(build_container(segments, [], {0x800: bytes(0x100) + payload}))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data, headers = read_program_headers(output)
+                    segment = headers[1]
+                    self.assertEqual(segment[5], stored)
+                    self.assertEqual(data[segment[2]:segment[2] + segment[5]], payload)
+
     def test_segments_copied_outside_the_load_segments_keep_their_alignment(self):
         loads = [(PT_LOAD, 1, 0x1234, 0x0, 0x100, PAGE), (PT_LOAD, 4, 0x1500, 0x1000, 0x88, PAGE)]
         records = [(0x2804, 0x800, 0x100), (0x102804, 0xA00, 0x88)]
@@ -1222,6 +1264,13 @@ class UnwrapTest(unittest.TestCase):
         self.assertIn("not a SELF container", result.stderr)
         self.assertFalse(output.exists())
 
+    def test_metadata_elf_marker_does_not_mask_the_inner_elf(self):
+        container = bytearray(build_container(default_segments(), default_records(), default_payloads()))
+        container[0x100:0x104] = b"\x7fELF"
+        result, output = self.convert(bytes(container))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
     def test_a_container_without_an_inner_elf_is_refused(self):
         container = build_container(default_segments(), default_records(), default_payloads(), inner_elf=False)
         result, output = self.convert(container)
@@ -1329,6 +1378,115 @@ class UnwrapTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("looks encrypted", result.stderr)
         self.assertFalse(output.exists())
+
+    def test_a_container_whose_large_loads_look_encrypted_beside_a_small_plain_one_is_refused(self):
+        random_like = bytes(range(256)) * 0x100
+        segments = [(PT_LOAD, 1, 0x1234, 0x0, 0x10000, PAGE), (PT_LOAD, 4, 0x1500, 0x10000, 0x40, PAGE)]
+        records = [(0x2804, 0x800, 0x10000), (0x102804, 0x10800, 0x40)]
+        payloads = {0x800: random_like, 0x10800: pattern(9, 0x40)}
+        container = build_container(segments, records, payloads)
+        result, output = self.convert(container)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("most load bytes look encrypted: segment 0", result.stderr)
+        self.assertNotIn("every", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_a_load_just_under_the_sample_size_beside_a_small_plain_one_is_refused(self):
+        random_like = bytes(range(256)) * 0x100
+        segments = [(PT_LOAD, 1, 0x1234, 0x0, 0xFFFF, PAGE), (PT_LOAD, 4, 0x1500, 0x10000, 0x40, PAGE)]
+        records = [(0x2804, 0x800, 0xFFFF), (0x102804, 0x10800, 0x40)]
+        payloads = {0x800: random_like[:0xFFFF], 0x10800: pattern(9, 0x40)}
+        container = build_container(segments, records, payloads)
+        result, output = self.convert(container)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("most load bytes look encrypted", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_a_large_load_high_entropy_only_in_its_first_sample_is_accepted(self):
+        segments = [(PT_LOAD, 1, 0x1234, 0x0, 0x10000, PAGE), (PT_LOAD, 4, 0x1500, 0x10000, 0x30000, PAGE)]
+        records = [(0x2804, 0x800, 0x10000), (0x102804, 0x10800, 0x30000)]
+        payloads = {0x800: bytes([1, 2, 3, 4]) * 0x4000,
+                    0x10800: bytes(range(256)) * 0x100 + bytes([1, 2, 3, 4]) * 0x8000}
+        container = build_container(segments, records, payloads)
+        result, output = self.convert(container)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def convert_pair(self, first, plain_size=0x40):
+        offset = 0x800 + len(first)
+        segments = [(PT_LOAD, 1, 0x1234, 0x0, len(first), PAGE), (PT_LOAD, 4, 0x1500, 0x40000, plain_size, PAGE)]
+        records = [(0x2804, 0x800, len(first)), (0x402804, offset, plain_size)]
+        payloads = {0x800: first, offset: pattern(9, plain_size)}
+        return self.convert(build_container(segments, records, payloads))
+
+    def convert_code_and_data(self, code):
+        data = zlib.compress(random.Random(1).randbytes(0x40000), 9)
+        offset = 0x800 + len(code)
+        segments = [(PT_LOAD, 5, 0x1234, 0x0, len(code), PAGE), (PT_LOAD, 6, 0x1500, 0x40000, len(data), PAGE)]
+        records = [(0x2804, 0x800, len(code)), (0x102804, offset, len(data))]
+        return self.convert(build_container(segments, records, {0x800: code, offset: data}))
+
+    def test_a_compressed_data_load_beside_small_plain_code_is_accepted(self):
+        result, output = self.convert_code_and_data(bytes([1, 2, 3, 4]) * 0x800)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_compressed_data_load_beside_small_high_entropy_code_is_refused(self):
+        result, output = self.convert_code_and_data(random.Random(2).randbytes(0x2000))
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(output.exists())
+
+    def test_a_load_of_exactly_the_large_size_that_looks_encrypted_is_refused(self):
+        result, output = self.convert_pair(bytes(range(256)) * 0x10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("most load bytes look encrypted", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_a_high_entropy_load_one_byte_under_the_large_size_holding_most_bytes_is_accepted(self):
+        result, output = self.convert_pair((bytes(range(256)) * 0x10)[:0xFFF])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_large_load_whose_middle_sample_is_plain_is_accepted(self):
+        high, low = bytes(range(256)) * 0x100, bytes([1, 2, 3, 4]) * 0x4000
+        result, output = self.convert_pair(high + low + high, 0x10000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_large_load_whose_last_sample_is_plain_is_accepted(self):
+        high, low = bytes(range(256)) * 0x100, bytes([1, 2, 3, 4]) * 0x4000
+        result, output = self.convert_pair(high + high + low, 0x10000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_large_load_whose_first_sample_is_plain_is_accepted(self):
+        high, low = bytes(range(256)) * 0x100, bytes([1, 2, 3, 4]) * 0x4000
+        result, output = self.convert_pair(low + high + high, 0x10000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_large_load_high_entropy_in_all_three_samples_beside_a_small_plain_one_is_refused(self):
+        result, output = self.convert_pair(bytes(range(256)) * 0x300)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(output.exists())
+
+    def test_a_small_high_entropy_load_beside_a_large_plain_one_is_accepted(self):
+        segments = [(PT_LOAD, 1, 0x1234, 0x0, 0x10000, PAGE), (PT_LOAD, 4, 0x1500, 0x10000, 0x100, PAGE)]
+        records = [(0x2804, 0x800, 0x10000), (0x102804, 0x10800, 0x100)]
+        payloads = {0x800: bytes([1, 2, 3, 4]) * 0x4000, 0x10800: bytes(range(256))}
+        container = build_container(segments, records, payloads)
+        result, output = self.convert(container)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_large_high_entropy_load_beside_a_larger_plain_one_is_accepted(self):
+        segments = [(PT_LOAD, 1, 0x1234, 0x0, 0x10000, PAGE), (PT_LOAD, 4, 0x1500, 0x10000, 0x30000, PAGE)]
+        records = [(0x2804, 0x800, 0x10000), (0x102804, 0x10800, 0x30000)]
+        payloads = {0x800: bytes(range(256)) * 0x100, 0x10800: bytes([1, 2, 3, 4]) * 0xC000}
+        container = build_container(segments, records, payloads)
+        result, output = self.convert(container)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
 
     def test_the_kernel_magic_is_accepted(self):
         container = build_container(default_segments(), default_records(), default_payloads(),
@@ -1539,6 +1697,28 @@ class UnwrapTest(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(output.read_bytes(), b"previous output")
+
+    def test_tls_memory_range_cannot_exceed_elf64(self):
+        output = Path(self.directory) / "output.elf"
+        for size, memory, address, accepted in ((0, 0x40, (1 << 64) - 0x3f, False),
+                                                (0x10, 0x40, (1 << 64) - 0x3f, False),
+                                                (0, 0x40, (1 << 64) - 0x40, True),
+                                                (0, 0, (1 << 64) - 1, True)):
+            with self.subTest(size=size, memory=memory, address=address):
+                segments = default_segments() + [(PT_TLS, 4, 0xA00, address, size, 8)]
+                container = bytearray(build_container(segments, default_records(), default_payloads()))
+                struct.pack_into("<Q", container, ELF_HEADER_OFFSET + PROGRAM_TABLE_OFFSET + 3 * 56 + 40, memory)
+                output.write_bytes(b"previous output")
+                result, output = self.convert(container)
+                self.assertEqual(result.returncode, 0 if accepted else 2, result.stderr)
+                if accepted:
+                    _, headers = read_program_headers(output)
+                    self.assertEqual(headers[3][3], address)
+                    self.assertEqual(headers[3][6], memory)
+                else:
+                    self.assertIn("segment 3 memory range exceeds ELF64", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(output.read_bytes(), b"previous output")
 
     def test_invalid_non_null_segment_alignment_is_refused_before_replacing_output(self):
         output = Path(self.directory) / "output.elf"
@@ -1891,6 +2071,14 @@ class DecryptedCheckTests(unittest.TestCase):
 class RecordReadTests(unittest.TestCase):
     def test_read_records_returns_nothing_for_an_empty_table(self):
         self.assertEqual(unwrap_self.read_records(bytes(unwrap_self.FIRST_REGION)), [])
+
+    def test_place_segments_maps_each_segment_to_its_record_payload(self):
+        container = build_container(default_segments(), default_records(), default_payloads())
+        _, _, headers = unwrap_self.parse_elf(container)
+        zero_filled = unwrap_self.place_segments(container, headers, unwrap_self.read_records(container))
+        self.assertEqual(zero_filled, b"")
+        self.assertEqual([(header["source"], header["size"]) for header in headers],
+                         [(0x800, 0x100), (0xA00, 0x80), (0xA40, 0x10)])
 
 
 if __name__ == "__main__":

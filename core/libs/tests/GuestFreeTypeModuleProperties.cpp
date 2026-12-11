@@ -1,6 +1,7 @@
 #include "FreeTypeFontFixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -11,6 +12,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -63,6 +65,11 @@ static void UnreadableLibrary(const Api& api) {
     Require(value == 0xA5A5A5A5);
     const std::uint32_t version = 35;
     Require(RefusesUnreadable([&] { api.set(unreadable, "truetype", "interpreter-version", &version); }));
+    alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
+    auto* const misaligned = reinterpret_cast<GuestLibrary*>(misalignedStorage.data() + 1);
+    Require(RefusesUnreadable([&] { api.get(misaligned, "truetype", "interpreter-version", &value); }));
+    Require(value == 0xA5A5A5A5);
+    Require(RefusesUnreadable([&] { api.set(misaligned, "truetype", "interpreter-version", &version); }));
 }
 
 template <typename TValue>
@@ -334,7 +341,7 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
     Require(patched || std::strcmp(argv[2], "unpatched") == 0);
 #ifdef _WIN32
-    auto module = LoadLibraryW(std::filesystem::path(argv[1]).c_str());
+    auto module = LoadLibraryW(ArgumentPath(argv, 1).c_str());
     if (!module) std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
 #else
     auto module = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);

@@ -2,13 +2,25 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -104,6 +116,16 @@ void FreeNull() {
     const std::size_t freesBefore = freeCalls;
     sk_free_nid_postfix(nullptr);
     Require(freeCalls == freesBefore);
+    for (std::uintptr_t address : {std::uintptr_t{1}, std::uintptr_t{0x10}}) {
+        errno = E2BIG;
+        bool threw = false;
+        try {
+            sk_free_nid_postfix(reinterpret_cast<LibreSslStack*>(address));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw && errno == E2BIG && freeCalls == freesBefore);
+    }
 }
 
 void AllocationFailures() {
@@ -127,6 +149,227 @@ void AllocationFailures() {
     Require(allocations.empty());
 }
 
+void GuestPointerValidation() {
+    struct ProtectedPages {
+        std::size_t pageSize = 0;
+        std::uint8_t* base = nullptr;
+        ProtectedPages() {
+#ifdef _WIN32
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            pageSize = info.dwPageSize;
+            base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            Require(base != nullptr);
+#else
+            const long size = sysconf(_SC_PAGESIZE);
+            pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096u;
+            void* mapped = mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            Require(mapped != MAP_FAILED);
+            base = static_cast<std::uint8_t*>(mapped);
+#endif
+        }
+        ~ProtectedPages() {
+            if (!base) return;
+#ifdef _WIN32
+            VirtualFree(base, 0, MEM_RELEASE);
+#else
+            munmap(base, 2 * pageSize);
+#endif
+        }
+        void Protect() {
+#ifdef _WIN32
+            DWORD previous = 0;
+            Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0);
+            Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+            Require(mprotect(base, pageSize, PROT_READ) == 0);
+            Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+        }
+    } pages;
+
+    auto* const validStack = sk_new_nid_postfix(nullptr);
+    Require(validStack != nullptr);
+    const std::size_t allocsBefore = allocations.size();
+
+    LibreSslStack roTemplate = *validStack;
+    std::memcpy(pages.base, &roTemplate, sizeof(roTemplate));
+    LibreSslStack roGrowTemplate = *validStack;
+    roGrowTemplate.num = roGrowTemplate.numAlloc - 1;
+    std::memcpy(pages.base + 256, &roGrowTemplate, sizeof(roGrowTemplate));
+    std::memset(pages.base + 512, 0xa5, 64);
+    pages.Protect();
+
+    auto* const roStack = reinterpret_cast<LibreSslStack*>(pages.base);
+    auto* const roGrowStack = reinterpret_cast<LibreSslStack*>(pages.base + 256);
+    auto** const roData = reinterpret_cast<char**>(pages.base + 512);
+    auto* const noAccess = pages.base + pages.pageSize;
+    auto* const unmapped = reinterpret_cast<void*>(std::uintptr_t{1});
+
+    auto expectInvalid = [&](LibreSslStack* target, void* element) {
+        errno = E2BIG;
+        bool threw = false;
+        try {
+            sk_push_nid_postfix(target, element);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(errno == E2BIG);
+        Require(allocations.size() == allocsBefore);
+    };
+
+    expectInvalid(nullptr, Item(0));
+    expectInvalid(reinterpret_cast<LibreSslStack*>(unmapped), Item(0));
+    expectInvalid(reinterpret_cast<LibreSslStack*>(noAccess), Item(0));
+    expectInvalid(roStack, Item(0));
+    expectInvalid(roGrowStack, Item(0));
+    Require(roStack->num == 0 && roStack->numAlloc == 4 && roStack->sorted == 0);
+    Require(roGrowStack->num == 3 && roGrowStack->numAlloc == 4 && roGrowStack->sorted == 0);
+
+    LibreSslStack badDataStack{};
+    badDataStack.num = 0;
+    badDataStack.numAlloc = 4;
+    badDataStack.sorted = 1;
+
+    badDataStack.data = reinterpret_cast<char**>(unmapped);
+    expectInvalid(&badDataStack, Item(0));
+    Require(badDataStack.num == 0 && badDataStack.numAlloc == 4 && badDataStack.sorted == 1);
+
+    badDataStack.data = reinterpret_cast<char**>(noAccess);
+    expectInvalid(&badDataStack, Item(0));
+    Require(badDataStack.num == 0 && badDataStack.numAlloc == 4 && badDataStack.sorted == 1);
+
+    badDataStack.data = roData;
+    expectInvalid(&badDataStack, Item(0));
+    Require(badDataStack.num == 0 && badDataStack.numAlloc == 4 && badDataStack.sorted == 1);
+
+    badDataStack.num = 3;
+    badDataStack.data = reinterpret_cast<char**>(unmapped);
+    expectInvalid(&badDataStack, Item(0));
+    Require(badDataStack.num == 3 && badDataStack.numAlloc == 4 && badDataStack.sorted == 1);
+
+    badDataStack.data = roData;
+    expectInvalid(&badDataStack, Item(0));
+    Require(badDataStack.num == 3 && badDataStack.numAlloc == 4 && badDataStack.sorted == 1);
+
+    sk_free_nid_postfix(validStack);
+    Require(allocations.empty());
+}
+
+struct HostWriteRecord {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+};
+
+std::vector<HostWriteRecord> g_hostWriteRecords;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    g_hostWriteRecords.push_back({address, bytes});
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        g_hostWriteRecords.clear();
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+bool HasHostWriteRecord(const void* address, std::size_t bytes) {
+    const auto target = reinterpret_cast<std::uintptr_t>(address);
+    for (const auto& record : g_hostWriteRecords) {
+        if (record.address == target && record.bytes == bytes) return true;
+    }
+    return false;
+}
+
+void HostWriteGuards() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096u;
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+#else
+    const long pageResult = sysconf(_SC_PAGESIZE);
+    Require(pageResult > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(pageResult);
+    auto* page = static_cast<unsigned char*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(page != MAP_FAILED);
+#endif
+
+    auto* stack = reinterpret_cast<LibreSslStack*>(page);
+    auto** elements = reinterpret_cast<char**>(page + 128);
+    std::memset(page, 0, 256);
+    stack->data = elements;
+    stack->numAlloc = 4;
+    stack->num = 0;
+    stack->sorted = 1;
+
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        Require(sk_push_nid_postfix(stack, Item(0)) == 1);
+        Require(errno == EBUSY);
+        Require(elements[0] == static_cast<char*>(Item(0)));
+        Require(stack->num == 1 && stack->sorted == 0);
+        Require(HasHostWriteRecord(&elements[0], sizeof(char*)));
+    }
+
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        const auto baseAddress = reinterpret_cast<std::uintptr_t>(page);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(baseAddress, pageSize)) {
+            Require(sk_push_nid_postfix(stack, Item(1)) == 2);
+            Require(elements[1] == static_cast<char*>(Item(1)));
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page, pageSize));
+        }
+    }
+
+#ifdef _WIN32
+    auto* roPage = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(roPage != nullptr);
+    std::memset(roPage, 0, 128);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    auto* roPage = static_cast<unsigned char*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roPage != MAP_FAILED);
+    std::memset(roPage, 0, 128);
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0);
+#endif
+
+    stack->data = reinterpret_cast<char**>(roPage);
+    stack->num = 0;
+    stack->numAlloc = 4;
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        bool threw = false;
+        try {
+            sk_push_nid_postfix(stack, Item(2));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(errno == EBUSY);
+        Require(stack->num == 0);
+        Require(HasHostWriteRecord(roPage, sizeof(char*)));
+    }
+
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, pageSize) == 0);
+    Require(munmap(page, pageSize) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -139,5 +382,7 @@ int main() {
     Growth();
     FreeNull();
     AllocationFailures();
+    GuestPointerValidation();
+    HostWriteGuards();
     std::puts("libSceLibreSsl3 stack tests passed");
 }

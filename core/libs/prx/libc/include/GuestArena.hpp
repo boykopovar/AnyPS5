@@ -8,8 +8,6 @@
 struct _EXCEPTION_POINTERS;
 #endif
 
-// Guest virtual memory is placed inside one reserved arena below the PS5 application map limit
-// absolute address and breaks on host addresses outside that range.
 namespace GuestArena {
 
 #ifdef ANYPS5_ENABLE_ASAN
@@ -18,9 +16,17 @@ inline constexpr std::uintptr_t GuestAddressOffset = 0x0000100000000000ull;
 inline constexpr std::uintptr_t GuestAddressOffset = 0;
 #endif
 
+#ifdef ANYPS5_ENABLE_TSAN
+inline constexpr std::uintptr_t MapperWindowStart = 0x00007E8000000000ull;
+#else
+inline constexpr std::uintptr_t MapperWindowStart = 0x0000080000000000ull + GuestAddressOffset;
+#endif
+inline constexpr std::size_t MapperWindowBytes = std::size_t{512} << 30;
+
 #ifndef _WIN32
 using SharedBackingResolver = bool (*)(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset);
 using SharedBackingWriter = bool (*)(std::uintptr_t address, const void* source, std::size_t bytes);
+using SharedBackingHostFallback = bool (*)(std::uintptr_t address, std::size_t bytes);
 struct SharedBackingRun {
     std::uint64_t offset;
     std::size_t bytes;
@@ -42,6 +48,12 @@ void GuestArenaRelease_nid_postfix(const void* pointer, std::size_t bytes);
 // The reserved range, and whether it was reserved with page write watching (Windows MEM_WRITE_WATCH).
 void GuestArenaRange_nid_postfix(std::uintptr_t* base, std::size_t* bytes);
 bool GuestArenaWriteWatched_nid_postfix();
+void GuestArenaMapperWindow_nid_no_patch(std::uintptr_t* base, std::size_t* bytes, int* error);
+bool GuestArenaMapperOnly_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestArenaBeginMapperAccess_nid_no_patch();
+void GuestArenaEndMapperAccess_nid_no_patch();
+void GuestArenaRequireMapperAccess_nid_no_patch(const void* pointer, std::size_t bytes);
+bool GuestArenaFixedTarget_nid_no_patch(const void* pointer, std::size_t bytes);
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection);
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule);
 void GuestArenaReset_nid_postfix(void* pointer, std::size_t bytes);
@@ -51,6 +63,8 @@ bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address);
 bool GuestArenaHandleRead_nid_postfix(std::uintptr_t address);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
+bool GuestArenaOwned_nid_no_patch(std::uintptr_t source, std::size_t bytes);
+bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);
 bool GuestArenaRecoverRead_nid_no_patch(_EXCEPTION_POINTERS* exception);
 bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes);
 bool GuestArenaRecoverWrite_nid_no_patch(_EXCEPTION_POINTERS* exception);
@@ -79,6 +93,7 @@ void GuestArenaComparedPages_nid_no_patch(std::uintptr_t address, std::size_t by
 void GuestArenaTakeUnreportedPages_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count);
 void GuestArenaKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context);
 void GuestArenaForgetKnownZero_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
 void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
@@ -90,22 +105,30 @@ bool GuestArenaWriteSharedBacking_nid_no_patch(std::uintptr_t address, const voi
 bool GuestArenaSharedBacking_nid_postfix(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset);
 void GuestArenaSetSharedBackingRuns_nid_postfix(SharedBackingRunsResolver resolver);
 bool GuestArenaSharedBackingRuns_nid_postfix(std::uintptr_t address, std::size_t bytes, int* file, SharedBackingRun* runs, std::size_t capacity, std::size_t* count);
+void GuestArenaSetSharedBackingHostFallback_nid_no_patch(SharedBackingHostFallback fallback);
+bool GuestArenaSharedBackingHostFallback_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 bool GuestArenaOverlapsHostRegion_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void GuestArenaReleaseHostRegion_nid_no_patch(const void* pointer, std::size_t bytes);
 #endif
 bool GuestArenaArmOwned_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uint64_t* words, std::size_t count, unsigned flags);
 bool GuestArenaOwnedUnchanged_nid_no_patch(std::uintptr_t address, std::size_t bytes, const std::uint64_t* words, std::size_t count);
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes);
+bool GuestArenaTryBeginHostWrite_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
+bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp = nullptr);
+std::uint64_t GuestArenaAliasSerial_nid_no_patch();
 
 }
 
 class HostWrite {
 public:
+    struct TryTag {};
+    static constexpr TryTag Try{};
     HostWrite(void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginHostWrite_nid_postfix(pointer, bytes)) {}
+    HostWrite(void* pointer, std::size_t bytes, TryTag) : pointer(pointer), bytes(bytes), open(GuestArenaTryBeginHostWrite_nid_no_patch(pointer, bytes)) {}
     ~HostWrite() {
         if (open) GuestArenaEndHostWrite_nid_postfix(pointer, bytes);
     }
@@ -117,6 +140,14 @@ private:
     void* pointer;
     std::size_t bytes;
     bool open;
+};
+
+class MapperAccess {
+public:
+    MapperAccess() { GuestArenaBeginMapperAccess_nid_no_patch(); }
+    ~MapperAccess() { GuestArenaEndMapperAccess_nid_no_patch(); }
+    MapperAccess(const MapperAccess&) = delete;
+    MapperAccess& operator=(const MapperAccess&) = delete;
 };
 
 #ifdef _WIN32

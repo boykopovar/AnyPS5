@@ -5,11 +5,13 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceHmd/Hmd.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "SceTypes.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
@@ -76,6 +78,7 @@ static_assert(offsetof(GazeObjectSelectionMemoryInfo, alignment) == 8);
 namespace {
 
 constexpr std::int32_t DeviceHandle = 0x0e010000;
+constexpr std::int32_t ReprojectionDisplayTimeUnavailable = static_cast<std::int32_t>(0x8a720019);
 constexpr Hmd2::FieldOfView DefaultFieldOfView{1.84177089f, 0.947190642f, 1.32898104f, 1.32898104f};
 
 std::mutex stateMutex;
@@ -92,41 +95,33 @@ std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
     return answer;
 }
 
-std::uint32_t CompiledSdkVersion() {
-    static const auto* processParameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-    std::uint32_t version;
-    std::memcpy(&version, processParameters + 0x10, sizeof(version));
-    return version;
-}
-
 bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(dst, size);
+        ok = guard.Open() &&
+            GuestWritable_nid_no_patch(dst, size) &&
+            GuestCopyOut_nid_no_patch(dst, src, size);
+    }
     errno = preserved;
     return ok;
 }
 
 std::int32_t GetDeviceInformation(Hmd2::DeviceInformation* info) {
-    const int savedErrno = errno;
     if (!info) return Hmd2::ParameterNull;
     Hmd2::DeviceInformation localInfo{};
     if (!initialized) {
-        const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-        errno = savedErrno;
-        if (!copied) return Hmd2::ParameterNull;
-        return Hmd2::NotInitialized;
+        return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? Hmd2::NotInitialized : Hmd2::ParameterNull;
     }
     localInfo.status = Hmd2::DeviceStatus::NotDetected;
-    if (CompiledSdkVersion() < Hmd2::UserIdSdkVersion) localInfo.userId = -1;
+    if (ApplicationCompiledSdkVersion() < Hmd2::UserIdSdkVersion) localInfo.userId = -1;
     localInfo.panelWidth = 4000;
     localInfo.panelHeight = 2040;
     localInfo.latency90Hz = 5555;
     localInfo.latency120Hz = 4160;
     localInfo.virtualImageDistance = 2.0f;
-    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? 0 : Hmd2::ParameterNull;
 }
 
 }
@@ -145,11 +140,7 @@ int APS5_VABI sceHmd2ReprojectionGetStatus(Hmd2::ReprojectionStatus* status) {
         const std::uint64_t timestamp = now + index * step;
         std::memcpy(bytes + 0x28 + index * 8, &timestamp, sizeof(timestamp));
     }
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(status, bytes, localBytes.size());
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(status, bytes, localBytes.size()) ? 0 : Hmd2::ParameterNull;
 }
 
 Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionQuerySeeThroughBufferSizeAlign() {
@@ -166,11 +157,7 @@ std::int32_t APS5_VABI sceHmd2GetFieldOfView(std::int32_t handle, Hmd2::FieldOfV
     if (!fieldOfView) return Hmd2::ParameterNull;
     if (handle == 0 || handle != openHandle) return Hmd2::InvalidHandle;
     if (!initialized) return Hmd2::NotInitialized;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView)) ? 0 : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2GetDeviceInformationByHandle(std::int32_t handle, Hmd2::DeviceInformation* info) {
@@ -239,11 +226,7 @@ std::int32_t APS5_VABI sceHmd2GetFieldOfViewWithoutHandle(Hmd2::FieldOfView* fie
     std::lock_guard lock(stateMutex);
     if (!fieldOfView) return Hmd2::ParameterNull;
     if (!initialized) return Hmd2::NotInitialized;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView)) ? 0 : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2Open(std::int32_t userId, std::int32_t type, std::int32_t index, const void* param) {
@@ -251,7 +234,7 @@ std::int32_t APS5_VABI sceHmd2Open(std::int32_t userId, std::int32_t type, std::
     if (!initialized) return Hmd2::NotInitialized;
     if (type != 0 || index != 0 || param) return Hmd2::ParameterInvalid;
     if (userId != USER_SERVICE_INITIAL_USER_ID) {
-        if (CompiledSdkVersion() >= Hmd2::UserIdSdkVersion) return Hmd2::ParameterInvalid;
+        if (ApplicationCompiledSdkVersion() >= Hmd2::UserIdSdkVersion) return Hmd2::ParameterInvalid;
         throw std::runtime_error("sceHmd2Open: user is not the initial user");
     }
     if (openHandle != 0) return Hmd2::AlreadyOpened;
@@ -260,16 +243,28 @@ std::int32_t APS5_VABI sceHmd2Open(std::int32_t userId, std::int32_t type, std::
 }
 
 int APS5_VABI sceHmd2ReprojectionBeginFrame(std::uint64_t frameId) {
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceHmd2ReprojectionDisableMirroring() {
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceHmd2ReprojectionDisableVrMode() {
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -301,13 +296,10 @@ Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionGetMirroringWorkMemorySizeAlign() {
 }
 
 int APS5_VABI sceHmd2ReprojectionGetPredictedDisplayTime(std::uint64_t frameId, std::uint64_t* time) {
-    {
-        std::lock_guard lock(reprojectionMutex);
-        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
-    }
+    std::lock_guard lock(reprojectionMutex);
+    if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     if (time == nullptr) return Hmd2::ParameterNull;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ReprojectionDisplayTimeUnavailable;
 }
 
 int APS5_VABI sceHmd2ReprojectionInitialize(const Hmd2::ReprojectionInitializeParameter* parameter, const void* reserved) {
@@ -357,6 +349,10 @@ int APS5_VABI sceHmd2ReprojectionSetAllowPositionalReprojection(std::uint8_t mod
 }
 
 int APS5_VABI sceHmd2ReprojectionSetMirroringOption(const Hmd2::MirroringOption* option) {
+    {
+        std::lock_guard lock(reprojectionMutex);
+        if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
+    }
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

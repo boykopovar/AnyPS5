@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <span>
@@ -85,6 +86,19 @@ struct SpirvTableAccess {
     std::uint32_t samplerElement = 0;
     bool active = false;
     bool uniform = false;
+    bool bindless = false;
+};
+
+struct SpirvBindlessProbe {
+    std::uint32_t image = 0;
+    std::uint32_t sampler = 0;
+    std::uint32_t samplerWords = 0;
+    std::uint32_t extra = 0;
+    std::uint32_t result = 0;
+    std::uint32_t uniform = 0;
+    std::uint32_t invalid = 0;
+    std::uint32_t base = 0;
+    std::uint32_t unreadable = 0;
 };
 
 struct SpirvEmitterState {
@@ -105,6 +119,12 @@ struct SpirvEmitterState {
     bool splitSubgroup = false;
     bool spannedWave = false;
     bool spannedAnySubgroup = false;
+    bool spannedShuffleThroughMemory = false;
+    bool narrowReadFirstLaneExchange = false;
+    bool usedNarrowReadFirstLaneExchange = false;
+    std::uint32_t narrowReadFirstLaneVariable = 0;
+    bool bdaSpanReadInline = false;
+    std::uint32_t splitWaves = 1;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -142,6 +162,7 @@ struct SpirvEmitterState {
     bool float16NarrowNans = false;
     std::unordered_set<const IrValue*> sharedLaneValues;
     std::uint32_t laneHalf = 0;
+    bool laneValueShared = false;
     std::uint32_t spirvVersion = 0x00010300u;
     std::span<const std::uint32_t> supportedCapabilities;
     std::span<const std::string_view> supportedExtensions;
@@ -170,6 +191,9 @@ struct SpirvEmitterState {
         std::uint32_t length = 0;
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
+    std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t nestedRegionDepth = 0;
+    std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
     std::uint32_t bdaPagetableVariable = 0;
     std::uint32_t faultBufferVariable = 0;
@@ -181,6 +205,8 @@ struct SpirvEmitterState {
     std::uint32_t bdaWriteProbeFunction = 0;
     std::uint32_t bdaAtomicPointerFunction = 0;
     std::uint32_t bdaNoteWriteFunction = 0;
+    std::uint32_t bdaStorePageFunction = 0;
+    std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};
     std::uint32_t bdaFaultFunction = 0;
     bool nativeF16ModesEmitted = false;
@@ -195,6 +221,10 @@ struct SpirvEmitterState {
     bool integerFloat64 = false;
     std::uint32_t integerAddF64Function = 0;
     std::uint32_t integerMulF64Function = 0;
+    std::array<std::uint32_t, 4> roundedAddF64Functions {};
+    std::array<std::uint32_t, 4> roundedMulF64Functions {};
+    std::array<std::uint32_t, 8> roundedFmaF64Functions {};
+    std::array<std::uint32_t, 8> roundedFmaScaleF64Functions {};
     std::uint32_t integerF64FromF32Function = 0;
     std::uint32_t integerF32FromF64Function = 0;
     std::array<std::array<std::uint32_t, 2>, 2> bdaDwordReadFunctions {};
@@ -213,6 +243,10 @@ struct SpirvEmitterState {
     std::uint32_t bdaPcOverride = 0;
     // False for programs with workgroup barriers: faulting BDA accesses then continue (see BdaInvocationsMayStop).
     bool bdaStopsInvocations = true;
+    bool bdaFaultMasksWrites = false;
+    bool endedWavesStay = false;
+    std::uint32_t endedWaveVariable = 0;
+    std::array<std::uint32_t, 2> bdaFaultedVariables {};
     bool continueTarget = false;
     // Execution scope of the barriers that keep one guest wave's LDS accesses in program order across
     // host invocations (see WaveLdsScope); 0 when none are emitted.
@@ -248,8 +282,12 @@ struct SpirvEmitterState {
     std::uint32_t scratchPoolReturns = 0;
     std::array<std::uint32_t, 2> vectorWindowVariable {};
     std::uint32_t vectorWindowIndexed = 0;
+    bool windowSelectsRequested = false;
+    bool vectorWindowSelects = false;
     std::array<std::vector<std::uint32_t>, 2> vectorWindowSlots {};
     bool meshWindowBuffer = false;
+    bool splitState = false;
+    std::uint32_t splitStateVariable = 0;
     std::uint32_t meshWindowBufferVariable = 0;
     std::uint32_t meshWindowSlotVariable = 0;
     std::uint32_t meshWindowBaseVariable = 0;
@@ -260,6 +298,20 @@ struct SpirvEmitterState {
     std::vector<SpirvTableImageVariable> tableImageVariables;
     std::uint32_t tableSamplerVariable = 0;
     std::uint32_t tableMapVariable = 0;
+    bool bindlessImages = false;
+    std::vector<SpirvTableImageVariable> bindlessImageVariables;
+    std::uint32_t bindlessSamplerVariable = 0;
+    std::uint32_t bindlessHeaderVariable = 0;
+    std::array<std::uint32_t, 2> bindlessProbeFunctions {};
+    std::array<std::uint32_t, 2> bindlessLookupFunctions {};
+    bool bindlessWaveUniform = false;
+    bool bindlessQuadUniform = false;
+    bool bindlessHoistPlanned = false;
+    std::unordered_map<const IrBlock*, const IrBlock*> bindlessDominators;
+    std::unordered_map<const IrBlock*, std::vector<const IrValue*>> bindlessHoistAt;
+    std::map<std::vector<std::uint32_t>, std::vector<std::pair<const IrBlock*, SpirvBindlessProbe>>> bindlessHoisted;
+    std::map<std::vector<std::uint32_t>, SpirvBindlessProbe> bindlessBlockProbes;
+    const IrBlock* bindlessProbeBlock = nullptr;
     std::uint32_t mainFunc = 0;
     std::uint32_t meshGuestFunc = 0;
     std::uint32_t pixelGuestFunc = 0;
@@ -278,6 +330,8 @@ struct SpirvEmitterState {
     std::vector<std::uint32_t> mergePendingVariables;
     std::uint32_t quadPixelUncovered = 0;
     std::uint32_t sampleMaskInputVariable = 0;
+    std::uint32_t lockHelperVariable = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> sampleMaskCopies;
     std::uint32_t quadSampleCoverage = 0;
     std::uint32_t sampleOrderWord = 0;
     std::uint32_t alphaCoverageVariable = 0;
@@ -296,6 +350,7 @@ struct SpirvEmitterState {
     std::uint32_t sampleMaskVariable = 0;
     std::uint32_t stencilRefVariable = 0;
     bool stencilReplay = false;
+    bool stencilReplayLateStore = false;
     std::vector<SpirvInputBinding> inputs;
     std::vector<SpirvOutputBinding> outputs;
     std::vector<std::uint32_t> interfaceVariables;
@@ -317,6 +372,7 @@ public:
 
     void Emplace(const IrValue* value, std::uint32_t id) {
         if (Find(value) != nullptr) return;
+        if (added != nullptr) added->push_back(value);
         const std::uint32_t index = value->Id();
         if (index >= slots.size()) slots.resize(std::max<std::size_t>(std::size_t{index} + 1u, slots.size() * 2u));
         if (slots[index].key == nullptr) {
@@ -324,6 +380,10 @@ public:
             return;
         }
         overflow.emplace(value, id);
+    }
+
+    void RecordAdded(std::vector<const IrValue*>* values) {
+        added = values;
     }
 
     void Erase(const IrValue* value) {
@@ -343,6 +403,26 @@ private:
 
     std::vector<Slot> slots;
     std::unordered_map<const IrValue*, std::uint32_t> overflow;
+    std::vector<const IrValue*>* added = nullptr;
+};
+
+struct RuntimeBufferFields {
+    std::uint32_t word1 = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t swizzle = 0;
+    std::uint32_t hasRecords = 0;
+    std::uint32_t present = 0;
+    std::uint32_t misalignment = 0;
+    std::uint32_t word3 = 0;
+    std::uint32_t invalid = 0;
+    std::uint32_t addTid = 0;
+    std::uint32_t indexShift = 0;
+    std::uint32_t indices = 0;
+    std::uint32_t indexMask = 0;
+    std::uint32_t modeZero = 0;
+    std::uint32_t modeBelowTwo = 0;
+    std::uint32_t modeTwo = 0;
+    std::uint32_t formatPresent = 0;
 };
 
 struct SpirvValueEmitContext {
@@ -367,6 +447,7 @@ struct SpirvValueEmitContext {
 
     SpirvEmitterState& state;
     SpirvDefinitionTable definitions;
+    std::map<std::array<std::uint32_t, 4>, std::deque<std::pair<const IrBlock*, RuntimeBufferFields>>> bufferFields;
     std::uint32_t scratchU32Variable = 0;
     SpirvValueEmitContext* otherHalf = nullptr;
     std::uint32_t half = 0;
