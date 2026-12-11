@@ -269,6 +269,8 @@ VKAPI_ATTR VkResult VKAPI_CALL countedAllocation(VkDevice device, const VkMemory
 
 VKAPI_ATTR void VKAPI_CALL deviceHeapAtBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
     auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    reported->heapBudget[0] = VkDeviceSize{1} << 30u;
+    reported->heapUsage[0] = 0;
     reported->heapBudget[1] = VkDeviceSize{1} << 20u;
     reported->heapUsage[1] = VkDeviceSize{1} << 20u;
 }
@@ -539,6 +541,8 @@ void retiredTableRecoveryTests(const Context& context, const BdaTestAccess& acce
     auto budgeted = importing;
     budgeted.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{1});
     budgeted.memoryProperties2 = deviceHeapAtBudget;
+    budgeted.memory.memoryHeaps[0].flags = 0;
+    budgeted.memory.memoryTypes[hostType].heapIndex = 0;
     Require(budgeted.DeviceMemoryType((1u << hostType) | (1u << deviceType), 1, "retired table recovery test") == hostType, "retired BDA tables made a device-local heap at its budget look as if it had room");
     Require(BdaResources::RetiredTableBytes() == 2 * unit, "choosing the memory type of an allocation released retired BDA tables");
     refused(importing, deviceType);
