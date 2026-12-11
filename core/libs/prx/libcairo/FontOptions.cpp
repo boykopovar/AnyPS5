@@ -4,6 +4,7 @@
 #include "prx/libcairo/include/ScaledFontOptions.hpp"
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 
 namespace {
@@ -97,17 +98,18 @@ CairoScaledFont* APS5_VABI cairo_scaled_font_create(CairoFontFace* face, const C
     const CairoMatrix* ctm, const cairo_font_options_t* options) {
     const int previousErrno = errno;
     CairoMatrix matrix{}, transform{};
-    const bool readable = (!fontMatrix || GuestCopyIn_nid_no_patch(&matrix, fontMatrix, sizeof(matrix))) &&
-        (!ctm || GuestCopyIn_nid_no_patch(&transform, ctm, sizeof(transform)));
+    const bool fontReadable = !fontMatrix || GuestCopyIn_nid_no_patch(&matrix, fontMatrix, sizeof(matrix));
+    const bool readsCtm = fontMatrix && fontReadable && std::isfinite(matrix.xx * matrix.yy - matrix.yx * matrix.xy);
+    const bool readable = fontReadable &&
+        (!ctm || !readsCtm || GuestCopyIn_nid_no_patch(&transform, ctm, sizeof(transform)));
     errno = previousErrno;
-    if (!readable) NotImplemented_nid_no_patch(__func__);
     CairoContextFontOptions values{};
     if (!Invalid(options)) {
         const auto* storage = Storage(options);
         values = {storage->antialias, storage->subpixel_order, storage->hint_style, storage->hint_metrics};
     }
     return CairoScaledFontCreate_nid_no_patch(face, fontMatrix ? &matrix : nullptr, ctm ? &transform : nullptr,
-        options ? &values : nullptr, options && Invalid(options));
+        options ? &values : nullptr, options && Invalid(options), !readable);
 }
 
 void APS5_VABI cairo_scaled_font_get_font_options(CairoScaledFont* scaledFont, cairo_font_options_t* options) {

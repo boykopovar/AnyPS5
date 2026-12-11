@@ -683,12 +683,8 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
         return true;
     }
 
+    if (!pubkey.publicKey) return WriteBytes(bio, "            Unable to load Public Key\n");
     const int algNid = hostAlgObj ? LibreSslObjectNid_nid_no_patch(hostAlgObj) : 0;
-    if (!pubkey.publicKey) {
-        if (algNid != 0 && algNid != NidRsaEncryption && algNid != NidEcPublicKey)
-            NotImplemented_nid_no_patch("X509_print_ex: unsupported public key algorithm");
-        return WriteBytes(bio, "            Unable to load Public Key\n");
-    }
     const Asn1String spkBits = CopyIn(pubkey.publicKey, __func__);
     if (spkBits.length < 0) throw std::invalid_argument("X509_print_ex: negative public key length");
     if (spkBits.length > 0 && !spkBits.data) throw std::invalid_argument("X509_print_ex: null public key data");
