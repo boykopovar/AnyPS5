@@ -346,7 +346,7 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
         }
         return AddKqueueKnote(queue, watched, change, flags);
     }
-    if (File::IsRandomDevice(descriptor)) {
+    if (File::IsRandomDevice(descriptor) || File::IsNullDevice(descriptor)) {
         change.fflags = 0;
         change.data = 0;
         return GUEST_ENODEV;

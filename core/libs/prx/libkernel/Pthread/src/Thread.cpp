@@ -55,6 +55,8 @@
 
 #ifdef __linux__
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+static std::atomic<std::thread::id> initialThreadId {std::this_thread::get_id()};
 #else
 static const auto initialThreadId = std::this_thread::get_id();
 #endif
@@ -712,6 +714,15 @@ std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& t
     }
     return {};
 }
+
+#ifdef __APPLE__
+extern "C" void MarkInitialPthread_nid_no_patch() {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    initialThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+    for (const auto& [id, candidate] : registry.threads) candidate->initialThread.store(false, std::memory_order_release);
+}
+#endif
 
 PthreadPrivate::~PthreadPrivate() {
     auto& registry = CpuClocks();
@@ -1834,11 +1845,12 @@ int APS5_VABI scePthreadGetthreadid(void) {
 }
 
 int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
-    if (!thread || !name) return SCE_KERNEL_ERROR_EINVAL;
     if (!LockRegisteredGuestThread(thread)) return SCE_KERNEL_ERROR_ESRCH;
     std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
-        return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+    if (name) {
+        if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
+            return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+    }
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     std::lock_guard lock(thread->nameLock);
