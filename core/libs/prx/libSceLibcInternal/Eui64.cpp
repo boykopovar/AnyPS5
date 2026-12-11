@@ -77,16 +77,31 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
 constexpr std::size_t Eui64TextBytes = 23;
+constexpr std::size_t Eui64ScanBytes = 1024;
+
+std::string ReadGuestText(const char* text, const char* name) {
+    std::string copy;
+    for (std::size_t i = 0; i < Eui64ScanBytes; ++i) {
+        char byte = 0;
+        if (!GuestCopyIn_nid_no_patch(&byte, text + i, 1)) GuestFault_nid_no_patch(name);
+        if (byte == '\0') break;
+        copy.push_back(byte);
+    }
+    return copy;
+}
 
 }
 
 extern "C" int APS5_VABI eui64_aton_nid_postfix(const char* text, GuestEui64* id) {
     if (text == nullptr) throw std::runtime_error("eui64_aton: null text");
     if (id == nullptr) return -1;
+    const std::string copy = ReadGuestText(text, __func__);
+    text = copy.c_str();
     unsigned int o0 = 0, o1 = 0, o2 = 0, o3 = 0, o4 = 0, o5 = 0, o6 = 0, o7 = 0;
     int converted = std::sscanf(text, "%x-%x-%x-%x-%x-%x-%x-%x", &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
     if (converted != 8) converted = std::sscanf(text, "%x:%x:%x:%x:%x:%x:%x:%x", &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);
@@ -107,23 +122,29 @@ extern "C" int APS5_VABI eui64_aton_nid_postfix(const char* text, GuestEui64* id
     }
     if (converted != 8 && converted != 6) return -1;
     const unsigned int octets[8] = {o0, o1, o2, o3, o4, o5, o6, o7};
-    for (std::size_t i = 0; i < 8; ++i) id->octet[i] = static_cast<std::uint8_t>(octets[i]);
+    std::uint8_t parsed[8];
+    for (std::size_t i = 0; i < 8; ++i) parsed[i] = static_cast<std::uint8_t>(octets[i]);
+    if (!GuestCopyOut_nid_no_patch(id, parsed, sizeof(parsed))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
 extern "C" int APS5_VABI eui64_ntoa_nid_postfix(const GuestEui64* id, char* text, std::size_t length) {
     if (id == nullptr) return -1;
+    std::uint8_t octet[8];
+    if (!GuestCopyIn_nid_no_patch(octet, id, sizeof(octet))) GuestFault_nid_no_patch(__func__);
     char formatted[Eui64TextBytes + 1];
     std::snprintf(formatted, sizeof(formatted), "%02x-%02x-%02x-%02x-%02x-%02x-%02x-%02x",
-        static_cast<unsigned int>(id->octet[0]), static_cast<unsigned int>(id->octet[1]),
-        static_cast<unsigned int>(id->octet[2]), static_cast<unsigned int>(id->octet[3]),
-        static_cast<unsigned int>(id->octet[4]), static_cast<unsigned int>(id->octet[5]),
-        static_cast<unsigned int>(id->octet[6]), static_cast<unsigned int>(id->octet[7]));
+        static_cast<unsigned int>(octet[0]), static_cast<unsigned int>(octet[1]),
+        static_cast<unsigned int>(octet[2]), static_cast<unsigned int>(octet[3]),
+        static_cast<unsigned int>(octet[4]), static_cast<unsigned int>(octet[5]),
+        static_cast<unsigned int>(octet[6]), static_cast<unsigned int>(octet[7]));
     if (length > 0) {
         const std::size_t written = length - 1 < Eui64TextBytes ? length - 1 : Eui64TextBytes;
-        if (!GuestCopyOut_nid_no_patch(text, formatted, written)) return -1;
-        const char terminator = '\0';
-        if (!GuestCopyOut_nid_no_patch(text + written, &terminator, 1)) return -1;
+        char output[Eui64TextBytes + 1];
+        std::memcpy(output, formatted, written);
+        output[written] = '\0';
+        if (text == nullptr) return -1;
+        if (!GuestCopyOut_nid_no_patch(text, output, written + 1)) GuestFault_nid_no_patch(__func__);
     }
     return Eui64TextBytes < length ? 0 : -1;
 }
