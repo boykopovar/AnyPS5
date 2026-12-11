@@ -28,6 +28,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -312,6 +313,49 @@ static void TestRelinkedModuleNames() {
     const int created = sceKernelOpen(original.c_str(), 0x601, 0600);
     Require(created >= 0 && sceKernelClose(created) == 0);
     Require(std::filesystem::file_size(original) == 0 && std::filesystem::file_size(relinked) == 8);
+    std::filesystem::remove_all(root);
+}
+
+static void TestOriginalGuestModulePreference() {
+    const auto root = std::filesystem::absolute("anyps5-original-module-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directories(root));
+    const auto host = root.string();
+    AddPathAlias_nid_no_patch("/module-test", host.c_str());
+    constexpr auto guest = "/module-test/plugin.prx";
+    const auto original = root / "plugin.prx";
+    const auto converted = root / "plugin.prx.guest.prx";
+    { std::ofstream file(converted); file << "converted-module"; }
+    for (const std::string_view header : {
+             std::string_view("\x4f\x15\x3d\x1d", 4),
+             std::string_view("\x54\x14\xf5\xee", 4),
+             std::string_view("\x7f" "ELF\x02\x01\0\0\0\0\0\0\0\0\0\0\x18\xfe", 18),
+         }) {
+        { std::ofstream file(original, std::ios::binary); file.write(header.data(), header.size()); }
+        Require(ResolvePreferredModulePath_nid_no_patch(guest) == converted);
+        Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == original);
+        Require(ResolveArchivedPath_nid_no_patch(guest, true) == original);
+        Require(ResolvePath_nid_no_patch(guest) == original);
+        FileStat status{};
+        Require(sceKernelStat(guest, &status) == 0 && status.st_size == static_cast<std::int64_t>(header.size()));
+        Require(lstat_nid_postfix(guest, &status) == 0 && status.st_size == static_cast<std::int64_t>(header.size()));
+        const int fd = sceKernelOpen(guest, 0, 0);
+        Require(fd >= 0);
+        std::string contents(header.size(), '\0');
+        Require(sceKernelRead(fd, contents.data(), contents.size()) == static_cast<std::int64_t>(header.size()));
+        Require(sceKernelClose(fd) == 0);
+        Require(contents == header);
+    }
+    Require(std::filesystem::remove(original));
+    Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == converted);
+    Require(ResolveArchivedPath_nid_no_patch(guest, true) == converted);
+    { std::ofstream file(original, std::ios::binary); file.write("\x4f\x15\x3d\x1d", 4); }
+    Require(std::filesystem::remove(converted));
+    Require(ResolvePreferredModulePath_nid_no_patch(guest) == original);
+    { std::ofstream file(converted); file << "converted-module"; }
+    { std::ofstream file(original); file << "native-module"; }
+    Require(ResolvePreferredModulePath_nid_no_patch(guest) == original);
+    RemovePathAlias_nid_no_patch("/module-test");
     std::filesystem::remove_all(root);
 }
 
@@ -943,6 +987,10 @@ static void TestPathResolutionKeepsErrno() {
     auto* stream = fopen_nid_postfix("/resolution-errno/stream.bin", "w");
     Require(stream != nullptr && errno == Untouched);
     Require(fclose_nid_postfix(stream) == 0);
+    errno = Untouched;
+    auto* directory = fopen_nid_postfix("/resolution-errno", "r");
+    Require(directory != nullptr && errno == Untouched);
+    Require(fclose_nid_postfix(directory) == 0);
     RemovePathAlias_nid_no_patch("/resolution-errno");
     std::filesystem::remove_all(root);
 }
@@ -951,6 +999,7 @@ int main() {
     TestParentTraversal();
     TestRelinkedModuleNames();
     TestRelinkedModuleNameCase();
+    TestOriginalGuestModulePreference();
     TestWindowsVerbatimPath();
     TestPathResolutionKeepsErrno();
 #ifdef _WIN32
