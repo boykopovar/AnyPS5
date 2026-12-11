@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <new>
 #include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -70,25 +71,21 @@ void SetGroupCopiesTheFlag() {
     EC_KEY_free_nid_postfix(source);
 }
 
-void RejectsNullKey() {
-    try {
-        EC_KEY_set_asn1_flag_nid_postfix(nullptr, NamedCurveFlag);
-    } catch (const std::invalid_argument&) {
-        return;
-    }
-    Require(false, "null key throws");
-}
-
 template <typename TAction>
 bool Rejected(TAction action) {
     errno = 71;
     bool rejected = false;
     try {
         action();
-    } catch (const std::invalid_argument&) {
-        rejected = true;
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        rejected = message.starts_with("EC_KEY_set_asn1_flag_nid_postfix") && message.find("faults on") != std::string::npos;
     }
     return rejected && errno == 71;
+}
+
+void RejectsNullKey() {
+    Require(Rejected([] { EC_KEY_set_asn1_flag_nid_postfix(nullptr, NamedCurveFlag); }), "null key faults and keeps errno");
 }
 
 constexpr std::size_t ReadOnlyBytes = (sizeof(EcGroup) + 4095) & ~std::size_t{4095};
@@ -116,16 +113,16 @@ void Unmap(void* region) {
 
 void RejectsUnusableGuestPointers() {
     auto* unmappedKey = reinterpret_cast<EcKey*>(std::uintptr_t{0x10});
-    Require(Rejected([&] { EC_KEY_set_asn1_flag_nid_postfix(unmappedKey, NamedCurveFlag); }), "unreadable key throws and keeps errno");
+    Require(Rejected([&] { EC_KEY_set_asn1_flag_nid_postfix(unmappedKey, NamedCurveFlag); }), "unreadable key faults and keeps errno");
 
     alignas(EcKey) unsigned char storage[sizeof(EcKey)];
     auto* key = new (storage) EcKey;
     key->group = reinterpret_cast<EcGroup*>(std::uintptr_t{0x10});
-    Require(Rejected([&] { EC_KEY_set_asn1_flag_nid_postfix(key, NamedCurveFlag); }), "unmapped group throws and keeps errno");
+    Require(Rejected([&] { EC_KEY_set_asn1_flag_nid_postfix(key, NamedCurveFlag); }), "unmapped group faults and keeps errno");
 
     void* region = MapReadOnly();
     key->group = static_cast<EcGroup*>(region);
-    Require(Rejected([&] { EC_KEY_set_asn1_flag_nid_postfix(key, NamedCurveFlag); }), "read-only group throws and keeps errno");
+    Require(Rejected([&] { EC_KEY_set_asn1_flag_nid_postfix(key, NamedCurveFlag); }), "read-only group faults and keeps errno");
     Require(static_cast<const EcGroup*>(region)->asn1Flag == 0, "read-only group is untouched");
     Unmap(region);
     key->group = nullptr;

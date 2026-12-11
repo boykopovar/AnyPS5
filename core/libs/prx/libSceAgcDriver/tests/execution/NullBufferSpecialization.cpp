@@ -53,8 +53,17 @@ constexpr std::array<std::uint32_t, 8> RawCode(std::uint32_t marker) {
     return {0x34020082u, 0xe0302000u, 0x80000200u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
 }
 
+constexpr std::array<std::uint32_t, 8> TypedLoadCode(std::uint32_t marker) {
+    return {0x34020082u, 0xe8a01000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf800000u | marker, 0xbf810000u};
+}
+
+constexpr std::array<std::uint32_t, 5> TypedStoreCode(std::uint32_t marker) {
+    return {0x34020082u, 0xe8a41000u, 0x80000101u, 0xbf800000u | marker, 0xbf810000u};
+}
+
 constexpr std::uint32_t RawStride = 16u;
 alignas(256) std::array<std::uint32_t, Lanes * RawStride / 4u> RawInput{};
+alignas(256) std::array<std::uint32_t, Lanes * 4u> VectorInput{};
 
 enum class Mode { Direct, Captured, Prepared };
 
@@ -63,6 +72,9 @@ alignas(256) constexpr std::array VectorCodes{VectorCode(8u), VectorCode(9u), Ve
 alignas(256) constexpr std::array AtomicCodes{AtomicCode(12u), AtomicCode(13u), AtomicCode(14u)};
 alignas(256) constexpr std::array RawCodes{RawCode(16u), RawCode(17u), RawCode(18u)};
 alignas(256) constexpr std::array AtomicOrCodes{AtomicOrCode(20u), AtomicOrCode(21u), AtomicOrCode(22u)};
+alignas(256) constexpr std::array FormattedVectorCodes{VectorCode(20u), VectorCode(21u), VectorCode(22u)};
+alignas(256) constexpr std::array TypedLoadCodes{TypedLoadCode(24u), TypedLoadCode(25u), TypedLoadCode(26u)};
+alignas(256) constexpr std::array TypedStoreCodes{TypedStoreCode(28u), TypedStoreCode(29u), TypedStoreCode(30u)};
 
 std::array<std::uint32_t, 4> Descriptor(const void* data, std::uint32_t records, std::uint32_t format, std::uint32_t stride = 0u) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -218,6 +230,121 @@ void NullRawReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
     std::printf("null buffer specialization: a raw read-only slot, null and bound (dword 1 %s, dword 3 %s): %s\n", word1 ? "at run time" : "a constant", word3 ? "at run time" : "a constant", word1 && word3 ? "one module" : "more than one module");
 }
 
+bool RuntimeTypedField() {
+    return RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
+}
+
+bool RuntimeFormattedField() {
+    return RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+}
+
+bool Present(const std::array<std::uint32_t, 4>& descriptor) {
+    return descriptor[2] != 0u && (descriptor[0] != 0u || (descriptor[1] & 0xffffu) != 0u);
+}
+
+bool Same(const Outcome& left, const Outcome& right) {
+    return left.pipeline == right.pipeline && left.spirv == right.spirv;
+}
+
+std::array<std::uint32_t, 4> WithBoundsMode(std::array<std::uint32_t, 4> descriptor, std::uint32_t mode) {
+    descriptor[3] = (descriptor[3] & ~(3u << 28u)) | (mode << 28u);
+    return descriptor;
+}
+
+const std::array<std::pair<std::array<std::uint32_t, 4>, const char*>, 4> OtherNulls{{
+    {ZeroNull, "zero V#"}, {FloatNull, "32_FLOAT null V#"}, {Descriptor(nullptr, InputBytes, Format32UInt), "zero address with records"}, {Descriptor(Input.data(), 0u, Format32UInt), "zero records with backing memory"},
+}};
+
+void NullTypedReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
+    const auto& code = TypedLoadCodes[static_cast<std::size_t>(mode)];
+    const bool word3 = RuntimeTypedField();
+    const auto expect = [&](const std::array<std::uint32_t, 4>& descriptor, const std::string& name) {
+        auto outcome = Dispatch(device, code, descriptor, name, mode);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            Require(Input[lane] == Pattern(lane), name + ": a load changed its backing memory");
+            const auto expected = Present(descriptor) ? Input[lane] : 0u;
+            Require(Output[lane] == expected, name + ": lane " + std::to_string(lane) + " tbuffer_load_format_x 32_UINT is " + Hex(Output[lane]) + ", expected " + Hex(expected));
+        }
+        return outcome;
+    };
+    const auto bound = Descriptor(Input.data(), InputBytes, Format32UInt);
+    const auto absent = expect(GameNull, "tbuffer-only read-only null V# before any bound one");
+    const auto first = expect(bound, "tbuffer-only read-only bound V#");
+    Require(Same(first, absent) == word3, std::string("tbuffer-only read-only: the bound V# after the null one ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    for (const auto& [descriptor, kind] : OtherNulls) {
+        const auto name = std::string("tbuffer-only read-only ") + kind;
+        Require(Same(expect(descriptor, name), absent), name + " did not specialize as the first null V#");
+    }
+    const auto records = expect(WithBoundsMode(bound, 2u), "tbuffer-only read-only bound V# with the records-only bounds mode");
+    Require(Same(records, first) == word3, std::string("tbuffer-only read-only: the bound V# with another bounds mode ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    const auto reformatted = expect(Descriptor(Input.data(), InputBytes, Format16UInt), "tbuffer-only read-only bound V# with the format 16_UINT in dword 3");
+    if (word3) Require(Same(reformatted, first), "tbuffer-only read-only: the bound V# with another dword 3 format got another module although the slot's dword 3 is read at run time");
+    const auto again = expect(GameNull, "tbuffer-only read-only null V# after the bound ones");
+    Require(Same(again, absent), "tbuffer-only read-only: a null V# changed modules after the slot was bound");
+    std::printf("null buffer specialization: a tbuffer-only read-only slot, null and bound (dword 3 %s): %s\n", word3 ? "at run time" : "a constant", word3 ? "one module" : "more than one module");
+}
+
+void NullTypedWritten(AgcDriver::VulkanDevice& device, Mode mode) {
+    const auto& code = TypedStoreCodes[static_cast<std::size_t>(mode)];
+    const bool word3 = RuntimeTypedField();
+    const auto expect = [&](const std::array<std::uint32_t, 4>& descriptor, const std::string& name) {
+        auto outcome = Dispatch(device, code, descriptor, name, mode);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            const auto expected = Present(descriptor) ? lane * 4u : Pattern(lane);
+            Require(Input[lane] == expected, name + ": lane " + std::to_string(lane) + " tbuffer_store_format_x 32_UINT left " + Hex(Input[lane]) + ", expected " + Hex(expected));
+        }
+        return outcome;
+    };
+    const auto bound = Descriptor(Input.data(), InputBytes, Format32UInt);
+    const auto absent = expect(GameNull, "tbuffer-only written null V# before any bound one");
+    const auto first = expect(bound, "tbuffer-only written bound V#");
+    Require(Same(first, absent) == word3, std::string("tbuffer-only written: the bound V# after the null one ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    for (const auto& [descriptor, kind] : OtherNulls) {
+        const auto name = std::string("tbuffer-only written ") + kind;
+        Require(Same(expect(descriptor, name), absent), name + " did not specialize as the first null V#");
+    }
+    const auto records = expect(WithBoundsMode(bound, 2u), "tbuffer-only written bound V# with the records-only bounds mode");
+    Require(Same(records, first) == word3, std::string("tbuffer-only written: the bound V# with another bounds mode ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    const auto again = expect(GameNull, "tbuffer-only written null V# after the bound ones");
+    Require(Same(again, absent), "tbuffer-only written: a null V# changed modules after the slot was bound");
+    std::printf("null buffer specialization: a tbuffer-only written slot, null and bound (dword 3 %s): %s\n", word3 ? "at run time" : "a constant", word3 ? "one module" : "more than one module");
+}
+
+std::array<std::uint32_t, 4> VectorDescriptor(std::uint32_t format) {
+    const auto address = reinterpret_cast<std::uintptr_t>(VectorInput.data());
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(VectorInput)), 0x31000204u | (format << 12u)};
+}
+
+void FormattedReadOnly(AgcDriver::VulkanDevice& device, Mode mode) {
+    const auto& code = FormattedVectorCodes[static_cast<std::size_t>(mode)];
+    const bool word3 = RuntimeFormattedField();
+    const auto value = [](std::uint32_t index) { return (Pattern(index) & 0x807fffffu) | 0x3f000000u; };
+    const auto expect = [&](const std::array<std::uint32_t, 4>& descriptor, const std::string& name, std::uint32_t mask, std::uint32_t one) {
+        for (std::uint32_t index = 0; index < VectorInput.size(); ++index) VectorInput[index] = value(index);
+        auto outcome = Dispatch(device, code, descriptor, name, mode);
+        const bool present = Present(descriptor);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            Require(VectorInput[lane * 4u] == value(lane * 4u), name + ": a load changed its backing memory");
+            for (std::uint32_t component = 0; component < 4u; ++component) {
+                const auto expected = !present ? 0u : component == 0u ? VectorInput[lane * 4u] & mask : component == 3u ? one : 0u;
+                const auto actual = Output[lane * 4u + component];
+                Require(actual == expected, name + ": lane " + std::to_string(lane) + " buffer_load_format_xyzw component " + std::to_string(component) + " is " + Hex(actual) + ", expected " + Hex(expected));
+            }
+        }
+        return outcome;
+    };
+    const auto absent = expect(GameNull, "buffer_load_format read-only null V# before any bound one", 0u, 0u);
+    const auto bound = expect(VectorDescriptor(Format32UInt), "buffer_load_format read-only bound V# 32_UINT with DST_SEL X,0,0,1", 0xffffffffu, 1u);
+    Require(Same(bound, absent) == word3, std::string("buffer_load_format read-only: the bound V# after the null one ") + (word3 ? "got another module although the slot's dword 3 is read at run time" : "shared its module although dword 3 is a specialization constant"));
+    const auto narrow = expect(VectorDescriptor(Format16UInt), "buffer_load_format read-only bound V# 16_UINT with DST_SEL X,0,0,1", 0xffffu, 1u);
+    Require(Same(narrow, bound) == word3, std::string("buffer_load_format read-only: the 16_UINT V# ") + (word3 ? "got another module than the 32_UINT V# although the slot's dword 3 is read at run time" : "shared the 32_UINT V#'s module although dword 3 is a specialization constant"));
+    const auto floating = expect(VectorDescriptor(Format32Float), "buffer_load_format read-only bound V# 32_FLOAT with DST_SEL X,0,0,1", 0xffffffffu, 0x3f800000u);
+    Require(Same(floating, bound) == word3, std::string("buffer_load_format read-only: the 32_FLOAT V# ") + (word3 ? "got another module than the 32_UINT V# although the slot's dword 3 is read at run time" : "shared the 32_UINT V#'s module although dword 3 is a specialization constant"));
+    const auto again = expect(ZeroNull, "buffer_load_format read-only zero V# after the bound ones", 0u, 0u);
+    Require(Same(again, absent), "buffer_load_format read-only: a zero V# did not specialize as the first null V# after the slot was bound");
+    std::printf("null buffer specialization: a read-only slot with buffer_load_format, null and bound with three formats (dword 3 %s): %s\n", word3 ? "at run time" : "a constant", word3 ? "one module" : "more than one module");
+}
+
 void NullAtomic(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto& code = AtomicCodes[static_cast<std::size_t>(mode)];
     static_cast<void>(Dispatch(device, code, Descriptor(Input.data(), InputBytes, Format32UInt), "bound atomic", mode));
@@ -275,6 +402,9 @@ int main(int argc, char** argv) {
             NullAtomic(*device, mode);
             NullRawReadOnly(*device, mode);
             NullBoundNullAtomicOr(*device, mode);
+            NullTypedReadOnly(*device, mode);
+            NullTypedWritten(*device, mode);
+            FormattedReadOnly(*device, mode);
             std::printf("null buffer specialization mode=%u passed\n", static_cast<unsigned>(mode));
         }
         std::puts("null buffer specialization tests passed");
