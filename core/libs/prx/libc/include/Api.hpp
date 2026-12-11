@@ -128,6 +128,8 @@ struct SharedWeakCountRtti {
 
 struct ExceptionObject { const void* vtable; const char* message; };
 
+struct ClassTypeRecord { const void* vtable; const char* name; };
+
 struct TypeRecord { const void* const* vtable; const char* name; const TypeRecord* base; };
 
 struct BaseTypeRecord { const TypeRecord* type; std::int64_t offsetFlags; };
@@ -153,6 +155,8 @@ struct LibcxxRegexErrorObject {
 };
 
 struct LibcxxErrorCode { int value; int reserved; const CategoryObject* category; };
+
+namespace Libcxx { extern const CategoryObject SystemCategory; }
 
 struct LibcxxSystemErrorObject { ExceptionObject base; LibcxxErrorCode code; };
 
@@ -384,8 +388,11 @@ GuestLibcxxFilePosition APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEE
 GuestLibcxxFilePosition APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj_nid_postfix(
     void* self, GuestLibcxxFilePosition position, std::uint32_t mode);
 int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(void* self);
+int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix(void* self, int character);
 int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character);
 void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(void* self, char* storage, std::int64_t size);
+void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(
+    void* self, const GuestLocale::LibcxxLocale* locale);
 int APS5_VABI fseek_nid_postfix(FileStream* stream, std::int64_t offset, int origin);
 std::int64_t APS5_VABI ftell_nid_postfix(FileStream* stream);
 int APS5_VABI fgetpos_nid_postfix(FileStream* stream, std::int64_t* position);
@@ -637,6 +644,17 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode);
 int APS5_VABI chdir_nid_postfix(const char* path);
 char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size);
 char* APS5_VABI getwd_nid_postfix(char* buffer);
+std::size_t APS5_VABI confstr_nid_postfix(int name, char* buffer, std::size_t length);
+struct StringList {
+    char** sl_str;
+    std::size_t sl_max;
+    std::size_t sl_cur;
+};
+StringList* APS5_VABI sl_init_nid_postfix();
+int APS5_VABI sl_add_nid_postfix(StringList* list, char* name);
+void APS5_VABI sl_free_nid_postfix(StringList* list, int all);
+char* APS5_VABI sl_find_nid_postfix(StringList* list, const char* name);
+const char* APS5_VABI fmtcheck_nid_postfix(const char* f1, const char* f2);
 std::int64_t APS5_VABI ftok_nid_postfix(const char* path, int id);
 void* APS5_VABI valloc_nid_postfix(std::size_t size);
 void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName);
@@ -1311,6 +1329,7 @@ std::intmax_t APS5_VABI strtoimax_nid_postfix(const char* str, char** endptr, in
 std::uintmax_t APS5_VABI strtoumax_nid_postfix(const char* str, char** endptr, int base);
 unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix();
 unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix();
+double APS5_VABI _ZSt22_Random_device_entropyv_nid_postfix();
 void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream);
 void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream);
 void APS5_VABI flockfile_nid_postfix(FileStream* stream);
@@ -1975,6 +1994,7 @@ void APS5_VABI _ZNSt11range_errorD1Ev_nid_postfix(LibcException::ExceptionObject
 void APS5_VABI _ZNSt11range_errorD2Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt11range_errorD0Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt14overflow_errorD1Ev_nid_postfix(LibcException::ExceptionObject* self);
+void APS5_VABI _ZNSt14overflow_errorC1EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message);
 void APS5_VABI _ZNSt15underflow_errorD1Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt8ios_base7failureD1Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt8ios_base7failureD2Ev_nid_postfix(LibcException::ExceptionObject* self);
@@ -2203,6 +2223,8 @@ extern const LibcException::MultipleTypeRecord<2> _ZTINSt3__17codecvtIcc11__mbst
 void APS5_VABI _ZNSt3__16locale5facetD2Ev_nid_postfix(GuestLocale::LibcxxFacet* self);
 void APS5_VABI _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix(GuestLocale::LibcxxFacet* self);
 extern const LibcException::TypeRecord _ZTINSt3__16locale5facetE_nid_postfix;
+void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(void* self, const void* locale);
+extern const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix;
 std::int64_t APS5_VABI _ZNSt3__16locale2id5__getEv_nid_postfix(GuestLocale::LibcxxLocaleId* self);
 extern GuestLocale::LibcxxLocaleId _ZNSt3__15ctypeIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix;
