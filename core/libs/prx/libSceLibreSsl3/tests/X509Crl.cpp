@@ -13,8 +13,21 @@
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -27,6 +40,18 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "LibreSSL3 X509_CRL check failed at line %u\n", location.line());
     std::abort();
+}
+
+template <typename Callable>
+void RequireFault(Callable call, std::string_view function, std::source_location location = std::source_location::current()) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string_view::npos, location);
+        return;
+    }
+    Require(false, location);
 }
 
 template <typename Callable>
@@ -445,7 +470,7 @@ void TestParsedStructure() {
     RequireString(first->revocationDate, 23, "240102000000Z");
     Require(first->extensions == nullptr);
     Require(first->issuer == nullptr);
-    Require(first->reason == 0);
+    Require(first->reason == -1);
     const LibreSsl3Revoked* second = RevokedEntryAt(crl, 1);
     Require(second != nullptr);
     RequireInteger(second->serialNumber, {0x10, 0x02});
@@ -572,6 +597,15 @@ void TestExtensions() {
     Require(allocations.empty());
 }
 
+bool GetExtensionFaults(const LibreSsl3X509Crl* crl) {
+    try {
+        X509_CRL_get_ext_d2i_nid_postfix(crl, 88, nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void TestExtensionArgumentErrors() {
     const Bytes der = BuildCrl(Join({
         TbsHead(),
@@ -582,6 +616,10 @@ void TestExtensionArgumentErrors() {
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(nullptr, 88, nullptr, nullptr); });
     LibreSsl3X509Crl withoutInfo{};
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(&withoutInfo, 88, nullptr, nullptr); });
+    Require(GetExtensionFaults(reinterpret_cast<const LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
+    LibreSsl3X509Crl badInfo{};
+    badInfo.crl = reinterpret_cast<LibreSsl3CrlInfo*>(static_cast<std::uintptr_t>(0x10));
+    Require(GetExtensionFaults(&badInfo));
     FreeCrlValue(crl);
     Require(allocations.empty());
 }
@@ -617,11 +655,20 @@ void TestGet0ByCert() {
     LibreSsl3CertificateInfo withoutSerialInfo{};
     LibreSsl3Certificate withoutSerial{};
     SetCertificate(withoutSerial, withoutSerialInfo, nullptr, nullptr);
-    Require(X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial) == -1);
-    Require(X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, nullptr) == -1);
-    Require(X509_CRL_get0_by_cert_nid_postfix(nullptr, nullptr, &matchingCertificate) == -1);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial); }, "X509_CRL_get0_by_cert_nid_postfix");
+    LibreSsl3CrlInfo withoutRevokedInfo{};
+    LibreSsl3X509Crl withoutRevoked{};
+    withoutRevoked.crl = &withoutRevokedInfo;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
+    LibreSsl3Stack noRevoked{};
+    withoutRevokedInfo.revoked = &noRevoked;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, nullptr); }, "X509_CRL_get0_by_cert_nid_postfix");
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(nullptr, nullptr, &matchingCertificate); }, "X509_CRL_get0_by_cert_nid_postfix");
     LibreSsl3X509Crl withoutInfo{};
-    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutInfo, nullptr, &matchingCertificate) == -1);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(&withoutInfo, nullptr, &matchingCertificate); }, "X509_CRL_get0_by_cert_nid_postfix");
+    LibreSsl3Certificate certificateWithoutInfo{};
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &certificateWithoutInfo); }, "X509_CRL_get0_by_cert_nid_postfix");
 
     LibreSsl3CertificateInfo matchingIssuerInfo{};
     LibreSsl3Certificate matchingIssuer{};
@@ -915,6 +962,80 @@ void TestTimes() {
             RequireQueue({132});
             Require(allocations.empty());
         }
+    }
+}
+
+class TwoPages {
+public:
+    TwoPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        data = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0);
+        page = static_cast<std::size_t>(pageSize);
+        void* mapped = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        data = static_cast<unsigned char*>(mapped);
+#endif
+    }
+    ~TwoPages() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, page * 2);
+#endif
+    }
+    TwoPages(const TwoPages&) = delete;
+    TwoPages& operator=(const TwoPages&) = delete;
+    void Protect(std::size_t pageIndex, bool noAccess) {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data + page * pageIndex, page, noAccess ? PAGE_NOACCESS : PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data + page * pageIndex, page, noAccess ? PROT_NONE : PROT_READ) == 0);
+#endif
+    }
+    unsigned char* Data() const { return data; }
+    std::size_t PageSize() const { return page; }
+
+private:
+    unsigned char* data = nullptr;
+    std::size_t page = 0;
+};
+
+bool FreeFaults(LibreSsl3X509Crl* crl) {
+    try {
+        X509_CRL_free_nid_postfix(crl);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void TestFreeGuestPointer() {
+    Require(FreeFaults(reinterpret_cast<LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
+
+    {
+        TwoPages pages;
+        auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data() + pages.PageSize() - offsetof(LibreSsl3X509Crl, flags));
+        crl->references = 2;
+        pages.Protect(1, true);
+        X509_CRL_free_nid_postfix(crl);
+        Require(crl->references == 1);
+    }
+
+    {
+        TwoPages pages;
+        auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data());
+        crl->references = 2;
+        pages.Protect(0, false);
+        Require(FreeFaults(crl));
+        Require(crl->references == 2);
     }
 }
 
@@ -1399,6 +1520,190 @@ void TestGet0ByCertCanonicalIssuer() {
 
 }
 
+Bytes Sha512(const Bytes& data) {
+    Sha512Context context;
+    Require(SHA512_Init_nid_postfix(&context) == 1);
+    Require(SHA512_Update_nid_postfix(&context, data.data(), data.size()) == 1);
+    Bytes digest(64);
+    Require(SHA512_Final_nid_postfix(digest.data(), &context) == 1);
+    return digest;
+}
+
+void RequireHash(const LibreSsl3X509Crl* crl, const Bytes& expected) {
+    Require(expected.size() == sizeof(crl->hash));
+    Require(std::memcmp(crl->hash, expected.data(), sizeof(crl->hash)) == 0);
+}
+
+Bytes AuthorityKeyIdExtension(bool critical) {
+    return Extension({0x55, 0x1d, 0x23}, critical, Sequence({Tlv(0x80, Bytes{0x01, 0x02, 0x03})}));
+}
+
+Bytes DeltaCrlExtension(bool critical) {
+    return Extension({0x55, 0x1d, 0x1b}, critical, Tlv(0x02, Bytes{0x07}));
+}
+
+Bytes IssuingDistributionPointExtension() {
+    return Extension({0x55, 0x1d, 0x1c}, true, Sequence({}));
+}
+
+Bytes FreshestCrlExtension() {
+    return Extension({0x55, 0x1d, 0x2e}, false, Sequence({}));
+}
+
+Bytes DistributionPointsExtension(bool critical) {
+    return Extension({0x55, 0x1d, 0x1f}, critical, Sequence({}));
+}
+
+Bytes CrlWithExtensions(const Bytes& extensions) {
+    return BuildCrl(Join({TbsHead(), Tlv(0xa0, Tlv(0x30, extensions))}));
+}
+
+Bytes CrlWithEntries(const Bytes& entries) {
+    return BuildCrl(Join({TbsHead(), Tlv(0x30, entries)}));
+}
+
+int ParsedFlags(const Bytes& der) {
+    LibreSsl3X509Crl* crl = Parse(der);
+    Require(crl != nullptr);
+    const int flags = crl->flags;
+    FreeCrlValue(crl);
+    return flags;
+}
+
+void TestPostDecodeDefaults() {
+    const Bytes der = BuildCrl(TbsHead());
+    LibreSsl3X509Crl* crl = Parse(der);
+    Require(crl != nullptr);
+    RequireHash(crl, Hex("806340a019a7679f4c7c7be838792eff1a93a1743df6505d9d2c9a8a8c75b022"
+                         "fb4e8c195b0cf7e1b25ced77f9594ac87e4fec74149ade8a513ef0ea9e28590f"));
+    RequireHash(crl, Sha512(der));
+    Require(crl->flags == 0);
+    Require(crl->akid == nullptr && crl->idp == nullptr && crl->issuers == nullptr);
+    Require(crl->crlNumber == nullptr && crl->baseCrlNumber == nullptr);
+    Require(crl->idpFlags == 0);
+    Require(crl->idpReasons == 0x807f);
+    FreeCrlValue(crl);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+void TestHashOfReencoding() {
+    const Bytes tbs = NonMinimal(0x30, Join({NonMinimal(0x02, Bytes{0x01}), SignatureAlgorithm(),
+        IssuerName("Test CA"), UtcTime("240101000000Z")}));
+    const Bytes algorithm = Join({Oid({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b}), Tlv(0x05, Bytes{})});
+    const Bytes received = NonMinimal(0x30, Join({tbs, NonMinimal(0x30, algorithm), Bytes{0x03, 0x81, 0x03, 0x04, 0x5a, 0x5f}}));
+    LibreSsl3X509Crl* crl = Parse(received);
+    Require(crl != nullptr);
+    Require(crl->signature->length == 2 && crl->signature->data[1] == 0x50);
+    RequireHash(crl, Sha512(Sequence({tbs, Tlv(0x30, algorithm), Bytes{0x03, 0x03, 0x04, 0x5a, 0x50}})));
+    FreeCrlValue(crl);
+
+    const Bytes octetOid = Oid({0x2b, 0x06, 0x01, 0x04, 0x01});
+    crl = Parse(BuildCrl(TbsHead(), Sequence({octetOid, NonMinimal(0x04, Bytes{0x01, 0x02})})));
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(BuildCrl(TbsHead(), Sequence({octetOid, Tlv(0x04, Bytes{0x01, 0x02})}))));
+    FreeCrlValue(crl);
+
+    const Bytes absent = BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70})}));
+    crl = Parse(absent);
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(absent));
+    FreeCrlValue(crl);
+
+    const Bytes integerParameter = BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x02, Bytes{0x00, 0x80})}));
+    crl = Parse(integerParameter);
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(integerParameter));
+    FreeCrlValue(crl);
+
+    crl = Parse(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x04, 0x5f})})));
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x04, 0x50})}))));
+    FreeCrlValue(crl);
+
+    crl = Parse(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x03})})));
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x00})}))));
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+}
+
+void TestCachedExtensions() {
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(Join({CrlNumberExtension(5), DeltaCrlExtension(true),
+        AuthorityKeyIdExtension(false)})));
+    Require(crl != nullptr);
+    RequireInteger(crl->crlNumber, {0x05});
+    RequireInteger(crl->baseCrlNumber, {0x07});
+    Require(crl->akid != nullptr);
+    RequireString(*static_cast<Asn1String* const*>(crl->akid), 4, "\x01\x02\x03");
+    Require(crl->flags == 0);
+    FreeCrlValue(crl);
+
+    Require(ParsedFlags(CrlWithExtensions(DeltaCrlExtension(false))) == 0x80);
+    Require(ParsedFlags(CrlWithExtensions(FreshestCrlExtension())) == 0x1000);
+    Require(ParsedFlags(CrlWithExtensions(DistributionPointsExtension(true))) == 0x200);
+    Require(ParsedFlags(CrlWithExtensions(Join({DistributionPointsExtension(false), FreshestCrlExtension()}))) == 0x1000);
+    Require(ParsedFlags(CrlWithExtensions(Join({AuthorityKeyIdExtension(true), DistributionPointsExtension(true)}))) == 0x200);
+    Require(ParsedFlags(CrlWithExtensions(Join({CrlNumberExtension(5), DeltaCrlExtension(true), DistributionPointsExtension(true)}))) == 0x200);
+    Require(ParsedFlags(CrlWithExtensions(Join({AuthorityKeyIdExtension(true), DistributionPointsExtension(false)}))) == 0);
+    Require(ParsedFlags(CrlWithExtensions(Join({DistributionPointsExtension(true), FreshestCrlExtension()}))) == 0x200);
+
+    RequireNotImplemented([] { Parse(CrlWithExtensions(Join({CrlNumberExtension(5), IssuingDistributionPointExtension()}))); });
+    Require(allocations.empty());
+    crl = Parse(CrlWithExtensions(Join({IssuingDistributionPointExtension(), IssuingDistributionPointExtension()})));
+    Require(crl != nullptr);
+    Require(crl->idp == nullptr);
+    Require(crl->flags == 0);
+    FreeCrlValue(crl);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+void TestEntryReasons() {
+    LibreSsl3X509Crl* crl = Parse(CrlWithEntries(Join({
+        RevokedEntry(Bytes{0x10, 0x01}),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x02}, CrlReasonExtension(1)),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x03}, Extension({0x55, 0x1d, 0x15}, false, Tlv(0x0a, Bytes{0xff}))),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x04}, CertificateIssuerExtension("Other CA")),
+    })));
+    Require(crl != nullptr);
+    Require(RevokedEntryAt(crl, 0)->reason == -1);
+    Require(RevokedEntryAt(crl, 1)->reason == 1);
+    Require(RevokedEntryAt(crl, 2)->reason == -1);
+    Require(RevokedEntryAt(crl, 3)->reason == -1);
+    Require(crl->flags == 0);
+    FreeCrlValue(crl);
+    RequireQueue({});
+
+    crl = Parse(CrlWithEntries(Join({
+        RevokedEntryWithExtensions(Bytes{0x10, 0x01}, CrlReasonExtension(1)),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x02}, Join({CrlReasonExtension(1), CrlReasonExtension(2)})),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x03}, CrlReasonExtension(3)),
+    })));
+    Require(crl != nullptr);
+    Require(RevokedEntryAt(crl, 0)->reason == 1);
+    Require(RevokedEntryAt(crl, 1)->reason == 0);
+    Require(RevokedEntryAt(crl, 2)->reason == 0);
+    Require(crl->flags == 0x80);
+    FreeCrlValue(crl);
+
+    Require(ParsedFlags(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x15}, false, Tlv(0x02, Bytes{0x01}))))) == 0x80);
+    DrainErrors();
+    Require(ParsedFlags(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x18}, true, GeneralizedTime("20240102000000Z"))))) == 0x200);
+    Require(ParsedFlags(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Join({CertificateIssuerExtension("Other CA"), CertificateIssuerExtension("Other CA")})))) == 0x80);
+
+    crl = Parse(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x15}, false, Tlv(0x0a, Bytes(9, 0x01))))));
+    Require(crl != nullptr);
+    Require(RevokedEntryAt(crl, 0)->reason == -1);
+    FreeCrlValue(crl);
+    RequireQueue({223});
+    Require(allocations.empty());
+}
+
 int main() {
     std::array<void*, 10> api{
         reinterpret_cast<void*>(Allocate_nid_no_patch),
@@ -1421,6 +1726,7 @@ int main() {
     TestMalformed();
     TestTimes();
     TestArgumentErrors();
+    TestFreeGuestPointer();
     TestReferenceCountedFree();
     TestReusedOutput();
     TestAllocationFailures();
@@ -1431,6 +1737,10 @@ int main() {
     TestNameStructures();
     TestLongFormTags();
     TestGet0ByCertCanonicalIssuer();
+    TestPostDecodeDefaults();
+    TestHashOfReencoding();
+    TestCachedExtensions();
+    TestEntryReasons();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509_CRL tests passed");
 }

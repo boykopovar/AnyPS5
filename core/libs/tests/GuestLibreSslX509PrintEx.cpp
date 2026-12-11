@@ -206,6 +206,8 @@ constexpr unsigned char OidRsaEncryption[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d
 constexpr unsigned char OidEcPublicKey[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
 constexpr unsigned char OidPrime256v1[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
 constexpr unsigned char OidSecp224k1[] = {0x2b, 0x81, 0x04, 0x00, 0x20};
+constexpr unsigned char OidDsaEncryption[] = {0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01};
+constexpr unsigned char OidDhKeyAgreement[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x03, 0x01};
 constexpr unsigned char OidDsaWithSha1[] = {0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03};
 constexpr unsigned char OidDsaWithSha256[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x02};
 constexpr unsigned char OidRsaSsaPss[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
@@ -692,6 +694,29 @@ void CheckSerialVersionTimeAndUnloadableKey() {
         "        Subject Public Key Info:\n"
         "            Public Key Algorithm: rsaEncryption\n"
         "            Unable to load Public Key\n");
+
+    const struct {
+        const unsigned char* oid;
+        std::size_t length;
+        const char* name;
+    } nullKeyAlgs[] = {
+        {OidDsaEncryption, sizeof(OidDsaEncryption), "dsaEncryption"},
+        {OidDhKeyAgreement, sizeof(OidDhKeyAgreement), "dhKeyAgreement"},
+        {OidRsaEncryption, sizeof(OidRsaEncryption), "rsaEncryption"},
+        {OidEcPublicKey, sizeof(OidEcPublicKey), "id-ecPublicKey"},
+    };
+    for (const auto& alg : nullKeyAlgs) {
+        CertificateFixture nullKey;
+        std::memcpy(nullKey.pubKeyAlgOid, alg.oid, alg.length);
+        nullKey.pubAlgObj.length = static_cast<int>(alg.length);
+        nullKey.pubkey.publicKey = nullptr;
+        nullKey.pubkey.pkey = nullptr;
+        printed.clear();
+        Require(X509_print_ex_nid_postfix(&bio.bio, &nullKey.cert, X509FlagCompat, pubOnly) == 1);
+        Require(printed ==
+            std::string("        Subject Public Key Info:\n            Public Key Algorithm: ") + alg.name +
+            "\n            Unable to load Public Key\n");
+    }
 
     fixture.notAfter.length = 2;
     printed.clear();

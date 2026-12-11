@@ -164,10 +164,84 @@ add_library(unbuilt STATIC EXCLUDE_FROM_ALL source.c)
         self.assertIn("1 stale, 1 missing", stale.stderr)
         self.assertIn("has no compile configuration with a valid recorded Ninja dependency", stale.stderr)
 
+    def test_ninja_multi_config_checks_each_configuration_and_its_headers(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.17)
+project(MultiConfigSyntax C)
+add_library(unit STATIC source.c)
+target_compile_definitions(unit PRIVATE $<$<CONFIG:Release>:USE_RELEASE>)
+""")
+        self.source("source.c", '#ifdef USE_RELEASE\n#include "release.h"\n#endif\nint x;\n')
+        self.source("release.h", "#define RELEASE_HEADER 1\n")
+
+        for export, cross in (("OFF", ""), ("OFF", "all"), ("ON", "")):
+            with self.subTest(export=export, cross=cross):
+                build = self.root / f"multi-{export}-{cross}"
+                subprocess.run([cmake, "-S", str(self.root), "-B", str(build), "-G", "Ninja Multi-Config",
+                                f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                                "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+                                "-DCMAKE_CONFIGURATION_TYPES=Debug;Release", f"-DCMAKE_CROSS_CONFIGS={cross}",
+                                f"-DCMAKE_EXPORT_COMPILE_COMMANDS={export}"], check=True, capture_output=True)
+                subprocess.run([cmake, "--build", str(build), "--config", "Release"], check=True, capture_output=True)
+
+                direct = self.tool("--build", build, "--dry-run", "source.c")
+                self.assertEqual(direct.returncode, 0, direct.stderr)
+                commands = json.loads(direct.stdout)["translation_units"][0]["commands"]
+                self.assertEqual(len(commands), 2)
+                self.assertEqual(sum("-DUSE_RELEASE" in command["arguments"] for command in commands), 1)
+
+                header = self.tool("--build", build, "--headers", "--dry-run", "release.h")
+                self.assertEqual(header.returncode, 0, header.stderr)
+                owners = json.loads(header.stdout)["translation_units"][0]["commands"]
+                self.assertEqual(len(owners), 1)
+                self.assertIn("-DUSE_RELEASE", owners[0]["arguments"])
+
+    def test_ninja_ignores_the_database_left_after_disabling_export(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source("CMakeLists.txt", '''cmake_minimum_required(VERSION 3.17)
+project(ReconfiguredSyntax C)
+add_library(probe STATIC source.c)
+target_compile_definitions(probe PRIVATE PROBE_MODE=${PROBE_MODE})
+''')
+        self.source("source.c", "int probe(void) { return PROBE_MODE; }\n")
+
+        for generator in ("Ninja", "Ninja Multi-Config"):
+            with self.subTest(generator=generator):
+                build = self.root / generator
+                configure = [cmake, "-S", str(self.root), "-B", str(build), "-G", generator,
+                             f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                             "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]
+                subprocess.run([*configure, "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DPROBE_MODE=1"],
+                               check=True, capture_output=True)
+                database = build / "compile_commands.json"
+                original = database.read_bytes()
+                self.assertIn(b"-DPROBE_MODE=1", original)
+                subprocess.run([*configure, "-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF", "-DPROBE_MODE=2"],
+                               check=True, capture_output=True)
+                if not database.is_file():
+                    database.write_bytes(original)
+                self.assertEqual(database.read_bytes(), original)
+
+                result = self.tool("--build", build, "--dry-run", "source.c")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = json.loads(result.stdout)["translation_units"][0]["commands"]
+                self.assertTrue(commands)
+                for command in commands:
+                    self.assertIn("-DPROBE_MODE=2", command["arguments"])
+                    self.assertNotIn("-DPROBE_MODE=1", command["arguments"])
+
     def test_source_only_request_does_not_require_ninja(self):
         self.source("source.c")
         self.manifest([self.entry("source.c", "cc -c source.c")])
-        with patch.object(check_compile, "ninja_for_build", side_effect=AssertionError("unexpected Ninja lookup")):
+        with patch.object(check_compile, "ninja_build", side_effect=AssertionError("unexpected Ninja lookup")):
             tasks = check_compile.compile_tasks(self.root, self.build, [self.root / "source.c"], headers=True)
         self.assertEqual(len(tasks[0][-1]), 1)
 
@@ -379,6 +453,30 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("src/foo.cpp:1:1: error: no", result.stderr)
 
+    def test_a_symlinked_source_matches_direct_compiler_invocation(self):
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not compiler:
+            self.skipTest("requires GCC or Clang")
+        source = self.source("src/unit.c", '#include "local.h"\nint value = LOCAL;\n')
+        self.source("overlay/local.h", "#define LOCAL 1\n")
+        alias = self.root / "overlay" / "unit.c"
+        try:
+            alias.symlink_to(source)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"symbolic links are unavailable: {error}")
+        for operand in (str(alias), os.path.relpath(alias, self.build)):
+            with self.subTest(operand=operand):
+                self.manifest([{"directory": str(self.build), "file": str(alias),
+                                "arguments": [compiler, "-c", operand, "-o", "unit.o"]}])
+                direct = subprocess.run([compiler, "-fsyntax-only", operand], cwd=self.build,
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace")
+                result = self.tool("overlay/unit.c")
+                self.assertEqual(result.returncode, direct.returncode, result.stdout + result.stderr + direct.stderr)
+                if direct.returncode == 0:
+                    self.assertIn("1 translation units compile", result.stdout)
+                else:
+                    self.assertIn(direct.stderr, result.stderr)
+
     def test_symbolic_link_loops_are_reported_without_a_traceback(self):
         loop = self.root / "loop.cpp"
         other = self.root / "other.cpp"
@@ -540,6 +638,22 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         result = self.tool("--base", "HEAD")
         self.assertEqual(result.returncode, 1)
         self.assertIn("changed.cpp:1:1: error: no", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
+    def test_automatic_selection_keeps_a_trailing_space_in_the_checkout(self):
+        root = self.root.with_name(self.root.name + " ")
+        self.root.rename(root)
+        self.addCleanup(root.rename, self.root)
+        self.root, self.build = root, root / "build"
+        self.failing("changed.cpp", "changed.cpp: error: selected source checked\n")
+        subprocess.run(["git", "add", "changed.cpp"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "add"], cwd=root, check=True)
+        self.source("changed.cpp", "int updated;\n")
+
+        result = self.tool("--base", "HEAD")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("changed.cpp: error: selected source checked", result.stderr)
 
     def test_files_changed_only_on_the_base_since_the_branch_point_are_not_checked(self):
         script = self.compiler("import sys\nsys.stderr.write(sys.argv[-1] + ': error: no\\n')\nsys.exit(1)\n")
@@ -889,6 +1003,57 @@ class CheckCompileOutputTests(CheckCompileFixture):
         result = self.tool("--build", name, "unit.c")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("1 translation units compile", result.stdout)
+
+    def test_cmake_ninja_fallback_ignores_custom_commands(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        ninja, compiler = Path(ninja).as_posix(), Path(compiler).as_posix()
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(CustomRuleFilter C)
+add_library(unit STATIC unit.c)
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/unit.c" "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/unit.c"
+)
+add_custom_target(custom ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/custom.out")
+""")
+        cases = (
+            ("Ninja", [], 1),
+            ("Ninja Multi-Config", ["-DCMAKE_CONFIGURATION_TYPES=Debug;Release"], 2),
+        )
+        for generator, options, expected in cases:
+            with self.subTest(generator=generator):
+                unit = self.source("unit.c", "int x;\n")
+                build = self.build / generator
+                custom_output = build / "custom.out"
+                subprocess.run([cmake, "-S", str(self.root), "-B", str(build), "-G", generator,
+                                f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                                "-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF", *options], check=True, capture_output=True)
+                self.assertFalse((build / "compile_commands.json").exists())
+                self.assertFalse(custom_output.exists())
+
+                planned = self.tool("--build", str(build), "--dry-run", "unit.c")
+                self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+                result, = json.loads(planned.stdout)["translation_units"]
+                self.assertEqual(Path(result["source"]), unit)
+                self.assertEqual(len(result["commands"]), expected)
+                for command in result["commands"]:
+                    self.assertIn("-fsyntax-only", command["arguments"])
+                    self.assertFalse(any("custom.out" in argument for argument in command["arguments"]))
+
+                valid = self.tool("--build", str(build), "unit.c")
+                self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+                self.assertFalse(custom_output.exists())
+
+                self.source("unit.c", "#error cmake_custom_rule_regression\n")
+                invalid = self.tool("--build", str(build), "unit.c")
+                self.assertEqual(invalid.returncode, 1, invalid.stdout + invalid.stderr)
+                self.assertIn("cmake_custom_rule_regression", invalid.stderr)
+                self.assertFalse(custom_output.exists())
 
     def test_windows_ninja_output_is_decoded_in_its_declared_build_file_encoding(self):
         cases = (("Build file encoding: UTF-8\n", 0, "utf-8"), ("Build file encoding: ANSI\n", 0, "mbcs"),

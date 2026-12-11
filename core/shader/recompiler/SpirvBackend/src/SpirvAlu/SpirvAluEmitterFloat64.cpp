@@ -694,10 +694,19 @@ public:
         return pair(pick(special, pick(zero, constant(DefaultNan), infinity), pick(zero, sign, roundPack(sign, exponent, wide, rounding))));
     }
 
-    std::uint32_t Fma(std::uint32_t lhsBits, std::uint32_t rhsBits, std::uint32_t addendBits, std::uint32_t rounding, bool flushResult) const {
-        const auto lhs = scalar(lhsBits);
-        const auto rhs = scalar(rhsBits);
-        const auto addend = scalar(addendBits);
+    std::uint32_t Fma(std::uint32_t lhsBits, std::uint32_t rhsBits, std::uint32_t addendBits, std::uint32_t rounding, bool flushResult, std::uint32_t scale = 0u) const {
+        auto lhs = scalar(lhsBits);
+        auto rhs = scalar(rhsBits);
+        auto addend = scalar(addendBits);
+        if (scale != 0u) {
+            const auto zero = [&](std::uint32_t value) { return testConstant(spv::OpIEqual, withConstant(spv::OpBitwiseAnd, value, MagnitudeMask), 0u); };
+            const auto finite = [&](std::uint32_t value) { return testConstant(spv::OpULessThan, withConstant(spv::OpBitwiseAnd, value, MagnitudeMask), Infinity); };
+            const auto zeroProduct = logical(spv::OpLogicalAnd, logical(spv::OpLogicalAnd, finite(lhs), finite(rhs)), logical(spv::OpLogicalOr, zero(lhs), zero(rhs)));
+            const auto moved = logical(spv::OpLogicalAnd, zeroProduct, logical(spv::OpLogicalAnd, finite(addend), Unary(state, spv::OpLogicalNot, boolean, zero(addend))));
+            lhs = pick(moved, addend, lhs);
+            rhs = pick(moved, constant(0x3ff0000000000000ull), rhs);
+            addend = pick(moved, constant(0u), addend);
+        }
         const auto productSign = withConstant(spv::OpBitwiseAnd, op(spv::OpBitwiseXor, lhs, rhs), SignBit);
         const auto addendSign = withConstant(spv::OpBitwiseAnd, addend, SignBit);
         const auto lhsMagnitude = withConstant(spv::OpBitwiseAnd, lhs, MagnitudeMask);
@@ -742,7 +751,8 @@ public:
         const auto lowered = shiftRightJam128(total, constant(1u));
         const auto wideHigh = pick(top, lowered.high, raised.high);
         const auto wideLow = pick(top, lowered.low, raised.low);
-        const auto unbounded = Binary(state, spv::OpISub, u32, Binary(state, spv::OpIAdd, u32, narrow(alignedExponent), narrowConstant(1u)), zeros);
+        const auto unscaled = Binary(state, spv::OpISub, u32, Binary(state, spv::OpIAdd, u32, narrow(alignedExponent), narrowConstant(1u)), zeros);
+        const auto unbounded = scale == 0u ? unscaled : Binary(state, spv::OpIAdd, u32, unscaled, scale);
         const auto wide = op(spv::OpBitwiseOr, wideHigh, pick(testConstant(spv::OpINotEqual, wideLow, 0u), constant(1u), constant(0u)));
         const auto tiny = Binary(state, spv::OpSLessThan, boolean, unbounded, narrowConstant(1u));
         const auto significandBits = pick(tiny, shiftRightJam32(wide, Binary(state, spv::OpISub, u32, narrowConstant(1u), unbounded)), wide);
@@ -1021,6 +1031,19 @@ std::uint32_t EmitFPFmaRound64(SpirvEmitterState& state, std::uint32_t arg0, std
     return Join(state, result);
 }
 
+std::uint32_t EmitFPFmaScaleRound64(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, std::uint32_t arg3, const IrValue* mode) {
+    const auto a = Classify(state, arg0);
+    const auto b = Classify(state, arg1);
+    const auto c = Classify(state, arg2);
+    const auto both = [&](std::uint32_t lhs, std::uint32_t rhs) { return Binary(state, spv::OpLogicalAnd, TypeBool(state), lhs, rhs); };
+    const auto validProduct = Unary(state, spv::OpLogicalNot, TypeBool(state), Binary(state, spv::OpLogicalOr, TypeBool(state), both(a.infinite, b.zero), both(a.zero, b.infinite)));
+    auto result = Split(state, CallIntegerFunction(state, state.roundedFmaScaleF64Functions.at(mode->ImmediateU32()), TypeU64(state), arg0, arg1, arg2, arg3));
+    result = SelectBits(state, both(c.nan, validProduct), Quiet(state, c.bits), result);
+    result = SelectBits(state, b.nan, Quiet(state, b.bits), result);
+    result = SelectBits(state, a.nan, Quiet(state, a.bits), result);
+    return Join(state, result);
+}
+
 std::uint32_t EmitFPFmaScale64(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1, std::uint32_t arg2, std::uint32_t arg3) {
     return FusedMultiplyAdd(state, arg0, arg1, arg2, Unary(state, spv::OpBitcast, TypeI32(state), arg3));
 }
@@ -1148,10 +1171,34 @@ std::uint32_t EmitFPFrexpExp64(SpirvEmitterState& state, std::uint32_t arg0) {
     return Select(state, TypeU32(state), frexp.passthrough, ConstantU32(state, 0u), frexp.exponent);
 }
 
+namespace {
+
+std::uint32_t DenormalOperand(SpirvEmitterState& state, const F64Class& cls) {
+    const auto field = ExponentField(state, cls.bits.high);
+    return Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), field, ConstantU32(state, 0u)),
+                  Unary(state, spv::OpLogicalNot, TypeBool(state), cls.zero));
+}
+
+F64Bits DenormalTimes2Pow128(SpirvEmitterState& state, const F64Class& cls) {
+    const auto frexp = FrexpFields(state, cls);
+    return WithExponent(state, frexp.mantissa, Binary(state, spv::OpIAdd, TypeU32(state), frexp.exponent, ConstantU32(state, 1150u)));
+}
+
+}
+
 std::uint32_t EmitFPRcp64(SpirvEmitterState& state, std::uint32_t arg0) {
     const auto cls = Classify(state, arg0);
     const auto sign = Binary(state, spv::OpBitwiseAnd, TypeU32(state), cls.bits.high, ConstantU32(state, 0x80000000u));
-    const auto quotient = Split(state, FromF64(state, Exact(state, spv::OpFDiv, ConstantF64(state, 0x3ff0000000000000ull), ToF64(state, arg0))));
+    const auto field = ExponentField(state, cls.bits.high);
+    const auto denormal = DenormalOperand(state, cls);
+    const auto huge = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), field, ConstantU32(state, 0x7fdu)),
+                             Binary(state, spv::OpULessThan, TypeBool(state), field, ConstantU32(state, 0x7ffu)));
+    const auto scaledDown = WithExponent(state, cls.bits, Binary(state, spv::OpISub, TypeU32(state), field, ConstantU32(state, 128u)));
+    const auto operand = SelectBits(state, denormal, DenormalTimes2Pow128(state, cls), SelectBits(state, huge, scaledDown, cls.bits));
+    const auto reciprocal = Exact(state, spv::OpFDiv, ConstantF64(state, 0x3ff0000000000000ull), ToF64(state, Join(state, operand)));
+    const auto factor = Select(state, TypeF64(state), denormal, ConstantF64(state, 0x47f0000000000000ull), ConstantF64(state, 0x37f0000000000000ull));
+    const auto rescaled = Select(state, TypeF64(state), Binary(state, spv::OpLogicalOr, TypeBool(state), denormal, huge), Exact(state, spv::OpFMul, reciprocal, factor), reciprocal);
+    const auto quotient = Split(state, FromF64(state, rescaled));
     auto result = SelectBits(state, cls.zero, {ConstantU32(state, 0u), Binary(state, spv::OpBitwiseOr, TypeU32(state), sign, ConstantU32(state, 0x7ff00000u))}, quotient);
     result = SelectBits(state, cls.infinite, {ConstantU32(state, 0u), sign}, result);
     return Join(state, SelectBits(state, cls.nan, Quiet(state, cls.bits), result));
@@ -1160,8 +1207,12 @@ std::uint32_t EmitFPRcp64(SpirvEmitterState& state, std::uint32_t arg0) {
 std::uint32_t EmitFPRsq64(SpirvEmitterState& state, std::uint32_t arg0) {
     const auto cls = Classify(state, arg0);
     const auto sign = Binary(state, spv::OpBitwiseAnd, TypeU32(state), cls.bits.high, ConstantU32(state, 0x80000000u));
-    const auto root = Glsl(state, TypeF64(state), GLSLstd450Sqrt, ToF64(state, arg0));
-    auto result = Split(state, FromF64(state, Exact(state, spv::OpFDiv, ConstantF64(state, 0x3ff0000000000000ull), root)));
+    const auto denormal = DenormalOperand(state, cls);
+    const auto operand = ToF64(state, Join(state, SelectBits(state, denormal, DenormalTimes2Pow128(state, cls), cls.bits)));
+    const auto root = Glsl(state, TypeF64(state), GLSLstd450Sqrt, operand);
+    const auto reciprocal = Exact(state, spv::OpFDiv, ConstantF64(state, 0x3ff0000000000000ull), root);
+    const auto rescaled = Select(state, TypeF64(state), denormal, Exact(state, spv::OpFMul, reciprocal, ConstantF64(state, 0x43f0000000000000ull)), reciprocal);
+    auto result = Split(state, FromF64(state, rescaled));
     result = SelectBits(state, cls.negative, {ConstantU32(state, 0u), ConstantU32(state, 0xfff80000u)}, result);
     result = SelectBits(state, cls.zero, {ConstantU32(state, 0u), Binary(state, spv::OpBitwiseOr, TypeU32(state), sign, ConstantU32(state, 0x7ff00000u))}, result);
     result = SelectBits(state, cls.infinite, SelectBits(state, cls.negative, result, {ConstantU32(state, 0u), ConstantU32(state, 0u)}), result);
@@ -1170,7 +1221,11 @@ std::uint32_t EmitFPRsq64(SpirvEmitterState& state, std::uint32_t arg0) {
 
 std::uint32_t EmitFPSqrt64(SpirvEmitterState& state, std::uint32_t arg0) {
     const auto cls = Classify(state, arg0);
-    auto result = Split(state, FromF64(state, Glsl(state, TypeF64(state), GLSLstd450Sqrt, ToF64(state, arg0))));
+    const auto denormal = DenormalOperand(state, cls);
+    const auto operand = ToF64(state, Join(state, SelectBits(state, denormal, DenormalTimes2Pow128(state, cls), cls.bits)));
+    const auto root = Glsl(state, TypeF64(state), GLSLstd450Sqrt, operand);
+    const auto rescaled = Select(state, TypeF64(state), denormal, Exact(state, spv::OpFMul, root, ConstantF64(state, 0x3bf0000000000000ull)), root);
+    auto result = Split(state, FromF64(state, rescaled));
     result = SelectBits(state, cls.negative, {ConstantU32(state, 0u), ConstantU32(state, 0xfff80000u)}, result);
     const auto passthrough = Binary(state, spv::OpLogicalOr, TypeBool(state), cls.zero, Binary(state, spv::OpLogicalAnd, TypeBool(state), cls.infinite, Unary(state, spv::OpLogicalNot, TypeBool(state), cls.negative)));
     result = SelectBits(state, passthrough, cls.bits, result);
@@ -1384,6 +1439,14 @@ void DefineIntegerFloat64Functions(SpirvEmitterState& state) {
                     if (fused != 0u) continue;
                     const std::string fusedName = "f64_fma_round_" + std::to_string(mode & 3u) + ((mode & 4u) != 0u ? "_flush" : "");
                     fused = DefineIntegerFunction(state, fusedName.c_str(), roundedType, [&](std::uint32_t lhs, std::uint32_t rhs, std::uint32_t addend) { return rounded.Fma(lhs, rhs, addend, mode & 3u, (mode & 4u) != 0u); }, roundedType, roundedType, roundedType);
+                    continue;
+                }
+                if (inst->Opcode() == IrOpcode::FPFmaScaleRound64) {
+                    const std::uint32_t mode = inst->Argument(4u)->ImmediateU32();
+                    std::uint32_t& scaled = state.roundedFmaScaleF64Functions.at(mode);
+                    if (scaled != 0u) continue;
+                    const std::string scaledName = "f64_fma_scale_round_" + std::to_string(mode & 3u) + ((mode & 4u) != 0u ? "_flush" : "");
+                    scaled = DefineIntegerFunction(state, scaledName.c_str(), roundedType, [&](std::uint32_t lhs, std::uint32_t rhs, std::uint32_t addend, std::uint32_t scale) { return rounded.Fma(lhs, rhs, addend, mode & 3u, (mode & 4u) != 0u, scale); }, roundedType, roundedType, roundedType, TypeU32(state));
                     continue;
                 }
                 const bool add = inst->Opcode() == IrOpcode::FPAddRound64;
