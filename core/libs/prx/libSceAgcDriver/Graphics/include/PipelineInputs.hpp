@@ -108,6 +108,7 @@ struct PortableLinkedShaderRef {
     PipelineShaderSha256 shaderSha256{};
     std::uint32_t entryOffset = 0;
     std::uint32_t wordCount = 0;
+    PipelineShaderSha256 guestAbi{};
     bool operator==(const PortableLinkedShaderRef&) const = default;
 };
 
@@ -204,6 +205,10 @@ struct PipelineInputsContents {
 [[nodiscard]] PipelineInputId PortableGraphicsRecipeId(const PortableGraphicsRecipe& input);
 [[nodiscard]] std::vector<std::byte> EncodePortableGraphicsRecipe(const PortableGraphicsRecipe& input);
 [[nodiscard]] bool AppendPortableGraphicsRecipe(const std::filesystem::path& path, const PortableGraphicsRecipe& input);
+[[nodiscard]] std::size_t AppendPortableInputs(const std::filesystem::path& path,
+    std::span<const PortableComputeInput> compute,
+    std::span<const PortableStageInput> stages = {},
+    std::span<const PortableGraphicsRecipe> graphics = {});
 
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);

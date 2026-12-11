@@ -44,7 +44,7 @@ void CheckPortableCompute(const std::filesystem::path& path) {
     request.target.maxImageArrayLayers = 2048;
     request.target.bindlessImages = request.target.float64DenormPreserve = true;
 
-    PipelineInputRequest exact;
+    PipelineInputRequest exact{};
     exact.request = RequestSerializer{}.Serialize(request);
     exact.target = {{"bindlessImages", 1}};
     exact.id = PipelineRequestInputId(exact);
@@ -112,6 +112,10 @@ void CheckPortableCompute(const std::filesystem::path& path) {
     badOffsetInput.entryOffset = static_cast<std::uint32_t>(relocated.code.size_bytes());
     Require(ResolvePortableComputeInput(badOffsetInput, &localShader, destination, false).status == PortableResolveStatus::ShaderMismatch,
         "out-of-bounds compute entry offset did not report ShaderMismatch");
+    auto staleOffsetInput = portable;
+    staleOffsetInput.entryOffset = 4;
+    Require(ResolvePortableComputeInput(staleOffsetInput, &localShader, destination, false).status == PortableResolveStatus::InvalidRecord,
+        "mutated compute entry offset resolved under old ID");
 
     auto truncatedRequest = portable;
     truncatedRequest.request = "corrupted-request-payload";
@@ -182,8 +186,15 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     request.target.fixedPushSlots = true;
     request.graphics.emplace();
     request.graphics->linkedPrograms = programs;
+    request.graphics->draw = {0x123456000ull, 24u, 2u, 3u};
 
     const auto stage = MakePortableStageInput(request, primary, linked, false);
+    auto relocatedAddressRequest = request;
+    relocatedAddressRequest.graphics->draw.indexAddress += 0x1000;
+    const auto relocatedAddressStage = MakePortableStageInput(relocatedAddressRequest, primary, linked, false);
+    Require(relocatedAddressStage.id == stage.id && relocatedAddressStage.request == stage.request,
+        "relocating draw indexAddress changed the portable stage");
+
     auto builtInRequest = request;
     builtInRequest.shader = fragment;
     builtInRequest.graphics->linkedPrograms = {};
@@ -191,7 +202,7 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     Require(builtIn.shaderSha256 == PipelineShaderSha256{} && builtIn.guestAbi == PipelineShaderSha256{} &&
         builtIn.shaderSource == PortableShaderSource::NullPixel, "built-in stage contains registered shader keys");
 
-    GraphicsPipelineRecipe graphics;
+    GraphicsPipelineRecipe graphics{};
     graphics.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}, {ShaderStage::Fragment, {333, 444}, 128, false}};
     graphics.mainLayoutKey = {123};
     graphics.fragmentLayoutKey = {456};
@@ -202,6 +213,23 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     const auto recipe = MakePortableGraphicsRecipe(graphics, refs);
     graphics.stages.back().generated = true;
     RequireRejected([&] { static_cast<void>(MakePortableGraphicsRecipe(graphics, refs)); }, "generated stage accepted in a portable recipe");
+    graphics.stages.back().generated = false;
+    auto tooManyAttrs = graphics;
+    tooManyAttrs.vertexInput.attributes.assign(65, VkVertexInputAttributeDescription{});
+    RequireRejected([&] { static_cast<void>(MakePortableGraphicsRecipe(tooManyAttrs, refs)); },
+        "recipe with 65 vertex attributes was accepted");
+    auto tooManyBindings = graphics;
+    tooManyBindings.vertexInput.bindings.assign(65, VkVertexInputBindingDescription{});
+    RequireRejected([&] { static_cast<void>(MakePortableGraphicsRecipe(tooManyBindings, refs)); },
+        "recipe with 65 vertex bindings was accepted");
+    auto tooManyColors = graphics;
+    tooManyColors.state.colors.assign(9, ColorTarget{});
+    RequireRejected([&] { static_cast<void>(MakePortableGraphicsRecipe(tooManyColors, refs)); },
+        "recipe with 9 color targets was accepted");
+    auto tooManyViewports = graphics;
+    tooManyViewports.state.extraViewports.assign(MaxViewports, VkViewport{0, 0, 1, 1, 0, 1});
+    RequireRejected([&] { static_cast<void>(MakePortableGraphicsRecipe(tooManyViewports, refs)); },
+        "recipe with MaxViewports extra viewports was accepted");
 
     Require(AppendPortableStageInput(path, stage) && AppendPortableStageInput(path, builtIn) &&
         AppendPortableGraphicsRecipe(path, recipe), "portable stage or recipe was not appended");
@@ -220,13 +248,18 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
         readRecipe->fragmentLayoutKey.empty() && readRecipe->stages.front().identity.Empty() &&
         readRecipe->stages.back().identity.Empty(), "portable graphics recipe retained device layouts or lost pipeline state");
 
+    auto wrongRecipeId = loaded.portableGraphics.front();
+    wrongRecipeId.id[0] ^= 1;
+    Require(!ResolvePortableGraphicsRecipe(wrongRecipeId).has_value(), "portable graphics recipe with wrong ID resolved");
     auto malformedRecipe = loaded.portableGraphics.front();
     malformedRecipe.recipeBytes = {std::byte{0xff}, std::byte{0x01}};
+    malformedRecipe.id = PortableGraphicsRecipeId(malformedRecipe);
     Require(!ResolvePortableGraphicsRecipe(malformedRecipe).has_value(), "malformed recipe bytes resolved");
     auto dirtyRecipeData = *readRecipe;
     dirtyRecipeData.splitSets = true;
     auto dirtyRecipe = loaded.portableGraphics.front();
     dirtyRecipe.recipeBytes = EncodeGraphicsPipelineRecipe(dirtyRecipeData);
+    dirtyRecipe.id = PortableGraphicsRecipeId(dirtyRecipe);
     Require(!ResolvePortableGraphicsRecipe(dirtyRecipe).has_value(), "recipe with splitSets resolved");
 
     const auto empty = [](const ShaderBinary& binary) {
@@ -235,8 +268,30 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     const auto decoded = RequestSerializer{}.Deserialize(readStage.request);
     Require(empty(decoded.request.shader) && empty(decoded.request.graphics->linkedPrograms.front().binary),
         "deserialized portable stage contains a shader binary or its addresses");
+    Require(decoded.request.graphics->draw.indexAddress == 0 &&
+        decoded.request.graphics->draw.indexCount == 24 &&
+        decoded.request.graphics->draw.indexElementBytes == 2 &&
+        decoded.request.graphics->draw.instanceCount == 3,
+        "portable stage retained draw indexAddress or altered draw parameters");
     const auto builtInDecoded = RequestSerializer{}.Deserialize(loaded.portableStages.back().request);
     Require(empty(builtInDecoded.request.shader), "deserialized built-in binary was embedded");
+
+    auto registeredLinked = linked;
+    registeredLinked.front().source = PortableShaderSource::Registered;
+    registeredLinked.front().digest = ShaderCodeSha256(fragmentWords);
+    registeredLinked.front().guestAbi = ShaderCodeSha256(std::array{17u});
+    const auto registeredStage = MakePortableStageInput(request, primary, registeredLinked, false);
+    const auto registeredPath = path.parent_path() / "portable-registered-link";
+    Require(AppendPortableStageInput(registeredPath, registeredStage), "registered linked stage was not appended");
+    const auto withLink = ReadPipelineInputs(registeredPath);
+    Require(withLink.headerValid && withLink.skipped.empty() && withLink.portableStages.size() == 1 &&
+        withLink.portableStages.front().linkedShaders.front().guestAbi == registeredLinked.front().guestAbi,
+        "registered linked stage did not preserve guestAbi in round trip");
+
+    auto badBuiltinLink = linked;
+    badBuiltinLink.front().guestAbi = ShaderCodeSha256(std::array{23u});
+    RequireRejected([&] { static_cast<void>(MakePortableStageInput(request, primary, badBuiltinLink, false)); },
+        "built-in linked shader with non-zero guestAbi was accepted");
 
     primary.binary.codeAddress += 0x1000;
     primary.binary.headerAddress += 0x2000;
@@ -265,6 +320,38 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     Require(resolvedBuiltin.Ok() && resolvedBuiltin.request->request.shader.codeAddress == relocated.binary.codeAddress,
         "built-in reference did not resolve");
 
+    auto relocatedWithAbi = relocated;
+    relocatedWithAbi.guestAbi = ShaderCodeSha256(std::array{29u});
+    const std::array relocatedAbiPtrs{&relocatedWithAbi};
+    Require(ResolvePortableStageInput(readStage, &primary, relocatedAbiPtrs, target, false).Ok(),
+        "built-in linked shader did not use tag-based matching when local guestAbi was non-zero");
+
+    const std::array registeredPtrs{&registeredLinked.front()};
+    Require(ResolvePortableStageInput(withLink.portableStages.front(), &primary, registeredPtrs, target, false).Ok(),
+        "registered link with matching ABI failed to resolve");
+    auto mutatedLinkedAbi = registeredLinked;
+    mutatedLinkedAbi.front().guestAbi[0] ^= 1;
+    const std::array wrongLinkPtrs{&mutatedLinkedAbi.front()};
+    Require(ResolvePortableStageInput(withLink.portableStages.front(), &primary, wrongLinkPtrs, target, false).status ==
+            PortableResolveStatus::AbiMismatch,
+        "registered link with changed ABI did not report AbiMismatch");
+    {
+        auto originalPrimary = primary;
+        originalPrimary.binary = vertex;
+        Require(MakePortableStageInput(request, originalPrimary, mutatedLinkedAbi, false).id != registeredStage.id,
+            "changing a registered link ABI did not change the portable stage ID");
+    }
+
+    auto dirtyBuiltinRef = readStage;
+    dirtyBuiltinRef.linkedShaders.front().guestAbi[0] = 1;
+    Require(resolve(dirtyBuiltinRef).status == PortableResolveStatus::InvalidRecord,
+        "built-in linked ref with non-zero guestAbi resolved");
+
+    auto staleBuiltinOffset = builtIn;
+    staleBuiltinOffset.entryOffset = 4;
+    Require(ResolvePortableStageInput(staleBuiltinOffset, &relocated, {}, target, false).status == PortableResolveStatus::InvalidRecord,
+        "mutated stage entryOffset resolved under old ID");
+
     Require(ResolvePortableStageInput(readStage, nullptr, linkedPtrs, target, false).status == PortableResolveStatus::MissingShader,
         "missing primary stage shader did not report MissingShader");
     const std::array nullLinked{static_cast<const PortableLocalShader*>(nullptr)};
@@ -288,6 +375,13 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     auto wrongSource = readStage;
     wrongSource.linkedShaders.front().shaderSource = PortableShaderSource::StencilCopy;
     Require(resolve(wrongSource).status == PortableResolveStatus::ShaderMismatch, "incompatible linked source did not report ShaderMismatch");
+
+    auto withIndexAddress = decoded.request;
+    withIndexAddress.graphics->draw.indexAddress = 0x2468ace000ull;
+    auto dirtyDraw = readStage;
+    dirtyDraw.request = RequestSerializer{}.Serialize(withIndexAddress);
+    Require(resolve(dirtyDraw).status == PortableResolveStatus::InvalidRecord,
+        "portable stage with non-zero draw indexAddress resolved");
 
     auto withCode = decoded.request;
     withCode.graphics->linkedPrograms = programs;
@@ -320,6 +414,9 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
         const auto absent = [&](std::span<const std::byte> sequence) {
             return bytes.find({reinterpret_cast<const char*>(sequence.data()), sequence.size()}) == std::string_view::npos;
         };
+        const std::uint64_t drawIndexAddress = 0x123456000ull;
+        Require(absent(std::as_bytes(std::span(&drawIndexAddress, 1))),
+            "portable stage stored the draw index address");
         for (const auto& binary : {vertex, fragment, entry, linkedEntry}) {
             Require(absent(std::as_bytes(binary.code)) && absent(binary.header) &&
                 absent(std::as_bytes(std::span(&binary.codeAddress, 1))) && absent(std::as_bytes(std::span(&binary.headerAddress, 1))),
@@ -469,6 +566,15 @@ void CheckPortableOutput(const std::filesystem::path& directory) {
     Require(rejected.records == 2 && rejected.portableCompute.empty() && rejected.portableStages.empty() &&
         rejected.skipped.size() == 2 && rejected.skipped.contains("unreadable: malformed portable compute output") &&
         rejected.skipped.contains("unreadable: malformed portable stage output"), "a malformed output was accepted");
+    Require(AppendPortableComputeInput(bad, outputCompute) && AppendPortableStageInput(bad, outputStage),
+        "an unreadable existing record blocked appending a valid portable record");
+    Require(!AppendPortableComputeInput(bad, outputCompute) && !AppendPortableStageInput(bad, outputStage),
+        "a valid portable record was appended twice beside an unreadable record");
+    const auto recovered = ReadPipelineInputs(bad);
+    Require(recovered.records == 4 && recovered.portableCompute.size() == 1 && recovered.portableStages.size() == 1 &&
+        recovered.skipped.size() == 2 && recovered.skipped.contains("unreadable: malformed portable compute output") &&
+        recovered.skipped.contains("unreadable: malformed portable stage output"),
+        "appended valid portable records did not load beside unreadable records");
 
     auto unknown = computeFields(RawField(computeOutput));
     unknown.emplace_back(99u, std::vector<std::byte>(8));
@@ -478,7 +584,7 @@ void CheckPortableOutput(const std::filesystem::path& directory) {
     Require(unknownRead.portableCompute.empty() && unknownRead.skipped.contains("incompatible: unknown field 99"),
         "an unknown field was accepted beside the output");
 
-    GraphicsPipelineRecipe graphics;
+    GraphicsPipelineRecipe graphics{};
     graphics.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}, {ShaderStage::Fragment, {333, 444}, 128, false}};
     graphics.state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     const PipelineInputId canonical = outputStage.id;
@@ -527,6 +633,86 @@ void CheckReservedKindsRejected(const std::filesystem::path& path) {
     }
 }
 
+void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
+    using namespace ShaderRecompiler;
+    const std::array code{0xc2bcac0cu, 0xd31f0ab8u, 0x219b32eau, 0xa0eb3a81u, 0xbf810000u};
+    const std::string header = "registered-guest-header";
+    const auto headerBytes = std::as_bytes(std::span(header));
+    const ShaderBinary computeBinary{ShaderStage::Compute, 0x3000, code, 0x5000, headerBytes};
+    const auto abi = ShaderCodeSha256(std::array{31u});
+    RecompileRequest computeRequest{};
+    computeRequest.shader = computeBinary;
+    computeRequest.context.waveSize = 64;
+    computeRequest.context.compute.emplace();
+    const auto computeA = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false);
+    const auto computeB = MakePortableComputeInput(computeRequest, computeBinary, abi, false, false);
+
+    const std::array vertexWords{0xb4f3a24du, 0x738c31aeu, 0xe0a81b42u, 0xd927612au, 0xbf810000u};
+    const std::array fragmentWords{0x1c741736u, 0xefb82cbdu, 0x9adf810eu, 0x8ba55fa1u, 0xbf810000u};
+    const std::string vertexHeader = "registered-vertex-header";
+    const std::string fragmentHeader = "built-in-fragment-header";
+    const ShaderBinary vertex{ShaderStage::Vertex, 0x10000, vertexWords, 0x20000, std::as_bytes(std::span(vertexHeader))};
+    const ShaderBinary fragment{ShaderStage::Fragment, 0x30000, fragmentWords, 0x40000, std::as_bytes(std::span(fragmentHeader))};
+    const PortableLocalShader primary{vertex, PortableShaderSource::Registered, ShaderCodeSha256(vertexWords), abi};
+    const PortableLocalShader builtInShader{fragment, PortableShaderSource::NullPixel, {}, {}};
+    RecompileRequest stageRequest{};
+    stageRequest.shader = vertex;
+    stageRequest.context.waveSize = 32;
+    stageRequest.target.fixedPushSlots = true;
+    stageRequest.graphics.emplace();
+    const auto stage = MakePortableStageInput(stageRequest, primary, {}, false);
+    auto builtInRequest = stageRequest;
+    builtInRequest.shader = fragment;
+    const auto builtIn = MakePortableStageInput(builtInRequest, builtInShader, {}, false);
+
+    GraphicsPipelineRecipe graphics{};
+    graphics.stages = {{ShaderStage::Vertex, {111, 222}, 0, false}, {ShaderStage::Fragment, {333, 444}, 128, false}};
+    graphics.state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    const std::array refs{PortableGraphicsStageRef{stage.stage, stage.id, 0}, PortableGraphicsStageRef{builtIn.stage, builtIn.id, 128}};
+    const auto recipe = MakePortableGraphicsRecipe(graphics, refs);
+
+    const auto batchPath = directory / "portable-batch";
+    const std::array firstCompute{computeA, computeA, computeB};
+    const std::array firstStages{stage, stage, builtIn};
+    const std::array firstGraphics{recipe, recipe};
+    Require(AppendPortableInputs(batchPath, firstCompute, firstStages, firstGraphics) == 5,
+        "batch append added the wrong count of unique portable records");
+    Require(AppendPortableInputs(batchPath, firstCompute, firstStages, firstGraphics) == 0,
+        "batch append duplicated already-present portable records");
+    const auto loadedBatch = ReadPipelineInputs(batchPath);
+    Require(loadedBatch.headerValid && loadedBatch.records == 5 && loadedBatch.skipped.empty() &&
+        loadedBatch.portableCompute.size() == 2 && loadedBatch.portableStages.size() == 2 &&
+        loadedBatch.portableGraphics.size() == 1,
+        "batch appended portable records did not round trip");
+
+    std::vector<std::vector<std::byte>> records;
+    records.reserve(9);
+    {
+        std::vector<std::byte> largeMemory(std::size_t{45} << 20u, std::byte{0});
+        for (unsigned i = 0; i < 8; ++i) {
+            largeMemory[0] = static_cast<std::byte>(i);
+            const std::array regions{MemoryRegion{0x7000, largeMemory}};
+            computeRequest.context.memory = regions;
+            const auto entry = MakePortableComputeInput(computeRequest, computeBinary, abi, true, false);
+            records.push_back(EncodePortableComputeInput(entry));
+        }
+    }
+    PipelineInputRequest legacyRequest{};
+    legacyRequest.request.assign(std::size_t{40} << 20u, 'L');
+    legacyRequest.id = PipelineRequestInputId(legacyRequest);
+    records.push_back(EncodePipelineInputRequest(legacyRequest));
+    const auto budgetPath = directory / "portable-budget";
+    WriteRecords(budgetPath, records);
+    records.clear();
+    const auto budgeted = ReadPipelineInputs(budgetPath);
+    Require(budgeted.headerValid && budgeted.records == 9 && budgeted.requests.size() == 1 &&
+        budgeted.requests.front().id == legacyRequest.id && budgeted.portableCompute.size() == 7 &&
+        budgeted.skipped.size() == 1 &&
+        budgeted.skipped.contains("unreadable: decoded pipeline input requests exceed 512 MiB") &&
+        budgeted.skipped.at("unreadable: decoded pipeline input requests exceed 512 MiB") == 1,
+        "portable records displaced a legacy request under the 512 MiB budget");
+}
+
 }
 
 int main() try {
@@ -540,7 +726,7 @@ int main() try {
         }
     } cleanup{root};
     const auto file = root / "pipeline-inputs";
-    PipelineInputRequest request;
+    PipelineInputRequest request{};
     request.request = "translation request fixture";
     request.switches = {{"APS5_FIXTURE", "1"}};
     request.target = {{"subgroupSize", 32}};
@@ -615,6 +801,7 @@ int main() try {
     CheckPortableGraphics(root / "portable-graphics");
     CheckPortableOutput(root);
     CheckReservedKindsRejected(root / "reserved-kinds");
+    CheckPortableBatchAndBudget(root);
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
