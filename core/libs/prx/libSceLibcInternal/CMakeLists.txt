@@ -1071,7 +1071,7 @@ endif()
 
 target_sources(libSceLibcInternal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Sigvec.cpp)
 
-if(BUILD_TESTING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+if(BUILD_TESTING)
     add_test_executable(guest_sigvec_modules_tests
         ${LIBS_INCLUDE_DIR}/tests/GuestSigvecModules.cpp
         ${LIBS_INCLUDE_DIR}/nid/src/NidCompute.cpp

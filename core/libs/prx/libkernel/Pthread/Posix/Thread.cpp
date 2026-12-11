@@ -316,13 +316,9 @@ static std::unique_lock<std::mutex> SchedTarget(int pid, Pthread& thread, const 
         thread = scePthreadSelf();
         return LockLiveGuestThread(thread);
     }
-#ifndef __APPLE__
     auto lock = LockMainGuestThread_nid_no_patch(thread);
     if (lock.owns_lock()) return lock;
     throw std::runtime_error(std::string(function) + ": the own pid selects the main thread, which has not called scePthreadSelf or has exited");
-#else
-    throw std::runtime_error(std::string(function) + ": the own pid selects the guest main thread, which is not identified on macOS");
-#endif
 }
 
 static int SchedFailure(int error) {
@@ -480,10 +476,7 @@ const RegisterPthreadOnLoad gRegisterPthread;
 }
 
 int APS5_VABI pthread_rename_np_nid_postfix(Pthread thread, const char* name) {
-    if (!thread || !name) return PosixThread::ToErrno(scePthreadRename(thread, name));
-    std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(name, 32, copy)) return error;
-    return PosixThread::ToErrno(scePthreadRename(thread, copy.c_str()));
+    return PosixThread::ToErrno(scePthreadRename(thread, name));
 }
 
 int APS5_VABI pthread_getname_np_nid_postfix(Pthread thread, char* name) {
