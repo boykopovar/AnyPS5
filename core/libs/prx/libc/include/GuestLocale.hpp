@@ -4,11 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <string>
 #include "general/VabiMacros.hpp"
 
 struct GuestTm;
 
 namespace GuestLocale {
+
+std::string FormatTimeConversion(const GuestTm& time, const char* format, char conversion);
 
 struct LocinfoStorage {
     alignas(std::uint64_t) unsigned char bytes[64];
@@ -64,6 +67,87 @@ struct LibcxxLocale {
 };
 
 static_assert(sizeof(LibcxxLocale) == 0x8);
+
+using LibcxxIosCallback = void (APS5_VABI*)(int event, void* stream, int index);
+
+struct LibcxxIosBase {
+    const void* vtable;
+    std::uint32_t flags;
+    std::int64_t precision;
+    std::int64_t width;
+    std::uint32_t state;
+    std::uint32_t exceptions;
+    void* buffer;
+    LibcxxLocale locale;
+    const LibcxxIosCallback* callbacks;
+    const int* callbackIndexes;
+    std::uint64_t callbackCount;
+    std::uint64_t callbackCapacity;
+    void* integers;
+    std::uint64_t integerCount;
+    std::uint64_t integerCapacity;
+    void* pointers;
+    std::uint64_t pointerCount;
+    std::uint64_t pointerCapacity;
+};
+
+static_assert(offsetof(LibcxxIosBase, precision) == 0x10);
+static_assert(offsetof(LibcxxIosBase, state) == 0x20);
+static_assert(offsetof(LibcxxIosBase, buffer) == 0x28);
+static_assert(offsetof(LibcxxIosBase, locale) == 0x30);
+static_assert(offsetof(LibcxxIosBase, callbackCount) == 0x48);
+static_assert(offsetof(LibcxxIosBase, integers) == 0x58);
+static_assert(offsetof(LibcxxIosBase, pointers) == 0x70);
+static_assert(sizeof(LibcxxIosBase) == 0x88);
+
+struct LibcxxStreambuf;
+
+struct LibcxxStreambufVtable {
+    std::uintptr_t beforeSync[6];
+    int (APS5_VABI* sync)(LibcxxStreambuf*);
+    std::uintptr_t beforeXsputn[5];
+    std::int64_t (APS5_VABI* xsputn)(LibcxxStreambuf*, const char*, std::int64_t);
+    int (APS5_VABI* overflow)(LibcxxStreambuf*, int);
+};
+
+static_assert(offsetof(LibcxxStreambufVtable, sync) == 0x30);
+static_assert(offsetof(LibcxxStreambufVtable, xsputn) == 0x60);
+static_assert(offsetof(LibcxxStreambufVtable, overflow) == 0x68);
+
+struct LibcxxStreambuf {
+    const LibcxxStreambufVtable* vtable;
+    LibcxxLocale locale;
+    char* getStart;
+    char* getCurrent;
+    char* getEnd;
+    char* putStart;
+    char* putCurrent;
+    char* putEnd;
+};
+
+static_assert(offsetof(LibcxxStreambuf, putCurrent) == 0x30);
+static_assert(offsetof(LibcxxStreambuf, putEnd) == 0x38);
+static_assert(sizeof(LibcxxStreambuf) == 0x40);
+
+template <typename TValue>
+using LibcxxPutMethod = LibcxxStreambuf* (APS5_VABI*)(const LibcxxFacet*, LibcxxStreambuf*, LibcxxIosBase*, char, TValue);
+
+struct LibcxxNumPutVtable {
+    LibcxxFacetVtable facet;
+    LibcxxPutMethod<bool> putBool;
+    LibcxxPutMethod<std::int64_t> putLong;
+    LibcxxPutMethod<std::int64_t> putLongLong;
+    LibcxxPutMethod<std::uint64_t> putUnsignedLong;
+    LibcxxPutMethod<std::uint64_t> putUnsignedLongLong;
+    LibcxxPutMethod<double> putDouble;
+    LibcxxPutMethod<long double> putLongDouble;
+    LibcxxPutMethod<const void*> putPointer;
+};
+
+static_assert(offsetof(LibcxxNumPutVtable, putBool) == 0x18);
+static_assert(offsetof(LibcxxNumPutVtable, putUnsignedLong) == 0x30);
+static_assert(offsetof(LibcxxNumPutVtable, putPointer) == 0x50);
+static_assert(sizeof(LibcxxNumPutVtable) == 0x58);
 
 struct CtypeFacet {
     Facet base;
@@ -469,6 +553,8 @@ extern "C" GuestLocale::OutputIterator LibcRepeatCharacter_nid_no_patch(GuestLoc
 extern "C" GuestLocale::OutputIterator LibcNumPutInteger_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count);
 extern "C" GuestLocale::OutputIterator LibcNumPutFloat_nid_no_patch(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count);
 extern "C" GuestLocale::OutputIterator LibcTimePutDoPut_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const GuestTm* time, char format, char modifier);
+extern "C" GuestLocale::LibcxxFacet* LibcxxNumPutFacet_nid_no_patch();
+extern "C" GuestLocale::LibcxxFacet* LibcxxProvidedFacet_nid_no_patch(const GuestLocale::LibcxxLocale* locale, GuestLocale::LibcxxLocaleId* id);
 extern "C" GuestLocale::String* LibcAssignCString_nid_no_patch(GuestLocale::String* result, const char* source);
 extern "C" GuestLocale::String* LibcAssignWideCString_nid_no_patch(GuestLocale::String* result, const std::uint16_t* source);
 extern "C" void LibcReleaseStringStorage_nid_no_patch(GuestLocale::String* value);

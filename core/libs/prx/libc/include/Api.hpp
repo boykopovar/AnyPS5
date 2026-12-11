@@ -2237,6 +2237,10 @@ extern GuestLocale::LibcxxLocaleId _ZNSt3__18messagesIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
+extern GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
+void* APS5_VABI _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC__nid_postfix(
+    const GuestLocale::LibcxxFacet* self, void* output, void* stream, char fill, const GuestTm* time,
+    const char* first, const char* last);
 void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(GuestLocale::LibcxxLocale* self);
 void APS5_VABI _ZNSt3__16localeC1ERKS0__nid_postfix(GuestLocale::LibcxxLocale* self, const GuestLocale::LibcxxLocale* other);
 void APS5_VABI _ZNSt3__16localeD1Ev_nid_postfix(GuestLocale::LibcxxLocale* self);

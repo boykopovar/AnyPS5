@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/LibcxxIosInit.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -158,7 +159,6 @@ GuestLocale::LibcxxLocaleId* const classicIds[] {
     &_ZNSt3__18messagesIcE2idE_nid_postfix,
     &_ZNSt3__18numpunctIcE2idE_nid_postfix,
     &_ZNSt3__18numpunctIwE2idE_nid_postfix,
-    &_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
 };
 
 GuestLocale::LibcxxLocaleId guestFacetId {};
@@ -187,6 +187,120 @@ void CheckClassic() {
     }
     REQUIRE(!HasFacet(classic, guestFacetId));
     RequireBadCast(classic, guestFacetId);
+}
+
+struct TimeOutput {
+    const void* methods;
+    std::byte prefix[0x28];
+    char* current;
+    char* end;
+};
+
+int APS5_VABI RejectOverflow(void*, int) { return -1; }
+
+char APS5_VABI NarrowMarker(const GuestLocale::LibcxxFacet*, char value, char) {
+    return value == '@' ? '%' : value;
+}
+
+struct RecordingTimePut {
+    GuestLocale::LibcxxFacet base;
+    char calls[4]{};
+    std::size_t count{};
+};
+
+void* APS5_VABI RecordTimePut(const GuestLocale::LibcxxFacet* self, void* output, void*, char,
+                             const GuestTm*, char conversion, char modifier) {
+    auto& recording = *const_cast<RecordingTimePut*>(reinterpret_cast<const RecordingTimePut*>(self));
+    REQUIRE(recording.count + 2 <= sizeof(recording.calls));
+    recording.calls[recording.count++] = modifier;
+    recording.calls[recording.count++] = conversion;
+    return output;
+}
+
+void CheckTimePut() {
+    const auto put = _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC__nid_postfix;
+    const auto* const facet = UseFacet(Classic(), _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+    const auto* const addressPoint = reinterpret_cast<const std::byte*>(facet->vtable);
+    const LibcException::TypeRecord* type;
+    std::memcpy(&type, addressPoint - sizeof(void*), sizeof(type));
+    REQUIRE(type != nullptr && type->base == &_ZTINSt3__16locale5facetE_nid_postfix);
+    REQUIRE(std::strcmp(type->name, "NSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE") == 0);
+    const struct {
+        std::uintptr_t beforeOverflow[13];
+        int (APS5_VABI* overflow)(void*, int);
+    } methods{{}, RejectOverflow};
+    char text[256]{};
+    TimeOutput output{&methods, {}, text, text + sizeof(text)};
+    alignas(void*) std::byte stream[0x98]{};
+    _ZNSt3__18ios_base4initEPv_nid_postfix(stream, &output);
+    const GuestTm time{.tm_mday = 7, .tm_mon = 3, .tm_year = 126};
+    const auto format = [&](std::string_view pattern, void* target) {
+        return put(facet, target, stream, ' ', &time, pattern.data(), pattern.data() + pattern.size());
+    };
+    REQUIRE(format("date %Y-%m-%Od %% %", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "date 2026-04-07 % %"));
+    REQUIRE(format("%E", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "date 2026-04-07 % %%E"));
+
+    const struct {
+        GuestLocale::LibcxxFacetVtable facet;
+        decltype(&RecordTimePut) put;
+    } recordingMethods{guestFacetVtable, RecordTimePut};
+    RecordingTimePut recording{{&recordingMethods.facet, 0}};
+    constexpr std::string_view modifiers = "%Od%EY";
+    REQUIRE(put(&recording.base, &output, stream, ' ', &time, modifiers.data(), modifiers.data() + modifiers.size()) == &output);
+    REQUIRE((std::string_view{recording.calls, recording.count} == "OdEY"));
+
+    output.end = output.current + 1;
+    REQUIRE(format("XY%Y", &output) == nullptr);
+    REQUIRE(output.current == output.end && output.end[-1] == 'X');
+    REQUIRE(format("%m", nullptr) == nullptr);
+
+    REQUIRE(setenv_nid_postfix("TZ", "UTC0", 1) == 0);
+    output.current = text;
+    output.end = text + sizeof(text);
+    REQUIRE(format("[%Z]", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "[UTC]"));
+    REQUIRE(setenv_nid_postfix("TZ", "EST5", 1) == 0);
+    output.current = text;
+    REQUIRE(format("%Y", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "2026"));
+    REQUIRE(std::strcmp(std::getenv("TZ"), "UTC0") == 0);
+    REQUIRE(format("%Z", nullptr) == nullptr);
+    REQUIRE(std::strcmp(std::getenv("TZ"), "UTC0") == 0);
+
+#ifdef __GLIBC__
+    const std::string longName(128, 'A');
+    REQUIRE(setenv_nid_postfix("TZ", (longName + "0").c_str(), 1) == 0);
+    output.current = text;
+    REQUIRE(format("[%Z]", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "[" + longName + "]"));
+#endif
+
+    const struct {
+        GuestLocale::LibcxxFacetVtable facet;
+        std::uintptr_t beforeNarrow[6];
+        char (APS5_VABI* narrow)(const GuestLocale::LibcxxFacet*, char, char);
+    } ctypeMethods{guestFacetVtable, {}, NarrowMarker};
+    GuestLocale::LibcxxFacet ctype{&ctypeMethods.facet, 0};
+    auto custom = Install(Classic(), &ctype, _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__15ctypeIcE2idE_nid_postfix));
+    GuestLibcxxLocale previous{};
+    _ZNSt3__18ios_base5imbueERKNS_6localeE_nid_postfix(&previous, stream, &custom);
+    Destroy(previous);
+    Destroy(custom);
+    output.current = text;
+    output.end = text + sizeof(text);
+    REQUIRE(format("@m", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "04"));
+
+    for (const char modifier : {'E', 'O'}) {
+        char overlapping[]{'[', '%', modifier, '-', ']'};
+        output.current = overlapping + 2;
+        output.end = overlapping + 4;
+        REQUIRE(format(std::string_view{overlapping + 1, 2}, &output) == &output);
+        REQUIRE((std::string_view{overlapping, sizeof(overlapping)} == "[%%%]"));
+    }
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(stream);
 }
 
 void CheckClassicCtype() {
@@ -324,15 +438,21 @@ void CheckInstalledFacet() {
 void CheckStandardSlotReplacement() {
     GuestLocale::LibcxxFacet facet = MakeGuestFacet();
     auto& ctypeId = _ZNSt3__15ctypeIcE2idE_nid_postfix;
+    auto& numPutId = _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
     const auto* classicFacet = UseFacet(Classic(), ctypeId);
+    const auto* classicNumPut = UseFacet(Classic(), numPutId);
+    const std::int64_t numPutOwners = classicNumPut->sharedOwners;
     GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&ctypeId));
     REQUIRE(UseFacet(installed, ctypeId) == &facet);
     REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
+    REQUIRE(UseFacet(installed, numPutId) == classicNumPut);
+    REQUIRE(classicNumPut->sharedOwners == numPutOwners);
     RequireUnprovided(installed, _ZNSt3__18numpunctIcE2idE_nid_postfix);
     const int before = zeroSharedCalls;
     Destroy(installed);
     REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
     REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
+    REQUIRE(classicNumPut->sharedOwners == numPutOwners);
 }
 
 void CheckNullFacetShares() {
@@ -443,6 +563,7 @@ void CheckInvalid() {
 
 int main() {
     CheckClassic();
+    CheckTimePut();
     CheckClassicCtype();
     CheckDefaultCopyAssign();
     CheckInstalledFacet();
