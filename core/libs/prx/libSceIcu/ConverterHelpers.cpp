@@ -217,17 +217,19 @@ std::int32_t APS5_VABI ucnv_flushCache_nid_postfix() {
 }
 
 UConverter* APS5_VABI u_getDefaultConverter_nid_postfix(std::int32_t* errorCode) {
-    if (!errorCode) APS5_INVALID_ARG_EX;
     std::int32_t incoming = 0;
-    if (!GuestCopyIn_nid_no_patch(&incoming, errorCode, sizeof(incoming))) NotImplemented_nid_no_patch(__func__);
+    const int savedErrno = errno;
+    const bool readable = errorCode && GuestCopyIn_nid_no_patch(&incoming, errorCode, sizeof(incoming));
+    errno = savedErrno;
     const std::int32_t entered = incoming < U_ERROR_WARNING_START ? 0 : incoming;
-    auto status = static_cast<UErrorCode>(entered);
+    auto status = readable ? static_cast<UErrorCode>(entered) : U_ILLEGAL_ARGUMENT_ERROR;
 
     const std::lock_guard lock(DefaultConverterMutex);
     std::unique_ptr<UConverter, decltype(&u_releaseDefaultConverter)> converter(
         u_getDefaultConverter(&status), u_releaseDefaultConverter);
+    if (!readable && !converter) GuestFault_nid_no_patch(__func__);
     const auto outgoing = static_cast<std::int32_t>(status);
-    if (outgoing != entered) CopyOut(errorCode, &outgoing, sizeof(outgoing), __func__);
+    if (readable && outgoing != entered) CopyOut(errorCode, &outgoing, sizeof(outgoing), __func__);
     if (converter) CheckedOutDefaultConverters.insert(converter.get());
     return converter.release();
 }
