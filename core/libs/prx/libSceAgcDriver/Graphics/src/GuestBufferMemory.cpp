@@ -2458,7 +2458,7 @@ std::uint64_t replacedWithin(const HostImports& state, std::uint64_t base, std::
 }
 
 bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
-    if (state.growthFloor == std::numeric_limits<std::uint64_t>::max() || !retiredPinnedReleased.load(std::memory_order_acquire)) return false;
+    if (state.growthFloor == std::numeric_limits<std::uint64_t>::max() || !retiredPinnedReleased.exchange(false, std::memory_order_acq_rel)) return false;
     const auto budget = effectiveBudget(context, state);
     if (state.growthDue) return true;
     const auto pinned = pinnedTotal(state);
@@ -2476,7 +2476,6 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
         const auto index = leasedIndexContaining(lease, begin);
         if (stepDown && index != lease.size() && lease[index]->address + lease[index]->bytes < run.end && room >= lease[index]->bytes) return true;
     }
-    retiredPinnedReleased.store(false, std::memory_order_release);
     Spaces().releasesWithoutRoom.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
