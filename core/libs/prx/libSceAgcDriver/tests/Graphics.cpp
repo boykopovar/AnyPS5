@@ -13641,7 +13641,16 @@ void sintTargetTests() {
     const auto compressedState = AgcDriver::Graphics::DecodeState(compressedQueue);
     constexpr std::array<std::uint32_t, 3> compressedCode{0xf8001c0fu, 0x00000504u, 0xbf810000u};
     const auto compressedRequest = packedExportRequest(compressedQueue, compressedState, compressedCode);
+    auto floatRequest = compressedRequest;
+    floatRequest.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequest));
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequest)); }, "signed integer");
+    constexpr std::array<std::uint32_t, 3> compressedCodeOther{0xf8001c0fu, 0x00000505u, 0xbf810000u};
+    const auto compressedRequestOther = packedExportRequest(compressedQueue, compressedState, compressedCodeOther);
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequestOther)); }, "signed integer");
+    auto floatRequestOther = compressedRequestOther;
+    floatRequestOther.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequestOther));
 }
 
 void unorm10_11_11TargetTests() {

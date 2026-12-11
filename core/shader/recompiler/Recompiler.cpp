@@ -533,6 +533,8 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     // title issues every frame (0x1048947300 at the intro video). APS5_NO_FAILURE_MEMO=1 rebuilds.
     std::exception_ptr planFailure;
     std::unique_ptr<IrProgram> program;
+    std::uint8_t compressedMrtMask = 0;
+    bool compressedMrtKnown = false;
     std::vector<std::shared_ptr<const CompiledVariant>> variants;
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
@@ -1996,7 +1998,41 @@ auto CountedCompile(Compile&& compile) {
     }
 }
 
+unsigned compressedMrtMask(SourceEntry& source, const RecompileRequest& request) {
+    if (source.compressedMrtKnown) return source.compressedMrtMask;
+    const auto derive = [](const IrProgram& program) {
+        unsigned mask = 0;
+        for (const auto& exp : program.Metadata().exportInfo) {
+            if (exp.kind == ExportTargetKind::Mrt && exp.compr && exp.index < 8u) mask |= 1u << exp.index;
+        }
+        return mask;
+    };
+    unsigned mask = 0;
+    if (source.program != nullptr) {
+        mask = derive(*source.program);
+    } else {
+        const auto program = PrepareResourceProgram(request);
+        mask = derive(program);
+    }
+    source.compressedMrtMask = static_cast<std::uint8_t>(mask);
+    source.compressedMrtKnown = true;
+    return mask;
+}
+
+void validateCompressedSIntExports(SourceEntry& source, const RecompileRequest& request) {
+    if (!request.context.pixel) return;
+    const auto& packings = request.context.pixel->targetExportPacking;
+    if (std::ranges::none_of(packings, [](ColorExportPacking packing) { return packing == ColorExportPacking::Sint; })) return;
+    const auto mask = compressedMrtMask(source, request);
+    for (std::uint32_t i = 0; i < packings.size(); ++i) {
+        if (((mask >> i) & 1u) != 0u && packings[i] == ColorExportPacking::Sint) {
+            throw std::runtime_error("ShaderRecompiler: a compressed export into a signed integer color target is unsupported");
+        }
+    }
+}
+
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
+    validateCompressedSIntExports(source, request);
     if (source.nanSpeculated) MarkNanSpeculationApplied(request.shader.codeAddress);
     for (const auto& candidate : source.variants) {
         if (sameLayout(candidate->layout, request.layout)) {
@@ -3009,6 +3045,10 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
 std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle) {
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    {
+        std::lock_guard lock(handle.source->mutex);
+        validateCompressedSIntExports(*handle.source, request);
+    }
     requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
