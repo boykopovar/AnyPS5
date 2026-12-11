@@ -4,9 +4,20 @@
 
 The page also shows a dated estimate of library progress after combining open pull requests against `main`. [`tools/progress_prs.py`](../../tools/progress_prs.py) fetches each open head by the commit GitHub lists for it, not by its `refs/pull/<number>/head` ref, which GitHub does not publish for every open pull request, applies declared dependencies first, and combines them in a temporary Git history. A head commit the server does not have, a conflict or an unresolved dependency excludes that pull request and any dependent changes. Identical changes are present once in the resulting source tree, and the existing name-based progress scanner counts each function once. Pull requests that do not change the measured source can be included without changing the percentage. If the GitHub query or virtual integration fails, the estimate is marked unavailable and the current progress remains visible. The Pages workflow refreshes the estimate daily, on relevant pushes, and when run manually. This figure is a source-count scenario, not a claim that all pull requests will merge or that the emulator is compatible with more titles.
 
+To include the estimate in a local build of the page, write it first and pass it to the site build. The Pages workflow runs the same two commands, and also passes `--require-shader-source` and writes into `build-wasm/web`:
+
+```sh
+python3 tools/progress_prs.py --output open-pr-progress.json
+python3 tools/progress.py --open-pr-estimate open-pr-progress.json /tmp/anyps5-progress
+```
+
+`progress_prs.py` reads the open pull requests of `--repo` (`GITHUB_REPOSITORY`, else `boykopovar/AnyPS5`) and fetches their heads into the `--root` checkout, this repository by default. Like `tools/pr_overlap.py`, it lists them through the GitHub CLI and combines them with `git merge-tree --write-tree`, so `gh` must be on `PATH` and signed in (`gh auth login`) or given a `GH_TOKEN`, and Git must be 2.38 or newer. Otherwise it still writes the file, with the estimate marked unavailable and the reason, and the page shows that instead of the estimate. An estimate file that cannot be read or does not validate stops `progress.py` with an error.
+
 ## Library counts
 
 The scanner reads `APS5_VABI` function definitions under `core/libs/prx/<library>/`, excluding `tests` subdirectories and their descendants. Test callbacks do not contribute to library counts. Definitions whose names end in `_nid_no_patch` or `_nid_no_patch_cut` are internal helpers and are not counted, unless an `APS5_EXPORT` in the library exports them under an explicit name. Definitions with internal linkage, in an anonymous namespace (including a namespace nested in one) or declared `static` at namespace scope on the definition or an earlier declaration in the same file, are callbacks passed to the guest by pointer and are not counted either, unless an `APS5_EXPORT` exports them; their unimplemented paths are tracked in [Technical debt](TechnicalDebt.md), not on the page. A definition is pending when its body calls `NotImplemented_nid_no_patch`, directly or through a recognized local stub wrapper or another `APS5_VABI` definition of the same library. A call to another definition follows that function's own classification: it reaches the stub when every definition of that name is pending. Call matching uses complete identifiers and accepts whitespace or comments before `(`. Wrappers that share a name are told apart by overload: a call keeps only the overloads its argument count fits, and drops an overload whose non-const reference or pointer parameter names a type declared in the library that the argument's declared type cannot bind to (an unrelated type, or a different pointer depth). Inheritance and `using` or `typedef` aliases count as related types. An argument whose type is not a plain variable of known declared type, a template or deduced parameter, or a call no overload fits, keeps every candidate. Other definitions are counted as implemented. Braces inside string literals, character literals and comments do not delimit bodies. These counts describe declared functions, not every firmware export, verified ABI compatibility or playable games. Silent behavior and unverified assumptions remain in [Technical debt](TechnicalDebt.md).
+
+A call to `GuestFault_nid_no_patch`, for an input the console module itself faults on, is a throw and does not make a definition pending.
 
 A library with no scanned definitions can include a sibling library's source builder. The scanner recognizes literal `include(${CMAKE_CURRENT_SOURCE_DIR}/../<library>/<file>.cmake)` references, including quoted paths. It does not evaluate arbitrary CMake expressions. It also recognizes a top-level `.cpp` that includes another library's source with `#include "prx/<library>/<file>.cpp"`.
 
@@ -23,6 +34,14 @@ The table's Functions implemented column shows the net change in implemented lib
 Each point in `history.json` keeps the existing `shaders` counts and `shader_metric` (`decoded` for the RDNA2 reference, `legacy` for opcode names). The optional `gfx1013` object has its own `done`, `total` and `percent` fields; an absent profile is omitted rather than counted as zero. The gfx1013 profile appears in JSON, HTML and SVG. With `--csv`, `history.csv` includes `gfx1013_done`, `gfx1013_total` and `gfx1013_percent`, with empty fields for days without that profile. The history cache includes the profile parser and inventory in its counting-rules signature.
 
 The history takes one point per UTC day, at the last commit of the day, and skips commits whose tree lacks the scanned paths. The chart compacts as days accumulate: up to 14 days it labels every day, up to 150 days one label per Monday, beyond that one per month; points are drawn up to 45 days, and every day keeps a hover tooltip, while the table and `history.json` keep every day. Old trees are measured with today's counting rules and instruction lists, so each series is comparable across days but is not what the page showed on that day. The workflow checks out the full history for it.
+
+To regenerate part of a history locally, pass inclusive UTC dates. For example:
+
+```sh
+python3 tools/progress_history.py site --ref main --since 2026-01-01 --until 2026-01-31 --cache progress-cache.json
+```
+
+The cache can be reused across date windows. Use a separate path from the generated reports.
 
 ## Shader recompiler numbers
 
@@ -63,6 +82,10 @@ Implemented definitions are also classified as behaviourally empty when their bo
 - `tools/progress_diff.py <baseline> <candidate>` compares two progress snapshots as JSON: the symbol sets that were added and removed. Coverage is not game compatibility.
   A symbol that changes from a stub to an implementation appears in `todo_names.removed` and `done_names.added`.
   `change_percentage_points` is the candidate percentage minus the baseline percentage.
+  Each group has `presence` set to `added`, `removed` or `both` based on which snapshots contain the group.
+  For example, a library absent from the candidate remains in the diff as `removed` with its removed names.
+  Generate both snapshots with the same `--module` selection, or both from the full tree. With a full baseline and
+  a filtered candidate, excluded libraries appear as removed. Reversing the inputs reports them as added.
 
 ## One library
 

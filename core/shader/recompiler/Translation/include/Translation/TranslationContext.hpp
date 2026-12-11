@@ -17,8 +17,13 @@ public:
 
     void TranslateEmbeddedFetch(const RdnaInstruction& instruction, std::uint32_t attribute, std::uint32_t components);
     void TranslateInstruction(const RdnaInstruction& instruction);
+    void SetSmallComputeSubgroup(bool enabled) { smallComputeSubgroup = enabled; }
     void SetBufferLdsSize(std::uint32_t bytes) { bufferLdsBytes = bytes; }
-    void SetPixelInput(const ShaderPixelInputInfo* info, bool barycentricEnabled) { pixelInput = info; fragmentShaderBarycentricEnabled = barycentricEnabled; }
+    void SetPixelInput(const ShaderPixelInputInfo* info, bool barycentricEnabled, std::uint32_t hostInputs) {
+        pixelInput = info;
+        fragmentShaderBarycentricEnabled = barycentricEnabled;
+        hostInterpolatedInputs = hostInputs;
+    }
     void SetFloatMode(const std::optional<ShaderFloatMode>& mode) {
         declaredFloatMode = mode;
         floatMode = mode;
@@ -106,10 +111,13 @@ private:
     IrU32 packHalf2x16(IrF32 low, IrF32 high, bool nanPayloadUnused = false);
     void write16Bits(const RdnaOperand& operand, IrU32 value);
     void writeF16(const RdnaOperand& operand, IrF32 value, std::initializer_list<IrValue*> sources, IrValue* invalid = nullptr);
+    IrU32 f16ResultBits(IrF32 value, std::initializer_list<IrValue*> sources, IrValue* invalid = nullptr);
     bool directedF16Rounding() const;
     std::uint32_t floatRoundMode(std::uint32_t roundShift) const;
     bool keepsDenormalResults(std::uint32_t keepBit) const;
     IrValue& roundedLimit(std::uint32_t rounding, IrU32 sign, IrValue& away, IrValue& towardZero);
+    IrU32 roundFractF32(IrU32 argument, IrU32 result, std::uint32_t rounding);
+    std::array<IrU32, 2> roundFractF64(const std::array<IrU32, 2>& argument, std::array<IrU32, 2> result, std::uint32_t rounding);
     IrU32 flushF16Bits(IrU32 bits, std::uint32_t keepBit);
     IrU32 flushF16Input(IrU32 bits);
     IrU32 flushF16Result(IrU32 bits);
@@ -123,11 +131,12 @@ private:
     IrF32 flushTinyProduct(IrValue* lhs, IrValue* rhs, IrValue* product, IrValue* addend = nullptr, bool afterRounding = true);
     IrU32 quietNan32(IrU32 bits);
     IrU32 quietNan16(IrU32 bits);
+    IrU32 nanResultF16(IrU32 result, std::initializer_list<IrU32> sources);
     void noteNan(IrValue& condition, IrValue& value, std::uint8_t lanes);
     IrU1 anyHalfNan(IrU32 word);
     IrValue* nanResultF32(std::initializer_list<IrValue*> sources, IrValue* result, IrValue* invalidProduct = nullptr, bool multiplication = false);
     IrValue* propagatedNanResultF32(std::initializer_list<IrValue*> sources, IrValue* result);
-    IrValue& invalidProductF32(IrValue* lhs, IrValue* rhs);
+    IrValue& invalidProductF32(IrValue* lhs, IrValue* rhs, bool flushInputs = false);
     IrValue& invalidOperationF32(std::initializer_list<IrValue*> sources, IrValue& invalidProduct);
     std::array<IrU32, 2> quietNan64(const std::array<IrU32, 2>& bits);
     IrValue& ldexpF64(const std::array<IrU32, 2>& argument, IrValue& exponent);
@@ -135,7 +144,7 @@ private:
     IrU64 readU64(const RdnaOperand& operand);
     std::array<IrU32, 2> readF64Bits(const RdnaOperand& operand);
     std::array<IrU32, 2> flushF64Bits(const std::array<IrU32, 2>& bits, std::uint32_t keepBit);
-    IrValue& flushTinyF64Result(IrOpcode opcode, IrValue& lhs, IrValue& rhs, IrValue* addend, IrValue& result);
+    IrValue& flushTinyF64Result(IrOpcode opcode, IrValue& lhs, IrValue& rhs, IrValue* addend, IrValue& result, std::uint32_t rounding);
     IrValue& nanResultF64(IrValue& lhs, IrValue& rhs, IrValue* addend, IrValue& result);
     IrU64 readF64(const RdnaOperand& operand);
     IrF32 readF16LaneAsF32(const RdnaOperand& operand, bool highLane, bool packed = false, bool nanPayloadUnused = false);
@@ -216,7 +225,9 @@ private:
     bool dsPermuteB32(const RdnaInstruction& inst);
     IrF32 selectF32(IrU1 condition, IrF32 trueValue, IrF32 falseValue);
     IrU32 orderF16Bits(const IrU32& bits);
-    IrU32 minMaxF16Bits(bool maxValue, IrU32 lhs, IrU32 rhs);
+    IrU32 minKeyF16Bits(const IrU32& bits);
+    IrU32 maxKeyF16Bits(const IrU32& bits);
+    IrU32 minMaxF16Pair(bool maxValue, const IrU32& lhs, const IrU32& rhs);
     IrU32 convertF32ToU32Saturated(IrF32 value, float upperBound, float safeUpper, std::uint32_t highResult);
     IrU32 convertF32ToI32Saturated(IrF32 value, float lowerBound, float upperBound, float safeUpper, std::uint32_t lowerResult, std::uint32_t upperResult);
     IrU32 convertFlooredF32ToI32(IrF32 source, IrF32 floored);
@@ -263,8 +274,10 @@ private:
     bool float16Binary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse);
     bool float16Ternary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix);
     bool float16Native(const RdnaInstruction& inst, IrOpcode opcode, const RdnaOperand& lhsOperand, const RdnaOperand& rhsOperand);
+    IrU32 float16BinaryNan(const RdnaInstruction& inst, IrOpcode opcode, bool reverse, IrU32 result);
     bool float16NativeFma(const RdnaInstruction& inst, bool accumulator);
     IrF32 fmaF16RoundedToOdd(IrF32 lhs, IrF32 rhs, IrF32 addend);
+    IrF32 directedF16Result(IrOpcode opcode, const IrF32& lhs, const IrF32& rhs, const IrF32* addend);
     IrF32 floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnary(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode);
@@ -425,11 +438,14 @@ private:
     bool flushesInHardware(const RdnaInstruction& inst) const;
     bool emitInterpolation(const RdnaInstruction& inst);
     bool emitMemory(const RdnaInstruction& inst);
+    [[nodiscard]] bool hostInterpolated(std::uint32_t input) const { return !fragmentShaderBarycentricEnabled || (input < 32u && (hostInterpolatedInputs >> input & 1u) != 0u); }
 
     std::uint32_t bufferLdsBytes = 0u;
     IrProgram& program;
     const ShaderPixelInputInfo* pixelInput = nullptr;
+    bool smallComputeSubgroup = false;
     bool fragmentShaderBarycentricEnabled = false;
+    std::uint32_t hostInterpolatedInputs = 0;
     std::optional<ShaderFloatMode> floatMode;
     std::optional<ShaderFloatMode> declaredFloatMode;
     RoundingState rounding;

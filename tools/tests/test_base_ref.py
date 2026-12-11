@@ -1,12 +1,27 @@
+import contextlib
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import base_ref
+
+
+@contextlib.contextmanager
+def c_locale():
+    saved = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "C"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = saved
 
 
 class BaseRefTests(unittest.TestCase):
@@ -68,7 +83,7 @@ class BaseRefTests(unittest.TestCase):
         outside = self.repo / "outside"
         outside.mkdir()
         (outside / ".git").write_text("invalid gitdir\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+        with c_locale(), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
             base_ref.resolve(outside)
 
     def test_no_base_branch_names_every_candidate(self):
@@ -77,6 +92,27 @@ class BaseRefTests(unittest.TestCase):
             base_ref.resolve(self.repo)
         for candidate in base_ref.CANDIDATES:
             self.assertIn(candidate, str(caught.exception))
+
+
+class ResolveTests(unittest.TestCase):
+    def make_repo(self, directory):
+        subprocess.run(['git', '-C', directory, 'init', '-q'], check=True)
+        subprocess.run(['git', '-C', directory, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'base'], check=True)
+        subprocess.run(['git', '-C', directory, 'branch', '-q', '-M', 'main'], check=True)
+
+    def test_resolve_returns_a_given_name_unchanged(self):
+        self.assertEqual(base_ref.resolve(Path('.'), 'release-1'), 'release-1')
+
+    def test_resolve_picks_main_when_no_upstream_ref_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.make_repo(directory)
+            self.assertEqual(base_ref.resolve(Path(directory)), 'refs/heads/main')
+
+    def test_resolve_refuses_a_repository_with_no_base_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(['git', '-C', directory, 'init', '-q'], check=True)
+            with self.assertRaisesRegex(ValueError, 'no base branch found'):
+                base_ref.resolve(Path(directory))
 
 
 if __name__ == "__main__":

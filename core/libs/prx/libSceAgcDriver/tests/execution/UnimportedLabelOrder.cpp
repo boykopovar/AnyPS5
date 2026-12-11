@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -61,6 +62,43 @@ public:
 
     GuestBlock(const GuestBlock&) = delete;
     GuestBlock& operator=(const GuestBlock&) = delete;
+
+    volatile std::uint32_t* Words() { return reinterpret_cast<volatile std::uint32_t*>(block); }
+
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
+
+private:
+    std::uint8_t* allocation = nullptr;
+    std::uint8_t* block = nullptr;
+};
+
+class SplitBlock {
+public:
+    SplitBlock() {
+        constexpr std::size_t reserved = 4 * BlockBytes;
+#ifdef _WIN32
+        allocation = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, reserved, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        allocation = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, reserved));
+#endif
+        Require(allocation != nullptr, "unimported label order: cannot allocate the split guest block");
+        block = allocation + BlockBytes;
+        std::memset(block, 0, 2 * BlockBytes);
+        GuestAllocations::Mutation().Add(block, 2 * BlockBytes, true, true, true);
+        for (std::size_t half = 0; half < 2; ++half) GuestAllocations::Mutation().Protect(block + half * BlockBytes, BlockBytes, true, true, true, [] {});
+    }
+
+    ~SplitBlock() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        VirtualFree(allocation, 0, MEM_RELEASE);
+#else
+        std::free(allocation);
+#endif
+    }
+
+    SplitBlock(const SplitBlock&) = delete;
+    SplitBlock& operator=(const SplitBlock&) = delete;
 
     volatile std::uint32_t* Words() { return reinterpret_cast<volatile std::uint32_t*>(block); }
 
@@ -159,7 +197,36 @@ int StoreLabel(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint
         if (reason != 1 && reason != 7) device.WaitIdle();
         AgcDriver::GuestMemory::Write(address, bytes, 4);
     }
+    if (reason == 7) {
+        device.ReapAfterEarlyLabel(0);
+    }
     return reason;
+}
+
+int RunWithoutHostImport(AgcDriver::VulkanDevice& device, GuestBlock& block) {
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "the case without host imports has no recorder");
+    const std::uint32_t value = 0x0e1du;
+    const auto bytes = std::as_bytes(std::span(&value, 1));
+    const auto untrackedAddress = AddressOf(&commandMemory[12]);
+    recorder->Keep(std::make_shared<int>(0));
+    const auto submissions = recorder->Submissions();
+    const int untracked = device.WriteLabelOnGpu(untrackedAddress, bytes, 96, 0, false);
+    Require(untracked == 3, "a label outside guest allocations did not fall back to the device wait without host imports (reason " + std::to_string(untracked) + ")");
+    Require(recorder->Recording() && recorder->Submissions() == submissions, "a label outside guest allocations submitted the recorder without host imports");
+    device.WaitIdle();
+    AgcDriver::GuestMemory::Write(untrackedAddress, bytes, 4);
+    recorder->Keep(std::make_shared<int>(0));
+    const auto beforeTracked = recorder->Submissions();
+    const int tracked = device.WriteLabelOnGpu(block.Address() + 128, bytes, 97, 0, false);
+    Require(tracked == 7, "a label of a guest allocation did not take the early path without host imports (reason " + std::to_string(tracked) + ")");
+    Require(!recorder->Recording() && recorder->Submissions() == beforeTracked + 1, "the early label without host imports did not return after submission");
+    AgcDriver::GuestMemory::Write(block.Address() + 128, bytes, 4);
+    device.ReapAfterEarlyLabel(0);
+    device.WaitIdle();
+    Require(commandMemory[12] == value && block.Words()[32] == value, "a label of the case without host imports did not land");
+    std::puts("unimported label order tests without host imports passed");
+    return 0;
 }
 
 }
@@ -175,6 +242,9 @@ int main() {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const std::array<std::uint32_t, 4> pattern{0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
         if (!device->FillBuffer(labels.Address() + 4096, 4096, pattern)) {
+            if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
+                return RunWithoutHostImport(*device, temporary);
+            }
             std::printf("skipped, the device does not import guest memory\n");
             return VulkanTestSkipped;
         }
@@ -215,6 +285,65 @@ int main() {
             const auto notImported = labelFallbacks[3].load();
             countLabelOutcome(7);
             Require(syncedUnimportedLabels.load() == synced + 1 && labelFallbacks[1].load() == idle && labelFallbacks[3].load() == notImported, "an unimported label after a recorder sync was not counted on its own");
+        }
+        {
+            auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr, "the early label case has no recorder");
+            device->WaitIdle();
+            recorder->Keep(std::make_shared<int>(0));
+            const auto submissions = recorder->Submissions();
+            const std::uint32_t early = 0xea51u;
+            const auto bytes = std::as_bytes(std::span(&early, 1));
+            Require(device->WriteLabelOnGpu(temporary.Address() + 256, bytes, 93, 0, false) == 7, "a label after work that leaves guest memory alone did not take the unimported path");
+            Require(!recorder->Recording() && recorder->Submissions() == submissions + 1 && !recorder->Idle(), "the early label did not return after submission with its batch in flight");
+            AgcDriver::GuestMemory::Write(temporary.Address() + 256, bytes, 4);
+            const auto reapDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (recorder->SubmittedWorkRunning() && std::chrono::steady_clock::now() < reapDeadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(!recorder->SubmittedWorkRunning(), "the early label's batch did not finish");
+            device->ReapAfterEarlyLabel(0x20);
+            Require(!recorder->Idle(), "a compute-queue label group reaped the batch of a graphics-queue early label");
+            device->ReapAfterEarlyLabel(0);
+            const bool reapEnabled = std::getenv("APS5_NO_OPPORTUNISTIC_REAP") == nullptr;
+            Require(recorder->Idle() == reapEnabled, "the early label's batch did not follow the opportunistic reap setting");
+            Require(recorder->Submissions() == submissions + 1, "the early label's batch was submitted twice");
+            Require(temporary.Words()[64] == early, "the early unimported label did not land");
+            recorder->Keep(std::make_shared<int>(0));
+            recorder->NotePendingRead(temporary.Address() + 512, 64, AgcDriver::Graphics::Recorder::ReadKind::DispatchElement);
+            const std::uint32_t late = 0x1a7eu;
+            Require(StoreLabel(*device, temporary.Address() + 260, late, 94) == 7 && recorder->Idle(), "a label after work reading guest memory in place did not wait for it");
+            Require(temporary.Words()[65] == late, "the waiting unimported label did not land");
+
+            recorder->Keep(std::make_shared<int>(0));
+            const auto beforeFailure = recorder->Submissions();
+            AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1);
+            std::string failure;
+            try {
+                StoreLabel(*device, temporary.Address() + 264, 0xfa11u, 95);
+            } catch (const std::runtime_error& error) {
+                failure = error.what();
+            }
+            AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0);
+            Require(failure == "vkQueueSubmit recorder: injected failure", "the early label case did not reach the injected submit failure");
+            Require(recorder->Submissions() == beforeFailure && recorder->Idle(), "the failed early label batch remained recorded");
+            Require(temporary.Words()[66] == 0, "an early label was published for a failed submission");
+
+            recorder->Keep(std::make_shared<int>(0));
+            const std::uint32_t dropped = 0xd809u;
+            const auto droppedBytes = std::as_bytes(std::span(&dropped, 1));
+            Require(device->WriteLabelOnGpu(temporary.Address() + 268, droppedBytes, 98, 0, false) == 7, "a label before a dropped reap did not take the early path");
+            AgcDriver::GuestMemory::Write(temporary.Address() + 268, droppedBytes, 4);
+            const auto droppedDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (recorder->SubmittedWorkRunning() && std::chrono::steady_clock::now() < droppedDeadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(!recorder->SubmittedWorkRunning(), "the batch before a dropped reap did not finish");
+            device->DropEarlyLabelReap();
+            device->ReapAfterEarlyLabel(0);
+            Require(!recorder->Idle(), "an early-label reap dropped by a failed label group still ran at the next graphics-queue label");
+            device->WaitIdle();
+            Require(temporary.Words()[67] == dropped, "the label before a dropped reap did not land");
         }
         {
             Require(device->FillBuffer(labels.Address() + 4096, 4096, pattern), "cannot record work before the compute-queue label");
@@ -269,6 +398,24 @@ int main() {
             Require(other.first == 7 && !other.second, "the first label of another new mapping imported its memory (reason " + std::to_string(other.first) + ")");
             device->WaitIdle();
             Require(settled.Words()[32] == value && fresh.Words()[32] == value, "a label of the settled-mapping case did not land");
+        }
+        {
+            SplitBlock pool;
+            const std::uint32_t value = 0x5711u;
+            const auto bytes = std::as_bytes(std::span(&value, 1));
+            const auto label = [&](std::uint64_t offset, std::uint64_t stamp) {
+                Require(device->FillBuffer(labels.Address() + 4096, 4096, pattern), "cannot record work before a label of a split mapping");
+                const int reason = device->WriteLabelOnGpu(pool.Address() + offset, bytes, stamp, 0);
+                if (reason == 7) AgcDriver::GuestMemory::Write(pool.Address() + offset, bytes, 4);
+                return reason;
+            };
+            Require(label(128, 95) == 7, "the first label of a protected range took the GPU path");
+            Require(label(BlockBytes + 128, 96) == 7, "the first label of the other protected range took the GPU path");
+            for (int flip = 0; flip < 3; ++flip) AgcDriver::Graphics::StorageTexture::NoteFlip();
+            const auto reason = label(256, 97);
+            Require(reason == 0, "a label of a protected range labelled three flips earlier synced after a label of another range of its allocation (reason " + std::to_string(reason) + ")");
+            device->WaitIdle();
+            Require(pool.Words()[32] == value && pool.Words()[64] == value && pool.Words()[BlockBytes / 4 + 32] == value, "a label of the split-mapping case did not land");
         }
         std::puts("unimported label order tests passed");
         return 0;

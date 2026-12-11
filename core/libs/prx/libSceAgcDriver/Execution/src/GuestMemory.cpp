@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WriteWatchCoverage.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
@@ -63,13 +64,13 @@
 #endif
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include <sys/mman.h>
 #endif
 #endif
 
@@ -656,21 +657,20 @@ struct PageSpan {
         return chunk == nullptr ? nullptr : chunk->blocks.data() + block % (ChunkEntries / BlockPages);
     }
 
-    bool allocate() {
+    bool allocate(bool sparse) {
         if (size == 0) return false;
         const auto count = (size / PageBytes + BlockPages) & ~(BlockPages - 1);
-#ifdef _WIN32
-        const auto chunkCount = (count + ChunkEntries - 1) / ChunkEntries;
-        chunks = new (std::nothrow) std::atomic<Chunk*>[chunkCount]{};
-        if (chunks == nullptr) size = 0;
-        return chunks != nullptr;
-#else
+        if (sparse) {
+            const auto chunkCount = (count + ChunkEntries - 1) / ChunkEntries;
+            chunks = new (std::nothrow) std::atomic<Chunk*>[chunkCount]{};
+            if (chunks == nullptr) size = 0;
+            return chunks != nullptr;
+        }
         const auto blockCount = (count / BlockPages + 8) & ~static_cast<std::size_t>(7);
         pages = static_cast<std::uint8_t*>(std::calloc(count + blockCount, 1));
         if (pages == nullptr) size = 0;
         else blocks = pages + count;
         return pages != nullptr;
-#endif
     }
 
     bool covers(std::uintptr_t address) const {
@@ -707,10 +707,15 @@ struct PageSpan {
 
     void settle(std::size_t first, std::size_t last) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        constexpr auto chunkBlocks = ChunkEntries / BlockPages;
         for (auto block = first / BlockPages; block <= (last - 1) / BlockPages; ++block) {
-            const auto value = common(block);
             auto* summary = blockEntry(block, false);
-            if (summary == nullptr || loadByte(summary) == value) continue;
+            if (summary == nullptr) {
+                block = (block / chunkBlocks + 1) * chunkBlocks - 1;
+                continue;
+            }
+            const auto value = common(block);
+            if (loadByte(summary) == value) continue;
             storeByte(summary, value);
             if (value == 0) continue;
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -783,35 +788,41 @@ struct PageStates {
     std::atomic<bool> ready{false};
     PageSpan arena;
     PageSpan image;
+    PageSpan window;
 
     void initialize();
 
     PageSpan* spanOf(std::uintptr_t address) {
-        if (arena.covers(address)) return &arena;
         if (image.covers(address)) return &image;
+        if (arena.covers(address)) return &arena;
+        if (window.covers(address)) return &window;
         return nullptr;
     }
 
     void forget(std::uintptr_t address, std::size_t bytes) {
         arena.forget(address, bytes);
         image.forget(address, bytes);
+        window.forget(address, bytes);
     }
 
     std::atomic<std::uint64_t> accessSerial{0};
 
     void record(std::uintptr_t base, std::uintptr_t regionEnd, bool readable, bool writable, std::uint64_t generation, std::uint64_t access) {
-        for (PageSpan* span : {&arena, &image}) {
+        for (PageSpan* span : {&arena, &image, &window}) {
             if (span->size == 0 || regionEnd <= span->base || base >= span->base + span->size) continue;
             const std::uint8_t value = readable ? static_cast<std::uint8_t>(PageReadable | (writable ? PageWritable : 0u)) : PageInaccessible;
             const auto first = std::max(base, span->base);
             const auto last = std::min(regionEnd, span->base + span->size);
+#ifdef _WIN32
+            if (span == &arena && GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, static_cast<std::size_t>(last - first))) continue;
+#endif
             span->store(first, last, value);
             if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() != generation || accessSerial.load(std::memory_order_acquire) != access) span->forget(first, static_cast<std::size_t>(last - first));
         }
     }
 
     void forgetInaccessible(std::uintptr_t address, std::size_t bytes) {
-        for (PageSpan* span : {&arena, &image}) {
+        for (PageSpan* span : {&arena, &image, &window}) {
             if (span->size == 0 || bytes == 0 || address >= span->base + span->size || address + bytes <= span->base) continue;
             const auto last = std::min(address + bytes, span->base + span->size);
             for (auto at = std::max(address, span->base) & ~static_cast<std::uintptr_t>(PageBytes - 1); at < last; at += PageBytes) {
@@ -887,7 +898,11 @@ void PageStates::initialize() {
     if (ready.load(std::memory_order_acquire)) return;
     std::call_once(once, [&] {
         GuestArena::GuestArenaRange_nid_postfix(&arena.base, &arena.size);
-        const bool arenaCached = arena.allocate();
+#ifdef _WIN32
+        const bool arenaCached = arena.allocate(true);
+#else
+        const bool arenaCached = arena.allocate(false);
+#endif
         bool imageCached = false;
 #ifdef _WIN32
         // The image extent is the run of regions sharing the module's allocation base, as the registry
@@ -903,17 +918,22 @@ void PageStates::initialize() {
             }
             image.base = start;
             image.size = cursor - start;
-            imageCached = image.allocate();
+            imageCached = image.allocate(true);
         }
 #elif defined(__linux__)
         static const bool noImageCache = std::getenv("APS5_NO_IMAGE_PAGE_CACHE") != nullptr;
         if (!noImageCache) {
             dl_iterate_phdr(mainImageExtent, &image);
-            imageCached = image.allocate();
+            imageCached = image.allocate(false);
         }
 #endif
-        if (arenaCached || imageCached || WriteIndexEnabled()) GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
-        if (arenaCached || imageCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
+        int windowError = 0;
+        GuestArena::GuestArenaMapperWindow_nid_no_patch(&window.base, &window.size, &windowError);
+        const auto overlaps = [&](const PageSpan& other) { return other.size != 0 && window.base < other.base + other.size && other.base < window.base + window.size; };
+        if (overlaps(arena) || overlaps(image)) window = {};
+        const bool windowCached = window.allocate(true);
+        if (arenaCached || imageCached || windowCached || WriteIndexEnabled()) GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+        if (arenaCached || imageCached || windowCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
     });
     ready.store(true, std::memory_order_release);
 }
@@ -996,6 +1016,25 @@ MapsScan mappingAbove(std::uintptr_t cursor, HostRun& run) {
 }
 #endif
 
+#if defined(__linux__)
+bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end, bool writable) {
+    for (auto cursor = begin; cursor < end;) {
+        std::uintptr_t runEnd = end;
+        const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, end, &runEnd);
+        if (logical < 0 || (logical & PROT_READ) == 0 || (writable && (logical & PROT_WRITE) == 0)) return false;
+        cursor = runEnd > cursor && runEnd < end ? runEnd : end;
+    }
+    return true;
+}
+
+bool readTrapped(std::uintptr_t cursor, std::uintptr_t& next) {
+    std::uintptr_t runEnd = next;
+    const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, next, &runEnd);
+    if (runEnd > cursor && runEnd < next) next = runEnd;
+    return logical >= 0;
+}
+#endif
+
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
 // order, stopping early when it returns false. Returns false when the address space cannot be queried.
 template <class Emit>
@@ -1073,8 +1112,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                 }
                 const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
                 const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
-                const auto next = std::min<std::uintptr_t>(end, query.vma_end);
+                auto next = std::min<std::uintptr_t>(end, query.vma_end);
+#if defined(__linux__)
+                if (readable || !readTrapped(cursor, next)) recordRun(next, readable, writable);
+#else
                 recordRun(next, readable, writable);
+#endif
                 if (!emit(PageRun{cursor, next, readable, writable})) return true;
                 cursor = next;
                 continue;
@@ -1134,8 +1177,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             cursor = gapEnd;
             continue;
         }
-        const auto next = std::min(end, run.last);
+        auto next = std::min(end, run.last);
+#if defined(__linux__)
+        if (run.readable || !readTrapped(cursor, next)) recordRun(next, run.readable, run.writable);
+#else
         recordRun(next, run.readable, run.writable);
+#endif
         if (!emit(PageRun{cursor, next, run.readable, run.writable})) return true;
         cursor = next;
 #endif
@@ -1200,7 +1247,7 @@ bool readableWithoutQuery(std::uintptr_t address, std::size_t bytes) {
 
 // Checks that [address, address + bytes) is mapped with read (and, if asked, write) access. Returns
 // an empty string when it is, otherwise why it is not.
-bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason) {
+bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::string* reason, bool readTraps = false) {
     const TimedAccess timed(CounterVerify, bytes);
     if (onOwnLiveStack(address, bytes)) return true;
 #ifdef __linux__
@@ -1208,6 +1255,9 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 #endif
     bool accessible = true;
     const bool queried = describePages(address, bytes, [&](const PageRun& run) {
+#if defined(__linux__)
+        if (!run.readable && readTraps && readTrappedAccessible(run.begin, run.end, writable)) return true;
+#endif
         if (!run.readable) {
             accessible = false;
             if (reason != nullptr) {
@@ -1230,7 +1280,7 @@ bool checkAccess(std::uintptr_t address, std::size_t bytes, bool writable, std::
 
 std::string verify(std::uintptr_t address, std::size_t bytes, bool writable) {
     std::string reason;
-    checkAccess(address, bytes, writable, &reason);
+    checkAccess(address, bytes, writable, &reason, true);
     return reason;
 }
 
@@ -1254,6 +1304,17 @@ bool Accessible(const void* pointer, std::size_t bytes, bool writable) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     return address != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - address && checkAccess(address, bytes, writable, nullptr);
 }
+
+#ifdef _WIN32
+bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes) {
+    auto& pages = Pages();
+    pages.initialize();
+    const auto* span = pages.spanOf(address);
+    if (span == nullptr || bytes == 0 || bytes > span->size - (address - span->base)) return false;
+    const auto value = span->load(address);
+    return value != 0 && span->runEnd(address, value, address + bytes) == address + bytes;
+}
+#endif
 
 std::uint64_t ForgetSerial() {
     return forgetSerial.load(std::memory_order_acquire);
@@ -1352,7 +1413,7 @@ std::vector<std::uint64_t> PagesOf(std::span<const std::pair<std::uint64_t, std:
 
 std::vector<std::uint8_t> TrappedPages(std::span<const std::uint64_t> pages) {
     std::vector<std::uint8_t> trapped(pages.size(), 0);
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
     for (std::size_t from = 0; from < pages.size();) {
         auto to = from + 1;
@@ -1676,6 +1737,7 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, CpuPages> cpuStoredPages;
     std::unordered_map<std::uint64_t, CpuPages> walkPages;
     std::unordered_map<std::uint64_t, CpuPages> windowPages;
+    std::unordered_map<std::uint64_t, CpuPages> rewatchPages;
     std::map<std::uint64_t, std::uint64_t> refused;
 
     void noteCpuStore(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
@@ -1704,6 +1766,17 @@ struct WriteTracker {
         }
     }
 
+    void forgetRewatchedPages(std::uint64_t block, std::uint64_t begin, std::uint64_t end) {
+        const auto found = rewatchPages.find(block);
+        if (found == rewatchPages.end()) return;
+        auto& pages = found->second.pages;
+        const auto blockStart = blockBegin(block);
+        for (auto page = (std::max(begin, blockStart) - blockStart) / WritePageBytes; page < pages.size() && blockStart + page * WritePageBytes < end; ++page) pages[page] = 0;
+        if (std::ranges::any_of(pages, [](std::uint64_t stamp) { return stamp != 0; })) return;
+        rewatchPages.erase(found);
+        rewatchStamps.erase(block);
+    }
+
     bool blockPartWatched(std::uint64_t first, std::uint64_t stop) const {
 #ifdef _WIN32
         for (auto page = first; page < stop; page = (page / WritePageBytes + 1) * WritePageBytes) {
@@ -1728,7 +1801,7 @@ struct WriteTracker {
             const auto first = std::max(address, blockBegin(block));
             const auto stop = std::min<std::uint64_t>(end, blockBegin(block) + WriteBlockBytes);
             if (!blockPartWatched(first, stop)) continue;
-            stamp(block, stampGeneration, StampKind::Driver);
+            if (stampOf(block) != stampGeneration) stamp(block, stampGeneration, StampKind::Driver);
             noteDriverStore(block, address, end, stampGeneration, complete);
         }
     }
@@ -2595,17 +2668,17 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
         const auto blockStart = tracker.blockBegin(block);
         const auto noted = tracker.cpuPages.find(block);
         const auto window = tracker.windowPages.find(block);
-        const auto rewatch = skipRewatch ? tracker.rewatchStamps.find(block) : tracker.rewatchStamps.end();
-        const auto skipped = rewatch != tracker.rewatchStamps.end() ? rewatch->second : 0u;
+        const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
+        const bool rewatched = rewatch != tracker.rewatchPages.end();
         std::array<bool, WritePagesPerBlock> listed{};
         bool any = false;
         for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
             if (std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes) >= std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes)) continue;
             const bool stored = noted != tracker.cpuPages.end() && noted->second.pages[page] > since;
             any = any || stored;
-            listed[page] = (stored && noted->second.pages[page] != skipped) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
+            listed[page] = (stored && !(rewatched && noted->second.pages[page] == rewatch->second.pages[page])) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
         }
-        if (cpu && !any && tracker.cpuStampOf(block) != skipped) {
+        if (cpu && !any && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
             append(begin, stop);
             continue;
         }
@@ -2819,11 +2892,13 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
-    if (bytes != 0 && !tracker.rewatchStamps.empty()) {
-        for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) tracker.rewatchStamps.erase(block);
+    if (bytes != 0 && !tracker.rewatchPages.empty()) {
+        for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
+            tracker.forgetRewatchedPages(block, address, address + bytes);
+        }
     }
 #else
-    if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes)) {
+    if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes, true)) {
         unwatchSerial.fetch_add(1, std::memory_order_release);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
@@ -2956,6 +3031,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
+        tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
         for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
             if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
             tracker.stamp(block, tracker.generation, StampKind::Cpu);
@@ -2992,7 +3068,7 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
 #if defined(__APPLE__)
         const OwnHostWrite own;
         std::optional<GuestArena::HostWrite> open;
-        if (importMayWriteGuest) open.emplace(reinterpret_cast<void*>(first), static_cast<std::size_t>(stop - first));
+        if (importMayWriteGuest && !open.emplace(reinterpret_cast<void*>(first), static_cast<std::size_t>(stop - first), GuestArena::HostWrite::Try).Open()) return false;
 #else
         static_cast<void>(importMayWriteGuest);
 #endif
@@ -3251,24 +3327,44 @@ void SetOwnStoreCompare(bool compare) {
     ownStoreCompare.store(compare, std::memory_order_release);
 }
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true) {
+class OwnStoreFaults {
+public:
+    OwnStoreFaults(std::uint64_t first, std::uint64_t stop) : first(first), bytes(static_cast<std::size_t>(stop - first)) { GuestWriteWatch::GuestWriteWatchBeginOwnStore_nid_postfix(static_cast<std::uintptr_t>(first), bytes); }
+    ~OwnStoreFaults() { GuestWriteWatch::GuestWriteWatchEndOwnStore_nid_postfix(static_cast<std::uintptr_t>(first), bytes); }
+    OwnStoreFaults(const OwnStoreFaults&) = delete;
+    OwnStoreFaults& operator=(const OwnStoreFaults&) = delete;
+
+private:
+    std::uint64_t first;
+    std::size_t bytes;
+};
+
+using OwnStoreRange = std::pair<std::uint64_t, std::uint64_t>;
+using OwnStoreRanges = std::span<const OwnStoreRange>;
+
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
     if (bytes == 0) return 0;
     const auto pinned = pinStoreRanges(address, bytes);
     BreakProofs();
     const BreakWhenStored breakStored;
-    const auto stampStored = [complete](WriteTracker& tracker, std::pair<std::uint64_t, std::uint64_t> stored) -> std::uint64_t {
-        if (stored.second <= stored.first) return 0;
+    const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
+        if (std::none_of(stored.begin(), stored.end(), [](const auto& range) { return range.second > range.first; })) return 0;
         ++tracker.generation;
-        if (!tracker.watched || !tracker.covers(stored.first, static_cast<std::size_t>(stored.second - stored.first))) {
-            tracker.noteUnstampedStore(stored.first, stored.second);
-            if (tracker.watched) tracker.stampWatchedPart(stored.first, stored.second, tracker.generation, complete);
-            return 0;
+        bool watched = true;
+        for (const auto& range : stored) {
+            if (range.second <= range.first) continue;
+            for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
+                tracker.noteDriverStore(block, range.first, range.second, tracker.generation, complete);
+            if (!tracker.watched || !tracker.covers(range.first, static_cast<std::size_t>(range.second - range.first))) {
+                tracker.noteUnstampedStore(range.first, range.second);
+                if (tracker.watched) tracker.stampWatchedPart(range.first, range.second, tracker.generation, complete);
+                watched = false;
+                continue;
+            }
+            for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
+                if (tracker.stampOf(block) != tracker.generation) tracker.stamp(block, tracker.generation, StampKind::Driver);
         }
-        for (auto block = tracker.blockOf(stored.first); block <= tracker.blockOf(stored.second - 1); ++block) {
-            tracker.stamp(block, tracker.generation, StampKind::Driver);
-            tracker.noteDriverStore(block, stored.first, stored.second, tracker.generation, complete);
-        }
-        return tracker.generation;
+        return watched ? tracker.generation.load(std::memory_order_relaxed) : 0;
     };
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
@@ -3288,22 +3384,27 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
         window = WindowCopy{first, {}, image, StampKind::Driver};
     }
     if (!walkWrites(tracker, first, stop, StampKind::Cpu)) return stampStored(tracker, store({}));
-    const auto stored = store(image.empty() ? std::span<std::byte>{} : std::span<std::byte>(image).subspan(static_cast<std::size_t>(address - first), bytes));
+    const auto stored = [&] {
+        const OwnStoreFaults faults(first, stop);
+        return store(image.empty() ? std::span<std::byte>{} : std::span<std::byte>(image).subspan(static_cast<std::size_t>(address - first), bytes));
+    }();
     walkWrites(tracker, first, stop, StampKind::Driver, false, window ? &*window : nullptr);
     return stampStored(tracker, stored);
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store) {
+    const OwnStoreRange stored{address, address + bytes};
     return storeOwn(address, bytes, false, [&](std::span<std::byte>) {
         store();
-        return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
+        return OwnStoreRanges{&stored, 1};
     });
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store) {
+    const OwnStoreRange stored{address, address + bytes};
     return storeOwn(address, bytes, true, [&](std::span<std::byte> image) {
         store(image);
-        return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
+        return OwnStoreRanges{&stored, 1};
     });
 }
 
@@ -3430,6 +3531,24 @@ bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::
     return true;
 }
 
+bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    const auto end = address + bytes;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
+        const auto found = tracker.driverPieces.find(block);
+        if (found == tracker.driverPieces.end()) return false;
+        if (found->second.whole > generation) continue;
+        const auto start = tracker.blockBegin(block);
+        const auto from = static_cast<std::uint32_t>(std::max(address, start) - start);
+        const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, start + WriteBlockBytes) - start);
+        if (!found->second.covers(from, to, generation)) return false;
+    }
+    return true;
+}
+
 std::uint64_t TrackerGeneration() {
     auto& tracker = Tracker();
     // Under the mutex: a collect bumps the generation before its walk, and a walk still running
@@ -3533,6 +3652,15 @@ bool UnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::ui
     tracker.initialize();
     if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
     return tracker.cpuUnchanged(address, bytes, generation) && tracker.rangeUnchanged(address, bytes, generation, false);
+}
+
+bool CpuUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (bytes == 0u || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || generation == 0u || !tracker.covers(address, bytes)) return false;
+    return tracker.cpuUnchanged(address, bytes, generation);
 }
 
 bool StoreUnchangedSinceLastCollect(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
@@ -3968,11 +4096,30 @@ unsigned long long CodeOffset(const void* address) {
 namespace {
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushHook{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> readGuard{nullptr};
+std::atomic<bool (*)(std::uint64_t, std::size_t)> queuedWriteRecorder{nullptr};
+std::atomic<void (*)()> queuedWriteSubmitter{nullptr};
 
 void PrepareHostRead(std::uintptr_t address, std::size_t bytes) {
     if (const auto guard = readGuard.load(std::memory_order_acquire)) guard(address, bytes);
     FlushGpuWrites(address, bytes);
 }
+}
+
+void SetQueuedWriteRecorder(bool (*recorder)(std::uint64_t, std::size_t)) {
+    queuedWriteRecorder.store(recorder, std::memory_order_release);
+}
+
+bool RecordQueuedWrites(std::uint64_t address, std::size_t bytes) {
+    const auto recorder = queuedWriteRecorder.load(std::memory_order_acquire);
+    return recorder != nullptr && recorder(address, bytes);
+}
+
+void SetQueuedWriteSubmitter(void (*submitter)()) {
+    queuedWriteSubmitter.store(submitter, std::memory_order_release);
+}
+
+void SubmitQueuedWrites() {
+    if (const auto submitter = queuedWriteSubmitter.load(std::memory_order_acquire)) submitter();
 }
 
 void SetFlushHook(void (*hook)(std::uint64_t, std::size_t)) {
@@ -4152,6 +4299,30 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes) {
     return std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
 }
 
+#ifdef _WIN32
+namespace {
+
+template <class Visit>
+void splitKnownZero(std::uintptr_t source, std::size_t bytes, Visit&& visit) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> zero;
+    GuestArena::GuestArenaKnownZero_nid_no_patch(source, bytes, [](void* context, std::uintptr_t first, std::uintptr_t last) { static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(first, last); }, &zero);
+    std::size_t done = 0;
+    for (const auto& [first, last] : zero) {
+        const auto offset = static_cast<std::size_t>(first - source);
+        if (offset > done) visit(done, offset - done, false);
+        visit(offset, static_cast<std::size_t>(last - first), true);
+        done = static_cast<std::size_t>(last - source);
+    }
+    if (done < bytes) visit(done, bytes - done, false);
+}
+
+bool zeroBytes(const std::byte* bytes, std::size_t count) {
+    return std::all_of(bytes, bytes + count, [](std::byte value) { return value == std::byte{0}; });
+}
+
+}
+#endif
+
 #ifdef ANYPS5_ENABLE_ASAN
 [[gnu::no_sanitize_address]] void CopyGuestBytes(void* destination, const void* source, std::size_t bytes) {
     using UnalignedWord [[gnu::aligned(1), gnu::may_alias]] = std::uint64_t;
@@ -4166,7 +4337,16 @@ std::uint64_t ReadLabel(std::uint64_t address, std::size_t bytes) {
 }
 #else
 void CopyGuestBytes(void* destination, const void* source, std::size_t bytes) {
+#ifdef _WIN32
+    auto* to = static_cast<unsigned char*>(destination);
+    const auto* from = static_cast<const unsigned char*>(source);
+    splitKnownZero(reinterpret_cast<std::uintptr_t>(source), bytes, [&](std::size_t offset, std::size_t count, bool zero) {
+        if (zero) std::memset(to + offset, 0, count);
+        else std::memcpy(to + offset, from + offset, count);
+    });
+#else
     std::memcpy(destination, source, bytes);
+#endif
 }
 #endif
 
@@ -4201,13 +4381,39 @@ void visitReadablePages(std::byte* destination, std::uint64_t source, std::size_
         offset += chunk;
     }
 }
+
+template <class Visit>
+void visitZeroRegions(std::uint64_t source, std::size_t bytes, Visit&& visit) {
+    for (std::size_t offset = 0; offset < bytes;) {
+        const auto cursor = source + offset;
+        MEMORY_BASIC_INFORMATION memory{};
+        require(VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) == sizeof(memory), "cannot query known-zero guest memory");
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        require(regionEnd > cursor, "known-zero guest memory query did not advance");
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(regionEnd - cursor, bytes - offset));
+        visit(offset, count, memory.State == MEM_COMMIT && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 && readableProtection(memory.Protect & 0xffu));
+        offset += count;
+    }
+}
 #endif
 
 void copyCommittedBytes(std::byte* destination, std::uint64_t source, std::size_t bytes) {
 #ifdef _WIN32
-    if (GuestArena::GuestArenaCopyOwned_nid_no_patch(source, destination, bytes)) return;
-    visitReadablePages(destination, source, bytes, [&](std::size_t offset, std::size_t count, bool read) {
-        if (!read) std::memset(destination + offset, 0, count);
+    const auto copy = [&](std::size_t at, std::size_t length) {
+        if (GuestArena::GuestArenaCopyOwned_nid_no_patch(source + at, destination + at, length)) return;
+        visitReadablePages(destination + at, source + at, length, [&](std::size_t offset, std::size_t count, bool read) {
+            if (!read) std::memset(destination + at + offset, 0, count);
+        });
+    };
+    splitKnownZero(static_cast<std::uintptr_t>(source), bytes, [&](std::size_t at, std::size_t length, bool zero) {
+        if (!zero) {
+            copy(at, length);
+            return;
+        }
+        visitZeroRegions(source + at, length, [&](std::size_t offset, std::size_t count, bool readable) {
+            if (readable) std::memset(destination + at + offset, 0, count);
+            else copy(at + offset, count);
+        });
     });
 #else
     std::memcpy(destination, reinterpret_cast<const void*>(source), bytes);
@@ -4216,23 +4422,92 @@ void copyCommittedBytes(std::byte* destination, std::uint64_t source, std::size_
 
 bool equalsCommittedBytes(std::uint64_t address, const std::byte* expected, std::size_t bytes) {
 #ifdef _WIN32
-    bool same = false;
-    if (GuestArena::GuestArenaCompareOwned_nid_no_patch(address, expected, bytes, &same)) return same;
     constexpr std::size_t ChunkBytes = 64 * PageBytes;
     struct CompareChunkStorage {};
     auto& current = HostThreadLocal<std::vector<std::byte>, CompareChunkStorage>();
     if (current.size() < ChunkBytes) current.resize(ChunkBytes);
-    for (std::size_t done = 0; done < bytes; done += ChunkBytes) {
-        const auto count = std::min(ChunkBytes, bytes - done);
-        bool equal = true;
-        visitReadablePages(current.data(), address + done, count, [&](std::size_t offset, std::size_t length, bool read) {
-            if (read && equal && std::memcmp(current.data() + offset, expected + done + offset, length) != 0) equal = false;
+    bool equal = true;
+    const auto compare = [&](std::size_t at, std::size_t span) {
+        bool same = false;
+        if (GuestArena::GuestArenaCompareOwned_nid_no_patch(address + at, expected + at, span, &same)) {
+            equal = same;
+            return;
+        }
+        for (std::size_t done = at; equal && done < at + span; done += ChunkBytes) {
+            const auto count = std::min(ChunkBytes, at + span - done);
+            visitReadablePages(current.data(), address + done, count, [&](std::size_t offset, std::size_t length, bool read) {
+                if (read && equal && std::memcmp(current.data() + offset, expected + done + offset, length) != 0) equal = false;
+            });
+        }
+    };
+    splitKnownZero(static_cast<std::uintptr_t>(address), bytes, [&](std::size_t at, std::size_t span, bool zero) {
+        if (!equal) return;
+        if (!zero) {
+            compare(at, span);
+            return;
+        }
+        visitZeroRegions(address + at, span, [&](std::size_t offset, std::size_t count, bool readable) {
+            if (!equal) return;
+            if (readable) equal = zeroBytes(expected + at + offset, count);
+            else compare(at + offset, count);
         });
+    });
+    return equal;
+#else
+    return std::memcmp(reinterpret_cast<const void*>(address), expected, bytes) == 0;
+#endif
+}
+
+static_assert(PageBytes % DigestPageBytes == 0, "a guest page holds whole digest pages");
+
+bool equalsCommittedDigestBytes(std::uint64_t address, std::size_t bytes, std::uint64_t base, std::span<const std::uint64_t> digests) {
+    const auto firstPage = base / DigestPageBytes;
+    const auto differs = [&](const std::byte* data, std::uint64_t from, std::size_t length) {
+        for (std::size_t at = 0; at < length;) {
+            const auto cursor = from + at;
+            const auto count = std::min<std::size_t>(length - at, DigestPageBytes - static_cast<std::size_t>(cursor % DigestPageBytes));
+            if (PageDigest(data + at, count) != digests[static_cast<std::size_t>(cursor / DigestPageBytes - firstPage)]) return true;
+            at += count;
+        }
+        return false;
+    };
+#ifdef _WIN32
+    const auto differsInPlace = [&](std::uint64_t from, std::size_t length) -> std::optional<bool> {
+        if (!GuestArena::GuestArenaOwned_nid_no_patch(static_cast<std::uintptr_t>(from), length)) return std::nullopt;
+        for (std::size_t at = 0; at < length;) {
+            const auto cursor = from + at;
+            const auto count = std::min<std::size_t>(length - at, DigestPageBytes - static_cast<std::size_t>(cursor % DigestPageBytes));
+            const auto striped = DigestStripedBytes(count);
+            auto lanes = DigestStart();
+            if (striped != 0 && !GuestArena::GuestArenaDigestGuarded_nid_no_patch(static_cast<std::uintptr_t>(cursor), lanes.data(), striped)) return std::nullopt;
+            std::array<std::byte, DigestStripeBytes> tail;
+            if (count != striped && !GuestArena::GuestArenaCopyOwned_nid_no_patch(static_cast<std::uintptr_t>(cursor + striped), tail.data(), count - striped)) return std::nullopt;
+            if (DigestFinish(lanes, tail.data(), count - striped, count) != digests[static_cast<std::size_t>(cursor / DigestPageBytes - firstPage)]) return true;
+            at += count;
+        }
+        return false;
+    };
+    constexpr std::size_t ChunkBytes = 64 * PageBytes;
+    struct DigestChunkStorage {};
+    auto& current = HostThreadLocal<std::vector<std::byte>, DigestChunkStorage>();
+    for (std::size_t done = 0; done < bytes;) {
+        const auto cursor = address + done;
+        const auto count = std::min<std::size_t>(bytes - done, ChunkBytes - static_cast<std::size_t>(cursor % PageBytes));
+        bool equal = true;
+        if (const auto inPlace = differsInPlace(cursor, count); inPlace.has_value()) {
+            equal = !*inPlace;
+        } else {
+            if (current.size() < ChunkBytes) current.resize(ChunkBytes);
+            visitReadablePages(current.data(), cursor, count, [&](std::size_t offset, std::size_t length, bool read) {
+                if (read && equal && differs(current.data() + offset, cursor + offset, length)) equal = false;
+            });
+        }
         if (!equal) return false;
+        done += count;
     }
     return true;
 #else
-    return std::memcmp(reinterpret_cast<const void*>(address), expected, bytes) == 0;
+    return !differs(reinterpret_cast<const std::byte*>(address), address, bytes);
 #endif
 }
 
@@ -4270,12 +4545,78 @@ bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
     return EqualsCommittedUnsynced(address, bytes);
 }
 
+bool RepeatsCommitted(std::uint64_t address, std::uint64_t stride, std::size_t count, std::span<const std::byte> element) {
+    if (count == 0 || element.empty()) return true;
+    if (stride == 0 || count == 1) {
+        count = 1;
+        stride = element.size();
+    }
+    constexpr auto Limit = std::numeric_limits<std::uint64_t>::max();
+    require(count - 1 <= (Limit - element.size()) / stride, "repeated guest range overflows");
+    const auto span = static_cast<std::size_t>(stride * (count - 1) + element.size());
+    require(address <= Limit - span, "repeated guest range wraps the address space");
+    GuardRead(address, span);
+    FlushGpuWrites(address, span);
+    const TimedAccess timed(CounterCompare, span);
+#ifndef _WIN32
+    if (Accessible(reinterpret_cast<const void*>(address), span)) {
+        for (std::size_t index = 0; index < count; ++index) {
+            if (std::memcmp(reinterpret_cast<const void*>(address + index * stride), element.data(), element.size()) != 0) return false;
+        }
+        return true;
+    }
+#endif
+    constexpr std::size_t ChunkBytes = std::size_t{1} << 20;
+    struct RepeatChunkStorage {};
+    auto& chunk = HostThreadLocal<std::vector<std::byte>, RepeatChunkStorage>();
+    const auto perChunk = std::max<std::size_t>(1, ChunkBytes / stride);
+    for (std::size_t first = 0; first < count; first += perChunk) {
+        const auto blocks = std::min(perChunk, count - first);
+        const auto bytes = static_cast<std::size_t>(stride * (blocks - 1) + element.size());
+        if (chunk.size() < bytes) chunk.resize(bytes);
+        copyCommitted(address + first * stride, std::span(chunk).first(bytes));
+        for (std::size_t index = 0; index < blocks; ++index) {
+            if (std::memcmp(chunk.data() + index * stride, element.data(), element.size()) != 0) return false;
+        }
+    }
+    return true;
+}
+
 bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return true;
     const TimedAccess timed(CounterCompare, bytes.size());
     if (Accessible(reinterpret_cast<const void*>(address), bytes.size())) return equalsCommittedBytes(address, bytes.data(), bytes.size());
     for (const auto& [begin, end] : CommittedRanges(address, bytes.size())) {
         if (!equalsCommittedBytes(begin, bytes.data() + (begin - address), static_cast<std::size_t>(end - begin))) return false;
+    }
+    return true;
+}
+
+void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests) {
+    digests.clear();
+    digests.reserve(DigestPages(address, bytes.size()));
+    for (std::size_t at = 0; at < bytes.size();) {
+        const auto count = std::min<std::size_t>(bytes.size() - at, DigestPageBytes - static_cast<std::size_t>((address + at) % DigestPageBytes));
+        digests.push_back(PageDigest(bytes.data() + at, count));
+        at += count;
+    }
+}
+
+bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) {
+    if (bytes == 0) return true;
+    FlushGpuWrites(address, bytes);
+    return EqualsCommittedDigestsUnsynced(address, bytes, digests);
+}
+
+bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests) {
+    if (bytes == 0) return true;
+    require(digests.size() == DigestPages(address, bytes), "page digests do not cover the compared guest memory");
+    const TimedAccess timed(CounterCompare, bytes);
+    if (Accessible(reinterpret_cast<const void*>(address), bytes)) return equalsCommittedDigestBytes(address, bytes, address, digests);
+    const auto end = address + bytes;
+    for (const auto& [first, last] : CommittedRanges(address, bytes)) {
+        require((first == address || first % DigestPageBytes == 0) && (last == end || last % DigestPageBytes == 0), "a committed run of compared guest memory does not start and end on page boundaries");
+        if (!equalsCommittedDigestBytes(first, static_cast<std::size_t>(last - first), address, digests)) return false;
     }
     return true;
 }
@@ -4296,6 +4637,10 @@ void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes)
     compareMappedHook = hook;
 }
 
+void NoteCompareMapped(std::uint64_t address, std::size_t bytes) {
+    if (compareMappedHookArmed()) compareMappedHook(address, bytes);
+}
+
 Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return Compare::Equal;
     if (address == 0 || bytes.size() > std::numeric_limits<std::uintptr_t>::max() - address) return Compare::Unmapped;
@@ -4305,9 +4650,25 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
     if (address >= arenaBase && bytes.size() <= arenaBytes && address - arenaBase <= arenaBytes - bytes.size() && !GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(static_cast<std::uintptr_t>(address), bytes.size())) {
         if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
-        bool same = false;
-        if (!GuestArena::GuestArenaCompareOwned_nid_no_patch(address, bytes.data(), bytes.size(), &same)) return Compare::Unmapped;
-        return same ? Compare::Equal : Compare::Differs;
+        auto compared = Compare::Equal;
+        const auto compare = [&](std::size_t at, std::size_t count) {
+            bool same = false;
+            if (!GuestArena::GuestArenaCompareOwned_nid_no_patch(address + at, bytes.data() + at, count, &same)) compared = Compare::Unmapped;
+            else if (!same) compared = Compare::Differs;
+        };
+        splitKnownZero(static_cast<std::uintptr_t>(address), bytes.size(), [&](std::size_t at, std::size_t span, bool zero) {
+            if (compared != Compare::Equal) return;
+            if (!zero) {
+                compare(at, span);
+                return;
+            }
+            visitZeroRegions(address + at, span, [&](std::size_t offset, std::size_t count, bool readable) {
+                if (compared != Compare::Equal) return;
+                if (!readable) compared = Compare::Unmapped;
+                else if (!zeroBytes(bytes.data() + at + offset, count)) compared = Compare::Differs;
+            });
+        });
+        return compared;
     }
 #elif defined(__linux__) || defined(__APPLE__)
     if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
@@ -4327,7 +4688,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
         if (compared != Compare::Unmapped) continue;
         compared = Compare::Equal;
         for (std::size_t at = done, next = 0; at < end && compared == Compare::Equal; at = next) {
-            next = std::min(end, at + PageBytes - (address + at) % PageBytes);
+            next = std::min<std::size_t>(end, at + PageBytes - (address + at) % PageBytes);
             compared = compareRun(at, next - at);
         }
     }
@@ -4432,10 +4793,9 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
     auto* destination = reinterpret_cast<std::byte*>(address);
     const auto size = current.size();
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
+    std::vector<OwnStoreRange> exactStored;
     storeOwn(address, size, true, [&](std::span<std::byte> image) {
         CheckRange(destination, size, 1, true);
-        std::size_t firstChanged = size;
-        std::size_t lastChanged = 0;
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         bool masked = false;
@@ -4457,13 +4817,10 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
                     destination[index] = current[index];
                 }
             }
-            firstChanged = std::min(firstChanged, at + static_cast<std::size_t>(std::countr_zero(changed)));
-            lastChanged = std::max(lastChanged, at + 32 - static_cast<std::size_t>(std::countl_zero(changed)));
-            if (stored == nullptr) continue;
             for (auto bits = changed; bits != 0;) {
                 const auto first = static_cast<std::uint32_t>(std::countr_zero(bits));
                 const auto length = static_cast<std::uint32_t>(std::countr_one(bits >> first));
-                appendStored(*stored, address + at + first, address + at + first + length);
+                appendStored(exactStored, address + at + first, address + at + first + length);
                 bits &= ~(((1u << length) - 1u) << first);
             }
         }
@@ -4472,15 +4829,14 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
         for (; at < size; ++at) {
             if (current[at] == original[at] || (keepGuest && destination[at] != original[at])) continue;
             destination[at] = current[at];
-            if (stored != nullptr) appendStored(*stored, address + at, address + at + 1);
-            firstChanged = std::min(firstChanged, at);
-            lastChanged = std::max(lastChanged, at + 1);
+            appendStored(exactStored, address + at, address + at + 1);
         }
         for (std::size_t index = 0; index < image.size(); ++index) {
             image[index] = current[index] != original[index] && !(keepGuest && image[index] != original[index]) ? current[index] : image[index];
         }
-        return firstChanged < lastChanged ? std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged} : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        return OwnStoreRanges{exactStored};
     });
+    if (stored != nullptr) for (const auto& range : exactStored) appendStored(*stored, range.first, range.second);
 }
 
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit) {
@@ -4503,13 +4859,14 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
     auto* destination = reinterpret_cast<std::uint8_t*>(address);
     const auto size = current.size();
     std::size_t lost = 0;
+    OwnStoreRange stored{};
     storeOwn(address, size, false, [&](std::span<std::byte>) {
         CheckRange(destination, size, 1, true);
         if (unchangedSince != 0u) {
             auto& tracker = Tracker();
             if (!tracker.cpuUnchanged(address, size, unchangedSince) || tracker.refusedSince(address, address + size, unchangedSince)) {
                 lost = size;
-                return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                return OwnStoreRanges{};
             }
         }
         std::size_t firstChanged = size;
@@ -4534,7 +4891,9 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
             for (std::size_t index = at; index < at + 8; ++index) exchange(index);
         }
         for (; at < size && lost == 0; ++at) exchange(at);
-        return firstChanged < lastChanged ? std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged} : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+        if (firstChanged >= lastChanged) return OwnStoreRanges{};
+        stored = {address + firstChanged, address + lastChanged};
+        return OwnStoreRanges{&stored, 1};
     }, false);
     return lost;
 }

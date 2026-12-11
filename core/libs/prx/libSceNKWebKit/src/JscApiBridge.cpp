@@ -78,8 +78,13 @@ void SetPassword(Jsc::WtfAbi::URL* url, Jsc::WtfAbi::StringView password) {
     WtfAbi::SetUrlPassword(reinterpret_cast<WtfAbi::URL*>(url), WtfAbi::StringView{password.characters, password.length, password.is8Bit});
 }
 
+void* CreateWeakObjectMapBridge(const void* context, void* privateData, Jsc::WeakMapDestroyedCallback callback) {
+    return NKWebKit::CreateWeakObjectMap(Context(context), privateData,
+        reinterpret_cast<JSWeakMapDestroyedCallback>(callback));
+}
+
 constexpr Jsc::ApiBridge bridge{&MakeString, &HasPropertyForKey, &ResizeStringBuilder, &RemoveUrlFragmentIdentifier,
-    &WriteTextStreamIndent, &AppendNumberRespectingIntegers, &ConstructUrlFromBase, &SetPassword};
+    &WriteTextStreamIndent, &AppendNumberRespectingIntegers, &ConstructUrlFromBase, &SetPassword, &CreateWeakObjectMapBridge};
 const bool bridgeRegistered = (RegisterApiBridge_nid_no_patch(&bridge), true);
 
 }

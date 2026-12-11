@@ -1,0 +1,505 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "Recompiler.hpp"
+#include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <semaphore>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
+namespace {
+
+using AgcDriver::Graphics::PublishReason;
+using AgcDriver::Graphics::PublishScope;
+using AgcDriver::Graphics::Require;
+using ShaderRecompiler::ShaderStage;
+
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = std::tmpfile();
+        Require(file != nullptr, "cannot open a temporary file for stderr");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+
+    ~StderrCapture() {
+        if (saved != -1) static_cast<void>(Finish());
+    }
+
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    std::string Finish() {
+        if (saved == -1) return {};
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        saved = -1;
+        std::rewind(file);
+        std::string text;
+        char buffer[4096];
+        for (std::size_t read = 0; (read = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, read);
+        std::fclose(file);
+        file = nullptr;
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+constexpr std::uint32_t Threads = 1;
+constexpr std::size_t BlockBytes = 1u << 20u;
+constexpr std::uint64_t Unit = 65536;
+constexpr std::size_t PartialShadowBytes = 4096;
+constexpr std::uint32_t InitialUnit1 = 0x11111111u;
+constexpr std::uint32_t ShadowUnit1 = 0x5A5A5A5Au;
+constexpr std::uint32_t BdaWrite1 = 0xCAFEBABEu;
+constexpr std::uint32_t InitialUnit2 = 0x22222222u;
+constexpr std::uint32_t ShadowUnit2 = 0x33333333u;
+constexpr std::uint32_t BdaWrite2 = 0xDEADBEEFu;
+constexpr std::uint64_t Unit1StoreOffset = 64;
+constexpr std::uint64_t Unit2ReadOffset = 8192;
+constexpr std::uint32_t InitialUnit4 = 0x44444444u;
+constexpr std::uint32_t ShadowUnit4 = 0x4B4B4B4Bu;
+
+alignas(256) constexpr std::array<std::uint32_t, 12> LoadTwoCode{
+    0x7e020280u, 0x7e0a0284u,
+    0xdc308000u, 0x03000001u,
+    0xdc308000u, 0x04020001u,
+    0xbf8c3f70u,
+    0xe0701000u, 0x80010301u,
+    0xe0701000u, 0x80010405u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 12> LoadAddressAndDescriptorCode{
+    0x7e020280u, 0x7e0a0284u,
+    0xdc308000u, 0x03000001u,
+    0xe0301000u, 0x80020401u,
+    0xbf8c3f70u,
+    0xe0701000u, 0x80010301u,
+    0xe0701000u, 0x80010405u,
+    0xbf810000u,
+};
+
+std::array<std::uint32_t, 16> MakeReadTwoAndWriteBCode(std::uint32_t writeValue) {
+    return {
+        0x7e020280u, 0x7e0a0284u,
+        0x7e0402ffu, writeValue,
+        0xdc308000u, 0x03000001u,
+        0xdc308000u, 0x04020001u,
+        0xbf8c3f70u,
+        0xe0701000u, 0x80010301u,
+        0xe0701000u, 0x80010405u,
+        0xdc708000u, 0x00020201u,
+        0xbf810000u,
+    };
+}
+
+std::array<std::uint32_t, 12> MakeWriteAThenLoadBCode(std::uint32_t writeValue) {
+    return {
+        0x7e020280u,
+        0x7e0402ffu, writeValue,
+        0xdc708000u, 0x00000201u,
+        0xbf8c3f70u,
+        0xdc308000u, 0x03020001u,
+        0xbf8c3f70u,
+        0xe0701000u, 0x80010301u,
+        0xbf810000u,
+    };
+}
+
+class GuestBlock {
+public:
+    explicit GuestBlock(std::size_t bytes = BlockBytes) : bytes(bytes) {
+#ifdef _WIN32
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, Unit));
+        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
+#else
+        void* mapped = mmap(nullptr, bytes + Unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+            const auto aligned = (begin + Unit - 1) & ~(Unit - 1);
+            if (aligned != begin) munmap(mapped, aligned - begin);
+            if (aligned + bytes != begin + bytes + Unit) munmap(reinterpret_cast<void*>(aligned + bytes), begin + Unit - aligned);
+            block = reinterpret_cast<std::uint8_t*>(aligned);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
+        }
+#endif
+        Require(block != nullptr, "BDA shadow overlay: cannot allocate the guest block");
+        Require(AgcDriver::GuestMemory::Watched(Address(), bytes), "BDA shadow overlay: the guest block is not write-watched");
+        GuestAllocations::Mutation().Add(block, bytes, true, true, true);
+    }
+
+    ~GuestBlock() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(block, bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, bytes);
+#else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, bytes);
+        munmap(block, bytes);
+#endif
+    }
+
+    GuestBlock(const GuestBlock&) = delete;
+    GuestBlock& operator=(const GuestBlock&) = delete;
+
+    std::uint32_t* Words() const { return reinterpret_cast<std::uint32_t*>(block); }
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
+    std::size_t Bytes() const { return bytes; }
+
+private:
+    std::size_t bytes = 0;
+    std::uint8_t* block = nullptr;
+};
+
+class OutputBlock {
+public:
+    OutputBlock() {
+#ifdef _WIN32
+        block = static_cast<std::uint32_t*>(VirtualAlloc(nullptr, Unit, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+        block = static_cast<std::uint32_t*>(std::aligned_alloc(Unit, Unit));
+#endif
+        Require(block != nullptr, "BDA shadow overlay: cannot allocate the output block");
+        GuestAllocations::Mutation().Add(block, Unit, true, true, true);
+    }
+
+    ~OutputBlock() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        VirtualFree(block, 0, MEM_RELEASE);
+#else
+        std::free(block);
+#endif
+    }
+
+    OutputBlock(const OutputBlock&) = delete;
+    OutputBlock& operator=(const OutputBlock&) = delete;
+
+    std::uint32_t* Data() const { return block; }
+
+private:
+    std::uint32_t* block = nullptr;
+};
+
+std::array<std::uint32_t, 4> BufferDescriptor(std::uint64_t address, std::uint32_t bytes) {
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
+}
+
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData) {
+    const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, regions},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
+}
+
+std::vector<std::uint32_t> MakeUserData(std::uint64_t addrA, std::uint64_t addrB, const OutputBlock& output) {
+    std::vector<std::uint32_t> userData(8, 0u);
+    userData[0] = static_cast<std::uint32_t>(addrA);
+    userData[1] = static_cast<std::uint32_t>(addrA >> 32u);
+    userData[2] = static_cast<std::uint32_t>(addrB);
+    userData[3] = static_cast<std::uint32_t>(addrB >> 32u);
+    const auto out = BufferDescriptor(reinterpret_cast<std::uintptr_t>(output.Data()), 64u);
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    return userData;
+}
+
+void ShadowFillRange(const AgcDriver::Graphics::Context& context, const AgcDriver::Graphics::HostImport& import, std::uint64_t begin, std::size_t fillBytes, std::uint32_t word) {
+    using namespace AgcDriver::Graphics;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    Require(recorder != nullptr, "BDA shadow overlay: no active recorder");
+    const auto unitBegin = begin & ~(Unit - 1u);
+    const auto insideBegin = std::max(unitBegin, import.base);
+    const auto insideEnd = std::min(unitBegin + Unit, import.base + import.bytes);
+    AgcDriver::GuestMemory::CollectWritesUncached(insideBegin, static_cast<std::size_t>(insideEnd - insideBegin));
+    const auto destination = ShadowDestinationFor(context, import, begin, begin + fillBytes);
+    Require(destination.has_value(), "BDA shadow overlay: ShadowDestinationFor returned nullopt");
+    const auto commands = recorder->Commands();
+    recorder->Keep(destination->slab);
+    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, destination->buffer, destination->offset, fillBytes, word);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    recorder->MarkCovered(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    const ShadowedRange range{begin, begin + fillBytes, destination->slab};
+    MarkShadowed(import, std::span(&range, 1), AgcDriver::GuestMemory::TrackerGeneration());
+    recorder->Sync();
+}
+
+void SyncRecorder() {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    if (auto* recorder = AgcDriver::Graphics::Recorder::Active()) recorder->Sync();
+}
+
+} // namespace
+
+int main() {
+    using namespace AgcDriver::Graphics;
+    try {
+        auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        if (!context.bufferDeviceAddress || context.hostImportAlignment == 0 || !UnitShadowEnabled()) {
+            std::puts("skipped, BDA, host imports, or unit shadows are unavailable");
+            return VulkanTestSkipped;
+        }
+#ifdef _WIN32
+        const bool watched = GuestArena::GuestArenaWriteWatched_nid_postfix();
+#else
+        const bool watched = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+#endif
+        if (!watched) {
+            std::puts("skipped, no guest write watch");
+            return VulkanTestSkipped;
+        }
+
+        GuestBlock guest;
+        const OutputBlock output;
+        const auto unit1Begin = guest.Address() + Unit;
+        const auto unit2Begin = guest.Address() + 2 * Unit;
+        const auto unit3Begin = guest.Address() + 3 * Unit;
+        std::fill(guest.Words() + Unit / 4u, guest.Words() + (2 * Unit) / 4u, InitialUnit1);
+        std::fill(guest.Words() + (2 * Unit) / 4u, guest.Words() + (3 * Unit) / 4u, InitialUnit2);
+        std::fill(guest.Words() + (3 * Unit) / 4u, guest.Words() + (4 * Unit) / 4u, InitialUnit1);
+        AgcDriver::GuestMemory::CollectWritesUncached(guest.Address(), guest.Bytes());
+
+        const HostImport* import = nullptr;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            import = HostImportFor(context, guest.Address(), guest.Bytes(), ImportRequester::Access);
+        }
+        if (import == nullptr || import->address == 0) {
+            std::puts("skipped, BDA host import is unavailable for this allocation");
+            return VulkanTestSkipped;
+        }
+        if (!AgcDriver::GuestMemory::Watched(unit1Begin, 3 * Unit)) {
+            std::puts("skipped, guest units are not write-watched after import");
+            return VulkanTestSkipped;
+        }
+
+        ShadowFillRange(context, *import, unit1Begin, Unit, ShadowUnit1);
+        Require(AnyShadowedOverlaps(unit1Begin, Unit), "BDA shadow overlay: unit1 is not shadowed before scenario 1");
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        const auto publishedBefore1 = PublishedAddressBytes();
+        {
+            const auto compiled = Compile(*device, LoadTwoCode, MakeUserData(unit1Begin, unit1Begin, output));
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadTwoCode.data()));
+            device->WaitIdle();
+        }
+        Require(output.Data()[0] == ShadowUnit1, "BDA shadow overlay scenario 1: read-only BDA read wrong word");
+        Require(PublishedAddressBytes() == publishedBefore1, "BDA shadow overlay scenario 1: unexpected address publish occurred");
+        Require(AnyShadowedOverlaps(unit1Begin, Unit), "BDA shadow overlay scenario 1: unit1 lost its fresh shadow");
+        Require(guest.Words()[Unit / 4u] == InitialUnit1, "BDA shadow overlay scenario 1: raw guest RAM was modified");
+
+        alignas(256) const auto rwCode1 = MakeReadTwoAndWriteBCode(BdaWrite1);
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        const auto publishedBefore2 = PublishedAddressBytes();
+        {
+            const auto compiled = Compile(*device, rwCode1, MakeUserData(unit1Begin, unit1Begin + Unit1StoreOffset, output));
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(rwCode1.data()));
+            device->WaitIdle();
+        }
+        Require(output.Data()[0] == ShadowUnit1, "BDA shadow overlay scenario 2: read-write BDA read wrong word");
+        Require(PublishedAddressBytes() == publishedBefore2, "BDA shadow overlay scenario 2: unexpected address publish occurred");
+        Require(AnyShadowedOverlaps(unit1Begin, Unit), "BDA shadow overlay scenario 2: unit1 lost its fresh shadow after BDA write");
+        {
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> runs{{{0, Unit}}};
+            const auto sources = ShadowSources(context, *import, unit1Begin, runs, {}, false);
+            Require(sources.size() == 1 && sources.front().shadow, "BDA shadow overlay scenario 2: ShadowSources did not keep the fresh shadow");
+        }
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        const auto publishedBefore2Verify = PublishedAddressBytes();
+        {
+            const auto compiled = Compile(*device, LoadTwoCode, MakeUserData(unit1Begin, unit1Begin + Unit1StoreOffset, output));
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadTwoCode.data()));
+            device->WaitIdle();
+        }
+        Require(output.Data()[0] == ShadowUnit1 && output.Data()[1] == BdaWrite1, "BDA shadow overlay scenario 2: subsequent read-only BDA missed slab update");
+        Require(PublishedAddressBytes() == publishedBefore2Verify, "BDA shadow overlay scenario 2: follow-up read triggered address publish");
+
+        Require(StorageTexture::PublishShadowsOnly(unit1Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay scenario 2: CPU publish did not publish fresh unit1 shadow");
+        SyncRecorder();
+        Require(guest.Words()[Unit / 4u] == ShadowUnit1 && guest.Words()[(Unit + Unit1StoreOffset) / 4u] == BdaWrite1, "BDA shadow overlay scenario 2: guest RAM missing slab values after PublishShadowsOnly");
+
+        ShadowFillRange(context, *import, unit2Begin, PartialShadowBytes, ShadowUnit2);
+        alignas(256) const auto rwCode2 = MakeReadTwoAndWriteBCode(BdaWrite2);
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        const auto publishedBefore3 = PublishedAddressBytes();
+        {
+            const auto compiled = Compile(*device, rwCode2, MakeUserData(unit2Begin, unit2Begin + Unit2ReadOffset, output));
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(rwCode2.data()));
+            device->WaitIdle();
+        }
+        Require(PublishedAddressBytes() > publishedBefore3, "BDA shadow overlay scenario 3: partial unit did not fall back to address publish");
+        Require(output.Data()[0] == ShadowUnit2 && output.Data()[1] == InitialUnit2, "BDA shadow overlay scenario 3: shader observed wrong bytes on partial unit");
+        Require(guest.Words()[(2 * Unit) / 4u] == ShadowUnit2, "BDA shadow overlay scenario 3: partial shadow prefix lost in guest RAM");
+        Require(guest.Words()[(2 * Unit + PartialShadowBytes) / 4u] == InitialUnit2, "BDA shadow overlay scenario 3: adjacent guest bytes past partial shadow were overwritten");
+        Require(guest.Words()[(2 * Unit + Unit2ReadOffset) / 4u] == BdaWrite2, "BDA shadow overlay scenario 3: BDA write at +8192 lost in guest RAM");
+
+        ShadowFillRange(context, *import, unit3Begin, Unit, ShadowUnit1);
+        alignas(256) const auto faultCode = MakeWriteAThenLoadBCode(BdaWrite1);
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        const auto publishedBefore4 = PublishedAddressBytes();
+        {
+            const auto compiled = Compile(*device, faultCode, MakeUserData(unit3Begin + Unit1StoreOffset, 0x1000u, output));
+            bool sawFault = false;
+            StderrCapture log;
+            try {
+                device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(faultCode.data()));
+                device->WaitIdle();
+            } catch (const std::exception& error) {
+                sawFault = std::string_view(error.what()).find("BDA access failed") != std::string_view::npos;
+            }
+            const auto stderrText = log.Finish();
+            if (!sawFault) sawFault = stderrText.find("BDA access failed") != std::string::npos;
+            Require(sawFault, "BDA shadow overlay scenario 4: expected 'BDA access failed' report for unmapped BDA read");
+        }
+        Require(PublishedAddressBytes() == publishedBefore4, "BDA shadow overlay scenario 4: unexpected address publish occurred");
+        Require(AnyShadowedOverlaps(unit3Begin, Unit), "BDA shadow overlay scenario 4: unit3 lost its fresh shadow after faulted BDA write");
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        {
+            const auto compiled = Compile(*device, LoadTwoCode, MakeUserData(unit3Begin, unit3Begin + Unit1StoreOffset, output));
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadTwoCode.data()));
+            device->WaitIdle();
+        }
+        Require(output.Data()[0] == ShadowUnit1 && output.Data()[1] == BdaWrite1, "BDA shadow overlay scenario 4: subsequent read-only BDA missed slab update after fault");
+        Require(StorageTexture::PublishShadowsOnly(unit3Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay scenario 4: CPU publish did not publish fresh unit3 shadow");
+        SyncRecorder();
+        Require(guest.Words()[(3 * Unit) / 4u] == ShadowUnit1 && guest.Words()[(3 * Unit + Unit1StoreOffset) / 4u] == BdaWrite1, "BDA shadow overlay scenario 4: guest RAM missing slab values after faulted BDA write");
+
+        {
+            const auto unit4Begin = guest.Address() + 4 * Unit;
+            std::fill(guest.Words() + (4 * Unit) / 4u, guest.Words() + (5 * Unit) / 4u, InitialUnit4);
+            ShadowFillRange(context, *import, unit4Begin, Unit, ShadowUnit4);
+            Require(AnyShadowedOverlaps(unit4Begin, Unit), "BDA shadow overlay scenario 6: unit4 is not shadowed");
+            using AgcDriver::DriverDetail::DrawPipeline;
+            std::binary_semaphore entered{0};
+            std::binary_semaphore release{0};
+            DrawPipeline::Queue0().Enqueue([&] {
+                entered.release();
+                release.acquire();
+            }, {}, 0, {}, {{unit4Begin, unit4Begin + Unit}});
+            entered.acquire();
+            struct Release {
+                std::binary_semaphore& release;
+                bool done = false;
+                void Now() {
+                    if (done) return;
+                    done = true;
+                    release.release();
+                    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush);
+                }
+                ~Release() { Now(); }
+            } held{release};
+            Require(DrawPipeline::HeldReads(unit4Begin, Unit), "BDA shadow overlay scenario 6: the queued read of unit4 is not held");
+            output.Data()[0] = 0u;
+            output.Data()[1] = 0u;
+            auto userData = MakeUserData(unit4Begin, 0u, output);
+            const auto readable = BufferDescriptor(unit4Begin, 64u);
+            userData.insert(userData.end(), readable.begin(), readable.end());
+            const auto compiled = Compile(*device, LoadAddressAndDescriptorCode, userData);
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadAddressAndDescriptorCode.data()));
+            device->WaitIdle();
+            held.Now();
+            Require(output.Data()[0] == output.Data()[1], "BDA shadow overlay scenario 6: BDA and descriptor reads of one held unit saw different bytes");
+            Require(output.Data()[0] == ShadowUnit4, "BDA shadow overlay scenario 6: reads of a held unit missed its shadow");
+        }
+
+#ifdef _WIN32
+        {
+            const auto unit0Begin = guest.Address();
+            AgcDriver::GuestMemory::CollectWritesUncached(unit0Begin, Unit);
+            std::uint64_t baseline = 0;
+            static_cast<void>(AgcDriver::GuestMemory::MarkPossiblyWritten(unit0Begin, sizeof(std::uint32_t), baseline));
+            Require(baseline != 0, "BDA shadow overlay scenario 5: baseline generation was zero");
+            struct FreshHookReset {
+                ~FreshHookReset() { AgcDriver::GuestMemory::SetFreshCollectHook(nullptr); }
+            } reset;
+            AgcDriver::GuestMemory::SetFreshCollectHook([](std::uintptr_t address, std::size_t bytes, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+                std::array<void*, 64> pages{};
+                std::size_t count = pages.size();
+                if (!GuestArena::GuestArenaCollectWrites_nid_postfix(address, bytes, pages.data(), &count, true)) return false;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto page = reinterpret_cast<std::uintptr_t>(pages[i]);
+                    written(context, page, page + 4096u);
+                }
+                return true;
+            });
+            guest.Words()[0] = InitialUnit1 ^ 0x1u;
+            std::uint64_t afterOrder = 0;
+            static_cast<void>(AgcDriver::GuestMemory::MarkPossiblyWritten(unit0Begin + Unit1StoreOffset, sizeof(std::uint32_t), afterOrder));
+            AgcDriver::GuestMemory::SetFreshCollectHook(nullptr);
+            Require(!AgcDriver::GuestMemory::CpuUnchangedSinceLastCollect(unit0Begin, Unit, baseline), "BDA shadow overlay scenario 5: CPU write consumed by Fresh MarkPossiblyWritten was not reported by CpuUnchangedSinceLastCollect");
+        }
+#endif
+
+        std::puts("BDA shadow overlay tests passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
