@@ -457,13 +457,13 @@ bool JobAccessible(const TransformJob& job, std::vector<std::byte>& scratch) {
     return true;
 }
 
-int SubmitBatch(const char* function, const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
+int SubmitBatch(const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
     ParsedBatch batch;
     const auto status = ParseCommands(info, batch);
-    if (status == BatchResult::Unsupported) NotImplemented_nid_no_patch(function);
     if (status == BatchResult::BadPointer) return SCE_ACM_ERROR_BAD_POINTER;
     std::vector<std::byte> scratch;
     if (!GuestAccessible(Address(result), sizeof(*result), true, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (status == BatchResult::Unsupported) return PublishBatchId(completed, result);
     for (const auto& job : batch.transforms) {
         if (!JobAccessible(job, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
     }
@@ -922,7 +922,7 @@ int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_com
     if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard lock(state->mutex);
     if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
-    return SubmitBatch(__func__, {const_cast<void*>(batch_commands), batch_size, batch_size}, state->completed, batch);
+    return SubmitBatch({const_cast<void*>(batch_commands), batch_size, batch_size}, state->completed, batch);
 }
 
 int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const AcmBatchInfo* const batch_info[], AcmBatchError* batch_error, AcmBatchId* batch) {
@@ -935,7 +935,7 @@ int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const
         const AcmBatchInfo* address = nullptr;
         AcmBatchInfo descriptor{};
         if (!loadGuest(address, batch_info) || (address && !loadGuest(descriptor, address))) return SCE_ACM_ERROR_BAD_POINTER;
-        return SubmitBatch(__func__, descriptor, state->completed, batch);
+        return SubmitBatch(descriptor, state->completed, batch);
     }
     const auto arrayBytes = static_cast<std::size_t>(mode) * sizeof(*batch_info);
     if (!GuestReadable_nid_no_patch(batch_info, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;

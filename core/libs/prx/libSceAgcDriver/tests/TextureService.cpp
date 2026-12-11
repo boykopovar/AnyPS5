@@ -1184,6 +1184,57 @@ void rewrittenServedTablesTests(const Device& device) {
         "serving the two tables did not admit their current keys");
 }
 
+void fittingMissTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Window = 10u;
+    constexpr auto Blocked = Table::ProbeSteps;
+    constexpr auto Fitting = Table::ProbeSteps + 1u;
+    std::uint32_t salt = 200000u;
+    const auto steer = [&](std::uint32_t record, std::uint32_t home) {
+        for (std::uint32_t attempt = 0; attempt < 65536u; ++attempt) {
+            fixture.records[record].salt = salt++;
+            if ((Table::Hash(fixture.Key(record)) & 63u) != home) continue;
+            fixture.write(record, true);
+            return;
+        }
+        Require(false, "the fitting miss fixture could not fill its probe window");
+    };
+    for (std::uint32_t record = 0; record <= Blocked; ++record) steer(record, Window);
+    steer(Fitting, 40u);
+    auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> ready{service.Register(fixture.Registration(0u, Table::ProbeSteps))};
+    const auto missOnly = [&](std::uint32_t record, std::uint32_t pc) {
+        service.Serve(ready, recorder);
+        std::fill_n(order, Fixture::Records, record);
+        const auto before = service.Totals().misses;
+        fixture.Dispatch(recorder, pc);
+        recorder.Sync();
+        service.Serve(ready, recorder);
+        Require(service.Totals().misses > before, "the dispatch did not report its missing key");
+    };
+    service.Serve(ready, recorder);
+    Require(service.Totals().entries == Table::ProbeSteps, "the served table did not fill its probe window");
+    missOnly(Blocked, 0x820u);
+    Require(!service.Find(fixture.Key(Blocked)).has_value(), "a key whose probe window holds only served keys was admitted");
+    missOnly(Fitting, 0x821u);
+    Require(service.Find(fixture.Key(Fitting)).has_value(), "a miss that fits was not admitted while a blocked miss was deferred");
+    Require(!service.Find(fixture.Key(Blocked)).has_value(), "the blocked miss displaced a key of the served table");
+    for (std::uint32_t record = 0; record < Table::ProbeSteps; ++record) Require(service.Find(fixture.Key(record)).has_value(), "a deferred miss displaced a key used by the served table");
+    const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(Fitting, 1u))};
+    Advance(recorder);
+    recorder.Sync();
+    service.Serve(other, recorder);
+    Require(service.Find(fixture.Key(Blocked)).has_value(), "the deferred miss was dropped instead of being admitted once its probe window had an unserved key");
+    recorder.Sync();
+    std::cout << "fitting miss: admitted beside a deferred miss whose probe window held only served keys, the deferred miss admitted once the window was no longer served\n";
+}
+
 void pendingMissTests(const Device& device) {
     Fixture fixture(device, 128u, 128u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -1465,8 +1516,11 @@ void budgetTests(const Device& device) {
     options.budgetBytes = 16u * TextureService::PageBytes;
     options.idleSubmits = 1u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 40u))};
-    service.Serve(served, recorder);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
     Require(service.Totals().pinnedBytes == 40u * TextureService::PageBytes, "pinned bytes do not count one surface per image");
     service.Revalidate(recorder);
     Require(service.Totals().evicted == 0u, "entries used by the open batch were evicted");
@@ -1475,6 +1529,7 @@ void budgetTests(const Device& device) {
     service.Revalidate(recorder);
     const auto counts = service.Totals();
     Require(counts.evicted == 28u && counts.pinnedBytes == 12u * TextureService::PageBytes, "budget eviction did not drop the oldest idle entries down to three quarters of the budget: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes) + " bytes pinned");
+    for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value() == (record >= 28u), "budget eviction did not keep the 12 most recently served entries");
     const auto pending = fixture.table->Heap().PendingReleases();
     recorder.Sync();
     service.Publish(recorder);
@@ -1495,8 +1550,11 @@ void liveBudgetTests(const Device& device) {
     options.budgetSource = [&live] { return live; };
     options.idleSubmits = 1u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 40u))};
-    service.Serve(served, recorder);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
     Advance(recorder);
     Advance(recorder);
     service.Revalidate(recorder);
@@ -1506,6 +1564,7 @@ void liveBudgetTests(const Device& device) {
     service.Revalidate(recorder);
     counts = service.Totals();
     Require(counts.evicted == 28u && counts.pinnedBytes == 12u * TextureService::PageBytes && counts.budgetBytes == live, "a smaller live budget did not evict the oldest idle entries down to three quarters of it: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes) + " bytes pinned");
+    for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value() == (record >= 28u), "a smaller live budget did not keep the 12 most recently served entries");
     live = 0u;
     service.Revalidate(recorder);
     Require(service.Totals().budgetBytes == 16u * TextureService::PageBytes, "a live budget source with no reading did not keep the last budget");
@@ -2360,6 +2419,7 @@ int main(int argc, char** argv) {
         servingTests(*device);
         rewrittenServedTablesTests(*device);
         pendingMissTests(*device);
+        fittingMissTests(*device);
         retryTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);

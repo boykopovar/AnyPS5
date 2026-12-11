@@ -377,7 +377,7 @@ int main() {
     Require(getaddrinfo_nid_postfix("127.0.0.1", "1", &hints, &result) == 3 && !result);
     hints.flags = 12;
     Require(getaddrinfo_nid_postfix("invalid-numeric-address", "1", &hints, &result) == 8 && !result);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     hints.family = 2;
     Require(getaddrinfo_nid_postfix("::1", "80", &hints, &result) == 8 && !result);
     hints.family = 28;

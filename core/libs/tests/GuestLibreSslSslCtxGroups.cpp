@@ -30,8 +30,12 @@ static void Require(bool condition, std::source_location location = std::source_
     std::abort();
 }
 
-template<typename TAction> static void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::exception&) { return; }
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
     Require(false, location);
 }
 
@@ -40,6 +44,11 @@ static int liveAllocations = 0;
 static int hostBudget = -1;
 static bool hostFailed = false;
 static int liveHostAllocations = 0;
+#ifdef _WIN32
+static constexpr bool hostAllocationsTracked = false;
+#else
+static constexpr bool hostAllocationsTracked = true;
+#endif
 
 void* operator new(std::size_t size) {
     if (hostBudget == 0) {
@@ -192,8 +201,8 @@ static void TestAlpn() {
     Require(SSL_CTX_set_alpn_protos_nid_postfix(fixture.Context(), protocols, 0) == 0);
     fixture.RequireAlpn(protocols, 0);
 
-    RequireThrows([] { SSL_CTX_set_alpn_protos_nid_postfix(nullptr, nullptr, 0); });
-    RequireThrows([&] { SSL_CTX_set_alpn_protos_nid_postfix(fixture.Context(), nullptr, 1); });
+    RequireFault([] { SSL_CTX_set_alpn_protos_nid_postfix(nullptr, nullptr, 0); }, "SSL_CTX_set_alpn_protos_nid_postfix");
+    RequireFault([&] { SSL_CTX_set_alpn_protos_nid_postfix(fixture.Context(), nullptr, 1); }, "SSL_CTX_set_alpn_protos_nid_postfix");
     fixture.RequireAlpn(protocols, 0);
 }
 
@@ -225,12 +234,13 @@ static void TestGroups() {
     Require(fixture.GroupList() == kept);
     fixture.RequireGroups({23});
 
-    RequireThrows([] { SSL_CTX_set1_groups_list_nid_postfix(nullptr, "X25519"); });
-    RequireThrows([&] { SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), nullptr); });
+    RequireFault([] { SSL_CTX_set1_groups_list_nid_postfix(nullptr, "X25519"); }, "SSL_CTX_set1_groups_list_nid_postfix");
+    RequireFault([&] { SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), nullptr); }, "SSL_CTX_set1_groups_list_nid_postfix");
     fixture.RequireGroups({23});
 }
 
 static void TestGroupsHostAllocationFailure() {
+    if (!hostAllocationsTracked) return;
     struct Case {
         const char* list;
         std::vector<std::uint16_t> groups;
@@ -273,8 +283,8 @@ static void TestGroupsHostAllocationFailure() {
 static void TestNullInternal() {
     Fixture fixture;
     Store<void*>(fixture.ctx, offsetof(LibreSslCtx, internal), nullptr);
-    RequireThrows([&] { SSL_CTX_set_alpn_protos_nid_postfix(fixture.Context(), nullptr, 0); });
-    RequireThrows([&] { SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), "X25519"); });
+    RequireFault([&] { SSL_CTX_set_alpn_protos_nid_postfix(fixture.Context(), nullptr, 0); }, "SSL_CTX_set_alpn_protos_nid_postfix");
+    RequireFault([&] { SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), "X25519"); }, "SSL_CTX_set1_groups_list_nid_postfix");
 }
 
 static bool TestAddedGroupNames() {
@@ -306,7 +316,7 @@ static bool TestAddedGroupNames() {
             }
         }
         Require(liveAllocations == guest);
-        Require(liveHostAllocations == host);
+        Require(!hostAllocationsTracked || liveHostAllocations == host);
         OBJ_cleanup_nid_postfix();
         ERR_clear_error_nid_postfix();
         if (!correct) std::fprintf(stderr, "registered group name %s is incorrectly accepted\n", name);
