@@ -1205,6 +1205,124 @@ void TestGeneralNames() {
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
 
+struct AsRangeValue {
+    Asn1String* min;
+    Asn1String* max;
+};
+
+struct AsChoiceValue {
+    std::int32_t type;
+    void* value;
+};
+
+struct AsIdentifiersValue {
+    AsChoiceValue* asnum;
+    AsChoiceValue* rdi;
+};
+
+void FreeAsEntries(LibreSslStack* entries) {
+    for (int index = 0; index < sk_num_nid_postfix(entries); ++index) {
+        auto* entry = static_cast<AsChoiceValue*>(sk_value_nid_postfix(entries, index));
+        if (entry->type == 0) FreeInteger(static_cast<Asn1String*>(entry->value));
+        if (entry->type == 1) {
+            auto* range = static_cast<AsRangeValue*>(entry->value);
+            FreeInteger(range->min);
+            FreeInteger(range->max);
+            free_nid_postfix(range);
+        }
+        free_nid_postfix(entry);
+    }
+    sk_free_nid_postfix(entries);
+}
+
+void FreeAsChoice(AsChoiceValue* choice) {
+    if (!choice) return;
+    if (choice->type == 1) FreeAsEntries(static_cast<LibreSslStack*>(choice->value));
+    free_nid_postfix(choice);
+}
+
+void FreeAsIdentifiers(void* value) {
+    auto* identifiers = static_cast<AsIdentifiersValue*>(value);
+    FreeAsChoice(identifiers->asnum);
+    FreeAsChoice(identifiers->rdi);
+    free_nid_postfix(identifiers);
+}
+
+void RequireAsNumber(const void* value, unsigned char expected) {
+    const auto* integer = static_cast<const Asn1String*>(value);
+    Require(integer && integer->type == 2 && integer->length == 1 && integer->data[0] == expected);
+}
+
+void TestAsIdentifiers() {
+    const Bytes ranges = Element(0xa0, Element(0x30, Joined({FromHex("020105"), Element(0x30, FromHex("020107020109"))})));
+    const Bytes inherit = Element(0xa1, FromHex("0500"));
+    auto* both = static_cast<AsIdentifiersValue*>(DecodeValue(291, Element(0x30, Joined({ranges, inherit}))));
+    Require(both != nullptr);
+    RequireQueue({});
+    Require(both->asnum && both->asnum->type == 1);
+    const auto* entries = static_cast<const LibreSslStack*>(both->asnum->value);
+    Require(sk_num_nid_postfix(entries) == 2);
+    const auto* id = static_cast<const AsChoiceValue*>(sk_value_nid_postfix(entries, 0));
+    Require(id->type == 0);
+    RequireAsNumber(id->value, 5);
+    const auto* range = static_cast<const AsChoiceValue*>(sk_value_nid_postfix(entries, 1));
+    Require(range->type == 1);
+    RequireAsNumber(static_cast<const AsRangeValue*>(range->value)->min, 7);
+    RequireAsNumber(static_cast<const AsRangeValue*>(range->value)->max, 9);
+    Require(both->rdi && both->rdi->type == 0 && both->rdi->value == reinterpret_cast<void*>(std::uintptr_t{1}));
+    FreeAsIdentifiers(both);
+    Require(allocations.empty());
+    for (const Bytes& bytes : {FromHex("3000"), Element(0x30, inherit), FromHex("3004a0023000")}) {
+        auto* partial = static_cast<AsIdentifiersValue*>(DecodeValue(291, bytes));
+        Require(partial != nullptr);
+        RequireQueue({});
+        Require((partial->asnum != nullptr) == (bytes.size() > 2 && bytes[2] == 0xa0));
+        Require((partial->rdi != nullptr) == (bytes.size() > 2 && bytes[2] == 0xa1));
+        if (partial->asnum) Require(partial->asnum->type == 1 && sk_num_nid_postfix(static_cast<LibreSslStack*>(partial->asnum->value)) == 0);
+        FreeAsIdentifiers(partial);
+        Require(allocations.empty());
+    }
+    const unsigned char emptyInteger[] = {0x02, 0x00};
+    const unsigned char* cursor = emptyInteger;
+    Require(d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, 2) == nullptr);
+    const std::vector<int> emptyContent = DrainReasons();
+    Require(!emptyContent.empty());
+    const auto withNesting = [&](int count) {
+        std::vector<int> queue = emptyContent;
+        queue.insert(queue.end(), static_cast<std::size_t>(count), 58);
+        return queue;
+    };
+    const auto inAsnum = [](const Bytes& list) { return Element(0x30, Element(0xa0, Element(0x30, list))); };
+    RequireMalformed(291, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("1000"), {149}},
+        {FromHex("30020000"), {159}},
+        {FromHex("3002a200"), {168, 58}},
+        {FromHex("30028000"), {120}},
+        {FromHex("3002a000"), {102, 58, 58, 58, 58, 58}},
+        {FromHex("3004a0020400"), {143, 58, 58}},
+        {FromHex("3004a0022500"), {231, 58, 58, 58, 58}},
+        {FromHex("3005a003050100"), {144, 58, 58, 58, 58}},
+        {FromHex("3006a00405003000"), {148}},
+        {FromHex("3004a0023005"), {155, 58, 58, 58, 58}},
+        {inAsnum(FromHex("0000")), {159, 58, 58, 58}},
+        {inAsnum(FromHex("0400")), {143, 58, 58, 58, 58}},
+        {inAsnum(FromHex("2200")), {231, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("0200")), withNesting(6)},
+        {inAsnum(FromHex("1000")), {149, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("3000")), {121, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("3003020101")), {121, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30020000")), {159, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30020400")), {168, 58, 58, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30050201012200")), {231, 58, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30050201010200")), withNesting(7)},
+        {inAsnum(FromHex("30080201010201020500")), {148, 58, 58, 58, 58, 58, 58}},
+        {Element(0x30, Joined({inherit, FromHex("0500")})), {148}},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(291, Element(0x30, Joined({ranges, inherit})), FreeAsIdentifiers))
+        Require(!queue.empty());
+}
+
 void TestUnsupported() {
     Fixture certificatePolicies(89, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&certificatePolicies.extension); });
@@ -1410,6 +1528,7 @@ int main() {
     TestStructuredRoundTrips();
     TestNidResolution();
     TestGeneralNames();
+    TestAsIdentifiers();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();
