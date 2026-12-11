@@ -115,16 +115,11 @@ static void TestReplayPausedSamplerDecodesFirstGrain() {
     Event(voice, SCE_NGS2_VOICE_EVENT_PAUSE);
     for (int grain = 0; grain < 3; grain++) Render(system);
 
-    Ngs2SamplerVoiceState before{};
-    before.voice_state.header = {sizeof(before), 0, SCE_NGS2_VOICE_STATE_SAMPLER};
-    Require(sceNgs2VoiceGetState(voice, &before.voice_state, sizeof(before)) == SCE_NGS2_OK);
-
     Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
     Event(voice, SCE_NGS2_VOICE_EVENT_PAUSE);
     Render(system);
 
     Ngs2SamplerVoiceState after{};
-    after.voice_state.header = {sizeof(after), 0, SCE_NGS2_VOICE_STATE_SAMPLER};
     Require(sceNgs2VoiceGetState(voice, &after.voice_state, sizeof(after)) == SCE_NGS2_OK);
     Require(after.voice_state.state_flags & SCE_NGS2_VOICE_STATE_FLAG_INUSE);
     Require(after.voice_state.state_flags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED);
