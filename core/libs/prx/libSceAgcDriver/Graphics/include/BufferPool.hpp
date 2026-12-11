@@ -130,7 +130,7 @@ private:
     VkDeviceSize collectImageQuarantine() noexcept;
     bool releaseHeldImageRanges() noexcept;
     VkDeviceSize freeImageBlocks(ImageBlock* freed) noexcept;
-    VkDeviceSize trimImageBlocks();
+    VkDeviceSize trimImageBlocks(std::optional<std::uint32_t> heap = std::nullopt, bool* kept = nullptr);
     struct SlabBlock {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         std::byte* mapping = nullptr;
@@ -184,7 +184,7 @@ private:
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
     VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
     bool idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const;
-    VkDeviceSize trim();
+    VkDeviceSize trim(std::optional<std::uint32_t> heap, bool* kept = nullptr);
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.

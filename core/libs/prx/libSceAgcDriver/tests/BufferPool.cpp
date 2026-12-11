@@ -357,6 +357,114 @@ void RefusedDevicePlacement() {
     Expect(mock.liveBuffers.size() <= live, "a failed device buffer left its VkBuffer alive");
 }
 
+void DeviceRefusalKeepsHostSlots() {
+    mock = MockDevice{};
+    auto context = budgetContext();
+    context.limits.nonCoherentAtomSize = 64;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    VkDeviceMemory device = VK_NULL_HANDLE;
+    std::pair<VkDeviceMemory, VkDeviceSize> slot{};
+    {
+        Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        host = MemoryOf(staging.Handle());
+        Buffer small(context, 300, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, HostVisible);
+        slot = mock.bound.at(small.Handle());
+    }
+    {
+        DeviceBuffer idle(context, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        device = MemoryOf(idle.Handle());
+    }
+    Expect(mock.memoryTypes.at(host) == 1 && mock.memoryTypes.at(device) == 0, "the pooled buffers were not placed in the host and device-local memory types");
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    {
+        DeviceBuffer refused(context, 8 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Expect(mock.memoryTypes.at(MemoryOf(refused.Handle())) == 0, "a device buffer refused once was not allocated in device-local memory after the trim");
+    }
+    Expect(!mock.memoryBytes.contains(device), "the trim after a device-local refusal kept the pooled device-local buffer");
+    const auto made = mock.allocations;
+    Buffer again(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+    Expect(MemoryOf(again.Handle()) == host && mock.allocations == made, "a host buffer released before a device-local refusal was not reused after its trim");
+    Buffer smallAgain(context, 300, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, HostVisible);
+    Expect(mock.bound.at(smallAgain.Handle()) == slot && mock.allocations == made, "a host slab buffer released before a device-local refusal was not reused after its trim");
+}
+
+void DeviceRefusalRetriesAfterKeepingHostSlots() {
+    mock = MockDevice{};
+    auto context = budgetContext();
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    {
+        Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        host = MemoryOf(staging.Handle());
+    }
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    {
+        DeviceBuffer retried(context, 8 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Expect(mock.memoryTypes.at(MemoryOf(retried.Handle())) == 0, "a device buffer refused once was not retried in device-local memory after a trim that kept only the host heap's pooled memory");
+    }
+    const auto made = mock.allocations;
+    Buffer again(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+    Expect(MemoryOf(again.Handle()) == host && mock.allocations == made, "a host buffer kept by the trim after a device-local refusal was not reused");
+}
+
+void DeviceRefusalKeepsHostSlabBlock() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        reportedBudget = 1620 * MiB;
+        reportedUsage = 200 * MiB;
+        const auto pool = GetBufferPool(context);
+        constexpr std::size_t slot = 512 * 1024;
+        const auto taken = pool->TakeSlot(context, 1, slot, false);
+        pool->PutSlot(taken.memory, taken.offset);
+        Expect(pool->SlabBlocks() == 1 && mock.memoryTypes.at(taken.memory) == 1, "an emptied host slab block was not kept as a spare");
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        {
+            DeviceBuffer refused(context, 8 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            Expect(mock.memoryTypes.at(MemoryOf(refused.Handle())) == 0, "a device buffer refused once was not allocated in device-local memory after the trim");
+        }
+        Expect(pool->SlabBlocks() == 1 && mock.memoryBytes.contains(taken.memory), "the trim after a device-local refusal freed the empty host slab block");
+        reportedBudget = 0;
+        reportedUsage = 0;
+    }
+    Expect(mock.liveBytes == 0, "slab blocks the pool kept leaked when the pool was destroyed");
+}
+
+void DeviceRefusalKeepsHostImageMemory() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        reportedBudget = 1620 * MiB;
+        reportedUsage = 200 * MiB;
+        VkMemoryAllocateInfo host{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        host.allocationSize = 8 * MiB;
+        host.memoryTypeIndex = 1;
+        const auto hostMemory = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        VkMemoryAllocateInfo device = host;
+        device.memoryTypeIndex = 0;
+        const auto deviceMemory = AllocateImageMemory(context, device, 3, "vkAllocateMemory storage texture");
+        ReleaseImageMemory(context, hostMemory, host.allocationSize, 1);
+        ReleaseImageMemory(context, deviceMemory, device.allocationSize, 0);
+        Expect(mock.memoryBytes.contains(hostMemory) && mock.memoryBytes.contains(deviceMemory), "released host and device-local image memory was not kept for reuse");
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        {
+            DeviceBuffer refused(context, 16 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            Expect(mock.memoryTypes.at(MemoryOf(refused.Handle())) == 0, "a device buffer refused once was not allocated in device-local memory after the trim");
+        }
+        Expect(!mock.memoryBytes.contains(deviceMemory), "the trim after a device-local refusal kept the pooled device-local image memory");
+        const auto attempts = mock.attempts;
+        const auto again = AllocateImageMemory(context, host, 3, "vkAllocateMemory storage texture");
+        Expect(again == hostMemory && mock.attempts == attempts, "host image memory released before a device-local refusal was not reused after its trim");
+        ReleaseImageMemory(context, again, host.allocationSize, 1);
+        reportedBudget = 0;
+        reportedUsage = 0;
+    }
+    Expect(mock.liveBytes == 0, "image memory the pool kept leaked when the pool was destroyed");
+}
+
 void StagingHeadroom() {
     mock = MockDevice{};
     {
@@ -1091,6 +1199,102 @@ void CacheReclaimRecovery() {
         Expect(reclaimMock.requests == 1 && failure.find("Vulkan result -4") != std::string::npos, "a device loss asked the caches for memory");
     }
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the failed cache release leaked a resource");
+}
+
+void HostRefusalAfterDeviceRefusal() {
+    mock = MockDevice{};
+    auto context = budgetContext();
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    {
+        Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        host = MemoryOf(staging.Handle());
+    }
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    try {
+        DeviceBuffer placed(context, 8 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(placed.Handle())) == 1, "a device buffer whose host fallback was refused once was not placed in host memory after the host heap's trim");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a host fallback refused once after a device-local refusal was not retried after the host heap's trim: ") + error.what());
+    }
+    Expect(!mock.memoryBytes.contains(host), "the host heap's pooled buffer was kept after the host fallback was refused");
+    reclaimMock = ReclaimMock{};
+    auto released = budgetContext();
+    released.cacheReclaim = mockCacheReclaim;
+    VkDeviceMemory secondHost = VK_NULL_HANDLE;
+    {
+        Buffer staging(released, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        secondHost = MemoryOf(staging.Handle());
+        DeviceBuffer idle(released, 2 * MiB, usage);
+    }
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    try {
+        DeviceBuffer retried(released, 16 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(retried.Handle())) == 0, "a device buffer whose retry ran out of host memory was not allocated in device-local memory after every heap was trimmed");
+        Expect(reclaimMock.requests == 0, "a retry that ran out of host memory asked the texture caches to release before every heap was trimmed");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a retry that ran out of host memory after the device heap's trim was not retried after trimming every heap: ") + error.what());
+    }
+    Expect(!mock.memoryBytes.contains(secondHost), "a retry that ran out of host memory kept the host heap's pooled buffer");
+}
+
+void HostRefusalAfterCacheRelease() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = mockCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    {
+        Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        host = MemoryOf(staging.Handle());
+    }
+    ExternalAllocation(4 * MiB);
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    try {
+        DeviceBuffer retried(context, 8 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Expect(mock.memoryTypes.at(MemoryOf(retried.Handle())) == 0 && reclaimMock.requests == 1, "a device buffer whose retry after the cache release ran out of host memory was not allocated in device-local memory after every heap was trimmed");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a retry after the cache release that ran out of host memory was not retried after trimming every heap: ") + error.what());
+    }
+    Expect(!mock.memoryBytes.contains(host), "a retry after the cache release that ran out of host memory kept the host heap's pooled buffer");
+}
+
+std::unique_ptr<Buffer> cachedHostBuffer;
+
+VkDeviceSize poolingCacheReclaim(VkDeviceSize, bool) {
+    ++reclaimMock.requests;
+    if (cachedHostBuffer == nullptr) return 0;
+    const auto bytes = static_cast<VkDeviceSize>(cachedHostBuffer->Size());
+    cachedHostBuffer.reset();
+    return bytes;
+}
+
+void HostRefusalAfterPooledCacheRelease() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = poolingCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    {
+        DeviceBuffer idle(context, 2 * MiB, usage);
+    }
+    cachedHostBuffer = std::make_unique<Buffer>(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+    const auto host = MemoryOf(cachedHostBuffer->Handle());
+    mock.results = {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    try {
+        DeviceBuffer placed(context, 8 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(placed.Handle())) == 1 && reclaimMock.requests == 1, "a device buffer whose host fallback was refused after the cache release pooled host memory was not placed in host memory after every heap was trimmed");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a host fallback refused after the cache release pooled host memory was not retried after trimming every heap: ") + error.what());
+    }
+    Expect(!mock.memoryBytes.contains(host), "a host fallback refused after the cache release kept the host memory the release pooled");
+    cachedHostBuffer.reset();
 }
 
 void ImageCacheReclaim() {
@@ -1910,6 +2114,13 @@ int main(int argc, char** argv) {
         HostPlacement();
         HostSlotBeforeCacheRelease();
         RefusedDevicePlacement();
+        DeviceRefusalKeepsHostSlots();
+        DeviceRefusalRetriesAfterKeepingHostSlots();
+        DeviceRefusalKeepsHostSlabBlock();
+        DeviceRefusalKeepsHostImageMemory();
+        HostRefusalAfterDeviceRefusal();
+        HostRefusalAfterCacheRelease();
+        HostRefusalAfterPooledCacheRelease();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
         BothHeapsOverBudget();
