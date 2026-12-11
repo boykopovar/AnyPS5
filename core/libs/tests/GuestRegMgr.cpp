@@ -30,6 +30,16 @@ static bool ThrowsWithMessage(const char* message, TCall call) {
 }
 
 template <typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
+template <typename TCall>
 static bool ReportsNotImplemented(const char* name, TCall call) {
     try {
         call();
@@ -111,6 +121,10 @@ static void CheckRemovedRangeKeys() {
         Require(buffer[0] == 0 && buffer[0xf] == 0 && buffer[0x10] == 0xaa);
         Require(libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch(key, buffer, 0x800) == badSize);
         Require(libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch(key, buffer, 0x7ff) == 0 && buffer[0x7fe] == 0 && buffer[0x7ff] == 0xaa);
+        void* const unwritable = reinterpret_cast<void*>(std::uintptr_t{16});
+        Require(Faults([&] { libSceRegMgrUnknown_csy_minus_cEETOKg_nid_no_patch(key, static_cast<std::int32_t*>(unwritable)); }));
+        Require(Faults([&] { libSceRegMgrUnknown_iHi1Omn25M4_nid_no_patch(key, static_cast<char*>(unwritable), 4); }));
+        Require(Faults([&] { libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch(key, unwritable, 4); }));
     }
     for (const std::uint32_t key : {0x077fffffu, 0x07840000u, 0x07000000u, 0x87800000u, 0x08800000u, 0u, 0xffffffffu}) {
         std::int32_t word = 7;
