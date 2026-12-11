@@ -198,6 +198,40 @@ void CheckSelectGuard() {
     require(reachesRecordTwo, "a first-lane select guarded by a second read of the mask's value was narrowed to its scaled arm, so the table stops before the record at byte 64");
 }
 
+std::optional<TableColumn> PlanCarriedSelectGuards(bool separateGuards) {
+    Fixture fixture(4u);
+    auto& mask = fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)});
+    auto& guard = separateGuards ? fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)}) : mask;
+    auto& laneMask = separateGuards ? fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)}) : mask;
+    auto& low = fixture.At(0u, IrOpcode::BitwiseAnd32, IrType::U32, {fixture.user[6], &fixture.builder.Constant(1u)});
+    auto& scaled = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {&low, &fixture.builder.Constant(StrideShift)});
+    fixture.BranchIf(0u, fixture.Condition(5u), 1u, 2u);
+    fixture.Branch(1u, 3u);
+    fixture.Branch(2u, 3u);
+    const auto arm = [&](std::uint32_t block, IrValue& select, IrValue& active) {
+        auto& selected = fixture.At(block, IrOpcode::SelectU32, IrType::U32, {&select, &scaled, &fixture.builder.Constant(64u)});
+        auto& offset = fixture.At(block, IrOpcode::ReadFirstLane, IrType::U32, {&selected, &active});
+        std::array<IrValue*, DescriptorDwords> reads{};
+        for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) reads[dword] = &fixture.Read(block, *fixture.heap, fixture.Offset(block, offset, dword));
+        return reads;
+    };
+    const auto first = arm(1u, mask, mask);
+    const auto second = arm(2u, guard, laneMask);
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) dwords[dword] = &fixture.Phi(3u, {{1u, first[dword]}, {2u, second[dword]}});
+    fixture.Sample(3u, dwords);
+    return fixture.Track();
+}
+
+void CheckCarriedSelectGuards() {
+    const auto guarded = PlanCarriedSelectGuards(false);
+    require(guarded.has_value() && guarded->maxKey == 1u && guarded->stride == 1u << StrideShift, "a T# carried from two arms whose first-lane selects the lane mask guards was not planned as a table over records 0 and 1");
+    const auto separate = PlanCarriedSelectGuards(true);
+    if (!separate) return;
+    const bool reachesRecordTwo = separate->maxKey == std::numeric_limits<std::uint32_t>::max() || static_cast<std::uint64_t>(separate->maxKey) * separate->stride + separate->addend >= 64u;
+    require(reachesRecordTwo, "a T# carried from two arms was bounded by the arm whose select the lane mask guards, so the table stops before the record at byte 64 that the other arm, guarded by a second read of the mask's value, can select");
+}
+
 std::optional<TableColumn> PlanLaneGuard(bool separateGuard) {
     Fixture fixture(1u);
     auto& mask = fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)});
@@ -264,9 +298,10 @@ void CheckDeadPhiCycle() {
 }
 
 int main() {
-    const std::array<std::pair<const char*, std::function<void()>>, 4> checks{{
+    const std::array<std::pair<const char*, std::function<void()>>, 5> checks{{
         {"second key on a live Phi arm", CheckLiveArmKeys},
         {"first-lane select guard", CheckSelectGuard},
+        {"carried first-lane select guards", CheckCarriedSelectGuards},
         {"first-lane lane guard", CheckLaneGuard},
         {"dead descriptor Phi cycle", CheckDeadPhiCycle},
     }};

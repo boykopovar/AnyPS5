@@ -1017,6 +1017,23 @@ private:
             }
             masked = true;
         }
+        std::uint32_t carriedMaxKey = 0;
+        if (carried) {
+            std::vector<IrValue*> leaves;
+            std::vector<IrValue*> phis;
+            DwordLeaves(*descriptor, leaves, phis);
+            for (IrValue* leaf : leaves) {
+                IrValue* armOffset = leaf->Argument(1);
+                IrValue* armKey = nullptr;
+                std::uint32_t armStride = 0;
+                std::uint32_t armAddend = 0;
+                const bool armMatched = masked ? MatchMaskedOffset(SplitImmediateAddend(armOffset, armAddend), armKey, armStride) || MatchFirstLaneOffset(armOffset, armKey, armStride) : MatchAffineOffset(armOffset, armKey, armStride, armAddend);
+                if (!armMatched || armStride != stride || armAddend != addend) {
+                    return false;
+                }
+                carriedMaxKey = std::max(carriedMaxKey, possibleU32UpperBound(armKey));
+            }
+        }
         DescriptorSource heapSource;
         std::uint32_t heapIndex = 0;
         if (MakeRuntimeSource(*heapHandle, address ? IrOpcode::GetAddressResource : IrOpcode::GetBufferResource, address ? 2u : 4u, heapIndex, heapSource)) {
@@ -1052,7 +1069,7 @@ private:
         column.addend = addend;
         column.offset = first;
         column.dwordCount = words;
-        column.maxKey = possibleU32UpperBound(key);
+        column.maxKey = carried ? std::max(carriedMaxKey, possibleU32UpperBound(key)) : possibleU32UpperBound(key);
         column.sampler = sampler;
         column.address = address;
         column.buffer = buffer;
